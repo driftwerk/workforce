@@ -17,15 +17,15 @@ use workforce_core::text_enum;
 use workforce_desk::open_item::{NewItem, OpenKind};
 use workforce_desk::open_item_store::Opened;
 
-use super::{about, listed, name_of, open, room, said, tell_main, Event, FULL, KEEP, MOVE, OFF};
+use super::{about, listed, named, open, room, said, tell_main, Event, FULL, KEEP, MOVE, OFF};
 use crate::boss::store::{BossStore, ChannelState, Conversation, NewNotice, NoticeKind};
-use crate::boss::{work, Bosses};
+use crate::boss::{work, BossKey, Bosses};
 use crate::conversation_seed::SeedScope;
 use crate::desk_crew::CrewHub;
 
 pub const NAME: &str = "crew.channel";
 
-const DESCRIPTION: &str = "Your channels: conversations of your own beside your main one with the person, one for each piece of work you started a session for, and each thread of your DM, every one running at the same time as you. From main: list them (all: the archived too), open one for a piece of work at the top of your work list (item), hand an item to a channel (item, channel) or take it back into main (item), tell a channel something it should act on (channel, text), read what was said there lately (channel, since), close one whose work is closed (channel), make a thread the channel for a piece of work (channel, item), or move the person's words in main that are about one channel's work there with your answer to them (message: their message's id, channel), as their settings say: offered on a card, moved, or kept in main. From a channel: tell main what spans other work (text), or read main (since). A channel is named by the channel id the Channels block gives, an item by its handle or id.";
+const DESCRIPTION: &str = "Your channels: conversations of your own beside your main one with the person, each a channel for one piece of work or a thread of your DM, every one running at the same time as you. From main: list them (all: the archived too), open one for a piece of work at the top of your work list (item), hand an item to a channel (item, channel) or take it back into main (item), tell a channel something it should act on (channel, text), read what was said there lately (channel, since), close one whose work is closed (channel), make a thread the channel for a piece of work (channel, item), or move the person's words in main that are about one channel's work there with your answer to them (message: their message's id, channel), as their settings say: offered on a card, moved, or kept in main. From a channel: tell main what spans other work (text), or read main (since); a thread reads main but tells it nothing. A channel is named by the channel id the Channels block gives, an item by its handle or id.";
 
 text_enum!(Act {
     List => "list",
@@ -88,6 +88,12 @@ impl ChannelTool {
         let bosses = crew.bosses().ok_or(NOT_RUNNING)?;
         let service = crew.service(&self.agent).ok_or(NOT_RUNNING)?;
         let c = self.conversation().await?;
+        if c.key.family() != BossKey::MAIN {
+            return Err(
+                "Channels are kept beside your main conversation with the person, not a group's."
+                    .into(),
+            );
+        }
         let main = match &c.child {
             None => c.clone(),
             Some(child) => self
@@ -125,7 +131,7 @@ impl ChannelTool {
             (Act::Tell, false) => told(&r, input).await,
             (Act::Read, false) => {
                 let channel = channel(&r, input).await?;
-                let name = name_of(r.bosses.store.as_ref(), channel.id)
+                let name = named(r.bosses.store.as_ref(), &channel)
                     .await
                     .map_err(unread)?;
                 read(&r, channel.id, SeedScope::Beside, input)
@@ -140,7 +146,8 @@ impl ChannelTool {
 
 async fn list(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     let all = input["all"].as_bool().unwrap_or(false);
-    Ok(listed(r.bosses.store.as_ref(), r.main.id, all)
+    let needs = |about: String| async move { r.crew.still_needs(&about).await };
+    Ok(listed(r.bosses.store.as_ref(), r.main.id, all, needs)
         .await
         .map_err(unread)?
         .unwrap_or_else(|| "You have no channels.".into()))
@@ -156,13 +163,20 @@ async fn opened(r: &Reached<'_>, input: &Value) -> Result<String, String> {
             item.title
         ));
     }
-    if item.held_by.is_none() && !room(store, &r.main).await.map_err(unread)? {
+    let open_already = store
+        .children(r.main.id, false)
+        .await
+        .map_err(unread)?
+        .iter()
+        .filter_map(|c| c.child.as_ref())
+        .any(|c| c.item == Some(item.id) && c.state == ChannelState::Open);
+    if !open_already && !room(store, &r.main).await.map_err(unread)? {
         return Err(format!("Not opened: {FULL}"));
     }
     let channel = open(r.bosses, r.sessions, &r.main, &item)
         .await
         .map_err(unkept)?;
-    let name = name_of(store, channel.id).await.map_err(unread)?;
+    let name = named(store, &channel).await.map_err(unread)?;
     Ok(format!(
         "{name} (channel {}) runs beside you now: its work and the sessions on it are its own.",
         channel.id
@@ -173,15 +187,14 @@ async fn handed(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     let item = item(r, input).await?;
     let channel = channel(r, input).await?;
     let store = r.bosses.store.as_ref();
+    let name = named(store, &channel).await.map_err(unread)?;
     match store.hand(item.id, channel.id).await.map_err(unkept)? {
         true => Ok(format!(
-            "Handed “{}”, and its sessions, to {}.",
-            item.title,
-            name_of(store, channel.id).await.map_err(unread)?
+            "Handed “{}”, and its sessions, to {name}.",
+            item.title
         )),
         false => Err(format!(
-            "Not handed: {} is closed; open a channel for it instead.",
-            name_of(store, channel.id).await.map_err(unread)?
+            "Not handed: {name} is closed; open a channel for it instead."
         )),
     }
 }
@@ -198,11 +211,18 @@ async fn taken(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     }
 }
 
-/// Main's words for a channel, given it as a `handed` notice that wakes it.
+/// Main's words for an open channel, given it as a `handed` notice that
+/// wakes it.
 async fn told(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     let channel = channel(r, input).await?;
     let text = words(input)?;
     let store = r.bosses.store.as_ref();
+    let name = named(store, &channel).await.map_err(unread)?;
+    if is_closed(&channel) {
+        return Err(format!(
+            "Not told: {name} is closed; open a channel for its work again, or carry it on here."
+        ));
+    }
     let notice = NewNotice {
         conversation: channel.id,
         kind: NoticeKind::Handed,
@@ -215,13 +235,15 @@ async fn told(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     if store.record(&notice).await.map_err(unkept)?.is_some() {
         r.bosses.bus.kick(channel.id).await;
     }
-    Ok(format!(
-        "Told {}.",
-        name_of(store, channel.id).await.map_err(unread)?
-    ))
+    Ok(format!("Told {name}."))
 }
 
+/// A channel's words for main; a thread, the person's own place, tells it
+/// nothing.
 async fn tell_main_of(r: &Reached<'_>, input: &Value) -> Result<String, String> {
+    if r.c.child.as_ref().is_some_and(|c| c.item.is_none()) {
+        return Err("Not told: a thread of your DM is the person's own place and tells main nothing; answer the person here.".into());
+    }
     let text = words(input)?;
     let key = format!("{}:{}", r.c.latest_turn(), said_once(&r.c, text));
     tell_main(r.bosses, &r.c, Event::Says, &key, text)
@@ -250,6 +272,10 @@ fn read(r: &Reached<'_>, id: Uuid, scope: SeedScope, input: &Value) -> Result<St
 async fn closed(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     let channel = channel(r, input).await?;
     let store = r.bosses.store.as_ref();
+    let name = named(store, &channel).await.map_err(unread)?;
+    if is_closed(&channel) {
+        return Ok(format!("{name} is closed already."));
+    }
     let items = store.items(r.main.id, false).await.map_err(unread)?;
     let own = channel.child.as_ref().and_then(|c| c.item);
     if let Some(open) = items
@@ -276,26 +302,28 @@ async fn closed(r: &Reached<'_>, input: &Value) -> Result<String, String> {
         .await
         .map_err(unkept)?;
     Ok(format!(
-        "Closed {}; what it still held is yours again in main.",
-        name_of(store, channel.id).await.map_err(unread)?
+        "Closed {name}; what it still held is yours again in main."
     ))
 }
 
-/// A thread made the channel for a piece of work, the work handed to it.
+/// A thread made the channel for a piece of work, the work handed to it:
+/// a call again after a promotion that stopped before the hand finishes it.
 async fn promoted(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     let thread = channel(r, input).await?;
     let item = item(r, input).await?;
     let store = r.bosses.store.as_ref();
-    store
-        .promote(thread.id, item.id)
-        .await
-        .map_err(unkept)?
-        .ok_or_else(|| {
-            format!(
-                "Not made a channel: it must be an open thread, and “{}” open work at the top of your list with no channel yet.",
-                item.title
-            )
-        })?;
+    if thread.child.as_ref().and_then(|c| c.item) != Some(item.id) {
+        store
+            .promote(thread.id, item.id)
+            .await
+            .map_err(unkept)?
+            .ok_or_else(|| {
+                format!(
+                    "Not made a channel: it must be an open thread, and “{}” open work at the top of your list with no channel yet.",
+                    item.title
+                )
+            })?;
+    }
     store.hand(item.id, thread.id).await.map_err(unkept)?;
     Ok(format!(
         "The thread is now the channel for “{}” (channel {}).",
@@ -309,7 +337,7 @@ async fn moved(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     let channel = channel(r, input).await?;
     let message = text(input, "message").ok_or("Say which of their messages: its id.")?;
     let store = r.bosses.store.as_ref();
-    let name = name_of(store, channel.id).await.map_err(unread)?;
+    let name = named(store, &channel).await.map_err(unread)?;
     match r.cadence.moves {
         Moves::Never => Err(format!(
             "Not moved: the person keeps their words in main; answer them here, and tell {name} what it needs with crew.channel tell."
@@ -407,6 +435,13 @@ async fn channel(r: &Reached<'_>, input: &Value) -> Result<Conversation, String>
         .map_err(unread)?
         .filter(|c| c.child.as_ref().is_some_and(|c| c.parent == r.main.id))
         .ok_or_else(|| SAY.into())
+}
+
+/// Whether the child `c` is done or archived.
+fn is_closed(c: &Conversation) -> bool {
+    c.child
+        .as_ref()
+        .is_some_and(|c| c.state != ChannelState::Open)
 }
 
 fn words(input: &Value) -> Result<&str, String> {

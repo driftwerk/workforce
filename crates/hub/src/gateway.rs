@@ -534,6 +534,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
                 .put(crate::api_handlers::sentinel_asks::put_sentinel_asks),
         )
         .route(
+            "/api/agents/{id}/sentinel-asks/ran",
+            get(crate::api_handlers::sentinel_asks::get_ran_on_its_own),
+        )
+        .route(
             "/api/agents/{id}/slack",
             get(agent_slack_status).put(agent_slack_connect).delete(agent_slack_disconnect),
         )

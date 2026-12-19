@@ -10,8 +10,8 @@ use workforce_common::channels::desk::DeskMark;
 use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, SessionStore};
 use workforce_desk::open_item::OpenItem;
 
-use super::name_of;
-use crate::boss::store::{Conversation, NewNotice, NoticeKind};
+use super::named;
+use crate::boss::store::{ChannelState, Conversation, NewNotice, NoticeKind};
 use crate::boss::{dm, Bosses};
 use crate::desk_crew::CrewHub;
 
@@ -57,8 +57,9 @@ pub(crate) fn moving<'a>(
 /// Moves main's row `message`, the person's words, into `channel`, with the
 /// boss's words to them after it: kept in the channel under the same ids,
 /// the channel handed them, and in main one line pointing there. Each step
-/// is idempotent, so a move cut short is finished by doing it again. What
-/// the channel is named.
+/// is idempotent, so a move cut short is finished by doing it again, and a
+/// channel closed meanwhile is reopened, as writing in it would. What the
+/// channel is named.
 pub(crate) async fn moved(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -66,7 +67,7 @@ pub(crate) async fn moved(
     message: &str,
 ) -> Result<String> {
     let main = channel.root();
-    let name = name_of(bosses.store.as_ref(), channel.id).await?;
+    let name = named(bosses.store.as_ref(), channel).await?;
     let dm = sessions
         .get(&main.to_string())?
         .ok_or_else(|| eyre!("main's DM {main} is gone"))?;
@@ -76,10 +77,19 @@ pub(crate) async fn moved(
             false => Err(eyre!("the person's words {message} are no longer in main")),
         };
     };
+    let store = bosses.store.as_ref();
+    if channel
+        .child
+        .as_ref()
+        .is_some_and(|c| c.state != ChannelState::Open)
+    {
+        store
+            .set_channel_state(channel.id, ChannelState::Open)
+            .await?;
+    }
     for row in &rows {
         dm::keep_once(sessions, channel.id, row)?;
     }
-    let store = bosses.store.as_ref();
     let notice = NewNotice {
         conversation: channel.id,
         kind: NoticeKind::Handed,

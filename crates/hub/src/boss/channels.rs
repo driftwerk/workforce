@@ -11,6 +11,7 @@ use workforce_common::oversight::Oversight;
 use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, SessionStore};
 use workforce_core::text_enum;
 
+use super::notices::quoted_own;
 use super::store::{
     BossStore, ChannelState, Child, Conversation, Holder, NewNotice, NoticeKind, WorkItem,
 };
@@ -68,8 +69,11 @@ pub(crate) fn slot_key(root: Uuid, n: u32) -> String {
 /// What a conversation's ask of the person, the Desk item `item`, is
 /// charged as: its answer goes to the conversation that asked.
 pub(crate) fn ask_key(item: Uuid) -> String {
-    format!("ask:{item}")
+    format!("{ASK}{item}")
 }
+
+/// What an ask's charge is keyed by, before its Desk item.
+const ASK: &str = "ask:";
 
 /// Keeps that `c` asked the person the Desk item `item`, when it is a
 /// child: an answer to one of main's needs nothing kept.
@@ -82,7 +86,7 @@ pub(crate) async fn asked(store: &dyn BossStore, c: &Conversation, item: Uuid) -
 
 /// The conversation of `main`'s family that acts on the first of `abouts`
 /// one of it acts on: a session or ask charged to it, or a work item it
-/// holds. `main` when none is.
+/// holds, while it is open. `main` when none is.
 pub(crate) async fn acting_on(store: &dyn BossStore, main: Uuid, abouts: &[&str]) -> Result<Uuid> {
     for &about in abouts {
         let acting = match about.split_once(':') {
@@ -101,10 +105,22 @@ pub(crate) async fn acting_on(store: &dyn BossStore, main: Uuid, abouts: &[&str]
             _ => None,
         };
         if let Some(acting) = acting {
-            return Ok(acting);
+            if open_child(store, main, acting).await? {
+                return Ok(acting);
+            }
         }
     }
     Ok(main)
+}
+
+/// Whether `id` is a child of `main`'s that is open: one done or archived
+/// has its notices go to main.
+async fn open_child(store: &dyn BossStore, main: Uuid, id: Uuid) -> Result<bool> {
+    Ok(store
+        .conversation(id)
+        .await?
+        .and_then(|c| c.child)
+        .is_some_and(|c| c.parent == main && c.state == ChannelState::Open))
 }
 
 /// The conversation of `main`'s family `key` is charged to.
@@ -144,10 +160,11 @@ fn anchor_of(main: Uuid, item: Uuid) -> String {
 }
 
 /// The channel of `main`, a main conversation, for its top-level work
-/// `item`, opened when it has none: the thread on a row of main's DM
-/// naming it, the item and its sessions handed to it, its brief its first
-/// notice and main told it opened. Each step is idempotent, so a replica
-/// that stops half way is finished by the next caller.
+/// `item`, opened when it has none and reopened when it was closed: the
+/// thread on a row of main's DM naming it, the item and its sessions
+/// handed to it, its brief its first notice and main told it opened. Each
+/// step is idempotent, so a replica that stops half way is finished by the
+/// next caller.
 pub(crate) async fn open(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -160,7 +177,18 @@ pub(crate) async fn open(
         ));
     }
     let anchor = anchor_of(main.id, item.id);
-    let child = child_on(bosses, sessions, main, Some(item.id), &anchor).await?;
+    let mut child = child_on(bosses, sessions, main, Some(item.id), &anchor).await?;
+    if child
+        .child
+        .as_ref()
+        .is_some_and(|c| c.state != ChannelState::Open)
+    {
+        child = bosses
+            .store
+            .set_channel_state(child.id, ChannelState::Open)
+            .await?
+            .ok_or_else(|| eyre!("the channel {} is gone", child.id))?;
+    }
     dm::keep_once(sessions, main.id, &anchor_row(&anchor, &child, &item.title))?;
     bosses.store.hand(item.id, child.id).await?;
     let items = bosses.store.items(main.id, false).await?;
@@ -169,20 +197,28 @@ pub(crate) async fn open(
         said(sessions, main.id, None, SeedScope::Main)?,
     ];
     begun(bosses, &child, brief).await?;
-    tell_main(bosses, &child, Event::Opened, "", "").await?;
+    tell_main(bosses, &child, Event::Opened, &item.id.to_string(), "").await?;
     Ok(child)
 }
 
 /// Opens a channel beside `main` for each open piece of work at the top of
-/// its list that main acts on and that a session holds, or holds a part
-/// of: the work a boss starts a session for gets a channel of its own,
-/// while the family has room.
+/// its list that main acts on, that a session holds, or holds a part of,
+/// and that never had a channel: the work a boss starts a session for gets
+/// a channel of its own while the family has room, and work main took back
+/// stays with it.
 pub(crate) async fn spread(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
     main: &Conversation,
 ) -> Result<()> {
     let items = bosses.store.items(main.id, true).await?;
+    let had: Vec<Uuid> = bosses
+        .store
+        .children(main.id, true)
+        .await?
+        .iter()
+        .filter_map(|c| c.child.as_ref().and_then(|c| c.item))
+        .collect();
     let taken_up = |top: &WorkItem| {
         std::iter::once(top)
             .chain(work::under(&items, top.id))
@@ -190,7 +226,8 @@ pub(crate) async fn spread(
     };
     for top in items
         .iter()
-        .filter(|i| i.parent.is_none() && i.held_by.is_none() && taken_up(i))
+        .filter(|i| i.parent.is_none() && i.held_by.is_none() && !had.contains(&i.id))
+        .filter(|i| taken_up(i))
     {
         match room(bosses.store.as_ref(), main).await? {
             true => open(bosses, sessions, main, top).await.map(drop)?,
@@ -308,7 +345,7 @@ impl Event {
             Self::Says | Self::Wrote => work::clip(text, SAYS_SHOWN),
             _ => work::clip(text.lines().next().unwrap_or_default(), LINE_SHOWN),
         };
-        let quoted = crate::boss::notices::quoted_own(&shown, name);
+        let quoted = quoted_own(&shown, name);
         format!("{name}, beside you, {says}: {quoted}")
     }
 
@@ -326,6 +363,13 @@ impl Event {
     }
 }
 
+/// What the dedupe of a pending `channel` notice no sweep wakes main for is
+/// like, in SQL's `LIKE`: a channel's opening, which is routine and waits
+/// for main's next turn.
+pub(crate) fn unwoken() -> String {
+    format!("channel:%:{}:%", Event::Opened.as_str())
+}
+
 /// The event a `channel` notice known by `dedupe` tells of, if one.
 pub(crate) fn event_of(dedupe: &str) -> Option<Event> {
     dedupe
@@ -341,8 +385,8 @@ pub(crate) fn weight(dedupe: &str) -> Weight {
 }
 
 /// Tells `child`'s main `event`, once for `key`, with what of `text` it
-/// shows; main is woken for it when it is important, and else reads it in
-/// its next round.
+/// shows, when `child` is a channel, woken for it when it is important. A
+/// thread, the person's own place, tells main nothing.
 pub(crate) async fn tell_main(
     bosses: &Bosses,
     child: &Conversation,
@@ -350,11 +394,11 @@ pub(crate) async fn tell_main(
     key: &str,
     text: &str,
 ) -> Result<()> {
-    if child.child.is_none() {
+    if child.child.as_ref().is_none_or(|c| c.item.is_none()) {
         return Ok(());
     }
     let store = bosses.store.as_ref();
-    let name = name_of(store, child.id).await?;
+    let name = named(store, child).await?;
     let notice = NewNotice {
         conversation: child.root(),
         kind: NoticeKind::Channel,
@@ -370,8 +414,9 @@ pub(crate) async fn tell_main(
     Ok(())
 }
 
-/// Marks done each open channel of `c`'s whose work is closed: `c`'s own
-/// when it is one, main told; else each of `c`'s, closed by main itself.
+/// Marks done each open channel of `c`'s whose work is closed, its work
+/// and sessions handed back to main: `c`'s own when it is one, main told;
+/// else each of `c`'s, closed by main itself.
 pub(crate) async fn settle(bosses: &Bosses, c: &Conversation) -> Result<()> {
     let store = bosses.store.as_ref();
     let family = match c.child {
@@ -390,6 +435,7 @@ pub(crate) async fn settle(bosses: &Bosses, c: &Conversation) -> Result<()> {
         let Some(closed) = store.item(*item).await?.filter(|i| !i.state.is_open()) else {
             continue;
         };
+        store.hand(*item, child.root()).await?;
         store
             .set_channel_state(child.id, ChannelState::Done)
             .await?;
@@ -407,40 +453,66 @@ const LINE_SHOWN: usize = 200;
 const SAYS_SHOWN: usize = 2000;
 
 /// The Channels block of a round of `main`: each of its children not
-/// archived, by name, and where it stands. `None` when it has none.
-pub(crate) async fn index(store: &dyn BossStore, main: &Conversation) -> Result<Option<String>> {
+/// archived, by name, and where it stands, its asks of the person that
+/// `needs` says are still open among them. `None` when it has none.
+pub(crate) async fn index<F, Fut>(
+    store: &dyn BossStore,
+    main: &Conversation,
+    needs: F,
+) -> Result<Option<String>>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     if main.child.is_some() {
         return Ok(None);
     }
-    listed(store, main.id, false).await
+    listed(store, main.id, false, needs).await
 }
 
 /// `main`'s children, the archived too when `archived`, a line each: its
-/// name, conversation, work and where it stands. `None` when it has none.
-pub(crate) async fn listed(
+/// name, conversation, work and where it stands, waiting on the person
+/// while one of its asks `needs` says is open. `None` when it has none.
+pub(crate) async fn listed<F, Fut>(
     store: &dyn BossStore,
     main: Uuid,
     archived: bool,
-) -> Result<Option<String>> {
+    needs: F,
+) -> Result<Option<String>>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let children = store.children(main, archived).await?;
     let mut lines = Vec::with_capacity(children.len());
     for c in &children {
         let tally = store.tally(c.id).await?;
-        let stands = match (c.child.as_ref().map(|c| c.state), c.pause.as_ref()) {
+        let state = c.child.as_ref().map(|c| c.state);
+        let asks = match state {
+            Some(ChannelState::Open) => open_asks(store, c, &needs).await?,
+            _ => 0,
+        };
+        let stands = match (state, c.pause.as_ref()) {
             (Some(ChannelState::Archived), _) => "archived".to_string(),
             (Some(ChannelState::Done), _) => "done".into(),
             (_, Some(p)) => format!("paused ({})", p.why.as_str()),
             _ if tally.given > 0 => "working".into(),
+            _ if asks > 0 => "waiting on the person".into(),
             _ if tally.pending > 0 => format!("{} new for it", tally.pending),
             _ => "idle".into(),
+        };
+        let asked = match asks {
+            0 => String::new(),
+            1 => "; 1 ask of the person open".into(),
+            n => format!("; {n} asks of the person open"),
         };
         let work = match c.child.as_ref().and_then(|c| c.item) {
             Some(item) => format!(", item {}", work::handle(item)),
             None => String::new(),
         };
         lines.push(format!(
-            "- {} (channel {}{work}): {stands}",
-            name_of(store, c.id).await?,
+            "- {} (channel {}{work}): {stands}{asked}",
+            named(store, c).await?,
             c.id
         ));
     }
@@ -452,14 +524,36 @@ pub(crate) async fn listed(
     }))
 }
 
+/// How many of the asks `c` made of the person `needs` says are open.
+async fn open_asks<F, Fut>(store: &dyn BossStore, c: &Conversation, needs: &F) -> Result<usize>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut open = 0;
+    for charge in store.charges_of(c.id).await? {
+        if let Some(item) = charge.session.strip_prefix(ASK) {
+            open += usize::from(needs(format!("item:{item}")).await);
+        }
+    }
+    Ok(open)
+}
+
 /// How a boss names the conversation `id` of its family: main, a channel
 /// by its work's title, or a thread.
 pub(crate) async fn name_of(store: &dyn BossStore, id: Uuid) -> Result<String> {
-    let item = match store.conversation(id).await?.and_then(|c| c.child) {
-        None => return Ok("main".into()),
-        Some(child) => child.item,
+    match store.conversation(id).await? {
+        Some(c) => named(store, &c).await,
+        None => Ok("main".into()),
+    }
+}
+
+/// [`name_of`] the conversation `c`.
+pub(super) async fn named(store: &dyn BossStore, c: &Conversation) -> Result<String> {
+    let Some(child) = &c.child else {
+        return Ok("main".into());
     };
-    Ok(match item {
+    Ok(match child.item {
         Some(item) => store
             .item(item)
             .await?
@@ -468,9 +562,19 @@ pub(crate) async fn name_of(store: &dyn BossStore, id: Uuid) -> Result<String> {
     })
 }
 
-/// What a child refused for what another acts on is told to do instead.
+/// What a channel refused for what another acts on is told to do instead.
 const ASK_MAIN: &str =
     "tell main with crew.channel tell, which can hand it to you or tell the one acting on it.";
+/// What a thread refused so is told to do instead: it tells main nothing.
+const ASK_THERE: &str = "tell the person it is in hand there.";
+
+/// What the child `c`, refused what another acts on, does instead.
+fn instead(c: &Conversation) -> &'static str {
+    match c.child.as_ref().is_some_and(|c| c.item.is_none()) {
+        true => ASK_THERE,
+        false => ASK_MAIN,
+    }
+}
 
 /// Why `c` may not act on `item`, which another conversation of its family
 /// acts on: main acts on anything.
@@ -484,8 +588,9 @@ pub(crate) async fn item_held(
         false => {
             let holder = name_of(store, item.held_by.unwrap_or(c.root())).await?;
             Ok(Some(format!(
-                "Not changed: {holder} acts on “{}”; {ASK_MAIN}",
-                item.title
+                "Not changed: {holder} acts on “{}”; {}",
+                item.title,
+                instead(c)
             )))
         }
     }
@@ -510,8 +615,9 @@ pub(crate) async fn session_held(
     match holder == c.id {
         true => Ok(None),
         false => Ok(Some(format!(
-            "Not done: {} acts on that session; {ASK_MAIN}",
-            name_of(store, holder).await?
+            "Not done: {} acts on that session; {}",
+            name_of(store, holder).await?,
+            instead(c)
         ))),
     }
 }

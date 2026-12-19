@@ -929,8 +929,13 @@ impl CrewHub {
             Some(_) => "Told the person, in their thread.",
             None => "Told the person.",
         };
-        if let Some(kind @ (EventKind::Problem | EventKind::Finished)) = kind {
-            let key = format!("{}:{kind:?}", c.latest_turn());
+        let weighty = match kind {
+            Some(EventKind::Problem) => Some("problem"),
+            Some(EventKind::Finished) => Some("finished"),
+            _ => None,
+        };
+        if let (Some(of), Some(kind)) = (weighty, kind) {
+            let key = format!("{}:{of}", c.latest_turn());
             let said = Said {
                 event: Event::Told,
                 key: &key,
