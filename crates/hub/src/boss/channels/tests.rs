@@ -177,8 +177,8 @@ async fn a_thread_is_a_conversation_of_its_own_in_its_session() {
         1,
         "briefed once"
     );
-    let index = index(bosses.store.as_ref(), &main).await.unwrap().unwrap();
-    assert!(index.contains("- a thread of your DM"), "{index}");
+    let listed = index(bosses.store.as_ref(), &main).await.unwrap().unwrap();
+    assert!(listed.contains("- a thread of your DM"), "{listed}");
     assert_eq!(index(bosses.store.as_ref(), &thread).await.unwrap(), None);
 }
 
