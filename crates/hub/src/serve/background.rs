@@ -37,8 +37,10 @@ pub(super) async fn start_sweeps(service: &Arc<AgentService>) {
                             Err(e) => tracing::warn!(error = %e, "Config hot-reload failed"),
                         }
                         // Desk hears of an overseer's new settings at once:
-                        // what it may do (unbound or not) changes now.
+                        // what it may do (unbound or not, on its own or not)
+                        // changes now.
                         crate::desk_crew::config_saved(&svc);
+                        crate::desk_crew::asks_changed(&svc);
                     })
                 },
             ));

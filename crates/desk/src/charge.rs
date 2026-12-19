@@ -310,6 +310,10 @@ pub trait FullJudge: Send + Sync {
     /// ([`crate::Desk::set_full`]) no longer is. True when it can't say,
     /// so what the hub last said stands.
     fn unbound_now(&self, boss: &str) -> bool;
+    /// Whether the hub's own boss `boss` acts on its own now (`[sentinel]
+    /// asks = "dangerous"`), as its saved settings say: false when it
+    /// can't say.
+    fn acts_on_its_own_now(&self, boss: &str) -> bool;
 }
 
 /// A repository as a remote's address names it: its host, when said, and

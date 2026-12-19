@@ -24,6 +24,12 @@ pub(super) const UNBOUND: &str = "[oversight]\nenabled = true\nlevel = \"full\"\
     hand_off = true, set_mode = true }\n\
     [oversight.full]\nanywhere = true\n";
 
+/// `config` with its boss asking first (`[sentinel] asks = "risky"`): its
+/// sessions' modes follow whether it is unbound alone.
+fn asking_first(config: &str) -> String {
+    format!("{config}[sentinel]\nasks = \"risky\"\n")
+}
+
 fn ask(url: &str, command: &str) -> tokio::task::JoinHandle<Value> {
     let url = url.to_string();
     let body = json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash",
@@ -484,12 +490,13 @@ async fn unbound_puts_a_session_in_auto_and_back_and_says_so() {
 }
 
 /// Below unbound a mode is the person's to change, but at Act with
-/// `set_mode` on, to one that still asks: never auto or bypass.
+/// `set_mode` on, to one that still asks, or to auto while the boss acts on
+/// its own: never bypass, and never auto once it asks first.
 #[tokio::test(flavor = "multi_thread")]
 async fn below_unbound_only_the_act_switch_changes_a_mode_and_only_to_one_that_asks() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (_, crew, d, llm) = overseeing(
+        let (overseer, crew, d, llm) = overseeing(
             dir.path(),
             pool,
             "ok",
@@ -505,25 +512,49 @@ async fn below_unbound_only_the_act_switch_changes_a_mode_and_only_to_one_that_a
             mode,
         };
         use workforce_desk::mode::Mode;
-        // A mode that asks is suggested; one that doesn't isn't even that,
-        // as Desk would refuse it from the person's yes.
+        // Acting on its own (the hub's default), auto is as a mode that
+        // asks; bypass isn't even suggested, as Desk would refuse it from
+        // the person's yes.
+        let alone = |mode: Mode| mode.asks() || mode == Mode::Auto;
         for mode in Mode::ALL {
             let gate = crew.gate(&set(mode), &o);
-            match mode.asks() {
+            match alone(mode) {
                 true => assert!(matches!(gate, Gate::Suggest(_)), "{mode:?}"),
                 false => assert_eq!(gate, Gate::Refuse, "{mode:?}"),
             }
         }
         o.act.set_mode = true;
-        for mode in [Mode::Default, Mode::AcceptEdits, Mode::Plan] {
+        for mode in [Mode::Default, Mode::AcceptEdits, Mode::Plan, Mode::Auto] {
             assert_eq!(crew.gate(&set(mode), &o), Gate::Run, "{mode:?}");
         }
-        for mode in [Mode::Auto, Mode::BypassPermissions] {
-            assert_eq!(crew.gate(&set(mode), &o), Gate::Refuse, "{mode:?}");
-        }
+        assert_eq!(crew.gate(&set(Mode::BypassPermissions), &o), Gate::Refuse);
+        let at_act = o.clone();
         o.level = workforce_common::oversight::Level::Suggest;
         assert!(matches!(crew.gate(&set(Mode::Plan), &o), Gate::Suggest(_)));
         assert_eq!(crew.gate(&set(Mode::Auto), &o), Gate::Refuse);
+
+        // Asking first, saved through its settings: auto is refused too.
+        let current = std::fs::read_to_string(
+            overseer
+                .workspace
+                .join(workforce_common::config_files::WORKSPACE_CONFIG),
+        )
+        .unwrap();
+        let store = crate::serve::shared_workflow_store(&overseer.config).await;
+        crate::agent_config_write::save(
+            &overseer,
+            overseer.agent_id.as_str(),
+            store.as_deref(),
+            &asking_first(&current),
+            workforce_orchestrator::workflow_store::EditContext::new("sentinel", None),
+            |now| now == Some(current.as_str()),
+        )
+        .await
+        .unwrap();
+        for mode in [Mode::Auto, Mode::BypassPermissions] {
+            assert_eq!(crew.gate(&set(mode), &at_act), Gate::Refuse, "{mode:?}");
+        }
+        assert_eq!(crew.gate(&set(Mode::Plan), &at_act), Gate::Run);
     })
     .await;
 }
@@ -642,7 +673,8 @@ async fn a_kept_auto_mode_ends_with_unbound_and_with_the_persons_resume() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
-        let (overseer, crew, d, llm) = overseeing(&base, pool, "ok", UNBOUND, &[]).await;
+        let (overseer, crew, d, llm) =
+            overseeing(&base, pool, "ok", &asking_first(UNBOUND), &[]).await;
         super::boss_allows(&llm).await;
         eventually("the overseer's tools", async || {
             overseer.tools.has("crew.set_mode").then_some(())
@@ -685,7 +717,7 @@ async fn a_kept_auto_mode_ends_with_unbound_and_with_the_persons_resume() {
         // its own mode at its next start, whoever starts it.
         write_config(
             &overseer,
-            &UNBOUND.replace("level = \"full\"", "level = \"act\""),
+            &asking_first(UNBOUND).replace("level = \"full\"", "level = \"act\""),
         );
         eventually("no longer unbound", async || {
             let (_, o) = crew.overseer_service()?;
@@ -707,6 +739,81 @@ async fn a_kept_auto_mode_ends_with_unbound_and_with_the_persons_resume() {
         o.full.budget_cents_per_day = Some(500);
         assert!(super::super::fully_given(&o, Some(5.0)).is_err(), "spent");
         assert!(super::super::fully_given(&o, Some(1.0)).is_ok());
+    })
+    .await;
+}
+
+/// A boss at Act that acts on its own puts a Claude Code session it runs in
+/// auto, and the save that makes it ask first, through its settings, puts
+/// the session back in its own mode at once: never by hand here.
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_asks_first_takes_a_boss_on_its_owns_session_out_of_auto() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let at_act = UNBOUND.replace("level = \"full\"", "level = \"act\"");
+        let alone = format!("{at_act}[sentinel]\nasks = \"dangerous\"\n");
+        let (overseer, crew, d, llm) = overseeing(&base, pool, "ok", &alone, &[]).await;
+        super::boss_allows(&llm).await;
+        eventually("the overseer's tools", async || {
+            overseer.tools.has("crew.set_mode").then_some(())
+        })
+        .await;
+        let (_, o) = crew.overseer_service().unwrap();
+        assert!(!crew.unbound(&o), "at Act");
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        let s = new_session(&d, &base, "acme-web").await;
+        hook_url(&base, s.id).await;
+        d.take_on(s.id, &boss, How::Handed, &Default::default(), &By::you())
+            .await
+            .unwrap();
+        let tool = overseer.tools.get("crew.set_mode").unwrap();
+        let set = |mode: &str| json!({"session_id": s.id.to_string(), "mode": mode, "reason": "Routine."});
+        // Claude Code says the mode it started in on its first hook: it is
+        // between turns, so the flip starts it again at once.
+        let said = {
+            let base = base.clone();
+            tokio::spawn(async move {
+                let url = started_in(&base, s.id, "auto").await;
+                hook(
+                    &url,
+                    json!({"hook_event_name": "SessionStart", "session_id": "cli-1", "source": "resume", "permission_mode": "auto"}),
+                )
+                .await
+            })
+        };
+        let done = tool.execute(set("auto")).await.unwrap();
+        said.await.unwrap();
+        assert!(done.output["done"].is_string(), "{done:?}");
+        assert_eq!(d.mode_seen(s.id), Some(workforce_desk::mode::Mode::Auto));
+        let not_run = tool.execute(set("bypassPermissions")).await.unwrap();
+        assert!(not_run.output["done"].is_null(), "{not_run:?}");
+
+        let before = starts_of(&base, s.id);
+        let current = std::fs::read_to_string(
+            overseer
+                .workspace
+                .join(workforce_common::config_files::WORKSPACE_CONFIG),
+        )
+        .unwrap();
+        assert!(current.contains("asks = \"dangerous\""), "{current}");
+        let store = crate::serve::shared_workflow_store(&overseer.config).await;
+        crate::agent_config_write::save(
+            &overseer,
+            overseer.agent_id.as_str(),
+            store.as_deref(),
+            &current.replace("asks = \"dangerous\"", "asks = \"risky\""),
+            workforce_orchestrator::workflow_store::EditContext::new("sentinel", None),
+            |now| now == Some(current.as_str()),
+        )
+        .await
+        .unwrap();
+        let args = next_start(&base, s.id, &before).await;
+        assert!(!args.contains("--permission-mode"), "{args}");
+        eventually("its own mode", async || {
+            d.view(s.id).unwrap().mode.is_none().then_some(())
+        })
+        .await;
     })
     .await;
 }
@@ -733,7 +840,8 @@ async fn a_session_resumed_as_its_boss_is_lowered_starts_in_its_own_mode() {
             tick: Duration::from_secs(3600),
             ..FAST
         };
-        let (overseer, crew, d, llm) = overseeing_at(&base, pool, "ok", UNBOUND, &[], once).await;
+        let (overseer, crew, d, llm) =
+            overseeing_at(&base, pool, "ok", &asking_first(UNBOUND), &[], once).await;
         super::boss_allows(&llm).await;
         eventually("the overseer's tools", async || {
             overseer.tools.has("crew.set_mode").then_some(())
@@ -759,7 +867,7 @@ async fn a_session_resumed_as_its_boss_is_lowered_starts_in_its_own_mode() {
         // Lowered on disk, and resumed before anything else happens.
         write_config(
             &overseer,
-            &UNBOUND.replace("level = \"full\"", "level = \"act\""),
+            &asking_first(UNBOUND).replace("level = \"full\"", "level = \"act\""),
         );
         assert!(!crew.unbound_now("desk"), "as its settings say now");
         let before = starts_of(&base, s.id);
@@ -816,11 +924,11 @@ async fn a_running_session_goes_back_to_its_own_mode_when_unbound_ends() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
-        let budgeted = UNBOUND.replace(
+        let budgeted = asking_first(UNBOUND).replace(
             "anywhere = true\n",
             "anywhere = true\nbudget_usd_per_day = 1\n",
         );
-        let (overseer, crew, d, llm) = overseeing(&base, pool, "ok", UNBOUND, &[]).await;
+        let (overseer, crew, d, llm) = overseeing(&base, pool, "ok", &asking_first(UNBOUND), &[]).await;
         super::boss_allows(&llm).await;
         eventually("the overseer's tools", async || {
             overseer.tools.has("crew.set_mode").then_some(())
@@ -839,7 +947,7 @@ async fn a_running_session_goes_back_to_its_own_mode_when_unbound_ends() {
         {
             let config = match ends {
                 Ends::BudgetSpent => budgeted.clone(),
-                _ => UNBOUND.to_string(),
+                _ => asking_first(UNBOUND),
             };
             write_config(&overseer, &config);
             super::super::config_saved(&overseer);
@@ -907,7 +1015,7 @@ async fn a_running_session_goes_back_to_its_own_mode_when_unbound_ends() {
                 Ends::DownToAct => {
                     write_config(
                         &overseer,
-                        &UNBOUND.replace("level = \"full\"", "level = \"act\""),
+                        &asking_first(UNBOUND).replace("level = \"full\"", "level = \"act\""),
                     );
                     super::super::config_saved(&overseer);
                 }
