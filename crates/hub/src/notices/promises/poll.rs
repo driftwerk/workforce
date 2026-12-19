@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use workforce_agent::runner::CURRENT_USER_ID;
 
-use super::{finish, unreachable, Condition, Ending, Promise, PromiseState, Tracker};
+use super::{finish, finish_agentless, unreachable, Condition, Ending, Promise, PromiseState, Tracker};
 use crate::agent_registry::AgentRegistry;
 use crate::boss::store::WatchKind;
 use crate::boss::watch::{ended, MAX_FAILED_READS};
@@ -544,13 +544,18 @@ impl Poller {
     }
 
     /// `p`, whose agent isn't on this hub: looked at again, a few times, as
-    /// one replica may not have loaded it yet, then ended. With no agent
-    /// there's nothing to tell it through; its person's Desks hear it ended.
+    /// one replica may not have loaded it yet, then ended, its person told
+    /// once that it was, in their ledger.
     async fn agentless(&self, p: &Promise, now: DateTime<Utc>) -> Result<()> {
         match p.failures + 1 >= MAX_FAILED_READS {
             true => {
-                self.end_untold(p, "its agent is no longer on this hub", now)
+                let tz = self
+                    .agents
+                    .host()
+                    .map_or(chrono_tz::UTC, |host| host.config.user_timezone());
+                finish_agentless(self.store.as_ref(), p, tz, now)
                     .await
+                    .map(drop)
             }
             false => self.store.again(p.id, p.failures + 1, now + BACKOFF).await,
         }

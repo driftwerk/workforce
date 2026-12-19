@@ -106,6 +106,43 @@ fn promise(row: &tokio_postgres::Row) -> Result<Promise> {
     })
 }
 
+/// Takes the one taker of `owner`'s notifications and promises from
+/// `agent_id`, on every replica, until `tx` ends.
+async fn taker(tx: &tokio_postgres::Transaction<'_>, owner: &str, agent_id: &str) -> Result<()> {
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1 || E'\\n' || $2, 0))",
+        &[&owner, &agent_id],
+    )
+    .await?;
+    Ok(())
+}
+
+/// How many notifications, and of them important ones, `agent_id` sent
+/// `owner` in the hour to `at`: those the ledger counts, and every promise it
+/// made them.
+async fn sent(
+    tx: &tokio_postgres::Transaction<'_>,
+    owner: &str,
+    agent_id: &str,
+    at: DateTime<Utc>,
+) -> Result<(u64, u64)> {
+    let row = tx
+        .query_one(
+            "SELECT count(*), count(*) FILTER (WHERE importance = 'important') FROM ( \
+               SELECT importance FROM notices \
+                 WHERE owner = $1 AND agent_id = $2 AND created_at > $3 \
+                   AND (held IS NULL OR held = 'quiet') \
+               UNION ALL \
+               SELECT importance FROM promises \
+                 WHERE owner = $1 AND agent_id = $2 AND created_at > $3 \
+             ) AS sent",
+            &[&owner, &agent_id, &(at - LIMIT_WINDOW)],
+        )
+        .await?;
+    let count = |i: usize| u64::try_from(row.get::<_, i64>(i)).unwrap_or_default();
+    Ok((count(0), count(1)))
+}
+
 /// The SQL a [`Show`] keeps a page to.
 const fn shown(show: Show) -> &'static str {
     match show {
@@ -150,11 +187,7 @@ impl NoticeStore for PostgresNotices {
     async fn admit(&self, new: &NewNotice, limits: Limits) -> Result<Admitted> {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
-        tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1 || E'\\n' || $2, 0))",
-            &[&new.owner, &new.agent_id],
-        )
-        .await?;
+        taker(&tx, &new.owner, &new.agent_id).await?;
         let earlier = tx
             .query_opt(
                 "SELECT notice_id FROM notice_keys \
@@ -166,21 +199,8 @@ impl NoticeStore for PostgresNotices {
             tx.commit().await?;
             return Ok(Admitted::Duplicate(earlier.get(0)));
         }
-        let since = new.at - LIMIT_WINDOW;
-        let counted = tx
-            .query_one(
-                "SELECT count(*), count(*) FILTER (WHERE importance = 'important') FROM notices \
-                 WHERE owner = $1 AND agent_id = $2 AND created_at > $3 \
-                   AND (held IS NULL OR held = 'quiet')",
-                &[&new.owner, &new.agent_id, &since],
-            )
-            .await?;
-        let (sent, important): (i64, i64) = (counted.get(0), counted.get(1));
-        let held = new.held_after(
-            limits,
-            u64::try_from(sent).unwrap_or_default(),
-            u64::try_from(important).unwrap_or_default(),
-        );
+        let (sent, important) = sent(&tx, &new.owner, &new.agent_id, new.at).await?;
+        let held = new.held_after(limits, sent, important);
         let kept = new.kept(held);
         let open = kept.open.as_ref().map(serde_json::to_value).transpose()?;
         let row = tx
@@ -525,15 +545,11 @@ impl NoticeStore for PostgresNotices {
         Ok(())
     }
 
-    async fn make(&self, new: &NewPromise, most: usize) -> Result<Made> {
+    async fn make(&self, new: &NewPromise, most: usize, limits: Limits) -> Result<Made> {
         let condition = serde_json::to_value(&new.condition)?;
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
-        tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended('promise' || E'\\n' || $1 || E'\\n' || $2, 0))",
-            &[&new.owner, &new.agent_id],
-        )
-        .await?;
+        taker(&tx, &new.owner, &new.agent_id).await?;
         if let Some(row) = tx
             .query_opt(
                 "SELECT * FROM promises WHERE owner = $1 AND agent_id = $2 AND state = 'waiting' \
@@ -556,6 +572,11 @@ impl NoticeStore for PostgresNotices {
         if usize::try_from(waiting).unwrap_or(usize::MAX) >= most {
             tx.commit().await?;
             return Ok(Made::Full);
+        }
+        let (sent, important) = sent(&tx, &new.owner, &new.agent_id, new.at).await?;
+        if limits.exceeded(new.importance, sent, important) {
+            tx.commit().await?;
+            return Ok(Made::Limited);
         }
         let made = new.promise();
         let open = made.open.as_ref().map(serde_json::to_value).transpose()?;

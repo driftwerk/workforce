@@ -481,13 +481,22 @@ impl NotifyTool {
             at,
             expires_at: at + TimeDelta::hours(hours),
         };
-        let p = match self.store.make(&new, MAX_WAITING).await? {
+        let limits = self.store.prefs(owner, &new.agent_id).await?.limits();
+        let p = match self.store.make(&new, MAX_WAITING, limits).await? {
             Made::Exists(p) => return Ok(Ok(waiting(&p, false))),
             Made::Full => {
                 return Ok(Err(format!(
                     "You have {MAX_WAITING} promises waiting for them, the most at once: cancel \
                      one first (action promises lists them)."
                 )))
+            }
+            Made::Limited => {
+                return Ok(Err(
+                    "You are over your hourly limit of notifications, and a promise counts as \
+                     one: nothing was promised. Say it in the conversation instead, and promise \
+                     it later if they still want it."
+                        .into(),
+                ))
             }
             Made::New(p) => p,
         };

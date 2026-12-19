@@ -6,17 +6,23 @@ use async_trait::async_trait;
 use chrono::{SubsecRound, TimeDelta, Utc};
 use serde_json::{json, Value};
 use workforce_agent::tools::ToolResult;
-use workforce_common::channels::desk::{DeliveryKind, DeskNotification, DESK_CHANNEL};
+use workforce_common::channels::desk::{DeliveryKind, DeskNotification, DeskPlace, DESK_CHANNEL};
 use workforce_core::desk::Importance;
 
 use super::poll::{GithubRead, JobSeen, Poller, Readers, Unread};
 use super::*;
 use crate::agent_registry::AgentRegistry;
-use crate::notices::{Held, MemoryNotices, NewNotice, NoticePrefs};
+use crate::notices::{Filter, Held, Limits, MemoryNotices, NewNotice, NoticePrefs};
 use crate::serve::testing::plain_service;
 use crate::serve::AgentService;
 
 const OWNER: &str = "ann";
+
+/// Limits no test's promises reach.
+const ROOMY: Limits = Limits {
+    per_hour: crate::notices::MAX_PER_HOUR,
+    important_per_hour: crate::notices::MAX_IMPORTANT_PER_HOUR,
+};
 
 /// Runs `test` on a memory store, and on a Postgres one when it has one.
 async fn each_store<F, Fut>(test: F)
@@ -131,39 +137,39 @@ async fn a_promise_made_twice_is_one_and_only_its_person_cancels_it() {
     each_store(|store| async move {
         let first = made(
             store
-                .make(&new("sage", "All merged", prs(&[412, 413])), 3)
+                .make(&new("sage", "All merged", prs(&[412, 413])), 3, ROOMY)
                 .await
                 .unwrap(),
         );
         assert!(first.waiting());
         assert_eq!(
             store
-                .make(&new("sage", "All merged", prs(&[412, 413])), 3)
+                .make(&new("sage", "All merged", prs(&[412, 413])), 3, ROOMY)
                 .await
                 .unwrap(),
             Made::Exists(Box::new(first.clone()))
         );
         let other = made(
             store
-                .make(&new("sage", "Just one", prs(&[412])), 3)
+                .make(&new("sage", "Just one", prs(&[412])), 3, ROOMY)
                 .await
                 .unwrap(),
         );
         made(
             store
-                .make(&new("scout", "All merged", prs(&[412, 413])), 3)
+                .make(&new("scout", "All merged", prs(&[412, 413])), 3, ROOMY)
                 .await
                 .unwrap(),
         );
         made(
             store
-                .make(&new("sage", "Third", prs(&[9])), 3)
+                .make(&new("sage", "Third", prs(&[9])), 3, ROOMY)
                 .await
                 .unwrap(),
         );
         assert_eq!(
             store
-                .make(&new("sage", "Fourth", prs(&[10])), 3)
+                .make(&new("sage", "Fourth", prs(&[10])), 3, ROOMY)
                 .await
                 .unwrap(),
             Made::Full
@@ -218,7 +224,7 @@ async fn a_promise_made_twice_is_one_and_only_its_person_cancels_it() {
         assert_ne!(
             made(
                 store
-                    .make(&new("sage", "All merged", prs(&[412, 413])), 3)
+                    .make(&new("sage", "All merged", prs(&[412, 413])), 3, ROOMY)
                     .await
                     .unwrap()
             )
@@ -231,11 +237,93 @@ async fn a_promise_made_twice_is_one_and_only_its_person_cancels_it() {
 }
 
 #[tokio::test]
+async fn making_a_promise_counts_toward_the_hourly_limit_and_its_ending_passes_it() {
+    each_store(|store| async move {
+        let limits = Limits {
+            per_hour: 2,
+            important_per_hour: 1,
+        };
+        let important = NewPromise {
+            importance: Importance::Important,
+            ..new("sage", "Shipped", prs(&[1]))
+        };
+        let first = made(store.make(&important, MAX_WAITING, limits).await.unwrap());
+        assert_eq!(
+            store
+                .make(
+                    &NewPromise {
+                        title: "Shipped too".into(),
+                        ..important.clone()
+                    },
+                    MAX_WAITING,
+                    limits
+                )
+                .await
+                .unwrap(),
+            Made::Limited,
+            "an important one counts as important"
+        );
+        assert_eq!(
+            store.make(&important, MAX_WAITING, limits).await.unwrap(),
+            Made::Exists(Box::new(first.clone())),
+            "a retry is never refused"
+        );
+        made(
+            store
+                .make(&new("sage", "Merged", prs(&[2])), MAX_WAITING, limits)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            store
+                .make(&new("sage", "Third", prs(&[3])), MAX_WAITING, limits)
+                .await
+                .unwrap(),
+            Made::Limited
+        );
+        made(
+            store
+                .make(&new("scout", "Theirs", prs(&[3])), MAX_WAITING, limits)
+                .await
+                .unwrap(),
+        );
+        let notice = |key: &str, exempt| NewNotice {
+            owner: OWNER.into(),
+            agent_id: "sage".into(),
+            key: key.into(),
+            holds: crate::notices::NAMED_KEY_HOLDS,
+            title: "Merged".into(),
+            body: String::new(),
+            open: None,
+            importance: Importance::Normal,
+            held: None,
+            exempt,
+            at: Utc::now(),
+        };
+        let held = |admitted| match admitted {
+            crate::notices::Admitted::Taken(n) => n.held,
+            other => panic!("not taken: {other:?}"),
+        };
+        assert_eq!(
+            held(store.admit(&notice("key:after", false), limits).await.unwrap()),
+            Some(Held::Limited),
+            "the promises made spent the hour"
+        );
+        assert_eq!(
+            held(store.admit(&notice(&format!("key:{}", key(first.id)), true), limits).await.unwrap()),
+            None,
+            "a promise's own ending still pops up"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_due_promise_is_taken_once_until_let_go_and_ends_once() {
     each_store(|store| async move {
         let p = made(
             store
-                .make(&new("sage", "All merged", prs(&[412])), 5)
+                .make(&new("sage", "All merged", prs(&[412])), 5, ROOMY)
                 .await
                 .unwrap(),
         );
@@ -289,9 +377,9 @@ async fn a_merge_moves_promises_without_doubling_one_and_ended_ones_are_pruned()
             owner: owner.into(),
             ..new("sage", title, prs(&[1]))
         };
-        made(store.make(&mine("old", "Both"), 5).await.unwrap());
-        made(store.make(&mine("old", "Only old"), 5).await.unwrap());
-        let kept = made(store.make(&mine("new", "Both"), 5).await.unwrap());
+        made(store.make(&mine("old", "Both"), 5, ROOMY).await.unwrap());
+        made(store.make(&mine("old", "Only old"), 5, ROOMY).await.unwrap());
+        let kept = made(store.make(&mine("new", "Both"), 5, ROOMY).await.unwrap());
         assert_eq!(store.held("old").await.unwrap(), 2);
         store.reassign("old", "new").await.unwrap();
         let theirs = store.promises("new", None, 10).await.unwrap();
@@ -436,7 +524,7 @@ impl Hub {
     }
 
     async fn promise_as(&self, new: NewPromise) -> Promise {
-        made(self.store.make(&new, MAX_WAITING).await.unwrap())
+        made(self.store.make(&new, MAX_WAITING, ROOMY).await.unwrap())
     }
 
     async fn now(&self, id: Uuid) -> Promise {
@@ -788,17 +876,87 @@ async fn a_promise_that_reaches_them_nowhere_waits_to_be_told_again() {
 }
 
 #[tokio::test]
-async fn a_promise_whose_agent_is_gone_ends_after_a_few_passes() {
-    let hub = Hub::memory().await;
-    let p = hub.promise_as(new("gone", "Merged", prs(&[412]))).await;
-    for _ in 0..5 {
+async fn a_promise_whose_agent_is_gone_tells_them_once_after_a_few_passes() {
+    each_store(|store| async move {
+        let hub = Hub::on(store).await;
+        let p = hub.promise_as(new("gone", "Merged", prs(&[412]))).await;
+        for _ in 0..5 {
+            hub.pass_on(p.id).await;
+            assert!(hub.now(p.id).await.waiting());
+        }
         hub.pass_on(p.id).await;
-        assert!(hub.now(p.id).await.waiting());
-    }
-    hub.pass_on(p.id).await;
-    let ended = hub.now(p.id).await;
-    assert_eq!(ended.state, PromiseState::Failed);
-    assert!(ended.outcome.unwrap().contains("no longer on this hub"));
+        let ended = hub.now(p.id).await;
+        assert_eq!(
+            (ended.state, ended.outcome.as_deref()),
+            (PromiseState::Failed, Some(AGENT_GONE))
+        );
+        hub.poller.pass().await.unwrap();
+        let [told] = hub
+            .store
+            .list(
+                OWNER,
+                &Filter {
+                    limit: 10,
+                    ..Filter::default()
+                },
+            )
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(Some(told.id), ended.notice_id);
+        assert_eq!(
+            (told.agent_id.as_str(), told.title.as_str(), told.body.as_str()),
+            ("gone", "I couldn't tell you: Merged", AGENT_GONE)
+        );
+        assert_eq!((told.importance, told.held), (Importance::Important, None));
+        assert!(told.unseen(), "it waits for them in History");
+        assert!(hub.told().is_empty(), "no agent's conversation to pop up in");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_boss_sees_its_open_promises_a_line_each_main_all_and_a_child_its_own() {
+    let hub = Hub::memory().await;
+    let agent = hub.service.agent_id.as_str().to_string();
+    let thread = crate::boss::person::told_target(Some("row-7".into()));
+    let in_main = hub.promise("All merged", prs(&[412, 413])).await;
+    let in_child = hub
+        .promise_as(NewPromise {
+            target: Some(thread.clone()),
+            ..new(&agent, "Deployed", prs(&[9]))
+        })
+        .await;
+    let ended = hub.promise("Old", prs(&[10])).await;
+    hub.store
+        .end_promise(ended.id, PromiseState::Told, "merged", None, Utc::now())
+        .await
+        .unwrap();
+    hub.promise_as(new("scout", "Not the boss's", prs(&[11])))
+        .await;
+    let lines = |made_in: Option<DeskPlace>| {
+        let store = Arc::clone(&hub.store);
+        let agent = agent.clone();
+        async move {
+            open_lines(store.as_ref(), &agent, OWNER, made_in.as_ref(), chrono_tz::UTC)
+                .await
+                .unwrap()
+        }
+    };
+    let all = lines(None).await;
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(all.iter().any(|l| l.contains("\"All merged\"")
+        && l.contains(&in_main.id.to_string())
+        && l.contains("#412, #413")));
+    let [own] = lines(Some(thread.place)).await.try_into().unwrap();
+    assert!(
+        own.starts_with("- \"Deployed\"") && own.contains(&in_child.id.to_string()),
+        "{own}"
+    );
+    assert!(lines(Some(crate::boss::person::told_target(Some("row-8".into())).place))
+        .await
+        .is_empty());
 }
 
 #[cfg(feature = "postgres")]

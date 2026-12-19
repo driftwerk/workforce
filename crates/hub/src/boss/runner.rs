@@ -29,6 +29,8 @@ use super::deliver::{self, Carded, Word};
 use super::limit::{Round, PAUSES};
 use super::store::{BossStore, Conversation, Notice, PauseWhy};
 use super::{roundup, work, Bosses};
+use crate::notices::promises::open_lines;
+use crate::notices::NoticeStore;
 
 /// How often every replica looks for conversations a kick missed, and how
 /// long a notice waits before the sweep takes it.
@@ -458,7 +460,8 @@ impl Runner {
             return Ok(false);
         }
         let family = super::channels::index(store, c).await?;
-        let regiven = [owed_whole, family]
+        let promised = promised(crate::notices::installed().as_deref(), c, self.hands.timezone()).await;
+        let regiven = [owed_whole, family, promised]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
@@ -802,6 +805,30 @@ pub(crate) async fn owed_again(store: &dyn BossStore, c: &Conversation, tz: Tz) 
         "{}\n\n[Your open watches, as crew.watches gives them]\n{open}",
         work::regiven(&items)
     ))
+}
+
+/// What `c`'s boss waits to tell its person, for every round: the promises
+/// `c` made, or its whole family's when it is main, their times read in `tz`;
+/// nothing when none waits or the hub keeps no notifications. A read that
+/// fails leaves them out of this round, never the round undone: they wait
+/// in `store` all the same.
+pub(crate) async fn promised(
+    store: Option<&dyn NoticeStore>,
+    c: &Conversation,
+    tz: Tz,
+) -> Option<String> {
+    let made_in = c.anchor().map(|_| super::person::told_in(c, None).place);
+    let lines = open_lines(store?, &c.key.agent, &c.key.person, made_in.as_ref(), tz)
+        .await
+        .inspect_err(|e| tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's open promises couldn't be read"))
+        .ok()?;
+    (!lines.is_empty()).then(|| {
+        format!(
+            "[Your open promises to them, as notify's promises gives them: the hub tells them \
+             each, so there is nothing to remember]\n{}",
+            lines.join("\n")
+        )
+    })
 }
 
 /// How long the conversation waits after `failures` turns failed in a row.

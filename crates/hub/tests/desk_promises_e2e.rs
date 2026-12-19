@@ -19,13 +19,19 @@ use workforce_common::channels::desk::{DeliveryKind, DESK_CHANNEL};
 use workforce_common::session_postgres::PostgresSessionStore;
 use workforce_core::desk::Importance;
 use workforce_hub::notices::promises::poll::{GithubRead, JobSeen, Poller, Readers, Unread};
-use workforce_hub::notices::promises::{Condition, Tracker};
-use workforce_hub::notices::{Made, NewPromise, PromiseState};
+use workforce_hub::notices::promises::{Condition, Tracker, MAX_WAITING};
+use workforce_hub::notices::{Limits, Made, NewPromise, PromiseState};
 use workforce_hub::serve::{AgentService, Compose};
 use workforce_identity::types::{Identity, IdentityRole};
 use workforce_postgres::test_support::with_test_pool;
 
 use support::{serve, token_for, Gateway};
+
+/// Limits the test's promises don't reach.
+const ROOMY: Limits = Limits {
+    per_hour: 10,
+    important_per_hour: 3,
+};
 
 /// GitHub, as the test has it: every pull request merged.
 struct Merged;
@@ -138,8 +144,8 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
         Made::New(p) => *p,
         other => panic!("not made: {other:?}"),
     };
-    let merged = made(store.make(&promise("All merged"), 50).await.unwrap());
-    let dropped = made(store.make(&promise("Called off"), 50).await.unwrap());
+    let merged = made(store.make(&promise("All merged"), MAX_WAITING, ROOMY).await.unwrap());
+    let dropped = made(store.make(&promise("Called off"), MAX_WAITING, ROOMY).await.unwrap());
     let get = reqwest::Method::GET;
     let post = reqwest::Method::POST;
 

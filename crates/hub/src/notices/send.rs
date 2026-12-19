@@ -6,12 +6,13 @@
 //! after saving loses nothing, and one that runs it twice notifies once.
 
 use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
 use eyre::Result;
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeskNotification, DeskPlace, DeskTarget, DESK_CHANNEL};
 use workforce_core::desk::{Importance, NoticeOpen};
 
-use super::{held_by, key_of, Admitted, Held, NewNotice, NoticeStore};
+use super::{held_by, key_of, Admitted, Held, NewNotice, NoticePrefs, NoticeStore};
 use crate::desk_surface::Delivery;
 use crate::serve::AgentService;
 use crate::voice_announce::VoiceAnnouncer;
@@ -67,24 +68,25 @@ pub(crate) struct Reach<'a> {
     pub voice: Option<&'a VoiceAnnouncer>,
 }
 
-/// Sends `sending` from `reach`'s agent to `owner`, at `at`.
-pub(crate) async fn send(
+/// Takes `sending` from `agent_id` to `owner` into the ledger at `at`, held
+/// as their settings for it say, their quiet hours read in `tz` when those
+/// name no time zone: what the ledger made of it, and those settings.
+pub(crate) async fn admitted(
     store: &dyn NoticeStore,
-    reach: Reach<'_>,
     owner: &str,
+    agent_id: &str,
+    tz: Tz,
     sending: Sending,
     at: DateTime<Utc>,
-) -> Result<Sent> {
-    let service = reach.service;
-    let agent_id = service.agent_id.as_str();
+) -> Result<(Admitted, NoticePrefs)> {
     let title = workforce_common::redact::redact_secrets(sending.title.trim());
     let body = workforce_common::redact::redact_secrets(sending.body.trim());
     let prefs = store.prefs(owner, agent_id).await?;
     let tz = prefs
         .time_zone
         .as_deref()
-        .and_then(|tz| tz.parse::<chrono_tz::Tz>().ok())
-        .unwrap_or_else(|| service.config.user_timezone());
+        .and_then(|tz| tz.parse::<Tz>().ok())
+        .unwrap_or(tz);
     let (key, holds) = key_of(sending.key.as_deref(), &title, &body, sending.open.as_ref());
     let notice = NewNotice {
         owner: owner.to_string(),
@@ -99,7 +101,28 @@ pub(crate) async fn send(
         exempt: sending.exempt,
         at,
     };
-    let taken = match store.admit(&notice, prefs.limits()).await? {
+    Ok((store.admit(&notice, prefs.limits()).await?, prefs))
+}
+
+/// Sends `sending` from `reach`'s agent to `owner`, at `at`.
+pub(crate) async fn send(
+    store: &dyn NoticeStore,
+    reach: Reach<'_>,
+    owner: &str,
+    sending: Sending,
+    at: DateTime<Utc>,
+) -> Result<Sent> {
+    let service = reach.service;
+    let (admitted, prefs) = admitted(
+        store,
+        owner,
+        service.agent_id.as_str(),
+        service.config.user_timezone(),
+        sending,
+        at,
+    )
+    .await?;
+    let taken = match admitted {
         Admitted::Duplicate(id) => return Ok(Sent::Duplicate(id)),
         Admitted::Taken(taken) => taken,
     };
@@ -134,7 +157,7 @@ async fn deliver(
     reach: &Reach<'_>,
     owner: &str,
     shown: &DeskNotification,
-    prefs: &super::NoticePrefs,
+    prefs: &NoticePrefs,
 ) -> Reached {
     let service = reach.service;
     let desk = match desk_target(service, owner) {
