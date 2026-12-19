@@ -127,10 +127,11 @@ fn anchor_of(main: Uuid, item: Uuid) -> String {
 }
 
 /// The channel of `main`, a main conversation, for its top-level work
-/// `item`, opened when it has none: the thread on a row of main's DM
-/// naming it, the item and its sessions handed to it, its brief its first
-/// notice and main told it opened. Each step is idempotent, so a replica
-/// that stops half way is finished by the next caller.
+/// `item`, opened when it has none and reopened when it was closed: the
+/// thread on a row of main's DM naming it, the item and its sessions
+/// handed to it, its brief its first notice and main told it opened. Each
+/// step is idempotent, so a replica that stops half way is finished by the
+/// next caller.
 pub(crate) async fn open(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -143,7 +144,18 @@ pub(crate) async fn open(
         ));
     }
     let anchor = anchor_of(main.id, item.id);
-    let child = child_on(bosses, sessions, main, Some(item.id), &anchor).await?;
+    let mut child = child_on(bosses, sessions, main, Some(item.id), &anchor).await?;
+    if child
+        .child
+        .as_ref()
+        .is_some_and(|c| c.state != ChannelState::Open)
+    {
+        child = bosses
+            .store
+            .set_channel_state(child.id, ChannelState::Open)
+            .await?
+            .ok_or_else(|| eyre!("the channel {} is gone", child.id))?;
+    }
     dm::keep_once(sessions, main.id, &anchor_row(&anchor, &child, &item.title))?;
     bosses.store.hand(item.id, child.id).await?;
     let items = bosses.store.items(main.id, false).await?;
@@ -157,14 +169,22 @@ pub(crate) async fn open(
 }
 
 /// Opens a channel beside `main` for each open piece of work at the top of
-/// its list that main acts on and that a session holds, or holds a part
-/// of: the work a boss starts a session for gets a channel of its own.
+/// its list that main acts on, that a session holds, or holds a part of,
+/// and that never had a channel: the work a boss starts a session for gets
+/// a channel of its own, and work main took back stays with it.
 pub(crate) async fn spread(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
     main: &Conversation,
 ) -> Result<()> {
     let items = bosses.store.items(main.id, true).await?;
+    let had: Vec<Uuid> = bosses
+        .store
+        .children(main.id, true)
+        .await?
+        .iter()
+        .filter_map(|c| c.child.as_ref().and_then(|c| c.item))
+        .collect();
     let taken_up = |top: &WorkItem| {
         std::iter::once(top)
             .chain(work::under(&items, top.id))
@@ -172,7 +192,8 @@ pub(crate) async fn spread(
     };
     for top in items
         .iter()
-        .filter(|i| i.parent.is_none() && i.held_by.is_none() && taken_up(i))
+        .filter(|i| i.parent.is_none() && i.held_by.is_none() && !had.contains(&i.id))
+        .filter(|i| taken_up(i))
     {
         open(bosses, sessions, main, top).await?;
     }
