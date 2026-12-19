@@ -637,10 +637,13 @@ impl CrewHub {
                 .map_err(Self::item_err)?;
         }
         self.show_asks().await;
-        if !classic {
-            self.asked_in_turn(opened.item().id, &opened.item().text)
-                .await;
-        }
+        let asking = match classic {
+            true => None,
+            false => {
+                self.asked_in_turn(opened.item().id, &opened.item().text)
+                    .await
+            }
+        };
         let tz = self.desk.timezone();
         match opened {
             Opened::New(i) => {
@@ -652,11 +655,11 @@ impl CrewHub {
                     return Ok(unsent_answer(format!("Asked, as item {}. {unsent}", i.id)));
                 }
                 let asked = format!("Asked: it is with the person now, as item {}.", i.id);
-                let slack = if classic {
-                    None
-                } else {
-                    crate::boss::slack::post_as(self, boss, crate::boss::slack::Post::Card(&i))
-                        .await
+                let card = crate::boss::slack::Post::Card(&i);
+                let slack = match (classic, &asking) {
+                    (true, _) => None,
+                    (false, Some(c)) => crate::boss::slack::post(self, c, card).await,
+                    (false, None) => crate::boss::slack::post_as(self, boss, card).await,
                 };
                 Ok(json!(crate::boss::slack::said_with(&asked, slack)))
             }

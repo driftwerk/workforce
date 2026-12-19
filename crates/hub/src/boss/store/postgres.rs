@@ -648,6 +648,29 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
+    async fn archive_due(&self, done_before: DateTime<Utc>) -> Result<u64> {
+        self.changed(
+            "UPDATE conversations c SET channel_state = 'archived', archived_at = now() \
+             WHERE c.parent IS NOT NULL AND c.channel_state = 'done' \
+               AND 'channels' NOT IN (COALESCE(c.paused_why, ''), COALESCE(c.beneath_why, '')) \
+               AND (c.done_at < $1 OR EXISTS (SELECT 1 FROM work_items w \
+                   WHERE w.id = c.item AND w.ticket IS NOT NULL \
+                     AND w.state IN ('done', 'dropped')))",
+            &[&done_before],
+        )
+        .await
+    }
+
+    async fn done_again(&self, id: Uuid) -> Result<()> {
+        self.changed(
+            "UPDATE conversations SET done_at = now() \
+             WHERE id = $1 AND parent IS NOT NULL AND channel_state = 'done'",
+            &[&id],
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool> {
         self.handed(item, None, to).await
     }
@@ -1184,6 +1207,13 @@ impl BossStore for PostgresBossStore {
                  WHERE state IN ('told', 'skipped') AND due_at < $1 ORDER BY due_at LIMIT $2)",
             "DELETE FROM held WHERE id IN (SELECT id FROM held \
                  WHERE settled_at < $1 ORDER BY settled_at LIMIT $2)",
+            "DELETE FROM charges WHERE session IN (SELECT c.session FROM charges c \
+                 WHERE c.since < $1 AND NOT EXISTS (SELECT 1 FROM work_items w \
+                     WHERE w.conversation = c.root AND w.holder = 'session:' || c.session \
+                       AND w.state NOT IN ('done', 'dropped')) \
+                   AND NOT EXISTS (SELECT 1 FROM sessions_seen s \
+                     WHERE s.session::text = c.session AND s.holds_until >= now()) \
+                 ORDER BY c.since LIMIT $2)",
         ] {
             loop {
                 let batch = self.changed(sql, &[&before, &PRUNE_BATCH]).await?;

@@ -460,6 +460,50 @@ impl BossStore for MemoryBossStore {
         Ok(Some(c.clone()))
     }
 
+    async fn archive_due(&self, done_before: DateTime<Utc>) -> Result<u64> {
+        let mut rows = self.rows.lock();
+        let Rows {
+            conversations,
+            items,
+            ..
+        } = &mut *rows;
+        let now = Utc::now();
+        let mut archived = 0;
+        for c in conversations.values_mut() {
+            let off = [&c.pause, &c.beneath]
+                .into_iter()
+                .flatten()
+                .any(|p| p.why == PauseWhy::Channels);
+            let Some(child) = c.child.as_mut().filter(|c| c.state == ChannelState::Done) else {
+                continue;
+            };
+            let ticket_closed = child
+                .item
+                .and_then(|id| items.get(&id))
+                .is_some_and(|i| i.ticket.is_some() && !i.state.is_open());
+            if !off && (ticket_closed || child.done_at.is_some_and(|at| at < done_before)) {
+                child.state = ChannelState::Archived;
+                child.archived_at = Some(now);
+                archived += 1;
+            }
+        }
+        Ok(archived)
+    }
+
+    async fn done_again(&self, id: Uuid) -> Result<()> {
+        if let Some(child) = self
+            .rows
+            .lock()
+            .conversations
+            .get_mut(&id)
+            .and_then(|c| c.child.as_mut())
+            .filter(|c| c.state == ChannelState::Done)
+        {
+            child.done_at = Some(Utc::now());
+        }
+        Ok(())
+    }
+
     async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool> {
         self.handed(item, None, to)
     }
@@ -997,8 +1041,28 @@ impl BossStore for MemoryBossStore {
             h.roundup.is_none_or(|r| roundups.contains(&r))
                 && h.settled_at.is_none_or(|at| at >= before)
         });
+        let now = Utc::now();
+        let Rows {
+            charges,
+            items,
+            seen,
+            ..
+        } = &mut *rows;
+        let charged = charges.len();
+        charges.retain(|session, c| {
+            let running = seen
+                .iter()
+                .any(|((s, _), until)| *until >= now && s.to_string() == *session);
+            let holding = items.values().any(|i| {
+                i.conversation == c.root
+                    && i.state.is_open()
+                    && matches!(i.holder, Holder::Session(s) if s.to_string() == *session)
+            });
+            c.since >= before || running || holding
+        });
+        let pruned = charged - charges.len();
         let left = rows.inbox.len() + rows.watches.len() + rows.roundups.len() + rows.held.len();
-        Ok(count(had - left))
+        Ok(count(had - left + pruned))
     }
 
     async fn seen_running(&self, sessions: &[Uuid], holder: &str, holds: Duration) -> Result<()> {

@@ -648,6 +648,13 @@ pub trait BossStore: Send + Sync {
         id: Uuid,
         state: ChannelState,
     ) -> Result<Option<Conversation>>;
+    /// Archives, in one statement, each done child whose time is up: its
+    /// work, with a ticket, closed, or the child done before `done_before`;
+    /// never one paused while its family's channels are off. How many.
+    async fn archive_due(&self, done_before: DateTime<Utc>) -> Result<u64>;
+    /// Starts the done child `id`'s archive clock again, from now: its
+    /// family's channels are back on.
+    async fn done_again(&self, id: Uuid) -> Result<()>;
     /// Has `to`, the root of `item`'s family or an open child of it, act on
     /// `item`, everything under it and the sessions holding any of them, at
     /// once. Whether it did: not when there is no such item, or `to` is
@@ -760,7 +767,9 @@ pub trait BossStore: Send + Sync {
     async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64>;
     /// Deletes the notices done, the watches ended, the roundups told or
     /// skipped (with the held rows folded into them) and the held rows
-    /// settled, before `before`.
+    /// settled, before `before`, and the charges made before it that went
+    /// stale: an ask, or a session no hub sees running that holds no open
+    /// work of its family.
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
 
     /// Stamps `sessions` as all `holder` runs, each stamp holding for

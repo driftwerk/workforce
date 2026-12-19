@@ -48,7 +48,8 @@ pub(crate) struct Said<'a> {
 /// Points main's DM to what `child`, a channel, said, when `cadence` lets
 /// it come now at `now` in `tz`: what it holds for the roundup the roundup
 /// tells. A pointer never notifies by itself, and a thread, the person's
-/// own place, gets none.
+/// own place, gets none. The line, when this call kept it as a row of its
+/// own rather than folding it into the one before.
 pub(crate) async fn point(
     store: &dyn BossStore,
     outbox: Outbox<'_>,
@@ -56,14 +57,14 @@ pub(crate) async fn point(
     said: &Said<'_>,
     cadence: &Cadence,
     (now, tz): (DateTime<Utc>, Tz),
-) -> Result<()> {
+) -> Result<Option<String>> {
     let now_shown = shown(said.event, cadence.pointers)
         && matches!(
             gate(said.saying, cadence, quiet_now(cadence, now, &tz)),
             Gate::Now { .. }
         );
     if child.child.as_ref().is_none_or(|c| c.item.is_none()) || !now_shown {
-        return Ok(());
+        return Ok(None);
     }
     let name = named(store, child).await?;
     let line = work::clip(said.text.lines().next().unwrap_or_default(), LINE_SHOWN);
@@ -78,12 +79,12 @@ pub(crate) async fn point(
     )
     .to_string();
     let sessions = outbox.sessions;
-    let kept = match folded(sessions, main, child.id, &id, &name, &line)? {
-        Some(kept) => kept,
+    let (kept, new) = match folded(sessions, main, child.id, &id, &name, &line)? {
+        Some(kept) => (kept, None),
         None => {
-            let row = row(&id, child.id, 1, format!("{name} · {line}"));
-            dm::keep_once(sessions, main, &row)?;
-            main.to_string()
+            let text = format!("{name} · {line}");
+            let new = dm::keep_once(sessions, main, &row(&id, child.id, 1, text.clone()))?;
+            (main.to_string(), new.then_some(text))
         }
     };
     let delivered = crate::desk_surface::Delivered {
@@ -98,7 +99,7 @@ pub(crate) async fn point(
         DeliveryKind::Notice,
     )
     .await;
-    Ok(())
+    Ok(new)
 }
 
 /// Folds the line `line` of the channel `channel`, named `name`, into the

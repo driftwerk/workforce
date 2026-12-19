@@ -720,11 +720,22 @@ async fn what_a_channel_says_is_a_line_in_main_folded_and_as_the_settings_let_it
         "Ship it?\nIt is ready.",
         Saying::NeedsYou,
     );
+    let mut kept = Vec::new();
     for _ in 0..2 {
-        point(store, outbox, &channel, &asked, &balanced, noon)
-            .await
-            .unwrap();
+        kept.push(
+            point(store, outbox, &channel, &asked, &balanced, noon)
+                .await
+                .unwrap(),
+        );
     }
+    assert_eq!(
+        kept,
+        [
+            Some("#Billing export · needs you: Ship it?".to_string()),
+            None
+        ],
+        "said once to be posted elsewhere too"
+    );
     let lines = pointers();
     assert_eq!(lines.len(), 1, "one line, however often it is said");
     assert_eq!(lines[0].content, "#Billing export · needs you: Ship it?");
@@ -741,9 +752,10 @@ async fn what_a_channel_says_is_a_line_in_main_folded_and_as_the_settings_let_it
         Saying::Report(EventKind::Problem),
     );
     for _ in 0..2 {
-        point(store, outbox, &channel, &failed, &balanced, noon)
+        let folds = point(store, outbox, &channel, &failed, &balanced, noon)
             .await
             .unwrap();
+        assert_eq!(folds, None, "a fold is no line of its own");
     }
     let lines = pointers();
     assert_eq!(lines.len(), 1, "one after another, they fold");

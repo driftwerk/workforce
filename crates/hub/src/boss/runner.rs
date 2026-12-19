@@ -298,6 +298,7 @@ impl Runner {
         for id in followed.told {
             self.wake(id);
         }
+        super::channels::archive(store).await?;
         self.prune();
         Ok(())
     }
