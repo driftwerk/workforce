@@ -557,9 +557,7 @@ pub(super) fn departed(
     Ok(held
         .iter()
         .filter(|s| {
-            **s != owner.source
-                && engine_of(s) == engine_of(&owner.source)
-                && !linked.contains(*s)
+            **s != owner.source && engine_of(s) == engine_of(&owner.source) && !linked.contains(*s)
         })
         .cloned()
         .collect())
@@ -866,12 +864,12 @@ pub async fn forget(
         Err(e) => return failed(e),
     };
     let owners = match departed(&state, &live.owner, &held) {
-        Ok(departed) => std::iter::once(live.owner.clone()).chain(departed.into_iter().map(
-            |source| Owner {
+        Ok(departed) => {
+            std::iter::once(live.owner.clone()).chain(departed.into_iter().map(|source| Owner {
                 source,
                 ..live.owner.clone()
-            },
-        )),
+            }))
+        }
         Err(r) => return r,
     };
     let forgotten: eyre::Result<u64> = async {

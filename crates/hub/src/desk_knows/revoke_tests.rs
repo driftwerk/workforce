@@ -27,7 +27,14 @@ pub(super) fn mint(
     agent: &str,
     engine: &str,
 ) -> (Uuid, String) {
-    mint_until(fx, person, device, agent, engine, Utc::now() + Duration::days(30))
+    mint_until(
+        fx,
+        person,
+        device,
+        agent,
+        engine,
+        Utc::now() + Duration::days(30),
+    )
 }
 
 /// [`mint`], ending at `expires_at`.
@@ -177,11 +184,17 @@ fn a_forget_reaches_the_copies_of_desks_no_longer_linked() {
     for device in [&new, &lap, &unpaired] {
         mint(&fx, sam.id, device, "allan", "local");
     }
-    mint_until(&fx, sam.id, &off, "allan", "local", Utc::now() - Duration::days(1));
+    mint_until(
+        &fx,
+        sam.id,
+        &off,
+        "allan",
+        "local",
+        Utc::now() - Duration::days(1),
+    );
     workforce_pairing::PairingStore::revoke_device(devices.as_ref(), &unpaired).unwrap();
     let old_devbox = format!("{old}/devbox");
-    let held = [&old, &new, &lap, &off, &unpaired, &old_devbox, &"gone".to_string()]
-        .map(|s| s.to_string());
+    let held = [&*old, &*new, &*lap, &*off, &*unpaired, &*old_devbox, "gone"].map(String::from);
     let owner = super::store::Owner {
         person: sam.id,
         source: new.clone(),

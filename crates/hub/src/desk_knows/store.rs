@@ -321,10 +321,9 @@ impl MemoryKnows {
     /// `at`, then the latest received, then the first source.
     fn newest(&self, reader: &Reader) -> Vec<Item> {
         let kept = self.0.lock();
-        let newest = kept
-            .iter()
-            .filter(|((o, _, _), _)| reader.reads(o))
-            .fold(BTreeMap::new(), |mut newest, ((o, kind, reference), (i, received))| {
+        let newest = kept.iter().filter(|((o, _, _), _)| reader.reads(o)).fold(
+            BTreeMap::new(),
+            |mut newest, ((o, kind, reference), (i, received))| {
                 let rank = (i.at, *received, Reverse(o.source.as_str()));
                 newest
                     .entry((kind, reference))
@@ -335,7 +334,8 @@ impl MemoryKnows {
                     })
                     .or_insert((i, rank));
                 newest
-            });
+            },
+        );
         newest.into_values().map(|(i, _)| i.clone()).collect()
     }
 
@@ -1876,7 +1876,9 @@ pub(crate) mod tests {
         two.push(&new, &[fresh], now).await.unwrap();
         let day = now - chrono::Duration::days(1);
         let mut tie = item("account", "a2", "s1", day);
-        one.push(&old, std::slice::from_ref(&tie), now).await.unwrap();
+        one.push(&old, std::slice::from_ref(&tie), now)
+            .await
+            .unwrap();
         tie.body = serde_json::json!({ "text": "the first source's" });
         two.push(&new, &[tie], now).await.unwrap();
         let all = Read {
@@ -1885,7 +1887,11 @@ pub(crate) mod tests {
         };
         let read = one.read(&me, &all).await.unwrap();
         let refs: Vec<&str> = read.iter().map(|i| i.reference.as_str()).collect();
-        assert_eq!(refs, ["x1", "a2", "a1"], "one copy of each thing, newest first");
+        assert_eq!(
+            refs,
+            ["x1", "a2", "a1"],
+            "one copy of each thing, newest first"
+        );
         assert_eq!(read[0].body["text"], "the board as it is");
         assert_eq!(read[1].body["text"], "the first source's");
         let found = two.search(&me, "board", &all).await.unwrap();
@@ -1905,7 +1911,10 @@ pub(crate) mod tests {
         };
         assert_eq!(two.forget(&old, &account).await.unwrap(), 3);
         let read = one.read(&me, &all).await.unwrap();
-        let texts: Vec<_> = read.iter().filter_map(|i| i.body["text"].as_str()).collect();
+        let texts: Vec<_> = read
+            .iter()
+            .filter_map(|i| i.body["text"].as_str())
+            .collect();
         assert_eq!(texts, ["the board as it is", "the first source's"]);
         assert_eq!(one.sources(&me).await.unwrap(), ["a1b2"]);
     }
