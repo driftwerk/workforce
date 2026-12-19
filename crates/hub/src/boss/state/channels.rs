@@ -263,7 +263,12 @@ async fn shown_channel(
         pr: item.and_then(|i| i.pr.clone()),
         opened_at: c.created_at,
         archives_at: c.archives_at(item, ARCHIVE_AFTER),
-        slack: slack::permalink(&found.service, store, c).await?,
+        slack: slack::permalink(&found.service, store, c)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "reading a channel's Slack thread failed");
+                None
+            }),
         channel_state: child.state.as_str(),
         paused: c.pause.as_ref().map(|p| p.why.as_str()),
         running: tally.given > 0,
@@ -458,12 +463,17 @@ pub(super) async fn resume(
         Ok(found) => found,
         Err(refused) => return refused,
     };
-    match found
-        .bosses
-        .store
-        .resume(id, &[PauseWhy::Stop, PauseWhy::Failing])
-        .await
-    {
+    let lifting = match channel.pause.as_ref().map(|p| p.why) {
+        Some(PauseWhy::GlobalStop) => Ok(None),
+        _ => {
+            found
+                .bosses
+                .store
+                .resume(id, &[PauseWhy::Stop, PauseWhy::Failing])
+                .await
+        }
+    };
+    match lifting {
         Ok(lifted) => {
             if lifted.is_some() {
                 found.bosses.bus.kick(id).await;

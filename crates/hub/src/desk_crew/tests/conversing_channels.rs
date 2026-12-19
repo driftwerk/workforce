@@ -809,6 +809,19 @@ async fn desk_lists_opens_and_stops_only_the_callers_own_channels() {
             Some(PauseWhy::Channels),
             "channels off holds it still"
         );
+        store.resume(channel, &[PauseWhy::Channels]).await.unwrap();
+        let (status, _) = send("POST", format!("{list}/{id}/stop"), &ann_jwt, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let ann = store.conversation(channel).await.unwrap().unwrap().key;
+        let person = ann.person;
+        store.stop_person(&person, true).await.unwrap();
+        assert_eq!(resume(channel).await.1["resumed"], Value::Null);
+        store.stop_person(&person, false).await.unwrap();
+        assert_eq!(
+            paused().await,
+            Some(PauseWhy::Stop),
+            "its Stop stays beneath the person's stop of everything"
+        );
         let (status, read) = send(
             "POST",
             format!("{list}/{id}/move"),

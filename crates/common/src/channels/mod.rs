@@ -416,8 +416,7 @@ pub trait ChannelSurface: Send + Sync {
 
     /// The link that opens the message `message_id` in `channel` on its
     /// platform, when it has one and the surface knows it.
-    fn permalink(&self, channel: &str, message_id: &str) -> Option<String> {
-        let _ = (channel, message_id);
+    fn permalink(&self, _channel: &str, _message_id: &str) -> Option<String> {
         None
     }
 
