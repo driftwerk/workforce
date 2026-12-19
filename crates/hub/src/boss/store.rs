@@ -440,6 +440,9 @@ pub struct WorkItem {
     pub carries: i32,
     /// When it comes back to the boss next to carry on.
     pub carry_at: Option<DateTime<Utc>>,
+    /// When the boss last replied to the person where they asked it, once
+    /// it was on the list: the person's ask is answered only once it has.
+    pub replied_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub done_at: Option<DateTime<Utc>>,
@@ -834,6 +837,8 @@ pub trait BossStore: Send + Sync {
     /// Has the item come back to the boss no times yet, and owed at no
     /// time: should it stall again, it comes back afresh.
     async fn uncarry(&self, id: Uuid) -> Result<()>;
+    /// Has the boss replied to the person on the items `ids` at `at`.
+    async fn replied(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<()>;
     /// Up to `limit` items owed back to the boss by now, earliest first,
     /// of conversations not paused: one closed since is owed only to be let
     /// be.

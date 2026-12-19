@@ -6073,6 +6073,8 @@ pub(crate) async fn stream_admitted(
                                     session_id = %session.id,
                                     "Agent run interrupted by shutdown — session left marked for resume"
                                 );
+                                hearing.caught_up().await;
+                                records::keep_cut_notes(&sessions, &mut session);
                                 return Err(e);
                             }
                             tracing::info!("Agent run cancelled by user");

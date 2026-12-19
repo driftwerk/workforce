@@ -830,6 +830,73 @@ pub(super) async fn an_ask_is_closed_only_when_the_boss_says_it_is_done(store: A
     );
 }
 
+/// The 19 Dec shape: the boss closed the person's ask as answered though
+/// its answer never reached them. Only a reply that reached them where they
+/// asked, after they asked, lets it close.
+pub(super) async fn an_ask_closes_only_once_a_reply_reached_the_person(store: Arc<dyn BossStore>) {
+    let c = conversation(store.as_ref()).await;
+    let ask = asked(store.as_ref(), &c, "m1", "draw me the work by status").await;
+    let done = |ask: &WorkItem| json!({ "action": "done", "id": handle(ask.id) });
+    let (ok, said) = call(&store, &c, done(&ask)).await;
+    assert!(!ok && said == asks::UNREPLIED, "{said}");
+    assert!(store.item(ask.id).await.unwrap().unwrap().state.is_open());
+
+    asks::replied(store.as_ref(), &c, Some("p-1"))
+        .await
+        .unwrap();
+    let (ok, said) = call(&store, &c, done(&ask)).await;
+    assert!(!ok, "a reply in another thread isn't one to them: {said}");
+
+    asks::told_with(
+        store.as_ref(),
+        &c,
+        "Told the person.".into(),
+        false,
+        Some(crate::boss::person::DM),
+    )
+    .await;
+    let replied = store.item(ask.id).await.unwrap().unwrap();
+    assert!(
+        replied.replied_at.is_some(),
+        "a word of progress is a reply"
+    );
+    let (ok, said) = call(&store, &c, done(&ask)).await;
+    assert!(ok, "{said}");
+    assert_eq!(
+        store.item(ask.id).await.unwrap().unwrap().state,
+        ItemState::Done
+    );
+
+    let later = asked(store.as_ref(), &c, "m2", "and the epics?").await;
+    assert_eq!(
+        later.replied_at, None,
+        "a reply before they asked isn't one"
+    );
+    let (ok, _) = call(&store, &c, done(&later)).await;
+    assert!(!ok);
+    let (ok, said) = call(
+        &store,
+        &c,
+        json!({ "action": "drop", "id": handle(later.id), "why": "they took it back" }),
+    )
+    .await;
+    assert!(ok, "dropping one asks no reply: {said}");
+
+    let (ok, _) = call(
+        &store,
+        &c,
+        json!({ "action": "add", "kind": "ask", "title": "ask Sam for access" }),
+    )
+    .await;
+    assert!(ok);
+    let own = titled(store.as_ref(), &c, "ask Sam for access").await;
+    let (ok, said) = call(&store, &c, done(&own)).await;
+    assert!(
+        ok,
+        "an ask the boss made itself owes the person no reply: {said}"
+    );
+}
+
 /// The asks one sweep brings back, skipping nothing.
 async fn told_carried(store: &Arc<dyn BossStore>) -> Vec<(Uuid, i64)> {
     asks::tell_carried(store.as_ref(), 10, &HashSet::new())
@@ -865,10 +932,14 @@ pub(super) async fn the_turn_answering_for_an_unanswered_one_closes_its_asks(
         "a turn of its own answers only its own"
     );
 
-    let unanswered = BossTurn::opened(first, true);
+    let unanswered = BossTurn::opened(first);
     let (in_turn, of) = (Arc::clone(&store), c.clone());
     let said = crate::boss::hands::within_boss_turn(
-        Some(BossTurn::answering_for(again, &unanswered)),
+        Some(BossTurn::answering_for(
+            again,
+            &unanswered,
+            vec!["dm:m1".into()],
+        )),
         async move {
             asks::told_with(in_turn.as_ref(), &of, "Told the person.".into(), true, None).await
         },
@@ -1333,6 +1404,7 @@ mod memory {
         an_ask_left_open_comes_back_until_the_person_is_told,
         an_ask_is_closed_only_when_the_boss_says_it_is_done,
         the_turn_answering_for_an_unanswered_one_closes_its_asks,
+        an_ask_closes_only_once_a_reply_reached_the_person,
         a_full_imported_list_never_blocks_an_ask
     );
 }
@@ -1351,6 +1423,39 @@ mod postgres {
     use super::*;
     use crate::boss::store::postgres::PostgresBossStore;
 
+    /// A reply one replica keeps answers the ask on another: nothing of it
+    /// is held in a replica.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reply_kept_on_one_replica_answers_the_ask_on_another() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let reached = Arc::clone(&ran);
+        with_test_pool(PostgresBossStore::build_pool, |pool| async move {
+            let one: Arc<dyn BossStore> = Arc::new(
+                PostgresBossStore::with_pool(pool.clone())
+                    .await
+                    .expect("store"),
+            );
+            let other: Arc<dyn BossStore> =
+                Arc::new(PostgresBossStore::with_pool(pool).await.expect("store"));
+            let c = conversation(one.as_ref()).await;
+            let ask = asked(one.as_ref(), &c, "m1", "is the release out?").await;
+            let done = json!({ "action": "done", "id": handle(ask.id) });
+            assert!(!call(&other, &c, done.clone()).await.0);
+            asks::replied(one.as_ref(), &c, None).await.unwrap();
+            assert!(!asks::unreplied(
+                &other.item(ask.id).await.unwrap().unwrap()
+            ));
+            let (ok, said) = call(&other, &c, done).await;
+            assert!(ok, "{said}");
+            reached.store(true, Ordering::SeqCst);
+        })
+        .await;
+        assert!(
+            ran.load(Ordering::SeqCst) || std::env::var("WORKFORCE_SKIP_POSTGRES_TESTS").is_ok(),
+            "the Postgres test body ran"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn postgres_keeps_the_work_list() {
         let ran = Arc::new(AtomicBool::new(false));
@@ -1365,6 +1470,7 @@ mod postgres {
             an_ask_left_open_comes_back_until_the_person_is_told(Arc::clone(&store)).await;
             an_ask_is_closed_only_when_the_boss_says_it_is_done(Arc::clone(&store)).await;
             the_turn_answering_for_an_unanswered_one_closes_its_asks(Arc::clone(&store)).await;
+            an_ask_closes_only_once_a_reply_reached_the_person(Arc::clone(&store)).await;
             a_full_imported_list_never_blocks_an_ask(store).await;
             reached.store(true, Ordering::SeqCst);
         })

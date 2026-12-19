@@ -5,7 +5,8 @@
 //! most [`CARRIES_MAX`] times and further apart each time; past that it
 //! waits on the person, who is told the boss stalled on it. Only the boss
 //! closes an ask, never the hub on its behalf: with `crew.work`, by saying
-//! `done` as it tells the person, or by a reaction that is the whole answer.
+//! `done` as it tells the person, or by a reaction that is the whole answer;
+//! and only once it replied to them where they asked it ([`replied`]).
 
 use std::collections::HashSet;
 
@@ -99,22 +100,63 @@ fn the_boss_holds(item: &WorkItem) -> bool {
         && item.holder == Holder::Boss
 }
 
-/// Marks done, shown by `evidence`, the ask of the person's words whose
-/// notice in `c` is keyed `dedupe`, while the boss holds it.
+/// Marks replied to, and done, shown by `evidence`, while the boss holds
+/// it, the ask of the person's words whose notice in `c` is keyed `dedupe`:
+/// a reaction to them that is the whole answer.
 pub async fn answered(
     store: &dyn BossStore,
     c: &Conversation,
     dedupe: &str,
     evidence: &str,
 ) -> Result<()> {
+    let id = ask_id(c.id, dedupe);
+    let now = store.now().await?;
+    store.replied(&[id], now).await?;
     let open = store
-        .item(ask_id(c.id, dedupe))
+        .item(id)
         .await?
         .filter(|i| i.conversation == c.root() && the_boss_holds(i));
     if let Some(ask) = open {
-        close(store, ask, evidence, store.now().await?).await?;
+        close(store, ask, evidence, now).await?;
     }
     Ok(())
+}
+
+/// What the boss is told when it closes an ask it never replied to.
+pub const UNREPLIED: &str = "Not closed: you haven't replied to the person since they asked \
+     this, and only crew.tell_person reaches them: your other words are working notes. Send them \
+     your answer with crew.tell_person first (done: true closes it as you tell them).";
+
+/// Whether the person still waits on a reply to `ask`, one of theirs: it is
+/// on the list and not dropped, and nothing the boss said since reached them
+/// where they asked it.
+pub fn unreplied(ask: &WorkItem) -> bool {
+    is_ask(ask) && ask.state != ItemState::Dropped && ask.replied_at.is_none()
+}
+
+/// Has the boss replied to the person on each open ask of their words to
+/// `c` said where it named `place` ([`Via::said_in`]), or anywhere when it
+/// named none: a word of its reached them there now.
+pub async fn replied(store: &dyn BossStore, c: &Conversation, place: Option<&str>) -> Result<()> {
+    let now = store.now().await?;
+    let asks: Vec<Uuid> = store
+        .items(c.root(), true)
+        .await?
+        .iter()
+        .filter(|i| asked_of(c, i).is_some_and(|via| place.is_none_or(|p| via.said_in(p))))
+        .map(|i| i.id)
+        .collect();
+    store.replied(&asks, now).await
+}
+
+/// Where the person's words `item` is the ask of were said, when they were
+/// said to `c`.
+fn asked_of<'a>(c: &Conversation, item: &'a WorkItem) -> Option<Via<'a>> {
+    let dedupe = item.source.as_deref()?.strip_prefix(SOURCE)?;
+    match item.id == ask_id(c.id, dedupe) {
+        true => Via::of_dedupe(dedupe).map(|(via, _)| via),
+        false => None,
+    }
 }
 
 /// Saves `ask` done at `now`, shown by `evidence`.
@@ -200,8 +242,9 @@ async fn told(store: &dyn BossStore, c: &Conversation, place: Option<&str>) -> R
     Ok(closed)
 }
 
-/// `said`, what a post of the boss's to the person of `c` where it named
-/// `place` is answered with, and the asks it closed as answered ([`told`])
+/// `said`, what a post of the boss's to the person of `c` that reached
+/// them where it named `place` is answered with, once it is kept as its
+/// reply there ([`replied`]), and the asks it closed as answered ([`told`])
 /// when it said it is `done` with them: a post of progress closes none.
 pub async fn told_with(
     store: &dyn BossStore,
@@ -210,6 +253,9 @@ pub async fn told_with(
     done: bool,
     place: Option<&str>,
 ) -> String {
+    if let Err(e) = replied(store, c, place).await {
+        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's reply to the person wasn't kept on their asks");
+    }
     if !done {
         return said;
     }
@@ -249,8 +295,9 @@ fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
             "Not finished: the person asked this, and it is still open on your work list with \
              nothing it waits on. Carry it on to its end now: do it, or hand it to a session, and \
              mark it done with crew.work once it is; if it waits on something, update it to \
-             waiting with what it waits on, and a watch or a due time. If you answered it in full \
-             already, mark it done with crew.work and tell the person nothing more. Time {time} of \
+             waiting with what it waits on, and a watch or a due time. If you told the person the \
+             whole answer with crew.tell_person already, mark it done with crew.work and tell them \
+             nothing more. Time {time} of \
              {CARRIES_MAX} it comes back: after that the person is told you stalled on it.\n{}",
             fenced(
                 &std::iter::once(line(item))

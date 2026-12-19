@@ -108,7 +108,7 @@ async fn a_turn_its_runner_began_before_the_stop_never_goes_live_after_it() {
             .run(
                 &c,
                 "Deploy the export.",
-                &crate::boss::closing::BossTurn::opened(c.latest_turn(), false),
+                &crate::boss::closing::BossTurn::opened(c.latest_turn()),
                 work,
             )
             .await;

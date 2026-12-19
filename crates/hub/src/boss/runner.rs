@@ -24,7 +24,7 @@ use super::inbox::{given_as, next_batch, round, ROUND_NOTICES};
 use workforce_common::work_use::Work;
 
 use super::channels::Event;
-use super::closing::{BossTurn, Closing, Reply};
+use super::closing::{BossTurn, Closing};
 use super::deliver::{self, Carded, Word};
 use super::limit::{Round, PAUSES};
 use super::store::{BossStore, Conversation, Notice, PauseWhy};
@@ -89,9 +89,6 @@ pub(crate) trait Hands: Send + Sync {
     /// Tells `c`'s person `word`, the hub's own, as their update settings
     /// let it: in the thread of its DM it names, or the DM.
     async fn say(&self, c: &Conversation, word: Word);
-    /// Tells `c`'s person `reply`, a turn's closing words kept in its DM as
-    /// its answer to them, wherever they hear the boss.
-    async fn told(&self, c: &Conversation, reply: &Reply);
     /// `c`'s boss's update settings, as its config gives them, and its
     /// person's timezone, while it runs `c` as one conversation here: the
     /// person's own, laid over them, are [`super::updates::settings`].
@@ -133,15 +130,10 @@ pub(crate) trait Hands: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Ended {
     /// Answered: what it was given is done but the follow-ups it never
-    /// took, by their external ids; how it closed toward the person, and its
-    /// closing words as its DM keeps them.
+    /// took, by their external ids; and how it closed toward the person.
     Kept {
         took: HashSet<String>,
         closing: Closing,
-        reply: Option<Reply>,
-        /// What it said between its calls that answers the person, kept as
-        /// its told answers.
-        answers: Vec<Reply>,
     },
     /// The person stopped it: the conversation pauses, its notices wait.
     Stopped,
@@ -519,15 +511,8 @@ impl Runner {
         let turn = BossTurn::new(turn, &batch);
         let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
         match &ended {
-            Ended::Kept {
-                closing,
-                reply,
-                answers,
-                ..
-            } => {
-                let stopped = self
-                    .closed(c, &turn, *closing, reply.as_ref(), answers, gives, work)
-                    .await?;
+            Ended::Kept { closing, .. } => {
+                let stopped = self.closed(c, &turn, closing, gives, work).await?;
                 let after = self.hands.context(c).await?;
                 self.hands.keep_context(c, &after).await?;
                 store.set_reseed(c.id, after != mark).await?;
@@ -594,53 +579,44 @@ impl Runner {
         Ok(ended)
     }
 
-    /// Sees that a kept turn of `c` that heard the person answered them, as
-    /// it `closing` closed: its closing words are told them; a turn closed
-    /// without a word to them is given one more, to tell them; and when
-    /// that one doesn't either, they are told plainly it didn't finish.
-    /// Whether the person stopped that one.
+    /// Sees that a kept turn of `c` that heard the person replied to them,
+    /// as it `closing` closed: a turn that left their words without a reply
+    /// is given one more, to tell them; and when that one doesn't either,
+    /// they are told plainly it didn't finish. Whether the person stopped
+    /// that one.
     async fn closed(
         &self,
         c: &Conversation,
         turn: &BossTurn,
-        closing: Closing,
-        reply: Option<&Reply>,
-        answers: &[Reply],
+        closing: &Closing,
         gives: &tokio::sync::Mutex<Gives>,
         work: Work,
     ) -> Result<bool> {
-        if closing != Closing::Unsaid {
-            self.answered(c, closing, reply, answers).await;
+        let Closing::Unanswered(owed) = closing else {
             return Ok(false);
-        }
+        };
         let store = self.bosses.store.as_ref();
         let again = BossTurn::answering_for(
             super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?),
             turn,
+            owed.clone(),
         );
         let answering = format!("{}:answering", again.id());
         store.regive(c.id, turn.id(), &answering).await?;
         let ended = self
-            .ran(c, &super::closing::unanswered(), &again, gives, work)
+            .ran(c, &super::closing::unanswered(c, owed), &again, gives, work)
             .await;
         store.settle(c.id, &answering).await?;
-        let ended = ended?;
-        match ended {
+        match ended? {
             Ended::Kept {
-                closing: Closing::Unsaid,
+                closing: Closing::Unanswered(_),
                 ..
             } => self.unfinished(c, &again).await,
-            Ended::Kept {
-                closing,
-                reply,
-                answers,
-                ..
-            } => self.answered(c, closing, reply.as_ref(), &answers).await,
+            Ended::Kept { .. } | Ended::Cut | Ended::Unrun => {}
             Ended::Stopped => {
                 store.pause(c.id, PauseWhy::Stop, None).await?;
                 return Ok(true);
             }
-            Ended::Cut | Ended::Unrun => {}
             Ended::Failed(error) => {
                 self.unfinished(c, &again).await;
                 if !matches!(self.hands.before_round(c).await, Ok(Round::Held)) {
@@ -649,28 +625,6 @@ impl Runner {
             }
         }
         Ok(false)
-    }
-
-    /// Tells `c`'s person what a turn said between its calls that answers
-    /// them, `answers`, and its closing words, `reply`, when it closed on
-    /// `closing` with them as its answer to them.
-    async fn answered(
-        &self,
-        c: &Conversation,
-        closing: Closing,
-        reply: Option<&Reply>,
-        answers: &[Reply],
-    ) {
-        for answer in answers {
-            self.hands.told(c, answer).await;
-        }
-        match (closing, reply) {
-            (Closing::Told, Some(reply)) => self.hands.told(c, reply).await,
-            (Closing::Told, None) => {
-                tracing::warn!(conversation = %c.id, "a boss turn's answer to the person wasn't found in its DM");
-            }
-            (Closing::Note | Closing::Unsaid, _) => {}
-        }
     }
 
     /// Tells `c`'s person plainly, where `turn` answers them, that it left

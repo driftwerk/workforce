@@ -488,7 +488,7 @@ pub(crate) fn settle_served(
         && result.tool_invocations.is_empty();
     if !nothing_to_read {
         add_redacted_assistant_message(session, &result.response, desk);
-        crate::boss::closing::keep(session, result);
+        crate::boss::closing::weigh(session, result);
     }
     if desk.is_some() || session.is_boss_conversation() {
         carry_turn(session, &result.tool_invocations);
@@ -706,6 +706,34 @@ pub(crate) fn keep_failed_turn(
     };
     if let Err(e) = sessions.append_to_archive(&session.id, &failure) {
         tracing::warn!(error = %e, "Failed to archive a turn's failure");
+    }
+}
+
+/// Keeps in `session` what the boss turn in scope said between its calls
+/// before the hub's shutdown cut it off, as its working notes: the turn
+/// given its notices again, on any replica, reads them there.
+pub(crate) fn keep_cut_notes(
+    sessions: &Arc<dyn workforce_common::session::SessionStore>,
+    session: &mut Session,
+) {
+    let notes = crate::boss::hands::boss_turn().map_or_else(Vec::new, |turn| turn.cut_notes());
+    if notes.is_empty() {
+        return;
+    }
+    let from = session.messages.len();
+    session.total_tokens += notes.iter().map(|m| u64::from(m.tokens)).sum::<u64>();
+    session.messages.extend(notes);
+    let kept = match crate::serve::save_refreshing_archiving(sessions, session, from..) {
+        Ok(kept) => kept,
+        Err(e) => {
+            tracing::warn!(session_id = %session.id, error = %e, "a cut boss turn's working notes weren't kept");
+            return;
+        }
+    };
+    for note in &kept {
+        if let Err(e) = sessions.append_to_archive(&session.id, note) {
+            tracing::warn!(session_id = %session.id, error = %e, "a cut boss turn's working note wasn't archived");
+        }
     }
 }
 

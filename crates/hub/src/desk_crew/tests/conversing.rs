@@ -877,7 +877,7 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
         };
         let mut frames = crew.broadcast_tx().subscribe();
         let round = format!("{} Tell them it's done.", crate::desk_surface::CHECK_IN);
-        let turn = crate::boss::closing::BossTurn::opened(c.latest_turn(), false);
+        let turn = crate::boss::closing::BossTurn::opened(c.latest_turn());
         let ended = hands.run(&c, &round, &turn, work).await;
 
         assert!(matches!(ended, Ended::Kept { .. }), "{ended:?}");
@@ -930,11 +930,46 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
     .await;
 }
 
-/// A turn given the person's words that closes without telling them keeps
-/// its closing words as its answer, told, never as a working note beside
-/// it, and ends naming them.
+/// The person's words, keyed `dedupe`, recorded for `c`, given to its
+/// latest turn and on its work list as an ask.
+async fn heard(
+    store: &Arc<dyn BossStore>,
+    c: &crate::boss::store::Conversation,
+    dedupe: &str,
+    words: &str,
+) -> Vec<crate::boss::store::Notice> {
+    let seq = store
+        .record(&NewNotice {
+            conversation: c.id,
+            kind: NoticeKind::Person,
+            source: "desk".into(),
+            about: None,
+            dedupe: dedupe.into(),
+            text: words.into(),
+            at: Utc::now(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    store.give(c.id, &[seq], &c.latest_turn()).await.unwrap();
+    let given: Vec<_> = store
+        .person_words(c.id, Utc::now() - chrono::Duration::hours(1))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.seq == seq)
+        .collect();
+    crate::boss::work::asks::track(store.as_ref(), c, &given)
+        .await
+        .unwrap();
+    given
+}
+
+/// A turn given the person's words that answers them only in its own
+/// words leaves them unanswered: its closing words are a working note,
+/// never told, and its turn ends naming that row.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_turn_that_heard_the_person_keeps_its_closing_words_as_its_answer() {
+async fn a_turn_that_answered_the_person_only_in_its_words_left_them_unanswered() {
     use crate::boss::closing::{BossTurn, Closing};
     use crate::boss::runner::{Ended, Hands as _};
     with_stores(|pool, store| async move {
@@ -961,6 +996,7 @@ async fn a_turn_that_heard_the_person_keeps_its_closing_words_as_its_answer() {
             .await
             .unwrap()
             .expect("made when readied");
+        let given = heard(&store, &c, "dm:m1", "Categorise the todo tickets.").await;
         answers_once(
             &llm,
             "Categorise the todo tickets.",
@@ -977,28 +1013,25 @@ async fn a_turn_that_heard_the_person_keeps_its_closing_words_as_its_answer() {
             "{} the person wrote to you:\nCategorise the todo tickets.",
             crate::desk_surface::CHECK_IN
         );
-        let turn = BossTurn::opened(c.latest_turn(), true);
+        let turn = BossTurn::new(c.latest_turn(), &given);
         let ended = hands.run(&c, &round, &turn, work).await;
 
-        let Ended::Kept {
-            closing: Closing::Told,
-            reply: Some(reply),
-            ..
-        } = ended
-        else {
+        let Ended::Kept { closing, .. } = ended else {
             panic!("{ended:?}");
         };
-        assert_eq!(reply.text, "Grouped by theme: 3 billing, 2 auth.");
+        assert_eq!(closing, Closing::Unanswered(vec!["dm:m1".into()]));
         let sid = c.id.to_string();
         let messages = overseer.sessions.get(&sid).unwrap().unwrap().messages;
         let kept: Vec<_> = messages
             .iter()
-            .filter(|m| m.content == reply.text)
+            .filter(|m| m.content == "Grouped by theme: 3 billing, 2 auth.")
             .collect();
-        assert_eq!(kept.len(), 1, "one row, never a note beside it");
-        assert_eq!(kept[0].id, reply.id);
+        assert_eq!(kept.len(), 1, "one row");
         let mark = kept[0].desk.clone().expect("marked");
-        assert!(mark.told && !mark.note, "{mark:?}");
+        assert!(
+            mark.note && !mark.told,
+            "a working note, never told: {mark:?}"
+        );
         assert_eq!(mark.turn, Some(c.latest_turn()));
         let end = std::iter::from_fn(|| frames.try_recv().ok())
             .filter(|f| f.session_id == sid)
@@ -1006,7 +1039,107 @@ async fn a_turn_that_heard_the_person_keeps_its_closing_words_as_its_answer() {
             .expect("its frames");
         assert_eq!(
             (end.msg_type.as_str(), end.id.as_deref()),
-            ("turn_end", Some(reply.id.as_str()))
+            ("turn_end", Some(kept[0].id.as_str()))
+        );
+    })
+    .await;
+}
+
+/// The 19 Dec shape: the person asks for a diagram and the turn goes on
+/// after it has it. Its tell reaches them the moment it is called, before
+/// its turn ends, and is kept as its reply to their ask; what it closes on
+/// is a working note.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
+    use crate::boss::closing::{BossTurn, Closing};
+    use crate::boss::runner::{Ended, Hands as _};
+    const DIAGRAM: &str =
+        "The build, by status:\n\n```mermaid\nflowchart LR\n  A[Done] --> B[In progress]\n```";
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, _d, llm) = overseeing_conversing(
+            dir.path(),
+            pool,
+            &conversing("act", "nudge = true"),
+            Arc::clone(&store),
+        )
+        .await;
+        let dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        overseer.sessions.save(&dm).unwrap();
+        let hands = crate::boss::hands::HubHands::new(
+            &crew,
+            crate::boss::Bosses::local(Arc::clone(&store)),
+        );
+        hands.ready().await;
+        let c = store
+            .find(&BossKey::main("desk", PERSON))
+            .await
+            .unwrap()
+            .expect("made when readied");
+        let given = heard(&store, &c, "dm:m1", "Draw me the work by status.").await;
+        calls_tool_once(
+            &llm,
+            "Draw me the work by status.",
+            "crew_tell_person",
+            json!({ "text": DIAGRAM }),
+        )
+        .await;
+        answers_once(
+            &llm,
+            "Told the person.",
+            true,
+            json!({ "role": "assistant", "content": "Working note: PR #12 merged; its ticket is Done." }),
+            "stop",
+        )
+        .await;
+        let crate::boss::limit::Round::Run(work) = hands.before_round(&c).await.unwrap() else {
+            panic!("nothing holds it");
+        };
+        let mut frames = crew.broadcast_tx().subscribe();
+        let round = format!(
+            "{} the person wrote to you:\nDraw me the work by status.",
+            crate::desk_surface::CHECK_IN
+        );
+        let turn = BossTurn::new(c.latest_turn(), &given);
+        let ended = hands.run(&c, &round, &turn, work).await;
+
+        let Ended::Kept { closing, .. } = ended else {
+            panic!("{ended:?}");
+        };
+        assert_eq!(closing, Closing::Answered);
+        let ask = store
+            .item(crate::boss::work::asks::ask_id(c.id, "dm:m1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ask.replied_at.is_some(), "kept as its reply to their ask");
+        let sid = c.id.to_string();
+        let messages = overseer.sessions.get(&sid).unwrap().unwrap().messages;
+        let told = messages
+            .iter()
+            .find(|m| m.content == DIAGRAM)
+            .expect("told in its DM");
+        assert!(told.desk.as_ref().is_some_and(|mark| mark.told));
+        let closing_note = messages.last().and_then(|m| m.desk.clone()).unwrap();
+        assert!(closing_note.note && !closing_note.told, "{closing_note:?}");
+        let shown: Vec<_> = std::iter::from_fn(|| frames.try_recv().ok())
+            .filter(|f| f.session_id == sid)
+            .collect();
+        let delivered = shown
+            .iter()
+            .position(|f| f.id.as_deref() == Some(told.id.as_str()))
+            .expect("announced");
+        let ended_at = shown
+            .iter()
+            .position(|f| f.msg_type == "turn_end")
+            .expect("its turn ended");
+        assert!(
+            delivered < ended_at,
+            "told the moment it was called, before its turn ended: {:?}",
+            shown.iter().map(|f| f.msg_type.as_str()).collect::<Vec<_>>()
         );
     })
     .await;
