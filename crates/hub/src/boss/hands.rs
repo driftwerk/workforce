@@ -411,6 +411,17 @@ impl Hands for HubHands {
         let Some(roundup) = &update.roundup else {
             return Ok(());
         };
+        if let Err(e) = super::channels::roundup_lines(
+            self.bosses.store.as_ref(),
+            service.sessions.as_ref(),
+            c,
+            row,
+            roundup,
+        )
+        .await
+        {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's roundup lines weren't kept in its channels");
+        }
         let blocks = super::slack::Post::Roundup {
             headline: &update.headline,
             roundup,

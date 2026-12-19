@@ -901,8 +901,8 @@ pub trait BossStore: Send + Sync {
     /// The conversation's held rows no roundup took and none settled,
     /// oldest first.
     async fn held(&self, conversation: Uuid) -> Result<Vec<Held>>;
-    /// Settles the conversation's open held rows `about`: their card was
-    /// answered. How many.
+    /// Settles the open held rows `about` of the conversation's family, held
+    /// by its main: their card was answered. How many.
     async fn settle_held(&self, conversation: Uuid, about: &str) -> Result<u64>;
 
     /// Makes the conversation's roundup `slot`, due at `due_at`, unless it
@@ -924,8 +924,8 @@ pub trait BossStore: Send + Sync {
     /// [`NoticeKind::ACTIVITY`] recorded since their last roundup was due:
     /// a child's roundup is its main's.
     async fn owing_roundups(&self) -> Result<Vec<Conversation>>;
-    /// The conversation's notices of [`NoticeKind::ACTIVITY`] recorded after
-    /// `since` and by `until`, oldest first.
+    /// The notices of [`NoticeKind::ACTIVITY`] of the conversation and its
+    /// children recorded after `since` and by `until`, oldest first.
     async fn activity(
         &self,
         conversation: Uuid,

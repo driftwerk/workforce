@@ -1558,6 +1558,9 @@ impl CrewHub {
         if let Some(said) = self.go_on_answer(&closed, answer).await {
             return said.map_err(ItemRefused::Cant);
         }
+        if let Some(said) = self.move_answer(&closed, answer).await {
+            return said.map_err(ItemRefused::Cant);
+        }
         if let Some(said) = self.runaway_answer(&closed, answer) {
             return Ok(said);
         }
@@ -2517,10 +2520,11 @@ fn answer_message(item: &OpenItem, answer: &str) -> String {
 
 /// Whether an item keyed `key` is the person's alone to settle, never its
 /// boss's: a runaway stop, a plan-limit pause, a plan's ending, or a
-/// conversation boss's go-on card.
+/// conversation boss's go-on or move card.
 pub(super) fn persons_own(key: &str) -> bool {
     super::runaway::asks_of(key)
         || crate::boss::limit::card_of(key).is_some()
+        || crate::boss::channels::move_card_of(key).is_some()
         || workforce_desk::plan::limit_plan(key).is_some()
         || workforce_desk::plan::ending_of(key).is_some()
 }
@@ -2534,6 +2538,7 @@ pub(crate) fn goes_to_boss(item: &OpenItem, answer: &str) -> bool {
         && !super::plan_limit::answers(item, answer)
         && !super::runaway::answers(item, answer)
         && crate::boss::limit::go_on_of(&item.dedupe_key, &item.options, answer).is_none()
+        && crate::boss::channels::move_card_of(&item.dedupe_key).is_none()
         && super::plan::ending_answered(item, answer).is_none()
 }
 

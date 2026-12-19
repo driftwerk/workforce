@@ -11,10 +11,13 @@ use eyre::Result;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_agent::tools::{Reach, Tool, ToolResult};
+use workforce_common::oversight::Moves;
 use workforce_common::session::SessionStore;
 use workforce_core::text_enum;
+use workforce_desk::open_item::{NewItem, OpenKind};
+use workforce_desk::open_item_store::Opened;
 
-use super::{about, listed, named, open, room, said, tell_main, Event, FULL};
+use super::{about, listed, named, open, room, said, tell_main, Event, FULL, KEEP, MOVE};
 use crate::boss::store::{BossStore, ChannelState, Conversation, NewNotice, NoticeKind};
 use crate::boss::{work, BossKey, Bosses};
 use crate::conversation_seed::SeedScope;
@@ -22,7 +25,7 @@ use crate::desk_crew::CrewHub;
 
 pub const NAME: &str = "crew.channel";
 
-const DESCRIPTION: &str = "Your channels: conversations of your own beside your main one with the person, each a channel for one piece of work or a thread of your DM, every one running at the same time as you. From main: list them (all: the archived too), open one for a piece of work at the top of your work list (item), hand an item to a channel (item, channel) or take it back into main (item), tell a channel something it should act on (channel, text), read what was said there lately (channel, since), close one whose work is closed (channel), or make a thread the channel for a piece of work (channel, item). From a channel: tell main what spans other work (text), or read main (since); a thread reads main but tells it nothing. A channel is named by the channel id the Channels block gives, an item by its handle or id.";
+const DESCRIPTION: &str = "Your channels: conversations of your own beside your main one with the person, each a channel for one piece of work or a thread of your DM, every one running at the same time as you. From main: list them (all: the archived too), open one for a piece of work at the top of your work list (item), hand an item to a channel (item, channel) or take it back into main (item), tell a channel something it should act on (channel, text), read what was said there lately (channel, since), close one whose work is closed (channel), make a thread the channel for a piece of work (channel, item), or move the person's words in main that are about one channel's work there with your answer to them (message: their message's id, channel), as their settings say: offered on a card, moved, or kept in main. From a channel: tell main what spans other work (text), or read main (since); a thread reads main but tells it nothing. A channel is named by the channel id the Channels block gives, an item by its handle or id.";
 
 text_enum!(Act {
     List => "list",
@@ -33,6 +36,7 @@ text_enum!(Act {
     Read => "read",
     Close => "close",
     Promote => "promote",
+    Move => "move",
 });
 
 const NOT_RUNNING: &str = "Not done: Desk is not running.";
@@ -44,9 +48,11 @@ pub struct ChannelTool {
     agent: String,
 }
 
-/// What a call reaches: the family's store and bus, and the boss's sessions.
+/// What a call reaches: the crew, the family's store and bus, and the
+/// boss's service and sessions.
 struct Reached<'a> {
-    crew: &'a CrewHub,
+    crew: &'a Arc<CrewHub>,
+    service: &'a Arc<crate::serve::AgentService>,
     bosses: &'a Bosses,
     sessions: &'a dyn SessionStore,
     c: Conversation,
@@ -74,7 +80,7 @@ impl ChannelTool {
 
     async fn run(&self, input: &Value) -> Result<String, String> {
         let act = Act::parse(text(input, "action").unwrap_or_default()).map_err(|_| {
-            "action is list, open, hand, take, tell, read, close or promote.".to_string()
+            "action is list, open, hand, take, tell, read, close, promote or move.".to_string()
         })?;
         let crew = self.crew.upgrade().ok_or(NOT_RUNNING)?;
         let bosses = crew.bosses().ok_or(NOT_RUNNING)?;
@@ -97,6 +103,7 @@ impl ChannelTool {
         };
         let r = Reached {
             crew: &crew,
+            service: &service,
             bosses,
             sessions: service.sessions.as_ref(),
             c,
@@ -121,6 +128,7 @@ impl ChannelTool {
             }
             (Act::Close, false) => closed(&r, input).await,
             (Act::Promote, false) => promoted(&r, input).await,
+            (Act::Move, false) => moved(&r, input).await,
         }
     }
 }
@@ -312,6 +320,85 @@ async fn promoted(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     ))
 }
 
+/// The person's words in main `input` names, moved to the channel it names
+/// as their settings say: offered on a card under them, moved, or kept.
+async fn moved(r: &Reached<'_>, input: &Value) -> Result<String, String> {
+    let channel = channel(r, input).await?;
+    let message = text(input, "message").ok_or("Say which of their messages: its id.")?;
+    let store = r.bosses.store.as_ref();
+    let name = named(store, &channel).await.map_err(unread)?;
+    let base = r
+        .crew
+        .overseer_named(&r.main.key.agent)
+        .map(|(_, o)| o.updates.cadence)
+        .unwrap_or_default();
+    let cadence = crate::boss::updates::of(store, &r.main, base).await;
+    match cadence.moves {
+        Moves::Never => Err(format!(
+            "Not moved: the person keeps their words in main; answer them here, and tell {name} what it needs with crew.channel tell."
+        )),
+        Moves::Auto => {
+            crate::boss::channels::moved(r.bosses, r.sessions, &channel, message)
+                .await
+                .map_err(unkept)?;
+            Ok(format!("Moved their words and your answer to {name}: say so in one line."))
+        }
+        Moves::Propose => offered(r, &channel, &name, message).await,
+    }
+}
+
+/// The card under the person's words `message` offering to move them to
+/// `channel`, named `name`: put once, nothing waiting on its answer.
+async fn offered(
+    r: &Reached<'_>,
+    channel: &Conversation,
+    name: &str,
+    message: &str,
+) -> Result<String, String> {
+    let dm = r
+        .sessions
+        .get(&r.main.id.to_string())
+        .map_err(unread)?
+        .ok_or_else(|| "Your DM with the person is gone.".to_string())?;
+    if !dm
+        .messages
+        .iter()
+        .any(|m| m.id == message && m.role == workforce_common::session::MessageRole::User)
+    {
+        return Err(format!(
+            "No message {message} of the person's is in your DM."
+        ));
+    }
+    let agent = r.service.agent_id.as_str();
+    let mut new = NewItem::ask(
+        agent,
+        OpenKind::Ask,
+        None,
+        &format!("This is about {name}."),
+    );
+    new.dedupe_key = crate::boss::channels::move_card_key(channel.id, message);
+    new.options = vec![MOVE.to_string(), KEEP.to_string()];
+    new.cant_decide = Some("Only you say where your words go.".into());
+    match r
+        .crew
+        .desk()
+        .store()
+        .item_open(&new)
+        .await
+        .map_err(unkept)?
+    {
+        Opened::New(i) => {
+            r.crew.post_item(agent, &i, i.headline(), Vec::new()).await;
+            Ok(format!(
+                "Offered to move it to {name}: nothing waits on their answer, so answer them here meanwhile."
+            ))
+        }
+        _ => Ok(format!(
+            "Offered already: it moves to {name} when they say so."
+        )),
+    }
+}
+
 /// The item of the family's list `input` names.
 async fn item(r: &Reached<'_>, input: &Value) -> Result<crate::boss::store::WorkItem, String> {
     let said = text(input, "item").ok_or("Say which item: its handle or id.")?;
@@ -389,9 +476,10 @@ impl Tool for ChannelTool {
         json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["list", "open", "hand", "take", "tell", "read", "close", "promote"] },
+                "action": { "type": "string", "enum": ["list", "open", "hand", "take", "tell", "read", "close", "promote", "move"] },
                 "item": { "type": "string", "description": "open, hand, take, promote: the item, by its handle or id" },
-                "channel": { "type": "string", "description": "hand, tell, read, close, promote: the channel, by its channel id" },
+                "channel": { "type": "string", "description": "hand, tell, read, close, promote, move: the channel, by its channel id" },
+                "message": { "type": "string", "description": "move: the id of the person's message in your DM" },
                 "text": { "type": "string", "description": "tell: what to tell" },
                 "since": { "type": "string", "description": "read: only what was said after this time (RFC 3339)" },
                 "all": { "type": "boolean", "description": "list: the archived channels too" }

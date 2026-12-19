@@ -181,3 +181,78 @@ fn a_notice_row_is_weighed_by_its_kind_and_a_watch_by_how_it_ended() {
         "the line saying once it follows their settings is seen"
     );
 }
+
+#[test]
+fn a_channels_notice_in_main_points_to_that_channel_weighed_by_what_it_tells() {
+    let (c, channel) = (Uuid::new_v4(), Uuid::new_v4());
+    let channel_notice = |kind, about: Option<String>, dedupe: &str| {
+        let mut n = notice(c, 1, kind, "x");
+        n.notice.about = about;
+        n.notice.dedupe = dedupe.into();
+        n
+    };
+    let about = Some(crate::boss::channels::about(channel));
+    let opened = channel_notice(
+        NoticeKind::Channel,
+        about.clone(),
+        &format!("channel:{channel}:opened:"),
+    );
+    let desk = row(c, &opened).desk.unwrap();
+    assert_eq!(
+        desk.pointer,
+        Some(DeskPointer {
+            conversation: channel.to_string(),
+            updates: 1
+        })
+    );
+    assert_eq!(desk.weight, Some(Weight::Routine), "its opening is routine");
+    let failing = channel_notice(
+        NoticeKind::Channel,
+        about.clone(),
+        &format!("channel:{channel}:failing:t1"),
+    );
+    assert_eq!(
+        row(c, &failing).desk.unwrap().weight,
+        Some(Weight::Important)
+    );
+    assert_eq!(
+        row(c, &channel_notice(NoticeKind::TurnEnd, about.clone(), "t"))
+            .desk
+            .unwrap()
+            .pointer,
+        None
+    );
+    assert_eq!(
+        row(
+            c,
+            &channel_notice(
+                NoticeKind::Channel,
+                Some("item:x".into()),
+                "channels-full:x"
+            )
+        )
+        .desk
+        .unwrap()
+        .pointer,
+        None,
+        "what a full family keeps in main points nowhere"
+    );
+
+    let sessions = InMemorySessionStore::new();
+    let dm = sessions
+        .get_or_create(DESK_CHANNEL, "kingsley", "desk")
+        .unwrap();
+    let main: Uuid = dm.id.parse().unwrap();
+    let asked = channel_notice(
+        NoticeKind::Channel,
+        about,
+        &format!("channel:{channel}:needs:a"),
+    );
+    show(&sessions, main, &[opened, asked]).unwrap();
+    let shown = sessions.get(&dm.id).unwrap().unwrap().messages;
+    assert_eq!(
+        shown.len(),
+        1,
+        "what it asked has its own line in main, never its notice's row"
+    );
+}

@@ -80,20 +80,11 @@ pub(crate) fn ask_key(item: Uuid) -> String {
 /// What an ask's charge is keyed by, before its Desk item.
 const ASK: &str = "ask:";
 
-/// Keeps that `c` asked the person `question`, the Desk item `item`, when
-/// it is a child, and tells main when it is a channel: an answer to one of
-/// main's needs nothing kept.
-pub(crate) async fn asked(
-    bosses: &Bosses,
-    c: &Conversation,
-    item: Uuid,
-    question: &str,
-) -> Result<()> {
+/// Keeps that `c` asked the person the Desk item `item`, when it is a
+/// child: an answer to one of main's needs nothing kept.
+pub(crate) async fn asked(store: &dyn BossStore, c: &Conversation, item: Uuid) -> Result<()> {
     if c.child.is_some() {
-        bosses.store.charge(&ask_key(item), c.id, c.root()).await?;
-        if let Err(e) = tell_main(bosses, c, Event::Needs, &item.to_string(), question).await {
-            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "main wasn't told what its channel asked the person");
-        }
+        store.charge(&ask_key(item), c.id, c.root()).await?;
     }
     Ok(())
 }
@@ -374,14 +365,18 @@ pub(crate) fn unwoken() -> String {
     format!("channel:%:{}:%", Event::Opened.as_str())
 }
 
-/// How much a `channel` notice known by `dedupe` matters in main's DM: as
-/// the event it tells of does; important when it tells of none.
-pub(crate) fn weight(dedupe: &str) -> Weight {
+/// The event a `channel` notice known by `dedupe` tells of, if one.
+pub(crate) fn event_of(dedupe: &str) -> Option<Event> {
     dedupe
         .strip_prefix("channel:")
         .and_then(|rest| rest.split(':').nth(1))
         .and_then(|event| Event::parse(event).ok())
-        .map_or(Weight::Important, Event::weight)
+}
+
+/// How much a `channel` notice known by `dedupe` matters in main's DM: as
+/// the event it tells of does; important when it tells of none.
+pub(crate) fn weight(dedupe: &str) -> Weight {
+    event_of(dedupe).map_or(Weight::Important, Event::weight)
 }
 
 /// Tells `child`'s main `event`, once for `key`, with what of `text` it
@@ -624,8 +619,15 @@ pub(crate) async fn session_held(
 
 /// What a notice about the child `child` is about.
 pub(crate) fn about(child: Uuid) -> String {
-    format!("conversation:{child}")
+    format!("{ABOUT}{child}")
 }
+
+/// The channel a notice's `about` names, as [`about`] wrote it.
+pub(crate) fn about_channel(about: &str) -> Option<&str> {
+    about.strip_prefix(ABOUT)
+}
+
+const ABOUT: &str = "conversation:";
 
 /// The row of main's DM the channel `child` hangs on, its id `anchor`.
 fn anchor_row(anchor: &str, child: &Conversation, title: &str) -> SessionMessage {
@@ -709,8 +711,12 @@ fn told(title: Option<&str>) -> String {
     format!("You are {place}; your main conversation and the person's other channels go on at the same time. What spans other work belongs to main: tell it with crew.channel tell.")
 }
 
+mod moving;
+mod pointer;
 #[cfg(test)]
 mod tests;
 mod tool;
 
+pub(crate) use moving::{card_key as move_card_key, card_of as move_card_of, moved, KEEP, MOVE};
+pub(crate) use pointer::{point, pointed, roundup_lines, Said};
 pub(crate) use tool::{ChannelTool, NAME};

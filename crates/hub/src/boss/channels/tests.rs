@@ -120,7 +120,7 @@ async fn a_channel_opens_once_beside_main_with_its_work_its_sessions_and_a_brief
 
     let (ask, answered) = (Uuid::new_v4(), Uuid::new_v4());
     for item in [ask, answered] {
-        asked(&bosses, &channel, item, "Ship it?").await.unwrap();
+        asked(bosses.store.as_ref(), &channel, item).await.unwrap();
     }
     let open = format!("item:{ask}");
     let block = index(store, &main, |about| {
@@ -400,13 +400,13 @@ async fn what_a_child_acts_on_or_asked_is_told_to_it_and_the_rest_to_main() {
     assert_eq!(acting(vec!["card:1".into()]).await, main.id);
 
     let ask = Uuid::new_v4();
-    asked(&bosses, &main, ask, "Ship it?").await.unwrap();
+    asked(store, &main, ask).await.unwrap();
     assert_eq!(
         acting(vec![ask_key(ask)]).await,
         main.id,
         "main's own asks are main's"
     );
-    asked(&bosses, &thread, ask, "Ship it?").await.unwrap();
+    asked(store, &thread, ask).await.unwrap();
     assert_eq!(
         acting(vec![ask_key(ask), format!("session:{session}")]).await,
         thread.id,
@@ -539,7 +539,7 @@ async fn a_thread_never_tells_or_wakes_main() {
     let mut kicks = bosses.bus.kicks().await.unwrap();
 
     let ask = Uuid::new_v4();
-    asked(&bosses, &thread, ask, "Ship it?").await.unwrap();
+    asked(bosses.store.as_ref(), &thread, ask).await.unwrap();
     for event in [Event::Told, Event::Failing] {
         tell_main(&bosses, &thread, event, "t", "It broke.")
             .await
@@ -664,4 +664,276 @@ async fn a_full_family_keeps_new_work_in_main_and_says_so_once() {
         .collect();
     assert_eq!(told.len(), 1, "main is told once");
     assert!(told[0].notice.text.contains(FULL), "{told:?}");
+}
+
+#[tokio::test]
+async fn what_a_channel_says_is_a_line_in_main_folded_and_as_the_settings_let_it() {
+    use chrono::TimeZone;
+    use workforce_common::oversight::{Cadence, Pointers};
+    use workforce_desk::update_cadence::Saying;
+    use workforce_desk::update_write::EventKind;
+
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let now = Utc::now();
+    let goal = store
+        .add_item(&WorkItem {
+            title: "Billing export".into(),
+            ..work::blank(Uuid::new_v4(), main.id, now, now)
+        })
+        .await
+        .unwrap();
+    let channel = open(&bosses, &sessions, &main, &goal).await.unwrap();
+    let outbox = crate::desk_surface::Outbox {
+        agent_id: "desk",
+        sessions: &sessions,
+    };
+    let noon = (
+        Utc.with_ymd_and_hms(2026, 12, 19, 12, 0, 0).unwrap(),
+        chrono_tz::UTC,
+    );
+    let said = |event, key, text, saying| Said {
+        event,
+        key,
+        text,
+        saying,
+    };
+    let pointers = || -> Vec<SessionMessage> {
+        sessions
+            .get(&main.id.to_string())
+            .unwrap()
+            .unwrap()
+            .messages
+            .into_iter()
+            .filter(|m| m.desk.as_ref().is_some_and(|d| d.pointer.is_some()))
+            .collect()
+    };
+    let balanced = Cadence::default();
+
+    let asked = said(
+        Event::Needs,
+        "a",
+        "Ship it?\nIt is ready.",
+        Saying::NeedsYou,
+    );
+    for _ in 0..2 {
+        point(store, outbox, &channel, &asked, &balanced, noon)
+            .await
+            .unwrap();
+    }
+    let lines = pointers();
+    assert_eq!(lines.len(), 1, "one line, however often it is said");
+    assert_eq!(lines[0].content, "#Billing export · needs you: Ship it?");
+    assert_eq!(
+        lines[0].desk.as_ref().and_then(|d| d.notify),
+        Some(false),
+        "a pointer never notifies by itself"
+    );
+
+    let failed = said(
+        Event::Told,
+        "t1",
+        "The export failed.",
+        Saying::Report(EventKind::Problem),
+    );
+    for _ in 0..2 {
+        point(store, outbox, &channel, &failed, &balanced, noon)
+            .await
+            .unwrap();
+    }
+    let lines = pointers();
+    assert_eq!(lines.len(), 1, "one after another, they fold");
+    assert_eq!(
+        lines[0].content,
+        "#Billing export · 2 updates · last: The export failed."
+    );
+    assert_eq!(
+        lines[0]
+            .desk
+            .as_ref()
+            .unwrap()
+            .pointer
+            .as_ref()
+            .unwrap()
+            .updates,
+        2
+    );
+
+    let finished = said(
+        Event::Told,
+        "t2",
+        "Merged.",
+        Saying::Report(EventKind::Finished),
+    );
+    point(store, outbox, &channel, &finished, &balanced, noon)
+        .await
+        .unwrap();
+    assert_eq!(
+        pointers()[0]
+            .desk
+            .as_ref()
+            .unwrap()
+            .pointer
+            .as_ref()
+            .unwrap()
+            .updates,
+        2,
+        "what the settings hold for the roundup the roundup tells"
+    );
+
+    let needs_only = Cadence {
+        pointers: Pointers::Needs,
+        ..balanced
+    };
+    let problem = said(
+        Event::Told,
+        "t3",
+        "Stuck.",
+        Saying::Report(EventKind::Problem),
+    );
+    point(store, outbox, &channel, &problem, &needs_only, noon)
+        .await
+        .unwrap();
+    assert_eq!(
+        pointers()[0]
+            .desk
+            .as_ref()
+            .unwrap()
+            .pointer
+            .as_ref()
+            .unwrap()
+            .updates,
+        2
+    );
+    let off = Cadence {
+        pointers: Pointers::Off,
+        ..balanced
+    };
+    let again = said(Event::Needs, "b", "And this?", Saying::NeedsYou);
+    point(store, outbox, &channel, &again, &off, noon)
+        .await
+        .unwrap();
+    assert_eq!(
+        pointers()[0]
+            .desk
+            .as_ref()
+            .unwrap()
+            .pointer
+            .as_ref()
+            .unwrap()
+            .updates,
+        2
+    );
+
+    point(store, outbox, &main, &again, &balanced, noon)
+        .await
+        .unwrap();
+    assert_eq!(pointers().len(), 1, "main points to none of its own");
+    let thread = store
+        .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+        .await
+        .unwrap();
+    point(store, outbox, &thread, &again, &balanced, noon)
+        .await
+        .unwrap();
+    assert_eq!(
+        pointers().len(),
+        1,
+        "a thread, the person's own place, is pointed to by none"
+    );
+}
+
+#[tokio::test]
+async fn the_persons_words_in_main_move_to_a_channel_with_the_answer_once() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let now = Utc::now();
+    let goal = store
+        .add_item(&WorkItem {
+            title: "Billing export".into(),
+            ..work::blank(Uuid::new_v4(), main.id, now, now)
+        })
+        .await
+        .unwrap();
+    let channel = open(&bosses, &sessions, &main, &goal).await.unwrap();
+    let words = SessionMessage::user("Use semicolons for DE.", None, None, None);
+    let answer = SessionMessage {
+        role: MessageRole::Assistant,
+        content: "Noted: semicolons for DE.".into(),
+        desk: Some(DeskMark {
+            told: true,
+            ..DeskMark::default()
+        }),
+        ..SessionMessage::user("", None, None, None)
+    };
+    for m in [&words, &answer] {
+        dm::keep_once(&sessions, main.id, m).unwrap();
+    }
+
+    for _ in 0..2 {
+        assert_eq!(
+            moved(&bosses, &sessions, &channel, &words.id)
+                .await
+                .unwrap(),
+            "#Billing export"
+        );
+    }
+    let in_main = sessions
+        .get(&main.id.to_string())
+        .unwrap()
+        .unwrap()
+        .messages;
+    let row = in_main.iter().find(|m| m.id == words.id).unwrap();
+    assert_eq!(row.content, "Moved to #Billing export.");
+    assert_eq!(
+        row.desk.as_ref().and_then(|d| d.moved.clone()),
+        Some(channel.id.to_string())
+    );
+    assert!(
+        !in_main.iter().any(|m| m.id == answer.id),
+        "the answer went with it"
+    );
+    let there = sessions
+        .get(&channel.id.to_string())
+        .unwrap()
+        .unwrap()
+        .messages;
+    for m in [&words, &answer] {
+        assert!(there.iter().any(|t| t.id == m.id && t.content == m.content));
+    }
+    let handed: Vec<Notice> = store
+        .pending(channel.id, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.notice.dedupe == format!("moved:{}", words.id))
+        .collect();
+    assert_eq!(handed.len(), 1, "the channel is handed them once");
+    assert!(handed[0].notice.text.ends_with("Use semicolons for DE."));
+    assert!(moved(&bosses, &sessions, &channel, "row-gone")
+        .await
+        .is_err());
+
+    let closed = store
+        .set_channel_state(channel.id, ChannelState::Done)
+        .await
+        .unwrap()
+        .unwrap();
+    let later = SessionMessage::user("And for AT too.", None, None, None);
+    dm::keep_once(&sessions, main.id, &later).unwrap();
+    moved(&bosses, &sessions, &closed, &later.id).await.unwrap();
+    assert_eq!(
+        store
+            .conversation(channel.id)
+            .await
+            .unwrap()
+            .and_then(|c| c.child)
+            .map(|c| c.state),
+        Some(ChannelState::Open),
+        "moving words into a closed channel reopens it, as writing there would"
+    );
 }

@@ -1743,7 +1743,8 @@ impl BossStore for PostgresBossStore {
     async fn settle_held(&self, conversation: Uuid, about: &str) -> Result<u64> {
         self.changed(
             "UPDATE held SET settled_at = now() \
-             WHERE conversation = $1 AND about = $2 AND roundup IS NULL AND settled_at IS NULL",
+             WHERE conversation = COALESCE((SELECT parent FROM conversations WHERE id = $1), $1) \
+             AND about = $2 AND roundup IS NULL AND settled_at IS NULL",
             &[&conversation, &about],
         )
         .await
@@ -1819,7 +1820,8 @@ impl BossStore for PostgresBossStore {
             "SELECT * FROM conversations c WHERE c.parent IS NULL \
              AND (EXISTS (SELECT 1 FROM held h WHERE h.conversation = c.id \
                  AND h.roundup IS NULL AND h.settled_at IS NULL) \
-             OR EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id AND i.kind = ANY($1) \
+             OR EXISTS (SELECT 1 FROM inbox i JOIN conversations f ON f.id = i.conversation \
+                 WHERE (f.id = c.id OR f.parent = c.id) AND i.kind = ANY($1) \
                  AND i.recorded_at > COALESCE((SELECT max(r.due_at) FROM roundups r \
                      WHERE r.conversation = c.id), '-infinity'))) \
              ORDER BY c.created_at, c.id",
@@ -1836,8 +1838,9 @@ impl BossStore for PostgresBossStore {
         until: DateTime<Utc>,
     ) -> Result<Vec<Notice>> {
         self.many(
-            "SELECT * FROM inbox WHERE conversation = $1 AND kind = ANY($2) \
-             AND recorded_at > $3 AND recorded_at <= $4 ORDER BY seq",
+            "SELECT i.* FROM inbox i JOIN conversations f ON f.id = i.conversation \
+             WHERE (f.id = $1 OR f.parent = $1) AND i.kind = ANY($2) \
+             AND i.recorded_at > $3 AND i.recorded_at <= $4 ORDER BY i.seq",
             &[&conversation, &kinds(&NoticeKind::ACTIVITY), &since, &until],
             notice_of,
         )

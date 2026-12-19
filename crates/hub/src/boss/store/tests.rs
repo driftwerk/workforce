@@ -2371,10 +2371,31 @@ pub(super) async fn families(store: &dyn BossStore) {
         .record(&notice(channel.id, NoticeKind::TurnEnd, "t1"))
         .await
         .unwrap();
-    assert!(
-        owing(store, &[main.id, channel.id]).await.is_empty(),
+    assert_eq!(
+        owing(store, &[main.id, channel.id]).await,
+        vec![main.id],
         "a child's roundup is its main's"
     );
+    let now = store.now().await.unwrap();
+    let (since, until) = (
+        now - chrono::Duration::hours(1),
+        now + chrono::Duration::minutes(1),
+    );
+    let activity = store.activity(main.id, since, until).await.unwrap();
+    assert_eq!(
+        activity
+            .iter()
+            .map(|n| n.notice.conversation)
+            .collect::<Vec<_>>(),
+        vec![channel.id],
+        "main's roundup tells its children's doings"
+    );
+    assert!(store
+        .activity(channel.id, since, until)
+        .await
+        .unwrap()
+        .iter()
+        .all(|n| n.notice.conversation == channel.id));
 
     conversation(store, &to, "main").await;
     store.reassign_person(&person, &to, "t1").await.unwrap();
