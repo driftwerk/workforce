@@ -107,17 +107,17 @@ async fn a_channel_opens_once_beside_main_with_its_work_its_sessions_and_a_brief
         Weight::Routine,
         "its opening is routine"
     );
-    let index = index(store, &main, |_| async { true })
+    let block = index(store, &main, |_| async { true })
         .await
         .unwrap()
         .unwrap();
     assert!(
-        index.contains(&format!(
+        block.contains(&format!(
             "- #Billing export (channel {}, item {}): 1 new for it",
             channel.id,
             work::handle(goal.id)
         )),
-        "{index}"
+        "{block}"
     );
 
     let (ask, answered) = (Uuid::new_v4(), Uuid::new_v4());
@@ -125,7 +125,7 @@ async fn a_channel_opens_once_beside_main_with_its_work_its_sessions_and_a_brief
         asked(bosses.store.as_ref(), &channel, item).await.unwrap();
     }
     let open = format!("item:{ask}");
-    let index = index(store, &main, |about| {
+    let block = index(store, &main, |about| {
         let open = about == open;
         async move { open }
     })
@@ -133,12 +133,12 @@ async fn a_channel_opens_once_beside_main_with_its_work_its_sessions_and_a_brief
     .unwrap()
     .unwrap();
     assert!(
-        index.contains(&format!(
+        block.contains(&format!(
             "(channel {}, item {}): waiting on the person; 1 ask of the person open",
             channel.id,
             work::handle(goal.id)
         )),
-        "only the asks still open count: {index}"
+        "only the asks still open count: {block}"
     );
 }
 
