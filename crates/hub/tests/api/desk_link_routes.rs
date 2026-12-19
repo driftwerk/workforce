@@ -89,7 +89,7 @@ async fn a_link_hears_its_persons_deliveries_and_no_one_elses() {
     let mut theirs = link(token_for(&other)).await;
     assert_eq!(
         next(&mut mine).await,
-        json!({"type": "hello", "features": ["desk.place", "desk.stream", "desk.queue", "desk.roster", "desk.edit", "desk.speech", "desk.progress", "desk.delete", "desk.search", "desk.dm_threads", "desk.thread_starts", "desk.deliveries", "desk.notices"]})
+        json!({"type": "hello", "features": ["desk.place", "desk.stream", "desk.queue", "desk.roster", "desk.edit", "desk.speech", "desk.progress", "desk.delete", "desk.search", "desk.dm_threads", "desk.thread_starts", "boss.work_channels", "desk.deliveries", "desk.notices"]})
     );
     next(&mut theirs).await;
     let (mut chat, _) = tokio_tungstenite::connect_async(format!(
