@@ -513,7 +513,7 @@ impl Hands for HubHands {
     }
 
     async fn spread(&self, c: &Conversation) {
-        let Some((_, service, _)) = self.boss(c) else {
+        let Some((_, service, _)) = self.boss(c).filter(|_| super::channels::WORK_CHANNELS) else {
             return;
         };
         if let Err(e) = super::channels::spread(&self.bosses, service.sessions.as_ref(), c).await {
@@ -744,6 +744,7 @@ async fn attempt(
                 .filter_map(|m| m.external_id.clone())
                 .collect(),
             closing: turn.closing(result),
+            answers: turn.told_between(),
             reply: service
                 .sessions
                 .get(&session_id)

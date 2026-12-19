@@ -291,12 +291,11 @@ impl ChatSession {
                 };
 
                 let policy_response = self.policy.evaluate(&policy_request);
-                let policy_response = crate::runner::apply_cascade_gate(
-                    &crate::runner::ToolGates::from(&self.config),
-                    policy_response,
-                    &tool_name,
-                );
+                let gates = crate::runner::ToolGates::from(&self.config);
+                let policy_response =
+                    crate::runner::apply_cascade_gate(&gates, policy_response, &tool_name);
                 let policy_response = crate::tools::dispatch::apply_tool_requirement(
+                    &gates,
                     &self.tools,
                     policy_response,
                     &tool_name,

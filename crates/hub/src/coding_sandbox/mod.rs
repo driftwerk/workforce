@@ -10,6 +10,7 @@
 
 mod local;
 mod remote;
+pub(crate) mod skill_projects;
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};

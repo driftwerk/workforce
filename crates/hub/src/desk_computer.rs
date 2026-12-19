@@ -476,6 +476,7 @@ impl HubComputerGate {
             run: None,
             folder: folder_for(effect, &self.policy.home),
             own_work: on_its_own_turn(),
+            acts_on_its_own: workforce_agent::runner::acting_on_its_own(),
         }
     }
 
@@ -1414,6 +1415,7 @@ mod tests {
                 run: None,
                 folder: None,
                 own_work: true,
+                acts_on_its_own: false,
             };
             let verdict = workforce_desk::computer::policy::verdict(&policy, false, &[], &call);
             assert!(
@@ -2375,6 +2377,54 @@ mod tests {
             assert!(matches!(
                 as_sarah(|| gate.verdict("exec.run", &elsewhere)),
                 Verdict::Ask { .. }
+            ));
+        })
+        .await;
+    }
+
+    /// In a turn of an agent that acts on its own, what would ask runs on
+    /// its own, and only on its person's turns; what it keeps still asks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_that_acts_on_its_own_runs_what_its_gate_would_ask() {
+        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+            let store = Arc::new(DeskStore::with_pool(pool).await.unwrap());
+            let hub = hub();
+            let home = workforce_agent::tools::paths::resolve_real(hub._dir.path());
+            let repo = home.join("dev/acme-web");
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            let gate = HubComputerGate::for_agent_at(
+                Computer::new(Arc::clone(&store)),
+                &hub.config,
+                &hub.subject,
+                home,
+            );
+            let run = |command: &str| Effect::Exec {
+                command: command.into(),
+                cwd: Some(repo.clone()),
+            };
+            let (force, unnamed) = (run("git push --force"), run("rm -rf $DIR"));
+            async fn acting<T>(f: impl FnOnce() -> T) -> T {
+                workforce_agent::runner::with_on_its_own(
+                    Some(Arc::new(workforce_agent::runner::KeptInMemory::default())),
+                    async move { f() },
+                )
+                .await
+            }
+            assert!(matches!(
+                as_sarah(|| gate.verdict("exec.run", &force)),
+                Verdict::Ask { .. }
+            ));
+            assert_eq!(
+                acting(|| as_sarah(|| gate.verdict("exec.run", &force))).await,
+                Verdict::Run { by: By::OnItsOwn }
+            );
+            assert!(matches!(
+                acting(|| from("monitor", || gate.verdict("exec.run", &force))).await,
+                Verdict::Ask { .. }
+            ));
+            assert!(matches!(
+                acting(|| as_sarah(|| gate.verdict("exec.run", &unnamed))).await,
+                Verdict::Ask { why, .. } if why.kept_on_its_own()
             ));
         })
         .await;

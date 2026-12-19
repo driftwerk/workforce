@@ -1173,13 +1173,29 @@ impl WorkTool {
             self.store.add_item(&held).await.map_err(unkept)?;
         }
         for item in &change.save {
-            self.store
-                .save_item(item)
-                .await
-                .map_err(unkept)?
-                .ok_or_else(|| format!("“{}” is no longer on your work list.", item.title))?;
+            if self.store.save_item(item).await.map_err(unkept)?.is_none() {
+                return Err(self.unsaved(&conversation, item).await);
+            }
         }
         Ok(change.said)
+    }
+
+    /// Why `item` wasn't saved for `c`: it is gone, or another conversation
+    /// of its family took it meanwhile.
+    async fn unsaved(&self, c: &Conversation, item: &WorkItem) -> String {
+        let Some(now) = self.store.item(item.id).await.ok().flatten() else {
+            return format!("“{}” is no longer on your work list.", item.title);
+        };
+        super::channels::item_held(self.store.as_ref(), c, &now)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                format!(
+                    "“{}” changed meanwhile: read it with crew.work list before you change it again.",
+                    item.title
+                )
+            })
     }
 }
 

@@ -74,6 +74,9 @@ mod schedule_routes;
 #[path = "api/session_routes.rs"]
 mod session_routes;
 
+#[path = "api/sentinel_asks_routes.rs"]
+mod sentinel_asks_routes;
+
 #[path = "api/settings_routes.rs"]
 mod settings_routes;
 

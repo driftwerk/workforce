@@ -6380,6 +6380,177 @@ async fn an_approval_resumes_on_the_model_of_the_turn_that_asked() {
     }
 }
 
+/// An ask of an agent acting on its own that nobody answers is declined:
+/// the turn is told so and finishes without it, and the ask is offered to
+/// its person again to be done now. That offer lapsing, or turned down,
+/// resumes nothing.
+#[tokio::test]
+async fn an_ask_on_its_own_nobody_answers_is_declined_and_offered_again() {
+    use crate::approvals::store::{Kept, PendingApprovalStore, SqlitePendingApprovalStore};
+    let tmp = tempfile::tempdir().unwrap();
+    let (service, server) = service_on_mock_llm(tmp.path()).await;
+    let store: Arc<dyn PendingApprovalStore> =
+        Arc::new(SqlitePendingApprovalStore::in_memory().unwrap());
+    service.set_pending_approval_store(Arc::clone(&store));
+    let agent = service.agent_id.to_string();
+    let registry = Arc::new(crate::agent_registry::AgentRegistry::from_parts(
+        [(agent.clone(), Arc::clone(&service))]
+            .into_iter()
+            .collect(),
+        agent.clone(),
+    ));
+    let lapsed = |kept: Kept| {
+        let core = workforce_agent::runner::PendingApprovalCore {
+            agent_id: agent.clone(),
+            session_key: format!("web:{kept:?}"),
+            requester_user_id: BOB.into(),
+            approver_user_ids: vec![BOB.into()],
+            ..crate::approvals::store::asked_on_its_own()
+        };
+        store
+            .insert_core(&core, None, None, Utc::now() - chrono::Duration::minutes(1))
+            .unwrap();
+        store.add_target(&core.request_id, BOB, "").unwrap();
+        store.keep(&core.request_id, kept).unwrap();
+        core
+    };
+    let turns = || async { server.received_requests().await.unwrap().len() };
+
+    let declined = lapsed(Kept::Reminded);
+    crate::approvals::sweeper::sweep_once(&registry, &store).await;
+    assert_eq!(
+        store.get(&declined.request_id).unwrap().unwrap().status,
+        "expired"
+    );
+    let told = service
+        .sessions
+        .find(&declined.session_key, BOB)
+        .unwrap()
+        .expect("the turn resumed");
+    assert!(
+        told.messages.iter().any(|m| m
+            .content
+            .contains("Not done: nobody answered your request to run `vault.get`")),
+        "told it was declined"
+    );
+    let offered = store.pending_for(BOB, Utc::now()).unwrap();
+    assert_eq!(offered.len(), 1, "offered again");
+    let again = &offered[0];
+    assert_eq!(
+        (again.tool_name.as_str(), &again.tool_input),
+        ("vault.get", &declined.tool_input)
+    );
+    assert!(
+        again.reason.starts_with("Declined: nobody answered"),
+        "{}",
+        again.reason
+    );
+    assert_eq!(store.kept(&again.request_id).unwrap(), Some(Kept::Redo));
+
+    let before = turns().await;
+    let offer = lapsed(Kept::Redo);
+    crate::approvals::sweeper::sweep_once(&registry, &store).await;
+    assert_eq!(
+        store.get(&offer.request_id).unwrap().unwrap().status,
+        "expired"
+    );
+    assert_eq!(turns().await, before, "a lapsed offer resumes nothing");
+    crate::approvals::resume::launch_resume(
+        &registry,
+        again,
+        crate::approvals::ApprovalOutcome::Denied,
+        "you",
+    )
+    .await;
+    assert_eq!(
+        turns().await,
+        before,
+        "an offer turned down resumes nothing"
+    );
+}
+
+/// The card of an ask routed durably stays answerable in the conversation
+/// after its turn ended: the answer decides its row, as its approver, and
+/// the turn resumes; someone who isn't its approver decides nothing.
+#[tokio::test]
+async fn a_routed_ask_answered_from_its_card_resumes_the_turn() {
+    use crate::approvals::store::{PendingApprovalStore, SqlitePendingApprovalStore};
+    let tmp = tempfile::tempdir().unwrap();
+    let (service, server) = service_on_mock_llm(tmp.path()).await;
+    let store: Arc<dyn PendingApprovalStore> =
+        Arc::new(SqlitePendingApprovalStore::in_memory().unwrap());
+    service.set_pending_approval_store(Arc::clone(&store));
+    let agent = service.agent_id.to_string();
+    let registry = Arc::new(crate::agent_registry::AgentRegistry::from_parts(
+        [(agent.clone(), Arc::clone(&service))]
+            .into_iter()
+            .collect(),
+        agent.clone(),
+    ));
+    let session = service
+        .sessions
+        .get_or_create("web:card", BOB, &agent)
+        .unwrap();
+    let core = workforce_agent::runner::PendingApprovalCore {
+        agent_id: agent.clone(),
+        session_key: "web:card".into(),
+        requester_user_id: BOB.into(),
+        approver_user_ids: vec![BOB.into()],
+        ..crate::approvals::store::asked_on_its_own()
+    };
+    store
+        .insert_core(&core, None, None, Utc::now() + chrono::Duration::hours(4))
+        .unwrap();
+    store.add_target(&core.request_id, BOB, "").unwrap();
+    let answer = |owner: &'static str| {
+        let (registry, service, session, request) = (
+            Arc::clone(&registry),
+            Arc::clone(&service),
+            session.id.clone(),
+            core.request_id.clone(),
+        );
+        async move {
+            crate::prompt_answer::answer(
+                None,
+                &registry,
+                &service,
+                owner,
+                None,
+                &session,
+                &request,
+                workforce_core::policy::PermissionChoice::AllowOnce,
+            )
+            .await
+        }
+    };
+
+    assert_eq!(
+        answer("not-bob").await,
+        Err(crate::prompt_answer::Unanswered::NotYours)
+    );
+    let before = server.received_requests().await.unwrap().len();
+    assert_eq!(answer(BOB).await, Ok(()));
+    assert_eq!(
+        store.get(&core.request_id).unwrap().unwrap().status,
+        "approved"
+    );
+    for _ in 0..200 {
+        if server.received_requests().await.unwrap().len() > before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        server.received_requests().await.unwrap().len() > before,
+        "the turn resumed"
+    );
+    assert_eq!(
+        answer(BOB).await,
+        Err(crate::prompt_answer::Unanswered::NotLive),
+        "answered once"
+    );
+}
+
 /// An approval decided after its turn ended resumes answering to the Desk
 /// conversation it was asked in: the answer is saved there as resumed, and
 /// the person's Desk is told of it.

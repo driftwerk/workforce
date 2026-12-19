@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { AgentAsks } from "@/components/agents/agent-asks";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { useAgentSettings } from "@/hooks/use-agent-settings";
@@ -73,6 +74,7 @@ export function AgentSettings({ agentId }: AgentSettingsProps) {
 
   return (
     <div className="space-y-4">
+      <AgentAsks agentId={agentId} />
       <div>
         <h3 className="text-lg font-semibold">Effective settings</h3>
         <p className="text-sm text-muted-foreground">

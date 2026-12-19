@@ -55,6 +55,18 @@ pub(crate) enum MonitorTold {
 }
 
 impl CrewHub {
+    /// Whether what needs `service`'s person waits now: their quiet hours,
+    /// as the cadence its monitors tell them by says, unless they asked to
+    /// hear what needs them in quiet hours too.
+    pub(crate) fn needs_you_held(
+        &self,
+        service: &AgentService,
+        now: chrono::DateTime<Utc>,
+    ) -> bool {
+        let c = self.monitor_oversight(service).updates.cadence;
+        cadence::quiet_now(&c, now, &self.timezone()) && !c.quiet_needs_you
+    }
+
     /// The `[oversight]` whose cadence says when `service`'s monitors tell
     /// the person: its own as a boss, else its group's boss's, else none
     /// (Balanced).
