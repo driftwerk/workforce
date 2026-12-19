@@ -672,7 +672,11 @@ async fn desk_lists_opens_and_stops_only_the_callers_own_channels() {
         let shown = read["conversations"].as_array().unwrap();
         assert_eq!(shown.len(), 1, "main's banner alone: {read}");
         assert_eq!(shown[0]["scope"], BossKey::MAIN);
-        assert_eq!(shown[0]["paused"], Value::Null, "the channel's stop isn't main's");
+        assert_eq!(
+            shown[0]["paused"],
+            Value::Null,
+            "the channel's stop isn't main's"
+        );
         let (status, read) = send("POST", format!("{banner}/resume"), &ann_jwt, None).await;
         assert_eq!(status, StatusCode::OK, "{read}");
         let channel_scope = store
