@@ -242,7 +242,6 @@ text_enum!(Event {
 /// must act on wakes it; the rest waits for its next round, beside the
 /// Channels block ([`index`]).
 impl Event {
-
     /// What main is told of it, the channel being `name`, with `line` of
     /// what it said.
     fn told(self, name: &str, line: &str) -> String {
