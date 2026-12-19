@@ -1,7 +1,9 @@
 //! `GET`/`PUT /api/agents/{id}/sentinel-asks`: whether an agent acts on its
-//! own or asks first ([`crate::sentinel_switch`]). Its owner and admins see
-//! and flip it, and read what it did on its own; anyone else gets 404, as
-//! for every per-agent read.
+//! own or asks first ([`crate::sentinel_switch`]). Everyone the agent is
+//! listed to sees it; whoever may flip it ([`may_flip`]) also sees the rules
+//! that make it ask, flips it, and reads what it did on its own, and anyone
+//! else it is listed to gets 403. Anyone it isn't listed to gets 404, as for
+//! no such agent.
 
 use std::sync::Arc;
 
@@ -12,9 +14,9 @@ use serde::Deserialize;
 use workforce_common::sentinel_asks::Asks;
 
 use crate::api_handlers::desk_boss_links::{err, Rejection};
-use crate::gateway::{authorise_agent_reader, CallerContext, GatewayState, WsQuery};
+use crate::gateway::{authorise_agent_viewer, CallerContext, GatewayState, WsQuery};
 use crate::sentinel_asks::RanPage;
-use crate::sentinel_switch::{self, By, Shown, Unflipped};
+use crate::sentinel_switch::{self, may_flip, By, Shown, Unflipped};
 
 /// What a `PUT` sets.
 #[derive(Debug, Deserialize)]
@@ -22,7 +24,8 @@ pub struct Flip {
     pub asks: Asks,
 }
 
-/// `GET /api/agents/{id}/sentinel-asks`: `{asks, never, still_asked_by}`.
+/// `GET /api/agents/{id}/sentinel-asks`: `{asks, can_change, never,
+/// still_asked_by}`, for everyone the agent is listed to.
 pub async fn get_sentinel_asks(
     State(state): State<Arc<GatewayState>>,
     Path(id): Path<String>,
@@ -30,7 +33,7 @@ pub async fn get_sentinel_asks(
     headers: HeaderMap,
 ) -> Result<Json<Shown>, Rejection> {
     let (service, caller) =
-        authorise_agent_reader(&state, &headers, query.token.as_deref(), &id).await?;
+        authorise_agent_viewer(&state, &headers, query.token.as_deref(), &id).await?;
     let by = by(&caller);
     Ok(Json(
         sentinel_switch::shown(&service, state.def_store.as_deref(), &by).await,
@@ -48,7 +51,7 @@ pub async fn put_sentinel_asks(
     Json(flip): Json<Flip>,
 ) -> Result<StatusCode, Rejection> {
     let (service, caller) =
-        authorise_agent_reader(&state, &headers, query.token.as_deref(), &id).await?;
+        authorise_agent_viewer(&state, &headers, query.token.as_deref(), &id).await?;
     match sentinel_switch::flip(&service, state.def_store.as_deref(), flip.asks, by(&caller)).await
     {
         Ok(_) => Ok(StatusCode::NO_CONTENT),
@@ -68,15 +71,22 @@ pub struct RanQuery {
 }
 
 /// `GET /api/agents/{id}/sentinel-asks/ran[?before=]`: what the agent did on
-/// its own, newest first, a page at a time, for whoever may see its switch.
+/// its own, newest first, a page at a time, for whoever may flip its switch:
+/// 403 for anyone else it is listed to.
 pub async fn get_ran_on_its_own(
     State(state): State<Arc<GatewayState>>,
     Path(id): Path<String>,
     Query(query): Query<RanQuery>,
     headers: HeaderMap,
 ) -> Result<Json<RanPage>, Rejection> {
-    let (service, _) =
-        authorise_agent_reader(&state, &headers, query.token.as_deref(), &id).await?;
+    let (service, caller) =
+        authorise_agent_viewer(&state, &headers, query.token.as_deref(), &id).await?;
+    if !may_flip(&service, &by(&caller)) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Only this agent's owner or an admin can read what it did on its own.",
+        ));
+    }
     let before = query
         .before
         .as_deref()
