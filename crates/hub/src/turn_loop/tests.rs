@@ -1066,6 +1066,18 @@ async fn a_cut_boss_turn_keeps_what_it_said_between_its_calls_as_notes() {
         crate::turn_loop::records::answers_boss_round(&kept),
         "the runner gives the round again, never a resume of its own"
     );
+    let mut again = kept.clone();
+    again.add_user_message(crate::desk_surface::CHECK_IN, None);
+    assert!(
+        build_prior_messages(&again.messages, None)
+            .iter()
+            .flat_map(|m| &m.content)
+            .any(|block| matches!(
+                block,
+                workforce_agent::llm::types::ContentBlock::Text { text } if text.contains(DIAGRAM)
+            )),
+        "read by the turn given the round again"
+    );
     let archived = store.read_archive_page(&id, None, 10).unwrap().messages;
     assert!(
         archived.iter().any(|m| m.content == DIAGRAM),
