@@ -861,3 +861,82 @@ async fn the_persons_go_on_in_slack_lifts_a_limits_pause_as_in_the_dm() {
     })
     .await;
 }
+
+/// A channel has a Slack thread of its own, opened naming its work, where
+/// what it tells the person goes and what they write there reaches it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_tells_the_person_in_a_slack_thread_of_its_own() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Slacked::new(
+            dir.path(),
+            pool,
+            store,
+            &oversight("\"conversation\"", "\"slack\""),
+        )
+        .await;
+        s.tell("Ticket 3 is merged.").await;
+        let main_thread = s.thread().await;
+        s.call(
+            "crew.work",
+            json!({ "action": "add", "kind": "goal", "title": "Billing export", "ticket": "DW-1" }),
+        )
+        .await
+        .unwrap();
+        let goal = s.store.items(s.c.id, false).await.unwrap()[0].clone();
+        let bosses = s.crew.bosses().unwrap();
+        let channel =
+            crate::boss::channels::open(bosses, s.overseer.sessions.as_ref(), &s.c, &goal)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            slack::post(&s.crew, &channel, Post::Text("The export is half done.")).await,
+            Some(Ok(()))
+        );
+        let ts = s
+            .store
+            .slack_thread(channel.id)
+            .await
+            .unwrap()
+            .and_then(|t| t.ts)
+            .expect("its own thread");
+        assert_ne!(ts, main_thread);
+        let sent = s.slack.sent();
+        let first = &sent[sent.len() - 2];
+        assert_eq!(first.1, None, "a thread of its own: {sent:?}");
+        assert!(
+            first.2.starts_with("*Billing export · Desk* · DW-1"),
+            "{}",
+            first.2
+        );
+        assert_eq!(sent[sent.len() - 1].1.as_deref(), Some(ts.as_str()));
+
+        let wrote = Change::Wrote {
+            text: "Semicolons for DE.",
+            files: &*NO_FILES,
+        };
+        let heard = slack::heard(
+            &s.overseer,
+            Heard {
+                workspace: WORKSPACE,
+                channel: DM,
+                thread: &ts,
+                ts: "9.2",
+                user: SLACK_USER,
+                change: wrote,
+            },
+        )
+        .await;
+        assert_eq!(heard, Some(Ok(())));
+        let given = s.store.pending(channel.id, 10).await.unwrap();
+        assert!(
+            given
+                .iter()
+                .any(|n| n.notice.kind == crate::boss::store::NoticeKind::Person
+                    && n.notice.text.contains("Semicolons for DE.")),
+            "{given:?}"
+        );
+    })
+    .await;
+}

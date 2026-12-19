@@ -1170,6 +1170,11 @@ impl BossStore for PostgresBossStore {
                  WHERE state IN ('told', 'skipped') AND due_at < $1 ORDER BY due_at LIMIT $2)",
             "DELETE FROM held WHERE id IN (SELECT id FROM held \
                  WHERE settled_at < $1 ORDER BY settled_at LIMIT $2)",
+            "DELETE FROM charges WHERE session IN (SELECT c.session FROM charges c \
+                 WHERE c.since < $1 AND NOT EXISTS (SELECT 1 FROM work_items w \
+                     WHERE w.conversation = c.root AND w.holder = 'session:' || c.session \
+                       AND w.state NOT IN ('done', 'dropped')) \
+                 ORDER BY c.since LIMIT $2)",
         ] {
             loop {
                 let batch = self.changed(sql, &[&before, &PRUNE_BATCH]).await?;

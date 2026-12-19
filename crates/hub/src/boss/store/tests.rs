@@ -2493,6 +2493,37 @@ pub(super) async fn charges(store: &dyn BossStore) {
         !store.hand(goal.id, channel.id).await.unwrap(),
         "only an open channel takes work"
     );
+
+    let asked = crate::boss::channels::ask_key(Uuid::new_v4());
+    store.charge(&asked, channel.id, main.id).await.unwrap();
+    let later = store.now().await.unwrap() + minutes(1);
+    store.prune(later).await.unwrap();
+    assert!(
+        store
+            .charged_to(&session.to_string())
+            .await
+            .unwrap()
+            .is_some(),
+        "a session open work is held by stays charged"
+    );
+    assert_eq!(
+        store.charged_to(&asked).await.unwrap(),
+        None,
+        "an old ask is let go"
+    );
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            ..store.item(goal.id).await.unwrap().unwrap()
+        })
+        .await
+        .unwrap();
+    store.prune(later).await.unwrap();
+    assert_eq!(
+        store.charged_to(&session.to_string()).await.unwrap(),
+        None,
+        "a session done with is let go"
+    );
 }
 
 mod memory {

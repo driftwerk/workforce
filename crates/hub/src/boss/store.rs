@@ -755,7 +755,8 @@ pub trait BossStore: Send + Sync {
     async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64>;
     /// Deletes the notices done, the watches ended, the roundups told or
     /// skipped (with the held rows folded into them) and the held rows
-    /// settled, before `before`.
+    /// settled, before `before`, and the charges made before it on what no
+    /// open work of its family is held by: a session done with, or an ask.
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
 
     /// Stamps `sessions` as all `holder` runs, each stamp holding for
