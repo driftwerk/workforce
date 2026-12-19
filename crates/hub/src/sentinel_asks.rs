@@ -26,9 +26,6 @@ use workforce_orchestrator::workflow_store::{WorkflowStore, KIND_AGENT_CONFIG};
 
 use crate::serve::AgentService;
 
-/// What an answer read from the file rather than a revision is keyed by.
-const FILE: &str = "file";
-
 /// Each agent's answer, with the revision it was read from.
 static READ: LazyLock<Mutex<HashMap<String, (String, Asks)>>> = LazyLock::new(Default::default);
 
@@ -45,23 +42,8 @@ pub(crate) async fn asks_in(service: &AgentService, store: Option<&WorkflowStore
     let hub = service.config.sentinel.asks;
     match store {
         Some(store) => saved(store, service.agent_id.as_str(), hub).await,
-        None => {
-            let asks = on_this_hub(service, hub);
-            READ.lock().insert(
-                service.agent_id.as_str().to_string(),
-                (FILE.to_string(), asks),
-            );
-            asks
-        }
+        None => on_this_hub(service, hub),
     }
-}
-
-/// What `service`'s agent asks about first as its turns last read it, for
-/// what can't wait on the store; asks first until one has.
-pub fn asks_last_read(service: &AgentService) -> Asks {
-    READ.lock()
-        .get(service.agent_id.as_str())
-        .map_or(Asks::Risky, |(_, asks)| *asks)
 }
 
 /// Whether `service`'s agent acts on its own, keeping each call it makes
@@ -309,19 +291,5 @@ mod tests {
 
         asks_first(&service);
         assert!(on_its_own(&service).await.is_none());
-    }
-
-    /// What can't wait on the store reads what the agent's turns last read:
-    /// asks first until one has.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_last_read_answer_asks_first_until_a_turn_reads_it() {
-        let data = tempfile::tempdir().unwrap();
-        let service = crate::serve::testing::plain_service(data.path()).await;
-        assert_eq!(asks_last_read(&service), Asks::Risky);
-        assert_eq!(asks_in(&service, None).await, Asks::Dangerous);
-        assert_eq!(asks_last_read(&service), Asks::Dangerous);
-        asks_first(&service);
-        assert_eq!(asks_in(&service, None).await, Asks::Risky);
-        assert_eq!(asks_last_read(&service), Asks::Risky);
     }
 }

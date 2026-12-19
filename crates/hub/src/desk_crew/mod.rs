@@ -589,6 +589,14 @@ pub(crate) fn config_saved(service: &AgentService) {
     }
 }
 
+/// `service`'s `[sentinel] asks` was saved: Desk's sessions it runs
+/// follow it at once.
+pub(crate) fn asks_changed(service: &AgentService) {
+    if let Some(crew) = for_service(service) {
+        crew.desk.asks_changed();
+    }
+}
+
 /// Why `body`'s `[oversight]` can't be saved for `service` over `before`,
 /// when the desk is on for its hub: the group it oversees must be one of
 /// the sidebar's, and only a person changes who oversees what: never the
@@ -836,6 +844,11 @@ impl workforce_desk::charge::FullJudge for FullJudge {
     // hub last said stands.
     fn unbound_now(&self, boss: &str) -> bool {
         self.0.upgrade().is_none_or(|c| c.unbound_now(boss))
+    }
+    fn acts_on_its_own_now(&self, boss: &str) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|c| c.acts_on_its_own_now(boss))
     }
 }
 
@@ -1498,6 +1511,16 @@ impl CrewHub {
     /// one served from a grant.
     pub(crate) fn unbound_given(&self, agent: &str, o: &Oversight) -> bool {
         o.unbound() && self.fully(agent, o).is_ok()
+    }
+
+    /// Whether this hub's own boss `agent` acts on its own as its latest
+    /// saved settings say ([`crate::sentinel_asks::asks`]), the turn's own
+    /// source: asks first where the store can't be reached from here.
+    pub(crate) fn acts_on_its_own_now(&self, agent: &str) -> bool {
+        self.service(agent).is_some_and(|s| {
+            crate::desk_computer::block_on(async { Ok(crate::sentinel_asks::asks(&s).await) })
+                .is_ok_and(|asks| asks.on_its_own())
+        })
     }
 
     /// Whether this hub's own boss `agent` is unbound by its settings as

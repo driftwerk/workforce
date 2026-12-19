@@ -2,11 +2,12 @@
 //! with Desk, started in, and read back from what Claude Code says.
 //!
 //! A mode that still asks before it runs a command (manual, accept edits,
-//! plan) is kept until it is changed. One that doesn't (auto, bypass) is an
-//! unbound boss's alone, on a session it runs, and lasts only as long as
-//! both hold: at any later start it is dropped, and the session starts in
-//! its own mode, unless the boss that set it is still unbound and still
-//! runs it. The person resuming it themselves drops it too. A dropped one
+//! plan) is kept until it is changed. One that doesn't is an unbound
+//! boss's (auto, bypass) or one that acts on its own's (auto only), on a
+//! session it runs, and lasts only as long as both hold: at any later start
+//! it is dropped, and the session starts in its own mode, unless the boss
+//! that set it still may and still runs it. The person resuming it
+//! themselves drops it too. A dropped one
 //! is kept, marked, until the session has started again out of it: an
 //! engine that resumes a conversation in what it last ran in (Codex) is put
 //! back in its default, never left in it, whatever ends in between.
@@ -153,11 +154,11 @@ impl Desk {
     fn may_keep(&self, id: Uuid, boss: &str, mode: Mode) -> bool {
         mode.asks()
             || self.unbound_runs(id, boss)
-            || (mode == Mode::Auto && self.acts_on_its_own(boss) && self.charges(id, boss))
+            || (mode == Mode::Auto && self.live_charge_by(id, boss) && self.acts_on_its_own(boss))
     }
 
     /// Whether `boss`'s charge of `id` is live.
-    fn charges(&self, id: Uuid, boss: &str) -> bool {
+    fn live_charge_by(&self, id: Uuid, boss: &str) -> bool {
         self.charge_of(id)
             .is_some_and(|c| c.live() && c.boss == boss)
     }
@@ -181,7 +182,7 @@ impl Desk {
         // A boss served from a grant is never unbound.
         !crate::grant::is_served(boss)
             && self.full_of(boss).unbound
-            && self.charges(id, boss)
+            && self.live_charge_by(id, boss)
             && judge.is_none_or(|j| j.unbound_now(boss))
     }
 
@@ -200,7 +201,7 @@ impl Desk {
                 if self.may_keep(id, &kept.boss, kept.mode) {
                     return (StartIn::Kept(kept.mode), false);
                 }
-                tracing::info!(%id, mode = kept.mode.as_str(), "its boss is no longer unbound over it, so it starts in its own mode");
+                tracing::info!(%id, mode = kept.mode.as_str(), "its boss may no longer keep it in that mode, so it starts in its own mode");
                 (StartIn::Reset, kept.drop_unasking())
             })
             .await;
@@ -299,6 +300,12 @@ impl Desk {
         }
     }
 
+    /// An agent's `[sentinel] asks` was saved: the sessions it keeps in
+    /// auto, and the Codex ones it runs, follow at once.
+    pub fn asks_changed(&self) {
+        self.modes_changed();
+    }
+
     /// Something that decides whose modes hold changed (a boss's grant, a
     /// charge, a turn's end): the sessions it affects go back to their own
     /// modes. Called from wherever, it runs on the runtime when there is
@@ -389,7 +396,7 @@ impl Desk {
                 }
                 match (self.start_again(id).await, why) {
                     (Ok(v), Restart::Mode(mode)) => self.note(
-                        By::desk("Its boss is no longer unbound over it.").event(
+                        By::desk("Its boss may no longer keep it in that mode.").event(
                             Kind::Restarted,
                             Some(Party::session(&v)),
                             format!(

@@ -1226,20 +1226,6 @@ pub async fn mount(
                 .is_some_and(|service| service.resolved.snapshot().fast)
         })
     });
-    // The sessions an agent that acts on its own starts don't ask it: each
-    // agent's answer is read once here, so a kept mode outlives a restart,
-    // and again by each turn and each save.
-    for service in state.registry.all_services() {
-        crate::sentinel_asks::asks(&service).await;
-    }
-    desk.agent_on_its_own_with({
-        let registry = Arc::clone(&state.registry);
-        Arc::new(move |agent: &str| {
-            registry
-                .get(agent)
-                .is_some_and(|service| crate::sentinel_asks::asks_last_read(&service).on_its_own())
-        })
-    });
     for service in state.registry.all_services() {
         register_tools(&service);
     }
