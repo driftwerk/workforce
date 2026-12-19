@@ -16738,6 +16738,7 @@ mod session_visibility_tests {
             desk: None,
             card: None,
             resync: None,
+            channels: None,
             accept: None,
         });
         chat_handler(
