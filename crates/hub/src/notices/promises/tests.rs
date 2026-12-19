@@ -305,12 +305,22 @@ async fn making_a_promise_counts_toward_the_hourly_limit_and_its_ending_passes_i
             other => panic!("not taken: {other:?}"),
         };
         assert_eq!(
-            held(store.admit(&notice("key:after", false), limits).await.unwrap()),
+            held(
+                store
+                    .admit(&notice("key:after", false), limits)
+                    .await
+                    .unwrap()
+            ),
             Some(Held::Limited),
             "the promises made spent the hour"
         );
         assert_eq!(
-            held(store.admit(&notice(&format!("key:{}", key(first.id)), true), limits).await.unwrap()),
+            held(
+                store
+                    .admit(&notice(&format!("key:{}", key(first.id)), true), limits)
+                    .await
+                    .unwrap()
+            ),
             None,
             "a promise's own ending still pops up"
         );
@@ -378,7 +388,12 @@ async fn a_merge_moves_promises_without_doubling_one_and_ended_ones_are_pruned()
             ..new("sage", title, prs(&[1]))
         };
         made(store.make(&mine("old", "Both"), 5, ROOMY).await.unwrap());
-        made(store.make(&mine("old", "Only old"), 5, ROOMY).await.unwrap());
+        made(
+            store
+                .make(&mine("old", "Only old"), 5, ROOMY)
+                .await
+                .unwrap(),
+        );
         let kept = made(store.make(&mine("new", "Both"), 5, ROOMY).await.unwrap());
         assert_eq!(store.held("old").await.unwrap(), 2);
         store.reassign("old", "new").await.unwrap();
@@ -906,12 +921,19 @@ async fn a_promise_whose_agent_is_gone_tells_them_once_after_a_few_passes() {
             .unwrap();
         assert_eq!(Some(told.id), ended.notice_id);
         assert_eq!(
-            (told.agent_id.as_str(), told.title.as_str(), told.body.as_str()),
+            (
+                told.agent_id.as_str(),
+                told.title.as_str(),
+                told.body.as_str()
+            ),
             ("gone", "I couldn't tell you: Merged", AGENT_GONE)
         );
         assert_eq!((told.importance, told.held), (Importance::Important, None));
         assert!(told.unseen(), "it waits for them in History");
-        assert!(hub.told().is_empty(), "no agent's conversation to pop up in");
+        assert!(
+            hub.told().is_empty(),
+            "no agent's conversation to pop up in"
+        );
     })
     .await;
 }
@@ -939,9 +961,15 @@ async fn the_boss_sees_its_open_promises_a_line_each_main_all_and_a_child_its_ow
         let store = Arc::clone(&hub.store);
         let agent = agent.clone();
         async move {
-            open_lines(store.as_ref(), &agent, OWNER, made_in.as_ref(), chrono_tz::UTC)
-                .await
-                .unwrap()
+            open_lines(
+                store.as_ref(),
+                &agent,
+                OWNER,
+                made_in.as_ref(),
+                chrono_tz::UTC,
+            )
+            .await
+            .unwrap()
         }
     };
     let all = lines(None).await;
@@ -954,9 +982,11 @@ async fn the_boss_sees_its_open_promises_a_line_each_main_all_and_a_child_its_ow
         own.starts_with("- \"Deployed\"") && own.contains(&in_child.id.to_string()),
         "{own}"
     );
-    assert!(lines(Some(crate::boss::person::told_target(Some("row-8".into())).place))
-        .await
-        .is_empty());
+    assert!(lines(Some(
+        crate::boss::person::told_target(Some("row-8".into())).place
+    ))
+    .await
+    .is_empty());
 }
 
 #[cfg(feature = "postgres")]

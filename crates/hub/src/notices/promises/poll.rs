@@ -17,7 +17,9 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use workforce_agent::runner::CURRENT_USER_ID;
 
-use super::{finish, finish_agentless, unreachable, Condition, Ending, Promise, PromiseState, Tracker};
+use super::{
+    finish, finish_agentless, unreachable, Condition, Ending, Promise, PromiseState, Tracker,
+};
 use crate::agent_registry::AgentRegistry;
 use crate::boss::store::WatchKind;
 use crate::boss::watch::{ended, MAX_FAILED_READS};

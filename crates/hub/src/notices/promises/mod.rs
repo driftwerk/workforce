@@ -525,7 +525,10 @@ pub(crate) async fn finish_agentless(
     let ending = Ending::Failed(AGENT_GONE.into());
     let told = match ending.notice(p) {
         Some(sending) => Some(
-            match admitted(store, &p.owner, &p.agent_id, tz, sending, at).await?.0 {
+            match admitted(store, &p.owner, &p.agent_id, tz, sending, at)
+                .await?
+                .0
+            {
                 Admitted::Taken(notice) => notice.id,
                 Admitted::Duplicate(id) => id,
             },

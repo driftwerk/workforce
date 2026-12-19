@@ -144,8 +144,18 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
         Made::New(p) => *p,
         other => panic!("not made: {other:?}"),
     };
-    let merged = made(store.make(&promise("All merged"), MAX_WAITING, ROOMY).await.unwrap());
-    let dropped = made(store.make(&promise("Called off"), MAX_WAITING, ROOMY).await.unwrap());
+    let merged = made(
+        store
+            .make(&promise("All merged"), MAX_WAITING, ROOMY)
+            .await
+            .unwrap(),
+    );
+    let dropped = made(
+        store
+            .make(&promise("Called off"), MAX_WAITING, ROOMY)
+            .await
+            .unwrap(),
+    );
     let get = reqwest::Method::GET;
     let post = reqwest::Method::POST;
 

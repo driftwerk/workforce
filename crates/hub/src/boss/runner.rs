@@ -460,7 +460,12 @@ impl Runner {
             return Ok(false);
         }
         let family = super::channels::index(store, c).await?;
-        let promised = promised(crate::notices::installed().as_deref(), c, self.hands.timezone()).await;
+        let promised = promised(
+            crate::notices::installed().as_deref(),
+            c,
+            self.hands.timezone(),
+        )
+        .await;
         let regiven = [owed_whole, family, promised]
             .into_iter()
             .flatten()

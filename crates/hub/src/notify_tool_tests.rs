@@ -696,7 +696,10 @@ async fn promising_and_telling_in_a_loop_stays_within_the_hourly_limit() {
     let popped = fx.notifications("ann").len();
     assert_eq!(popped, per_hour / 2, "a promise and its ending count each");
     assert_eq!(refused.len(), per_hour - popped);
-    assert!(refused.iter().all(|e| e.contains("hourly limit")), "{refused:?}");
+    assert!(
+        refused.iter().all(|e| e.contains("hourly limit")),
+        "{refused:?}"
+    );
     let after = fx.send("ann", json!({ "title": "and this" })).await;
     assert_eq!(status(&after).0, "limited");
     assert_eq!(fx.notifications("ann").len(), popped);
