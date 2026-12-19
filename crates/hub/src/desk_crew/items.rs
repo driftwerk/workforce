@@ -34,7 +34,7 @@ use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::Oversight;
 use workforce_desk::crew::By;
-use workforce_desk::crew::{self, Extras, ItemRefused, MentionedApproval};
+use workforce_desk::crew::{self, Card, Extras, ItemRefused, MentionedApproval};
 use workforce_desk::line::{Asked, Delivery, LineKind, LineMessage};
 use workforce_desk::model::{DeskEvent, SessionState};
 use workforce_desk::open_item::{
@@ -344,6 +344,29 @@ fn due_minutes(v: &Value) -> Result<Option<i64>, String> {
 }
 
 impl CrewHub {
+    /// Whether `card` is `person`'s to settle: its boss is an agent of this
+    /// hub that is theirs, or their team's ([`crate::gateway::caller_can_access_agent`]),
+    /// as its owner is kept, so whoever spoke with it last doesn't change it.
+    pub(super) async fn card_is_theirs(&self, card: Card, person: &str) -> bool {
+        let store = self.desk.store();
+        let read = match card {
+            Card::Item(id) => store.open_item(id).await.map(|i| i.map(|i| i.boss)),
+            Card::Decision(id) => store.decision(id).await.map(|d| d.map(|d| d.boss)),
+        };
+        let boss = read
+            .inspect_err(|e| tracing::warn!(?card, error = %format!("{e:#}"), "whose card it is couldn't be read"))
+            .ok()
+            .flatten();
+        boss.and_then(|boss| self.state.registry.get(&boss))
+            .is_some_and(|service| {
+                let caller = crate::gateway::CallerContext {
+                    identity_id: Some(person.to_string()),
+                    ..Default::default()
+                };
+                crate::gateway::caller_can_access_agent(&self.state, &caller, &service)
+            })
+    }
+
     pub(super) fn item_err(e: eyre::Report) -> String {
         tracing::warn!(error = %format!("{e:#}"), "an open item couldn't be kept");
         "Desk couldn't keep that just now.".to_string()

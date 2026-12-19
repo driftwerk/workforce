@@ -2105,6 +2105,10 @@ impl Crew for CrewHub {
         self.me().undo(id).await
     }
 
+    async fn is_theirs(&self, card: workforce_desk::crew::Card, person: &str) -> bool {
+        self.me().card_is_theirs(card, person).await
+    }
+
     async fn answer_item(
         &self,
         id: uuid::Uuid,
