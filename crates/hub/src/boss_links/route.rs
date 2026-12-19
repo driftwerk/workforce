@@ -135,8 +135,7 @@ struct NatsLinks(async_nats::Client);
 impl LinkBus for NatsLinks {
     async fn hold(&self, link: Uuid, socket: Uuid, holder: Arc<dyn Holder>) -> Result<Hold> {
         let subject = subjects::boss_link(&link.to_string());
-        let mut sub = self.0.subscribe(subject.clone()).await?;
-        self.0.flush().await?;
+        let mut sub = workforce_nats::client::subscribed(&self.0, subject.clone()).await?;
         let taken = serde_json::to_vec(&LinkControl::Taken { socket })?;
         self.0.publish(subject, taken.into()).await?;
         let nats = self.0.clone();

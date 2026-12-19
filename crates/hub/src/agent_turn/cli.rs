@@ -24,7 +24,7 @@ use workforce_common::subscription::Served;
 
 use super::conversation::{answered, opening, Conversation, Transcript};
 use super::kept::{transcript_file, Kept, TranscriptKeeper};
-use super::pulse::Pulse;
+use super::pulse::{Pulse, Tap};
 use super::round::{continued, drain, Round, RoundEnd, RoundInput};
 use super::{model_id, spec, tools_model, CliKind, Oversight, RouteMiss, ANSWER_RESERVE};
 use crate::claude_code::{ClaudeCodeResult, Completion};
@@ -642,13 +642,13 @@ impl AgentTurnRig {
         let (ledger, mut inbox) = TurnApprovals::split(inbox, turn.self_serve);
         let _ledger_end = ledger.clone().map(TurnApprovals::end_on_drop);
         let pulse = Pulse::default();
-        let heard = turn
+        let tap = turn
             .progress
             .clone()
             .or_else(current_progress_tx)
             .map(|sink| pulse.tap(Some(sink)));
-        let watched = heard.is_some().then_some(&pulse);
-        let tools = scope_turn(heard, ledger, async {
+        let watched = tap.is_some().then_some(&pulse);
+        let tools = scope_turn(tap.as_ref().map(Tap::sender), ledger, async {
             RoundTools::bind(
                 service,
                 &turn.principal,
@@ -744,7 +744,11 @@ impl AgentTurnRig {
                 #[cfg(test)]
                 program: self.programs.get(&turn.cli),
             };
-            let (end, mut seen) = Box::pin(round.run(&input, inbox.as_mut(), &mut pending)).await?;
+            let ran = Box::pin(round.run(&input, inbox.as_mut(), &mut pending)).await;
+            if let Some(tap) = &tap {
+                tap.drained().await;
+            }
+            let (end, mut seen) = ran?;
             produced |= seen.produced();
             stopping |= seen.stopped;
             tally.injected.append(&mut seen.answered);

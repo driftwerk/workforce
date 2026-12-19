@@ -655,11 +655,10 @@ impl LiveTurn {
             return;
         };
         let subject = workforce_nats::subjects::turn_control(&self.turns.agent_id, session_id);
-        let subscribed = tokio::time::timeout(LISTEN_WAIT, async {
-            let sub = nats.subscribe(subject).await?;
-            nats.flush().await?;
-            Ok::<_, eyre::Report>(sub)
-        })
+        let subscribed = tokio::time::timeout(
+            LISTEN_WAIT,
+            workforce_nats::client::subscribed(&nats, subject),
+        )
         .await;
         match subscribed {
             Ok(Ok(sub)) => self.pumps.push(tokio::spawn(pump(

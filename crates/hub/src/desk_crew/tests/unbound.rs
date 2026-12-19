@@ -1133,11 +1133,15 @@ async fn a_running_session_goes_back_to_its_own_mode_when_unbound_ends() {
             let args = loop {
                 let m = d.store().line_message(queued).await.unwrap().unwrap();
                 let mode = d.view(s.id).unwrap().mode;
-                // Queued still, or withdrawn with the boss that sent it.
+                // Queued still, held while it is stopped, or withdrawn with
+                // the boss that sent it.
                 use workforce_desk::line::Delivery;
                 assert!(
                     mode.is_none()
-                        || matches!(m.delivery, Delivery::Queued | Delivery::Withdrawn)
+                        || matches!(
+                            m.delivery,
+                            Delivery::Queued | Delivery::Held | Delivery::Withdrawn
+                        )
                         || desks(),
                     "{ends:?}: {:?} in {mode:?}",
                     m.delivery
@@ -1170,11 +1174,13 @@ async fn a_running_session_goes_back_to_its_own_mode_when_unbound_ends() {
                 json!({"hook_event_name": "SessionStart", "session_id": "cli-1", "source": "resume"}),
             )
             .await;
-            // Typed in at its prompt, it is in once its marker comes back.
+            // Typed in at its prompt, it is in once its marker comes back;
+            // held while it was stopped, it waits on until it runs again.
             let went = eventually("the deploy settled", async || {
                 let m = d.store().line_message(queued).await.unwrap()?;
                 match m.delivery {
-                    workforce_desk::line::Delivery::Queued => None,
+                    workforce_desk::line::Delivery::Queued
+                    | workforce_desk::line::Delivery::Held => None,
                     workforce_desk::line::Delivery::Handed => {
                         let prompt = workforce_desk::line::marker(queued);
                         hook(&new_url, json!({"hook_event_name": "UserPromptSubmit", "prompt": prompt})).await;
