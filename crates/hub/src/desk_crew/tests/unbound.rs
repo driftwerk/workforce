@@ -769,9 +769,23 @@ async fn saving_asks_first_takes_a_boss_on_its_owns_session_out_of_auto() {
             .unwrap();
         let tool = overseer.tools.get("crew.set_mode").unwrap();
         let set = |mode: &str| json!({"session_id": s.id.to_string(), "mode": mode, "reason": "Routine."});
+        // Claude Code says the mode it started in on its first hook: it is
+        // between turns, so the flip starts it again at once.
+        let said = {
+            let base = base.clone();
+            tokio::spawn(async move {
+                let url = started_in(&base, s.id, "auto").await;
+                hook(
+                    &url,
+                    json!({"hook_event_name": "SessionStart", "session_id": "cli-1", "source": "resume", "permission_mode": "auto"}),
+                )
+                .await
+            })
+        };
         let done = tool.execute(set("auto")).await.unwrap();
+        said.await.unwrap();
         assert!(done.output["done"].is_string(), "{done:?}");
-        started_in(&base, s.id, "auto").await;
+        assert_eq!(d.mode_seen(s.id), Some(workforce_desk::mode::Mode::Auto));
         let not_run = tool.execute(set("bypassPermissions")).await.unwrap();
         assert!(not_run.output["done"].is_null(), "{not_run:?}");
 
