@@ -144,7 +144,14 @@ async fn opened(r: &Reached<'_>, input: &Value) -> Result<String, String> {
             item.title
         ));
     }
-    if item.held_by.is_none() && !room(store, &r.main).await.map_err(unread)? {
+    let open_already = store
+        .children(r.main.id, false)
+        .await
+        .map_err(unread)?
+        .iter()
+        .filter_map(|c| c.child.as_ref())
+        .any(|c| c.item == Some(item.id) && c.state == ChannelState::Open);
+    if !open_already && !room(store, &r.main).await.map_err(unread)? {
         return Err(format!("Not opened: {FULL}"));
     }
     let channel = open(r.bosses, r.sessions, &r.main, &item)

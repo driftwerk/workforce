@@ -18,6 +18,7 @@ use super::{
     PauseWhy, Pausing, RoundupSlot, RoundupState, SetBy, SlackThread, Tally, Transcript,
     UpdateSettings, Watch, WatchKind, WorkItem,
 };
+use crate::boss::channels::MAX_OPEN;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
 
@@ -503,6 +504,8 @@ impl BossStore for PostgresBossStore {
                  channel_state) \
              SELECT $1, $2, $3, $4, $5, $6, $7, 'open' \
              WHERE EXISTS (SELECT 1 FROM conversations WHERE id = $5 AND parent IS NULL) \
+               AND (SELECT count(*) FROM conversations \
+                   WHERE parent = $5 AND channel_state = 'open') < $8 \
              ON CONFLICT DO NOTHING",
             &[
                 &id,
@@ -512,6 +515,7 @@ impl BossStore for PostgresBossStore {
                 &parent.id,
                 &item,
                 &anchor,
+                &i64::try_from(MAX_OPEN)?,
             ],
         )
         .await?;
@@ -526,7 +530,7 @@ impl BossStore for PostgresBossStore {
             .await?
             .ok_or_else(|| {
                 eyre!(
-                    "boss conversation {} is no main one, or {id} is another key's",
+                    "boss conversation {} is no main one or has {MAX_OPEN} children open, or {id} is another key's",
                     parent.id
                 )
             })

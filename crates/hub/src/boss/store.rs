@@ -621,8 +621,10 @@ pub trait BossStore: Send + Sync {
     async fn find(&self, key: &BossKey) -> Result<Option<Conversation>>;
     /// The child of `parent`, a main conversation, for the work `item` or,
     /// with none, the thread on `anchor`, made with `id` when there is none.
-    /// An error when `parent` is a child itself, or when the child its key
-    /// names is another conversation's.
+    /// An error when `parent` is a child itself, when the child its key
+    /// names is another conversation's, or when one would be made while
+    /// [`MAX_OPEN`](crate::boss::channels::MAX_OPEN) are open beside it
+    /// already: the cap holds however many replicas open one at once.
     async fn ensure_child(
         &self,
         id: Uuid,
