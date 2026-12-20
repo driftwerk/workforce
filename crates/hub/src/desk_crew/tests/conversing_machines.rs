@@ -334,7 +334,10 @@ async fn a_machine_that_holds_its_take_is_taken_from_about_every_hold_not_every_
         "each still says Act fully is in force, and asks to be held"
     );
     let (polled, _) = takes_at_act_fully(false).await;
-    assert!(polled >= 4, "{polled} takes in 5 s from a machine that doesn't hold");
+    assert!(
+        polled >= 4,
+        "{polled} takes in 5 s from a machine that doesn't hold"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
