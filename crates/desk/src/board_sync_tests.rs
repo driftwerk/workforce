@@ -318,6 +318,7 @@ fn a_move_earns_one_comment_into_doing_or_review() {
         name: "acme-web".into(),
         engine: None,
         origin: None,
+        turn: None,
     };
     assert_eq!(
         note_for(&t, TicketState::Doing, Some(&session), None).as_deref(),

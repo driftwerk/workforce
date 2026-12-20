@@ -178,6 +178,7 @@ async fn a_read_keeps_who_in_desk_posted_a_comment_and_leaves_desk_s_own() {
             name: "acme-web".into(),
             engine: None,
             origin: None,
+            turn: None,
         };
         store
             .add_comment(

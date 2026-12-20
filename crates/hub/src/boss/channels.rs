@@ -10,6 +10,7 @@ use workforce_common::channels::desk::{dm_thread_channel, DeskMark, Weight, CONT
 use workforce_common::oversight::Oversight;
 use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, SessionStore};
 use workforce_core::text_enum;
+use workforce_desk::crew::Turn;
 
 use super::notices::quoted_own;
 use super::store::{
@@ -631,6 +632,23 @@ pub(super) async fn named(store: &dyn BossStore, c: &Conversation) -> Result<Str
             .await?
             .map_or_else(|| "a channel".into(), |i| format!("#{}", i.title)),
         None => "a thread of your DM".into(),
+    })
+}
+
+/// Which of its boss's turns a turn of `c` is, as what it sends names it:
+/// main, a work channel by its work's title, or a thread of the DM.
+pub(crate) async fn turn_of(store: &dyn BossStore, c: &Conversation) -> Result<Turn> {
+    let Some(child) = &c.child else {
+        return Ok(Turn::Main);
+    };
+    Ok(match child.item {
+        Some(item) => Turn::Channel {
+            title: store
+                .item(item)
+                .await?
+                .map_or_else(|| "a piece of work".into(), |i| i.title),
+        },
+        None => Turn::Thread,
     })
 }
 

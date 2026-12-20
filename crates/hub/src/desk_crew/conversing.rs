@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::channels::desk::DeliveryKind;
 use workforce_common::oversight::{Level, Runtime, Scope};
-use workforce_desk::crew::{By, RoundupNow};
+use workforce_desk::crew::{By, RoundupNow, Turn};
 use workforce_desk::decision::{BossDecision, DecisionKind, How, Need};
 use workforce_desk::line::{Delivery, LineMessage, Wait};
 use workforce_desk::model::Origin;
@@ -104,6 +104,7 @@ impl CrewHub {
             service,
             seen: self.desk.seen_by(scope),
             oversight,
+            turn: Turn::Main,
         })
     }
 
@@ -112,9 +113,9 @@ impl CrewHub {
         self.level_now(b.service.agent_id.as_str(), &b.oversight).0
     }
 
-    /// One of the crew's own calls, run as it is for the boss `agent` of
-    /// `scope`: a read, or what it keeps for itself.
-    pub(crate) async fn crew_call(
+    /// One of the crew's reads, run as it is for the boss `agent` of
+    /// `scope`.
+    pub(crate) async fn crew_read(
         self: &Arc<Self>,
         agent: &str,
         scope: &Scope,
@@ -122,6 +123,21 @@ impl CrewHub {
         input: Value,
     ) -> Result<Value, String> {
         CrewTool::named(self, tool, agent, scope).run(input).await
+    }
+
+    /// What the boss `agent` of `scope` keeps for itself, done as the crew
+    /// does it, in its turn `turn`.
+    pub(crate) async fn crew_call(
+        self: &Arc<Self>,
+        agent: &str,
+        scope: &Scope,
+        tool: &'static str,
+        input: Value,
+        turn: Turn,
+    ) -> Result<Value, String> {
+        CrewTool::named(self, tool, agent, scope)
+            .run_in(input, turn)
+            .await
     }
 
     /// The sessions the boss `agent` of `scope` oversees, and the person's
@@ -133,13 +149,13 @@ impl CrewHub {
         logins: bool,
     ) -> Result<Value, String> {
         let sessions = self
-            .crew_call(agent, scope, "crew.overview", json!({}))
+            .crew_read(agent, scope, "crew.overview", json!({}))
             .await?;
         Ok(match logins {
             false => sessions,
             true => json!({
                 "sessions": sessions,
-                "logins": self.crew_call(agent, scope, super::tools::LOGINS, json!({})).await?,
+                "logins": self.crew_read(agent, scope, super::tools::LOGINS, json!({})).await?,
             }),
         })
     }
@@ -694,7 +710,7 @@ impl CrewHub {
             ),
             None => prepared.reason.clone(),
         };
-        let mut by = self.by_boss(&b.service, &reason);
+        let mut by = self.by_bound(b, &reason);
         by.preference = prepared.applied.as_ref().map(|a| a.id);
         by
     }

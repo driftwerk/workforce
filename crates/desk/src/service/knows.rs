@@ -256,6 +256,7 @@ impl Desk {
             name: crew::one_line(&h.agent_name, 64),
             engine: None,
             origin: None,
+            turn: None,
         };
         let text = format!(
             "{} asked to pass on a request from {}: may it hand your boss requests?",

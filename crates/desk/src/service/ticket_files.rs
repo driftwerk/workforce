@@ -346,7 +346,7 @@ impl Desk {
             .await
             .map_err(internal)?;
         let f = match f {
-            ticket_files::Uploaded::Added(f) => f,
+            ticket_files::Uploaded::Added(f) => *f,
             ticket_files::Uploaded::TicketFull => {
                 return Err(DeskError::Invalid(format!(
                     "A ticket holds at most {} files: take one off first.",

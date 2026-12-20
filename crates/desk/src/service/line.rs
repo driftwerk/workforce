@@ -1565,7 +1565,7 @@ impl Desk {
     /// without one, which may still come later.
     fn ask_result(m: &LineMessage, answer: Option<&LineMessage>, more: bool) -> Value {
         match answer {
-            Some(a) => json!({ "answer": a.text, "from": a.from.name }),
+            Some(a) => line::answered(a),
             None if m.asked == Some(Asked::Dismissed) => json!({
                 "pending": "The person dismissed this question; carry on with your best judgement and say what you chose.",
                 "id": m.id,
@@ -2051,7 +2051,7 @@ impl Desk {
                 self.line_delivered_into(caller, &taken);
                 out.push(json!({
                     "id": taken.id,
-                    "from": taken.from.name,
+                    "from": line::label_of(&taken.from, taken.hop),
                     "kind": taken.kind,
                     "text": self.rendered(&taken).await,
                 }));

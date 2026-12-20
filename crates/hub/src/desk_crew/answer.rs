@@ -24,7 +24,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use workforce_desk::asking::Asked;
-use workforce_desk::crew::{By, Kind};
+use workforce_desk::crew::{By, Kind, Spend, Turn};
 use workforce_desk::decision::{BossDecision, How, Need};
 use workforce_desk::model::{DeskEvent, PendingApproval, SessionView};
 
@@ -290,8 +290,9 @@ impl CrewHub {
     }
 
     /// Whether `view`'s question is its Act fully boss's to answer itself
-    /// (now, or once the person has been quiet): then nothing else wakes the
-    /// boss for it.
+    /// (now, or once the person has been quiet): then no check-in wakes a
+    /// classic boss for it, and a conversation boss answers it in the turn
+    /// its notice wakes.
     pub(crate) fn answers_question_itself(&self, view: &SessionView) -> bool {
         // A boss on another hub answers questions in its own turns there,
         // woken as before: none is swallowed here.
@@ -319,6 +320,11 @@ impl CrewHub {
         let Some(boss) = self.boss_over(&view) else {
             return;
         };
+        // A boss that runs as one conversation answers it there, in the turn
+        // its notice wakes, never in a call of its own beside it.
+        if !self.runs_classic(&boss) {
+            return;
+        }
         // A boss on another hub answers questions in its own turns there.
         if self
             .question_answerer(&boss, &view, Call::Question)
@@ -430,7 +436,7 @@ impl CrewHub {
                 )
                 .await;
             }
-            Ok(Reply::Ask(ask)) => {
+            Ok((Reply::Ask(ask), _)) => {
                 self.record_question_left(boss, view, q, &ask).await;
                 self.leave(
                     boss,
@@ -441,7 +447,7 @@ impl CrewHub {
                 )
                 .await;
             }
-            Ok(Reply::Answer { text, why }) => {
+            Ok((Reply::Answer { text, why }, spent)) => {
                 let why = match why.is_empty() {
                     true => format!("it asked “{shown}”"),
                     false => format!("it asked “{shown}”: {why}"),
@@ -456,7 +462,11 @@ impl CrewHub {
                     ..Default::default()
                 };
                 match self
-                    .perform_with(&action, By::manager(boss, &d.name, &why), &order)
+                    .perform_with(
+                        &action,
+                        By::manager(boss, &d.name, &why).in_turn(Turn::Call { spent }),
+                        &order,
+                    )
                     .await
                 {
                     Ok(done) => {
@@ -564,13 +574,16 @@ impl CrewHub {
             denied: None,
         };
         match replied {
-            Ok(Reply::Answer { text, .. }) => {
+            Ok((Reply::Answer { text, .. }, spent)) => {
                 let action = Action::Deny {
                     session: view.id,
                     approval: p.id,
                 };
                 if let Err(refused) = self
-                    .perform(&action, By::manager(boss, &d.name, &text))
+                    .perform(
+                        &action,
+                        By::manager(boss, &d.name, &text).in_turn(Turn::Call { spent }),
+                    )
                     .await
                 {
                     // Let go meanwhile (the person took the session, or the
@@ -603,7 +616,7 @@ impl CrewHub {
                     .await;
                 }
             }
-            Ok(Reply::Ask(question)) => {
+            Ok((Reply::Ask(question), _)) => {
                 release();
                 self.record_question_left(boss, view, &ask, &question).await;
                 self.leave(
@@ -697,22 +710,24 @@ impl CrewHub {
             options: None,
             denied: None,
         };
-        let (action, why) = match said {
-            Ok(Review::Approve(why)) => (
+        let (action, why, spent) = match said {
+            Ok((Review::Approve(why), spent)) => (
                 Action::Approve {
                     session: view.id,
                     approval: p.id,
                 },
                 why,
+                spent,
             ),
-            Ok(Review::Changes(changes)) => (
+            Ok((Review::Changes(changes), spent)) => (
                 Action::Deny {
                     session: view.id,
                     approval: p.id,
                 },
                 changes,
+                spent,
             ),
-            Ok(Review::Ask(question)) => {
+            Ok((Review::Ask(question), _)) => {
                 release();
                 self.record_question_left(boss, view, &ask, &question).await;
                 self.leave(
@@ -749,7 +764,10 @@ impl CrewHub {
             }
         };
         if let Err(refused) = self
-            .perform(&action, By::manager(boss, &d.name, &why))
+            .perform(
+                &action,
+                By::manager(boss, &d.name, &why).in_turn(Turn::Call { spent }),
+            )
             .await
         {
             // Let go meanwhile: theirs, and nothing is said.
@@ -778,9 +796,9 @@ impl CrewHub {
     }
 
     /// `d`'s reply to `prompt` for `call`, as `read` reads it (`unread`
-    /// says why one it can't is no use): in two tries, each within
-    /// [`WITHIN`] and, when it has one, before what `deadline` holds must
-    /// open, less a margin; or why there is none.
+    /// says why one it can't is no use), with what its call spent here: in
+    /// two tries, each within [`WITHIN`] and, when it has one, before what
+    /// `deadline` holds must open, less a margin; or why there is none.
     async fn tries<T>(
         &self,
         d: &Decider,
@@ -789,7 +807,7 @@ impl CrewHub {
         deadline: Option<(chrono::DateTime<chrono::Utc>, &str)>,
         read: impl Fn(&str) -> Option<T>,
         unread: impl Fn(&str) -> String,
-    ) -> Result<T, String> {
+    ) -> Result<(T, Option<Spend>), String> {
         let mut failed = String::new();
         for _ in 0..2 {
             let within = match deadline {
@@ -803,9 +821,9 @@ impl CrewHub {
                 }
             };
             match tokio::time::timeout(within, self.answer_by(d, call, prompt, None)).await {
-                Ok(Ok(text)) => match read(&text) {
-                    Some(r) => return Ok(r),
-                    None => failed = unread(&text),
+                Ok(Ok(called)) => match read(&called.text) {
+                    Some(r) => return Ok((r, called.spent)),
+                    None => failed = unread(&called.text),
                 },
                 Ok(Err(e)) => {
                     failed = e.said();

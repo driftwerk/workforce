@@ -284,7 +284,7 @@ impl CrewHub {
             None => reason.to_string(),
         };
         let o = &b.oversight;
-        let mut by = self.by_boss(&b.service, &reason);
+        let mut by = self.by_bound(b, &reason);
         by.preference = applied.as_ref().map(|a| a.id);
         let (kept, action) = (&kept, &action);
         let (gate, conversation) = match decided {

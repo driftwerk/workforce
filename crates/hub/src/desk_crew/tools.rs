@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use workforce_agent::tools::{Tool, ToolResult};
 use workforce_common::oversight::{Level, Oversight, Scope};
 use workforce_desk::charge::Wheel;
-use workforce_desk::crew::{self, Item, ItemState};
+use workforce_desk::crew::{self, Item, ItemState, Turn};
 use workforce_desk::scope::Seen;
 
 use crate::serve::AgentService;
@@ -229,6 +229,15 @@ pub(crate) struct Bound {
     pub service: Arc<AgentService>,
     pub oversight: Oversight,
     pub seen: Seen,
+    /// The boss's turn the tool is called in.
+    pub turn: Turn,
+}
+
+impl Bound {
+    /// The same, called in the boss's turn `turn`.
+    pub(crate) fn in_turn(self, turn: Turn) -> Self {
+        Self { turn, ..self }
+    }
 }
 
 fn reason_schema() -> Value {
@@ -743,7 +752,7 @@ impl CrewTool {
         };
         crew.review_head(b, &mut action, &mut kept).await?;
         let input = &kept;
-        let mut by = crew.by_boss(&b.service, &reason);
+        let mut by = crew.by_bound(b, &reason);
         by.preference = applied.as_ref().map(|a| a.id);
         let action = crew.as_sent(&action).await?;
         let level = crew.level_now(b.service.agent_id.as_str(), oversight).0;
@@ -1707,8 +1716,14 @@ impl Tool for CrewTool {
 }
 
 impl CrewTool {
-    /// What its call with `input` comes to.
+    /// What its call with `input` comes to, in one of its boss's classic
+    /// turns.
     pub(crate) async fn run(&self, input: Value) -> Result<Value, String> {
+        self.run_in(input, Turn::Classic).await
+    }
+
+    /// [`Self::run`], called in its boss's turn `turn`.
+    pub(crate) async fn run_in(&self, input: Value, turn: Turn) -> Result<Value, String> {
         let crew = self.crew.upgrade().ok_or("Desk is not running.")?;
         // Only while it still oversees this scope.
         let (service, oversight) = crew
@@ -1719,6 +1734,7 @@ impl CrewTool {
             service,
             oversight,
             seen: crew.desk.seen_by(&self.scope),
+            turn,
         };
         if let Some(relayed) = self.relayed(&crew, &bound, &input).await {
             relayed

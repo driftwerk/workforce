@@ -1560,7 +1560,7 @@ impl CrewHub {
             goal_ticket,
         };
         let boss = Party::manager(b.service.agent_id.as_str(), &name_of(&b.service));
-        let by = self.by_boss(&b.service, "It proposed a plan.");
+        let by = self.by_bound(b, "It proposed a plan.");
         let p = match self.desk.propose_plan(new, &boss, &by).await {
             Ok(p) => p,
             Err(e) => {
@@ -1622,7 +1622,7 @@ impl CrewHub {
             Some(_) => "The person said",
         };
         let reason = format!("{lead}: “{}”", crew::one_line(said, 300));
-        let by = self.by_at_level(self.by_boss(&b.service, &reason), &b.oversight);
+        let by = self.by_at_level(self.by_bound(b, &reason), &b.oversight);
         self.desk
             .approve_agreed(p.summary.plan.id, p.summary.plan.revision, said, at, &by)
             .await
@@ -1764,7 +1764,7 @@ impl CrewHub {
             why: Some(why.to_string()),
         };
         let engine = Engine::parse(o.work.engine.trim()).unwrap_or(Engine::Claude);
-        let by = self.by_boss(&b.service, why);
+        let by = self.by_bound(b, why);
         let name = name_of(&b.service);
         let regroup = match str_of(input, "group") {
             Some(named) => Some(self.group_named(b, named)?),
@@ -3589,7 +3589,7 @@ impl CrewHub {
                 return Err("Quote the person's own words asking for it (person_said): only they end or remove a plan.".into())
             }
         }
-        let by = By::manager(agent, &name_of(&b.service), why);
+        let by = By::manager(agent, &name_of(&b.service), why).in_turn(b.turn.clone());
         let ending = match remove {
             true => plan::Ending::Remove,
             false => plan::Ending::End,

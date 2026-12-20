@@ -246,6 +246,19 @@ fn why_of(by: &By) -> String {
     by.reason.clone().unwrap_or_default()
 }
 
+/// A decision's short why, saying what the call of its own that made it
+/// spent when one did: the person's to read, never a session's.
+fn with_spend(why: String, by: &By) -> String {
+    match (
+        by.party.turn.as_ref().and_then(crew::Turn::spent),
+        why.trim(),
+    ) {
+        (None, _) => why,
+        (Some(s), "") => format!("Decided in {}.", s.said()),
+        (Some(s), w) => format!("{} ({}).", w.trim_end_matches('.'), s.said()),
+    }
+}
+
 /// Decisions being kept. An update says the decisions timed after its last
 /// and up to now, then moves its mark to now; a decision timed before now
 /// but written after it read them would never be said. So each decision is
@@ -470,6 +483,7 @@ impl CrewHub {
         };
         let mut d = BossDecision::new(&boss, need, &what, &why_of(by), how)
             .briefly(&brief, message_of(action));
+        d.brief_why = with_spend(d.brief_why, by);
         d.need_ref = need_ref;
         d.session = session_of(action, done);
         d.preference = by.preference;

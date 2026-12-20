@@ -709,7 +709,8 @@ impl CrewHub {
                 }
                 Settle::Escalate(why) => {
                     let why = gave_up.as_deref().unwrap_or(why);
-                    let by = By::manager(service.agent_id.as_str(), &name_of(&service), why);
+                    let by = By::manager(service.agent_id.as_str(), &name_of(&service), why)
+                        .in_turn(crew::Turn::Classic);
                     let _ = self.escalate(ask.id, &by, why, Vec::new(), None).await;
                 }
                 Settle::Answer(text) => {
@@ -721,7 +722,8 @@ impl CrewHub {
                         }
                         r => r,
                     };
-                    let by = By::manager(service.agent_id.as_str(), &name_of(&service), &reason);
+                    let by = By::manager(service.agent_id.as_str(), &name_of(&service), &reason)
+                        .in_turn(crew::Turn::Classic);
                     let action = Action::Nudge {
                         to: Target::Session(session),
                         message: text,
@@ -1458,6 +1460,7 @@ mod tests {
             name: "Legacy removal".into(),
             engine: None,
             origin: None,
+            turn: None,
         };
         let to = crew::Party::manager("desk", "Desk");
         let said = |kind, text: String| LineMessage::new(from.clone(), to.clone(), kind, text, 1);

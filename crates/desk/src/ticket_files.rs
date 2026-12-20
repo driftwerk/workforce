@@ -35,7 +35,7 @@ pub const UPLOADS_PER_BOARD: i64 = 1024 * 1024 * 1024;
 /// What adding an upload came to.
 #[derive(Debug)]
 pub enum Uploaded {
-    Added(TicketFile),
+    Added(Box<TicketFile>),
     /// The ticket holds [`UPLOADS_PER_TICKET`] files already.
     TicketFull,
     /// Its board's files would pass [`UPLOADS_PER_BOARD`].
@@ -782,7 +782,7 @@ impl DeskStore {
         )
         .await?;
         tx.commit().await?;
-        Ok(Uploaded::Added(f))
+        Ok(Uploaded::Added(Box::new(f)))
     }
 
     /// Takes the upload `id` off `ticket`. Whether there was one.

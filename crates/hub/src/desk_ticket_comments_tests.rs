@@ -308,6 +308,7 @@ async fn no_one_but_the_person_posts_to_the_issue() {
                 name: "acme-web".into(),
                 engine: None,
                 origin: None,
+                turn: None,
             },
             ..workforce_desk::crew::By::you()
         };
