@@ -55,6 +55,7 @@ fn unread(e: GithubError) -> Unread {
     match e {
         GithubError::NotConnected => Unread::NotConnected,
         GithubError::RateLimited { retry_after, .. } => Unread::RateLimited(retry_after),
+        e @ GithubError::NotFound => Unread::Other(e.to_string()),
         GithubError::Other(said) => Unread::Other(said),
     }
 }

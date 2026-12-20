@@ -585,7 +585,8 @@ impl CrewTool {
             super::directives::NAME => Box::pin(crew.directives_tool(b, input)).await,
             super::cadence_tool::NAME => crew.cadence_tool(b, input).await,
             // The person's GitHub, as them: no scope of Desk's to keep to.
-            super::github::PR | super::github::BRANCH | super::github::CI => super::github::read(
+            super::github::PR => crew.pr_tool(&b.service, input).await,
+            super::github::BRANCH | super::github::CI => super::github::read(
                 b.service.vault.clone(),
                 b.service.global_vault.clone(),
                 &b.service.config,

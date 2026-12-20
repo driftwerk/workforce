@@ -1354,6 +1354,47 @@ async fn a_session_judged_done_closes_after_a_restart_and_never_one_the_person_t
     .await;
 }
 
+/// A pull request a session's account names that GitHub has nothing of
+/// for the person (a number named in another repository than its
+/// folder's) is left out, so its boss's word closes it; one GitHub
+/// couldn't be read for still keeps it open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_request_github_has_nothing_of_never_keeps_a_finished_session_open() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", ACT, &[]).await;
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        let since = chrono::Utc::now();
+        let web = base.join("web");
+        repo(&web, "git@github.com:acme/web.git");
+        let elsewhere = finished(&d, &crew, &base, &web, "fix-elsewhere", &boss, How::Started).await;
+        super::plan_watch::names_pr(&d, elsewhere.id, 21).await;
+        crew.pull_missing("acme/web", 21);
+        let unread = finished(&d, &crew, &base, &web, "fix-unread", &boss, How::Started).await;
+        super::plan_watch::names_pr(&d, unread.id, 22).await;
+
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        eventually("the one whose PR isn't on GitHub closed", async || {
+            (closed_why(&d, since).await
+                == vec![(
+                    elsewhere.id,
+                    "It finished its work: the release is out.".to_string(),
+                )])
+            .then_some(())
+        })
+        .await;
+        let unread_v = d.view(unread.id).unwrap();
+        eventually("why the unread one stays said", async || {
+            crew.kept_said(unread_v.id, "GitHub couldn't say how its PR #22 stands")
+                .then_some(())
+        })
+        .await;
+        assert_ne!(state(&d, unread.id), SessionState::Closed);
+    })
+    .await;
+}
+
 /// A session the boss started whose ticket a newer session carries now is
 /// finished (DW-860), its pull request still open with it: the sweep closes
 /// it. One whose ticket is still its own stays.

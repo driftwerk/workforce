@@ -60,7 +60,7 @@ use workforce_desk::plan::{PrRef, ReviewLink};
 use workforce_desk::update::{ClosedKind, ClosedSession};
 
 use super::actions::Action;
-use super::github_seen::Pull;
+use super::github_seen::{Pull, Unseen};
 use super::review::full_name;
 use super::workspace::{self, folder, held, origin_of, pull_ref};
 use super::{name_of, AgentService, CrewHub};
@@ -1157,7 +1157,9 @@ impl CrewHub {
     /// The pull request `of` names, as GitHub says it now; none when it
     /// couldn't be read.
     async fn pull_for(&self, service: &Arc<AgentService>, of: &StartedFor) -> Option<Pull> {
-        self.pull(service, &full_name(of.pr()), of.number()).await
+        self.pull(service, &full_name(of.pr()), of.number())
+            .await
+            .ok()
     }
 
     /// Clears what `v`, a session `service`'s boss started, still asks the
@@ -1290,7 +1292,9 @@ impl CrewHub {
     }
 
     /// The pull requests `v`'s account names, each as GitHub says now
-    /// (none where it couldn't be read).
+    /// (none where it couldn't be read); one GitHub has nothing of for the
+    /// person (a number named in another repository than its folder's, say)
+    /// is left out.
     pub(super) async fn pulls_of(
         &self,
         service: &Arc<AgentService>,
@@ -1321,7 +1325,10 @@ impl CrewHub {
         }
         let mut out = Vec::new();
         for (repo, n) in seen.into_iter().take(PULLS_MAX) {
-            out.push((n, self.pull(service, &repo, n).await));
+            match self.pull(service, &repo, n).await {
+                Err(Unseen::NotFound) => {}
+                got => out.push((n, got.ok())),
+            }
         }
         out
     }

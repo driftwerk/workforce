@@ -3,8 +3,11 @@
 //! inside a session read the same pull requests, by number or by branch.
 //!
 //! - **Kept.** A merged or closed pull request is read once, an open one
-//!   again after [`PULL_AGAIN`], a branch's list after [`BRANCH_AGAIN`];
-//!   the least lately used go past [`KEPT`].
+//!   again after [`PULL_AGAIN`] (for the boss, at once while GitHub works
+//!   out whether it can merge), a branch's list after [`BRANCH_AGAIN`], and what GitHub
+//!   has nothing of for the person after [`MISSING_FOR`]; the least lately
+//!   used go past [`KEPT`]. [`Freshness::Now`] reads it again whatever is
+//!   kept.
 //! - **Paced.** At most [`PACE`] reads a minute, the rest answered from
 //!   what is kept, said with when it was read.
 //! - **Held off.** GitHub rate-limiting Desk, nothing is read until it says
@@ -32,6 +35,10 @@ use super::{AgentService, CrewHub};
 const PULL_AGAIN: Duration = Duration::from_secs(5 * 60);
 /// How long a branch's pull requests are believed.
 const BRANCH_AGAIN: Duration = Duration::from_secs(5 * 60);
+/// How long GitHub having nothing there for the person is believed: a
+/// pull request number guessed in the wrong repository isn't read again
+/// every look.
+const MISSING_FOR: Duration = Duration::from_secs(6 * 60 * 60);
 /// The most pull requests, and the most branches, kept.
 const KEPT: usize = 512;
 /// The most reads in [`PACE_WITHIN`].
@@ -41,6 +48,13 @@ const PACE_WITHIN: Duration = Duration::from_secs(60);
 const HOLD: Duration = Duration::from_secs(15 * 60);
 /// How long GitHub not connected is believed.
 const NOT_CONNECTED_FOR: Duration = Duration::from_secs(10 * 60);
+/// What the boss is told when GitHub is rate-limiting Desk and nothing of
+/// the pull request is kept.
+const RATE_LIMITED: &str =
+    "GitHub is rate-limiting Desk, so this can't be checked now: try again later.";
+/// What the boss is told when Desk has read GitHub as often as it does in
+/// a minute and nothing of the pull request is kept.
+const PACED: &str = "Desk has read GitHub as often as it does this minute: try again in a minute.";
 /// The most failed checks named.
 const FAILED_NAMED: usize = 5;
 
@@ -63,6 +77,9 @@ pub(crate) struct Pull {
     /// When it merged, as GitHub says.
     pub merged_at: Option<String>,
     pub url: Option<String>,
+    /// GitHub's answer whole, as the boss is shown it
+    /// ([`github::shaped`]).
+    pub said: Value,
 }
 
 impl Pull {
@@ -87,8 +104,27 @@ impl Pull {
                 .collect(),
             merged_at: text(&got["merged_at"]),
             url: text(&got["html_url"]),
+            said: got.clone(),
         }
     }
+
+    /// Whether GitHub was still working out if it can merge: open, with its
+    /// mergeability said and not known yet.
+    fn settling(&self) -> bool {
+        self.open && self.said.get("mergeable").is_some_and(Value::is_null)
+    }
+}
+
+/// Whether what is kept of a pull request is believed, or it is read again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Freshness {
+    /// What is kept, while it is believed.
+    Kept,
+    /// What is kept, while it is believed and GitHub knew then whether an
+    /// open one can merge: as the boss checks it.
+    Settled,
+    /// Read from GitHub now: before a merge, say.
+    Now,
 }
 
 fn text(v: &Value) -> Option<String> {
@@ -151,6 +187,8 @@ impl<T> Seen<T> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Unseen {
     NotConnected,
+    /// GitHub has nothing there that the person's key can see.
+    NotFound,
     /// Nothing is kept, and nothing is read now.
     Held(Held),
     /// GitHub couldn't be read, in the words the boss is told.
@@ -186,11 +224,12 @@ pub(crate) struct GithubSeen {
     gate: Gate,
 }
 
-/// One kind of answer: what is kept of each, and the reads of them being
-/// made, each to be answered to whoever waits on it.
+/// One kind of answer: what is kept of each (none where GitHub has
+/// nothing there), and the reads of them being made, each to be answered
+/// to whoever waits on it.
 #[derive(Debug, Default)]
 struct Shelf<K, T> {
-    kept: HashMap<K, Kept<T>>,
+    kept: HashMap<K, Kept<Option<T>>>,
     reading: HashMap<K, watch::Receiver<Option<Answer<T>>>>,
 }
 
@@ -266,7 +305,7 @@ impl Gate {
             Err(GithubError::RateLimited { retry_after, .. }) => {
                 self.held_until = Some(now + retry_after.unwrap_or(HOLD));
             }
-            Err(GithubError::Other(_)) => {}
+            Err(GithubError::NotFound | GithubError::Other(_)) => {}
         }
     }
 }
@@ -337,16 +376,29 @@ fn failed<T>(kept: Option<Seen<T>>, error: GithubError) -> Result<Seen<T>, Unsee
     }
 }
 
+/// What is kept answers: none, GitHub has nothing there.
+fn found<T>(seen: Seen<Option<T>>) -> Answer<T> {
+    match seen.value {
+        Some(value) => Ok(Seen {
+            value,
+            at: seen.at,
+            held: seen.held,
+        }),
+        None => Err(Unseen::NotFound),
+    }
+}
+
 /// What `key` answers through `seen`, `on` its kind's shelf: what is kept
 /// when it is `fresh`, else what `read` gets, made a `T` by `of`, when
-/// GitHub may be read now, else what is kept, said held. One read of `key`
-/// at a time: whoever asks meanwhile is given its answer, and reads again
-/// when it is dropped unanswered.
+/// GitHub may be read now, else what is kept, said held. GitHub having
+/// nothing there is kept too. One read of `key` at a time: whoever asks
+/// meanwhile is given its answer, and reads again when it is dropped
+/// unanswered.
 async fn through<K, T, F>(
     seen: &Mutex<GithubSeen>,
     on: Side<K, T>,
     key: K,
-    fresh: impl Fn(&Kept<T>) -> bool,
+    fresh: impl Fn(&Kept<Option<T>>) -> bool,
     read: impl FnOnce() -> F,
     of: impl FnOnce(&Value) -> T,
     now: Instant,
@@ -364,7 +416,7 @@ where
                 Some(waiting) => waiting.clone(),
                 None => {
                     if let Some(answer) = kept_or_read(&mut shelf.kept, gate, &key, &fresh, now)? {
-                        return Ok(answer);
+                        return found(answer);
                     }
                     let (answer, waiting) = watch::channel(None);
                     shelf.reading.insert(key.clone(), waiting);
@@ -388,29 +440,51 @@ where
         let (shelf, gate) = on(&mut s);
         gate.learn(&got, now);
         match got {
-            Ok(got) => Ok(keep(&mut shelf.kept, flight.key.clone(), of(&got), now)),
+            Ok(got) => Ok(keep(
+                &mut shelf.kept,
+                flight.key.clone(),
+                Some(of(&got)),
+                now,
+            )),
+            Err(GithubError::NotFound) => Ok(keep(&mut shelf.kept, flight.key.clone(), None, now)),
             Err(e) => failed(shelf.kept.get(&flight.key).map(|k| k.seen(None)), e),
         }
+        .and_then(found)
     };
     flight.answer.send_replace(Some(answer.clone()));
     answer
 }
 
+/// Whether what is `kept` is still believed at `now`: GitHub having
+/// nothing there for [`MISSING_FOR`], else while it `holds` at its age.
+fn believed<T>(kept: &Kept<Option<T>>, now: Instant, holds: impl Fn(&T, Duration) -> bool) -> bool {
+    let age = now.saturating_duration_since(kept.read);
+    kept.value
+        .as_ref()
+        .map_or(age < MISSING_FOR, |value| holds(value, age))
+}
+
 /// Pull request `n` of `repo`, through `seen`, read with `read` when GitHub
-/// is to be read at `now`.
+/// is to be read at `now`, whatever is kept when `freshness` says now.
 pub(crate) async fn pull<R, F>(
     seen: &Mutex<GithubSeen>,
     read: &R,
     repo: &str,
     n: u64,
+    freshness: Freshness,
     now: Instant,
 ) -> Answer<Pull>
 where
     R: Fn(&'static str, Value) -> F,
     F: Future<Output = Result<Value, GithubError>>,
 {
-    let fresh =
-        |k: &Kept<Pull>| !k.value.open || now.saturating_duration_since(k.read) < PULL_AGAIN;
+    let fresh = |k: &Kept<Option<Pull>>| {
+        freshness != Freshness::Now
+            && believed(k, now, |p: &Pull, age| {
+                !p.open
+                    || (age < PULL_AGAIN && !(freshness == Freshness::Settled && p.settling()))
+            })
+    };
     through(
         seen,
         pulls,
@@ -436,7 +510,7 @@ where
     R: Fn(&'static str, Value) -> F,
     F: Future<Output = Result<Value, GithubError>>,
 {
-    let fresh = |k: &Kept<Vec<Listed>>| now.saturating_duration_since(k.read) < BRANCH_AGAIN;
+    let fresh = |k: &Kept<Option<Vec<Listed>>>| believed(k, now, |_, age| age < BRANCH_AGAIN);
     let listed = through(
         seen,
         branches,
@@ -450,7 +524,7 @@ where
     let Some(n) = its_pull(&listed.value) else {
         return Ok(listed.map(|_| None));
     };
-    let p = pull(seen, read, repo, n, now).await?;
+    let p = pull(seen, read, repo, n, Freshness::Kept, now).await?;
     Ok(Seen {
         at: p.at.min(listed.at),
         held: listed.held.or(p.held),
@@ -494,12 +568,12 @@ impl GithubSeen {
             .kept
             .get(&(repo.to_string(), branch.to_string()))
             .filter(|k| fresh(k.read))?;
-        let n = its_pull(&listed.value)?;
+        let n = its_pull(listed.value.as_deref()?)?;
         self.pulls
             .kept
             .get(&(repo.to_string(), n))
             .filter(|k| fresh(k.read))
-            .map(|k| k.value.clone())
+            .and_then(|k| k.value.clone())
     }
 
     /// Pull request `n` of `repo` as GitHub last said, however long ago:
@@ -509,7 +583,7 @@ impl GithubSeen {
             .kept
             .iter()
             .find(|((r, m), _)| *m == n && r.eq_ignore_ascii_case(repo))
-            .map(|(_, k)| k.value.clone())
+            .and_then(|(_, k)| k.value.clone())
     }
 
     /// Forgets what GitHub said of `branch` of `repo` and of its pull
@@ -519,7 +593,7 @@ impl GithubSeen {
             .branches
             .kept
             .remove(&(repo.to_string(), branch.to_string()));
-        if let Some(n) = listed.and_then(|k| its_pull(&k.value)) {
+        if let Some(n) = listed.and_then(|k| its_pull(k.value.as_deref()?)) {
             self.pulls.kept.remove(&(repo.to_string(), n));
         }
     }
@@ -561,15 +635,77 @@ impl CrewHub {
         service: &Arc<AgentService>,
         repo: &str,
         n: u64,
-    ) -> Option<Pull> {
-        let read = self.github_reader(service)?;
-        match pull(&self.github_seen, &read, repo, n, Instant::now()).await {
-            Ok(seen) => Some(seen.value),
-            Err(e) => {
-                tracing::info!(%repo, n, error = ?e, "a session's pull request couldn't be read");
-                None
-            }
+    ) -> Result<Pull, Unseen> {
+        let read = self.github_reader(service).ok_or(Unseen::NotConnected)?;
+        pull(
+            &self.github_seen,
+            &read,
+            repo,
+            n,
+            Freshness::Kept,
+            Instant::now(),
+        )
+        .await
+        .map(|seen| seen.value)
+        .inspect_err(|e| {
+            tracing::info!(%repo, n, error = ?e, "a session's pull request couldn't be read");
+        })
+    }
+
+    /// crew.github_pr for `service`'s boss: through what is kept when the
+    /// person whose turn it is is the one Desk reads GitHub as, read again
+    /// now when `fresh` asks; else read as them now, nothing kept.
+    pub(super) async fn pr_tool(
+        &self,
+        service: &Arc<AgentService>,
+        input: &Value,
+    ) -> Result<Value, String> {
+        let turn = workforce_agent::runner::CURRENT_USER_ID
+            .try_with(Clone::clone)
+            .ok();
+        let read = self
+            .github_reader(service)
+            .filter(|_| turn.is_some() && turn == self.person(Some(service)));
+        let Some(read) = read else {
+            return github::read(
+                service.vault.clone(),
+                service.global_vault.clone(),
+                &service.config,
+                &service.tools,
+                github::PR,
+                input,
+            )
+            .await
+            .map_err(|e| e.to_string());
+        };
+        let (repo, n) = github::pull_named(input).map_err(|e| e.to_string())?;
+        let freshness = match input["fresh"].as_bool() {
+            Some(true) => Freshness::Now,
+            _ => Freshness::Settled,
+        };
+        let asked = Utc::now();
+        let seen = pull(&self.github_seen, &read, &repo, n, freshness, Instant::now())
+            .await
+            .map_err(|e| match e {
+                Unseen::NotConnected => github::NOT_CONNECTED.to_string(),
+                Unseen::NotFound => github::NOT_FOUND.to_string(),
+                Unseen::Held(Held::Limited) => RATE_LIMITED.to_string(),
+                Unseen::Held(Held::Paced) => PACED.to_string(),
+                Unseen::Failed(said) => said,
+            })?;
+        let mut out = github::shaped(github::PR, &seen.value.said);
+        let tz = self.desk.timezone();
+        if let Some(as_of) = seen.note(&tz).or_else(|| {
+            (seen.at < asked).then(|| {
+                format!(
+                    "as of {}; read it again with fresh: true",
+                    seen.at.with_timezone(&tz).format("%H:%M")
+                )
+            })
+        }) {
+            out["as_of"] = json!(as_of);
         }
+        Ok(out)
     }
 
     /// The pull request that is `branch`'s work on `repo`, as GitHub says,
@@ -604,7 +740,19 @@ impl CrewHub {
         keep(
             &mut self.github_seen.lock().pulls.kept,
             (repo.to_string(), n),
-            p,
+            Some(p),
+            Instant::now(),
+        );
+    }
+
+    /// Takes GitHub as having no pull request `n` of `repo` for the person
+    /// now.
+    #[cfg(test)]
+    pub(crate) fn pull_missing(&self, repo: &str, n: u64) {
+        keep(
+            &mut self.github_seen.lock().pulls.kept,
+            (repo.to_string(), n),
+            None,
             Instant::now(),
         );
     }
@@ -621,7 +769,7 @@ impl CrewHub {
         keep(
             &mut self.github_seen.lock().branches.kept,
             (repo.to_string(), branch.to_string()),
-            vec![listed],
+            Some(vec![listed]),
             Instant::now(),
         );
     }
@@ -647,13 +795,13 @@ mod tests {
             merged: false,
         };
         let branch_key = (repo.to_string(), branch.to_string());
-        keep(&mut seen.branches.kept, branch_key, vec![listed], t0);
+        keep(&mut seen.branches.kept, branch_key, Some(vec![listed]), t0);
         let p = Pull {
             number: 7,
             open: true,
             ..Default::default()
         };
-        keep(&mut seen.pulls.kept, (repo.to_string(), 7), p, t0 + MINUTE);
+        keep(&mut seen.pulls.kept, (repo.to_string(), 7), Some(p), t0 + MINUTE);
         let kept = |seen: &GithubSeen, at, within| {
             seen.branch_kept(repo, branch, at, within).map(|p| p.number)
         };
@@ -707,18 +855,71 @@ mod tests {
         let read = |name, input| h.fetch("ann", name, input);
         let seen = Mutex::new(GithubSeen::default());
         let t0 = Instant::now();
-        let open = pull(&seen, &read, "acme/web", 7, t0).await.unwrap();
+        let open = pull(&seen, &read, "acme/web", 7, Freshness::Kept, t0).await.unwrap();
         assert!(open.value.open && open.value.draft && open.held.is_none());
         assert_eq!(open.value.head.as_deref(), Some("abc"));
-        pull(&seen, &read, "acme/web", 7, t0 + 4 * MINUTE)
+        pull(&seen, &read, "acme/web", 7, Freshness::Kept, t0 + 4 * MINUTE)
             .await
             .unwrap();
-        pull(&seen, &read, "acme/web", 7, t0 + 6 * MINUTE)
+        pull(&seen, &read, "acme/web", 7, Freshness::Kept, t0 + 6 * MINUTE)
             .await
             .unwrap();
         for at in [t0, t0 + 60 * MINUTE] {
-            let merged = pull(&seen, &read, "acme/web", 8, at).await.unwrap();
+            let merged = pull(&seen, &read, "acme/web", 8, Freshness::Kept, at).await.unwrap();
             assert!(merged.value.merged && !merged.value.open);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_github_has_nothing_of_is_read_again_after_six_hours_or_when_asked_fresh() {
+        let server = MockServer::start().await;
+        no_writes(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/web/pulls/404"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})))
+            .expect(3)
+            .mount(&server)
+            .await;
+        the_rest(&server).await;
+        let h = hub(&server);
+        let read = |name, input| h.fetch("ann", name, input);
+        let seen = Mutex::new(GithubSeen::default());
+        let t0 = Instant::now();
+        for (freshness, at) in [
+            (Freshness::Kept, t0),
+            (Freshness::Kept, t0 + 5 * 60 * MINUTE),
+            (Freshness::Now, t0 + 5 * 60 * MINUTE),
+            (Freshness::Kept, t0 + 12 * 60 * MINUTE),
+        ] {
+            assert_eq!(
+                pull(&seen, &read, "acme/web", 404, freshness, at).await,
+                Err(Unseen::NotFound)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_pull_request_is_read_again_when_asked_fresh_or_while_its_mergeability_settles() {
+        let server = MockServer::start().await;
+        no_writes(&server).await;
+        pr_at(&server, 7, json!({"number": 7, "state": "open", "mergeable": true}), 2).await;
+        pr_at(&server, 8, json!({"number": 8, "state": "open", "mergeable": null}), 2).await;
+        the_rest(&server).await;
+        let h = hub(&server);
+        let read = |name, input| h.fetch("ann", name, input);
+        let seen = Mutex::new(GithubSeen::default());
+        let t0 = Instant::now();
+        for (n, freshness) in [
+            (7, Freshness::Kept),
+            (7, Freshness::Kept),
+            (7, Freshness::Now),
+            (8, Freshness::Settled),
+            (8, Freshness::Settled),
+        ] {
+            let p = pull(&seen, &read, "acme/web", n, freshness, t0 + MINUTE)
+                .await
+                .unwrap();
+            assert_eq!(p.value.said["number"], n);
         }
     }
 
@@ -740,22 +941,22 @@ mod tests {
         let read = |name, input| h.fetch("ann", name, input);
         let seen = Mutex::new(GithubSeen::default());
         let t0 = Instant::now();
-        pull(&seen, &read, "acme/web", 1, t0).await.unwrap();
+        pull(&seen, &read, "acme/web", 1, Freshness::Kept, t0).await.unwrap();
         let later = t0 + 6 * MINUTE;
         for n in 2..=31 {
-            let p = pull(&seen, &read, "acme/web", n, later).await.unwrap();
+            let p = pull(&seen, &read, "acme/web", n, Freshness::Kept, later).await.unwrap();
             assert_eq!(p.held, None, "read {n}");
         }
-        let kept = pull(&seen, &read, "acme/web", 1, later).await.unwrap();
+        let kept = pull(&seen, &read, "acme/web", 1, Freshness::Kept, later).await.unwrap();
         assert_eq!(kept.held, Some(Held::Paced));
         assert!(kept
             .note(&chrono_tz::UTC)
             .is_some_and(|n| n.starts_with("as of ")));
         assert_eq!(
-            pull(&seen, &read, "acme/web", 32, later).await,
+            pull(&seen, &read, "acme/web", 32, Freshness::Kept, later).await,
             Err(Unseen::Held(Held::Paced))
         );
-        let p = pull(&seen, &read, "acme/web", 1, later + MINUTE)
+        let p = pull(&seen, &read, "acme/web", 1, Freshness::Kept, later + MINUTE)
             .await
             .unwrap();
         assert_eq!(p.held, None, "a minute on, it reads again");
@@ -790,8 +991,8 @@ mod tests {
         let read = |name, input| h.fetch("ann", name, input);
         let seen = Mutex::new(GithubSeen::default());
         let t0 = Instant::now();
-        pull(&seen, &read, "acme/web", 9, t0).await.unwrap();
-        let limited = pull(&seen, &read, "acme/web", 9, t0 + 6 * MINUTE)
+        pull(&seen, &read, "acme/web", 9, Freshness::Kept, t0).await.unwrap();
+        let limited = pull(&seen, &read, "acme/web", 9, Freshness::Kept, t0 + 6 * MINUTE)
             .await
             .unwrap();
         assert_eq!(limited.held, Some(Held::Limited));
@@ -800,10 +1001,10 @@ mod tests {
             .note(&chrono_tz::UTC)
             .is_some_and(|n| n.starts_with("GitHub is rate-limiting Desk; CI as of ")));
         assert_eq!(
-            pull(&seen, &read, "acme/web", 10, t0 + 7 * MINUTE).await,
+            pull(&seen, &read, "acme/web", 10, Freshness::Kept, t0 + 7 * MINUTE).await,
             Err(Unseen::Held(Held::Limited))
         );
-        let again = pull(&seen, &read, "acme/web", 9, t0 + 9 * MINUTE)
+        let again = pull(&seen, &read, "acme/web", 9, Freshness::Kept, t0 + 9 * MINUTE)
             .await
             .unwrap();
         assert_eq!(again.held, None, "past its retry, it reads again");
@@ -854,8 +1055,8 @@ mod tests {
         let seen = Mutex::new(GithubSeen::default());
         let t0 = Instant::now();
         let (a, b) = tokio::join!(
-            pull(&seen, &read, "acme/web", 4, t0),
-            pull(&seen, &read, "acme/web", 4, t0)
+            pull(&seen, &read, "acme/web", 4, Freshness::Kept, t0),
+            pull(&seen, &read, "acme/web", 4, Freshness::Kept, t0)
         );
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(a, b);
@@ -872,11 +1073,11 @@ mod tests {
         let t0 = Instant::now();
         let dropped = tokio::time::timeout(
             Duration::from_millis(20),
-            pull(&seen, &read, "acme/web", 4, t0),
+            pull(&seen, &read, "acme/web", 4, Freshness::Kept, t0),
         );
         let waited = async {
             tokio::time::sleep(Duration::from_millis(5)).await;
-            pull(&seen, &read, "acme/web", 4, t0).await
+            pull(&seen, &read, "acme/web", 4, Freshness::Kept, t0).await
         };
         let (dropped, waited) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(dropped, waited)
@@ -908,7 +1109,10 @@ mod tests {
                     crew.branch_pull(&a, "acme/web", "fix").await,
                     Err(Unseen::NotConnected)
                 );
-                assert_eq!(crew.pull(&a, "acme/web", 7).await, None);
+                assert_eq!(
+                    crew.pull(&a, "acme/web", 7).await,
+                    Err(Unseen::NotConnected)
+                );
                 {
                     let s = crew.github_seen.lock();
                     assert!(s.gate.not_connected_at.is_none() && s.gate.reads.is_empty());
@@ -924,6 +1128,55 @@ mod tests {
                     "the person's GitHub isn't connected"
                 );
                 assert_eq!(crew.github_seen.lock().gate.reads.len(), 1, "read as them");
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_bosss_pr_check_is_given_what_is_kept_for_its_person_and_read_now_when_fresh() {
+        use super::super::tests::{agent, desk, hub, FAST, PERSON};
+        use workforce_agent::runner::CURRENT_USER_ID;
+        workforce_postgres::test_support::with_test_pool(
+            workforce_desk::store::build_pool,
+            |pool| async move {
+                let dir = tempfile::tempdir().unwrap();
+                let (a, _llm) = agent(dir.path(), "desk", "ok").await;
+                let d = desk(pool, dir.path()).await;
+                let crew = CrewHub::start(
+                    hub(std::slice::from_ref(&a)),
+                    d,
+                    FAST,
+                    tokio_util::sync::CancellationToken::new(),
+                );
+                let dm = a
+                    .sessions
+                    .get_or_create(workforce_common::channels::DESK_CHANNEL, PERSON, "desk")
+                    .unwrap();
+                a.sessions.save(&dm).unwrap();
+                let said = json!({"number": 7, "state": "open", "mergeable": true, "head_sha": "abc"});
+                crew.pull_seen("acme/web", 7, Pull::of(7, &said));
+                let check = |person: &str, input: Value| {
+                    CURRENT_USER_ID.scope(person.to_string(), {
+                        let (crew, a) = (Arc::clone(&crew), Arc::clone(&a));
+                        async move { crew.pr_tool(&a, &input).await }
+                    })
+                };
+                let ask = json!({"repo": "acme/web", "number": 7});
+
+                let kept = check(PERSON, ask.clone()).await.unwrap();
+                assert_eq!((kept["state"].as_str(), kept["head_sha"].as_str()), (Some("open"), Some("abc")));
+                assert!(kept["as_of"].as_str().is_some_and(|n| n.contains("fresh: true")));
+                assert_eq!(
+                    check(PERSON, json!({"repo": "acme/web", "number": 7, "fresh": true})).await,
+                    Err(github::NOT_CONNECTED.to_string()),
+                    "read from GitHub now"
+                );
+                assert_eq!(
+                    check("someone-else", ask).await,
+                    Err(github::NOT_CONNECTED.to_string()),
+                    "another person's check is read as them, never from what is kept"
+                );
             },
         )
         .await;
@@ -965,7 +1218,7 @@ mod tests {
         let t0 = Instant::now();
         for at in [t0, t0 + 9 * MINUTE, t0 + 10 * MINUTE] {
             assert_eq!(
-                pull(&seen, &read, "acme/web", 3, at).await,
+                pull(&seen, &read, "acme/web", 3, Freshness::Kept, at).await,
                 Err(Unseen::NotConnected),
                 "{:?}",
                 at - t0

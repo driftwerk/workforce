@@ -55,7 +55,7 @@ pub(super) const CHECK_GITHUB: &str =
 
 pub(super) fn describe(name: &str) -> &'static str {
     match name {
-        PR => "Check one pull request on GitHub, as the person: open, closed or merged (and when, by whom, its merge commit), draft, mergeability, and its checks (overall, failed by name). repo is owner/name.",
+        PR => "Check one pull request on GitHub, as the person: open, closed or merged (and when, by whom, its merge commit), draft, mergeability, and its checks (overall, failed by name). repo is owner/name. An open one Desk read in the last 5 minutes is given as it was then (as_of says when); fresh: true reads it now, as before you merge it or say it can merge.",
         BRANCH => "The pull requests on GitHub whose head is a branch (open, closed and merged), as the person: to find a session's PR by its branch. repo is owner/name.",
         CI => "Check CI on GitHub, as the person: with run_id, that workflow run's status, conclusion and failed jobs (with their failed steps); with branch, its latest workflow runs. repo is owner/name.",
         _ => "",
@@ -67,7 +67,8 @@ pub(super) fn schema(name: &str) -> Value {
     match name {
         PR => json!({ "type": "object", "properties": {
             "repo": repo,
-            "number": { "type": "integer", "description": "The pull request's number" }
+            "number": { "type": "integer", "description": "The pull request's number" },
+            "fresh": { "type": "boolean", "description": "Read it from GitHub now, not as Desk last read it: before a merge, or saying it can merge" }
         }, "required": ["repo", "number"] }),
         BRANCH => json!({ "type": "object", "properties": {
             "repo": repo,
@@ -87,6 +88,14 @@ fn owner_repo(input: &Value) -> Result<(String, String), String> {
     workforce_desk::goal::github_repo(input["repo"].as_str().unwrap_or_default())
         .map(|(owner, name)| (owner.to_string(), name.to_string()))
         .ok_or_else(|| "Say the repository as owner/name (driftwerk/workforce).".into())
+}
+
+/// The repository (`owner/name`) and number of the pull request `input`
+/// names.
+pub(super) fn pull_named(input: &Value) -> Result<(String, u64), GithubError> {
+    let (owner, repo) = owner_repo(input).map_err(GithubError::Other)?;
+    let n = number(&input["number"]).ok_or("Say which pull request: its number.")?;
+    Ok((format!("{owner}/{repo}"), n))
 }
 
 fn number(v: &Value) -> Option<u64> {
@@ -169,6 +178,8 @@ pub(crate) enum GithubError {
         retry_after: Option<std::time::Duration>,
         said: String,
     },
+    /// GitHub has nothing there the person's key can see ([`NOT_FOUND`]).
+    NotFound,
     /// Anything else, in the words the boss is told.
     Other(String),
 }
@@ -177,6 +188,7 @@ impl std::fmt::Display for GithubError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotConnected => f.write_str(NOT_CONNECTED),
+            Self::NotFound => f.write_str(NOT_FOUND),
             Self::RateLimited { said, .. } | Self::Other(said) => f.write_str(said),
         }
     }
@@ -193,6 +205,7 @@ impl GithubError {
     fn of(error: &str, limited: Option<Option<u64>>) -> Self {
         match (refused(error), limited) {
             (said, _) if said == NOT_CONNECTED => Self::NotConnected,
+            (said, None) if said == NOT_FOUND => Self::NotFound,
             (said, Some(secs)) => Self::RateLimited {
                 retry_after: secs.map(std::time::Duration::from_secs),
                 said,
@@ -240,7 +253,7 @@ pub(crate) async fn fetch(
     // Planned before anything is read: what it asks is checked first.
     let calls: Vec<(&str, Value)> = match name {
         PR => {
-            let n = number(&input["number"]).ok_or("Say which pull request: its number.")?;
+            let (_, n) = pull_named(input)?;
             vec![(
                 "github.get_pull",
                 json!({ "owner": owner, "repo": repo, "number": n }),
