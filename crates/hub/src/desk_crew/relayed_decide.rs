@@ -966,6 +966,9 @@ struct Pump {
     busy: bool,
     /// The take out asked the machine to hold it ([`HOLD`]).
     holding: bool,
+    /// The latest take begun: one that ends after a later one began (a
+    /// lapse told while a take was held) leaves the pump to the later.
+    took: u64,
     /// The last take said Act fully is in force.
     said: bool,
     /// Until when it is still taken, Act fully having lapsed, for the
@@ -1177,6 +1180,7 @@ impl Default for Pump {
             next: Instant::now(),
             busy: false,
             holding: false,
+            took: 0,
             said: false,
             noting: None,
             counts: None,
@@ -1256,7 +1260,7 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
             let in_force = crew.relay_in_force(&agent, &o);
             for k in grants {
                 seen.insert(k.clone());
-                let hold = {
+                let (hold, seq) = {
                     let now = Instant::now();
                     let mut pumps = pumps.lock();
                     // One take held per machine, so the courier's turns
@@ -1274,7 +1278,8 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
                     let hold = in_force && !other_holds;
                     p.busy = true;
                     p.holding = hold;
-                    hold
+                    p.took += 1;
+                    (hold, p.took)
                 };
                 tokio::spawn(take(
                     Arc::clone(&crew),
@@ -1282,7 +1287,7 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
                     o.clone(),
                     k,
                     in_force,
-                    hold,
+                    (hold, seq),
                     Arc::clone(&pumps),
                     Arc::clone(&told),
                     Arc::clone(&lost),
@@ -1303,7 +1308,7 @@ async fn take(
     o: Oversight,
     k: (String, String),
     in_force: bool,
-    hold: bool,
+    (hold, seq): (bool, u64),
     pumps: Pumps,
     told: Arc<Mutex<Told>>,
     lost: Arc<Mutex<Unanswered>>,
@@ -1387,41 +1392,44 @@ async fn take(
     {
         let mut p = pumps.lock();
         let p = p.entry(k.clone()).or_default();
-        p.busy = false;
-        p.holding = false;
-        p.noting = match (in_force, p.said || !notes.is_empty()) {
-            (true, _) => None,
-            (false, true) => Some(Instant::now() + NOTED_FOR),
-            (false, false) => p.noting,
-        };
-        p.said = says && got.is_ok();
-        match &got {
-            Ok(a) => {
-                p.failed = 0;
-                p.unreached = None;
-                p.notes_waiting = a.status == ServedStatus::Ok && !notes.is_empty();
-            }
-            Err(_) => {
-                p.failed = p.failed.saturating_add(1);
-                p.unreached = Some(started);
-            }
-        }
         if let Some((f, _)) = reported {
             p.counts = Some((f, Instant::now()));
         }
-        // From when it began, so a slow round trip doesn't let Act fully
-        // lapse between takes; one that failed is tried again soon. A
-        // machine that just said it counts the budget is told at once.
-        let taken = match (&got, full) {
-            (_, true) => Taken::Full,
-            (Ok(_), false) if reported.is_some() => Taken::Reported,
-            (Ok(_), false) => Taken::Answered,
-            (Err(_), false) => Taken::Unreached,
-        };
-        let held = got
-            .as_ref()
-            .is_ok_and(|a| a.body["held"].as_bool() == Some(true));
-        p.next = p.next_after(started, taken, in_force, held);
+        // A later take began while this one was out: the pump is its.
+        if p.took == seq {
+            p.busy = false;
+            p.holding = false;
+            p.noting = match (in_force, p.said || !notes.is_empty()) {
+                (true, _) => None,
+                (false, true) => Some(Instant::now() + NOTED_FOR),
+                (false, false) => p.noting,
+            };
+            p.said = says && got.is_ok();
+            match &got {
+                Ok(a) => {
+                    p.failed = 0;
+                    p.unreached = None;
+                    p.notes_waiting = a.status == ServedStatus::Ok && !notes.is_empty();
+                }
+                Err(_) => {
+                    p.failed = p.failed.saturating_add(1);
+                    p.unreached = Some(started);
+                }
+            }
+            // From when it began, so a slow round trip doesn't let Act fully
+            // lapse between takes; one that failed is tried again soon. A
+            // machine that just said it counts the budget is told at once.
+            let taken = match (&got, full) {
+                (_, true) => Taken::Full,
+                (Ok(_), false) if reported.is_some() => Taken::Reported,
+                (Ok(_), false) => Taken::Answered,
+                (Err(_), false) => Taken::Unreached,
+            };
+            let held = got
+                .as_ref()
+                .is_ok_and(|a| a.body["held"].as_bool() == Some(true));
+            p.next = p.next_after(started, taken, in_force, held);
+        }
     }
     if got.as_ref().is_ok_and(|a| a.status == ServedStatus::Ok) {
         let mut p = pumps.lock();
