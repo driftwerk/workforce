@@ -2849,23 +2849,30 @@ mod tests {
             workforce_common::work_use::WorkKind::Other,
             "never the boss's own turns, its runaway's measure"
         );
-        let store = crate::plan_guard::PlanGuard::global()
-            .store()
-            .expect("the hub's store");
-        let rows = store
-            .work_use_rows(
-                Utc::now() - chrono::Duration::hours(1),
-                Utc::now(),
-                None,
-                Some(&work.key),
-                None,
-            )
-            .unwrap();
-        let used = workforce_common::work_use::fold(rows);
-        assert_eq!(used.len(), 1, "{used:?}");
-        assert!(used[0].tokens > 0, "{used:?}");
-        assert_eq!(used[0].turns, 0, "counted, never a turn");
-        assert_eq!(used[0].longest_share().map(|s| s.share), Some(2.5));
+        // Tokens are kept in the agent's store, plan share in the hub's one
+        // (in a test process, the first composed).
+        let used_in = |store: Arc<dyn workforce_common::telemetry::TelemetryStore>| {
+            let rows = store
+                .work_use_rows(
+                    Utc::now() - chrono::Duration::hours(1),
+                    Utc::now(),
+                    None,
+                    Some(&work.key),
+                    None,
+                )
+                .unwrap();
+            let [used] = workforce_common::work_use::fold(rows).try_into().unwrap();
+            used
+        };
+        let tokens = used_in(Arc::clone(&service.telemetry_store));
+        assert!(tokens.tokens > 0, "{tokens:?}");
+        assert_eq!(tokens.turns, 0, "counted, never a turn");
+        let share = used_in(
+            crate::plan_guard::PlanGuard::global()
+                .store()
+                .expect("the hub's store"),
+        );
+        assert_eq!(share.longest_share().map(|s| s.share), Some(2.5));
     }
 
     #[tokio::test]

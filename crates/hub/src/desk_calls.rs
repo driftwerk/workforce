@@ -54,6 +54,7 @@ pub(crate) async fn hub_own<F: std::future::Future>(call: F) -> F::Output {
 /// [`counted`] for a call `service` makes for the person whose Desk this
 /// is (`person`), run as [`principal`] and as the hub's own work for them
 /// ([`hub_own`]).
+#[cfg(feature = "postgres")]
 pub(crate) async fn for_desk<F: std::future::Future>(
     service: &AgentService,
     person: Option<&str>,
@@ -68,7 +69,7 @@ pub(crate) async fn for_desk<F: std::future::Future>(
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "postgres"))]
 mod tests {
     use std::sync::Arc;
 
