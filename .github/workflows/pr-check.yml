@@ -41,9 +41,9 @@ env:
   WEAVIATE_SHA256: 0892f23d1802872ddca3a7c489fe9eab17c76de3dc1058d21d51d3f741aa9a18
   # The NATS the `postgres` job's cross-replica tests run against, as
   # Driftwerk's prod runs it (infra configs/prod/docker-compose.yml): the
-  # official image from Docker's public mirror on AWS, as
+  # official image from this organization's copy on ghcr.io, as
   # .github/actions/start-postgres says.
-  NATS_IMAGE: public.ecr.aws/docker/library/nats:2.10-alpine
+  NATS_IMAGE: ghcr.io/driftwerk/mirror/nats:2.10-alpine
 
 jobs:
   # A change outside end-user-docs/ is code and runs the full gate; a
@@ -332,6 +332,7 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -521,6 +522,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+      packages: read
     env:
       GITHUB_TOKEN: ${{ github.token }}
       WORKFORCE_TEST_POSTGRES_URL: postgres://desk:desk@127.0.0.1:5432/postgres
@@ -574,6 +576,7 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+      packages: read
     # Two legs on two runners, each with its own node: the hub's tests (one
     # long compile) beside the other crates' tests, instead of one after the
     # other. Between them they run what the single job ran.
@@ -581,17 +584,6 @@ jobs:
       fail-fast: false
       matrix:
         leg: [crates, hub]
-    services:
-      postgres:
-        image: public.ecr.aws/docker/library/postgres:17
-        env:
-          POSTGRES_USER: vellev
-          POSTGRES_PASSWORD: vellev
-          POSTGRES_DB: vellev
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U vellev" --health-interval 5s
-          --health-timeout 5s --health-retries 20
     env:
       GITHUB_TOKEN: ${{ github.token }}
       VELLEV_TEST_KEY: ci-key
@@ -624,6 +616,11 @@ jobs:
       - run: mkdir -p ui/dist
       - name: Give the build room to swap
         uses: ./.github/actions/swap
+      - uses: ./.github/actions/start-postgres
+        with:
+          name: postgres
+          user: vellev
+          database: vellev
       # Built before the node and Weaviate start, so its memory peak is not
       # theirs too; the tests then run this binary as it is.
       - name: Build the hub's tests
@@ -636,20 +633,14 @@ jobs:
           key: vellev-image-${{ env.VELLEV_IMAGE }}
       # `docker load` doesn't keep the digest an image was pulled by, so the
       # node runs as vellev:under-test, from the pull or the cached copy.
-      - name: Get the vellev image
-        env:
-          CACHED: ${{ steps.vellev-image.outputs.cache-hit }}
+      - if: steps.vellev-image.outputs.cache-hit == 'true'
+        run: docker load -i ~/vellev-image.tar
+      - if: steps.vellev-image.outputs.cache-hit != 'true'
+        uses: ./.github/actions/pull-image
+        with:
+          image: ${{ env.VELLEV_IMAGE }}
+      - if: steps.vellev-image.outputs.cache-hit != 'true'
         run: |
-          set -euo pipefail
-          if [ "$CACHED" = true ]; then
-            docker load -i ~/vellev-image.tar
-            exit 0
-          fi
-          for wait in 30 60 120 240 0; do
-            docker pull "$VELLEV_IMAGE" && pulled=1 && break
-            sleep "$wait"
-          done
-          if [ "${pulled:-}" != 1 ]; then exit 1; fi
           docker tag "$VELLEV_IMAGE" vellev:under-test
           docker save -o ~/vellev-image.tar vellev:under-test
       - if: steps.vellev-image.outputs.cache-hit != 'true'

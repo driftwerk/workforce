@@ -5,9 +5,10 @@ description: >-
   default 100 connections: tests run in parallel, each on a database of its
   own. fsync is off, which is fine for a server that lives as long as the
   job. DDL is logged, so a job can tell from `docker logs <name>` that its
-  tests made their databases. The image is Docker's official one, pulled
-  from its public mirror on AWS: runners' anonymous pulls stay inside its
-  limits, where Docker Hub's turn them away.
+  tests made their databases. The image is Docker's official one, from this
+  organization's copy on ghcr.io (.github/workflows/mirror-ci-images.yml),
+  where a runner's pulls are not turned away by the limits of Docker Hub
+  and of its public mirror on AWS. The job needs packages read.
 inputs:
   name:
     description: The container's name.
@@ -15,18 +16,25 @@ inputs:
   user:
     description: The superuser, whose password is the same.
     required: true
+  database:
+    description: The database the container makes, owned by the superuser.
+    default: postgres
 runs:
   using: composite
   steps:
+    - uses: ./.github/actions/pull-image
+      with:
+        image: ghcr.io/driftwerk/mirror/postgres:17
     - shell: bash
       env:
         NAME: ${{ inputs.name }}
         PG_USER: ${{ inputs.user }}
+        PG_DATABASE: ${{ inputs.database }}
       run: |
         set -euo pipefail
         docker run -d --name "$NAME" --network host \
-          -e POSTGRES_USER="$PG_USER" -e POSTGRES_PASSWORD="$PG_USER" -e POSTGRES_DB=postgres \
-          public.ecr.aws/docker/library/postgres:17 -c max_connections=1000 -c fsync=off -c synchronous_commit=off -c full_page_writes=off \
+          -e POSTGRES_USER="$PG_USER" -e POSTGRES_PASSWORD="$PG_USER" -e POSTGRES_DB="$PG_DATABASE" \
+          ghcr.io/driftwerk/mirror/postgres:17 -c max_connections=1000 -c fsync=off -c synchronous_commit=off -c full_page_writes=off \
           -c log_statement=ddl
         for _ in $(seq 1 60); do
           docker exec "$NAME" pg_isready -U "$PG_USER" && ready=1 && break
