@@ -31,7 +31,8 @@ const REFUSED: &str = "Acme's grant doesn't let you interrupt its sessions.";
 
 /// devbox, as Desk's native side carries its calls: VEL-9 runs there for
 /// the boss, asks it whether to ship and reports CI green; at Act fully it
-/// leaves its request to the boss once. Every call it was sent is kept.
+/// leaves its request to the boss once, and, when it `holds`, holds a take
+/// asked to as long as it was asked. Every call it was sent is kept.
 struct Devbox {
     vel9: Uuid,
     ask: Uuid,
@@ -42,7 +43,7 @@ struct Devbox {
 }
 
 impl Devbox {
-    fn start(crew: &Arc<CrewHub>, vel9: Uuid) -> Self {
+    fn start(crew: &Arc<CrewHub>, vel9: Uuid, holds: bool) -> Self {
         let (ask, report, approval) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         let carried: Arc<parking_lot::Mutex<Vec<RelayCall>>> = Arc::default();
         let handed = Arc::new(AtomicBool::new(false));
@@ -87,8 +88,12 @@ impl Devbox {
                                                    "class": "prod_read", "since": chrono::Utc::now()}}]),
                                     false => json!([]),
                                 };
-                                json!({"full": in_force, "decisions": decisions,
-                                       "countFrom": c.input["countFrom"], "spentUsd": 0.0})
+                                let mut t = json!({"full": in_force, "decisions": decisions,
+                                       "countFrom": c.input["countFrom"], "spentUsd": 0.0});
+                                if let (true, Some(_)) = (holds, c.input.get("holdMs")) {
+                                    t["held"] = json!(true);
+                                }
+                                t
                             }
                             "crew.interrupt" => json!({"error": REFUSED}),
                             _ => json!({"done": "done"}),
@@ -97,7 +102,17 @@ impl Devbox {
                             Some(_) => ServedStatus::Refused,
                             None => ServedStatus::Ok,
                         };
-                        crew.relay_answer(c.id, RelayAnswer { status, body });
+                        let hold = match body["held"] == true {
+                            true => c.input["holdMs"].as_u64().map(Duration::from_millis),
+                            false => None,
+                        };
+                        let crew = Arc::clone(&crew);
+                        tokio::spawn(async move {
+                            if let Some(hold) = hold {
+                                tokio::time::sleep(hold).await;
+                            }
+                            crew.relay_answer(c.id, RelayAnswer { status, body });
+                        });
                     }
                 }
             })
@@ -167,8 +182,20 @@ async fn acme_on_devbox(
     level: &str,
     act: &str,
 ) -> (Boss, Devbox) {
+    acme_on(dir, pool, store, level, act, false).await
+}
+
+/// [`acme_on_devbox`], devbox holding a take when asked to if it `holds`.
+async fn acme_on(
+    dir: &Path,
+    pool: workforce_postgres::PostgresPool,
+    store: Arc<dyn crate::boss::BossStore>,
+    level: &str,
+    act: &str,
+    holds: bool,
+) -> (Boss, Devbox) {
     let (b, _, vel9) = acme_boss(dir, pool, store, level, act).await;
-    let devbox = Devbox::start(&b.crew, vel9);
+    let devbox = Devbox::start(&b.crew, vel9, holds);
     eventually("Desk relaying", async || b.crew.relaying().then_some(())).await;
     (b, devbox)
 }
@@ -267,6 +294,51 @@ async fn a_devbox_sessions_question_reaches_the_boss_as_a_notice_and_its_answer_
         );
     })
     .await;
+}
+
+/// How many takes the Mac sends devbox, holding them or not as `holds`
+/// says, over 5 s at Act fully once it asks devbox to hold one.
+async fn takes_at_act_fully(holds: bool) -> (usize, Vec<RelayCall>) {
+    let window = Duration::from_secs(5);
+    let counted = Arc::new(parking_lot::Mutex::new(None));
+    let kept = Arc::clone(&counted);
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, devbox) = acme_on(dir.path(), pool, store, "full", "", holds).await;
+        b.crew.read_spent_today(&b.crew.overseers()).await;
+        eventually("a take asked to be held", async || {
+            devbox
+                .sent(TAKE)
+                .iter()
+                .any(|c| c.input.get("holdMs").is_some())
+                .then_some(())
+        })
+        .await;
+        let before = devbox.sent(TAKE).len();
+        tokio::time::sleep(window).await;
+        let takes = devbox.sent(TAKE);
+        *kept.lock() = Some((takes.len() - before, takes[before..].to_vec()));
+    })
+    .await;
+    let counted = counted.lock().take();
+    counted.expect("counted")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_holds_its_take_is_taken_from_about_every_hold_not_every_second() {
+    let (held, takes) = takes_at_act_fully(true).await;
+    assert!((1..=3).contains(&held), "{held} takes in 5 s");
+    assert!(
+        takes
+            .iter()
+            .all(|c| c.input["inForce"] == true && c.input.get("holdMs").is_some()),
+        "each still says Act fully is in force, and asks to be held"
+    );
+    let (polled, _) = takes_at_act_fully(false).await;
+    assert!(
+        polled >= 4,
+        "{polled} takes in 5 s from a machine that doesn't hold"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -47,6 +47,24 @@ pub const REPLY_MAX: usize = 24_000;
 /// Where these notices come from ([`NewNotice::source`]).
 const SOURCE: &str = "desk";
 
+/// The tag of a session's stop in its notice's key.
+const STOPPED: &str = "stopped";
+
+/// Whether `notice` is only of a session's turn ending or stopping, which
+/// a round of its boss may wait a little to take with the rest of a burst
+/// ([`workforce_common::oversight::Wake::settle_seconds`]): what needs the
+/// boss, or the person, never waits.
+pub(crate) fn settles(notice: &NewNotice) -> bool {
+    match notice.kind {
+        NoticeKind::TurnEnd => true,
+        NoticeKind::Failed => notice
+            .dedupe
+            .strip_prefix(STOPPED)
+            .is_some_and(|rest| rest.starts_with(':')),
+        _ => false,
+    }
+}
+
 /// Said in place of what a session or the person said, to a boss that sees
 /// its sessions' status alone.
 const UNSHOWN: &str = "Its words aren't shown: this Desk shows you its sessions' status alone.";
@@ -478,7 +496,7 @@ fn session_drafts(change: &SessionChange, standing: &Standing, tz: Tz) -> Vec<Dr
                 ),
                 Happened::Stopped(why) => (
                     NoticeKind::Failed,
-                    "stopped",
+                    STOPPED,
                     format!("{} {why}.", named(view)),
                 ),
                 Happened::PersonSaid(said) if standing.runs => (

@@ -9,7 +9,7 @@
 //! level = "watch" # watch | suggest | act | full
 //! runtime = "classic" # classic | conversation
 //! track = { crew = true, desk_sessions = true, external_sessions = true, workspaces = false }
-//! wake = { waiting_minutes = 5, quiet_minutes = 30, remind_minutes = 120, on_finish = true, on_failure = true, on_message = true, hold_minutes = 2, answer_after_minutes = 10 }
+//! wake = { waiting_minutes = 5, quiet_minutes = 30, remind_minutes = 120, on_finish = true, on_failure = true, on_message = true, hold_minutes = 2, answer_after_minutes = 10, settle_seconds = 20, compact_percent = 60 }
 //! summaries = { morning = "09:00", evening = "" }
 //! max_checkins_per_hour = 6
 //! max_checkins_per_day = 100
@@ -130,6 +130,12 @@
 //! on waits longer: the boss stays silent on it, no answer and no word to
 //! the person, until `answer_after_minutes` after their last input there.
 //!
+//! A boss running as one conversation lets the sessions' turn ends and
+//! stops settle for `settle_seconds` before it starts a round on them
+//! alone, so a burst is one round; the person's words, and anything that
+//! needs them, start one at once. It compacts its context between rounds
+//! once that passes `compact_percent` of its model's window.
+//!
 //! Check-ins are spent from a rolling hour, `max_checkins_per_day` the
 //! ceiling over a day; what happens while they are spent waits for the next
 //! one. Something waiting on the person, or a question a session asked,
@@ -240,6 +246,12 @@ pub struct Wake {
     /// said again, then after each reminder; the last repeats until it is
     /// answered. All 0 is never.
     pub waiting_remind_minutes: [u32; 3],
+    /// How long a conversation boss lets sessions' turn ends and stops
+    /// gather before a round on them alone; 0 starts one at once.
+    pub settle_seconds: u32,
+    /// The share of its model's window, in percent, past which a
+    /// conversation boss's context is compacted between its rounds.
+    pub compact_percent: u32,
 }
 
 /// The local times of the morning and evening summaries, `None` when off.
@@ -1016,6 +1028,14 @@ pub const WAITING_AFTER_MINUTES: u32 = 2;
 /// The reminders, by default, of what a session waits on the person for:
 /// 10 minutes, 30 minutes, then hourly.
 pub const WAITING_REMIND_MINUTES: [u32; 3] = [10, 30, 60];
+/// How long, by default, sessions' turn ends settle before a boss's round
+/// on them alone, and the longest that may be: five minutes.
+pub const SETTLE_SECONDS: u32 = 20;
+pub const MAX_SETTLE_SECONDS: i64 = 300;
+/// The share of the window, by default, past which a boss's context is
+/// compacted between its rounds, and within what it may be set.
+pub const COMPACT_PERCENT: u32 = 60;
+pub const COMPACT_PERCENTS: std::ops::RangeInclusive<i64> = 20..=90;
 
 impl Default for Oversight {
     fn default() -> Self {
@@ -1041,6 +1061,8 @@ impl Default for Oversight {
                 answer_after_minutes: ANSWER_AFTER_MINUTES,
                 waiting_after_minutes: WAITING_AFTER_MINUTES,
                 waiting_remind_minutes: WAITING_REMIND_MINUTES,
+                settle_seconds: SETTLE_SECONDS,
+                compact_percent: COMPACT_PERCENT,
             },
             summaries: Summaries {
                 morning: Some((9, 0)),
@@ -1687,6 +1709,26 @@ impl Oversight {
                     "waiting_remind_minutes",
                     d.wake.waiting_remind_minutes,
                 )?,
+                settle_seconds: whole(
+                    wake,
+                    "settle_seconds",
+                    d.wake.settle_seconds,
+                    0..=MAX_SETTLE_SECONDS,
+                    &format!(
+                        "How long finished turns gather before the boss looks at them must be a whole number of seconds from 0 (at once) to {MAX_SETTLE_SECONDS}."
+                    ),
+                )?,
+                compact_percent: whole(
+                    wake,
+                    "compact_percent",
+                    d.wake.compact_percent,
+                    COMPACT_PERCENTS,
+                    &format!(
+                        "How full the boss's context gets before it is compacted must be a whole percentage from {} to {}.",
+                        COMPACT_PERCENTS.start(),
+                        COMPACT_PERCENTS.end()
+                    ),
+                )?,
             },
             summaries: Summaries {
                 morning: time(summaries, "morning", d.summaries.morning, "morning")?,
@@ -1971,6 +2013,29 @@ mod tests {
             3
         );
         assert!(parse("[oversight.wake]\nanswer_after_minutes = 0\n").is_err());
+        let wake = parse("[oversight]\nenabled = true\n").unwrap().wake;
+        assert_eq!(
+            (wake.settle_seconds, wake.compact_percent),
+            (20, 60),
+            "turn ends settle twenty seconds, and the context compacts past 60%"
+        );
+        let set = parse("[oversight.wake]\nsettle_seconds = 0\ncompact_percent = 75\n")
+            .unwrap()
+            .wake;
+        assert_eq!((set.settle_seconds, set.compact_percent), (0, 75));
+        for bad in [
+            "settle_seconds = 301",
+            "settle_seconds = -1",
+            "compact_percent = 19",
+            "compact_percent = 91",
+            "compact_percent = \"60\"",
+        ] {
+            let e = parse(&format!("[oversight.wake]\n{bad}\n")).unwrap_err();
+            assert!(
+                !e.contains("settle_seconds") && !e.contains("compact_percent"),
+                "{e}"
+            );
+        }
         let wrong = "How long your typing in a session keeps it yours must be a whole number of minutes from 1 to 60.";
         for bad in ["0", "61", "\"2\"", "1.5"] {
             assert_eq!(
