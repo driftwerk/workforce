@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+use super::decide::Called;
 use super::relayed_decide::{Asking, Call};
 use super::CrewHub;
 use crate::boss_links::decide::Code;
@@ -342,8 +343,8 @@ impl CrewHub {
         })
     }
 
-    /// One decision call by `d` on `prompt`: its model's text, or why there
-    /// is none.
+    /// One decision call by `d` on `prompt`: its model's text and what it
+    /// spent here, or why there is none.
     /// When it is a session's request, `asking` says which, for a boss
     /// relayed from the home to hear of it.
     pub(crate) async fn decide_by(
@@ -351,7 +352,7 @@ impl CrewHub {
         d: &Decider,
         prompt: &str,
         asking: Option<&Asking>,
-    ) -> Result<String, Failed> {
+    ) -> Result<Called, Failed> {
         self.answer_by(d, Call::Request, prompt, asking).await
     }
 
@@ -369,26 +370,28 @@ impl CrewHub {
     }
 
     /// One decision call by `d` on `prompt` for `call`, with its own
-    /// instructions: its model's text, or why there is none.
+    /// instructions: its model's text and what it spent here, or why there
+    /// is none.
     pub(crate) async fn answer_by(
         &self,
         d: &Decider,
         call: Call,
         prompt: &str,
         asking: Option<&Asking>,
-    ) -> Result<String, Failed> {
+    ) -> Result<Called, Failed> {
         match &d.how {
             How::Here(service) => self
                 .decision_call(service, call.system(), prompt)
                 .await
                 .map_err(Failed::from),
-            How::Relayed { boss, group } => {
-                self.relayed_decision_call(boss, group, prompt, call, asking)
-                    .await
-            }
-            How::Remote { boss, group } if call == Call::Request => {
-                self.remote_decision_call(boss, group, prompt).await
-            }
+            How::Relayed { boss, group } => self
+                .relayed_decision_call(boss, group, prompt, call, asking)
+                .await
+                .map(Called::from),
+            How::Remote { boss, group } if call == Call::Request => self
+                .remote_decision_call(boss, group, prompt)
+                .await
+                .map(Called::from),
             How::Remote { .. } => Err(Failed::from(
                 "its boss answers questions in its own turns, on its hub".to_string(),
             )),

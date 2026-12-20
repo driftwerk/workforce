@@ -205,7 +205,7 @@ pub async fn decide(
     let call =
         crate::user_config::as_principal(&principal, decision_call(&service, SYSTEM, prompt));
     match tokio::time::timeout(HERE_WITHIN, call).await {
-        Ok(Ok(text)) => Ok(text),
+        Ok(Ok(called)) => Ok(called.text),
         Ok(Err(e)) => {
             tracing::warn!(link = %live.link.link_id, error = %e, "a boss's decision call failed");
             Err(Refused::new(Code::ModelFailed, "its model failed"))

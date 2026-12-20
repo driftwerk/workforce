@@ -244,7 +244,7 @@ async fn typed(d: &Desk, pool: &PostgresPool, boss: &By, to: uuid::Uuid, text: &
         .await
         .unwrap()
         .get(0);
-    format!("{} {text}", marker(mark))
+    workforce_desk::line::typed(mark, &boss.party, boss.hop, text)
 }
 
 #[tokio::test(flavor = "multi_thread")]

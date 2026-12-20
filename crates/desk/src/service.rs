@@ -5580,7 +5580,7 @@ impl Desk {
             )
             .await
             .map_err(DeskError::Internal)?;
-        let typed = format!("{} {text}", crate::line::marker(mark));
+        let typed = crate::line::typed(mark, &by.party, by.hop, text);
         self.prompt_typed(id, &typed, text, Some(by))
     }
 
@@ -12697,7 +12697,9 @@ mod tests {
                 preference: None,
                 outside: None,
             };
-            d.prompt_for(s.id, "run the deploy", scout).await.unwrap();
+            d.prompt_for(s.id, "run the deploy", scout.clone())
+                .await
+                .unwrap();
             let row = pool
                 .get()
                 .await
@@ -12705,7 +12707,7 @@ mod tests {
                 .query_one("SELECT id FROM typed_prompts WHERE session = $1", &[&s.id])
                 .await
                 .unwrap();
-            let typed = format!("{} run the deploy", crate::line::marker(row.get(0)));
+            let typed = crate::line::typed(row.get(0), &scout.party, scout.hop, "run the deploy");
             assert_eq!(
                 crate::memory::harvest::asker_of(&typed),
                 crate::memory::record::Asker::Desk

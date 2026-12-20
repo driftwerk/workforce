@@ -1097,6 +1097,7 @@ mod tests {
             name: "acme-web".into(),
             engine: Some(crate::model::Engine::Claude),
             origin: None,
+            turn: None,
         }
     }
 

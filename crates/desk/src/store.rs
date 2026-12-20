@@ -619,6 +619,7 @@ pub(crate) mod tests {
                 name: r.name.clone(),
                 engine: Some(r.engine),
                 origin: Some(r.origin),
+                turn: None,
             };
             for r in [&gone, &kept] {
                 let started = crate::crew::Event::new(

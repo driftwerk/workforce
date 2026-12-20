@@ -20,6 +20,7 @@ fn someone() -> Party {
         name: "Jira".into(),
         engine: None,
         origin: None,
+        turn: None,
     }
 }
 

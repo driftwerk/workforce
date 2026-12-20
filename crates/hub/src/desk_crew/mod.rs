@@ -1807,6 +1807,11 @@ impl CrewHub {
         by
     }
 
+    /// The boss `b` acting in the turn its tool is called in.
+    pub(crate) fn by_bound(&self, b: &tools::Bound, reason: &str) -> By {
+        self.by_boss(&b.service, reason).in_turn(b.turn.clone())
+    }
+
     /// The main overseer acting: for tests that set up one overseer.
     #[cfg(test)]
     pub(crate) fn by_overseer(&self, reason: &str) -> Option<By> {

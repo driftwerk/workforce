@@ -2211,7 +2211,7 @@ impl CrewHub {
                 }
             }
         }
-        let by = self.by_boss(&b.service, note);
+        let by = self.by_bound(b, note);
         let Some(state) = state else {
             if a.state != AssignmentState::Held {
                 return Err(format!("{} isn't held: it went already.", short(id)));

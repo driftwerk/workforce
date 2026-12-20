@@ -549,6 +549,7 @@ async fn a_regroup_whose_sessions_cant_move_says_so() {
             name: "Broken".into(),
             engine: None,
             origin: None,
+            turn: None,
         })
         .unwrap();
         d.0.store

@@ -1384,7 +1384,7 @@ async fn decide_one(
         )
         .await
         {
-            Ok(Ok(text)) => Ok(text),
+            Ok(Ok(called)) => Ok(called.text),
             Ok(Err(e)) => {
                 tracing::warn!(%machine, %group, error = %e, "a relayed decision call failed");
                 refuse(Code::ModelFailed, "its model failed")

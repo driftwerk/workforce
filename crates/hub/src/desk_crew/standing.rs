@@ -274,7 +274,7 @@ impl CrewHub {
         )
         .await
         {
-            Ok(Ok(text)) => text,
+            Ok(Ok(called)) => called.text,
             Ok(Err(e)) => {
                 tracing::warn!(session = %view.id, %boss, why = %e.why, "a boss's standing verdicts couldn't be had");
                 return None;

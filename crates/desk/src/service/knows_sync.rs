@@ -531,6 +531,7 @@ mod tests {
             name: "to".into(),
             engine: None,
             origin: None,
+            turn: None,
         };
         let mut m = crate::line::LineMessage::new(
             from,
@@ -691,6 +692,7 @@ mod tests {
                 name: "sender".into(),
                 engine: None,
                 origin: None,
+                turn: None,
             };
             let hop = told(&store, from, passed, 45, None).await;
             turn(

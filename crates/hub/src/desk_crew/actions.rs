@@ -2128,21 +2128,25 @@ impl CrewHub {
         };
         self.after_action(action, &who, &done).await;
         if let Some(d) = Box::pin(self.record_action(action, &who, &said, &done, &before)).await {
-            // An answer it gave a session is said at once, unless the
-            // composer is on: then it is an "I decided" line of the next
-            // update.
+            // An answer it gave a session, and what a call of its own beside
+            // the person's conversation with it said to a session, is said
+            // at once, unless the composer is on: then it is an "I decided"
+            // line of the next update.
             let composed = self
                 .overseer_named(&d.boss)
                 .is_some_and(|(_, o)| o.updates.enabled);
-            if !composed
-                && matches!(
-                    action,
-                    Action::Nudge {
-                        reply_to: Some(_),
-                        ..
-                    }
-                )
-            {
+            let answered = matches!(
+                action,
+                Action::Nudge {
+                    reply_to: Some(_),
+                    ..
+                }
+            );
+            let called = matches!(who.party.turn, Some(crew::Turn::Call { .. }))
+                && (matches!(action, Action::Nudge { .. })
+                    || before.plan.is_some()
+                    || before.question.is_some());
+            if !composed && (answered || called) {
                 self.post_decision(&d).await;
             }
         }
@@ -2272,6 +2276,7 @@ impl CrewHub {
                     seen: self.desk.seen_by(&oversight.scope),
                     service,
                     oversight,
+                    turn: crew::Turn::Main,
                 };
                 let done = match tool.as_str() {
                     super::directives::NAME => apart(|| self.directives_tool(&b, input)).await,

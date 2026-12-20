@@ -846,6 +846,7 @@ impl CrewHub {
                 name: item.name.clone(),
                 engine: item.engine,
                 origin: item.origin,
+                turn: None,
             };
             if !tracked(o, &party) {
                 continue;

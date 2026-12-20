@@ -16,7 +16,9 @@ use super::*;
 use crate::boss::bus::LocalBus;
 use crate::boss::store::postgres::PostgresBossStore;
 use crate::boss::{BossKey, Bosses};
-use crate::desk_crew::tests::decides_at_once::{asked as requested, behavior, decides, THEIRS};
+use crate::desk_crew::tests::decides_at_once::{
+    asked as requested, behavior, calls_about, decides, THEIRS,
+};
 use crate::desk_crew::tests::{
     eventually, hook, hook_url, new_session, overseeing, ticket_doing, PERSON,
 };
@@ -1096,10 +1098,8 @@ async fn a_bosss_own_prompts_are_never_the_persons_words_but_what_they_type_is()
             .await
             .unwrap()
             .get(0);
-        let typed = format!(
-            "{} Rebase on main first",
-            workforce_desk::line::marker(marked)
-        );
+        let typed =
+            workforce_desk::line::typed(marked, &boss.party, boss.hop, "Rebase on main first");
         hook(
             &url,
             json!({"hook_event_name": "UserPromptSubmit", "prompt": typed}),
@@ -1924,6 +1924,85 @@ async fn a_question_whose_session_is_out_of_reach_goes_to_the_person_past_its_pa
         assert_eq!(given.session, Some(s.id));
         assert_eq!(posted(&crew, "acme-docs waits on a decision"), 1);
         assert_eq!(store.open_asks(conversation, 10).await.unwrap(), Vec::new());
+    })
+    .await;
+}
+
+/// DW-956: at Act fully a boss that runs as one conversation hears what its
+/// sessions end a turn asking in that conversation, which the person reads:
+/// no call of its own beside it answers them too, unseen and spending again.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_act_fully_a_conversation_boss_hears_its_sessions_questions_and_no_call_beside_it_answers(
+) {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let conversing = THEIRS.replacen(
+            "[oversight]\n",
+            "[oversight]\nruntime = \"conversation\"\n",
+            1,
+        );
+        let (crew, d, conversation, llm) = bossed(&base, pool, &store, &conversing).await;
+        d.boss_bounds_with(workforce_desk::charge::Bounds {
+            home: base.clone(),
+            ..Default::default()
+        });
+        decides(
+            &llm,
+            "Merge it now?",
+            "ANSWER: Yes, merge it.\nWHY: it is green",
+        )
+        .await;
+        eventually("Desk to know it is unbound", async || {
+            d.boss_unbound(BOSS).then_some(())
+        })
+        .await;
+        let s = new_session(&d, &base, "acme-web").await;
+        let url = hook_url(&base, s.id).await;
+        eventually("the boss to take it on", async || {
+            d.charge_of(s.id).filter(|c| c.live()).map(drop)
+        })
+        .await;
+        hook(
+            &url,
+            json!({"hook_event_name": "UserPromptSubmit", "prompt": "carry on with the release"}),
+        )
+        .await;
+        hook(
+            &url,
+            json!({"hook_event_name": "Stop", "last_assistant_message": "Built it. Merge it now?"}),
+        )
+        .await;
+        let asked = eventually("its conversation to hear of the question", async || {
+            notices(&store, conversation)
+                .await
+                .into_iter()
+                .find(|n| n.kind == NoticeKind::Asked)
+        })
+        .await;
+        assert_eq!(asked.about, Some(format!("session:{}", s.id)));
+        assert!(!crew.judges_turn_ends_itself(&d.view(s.id).unwrap()));
+        // Its conversation never answers (stopped, busy or failing): past
+        // the person's gap and the bound, the question is theirs, and no
+        // call of its own beside the conversation answered it meanwhile.
+        let swept = crew.conversation_notices().unwrap();
+        let [given] = eventually("the unanswered question to be the person's", async || {
+            swept.sweep().await;
+            <[_; 1]>::try_from(waits(&d).await).ok()
+        })
+        .await;
+        assert_eq!(given.session, Some(s.id));
+        assert!(
+            calls_about(&llm, "Merge it now?").await.is_empty(),
+            "no call of its own beside the conversation"
+        );
+        let sent = d.line_thread(s.id, None, None).await.unwrap();
+        assert!(
+            sent.iter()
+                .all(|m| m.from.kind != workforce_desk::crew::PartyKind::Manager
+                    || m.delivery == workforce_desk::line::Delivery::Noted),
+            "nothing sent in its name: {sent:?}"
+        );
     })
     .await;
 }

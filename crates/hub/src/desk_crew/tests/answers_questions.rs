@@ -12,6 +12,7 @@
 use super::super::actions::{Action, Target};
 use super::decides_at_once::{calls_about, decides, said, THEIRS};
 use super::*;
+use workforce_desk::crew::Turn;
 use workforce_desk::model::SessionState;
 use workforce_desk::open_item::ClosedBy;
 
@@ -123,6 +124,12 @@ async fn act_fully_answers_a_sessions_question_itself_once_the_person_is_quiet_a
             (workforce_desk::line::LineKind::Answer, None),
             "{row:?}"
         );
+        // Signed as the call of its own it is, never as the person's
+        // conversation with the boss.
+        assert!(
+            matches!(row.from.turn, Some(Turn::Call { spent: Some(_) })),
+            "{row:?}"
+        );
         let kept = eventually("its decision", async || {
             let rows = d.store().decisions_since("desk", since, 50).await.unwrap();
             rows.into_iter().find(|r| r.session == Some(s.id))
@@ -132,6 +139,14 @@ async fn act_fully_answers_a_sessions_question_itself_once_the_person_is_quiet_a
             kept.why, "it asked “Ship it?”: it is built and staging is the safe next step",
             "{kept:?}"
         );
+        // What the person reads of it says what the call spent, and the
+        // DM shows it.
+        let spent = "(a call of its own on mock: 10 tokens in, 5 out)";
+        assert!(kept.brief_why().ends_with(&format!("{spent}.")), "{kept:?}");
+        eventually("the DM to show the answer", async || {
+            (said(&overseer, &[spent]) > 0).then_some(())
+        })
+        .await;
         // The person reads it as a decision, never as a question for them.
         assert_eq!(said(&overseer, &["Cufflink Migration asks"]), 0);
         // No work turn was woken for it.

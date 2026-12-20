@@ -704,6 +704,7 @@ impl Desk {
                         name: name.to_string(),
                         engine: None,
                         origin: None,
+                        turn: None,
                     })
             }
             BreakerOf::Agent(id) => Party::agent(id, name),
@@ -713,6 +714,7 @@ impl Desk {
                 name: name.to_string(),
                 engine: None,
                 origin: None,
+                turn: None,
             },
             BreakerOf::Plan(id) => Party {
                 kind: PartyKind::Desk,
@@ -720,6 +722,7 @@ impl Desk {
                 name: name.to_string(),
                 engine: None,
                 origin: None,
+                turn: None,
             },
         }
     }
