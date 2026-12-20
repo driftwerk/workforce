@@ -18,7 +18,9 @@ use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::DeskScope;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Cadence, Oversight, COMPACT_PERCENT};
-use workforce_common::session::{CompactionConfig, ReservedContext, Session, SessionStore};
+use workforce_common::session::{
+    CompactionConfig, MessageRole, ReservedContext, Session, SessionStore,
+};
 use workforce_common::trust::TrustLevel;
 use workforce_common::work_use::{self, Work};
 use workforce_desk::crew::Extras;
