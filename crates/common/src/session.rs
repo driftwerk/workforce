@@ -1571,10 +1571,12 @@ impl Session {
         else {
             return;
         };
-        summary.tool_data = Some(serde_json::Value::Object(serde_json::Map::from_iter([(
-            RESTARTS.to_string(),
-            serde_json::json!(slots),
-        )])));
+        let mut data = match summary.tool_data.take() {
+            Some(serde_json::Value::Object(data)) => data,
+            _ => serde_json::Map::new(),
+        };
+        data.insert(RESTARTS.to_string(), serde_json::json!(slots));
+        summary.tool_data = Some(serde_json::Value::Object(data));
     }
 
     /// Whether the CLI transcript `slot` starts afresh from the newest

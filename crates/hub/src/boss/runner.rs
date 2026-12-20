@@ -406,17 +406,19 @@ impl Runner {
         }
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            tokio::select! {
-                () = me.cancel.cancelled() => {}
-                () = tokio::time::sleep_until(at.into()) => {}
-            }
+            let due = tokio::select! {
+                () = me.cancel.cancelled() => false,
+                () = tokio::time::sleep_until(at.into()) => true,
+            };
             {
                 let mut settling = me.settling.lock();
                 if settling.get(&id) == Some(&at) {
                     settling.remove(&id);
                 }
             }
-            me.wake(id);
+            if due {
+                me.wake(id);
+            }
         });
     }
 

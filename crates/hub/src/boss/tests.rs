@@ -39,8 +39,12 @@ use crate::serve::AgentService;
 
 const BOSS: &str = "desk";
 
+/// A conversation boss's config, with `scope`: its sessions' turn ends
+/// start a round at once, as the scenarios read them, never settling.
 fn conversing(scope: &str) -> String {
-    format!("[oversight]\nenabled = true\nlevel = \"act\"\nruntime = \"conversation\"\n{scope}")
+    format!(
+        "[oversight]\nenabled = true\nlevel = \"act\"\nruntime = \"conversation\"\nwake = {{ settle_seconds = 0 }}\n{scope}"
+    )
 }
 
 /// A scenario's Postgres: Desk's pool, and the boss store on the same
