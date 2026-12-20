@@ -1184,9 +1184,10 @@ pub(super) async fn a_busy_conversation_compacts_between_its_rounds(store: Arc<d
     r.woken(c.id).await.unwrap();
     assert_eq!(*fake.compactions.lock(), 0);
     let second = fake.began.notified();
-    fake.open();
+    fake.gate.notify_waiters();
     second.await;
     until(|| async { *fake.compactions.lock() == 1 }).await;
+    fake.open();
     task.await.unwrap();
     assert_eq!(fake.inputs().len(), 2);
     until(|| async { *fake.compactions.lock() == 2 && r.compacting.lock().is_empty() }).await;
