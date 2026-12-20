@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_agent::runner::InjectedMessage;
 use workforce_agent::tools::approval::SelfServe;
-use workforce_common::channels::desk::{DeskScope, DeskTarget};
+use workforce_common::channels::desk::DeskScope;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Cadence, Oversight};
 use workforce_common::session::{CompactionConfig, ReservedContext, Session, SessionStore};
@@ -28,7 +28,7 @@ use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_write::SessionLink;
 use workforce_nats::chat::ChatProgress;
 
-use super::closing::{BossTurn, Reply};
+use super::closing::BossTurn;
 use super::deliver::{Carded, Word};
 use super::limit::Round;
 use super::roundup::Beside;
@@ -521,31 +521,6 @@ impl Hands for HubHands {
         }
     }
 
-    async fn told(&self, c: &Conversation, reply: &Reply) {
-        let Some((crew, service, _)) = self.boss(c) else {
-            return;
-        };
-        match reply.thread.as_deref().filter(|_| c.child.is_none()) {
-            None => tell(&service, c, &super::person::told_in(c, None), reply).await,
-            Some(thread) => {
-                let delivery =
-                    crate::desk_surface::Delivery::told(&reply.text, Some(c.latest_turn()))
-                        .stamped(crate::desk_surface::Stamp::ANSWER);
-                let target = super::person::told_target(Some(thread.to_string()));
-                if let Err(e) =
-                    crate::desk_surface::deliver(&service, &c.key.person, &target, delivery).await
-                {
-                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's answer didn't reach the person's thread");
-                }
-            }
-        }
-        if let Some(Err(why)) =
-            super::slack::post(&crew, c, super::slack::Post::Text(&reply.text)).await
-        {
-            tracing::warn!(conversation = %c.id, why, "a boss's answer didn't reach its Slack thread");
-        }
-    }
-
     async fn spread(&self, c: &Conversation) {
         let Some((service, on)) = self.switched(c).await else {
             return;
@@ -811,61 +786,34 @@ async fn attempt(
     let conducted = crate::live_turns::conduct(&mut live, service, progress, forward).await;
     alive.abort();
     let _ = alive.await;
-    let ended = match &conducted.ending {
-        Ending::Finished(Ok(result)) => Ended::Kept {
-            took: result
-                .injected_user_messages
-                .iter()
-                .filter_map(|m| m.external_id.clone())
-                .collect(),
-            closing: turn.closing(result),
-            answers: turn.told_between(),
-            reply: service
+    let (ended, reply_id) = match &conducted.ending {
+        Ending::Finished(Ok(result)) => (
+            Ended::Kept {
+                took: result
+                    .injected_user_messages
+                    .iter()
+                    .filter_map(|m| m.external_id.clone())
+                    .collect(),
+                closing: turn.closing(turns.bosses.store.as_ref(), c, result).await,
+            },
+            service
                 .sessions
                 .get(&session_id)
                 .ok()
                 .flatten()
-                .and_then(|session| Reply::of(&session, turn)),
-        },
-        _ if crate::shutdown::in_progress() => Ended::Cut,
-        Ending::Finished(Err(e)) => Ended::Failed(format!("{e:#}")),
-        Ending::Stopped => Ended::Stopped,
-        Ending::Failed(e) => Ended::Failed(e.clone()),
+                .and_then(|session| super::closing::closing_row(&session, turn)),
+        ),
+        _ if crate::shutdown::in_progress() => (Ended::Cut, None),
+        Ending::Finished(Err(e)) => (Ended::Failed(format!("{e:#}")), None),
+        Ending::Stopped => (Ended::Stopped, None),
+        Ending::Failed(e) => (Ended::Failed(e.clone()), None),
     };
     drop(ours);
-    let reply_id = match &ended {
-        Ended::Kept { reply, .. } => reply.as_ref().map(|reply| reply.id.clone()),
-        _ => None,
-    };
     shown
         .close(&session_id, &conducted, service, reply_id)
         .await;
     drop(live);
     Ok(ended)
-}
-
-/// Tells whoever watches `c`'s conversation at `target`, and the person's
-/// Desk hub links on every replica, that `reply`, kept in it already, is a
-/// word to them.
-pub(crate) async fn tell(
-    service: &AgentService,
-    c: &Conversation,
-    target: &DeskTarget,
-    reply: &Reply,
-) {
-    crate::desk_surface::announce(
-        service.into(),
-        &c.key.person,
-        target,
-        &crate::desk_surface::Delivered {
-            session_id: c.id.to_string(),
-            message_id: reply.id.clone(),
-        },
-        &reply.text,
-        workforce_common::channels::desk::DeliveryKind::Update,
-        &[],
-    )
-    .await;
 }
 
 #[cfg(test)]

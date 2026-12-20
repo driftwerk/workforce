@@ -97,6 +97,7 @@ fn item(conversation: Uuid, title: &str, position: i32) -> WorkItem {
         source: None,
         carries: 0,
         carry_at: None,
+        replied_at: None,
         created_at: now,
         updated_at: now,
         done_at: None,
@@ -882,6 +883,33 @@ pub(super) async fn work(store: &dyn BossStore) {
         None,
         "a finished item is never due"
     );
+}
+
+/// A reply is kept at its latest, only on the items it names, through
+/// saves of theirs, until it is forgotten.
+pub(super) async fn replies(store: &dyn BossStore) {
+    let c = conversation(store, &unique("kingsley"), "main").await.id;
+    let (ask, other) = (
+        store.add_item(&item(c, "Draw the board", 0)).await.unwrap(),
+        store.add_item(&item(c, "And the epics", 1)).await.unwrap(),
+    );
+    let replied_at = |id| async move { store.item(id).await.unwrap().unwrap().replied_at };
+    let (earlier, later) = (exact(Utc::now() - minutes(5)), exact(Utc::now()));
+    store.replied(&[ask.id], later).await.unwrap();
+    store.replied(&[ask.id], earlier).await.unwrap();
+    assert_eq!(replied_at(ask.id).await, Some(later), "kept at its latest");
+    assert_eq!(replied_at(other.id).await, None, "only on the items named");
+    store
+        .save_item(&WorkItem {
+            title: "Draw the whole board".into(),
+            ..store.item(ask.id).await.unwrap().unwrap()
+        })
+        .await
+        .unwrap();
+    assert_eq!(replied_at(ask.id).await, Some(later), "a save keeps it");
+    store.unreplied(&[ask.id, other.id]).await.unwrap();
+    assert_eq!(replied_at(ask.id).await, None, "forgotten");
+    store.replied(&[], later).await.unwrap();
 }
 
 pub(super) async fn carries(store: &dyn BossStore) {
@@ -2779,6 +2807,7 @@ mod memory {
         asks,
         watches,
         work,
+        replies,
         carries,
         regives,
         transcripts,
@@ -2890,6 +2919,7 @@ mod postgres {
         asks,
         watches,
         work,
+        replies,
         carries,
         regives,
         transcripts,

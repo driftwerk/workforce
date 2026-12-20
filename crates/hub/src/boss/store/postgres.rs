@@ -370,6 +370,7 @@ fn item_of(row: &Row) -> Result<WorkItem> {
         source: row.try_get("source")?,
         carries: row.try_get("carries")?,
         carry_at: row.try_get("carry_at")?,
+        replied_at: row.try_get("replied_at")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
         done_at: row.try_get("done_at")?,
@@ -1572,6 +1573,24 @@ impl BossStore for PostgresBossStore {
         self.changed(
             "UPDATE work_items SET carries = 0, carry_at = NULL WHERE id = $1",
             &[&id],
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn replied(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<()> {
+        self.changed(
+            "UPDATE work_items SET replied_at = GREATEST(replied_at, $2) WHERE id = ANY($1)",
+            &[&ids, &at],
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn unreplied(&self, ids: &[Uuid]) -> Result<()> {
+        self.changed(
+            "UPDATE work_items SET replied_at = NULL WHERE id = ANY($1)",
+            &[&ids],
         )
         .await
         .map(drop)

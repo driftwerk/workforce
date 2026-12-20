@@ -18,7 +18,7 @@ use workforce_common::work_use::Work;
 use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_write::SessionLink;
 
-use crate::boss::closing::{BossTurn, Reply};
+use crate::boss::closing::BossTurn;
 use crate::boss::deliver::{Carded, Word};
 use crate::boss::hands::{self, Seat, Turns};
 use crate::boss::limit::Round;
@@ -220,12 +220,6 @@ impl Hands for RemoteHands {
             super::told(&state, self.bosses.store.as_ref(), &service, c, &word, None).await
         {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's word to the person couldn't be posted");
-        }
-    }
-
-    async fn told(&self, c: &Conversation, reply: &Reply) {
-        if let Ok((service, _)) = self.session(c) {
-            hands::tell(&service, c, &super::target(c), reply).await;
         }
     }
 
