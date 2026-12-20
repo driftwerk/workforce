@@ -1,0 +1,59 @@
+name: Mirror CI images
+
+# The images the PR check's jobs start, copied from Docker's public mirror on
+# AWS to this organization's packages on ghcr.io, which a job's own token
+# reads without the transfer limit that mirror puts on a runner's anonymous
+# pulls. Moving a version is a change to the matrix here, to
+# .github/actions/start-postgres and to NATS_IMAGE in pr-check.yml; the copy
+# runs when the matrix changes, and copies only what is not there yet,
+# unless it is run by hand, which copies again.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/mirror-ci-images.yml]
+  pull_request:
+    paths: [.github/workflows/mirror-ci-images.yml]
+
+permissions: {}
+
+jobs:
+  mirror:
+    name: Mirror ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [postgres:17, nats:2.10-alpine]
+    steps:
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Copy the image
+        env:
+          IMAGE: ${{ matrix.image }}
+          OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ github.repository }}
+          REFRESH: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          set -euo pipefail
+          if [ "$REFRESH" != true ] && docker buildx imagetools inspect "ghcr.io/$OWNER/mirror/$IMAGE" > /dev/null 2>&1; then
+            echo "ghcr.io/$OWNER/mirror/$IMAGE is already there; run this workflow by hand to copy it again"
+            exit 0
+          fi
+          for wait in 15 30 60 120 240 0; do
+            docker buildx imagetools create \
+              --annotation "index:org.opencontainers.image.source=https://github.com/$REPOSITORY" \
+              -t "ghcr.io/$OWNER/mirror/$IMAGE" \
+              "public.ecr.aws/docker/library/$IMAGE" && exit 0
+            sleep "$wait"
+          done
+          echo "::error::$IMAGE could not be copied after every try"
+          exit 1

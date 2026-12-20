@@ -1,0 +1,32 @@
+name: Pull an image
+description: >-
+  Pulls a container image, signing in first when it is on ghcr.io, and
+  tries again with a longer wait each time when the registry turns the pull
+  away (rate limits and transfer limits are temporary), so a job's tests do
+  not fail on a registry's bad minute.
+inputs:
+  image:
+    description: The image, as `docker pull` takes it.
+    required: true
+  token:
+    description: The token that signs in to ghcr.io; it needs packages read.
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        TOKEN: ${{ inputs.token }}
+        ACTOR: ${{ github.actor }}
+      run: |
+        set -euo pipefail
+        case "$IMAGE" in
+          ghcr.io/*) docker login ghcr.io -u "$ACTOR" --password-stdin <<< "$TOKEN" ;;
+        esac
+        for wait in 15 30 60 120 240 0; do
+          docker pull "$IMAGE" && exit 0
+          sleep "$wait"
+        done
+        echo "::error::$IMAGE could not be pulled after every try"
+        exit 1
