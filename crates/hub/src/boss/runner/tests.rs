@@ -1209,7 +1209,8 @@ pub(super) async fn the_channels_are_given_again_only_once_they_change(store: Ar
     notice(store.as_ref(), &thread, "For the thread.").await;
     notice(store.as_ref(), &c, "Ticket 3 finished.").await;
     r.woken(c.id).await.unwrap();
-    r.woken(thread.id).await.unwrap();
+    let elsewhere = Fake::new(&fleet, true, []);
+    runner(&store, &elsewhere).woken(thread.id).await.unwrap();
     assert!(store.pending(thread.id, 10).await.unwrap().is_empty());
     store
         .set_channel_state(thread.id, ChannelState::Archived)
@@ -1220,7 +1221,6 @@ pub(super) async fn the_channels_are_given_again_only_once_they_change(store: Ar
     let given: Vec<(bool, bool)> = fake
         .inputs()
         .iter()
-        .filter(|i| i.contains(" finished."))
         .map(|i| {
             (
                 i.contains("[Your channels, each"),
