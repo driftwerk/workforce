@@ -94,8 +94,12 @@ fn owner_repo(input: &Value) -> Result<(String, String), String> {
 /// names.
 pub(super) fn pull_named(input: &Value) -> Result<(String, u64), GithubError> {
     let (owner, repo) = owner_repo(input).map_err(GithubError::Other)?;
-    let n = number(&input["number"]).ok_or("Say which pull request: its number.")?;
-    Ok((format!("{owner}/{repo}"), n))
+    Ok((format!("{owner}/{repo}"), pull_number(input)?))
+}
+
+/// The number of the pull request `input` names.
+fn pull_number(input: &Value) -> Result<u64, GithubError> {
+    number(&input["number"]).ok_or_else(|| "Say which pull request: its number.".into())
 }
 
 fn number(v: &Value) -> Option<u64> {
@@ -253,7 +257,7 @@ pub(crate) async fn fetch(
     // Planned before anything is read: what it asks is checked first.
     let calls: Vec<(&str, Value)> = match name {
         PR => {
-            let (_, n) = pull_named(input)?;
+            let n = pull_number(input)?;
             vec![(
                 "github.get_pull",
                 json!({ "owner": owner, "repo": repo, "number": n }),
