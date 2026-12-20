@@ -300,8 +300,8 @@ async fn a_devbox_sessions_question_reaches_the_boss_as_a_notice_and_its_answer_
 /// says, over 5 s at Act fully once it asks devbox to hold one.
 async fn takes_at_act_fully(holds: bool) -> (usize, Vec<RelayCall>) {
     let window = Duration::from_secs(5);
-    let counted = parking_lot::Mutex::new(None);
-    let counted = &counted;
+    let counted = Arc::new(parking_lot::Mutex::new(None));
+    let kept = Arc::clone(&counted);
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let (b, devbox) = acme_on(dir.path(), pool, store, "full", "", holds).await;
@@ -317,10 +317,11 @@ async fn takes_at_act_fully(holds: bool) -> (usize, Vec<RelayCall>) {
         let before = devbox.sent(TAKE).len();
         tokio::time::sleep(window).await;
         let takes = devbox.sent(TAKE);
-        *counted.lock() = Some((takes.len() - before, takes[before..].to_vec()));
+        *kept.lock() = Some((takes.len() - before, takes[before..].to_vec()));
     })
     .await;
-    counted.lock().take().expect("counted")
+    let counted = counted.lock().take();
+    counted.expect("counted")
 }
 
 #[tokio::test(flavor = "multi_thread")]
