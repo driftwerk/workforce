@@ -2066,8 +2066,9 @@ enum MemoryCommand {
         #[arg(short, long, default_value = "workforce.toml")]
         config: PathBuf,
     },
-    /// Pre-seed the per-agent consolidation cursor so the next scheduled
-    /// scan reprocesses every session updated on or after `--since`.
+    /// Pre-seed the per-agent consolidation cursor, forgetting where each
+    /// session was read to, so the next scheduled scan reads every turn
+    /// answered on or after `--since` again.
     ///
     /// Use this to recover memory after a known window of dropped
     /// extractions (incidents, regression bugs, manual data ops). Idempotent
@@ -2079,7 +2080,8 @@ enum MemoryCommand {
     /// `memory passive-extract` instead.
     Backfill {
         /// ISO-8601 timestamp (e.g. `2026-05-01T00:00:00Z`). The next scan
-        /// will pick up every session whose `updated_at >= since`.
+        /// will read every turn answered at or after it, in each session
+        /// whose `updated_at >= since`.
         #[arg(long)]
         since: String,
         /// Agent ID whose cursor should be reset (e.g. `allan`).
@@ -13218,7 +13220,7 @@ async fn handle_memory_command(command: MemoryCommand) -> Result<()> {
                 style(when.to_rfc3339()).dim(),
             );
             println!(
-                "  Next scheduled consolidation tick will re-scan every session with updated_at ≥ {}",
+                "  Next scheduled consolidation tick will read every turn answered from {} again",
                 style(when.to_rfc3339()).dim()
             );
             Ok(())

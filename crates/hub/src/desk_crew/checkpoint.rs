@@ -351,9 +351,7 @@ async fn heads_now(
                         .filter(|sha| is_sha(sha))
                         .unwrap_or(UNREAD)
                         .to_string(),
-                    Err(github::GithubError::Other(said)) if said == github::NOT_FOUND => {
-                        ABSENT.to_string()
-                    }
+                    Err(github::GithubError::NotFound) => ABSENT.to_string(),
                     Err(_) => UNREAD.to_string(),
                 };
                 (key, sha)
