@@ -4642,15 +4642,32 @@ async fn claude_code_consolidation(
 
 /// A session `person` held with `service`'s agent, one turn long enough
 /// to be read for memories.
-fn session_held_by(service: &AgentService, person: &str) {
-    let mut session = Session::new(
+fn session_held_by(service: &AgentService, person: &str) -> Session {
+    turn_at(service, session_of(service, person), Utc::now())
+}
+
+/// A session `person` holds with `service`'s agent, nothing said in it yet.
+fn session_of(service: &AgentService, person: &str) -> Session {
+    Session::new(
         &format!("slack:T1:D{}", uuid::Uuid::new_v4().simple()),
         person,
         service.agent_id.as_str(),
-    );
+    )
+}
+
+/// `session` with one more turn long enough to be read for memories, said
+/// `at`, saved.
+fn turn_at(service: &AgentService, mut session: Session, at: chrono::DateTime<Utc>) -> Session {
     session.add_user_message(&"Our release train leaves on Fridays. ".repeat(40), None);
     session.add_assistant_message("Noted: releases go out on Fridays.", 10);
+    session
+        .messages
+        .iter_mut()
+        .rev()
+        .take(2)
+        .for_each(|m| m.timestamp = at);
     service.sessions.save(&session).unwrap();
+    session
 }
 
 async fn passive_scan(service: &Arc<AgentService>) -> crate::memory_consolidation::ScanReport {
@@ -4691,6 +4708,67 @@ async fn passive_scan_skips_ownerless_login_without_pinning() {
         !seen.is_empty() && seen.iter().all(|b| *b == format!("Bearer {alice}")),
         "Bob's session never runs on another person's login: {seen:?}"
     );
+}
+
+#[tokio::test]
+async fn passive_scan_reads_each_turn_once_and_every_new_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = wiremock::MockServer::start().await;
+    let service = owned_chatgpt_service(
+        tmp.path(),
+        &server,
+        Some((PRINCIPAL, workforce_common::settings::OwnerType::User)),
+        None,
+    )
+    .await;
+    let alice = store_global_chatgpt_login(&service, PRINCIPAL);
+    answer_bearer(&server, &alice).await;
+    let an_hour_ago = Utc::now() - chrono::Duration::hours(1);
+    let session = turn_at(&service, session_of(&service, PRINCIPAL), an_hour_ago);
+
+    let first = passive_scan(&service).await;
+    let again = passive_scan(&service).await;
+    turn_at(&service, session, Utc::now());
+    let after_a_new_turn = passive_scan(&service).await;
+
+    assert_eq!(
+        [
+            first.turns_processed,
+            again.turns_processed,
+            after_a_new_turn.turns_processed
+        ],
+        [1, 0, 1],
+        "a turn read once is never read again; the one added since is"
+    );
+    assert_eq!(bearers(&server).await.len(), 2, "one extraction a turn");
+}
+
+#[tokio::test]
+async fn passive_scan_retries_a_failed_turn_on_the_next_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = wiremock::MockServer::start().await;
+    let service = owned_chatgpt_service(
+        tmp.path(),
+        &server,
+        Some((PRINCIPAL, workforce_common::settings::OwnerType::User)),
+        None,
+    )
+    .await;
+    let alice = store_global_chatgpt_login(&service, PRINCIPAL);
+    session_held_by(&service, PRINCIPAL);
+
+    let failed = passive_scan(&service).await;
+    let tried = bearers(&server).await.len();
+    answer_bearer(&server, &alice).await;
+    let retried = passive_scan(&service).await;
+
+    assert_eq!(failed.failed_sessions, 1);
+    assert_eq!(
+        (retried.turns_processed, retried.failed_sessions),
+        (1, 0),
+        "the turn that failed is read again"
+    );
+    assert!(bearers(&server).await.len() > tried);
 }
 
 #[tokio::test]

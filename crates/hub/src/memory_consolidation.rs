@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use eyre::Result;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +49,15 @@ pub(crate) const MAX_UNITS_PER_PASS: usize = 4;
 
 /// Where each unit's consolidation cursor is kept, under `memory/`.
 const UNIT_CURSORS_FILENAME: &str = "consolidation-units.json";
+
+/// The log target of a session scan's start and end, let through by the
+/// default log filter.
+const SCAN_LOG_TARGET: &str = "memory_scan";
+
+/// How far before its cursor a session scan reads again: a turn stamped by
+/// another replica's clock, or written just as the last scan began, is
+/// read rather than lost; the few read twice merge into what they stored.
+const SCAN_OVERLAP: chrono::Duration = chrono::Duration::minutes(10);
 
 const CONSOLIDATION_PROMPT: &str = "\
 [BACKGROUND TASK — STRICT BUDGET]
@@ -620,30 +629,29 @@ pub struct ScanReport {
 struct SessionScanOutcome {
     turns_processed: usize,
     memories_stored: usize,
-    /// `true` if any turn failed extraction or the transcript could not be
-    /// read. Drives FU-1 cursor pinning so failures retry on the next run.
-    failed: bool,
+    /// The earliest turn that failed extraction, or the scan's cursor
+    /// when the transcript could not be read. The cursor is pinned there so
+    /// that turn, and none before it, is read again on the next run (FU-1).
+    retry_from: Option<DateTime<Utc>>,
 }
 
-/// Pick the cursor value for the next run, given each scanned session's
-/// `(updated_at, failed)` pair. Pins to the earliest failed session so it
-/// retries on the next scan; otherwise advances to `now` (FU-1).
-fn pin_cursor_after_scan<I>(sessions: I, now: DateTime<Utc>) -> DateTime<Utc>
+/// Pick the cursor value for the next run, given where each scanned
+/// session asks to be retried from. Pins to the earliest such turn so it
+/// retries on the next scan (FU-1); never past `started`, the moment this
+/// scan began, so a turn written while it ran is read next time.
+fn pin_cursor_after_scan<I>(retries: I, started: DateTime<Utc>) -> DateTime<Utc>
 where
-    I: IntoIterator<Item = (DateTime<Utc>, bool)>,
+    I: IntoIterator<Item = Option<DateTime<Utc>>>,
 {
-    sessions
-        .into_iter()
-        .filter_map(|(updated_at, failed)| failed.then_some(updated_at))
-        .min()
-        .unwrap_or(now)
+    retries.into_iter().flatten().fold(started, DateTime::min)
 }
 
 /// Scan recent session transcripts and extract memorable facts.
 ///
-/// Uses a cursor file to track the last scan timestamp so sessions are
-/// only scanned once. Sessions that receive new messages after scanning
-/// will be re-scanned on the next run. Each session is extracted as its
+/// Uses a cursor file to track the last scan timestamp so each turn is
+/// only read once: a session that receives new messages after scanning is
+/// listed again on the next run, and only its turns since the cursor are
+/// extracted. Each session is extracted as its
 /// owner, on their own login, and one whose payer has no login is passed
 /// over rather than retried.
 pub async fn scan_sessions_and_extract(
@@ -653,9 +661,11 @@ pub async fn scan_sessions_and_extract(
 ) -> Result<ScanReport> {
     let mem = service.effective_memory();
     let workspace = service.workspace.as_path();
-    let cutoff = read_cursor(workspace).unwrap_or_else(|| {
-        Utc::now() - chrono::Duration::seconds(mem.consolidation_lookback_secs as i64)
+    let started = Utc::now();
+    let cursor = read_cursor(workspace).unwrap_or_else(|| {
+        started - chrono::Duration::seconds(mem.consolidation_lookback_secs as i64)
     });
+    let since = cursor - SCAN_OVERLAP;
 
     // Push agent + cutoff filtering into the store; the channel-taxonomy
     // gate stays in Rust because it's domain logic outside the store
@@ -664,26 +674,16 @@ pub async fn scan_sessions_and_extract(
     // agents.
     let recent: Vec<_> = service
         .sessions
-        .list_since(service.agent_id.as_str(), cutoff, 2000)?
+        .list_since(service.agent_id.as_str(), since, 2000)?
         .into_iter()
         .filter(consolidatable)
         .collect();
 
-    if recent.is_empty() {
-        debug!("Session scan: no new sessions since last scan");
-        write_cursor(workspace, Utc::now())?;
-        return Ok(ScanReport {
-            sessions_scanned: 0,
-            turns_processed: 0,
-            memories_stored: 0,
-            failed_sessions: 0,
-        });
-    }
-
     info!(
+        target: SCAN_LOG_TARGET,
         sessions = recent.len(),
-        cutoff = %cutoff,
-        "Session scan: scanning recent sessions"
+        since = %since,
+        "Session scan started"
     );
 
     let extraction = Extraction {
@@ -694,14 +694,14 @@ pub async fn scan_sessions_and_extract(
     };
     let mut total_turns = 0;
     let mut total_stored = 0;
-    let mut session_outcomes: Vec<(DateTime<Utc>, bool)> = Vec::with_capacity(recent.len());
+    let mut retries: Vec<Option<DateTime<Utc>>> = Vec::with_capacity(recent.len());
 
     for session in &recent {
         let outcome = service
             .in_background(
                 &scan_principal(service, &session.owner),
                 Route::Model(extraction.model.as_deref()),
-                scan_one_session(service, &extraction, session),
+                scan_one_session(service, &extraction, session, since, cursor),
             )
             .await
             .unwrap_or_else(|| {
@@ -711,14 +711,11 @@ pub async fn scan_sessions_and_extract(
 
         total_turns += outcome.turns_processed;
         total_stored += outcome.memories_stored;
-        session_outcomes.push((session.updated_at, outcome.failed));
+        retries.push(outcome.retry_from);
     }
 
-    let failed_sessions = session_outcomes
-        .iter()
-        .filter(|(_, failed)| *failed)
-        .count();
-    let new_cursor = pin_cursor_after_scan(session_outcomes.iter().copied(), Utc::now());
+    let failed_sessions = retries.iter().flatten().count();
+    let new_cursor = pin_cursor_after_scan(retries, started);
     if failed_sessions > 0 {
         warn!(
             failed_sessions,
@@ -727,6 +724,14 @@ pub async fn scan_sessions_and_extract(
         );
     }
     write_cursor(workspace, new_cursor)?;
+    info!(
+        target: SCAN_LOG_TARGET,
+        sessions = recent.len(),
+        turns = total_turns,
+        stored = total_stored,
+        failed_sessions,
+        "Session scan finished"
+    );
 
     Ok(ScanReport {
         sessions_scanned: recent.len(),
@@ -759,27 +764,31 @@ fn scan_principal(service: &crate::serve::AgentService, owner: &str) -> TurnPrin
     )
 }
 
-/// Scan one session's turns, extracting memories as whoever is in scope.
-/// Surface `failed = true` when anything went wrong so the caller can pin
-/// the cursor for a retry (audit FU-1, 2026-05-15).
+/// Scan one session's turns since `since`, extracting memories as whoever
+/// is in scope; a turn before it was read by an earlier scan. Surface where
+/// to retry from when anything went wrong so the caller can pin the cursor,
+/// back at `cursor` when nothing of it could be read (audit FU-1,
+/// 2026-05-15).
 async fn scan_one_session(
     service: &crate::serve::AgentService,
     extraction: &Extraction,
     session: &workforce_common::session::Session,
+    since: DateTime<Utc>,
+    cursor: DateTime<Utc>,
 ) -> SessionScanOutcome {
     let transcript = match service.sessions.read_transcript(&session.id) {
         Ok(t) => t,
         Err(e) => {
             warn!(session_id = %session.id, error = %e, "Failed to read transcript");
             return SessionScanOutcome {
-                failed: true,
+                retry_from: Some(cursor),
                 ..SessionScanOutcome::default()
             };
         }
     };
 
     let mut outcome = SessionScanOutcome::default();
-    for pair in extract_turn_pairs(&transcript) {
+    for pair in turn_pairs_since(&transcript, since) {
         let turn_tokens =
             estimate_tokens(&pair.user_content) + estimate_tokens(&pair.assistant_content);
         if turn_tokens < extraction.min_turn_tokens {
@@ -811,7 +820,11 @@ async fn scan_one_session(
                     error = %e,
                     "Failed to extract memories from turn"
                 );
-                outcome.failed = true;
+                outcome.retry_from = Some(
+                    outcome
+                        .retry_from
+                        .map_or(pair.event_time, |at| at.min(pair.event_time)),
+                );
             }
         }
     }
@@ -850,6 +863,16 @@ fn extract_turn_pairs(transcript: &[workforce_common::session::TranscriptEntry])
             })
         })
         .collect()
+}
+
+/// The turn pairs of `transcript` answered at or after `since`.
+fn turn_pairs_since(
+    transcript: &[workforce_common::session::TranscriptEntry],
+    since: DateTime<Utc>,
+) -> impl Iterator<Item = TurnPair> {
+    extract_turn_pairs(transcript)
+        .into_iter()
+        .filter(move |pair| pair.event_time >= since)
 }
 
 fn cursor_path(workspace: &Path) -> std::path::PathBuf {
@@ -1043,19 +1066,16 @@ mod tests {
     #[test]
     fn pin_cursor_advances_to_now_when_no_failures() {
         let now = Utc::now();
-        let t1 = now - chrono::Duration::hours(2);
-        let t2 = now - chrono::Duration::hours(1);
-        let result = pin_cursor_after_scan([(t1, false), (t2, false)], now);
+        let result = pin_cursor_after_scan([None, None], now);
         assert_eq!(result, now);
     }
 
     #[test]
     fn pin_cursor_pins_to_earliest_failure() {
         let now = Utc::now();
-        let early = now - chrono::Duration::hours(3);
         let mid = now - chrono::Duration::hours(2);
         let late = now - chrono::Duration::hours(1);
-        let result = pin_cursor_after_scan([(early, false), (mid, true), (late, true)], now);
+        let result = pin_cursor_after_scan([None, Some(mid), Some(late)], now);
         assert_eq!(result, mid);
     }
 
@@ -1063,9 +1083,34 @@ mod tests {
     fn pin_cursor_pins_to_earliest_when_first_fails() {
         let now = Utc::now();
         let early = now - chrono::Duration::hours(3);
-        let late = now - chrono::Duration::hours(1);
-        let result = pin_cursor_after_scan([(early, true), (late, false)], now);
+        let result = pin_cursor_after_scan([Some(early), None], now);
         assert_eq!(result, early);
+    }
+
+    #[test]
+    fn pin_cursor_never_passes_the_scans_start() {
+        let started = Utc::now();
+        let during = started + chrono::Duration::seconds(30);
+        assert_eq!(pin_cursor_after_scan([Some(during), None], started), started);
+    }
+
+    #[test]
+    fn turn_pairs_since_keeps_only_turns_answered_from_then() {
+        let since = Utc::now();
+        let at = |role, content, minutes| TranscriptEntry {
+            timestamp: since + chrono::Duration::minutes(minutes),
+            ..entry(role, content)
+        };
+        let transcript = vec![
+            at(MessageRole::User, "old", -2),
+            at(MessageRole::Assistant, "old reply", -1),
+            at(MessageRole::User, "asked before", -1),
+            at(MessageRole::Assistant, "answered after", 1),
+        ];
+        let kept: Vec<String> = turn_pairs_since(&transcript, since)
+            .map(|p| p.user_content)
+            .collect();
+        assert_eq!(kept, ["asked before"]);
     }
 
     #[test]
@@ -1081,8 +1126,8 @@ mod tests {
         let a = now - chrono::Duration::hours(1);
         let b = now - chrono::Duration::hours(2);
         let c = now - chrono::Duration::hours(3);
-        let abc = pin_cursor_after_scan([(a, true), (b, true), (c, true)], now);
-        let cba = pin_cursor_after_scan([(c, true), (b, true), (a, true)], now);
+        let abc = pin_cursor_after_scan([Some(a), Some(b), Some(c)], now);
+        let cba = pin_cursor_after_scan([Some(c), Some(b), Some(a)], now);
         assert_eq!(abc, c);
         assert_eq!(cba, c);
     }

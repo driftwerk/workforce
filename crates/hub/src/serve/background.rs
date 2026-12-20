@@ -73,24 +73,14 @@ pub(super) async fn start_sweeps(service: &Arc<AgentService>) {
                     );
                     continue;
                 };
-                match crate::memory_consolidation::scan_sessions_and_extract(
+                if let Err(e) = crate::memory_consolidation::scan_sessions_and_extract(
                     &scan_service,
                     Arc::clone(store),
                     model,
                 )
                 .await
                 {
-                    Ok(report) => {
-                        if report.sessions_scanned > 0 {
-                            tracing::info!(
-                                sessions = report.sessions_scanned,
-                                turns = report.turns_processed,
-                                stored = report.memories_stored,
-                                "Session scan complete"
-                            );
-                        }
-                    }
-                    Err(e) => tracing::warn!(error = %e, "Session scan failed"),
+                    tracing::warn!(error = %e, "Session scan failed");
                 }
             }
         });
