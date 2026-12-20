@@ -117,6 +117,9 @@ mod tests {
         );
         assert_eq!(in_scope(None).await, own);
         assert_eq!(in_scope(Some("not-a-person")).await, own);
-        assert_eq!(principal(&service, Some("not-a-person")), principal(&service, None));
+        assert_eq!(
+            principal(&service, Some("not-a-person")),
+            principal(&service, None)
+        );
     }
 }
