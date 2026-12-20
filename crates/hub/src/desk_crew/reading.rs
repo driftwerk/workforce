@@ -48,34 +48,34 @@ impl CrewHub {
         let skip = reply.chars().count().saturating_sub(READ_CHARS);
         let tail: String = reply.chars().skip(skip).collect();
         let model = crate::turn_loop::cheap_model(&service);
-        // The hub's own work for the person whose Desk this is: it may run
-        // on their accounts when the install's login is at its limit.
-        // It has no person in scope by design: a personal hub's Desk.
-        let (response, served) = crate::hub_core::logins::install_pool::hub_own_work(
-            crate::subscription::unowned_by_design(with_served_log(service.llm.create_message(
+        let person = self.person(Some(&*service));
+        let response = crate::desk_calls::for_desk(&service, person.as_deref(), async {
+            let (response, served) = with_served_log(service.llm.create_message(
                 Some(SYSTEM),
                 &[LlmMessage::user(tail)],
                 &[],
                 Some(&model),
                 Some(8),
                 true,
-            ))),
-        )
-        .await;
-        let response = response
-            .inspect_err(|e| tracing::info!(error = %e, "reading a session's reply failed"))
-            .ok()?;
-        service.cost_tracker.record(CostEntry {
-            task_type: Some("desk_reading"),
-            description: Some("desk:reading"),
-            served,
-            ..CostEntry::new(
-                service.agent_id.as_str(),
-                &model,
-                TokenCounts::from(&response.usage),
-                Origin::DeskReading,
-            )
-        });
+            ))
+            .await;
+            let response = response
+                .inspect_err(|e| tracing::info!(error = %e, "reading a session's reply failed"))
+                .ok()?;
+            service.cost_tracker.record(CostEntry {
+                task_type: Some("desk_reading"),
+                description: Some("desk:reading"),
+                served,
+                ..CostEntry::new(
+                    service.agent_id.as_str(),
+                    &model,
+                    TokenCounts::from(&response.usage),
+                    Origin::DeskReading,
+                )
+            });
+            Some(response)
+        })
+        .await?;
         let text: String = response
             .content
             .iter()

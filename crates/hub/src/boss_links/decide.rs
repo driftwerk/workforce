@@ -202,8 +202,11 @@ pub async fn decide(
         Admission::Proceed | Admission::Warn(_) => {}
     }
     let principal = workforce_common::session::TurnPrincipal::run_as(Some(person));
-    let call =
-        crate::user_config::as_principal(&principal, decision_call(&service, SYSTEM, prompt));
+    let call = crate::desk_calls::counted(
+        &service,
+        &principal,
+        crate::user_config::as_principal(&principal, decision_call(&service, SYSTEM, prompt)),
+    );
     match tokio::time::timeout(HERE_WITHIN, call).await {
         Ok(Ok(called)) => Ok(called.text),
         Ok(Err(e)) => {

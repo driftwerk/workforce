@@ -179,6 +179,37 @@ pub struct CostSummary {
     pub record_count: usize,
 }
 
+/// What one origin's calls came to over a stretch of time: how many, and
+/// what they cost, a plan's at its list price.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OriginUse {
+    /// [`Origin::as_str`]; `unknown` for calls recorded before origins were.
+    pub origin: String,
+    pub calls: u64,
+    pub cost_usd: f64,
+}
+
+/// `rows` summed by origin: the most calls first, then by name.
+pub fn by_origin(rows: &[crate::persistence::CostSplitRow]) -> Vec<OriginUse> {
+    let mut summed: Vec<OriginUse> = rows
+        .iter()
+        .fold(HashMap::<&str, OriginUse>::new(), |mut by, row| {
+            let origin = row.origin.as_deref().unwrap_or("unknown");
+            let used = by.entry(origin).or_insert_with(|| OriginUse {
+                origin: origin.to_string(),
+                ..OriginUse::default()
+            });
+            used.calls += row.calls;
+            used.cost_usd += row.cost_usd;
+            by
+        })
+        .into_values()
+        .collect();
+    summed.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.origin.cmp(&b.origin)));
+    summed
+}
+
 /// One bucket in a token-usage time series. `bucket_start` is the UTC midnight
 /// of the day the totals belong to.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -744,6 +775,41 @@ impl BudgetStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calls_are_summed_by_origin_the_most_first() {
+        let row = |origin: Option<&str>, payer: Option<&str>, calls: u64, cost_usd: f64| {
+            crate::persistence::CostSplitRow {
+                agent_id: "desk".into(),
+                billing: Billing::Subscription,
+                origin: origin.map(str::to_string),
+                payer: payer.map(str::to_string),
+                credential_tier: None,
+                calls,
+                cost_usd,
+            }
+        };
+        let rows = [
+            row(Some("floor"), Some("p"), 400, 1.0),
+            row(Some("interactive"), Some("p"), 30, 2.0),
+            row(Some("floor"), None, 120, 0.5),
+            row(None, None, 30, 0.25),
+        ];
+        let used = |origin: &str, calls: u64, cost_usd: f64| OriginUse {
+            origin: origin.into(),
+            calls,
+            cost_usd,
+        };
+        assert_eq!(
+            by_origin(&rows),
+            vec![
+                used("floor", 520, 1.5),
+                used("interactive", 30, 2.0),
+                used("unknown", 30, 0.25),
+            ]
+        );
+        assert!(by_origin(&[]).is_empty());
+    }
 
     fn turn<'a>(agent_id: &'a str, model: &'a str, input: u64, output: u64) -> CostEntry<'a> {
         CostEntry::new(

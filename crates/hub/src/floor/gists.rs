@@ -991,8 +991,7 @@ fn principal_for(
     service: &crate::serve::AgentService,
     owner: Option<&str>,
 ) -> workforce_common::session::TurnPrincipal {
-    let person = person_of(owner).map(|person| person.to_string());
-    service.background_principal(person.as_deref())
+    crate::desk_calls::principal(service, owner)
 }
 
 /// The person `owner` names, if it names one.
@@ -1014,15 +1013,7 @@ async fn written_on<F: std::future::Future>(
 ) -> Option<F::Output> {
     let work = service.in_background(principal, crate::serve::Route::Model(Some(model)), call);
     match quiet {
-        // A personal hub's Desk: the hub's own work for its person, which
-        // may run on their accounts when the install's login is at its
-        // limit.
-        true => {
-            crate::hub_core::logins::install_pool::hub_own_work(
-                crate::subscription::unowned_by_design(work),
-            )
-            .await
-        }
+        true => crate::desk_calls::hub_own(work).await,
         false => work.await,
     }
 }
@@ -1054,7 +1045,7 @@ async fn written_as<F: std::future::Future>(
         bill_to: Some(person.to_string()),
     };
     crate::subscription::personal_logins_only(crate::user_config::as_principal(&principal, async {
-        match service.logins.resolve(kind) {
+        match service.logins.probe(kind) {
             Ok(_) => Some(call.await),
             Err(_) => None,
         }
@@ -1234,70 +1225,73 @@ async fn answer_with(
     );
     let messages = [LlmMessage::user(user.to_string())];
     let principal = principal_for(&primary, owner);
-    let mut failed = None;
-    for (kind, service) in candidates {
-        let model = floor_model(&service, call);
-        let llm = match kind {
-            None => Arc::clone(&service.llm),
-            Some(_) => own_provider(&service),
-        };
-        let asked = with_served_log(with_reasoning_suppressed(llm.create_message(
-            Some(system),
-            &messages,
-            &[],
-            Some(&model),
-            Some(call.max_tokens),
-            true,
-        )));
-        let ran = match (kind, person) {
-            (None, _) => written_on(&service, &principal, &model, quiet, asked).await,
-            (Some(kind), Some(person)) => written_as(&service, person, kind, asked).await,
-            (Some(_), None) => None,
-        };
-        let Some((response, served)) = ran else {
-            continue;
-        };
-        let response = match response {
-            Ok(response) => response,
-            Err(e) => {
-                failed = Some(e);
+    crate::desk_calls::counted(&primary, &principal, async {
+        let mut failed = None;
+        for (kind, service) in candidates {
+            let model = floor_model(&service, call);
+            let llm = match kind {
+                None => Arc::clone(&service.llm),
+                Some(_) => own_provider(&service),
+            };
+            let asked = with_served_log(with_reasoning_suppressed(llm.create_message(
+                Some(system),
+                &messages,
+                &[],
+                Some(&model),
+                Some(call.max_tokens),
+                true,
+            )));
+            let ran = match (kind, person) {
+                (None, _) => written_on(&service, &principal, &model, quiet, asked).await,
+                (Some(kind), Some(person)) => written_as(&service, person, kind, asked).await,
+                (Some(_), None) => None,
+            };
+            let Some((response, served)) = ran else {
                 continue;
-            }
-        };
-        let identity = match kind {
-            None => owner.map(str::to_string),
-            Some(_) => {
-                debug!(target: "floor", agent = %primary.agent_id, on = %service.agent_id, "a gist is written on the person's other signed-in plan");
-                person.map(|p| p.to_string())
-            }
-        };
-        let billing = match served.is_some() {
-            true => workforce_desk::account::Billing::Plan,
-            false => workforce_desk::account::Billing::Metered,
-        };
-        primary.cost_tracker.record(CostEntry {
-            task_type: Some(call.task),
-            identity_id: identity.as_deref(),
-            description: Some(call.description),
-            served,
-            ..CostEntry::new(
-                primary.agent_id.as_str(),
-                &response.model,
-                TokenCounts::from(&response.usage),
-                Origin::Floor,
+            };
+            let response = match response {
+                Ok(response) => response,
+                Err(e) => {
+                    failed = Some(e);
+                    continue;
+                }
+            };
+            let identity = match kind {
+                None => owner.map(str::to_string),
+                Some(_) => {
+                    debug!(target: "floor", agent = %primary.agent_id, on = %service.agent_id, "a gist is written on the person's other signed-in plan");
+                    person.map(|p| p.to_string())
+                }
+            };
+            let billing = match served.is_some() {
+                true => workforce_desk::account::Billing::Plan,
+                false => workforce_desk::account::Billing::Metered,
+            };
+            primary.cost_tracker.record(CostEntry {
+                task_type: Some(call.task),
+                identity_id: identity.as_deref(),
+                description: Some(call.description),
+                served,
+                ..CostEntry::new(
+                    primary.agent_id.as_str(),
+                    &response.model,
+                    TokenCounts::from(&response.usage),
+                    Origin::Floor,
+                )
+            });
+            return Ok((
+                response.all_text().unwrap_or_default(),
+                response.model.clone(),
+                billing,
+            ));
+        }
+        Err(failed.unwrap_or_else(|| {
+            eyre::eyre!(
+                "no signed-in plan could take the call: each is signed out, cooling down or at its limit"
             )
-        });
-        return Ok((
-            response.all_text().unwrap_or_default(),
-            response.model.clone(),
-            billing,
-        ));
-    }
-    Err(failed.unwrap_or_else(|| {
-        eyre::eyre!(
-            "no signed-in plan could take the call: each is signed out, cooling down or at its limit"
-        )
-    }))
+        }))
+    })
+    .await
 }
 
 impl HubModel {
@@ -1333,18 +1327,43 @@ impl HubModel {
         }
         .or_else(|| registry.host())
         .ok_or_else(|| eyre::eyre!("no agent to write with"))?;
-        // Another provider writes the line only where the install allows it
-        // (`[floor] fallback_providers`) and the agent's owner chose it for
-        // the agent: its `[llm] failover` names another provider.
-        let fallback =
-            self.fallback && crate::subscription::may_use_another_provider(&service).await;
-        let others = match fallback {
-            true => registry.all_services(),
-            false => vec![],
-        };
         let admits = |agent: &str, person: &str| registry.admits(agent, person);
-        answer_with(service, others, admits, fallback, owner, system, user, call).await
+        answer_on_hub(
+            service,
+            || registry.all_services(),
+            admits,
+            self.fallback,
+            owner,
+            system,
+            user,
+            call,
+        )
+        .await
     }
+}
+
+/// [`answer_with`] on `service` on a hub whose `[floor] fallback_providers`
+/// is `fallback`, `all` its agents. Another provider writes the line only
+/// where the install allows it and the agent's owner chose it for the
+/// agent: its `[llm] failover` names another provider. The call is quiet
+/// wherever the install allows it (Desk's personal hub), whatever the
+/// agent's owner chose.
+#[allow(clippy::too_many_arguments)]
+async fn answer_on_hub(
+    service: Arc<crate::serve::AgentService>,
+    all: impl FnOnce() -> Vec<Arc<crate::serve::AgentService>>,
+    admits: impl Fn(&str, &str) -> bool,
+    fallback: bool,
+    owner: Option<&str>,
+    system: &str,
+    user: &str,
+    call: Call,
+) -> eyre::Result<(String, String, workforce_desk::account::Billing)> {
+    let others = match fallback && crate::subscription::may_use_another_provider(&service).await {
+        true => all(),
+        false => vec![],
+    };
+    answer_with(service, others, admits, fallback, owner, system, user, call).await
 }
 
 impl HubModel {
@@ -2726,12 +2745,127 @@ mod tests {
         assert!(written_on(&service, &principal, "gpt-6-luna", false, call)
             .await
             .is_some());
+        // Once, for the call: never for asking whether it had a login.
+        assert_eq!(
+            lines
+                .at(
+                    "WARN",
+                    "a subscription login served a call with no identity in scope"
+                )
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn asking_whether_a_login_would_serve_says_nothing_of_an_identity_gap() {
+        let (lines, _guard, _others) = Lines::capture();
+        let tmp = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let service = chatgpt_agent(tmp.path(), &server, None).await;
+        chatgpt_login_at(&service, "codex/auth_json", "shared");
+        let kind = workforce_common::subscription::SubscriptionKind::ChatGpt;
+        assert!(service.logins.probe(kind).is_ok());
+        assert!(
+            service
+                .has_route(crate::serve::Route::Model(Some("gpt-6-luna")))
+                .await
+        );
+        assert!(service.has_route(crate::serve::Route::Login(kind)).await);
+        assert!(crate::turn_loop::turn_has_route(&service, None).await);
+        assert!(lines.at("WARN", "no identity in scope").is_empty());
+    }
+
+    #[tokio::test]
+    async fn on_desks_hub_a_line_is_quiet_though_its_agent_may_not_go_to_another_provider() {
+        let (lines, _guard, _others) = Lines::capture();
+        let tmp = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let service = chatgpt_agent(tmp.path(), &server, None).await;
+        assert!(!crate::subscription::may_use_another_provider(&service).await);
+        let shared = chatgpt_login_at(&service, "codex/auth_json", "shared");
+        crate::serve::testing::answer_bearer(&server, &shared).await;
+        let answer = answer_on_hub(
+            Arc::clone(&service),
+            Vec::new,
+            |_, _| false,
+            true,
+            None,
+            "system",
+            "user",
+            Call::ACCOUNT,
+        )
+        .await;
+        assert!(answer.is_ok(), "{answer:?}");
+        assert!(lines.at("WARN", "no identity in scope").is_empty());
         assert!(!lines
             .at(
-                "WARN",
-                "a subscription login served a call with no identity in scope"
+                "DEBUG",
+                "a subscription login served background work that has no owner"
             )
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_desk_call_is_counted_toward_its_agents_calls_for_desk_tokens_and_plan_share() {
+        use wiremock::matchers::{header, method, path};
+        let tmp = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let service = chatgpt_agent(tmp.path(), &server, Some(ALICE)).await;
+        let alice = crate::serve::testing::store_chatgpt_login(&service, ALICE);
+        let reading = |used: &str| {
+            crate::subscription::test_support::recorded(crate::subscription::test_support::TEXT)
+                .insert_header("x-codex-primary-used-percent", used)
+                .insert_header("x-codex-primary-window-minutes", "10080")
+                .insert_header("x-codex-primary-reset-at", "4102444800")
+        };
+        for used in ["10", "12.5"] {
+            wiremock::Mock::given(method("POST"))
+                .and(path("/responses"))
+                .and(header("authorization", format!("Bearer {alice}").as_str()))
+                .respond_with(reading(used))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        for _ in 0..2 {
+            let answer = answer_on_hub(
+                Arc::clone(&service),
+                Vec::new,
+                |_, _| false,
+                true,
+                Some(ALICE),
+                "system",
+                "user",
+                Call::GIST,
+            )
+            .await;
+            assert!(answer.is_ok(), "{answer:?}");
+        }
+        let work = crate::desk_calls::work(&service, &principal_for(&service, Some(ALICE)));
+        assert_eq!(work.key, format!("desk:allan:{ALICE}"));
+        assert_eq!(
+            work.kind(),
+            workforce_common::work_use::WorkKind::Other,
+            "never the boss's own turns, its runaway's measure"
+        );
+        let store = crate::plan_guard::PlanGuard::global()
+            .store()
+            .expect("the hub's store");
+        let rows = store
+            .work_use_rows(
+                Utc::now() - chrono::Duration::hours(1),
+                Utc::now(),
+                None,
+                Some(&work.key),
+                None,
+            )
+            .unwrap();
+        let used = workforce_common::work_use::fold(rows);
+        assert_eq!(used.len(), 1, "{used:?}");
+        assert!(used[0].tokens > 0, "{used:?}");
+        assert_eq!(used[0].turns, 0, "counted, never a turn");
+        assert_eq!(used[0].longest_share().map(|s| s.share), Some(2.5));
     }
 
     #[tokio::test]

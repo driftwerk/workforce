@@ -1406,12 +1406,12 @@ impl CrewHub {
         system: &str,
         prompt: &str,
     ) -> Result<Called, String> {
-        // The hub's own work for the person whose Desk this is: it may run
-        // on their accounts when the install's login is at its limit.
-        // It has no person in scope by design: a personal hub's Desk.
-        crate::hub_core::logins::install_pool::hub_own_work(crate::subscription::unowned_by_design(
+        let person = self.person(Some(service));
+        crate::desk_calls::for_desk(
+            service,
+            person.as_deref(),
             decision_call(service, system, prompt),
-        ))
+        )
         .await
     }
 

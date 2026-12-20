@@ -177,16 +177,7 @@ impl AgentLogins {
     /// allows, skipping logins at their usage limit or refused for good.
     pub fn resolve(&self, kind: SubscriptionKind) -> Result<Login, NoLogin> {
         let payer = crate::user_config::current_payer();
-        let policy = self.policy();
-        let login = resolve(
-            kind,
-            &self.vaults(),
-            &payer,
-            &self.owner(),
-            &policy,
-            CooldownStore::global(),
-            chrono::Utc::now(),
-        )?;
+        let login = self.resolve_for(kind, &payer)?;
         if payer == Payer::Unset && is_unowned_by_design() {
             tracing::debug!(
                 agent = %self.agent_id,
@@ -205,6 +196,25 @@ impl AgentLogins {
             );
         }
         Ok(login)
+    }
+
+    /// The login [`Self::resolve`] would serve a `kind` call made now with,
+    /// asked before one is made: it serves nothing, so it says nothing of
+    /// an identity gap.
+    pub fn probe(&self, kind: SubscriptionKind) -> Result<Login, NoLogin> {
+        self.resolve_for(kind, &crate::user_config::current_payer())
+    }
+
+    fn resolve_for(&self, kind: SubscriptionKind, payer: &Payer) -> Result<Login, NoLogin> {
+        resolve(
+            kind,
+            &self.vaults(),
+            payer,
+            &self.owner(),
+            &self.policy(),
+            CooldownStore::global(),
+            chrono::Utc::now(),
+        )
     }
 
     /// Whether the agent's `[llm.logins]` admits a tier with a vault to hold
@@ -280,6 +290,10 @@ impl crate::hosts::LoginHost for AgentLogins {
 
     fn resolve(&self, kind: SubscriptionKind) -> Result<Login, NoLogin> {
         AgentLogins::resolve(self, kind)
+    }
+
+    fn probe(&self, kind: SubscriptionKind) -> Result<Login, NoLogin> {
+        AgentLogins::probe(self, kind)
     }
 
     fn holding(&self, kind: SubscriptionKind, accepts: &dyn Fn(&Login) -> bool) -> Option<Login> {

@@ -104,6 +104,7 @@ pub use hub_core::formatting;
 pub mod freeagent_oauth_callback;
 pub use hub_core::fs_watcher;
 pub mod desk_attachments;
+pub(crate) mod desk_calls;
 #[cfg(feature = "postgres")]
 pub mod desk_board_sync;
 #[cfg(feature = "postgres")]
