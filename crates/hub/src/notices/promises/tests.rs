@@ -447,18 +447,18 @@ async fn a_due_promise_is_taken_once_until_let_go_and_ends_once() {
 #[tokio::test]
 async fn a_merge_moves_promises_without_doubling_one_and_ended_ones_are_pruned() {
     each_store(|store| async move {
-        let mine = |owner: &str, title: &str| NewPromise {
+        let mine = |owner: &str, title: &str, number: u64| NewPromise {
             owner: owner.into(),
-            ..new("sage", title, prs(&[1]))
+            ..new("sage", title, prs(&[number]))
         };
-        made(store.make(&mine("old", "Both"), 5, ROOMY).await.unwrap());
+        made(store.make(&mine("old", "Both", 1), 5, ROOMY).await.unwrap());
         made(
             store
-                .make(&mine("old", "Only old"), 5, ROOMY)
+                .make(&mine("old", "Only old", 2), 5, ROOMY)
                 .await
                 .unwrap(),
         );
-        let kept = made(store.make(&mine("new", "Both"), 5, ROOMY).await.unwrap());
+        let kept = made(store.make(&mine("new", "Both", 1), 5, ROOMY).await.unwrap());
         assert_eq!(store.held("old").await.unwrap(), 2);
         store.reassign("old", "new").await.unwrap();
         let theirs = store.promises("new", None, 10).await.unwrap();

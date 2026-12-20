@@ -125,7 +125,7 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
     let addr = serve(Arc::clone(&gateway.state)).await;
 
     let at = Utc::now();
-    let promise = |title: &str| NewPromise {
+    let promise = |title: &str, numbers: &[u64]| NewPromise {
         owner: person.clone(),
         agent_id: agent.clone(),
         title: title.into(),
@@ -134,7 +134,7 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
         importance: Importance::Normal,
         condition: Condition::Prs {
             repo: "acme/web".into(),
-            numbers: vec![412, 413],
+            numbers: numbers.to_vec(),
         },
         target: None,
         at,
@@ -146,13 +146,13 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
     };
     let merged = made(
         store
-            .make(&promise("All merged"), MAX_WAITING, ROOMY)
+            .make(&promise("All merged", &[412, 413]), MAX_WAITING, ROOMY)
             .await
             .unwrap(),
     );
     let dropped = made(
         store
-            .make(&promise("Called off"), MAX_WAITING, ROOMY)
+            .make(&promise("Called off", &[414]), MAX_WAITING, ROOMY)
             .await
             .unwrap(),
     );
@@ -162,12 +162,14 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
     // Only its person sees it, or calls it off.
     let (status, mine) = call(addr, &token, get.clone(), "/api/desk/promises").await;
     assert_eq!(status, 200, "{mine}");
-    assert_eq!(mine["promises"].as_array().unwrap().len(), 2);
+    let listed = mine["promises"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    let all_merged = listed
+        .iter()
+        .find(|p| p["title"] == "All merged")
+        .expect("listed");
     assert_eq!(
-        (
-            &mine["promises"][0]["condition"],
-            &mine["promises"][0]["state"]
-        ),
+        (&all_merged["condition"], &all_merged["state"]),
         (
             &json!({ "prs": { "repo": "acme/web", "numbers": [412, 413] } }),
             &json!("waiting")
