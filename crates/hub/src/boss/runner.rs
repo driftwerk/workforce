@@ -2,7 +2,7 @@
 //! one at a time fleet-wide, woken by a kick or the sweep, given its
 //! pending notices oldest first, and given what arrives while it runs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +12,9 @@ use chrono_tz::Tz;
 use eyre::Result;
 use futures::StreamExt;
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use workforce_common::oversight::{Cadence, CHANNELS_PARALLEL};
@@ -119,11 +121,25 @@ pub(crate) trait Hands: Send + Sync {
     /// Opens a channel beside `c`, a main conversation, for each piece of
     /// its work a session took up that has none yet.
     async fn spread(&self, c: &Conversation);
-    /// Compacts `c`'s context ahead of its next turn, now that it is idle,
-    /// when it has grown enough to: apart from its turns, which run
-    /// meanwhile as ever.
+    /// Compacts `c`'s context ahead of its next round, between its rounds
+    /// or while it is idle, when it has grown enough to: apart from its
+    /// turns, which run meanwhile as ever.
     async fn compact(&self, c: &Conversation);
+    /// How long `c`'s sessions' turn ends and stops gather before a round on
+    /// them alone ([`super::notices::settles`]), as its boss's config says
+    /// now.
+    fn settle(&self, c: &Conversation) -> Duration;
     fn timezone(&self) -> Tz;
+}
+
+/// What a conversation is owed of its notices pending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owed {
+    Nothing,
+    /// A round now.
+    Now,
+    /// A round once its notices have settled, this long from now.
+    In(Duration),
 }
 
 /// How a turn ended, for its notices.
@@ -158,6 +174,10 @@ pub(crate) struct Runner {
     items_failing: Mutex<HashSet<Uuid>>,
     /// The conversations this replica compacts now.
     compacting: Mutex<HashSet<Uuid>>,
+    /// When this replica wakes each conversation whose notices settle: only
+    /// a nudge, the store's notices say when one is due, and the sweep
+    /// wakes it on any replica all the same.
+    settling: Mutex<HashMap<Uuid, std::time::Instant>>,
     /// When this replica last pruned what the store keeps done with: as
     /// pruning twice prunes nothing more, any replica may, once a day.
     pruned: Mutex<Option<std::time::Instant>>,
@@ -197,6 +217,7 @@ impl Runner {
             running: Mutex::default(),
             items_failing: Mutex::default(),
             compacting: Mutex::default(),
+            settling: Mutex::default(),
             pruned: Mutex::default(),
             following: Mutex::default(),
             cancel,
@@ -345,7 +366,8 @@ impl Runner {
     }
 
     /// Runs `id`'s turns while it has notices pending, holding its claim,
-    /// and looks once more after letting it go for what came meanwhile.
+    /// and looks once more after letting it go for what came meanwhile:
+    /// woken again once what settles is due.
     async fn run(self: &Arc<Self>, id: Uuid) -> Result<()> {
         loop {
             let gives = Arc::new(tokio::sync::Mutex::new(Gives::default()));
@@ -358,10 +380,44 @@ impl Runner {
             }
             let ran = self.claimed(id, &gives).await;
             self.running.lock().remove(&id);
-            if !ran? || !self.owed(id).await? {
+            if !ran? {
                 return Ok(());
             }
+            match self.owed(id).await? {
+                Owed::Now => {}
+                Owed::In(wait) => {
+                    self.wake_in(id, wait);
+                    return Ok(());
+                }
+                Owed::Nothing => return Ok(()),
+            }
         }
+    }
+
+    /// Wakes `id` in `wait`, unless this replica wakes it sooner already.
+    fn wake_in(self: &Arc<Self>, id: Uuid, wait: Duration) {
+        let at = std::time::Instant::now() + wait;
+        {
+            let mut settling = self.settling.lock();
+            if settling.get(&id).is_some_and(|&sooner| sooner <= at) {
+                return;
+            }
+            settling.insert(id, at);
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::select! {
+                () = me.cancel.cancelled() => {}
+                () = tokio::time::sleep_until(at.into()) => {}
+            }
+            {
+                let mut settling = me.settling.lock();
+                if settling.get(&id) == Some(&at) {
+                    settling.remove(&id);
+                }
+            }
+            me.wake(id);
+        });
     }
 
     /// Wakes the children of `c`'s family that wait for one of its slots
@@ -382,18 +438,45 @@ impl Runner {
         Ok(())
     }
 
-    /// Whether `id` is unpaused with notices pending.
-    async fn owed(&self, id: Uuid) -> Result<bool> {
+    /// What `id`, unpaused, is owed of its notices pending.
+    async fn owed(&self, id: Uuid) -> Result<Owed> {
         let store = self.bosses.store.as_ref();
-        Ok(match store.conversation(id).await? {
-            Some(c) if c.pause.is_none() => !store.pending(id, 1).await?.is_empty(),
-            _ => false,
+        match store.conversation(id).await? {
+            Some(c) if c.pause.is_none() => {
+                let pending = store.pending(id, ROUND_NOTICES).await?;
+                self.due(&c, &pending).await
+            }
+            _ => Ok(Owed::Nothing),
+        }
+    }
+
+    /// When a fresh round of `c` is owed on `pending`, oldest first: at once,
+    /// unless every one of them only settles and a round would not be full,
+    /// when the oldest has waited [`Hands::settle`], as the store's clock
+    /// reads, so a burst of them is one round on any replica.
+    async fn due(&self, c: &Conversation, pending: &[Notice]) -> Result<Owed> {
+        let Some(oldest) = pending.first() else {
+            return Ok(Owed::Nothing);
+        };
+        let settle = self.hands.settle(c);
+        let settles = !settle.is_zero()
+            && pending.len() < ROUND_NOTICES
+            && pending.iter().all(|n| super::notices::settles(&n.notice));
+        if !settles {
+            return Ok(Owed::Now);
+        }
+        let waited = (self.bosses.store.now().await? - oldest.recorded_at)
+            .to_std()
+            .unwrap_or_default();
+        Ok(match settle.checked_sub(waited) {
+            Some(left) if !left.is_zero() => Owed::In(left),
+            _ => Owed::Now,
         })
     }
 
-    /// Takes `id`'s claim and runs its turns while notices are pending;
-    /// whether it held the claim and ran them all. Once none is pending, it
-    /// is compacted while idle.
+    /// Takes `id`'s claim and runs its turns while notices are owed;
+    /// whether it held the claim and ran them all. Between its rounds, and
+    /// once none is owed, it is compacted apart from them.
     async fn claimed(
         self: &Arc<Self>,
         id: Uuid,
@@ -431,6 +514,7 @@ impl Runner {
     ) -> Result<bool> {
         let store = self.bosses.store.as_ref();
         store.release(id, None).await?;
+        let mut between = false;
         loop {
             let Some(c) = store.conversation(id).await? else {
                 return Ok(true);
@@ -450,16 +534,20 @@ impl Runner {
                 }
             };
             let pending = store.pending(id, ROUND_NOTICES).await?;
-            if pending.is_empty() {
-                self.compact_idle(c);
+            if !matches!(self.due(&c, &pending).await?, Owed::Now) {
+                self.compact(c);
                 return Ok(true);
             }
             if self.cancel.is_cancelled() {
                 return Ok(false);
             }
+            if between {
+                self.compact(c.clone());
+            }
             if !self.turn(&c, &pending, gives, work).await? {
                 return Ok(false);
             }
+            between = true;
         }
     }
 
@@ -474,7 +562,12 @@ impl Runner {
     ) -> Result<bool> {
         let store = self.bosses.store.as_ref();
         let mark = self.hands.context(c).await?;
-        let owed = c.reseed || self.hands.kept_context(c).await?.as_ref() != Some(&mark);
+        let kept = Held::of(self.hands.kept_context(c).await?);
+        let owed = c.reseed || kept.context.as_ref() != Some(&mark);
+        let given = match owed {
+            true => BTreeMap::new(),
+            false => kept.given,
+        };
         let owed_whole = match owed {
             true => Some(owed_again(store, c, self.hands.timezone()).await?),
             false => None,
@@ -503,10 +596,22 @@ impl Runner {
             self.hands.timezone(),
         )
         .await;
-        let regiven = [owed_whole, family, promised]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
+        let (changed, given) = regive(
+            [
+                Regiven {
+                    key: "channels",
+                    now: Some(family),
+                    gone: CHANNELS_GONE,
+                },
+                Regiven {
+                    key: "promises",
+                    now: promised,
+                    gone: PROMISES_GONE,
+                },
+            ],
+            &given,
+        );
+        let regiven = owed_whole.into_iter().chain(changed).collect::<Vec<_>>();
         let regiven = (!regiven.is_empty()).then(|| regiven.join("\n\n"));
         let input = round(regiven.as_deref(), &batch, self.hands.timezone());
         let turn = BossTurn::new(turn, &batch);
@@ -515,7 +620,9 @@ impl Runner {
             Ended::Kept { closing, .. } => {
                 let stopped = self.closed(c, &turn, closing, gives, work).await?;
                 let after = self.hands.context(c).await?;
-                self.hands.keep_context(c, &after).await?;
+                self.hands
+                    .keep_context(c, &Held::kept(&after, given))
+                    .await?;
                 store.set_reseed(c.id, after != mark).await?;
                 if store.succeeded(c.id).await? >= SAY_FAILING_AT {
                     self.hands
@@ -677,10 +784,10 @@ impl Runner {
         }
     }
 
-    /// Compacts `c`, idle, apart from its turns and from what wakes it, so
-    /// the person's next message never waits on it; once at a time here,
-    /// and fleet-wide by the compaction's own claim.
-    fn compact_idle(self: &Arc<Self>, c: Conversation) {
+    /// Compacts `c` apart from its turns and from what wakes it, so the
+    /// person's next message never waits on it; once at a time here, and
+    /// fleet-wide by the compaction's own claim.
+    fn compact(self: &Arc<Self>, c: Conversation) {
         if !self.compacting.lock().insert(c.id) {
             return;
         }
@@ -814,16 +921,16 @@ pub(crate) async fn owed_again(store: &dyn BossStore, c: &Conversation, tz: Tz) 
     ))
 }
 
-/// What `c`'s boss waits to tell its person, for every round: the promises
-/// `c` made, or its whole family's when it is main, their times read in `tz`;
-/// nothing when none waits or the hub keeps no notifications. A read that
-/// fails leaves them out of this round, never the round undone: they wait
-/// in `store` all the same.
+/// What `c`'s boss waits to tell its person: the promises `c` made, or its
+/// whole family's when it is main, their times read in `tz`; `Some(None)`
+/// when none waits, and `None` when the hub keeps no notifications or they
+/// couldn't be read, which leaves them as the boss was last given them,
+/// never the round undone: they wait in `store` all the same.
 pub(crate) async fn promised(
     store: Option<&dyn NoticeStore>,
     c: &Conversation,
     tz: Tz,
-) -> Option<String> {
+) -> Option<Option<String>> {
     let made_in = c
         .anchor()
         .map(|thread| super::person::told_target(Some(thread.to_string())).place);
@@ -831,13 +938,82 @@ pub(crate) async fn promised(
         .await
         .inspect_err(|e| tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's open promises couldn't be read"))
         .ok()?;
-    (!lines.is_empty()).then(|| {
+    Some((!lines.is_empty()).then(|| {
         format!(
             "[Your open promises to them, as notify's promises gives them: the hub tells them \
              each, so there is nothing to remember]\n{}",
             lines.join("\n")
         )
-    })
+    }))
+}
+
+/// Said once the boss's channels, given it before, are all gone.
+const CHANNELS_GONE: &str = "[Your channels] None is open now.";
+/// Said once the promises it was given have all ended.
+const PROMISES_GONE: &str = "[Your open promises to them] None waits now.";
+
+/// What a conversation's last kept turn left its context as: where it
+/// stood, and the digest of each block it was given that is given again
+/// only once it changes.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Held {
+    context: Option<Value>,
+    #[serde(default)]
+    given: BTreeMap<String, String>,
+}
+
+impl Held {
+    /// `kept` as a kept turn left it: one kept before blocks were, its
+    /// context alone, reads as none, so its next round is given them all.
+    fn of(kept: Option<Value>) -> Self {
+        kept.and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
+    }
+
+    fn kept(context: &Value, given: BTreeMap<String, String>) -> Value {
+        serde_json::json!(Self {
+            context: Some(context.clone()),
+            given,
+        })
+    }
+}
+
+/// A block of a round given again only once it changed: `now` as it reads,
+/// `None` when it couldn't be read, and what is said once it is gone.
+struct Regiven {
+    key: &'static str,
+    now: Option<Option<String>>,
+    gone: &'static str,
+}
+
+/// What of `blocks` a round is given, `given` the digests of those it was
+/// given before: each changed since, or said gone; and the digests it
+/// leaves given. One that couldn't be read is left as it was.
+fn regive(
+    blocks: impl IntoIterator<Item = Regiven>,
+    given: &BTreeMap<String, String>,
+) -> (Vec<String>, BTreeMap<String, String>) {
+    blocks.into_iter().fold(
+        (Vec::new(), given.clone()),
+        |(mut said, mut digests), block| {
+            match block.now {
+                None => {}
+                Some(Some(text)) => {
+                    let digest = hex::encode(Sha256::digest(text.as_bytes()));
+                    if digests.get(block.key) != Some(&digest) {
+                        said.push(text);
+                        digests.insert(block.key.to_string(), digest);
+                    }
+                }
+                Some(None) => {
+                    if digests.remove(block.key).is_some() {
+                        said.push(block.gone.to_string());
+                    }
+                }
+            }
+            (said, digests)
+        },
+    )
 }
 
 /// How long the conversation waits after `failures` turns failed in a row.

@@ -1056,19 +1056,19 @@ async fn the_boss_sees_its_open_promises_a_line_each_main_all_and_a_child_its_ow
         let store = Arc::clone(&hub.store);
         async move { crate::boss::runner::promised(Some(store.as_ref()), &c, chrono_tz::UTC).await }
     };
-    let to_main = given(main.clone()).await.unwrap();
+    let to_main = given(main.clone()).await.flatten().unwrap();
     assert!(
         to_main.contains(&in_main.id.to_string()) && to_main.contains(&in_child.id.to_string()),
         "{to_main}"
     );
-    let to_child = given(child("row-7")).await.unwrap();
+    let to_child = given(child("row-7")).await.flatten().unwrap();
     assert!(
         to_child.contains(&in_child.id.to_string()) && !to_child.contains(&in_main.id.to_string()),
         "{to_child}"
     );
     assert_eq!(
         given(child("row-8")).await,
-        None,
+        Some(None),
         "nothing waits: nothing said"
     );
     assert_eq!(

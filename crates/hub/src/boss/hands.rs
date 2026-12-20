@@ -17,7 +17,7 @@ use workforce_agent::runner::InjectedMessage;
 use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::DeskScope;
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::oversight::{Cadence, Oversight};
+use workforce_common::oversight::{Cadence, Oversight, COMPACT_PERCENT};
 use workforce_common::session::{CompactionConfig, ReservedContext, Session, SessionStore};
 use workforce_common::trust::TrustLevel;
 use workforce_common::work_use::{self, Work};
@@ -50,11 +50,6 @@ use crate::turn_loop::Compactor;
 /// The session metadata key of where the conversation's context stood when
 /// its last kept turn ended.
 const CONTEXT_KEY: &str = "boss_context";
-
-/// The share of its model's window past which an idle conversation is
-/// compacted ahead of its next turn: well below where a turn would compact,
-/// so a round of notices never carries it there.
-const IDLE_SHARE: f32 = 0.6;
 
 /// The most decisions a roundup reads, the newest.
 const DECIDED_MOST: i64 = 200;
@@ -163,7 +158,7 @@ tokio::task_local! {
 }
 
 /// Whether the turn in scope is one a boss conversation's runner runs: its
-/// session is compacted while idle ([`compact_idle`]), never on the turn,
+/// session is compacted apart from its turns ([`compact`]), never on one,
 /// so the person's next word never waits on it. A classic turn in the same
 /// DM, once its boss runs classic again, compacts as any other.
 pub(crate) fn in_round() -> bool {
@@ -191,28 +186,41 @@ where
 }
 
 /// Compacts `c`, its session `found` with the service it is of, once it
-/// has grown past [`IDLE_SHARE`] of its model's window, under a claim of its
+/// has grown past `percent` of its model's window, or a CLI transcript of
+/// it has, which then starts afresh from the summary; under a claim of its
 /// own and on its person's plan, as their turns are: a turn that comes
 /// meanwhile runs at once, and the compaction, finding the session moved
-/// on, gives way.
-pub(crate) async fn compact_idle(found: Result<(Arc<AgentService>, Session)>, c: &Conversation) {
-    if let Err(e) = compacted(found, c).await {
-        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "an idle boss conversation couldn't be compacted");
+/// on, gives way, or is carried onto what that turn added.
+pub(crate) async fn compact(
+    found: Result<(Arc<AgentService>, Session)>,
+    c: &Conversation,
+    percent: u32,
+) {
+    if let Err(e) = compacted(found, c, percent).await {
+        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss conversation couldn't be compacted");
     }
 }
 
-async fn compacted(found: Result<(Arc<AgentService>, Session)>, c: &Conversation) -> Result<()> {
+async fn compacted(
+    found: Result<(Arc<AgentService>, Session)>,
+    c: &Conversation,
+    percent: u32,
+) -> Result<()> {
     let (service, session) = found?;
+    let share = percent as f32 / 100.0;
     let model = service.resolve_model(&session, None, None);
     let config = service.compaction_config_for(&model).await;
     let config = CompactionConfig {
-        compaction_threshold: config.compaction_threshold.min(IDLE_SHARE),
+        compaction_threshold: config.compaction_threshold.min(share),
         ..config
     };
     let reserved = ReservedContext::default();
-    if !session.needs_compaction(&config, reserved) {
-        return Ok(());
-    }
+    let restarting = outgrown(&session, crate::cli_session::cli_window(&model), share);
+    let config = match (session.needs_compaction(&config, reserved), restarting.is_empty()) {
+        (true, _) => config,
+        (false, false) => summarising(&session, config, reserved),
+        (false, true) => return Ok(()),
+    };
     if crate::shutdown::in_progress() {
         return Ok(());
     }
@@ -222,10 +230,53 @@ async fn compacted(found: Result<(Arc<AgentService>, Session)>, c: &Conversation
     };
     crate::user_config::billed_to(
         c.key.person.parse().ok(),
-        Compactor::of(&service).compact(&session.id, config, Some(model), reserved),
+        Compactor::of(&service).compact_restarting(
+            &session.id,
+            config,
+            Some(model),
+            reserved,
+            &restarting,
+        ),
     )
     .await;
     Ok(())
+}
+
+/// The CLI transcripts of `session` past `share` of `window`, which the
+/// hub's own context of it is small beside: a CLI's turns carry that whole
+/// transcript, so each starts afresh from a summary of the session, and
+/// its work given again, once the session is compacted. Those its newest
+/// summary starts afresh already are left out.
+fn outgrown(session: &Session, window: u32, share: f32) -> Vec<Uuid> {
+    let most = (f64::from(window) * f64::from(share)) as u64;
+    [CliKind::ClaudeCode, CliKind::Codex]
+        .into_iter()
+        .filter_map(|cli| session.engine_slot(cli.slot_key()))
+        .filter(|slot| slot.context_tokens > most && !session.restarts_transcript(slot.id))
+        .map(|slot| slot.id)
+        .collect()
+}
+
+/// What of its context a summary for a CLI transcript to start afresh
+/// from leaves at most: a summary's pass leaves far less, so it never needs
+/// a second.
+const SUMMARISED_SHARE: f64 = 0.9;
+
+/// `config` made to summarise `session` once, as it is now, for a CLI
+/// transcript to start afresh from, though its own context is below where
+/// it would compact.
+fn summarising(
+    session: &Session,
+    config: CompactionConfig,
+    reserved: ReservedContext,
+) -> CompactionConfig {
+    let now = f64::from(session.compaction_pressure_tokens(reserved));
+    CompactionConfig {
+        compaction_threshold: (now * SUMMARISED_SHARE / f64::from(config.max_context_tokens.max(1)))
+            as f32,
+        max_compaction_passes: 1,
+        ..config
+    }
 }
 
 /// Keeps the transcripts of `service`'s conversations in `bosses`' store
@@ -534,7 +585,16 @@ impl Hands for HubHands {
     }
 
     async fn compact(&self, c: &Conversation) {
-        compact_idle(self.session(c), c).await;
+        let percent = self
+            .boss(c)
+            .map_or(COMPACT_PERCENT, |(_, _, o)| o.wake.compact_percent);
+        compact(self.session(c), c, percent).await;
+    }
+
+    fn settle(&self, c: &Conversation) -> std::time::Duration {
+        self.boss(c).map_or(std::time::Duration::ZERO, |(_, _, o)| {
+            std::time::Duration::from_secs(o.wake.settle_seconds.into())
+        })
     }
 
     fn timezone(&self) -> Tz {
@@ -932,6 +992,38 @@ mod tests {
             context_mark(&session),
             marks[2],
             "a turn alone moves nothing"
+        );
+    }
+
+    #[test]
+    fn a_cli_transcript_past_its_share_is_summarised_to_start_afresh_once() {
+        let mut session = Session::new("desk:checkin:boss", "person", "boss");
+        let slot = |context_tokens| EngineSlot {
+            context_tokens,
+            ..EngineSlot::fresh()
+        };
+        let (claude, codex) = (slot(130_000), slot(110_000));
+        session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &claude);
+        session.set_engine_slot(CliKind::Codex.slot_key(), &codex);
+        assert_eq!(outgrown(&session, 200_000, 0.6), [claude.id]);
+        assert_eq!(outgrown(&session, 200_000, 0.5), [claude.id, codex.id]);
+        assert!(outgrown(&session, 1_000_000, 0.6).is_empty(), "a 1M window is far off");
+
+        for n in 0..30 {
+            session.add_user_message(&format!("Ticket {n} finished."), None);
+        }
+        let config = CompactionConfig::default();
+        let reserved = ReservedContext::default();
+        assert!(!session.needs_compaction(&config, reserved), "its own context is small");
+        let summarising = summarising(&session, config, reserved);
+        assert!(session.needs_compaction(&summarising, reserved));
+        assert_eq!(summarising.max_compaction_passes, 1);
+
+        session.compact_with_summary("All of it.", 2, CompactionKind::Summarisation);
+        session.restart_from_summary(None, &[claude.id]);
+        assert!(
+            outgrown(&session, 200_000, 0.6).is_empty(),
+            "a transcript its summary starts afresh already isn't summarised again"
         );
     }
 }

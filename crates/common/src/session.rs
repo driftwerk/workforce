@@ -922,6 +922,9 @@ pub struct SessionMessage {
 }
 
 const COMPACTION_SUMMARY_PREFIX: &str = "[Compaction Summary";
+/// The key of a summary's data naming the CLI transcripts that start afresh
+/// from it.
+const RESTARTS: &str = "restarts";
 
 /// Session metadata key holding [`Session::desk_origin`].
 const DESK_ORIGIN_KEY: &str = "desk_origin";
@@ -1551,6 +1554,39 @@ impl Session {
         }
     }
 
+    /// The summary the last compaction folded what came before into.
+    pub fn newest_summary(&self) -> Option<&SessionMessage> {
+        self.messages.iter().rfind(|m| m.is_compaction_summary())
+    }
+
+    /// Has the summary a compaction just made, when it isn't `before`, be
+    /// what the CLI transcripts `slots` start afresh from, their context
+    /// told again from it: each is started over at its next turn.
+    pub fn restart_from_summary(&mut self, before: Option<&str>, slots: &[Uuid]) {
+        let Some(summary) = self
+            .messages
+            .iter_mut()
+            .rfind(|m| m.is_compaction_summary())
+            .filter(|m| Some(m.id.as_str()) != before)
+        else {
+            return;
+        };
+        summary.tool_data = Some(serde_json::Value::Object(serde_json::Map::from_iter([(
+            RESTARTS.to_string(),
+            serde_json::json!(slots),
+        )])));
+    }
+
+    /// Whether the CLI transcript `slot` starts afresh from the newest
+    /// summary ([`Self::restart_from_summary`]).
+    pub fn restarts_transcript(&self, slot: Uuid) -> bool {
+        self.newest_summary()
+            .and_then(|m| m.tool_data.as_ref())
+            .and_then(|d| d.get(RESTARTS))
+            .and_then(|ids| serde_json::from_value::<Vec<Uuid>>(ids.clone()).ok())
+            .is_some_and(|ids| ids.contains(&slot))
+    }
+
     /// Return the existing Claude Code session UUID or generate a fresh one and persist it.
     /// Caller is responsible for saving the session after this call so the UUID survives restarts.
     pub fn get_or_init_claude_uuid(&mut self) -> String {
@@ -2156,7 +2192,7 @@ impl Session {
     /// saw; the calibration ratio carries that drift across compactions,
     /// which clear the raw sample. Only the message term is scaled — the
     /// reserved floor is already sized from real schemas.
-    fn compaction_pressure_tokens(&self, reserved: ReservedContext) -> u32 {
+    pub fn compaction_pressure_tokens(&self, reserved: ReservedContext) -> u32 {
         let calibrated =
             (self.non_system_message_tokens() as f64 * self.estimate_calibration() as f64) as u32;
         calibrated

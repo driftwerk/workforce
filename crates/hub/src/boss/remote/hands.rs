@@ -12,7 +12,7 @@ use chrono_tz::Tz;
 use eyre::{eyre, Result};
 use serde_json::Value;
 use uuid::Uuid;
-use workforce_common::oversight::Cadence;
+use workforce_common::oversight::{Cadence, Wake, COMPACT_PERCENT};
 use workforce_common::session::Session;
 use workforce_common::work_use::Work;
 use workforce_desk::update::MentionedUpdate;
@@ -65,6 +65,12 @@ impl RemoteHands {
         BossConversation::of(&session, &c.key.agent, &c.key.person)
             .filter(|b| b.group_key == c.key.scope)?;
         Some((state, service, session))
+    }
+
+    /// When `c`'s boss speaks up, as its config says now.
+    fn wake(&self, c: &Conversation) -> Option<Wake> {
+        let (state, service, _) = self.boss(c)?;
+        Some(state.uplinks.oversight.of(&service).wake)
     }
 
     fn session(&self, c: &Conversation) -> Result<(Arc<AgentService>, Session)> {
@@ -228,7 +234,14 @@ impl Hands for RemoteHands {
     async fn spread(&self, _: &Conversation) {}
 
     async fn compact(&self, c: &Conversation) {
-        hands::compact_idle(self.session(c), c).await;
+        let percent = self.wake(c).map_or(COMPACT_PERCENT, |w| w.compact_percent);
+        hands::compact(self.session(c), c, percent).await;
+    }
+
+    fn settle(&self, c: &Conversation) -> Duration {
+        self.wake(c).map_or(Duration::ZERO, |w| {
+            Duration::from_secs(w.settle_seconds.into())
+        })
     }
 
     fn updates(&self, c: &Conversation) -> Option<(Cadence, Tz)> {
