@@ -148,7 +148,7 @@ pub fn credential(providers: &AgentProviders, kind: ProviderKind) -> CredentialS
         Some(route) => {
             let plan = route.kind();
             let plans = providers.plans();
-            let (serves_you, misses) = match plans.resolve(plan) {
+            let (serves_you, misses) = match plans.probe(plan) {
                 Ok(login) => (Some(login.tier), Vec::new()),
                 Err(no_login) => (
                     None,
