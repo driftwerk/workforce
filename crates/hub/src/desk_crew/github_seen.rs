@@ -717,12 +717,8 @@ impl CrewHub {
         let mut out = seen.value.said.clone();
         let tz = self.desk.timezone();
         if let Some(as_of) = seen.note(&tz).or_else(|| {
-            (seen.value.open && seen.at < asked).then(|| {
-                format!(
-                    "as of {}; read it again with fresh: true",
-                    seen.at.with_timezone(&tz).format("%H:%M")
-                )
-            })
+            (seen.value.open && seen.at < asked)
+                .then(|| format!("as of {}", seen.at.with_timezone(&tz).format("%H:%M")))
         }) {
             out["as_of"] = json!(as_of);
         }
@@ -1315,7 +1311,7 @@ mod tests {
                 );
                 assert!(kept["as_of"]
                     .as_str()
-                    .is_some_and(|n| n.contains("fresh: true")));
+                    .is_some_and(|n| n.starts_with("as of ")));
                 assert_eq!(
                     check(
                         PERSON,
