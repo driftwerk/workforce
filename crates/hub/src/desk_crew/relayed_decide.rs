@@ -11,11 +11,19 @@
 //!   ([`super::remote_decide`]).
 //! - **On the Mac**, while Act fully is in force for the overseer there, its
 //!   pump relays [`TAKE`] under each of its grants on each machine (its
-//!   group's, or each of its plans', [`CrewHub::machine_grants_of`]) every
-//!   second. Each
+//!   group's, or each of its plans', [`CrewHub::machine_grants_of`]). Each
 //!   take hands back what waits, once, and says the home holds it at Act
 //!   fully. The Mac makes one decision call on the overseer's own model for
 //!   each, as for a local boss, and relays [`DECIDED`] with its text.
+//! - **Held there.** A take that finds nothing waiting asks the machine to
+//!   hold it (`holdMs`) for up to [`HOLD`] from when it was sent, one grant
+//!   per machine at a time: a decision or a notice that comes meanwhile is
+//!   handed at once, and the Mac takes again as soon as a held take is back
+//!   (`held`), or without it once it is overdue ([`OVERDUE`]): a later take
+//!   ends one still held. A machine that doesn't hold, or a take it didn't, is taken
+//!   from every second, as before; the home's word still lasts [`FRESH`]
+//!   from when each take was sent, and a lapse is told at once, a take held
+//!   or not.
 //! - **Both must hold.** The machine unbinds the boss only while its own
 //!   grant puts it at Act fully (as a remote boss's,
 //!   [`CrewHub::served_full`]) and the home said so within [`FRESH`]. A take
@@ -56,8 +64,19 @@ pub const DECIDED: &str = "crew.decided";
 /// How long the home's word that Act fully is in force for its boss holds
 /// on a machine.
 pub(crate) const FRESH: Duration = Duration::from_secs(5);
-/// How often the Mac takes from a machine while Act fully is in force.
+/// How often the Mac takes from a machine while Act fully is in force,
+/// when its take isn't held there.
 const TAKE_EVERY: Duration = Duration::from_secs(1);
+/// The longest a machine holds a take that finds nothing for its home,
+/// from when it was sent: what waits, or comes, is handed at once. The
+/// answer then goes back as long as the take took to come, and the next
+/// take has as long to come as any take may ([`TAKE_AGE`]) within the
+/// home's word ([`FRESH`]).
+pub(crate) const HOLD: Duration = FRESH.saturating_sub(TAKE_AGE);
+/// How long after a held take was sent the Mac takes again without its
+/// answer: one slow to come back, or lost with its link, never lets the
+/// home's word lapse there.
+const OVERDUE: Duration = HOLD.saturating_add(Duration::from_millis(500));
 /// How often, when the machine says its grant doesn't put the boss at Act
 /// fully, or can't be reached.
 const IDLE_EVERY: Duration = Duration::from_secs(10);
@@ -283,6 +302,8 @@ pub(crate) struct Outbox {
     /// sends for the boss and group replaces it, whichever request it was
     /// for: each is the home's newest reading of the same record.
     held: HashMap<Key, Option<Vec<workforce_desk::assignment::Assignment>>>,
+    /// Wakes the takes held here when something is for their homes.
+    wake: Arc<tokio::sync::Notify>,
 }
 
 /// A decision call waiting for its home's answer: whose it is, and the
@@ -305,6 +326,7 @@ impl Outbox {
     /// handed and waits to be said taken), and is counted, never lost
     /// unsaid.
     fn leave(&mut self, party: &str, left: Left) {
+        self.wake.notify_waiters();
         let note = Note {
             id: Uuid::new_v4(),
             left,
@@ -355,6 +377,49 @@ impl Outbox {
         out
     }
 
+    /// Up to `most` of what waits for `key`'s home, each handed once.
+    fn hand(&mut self, key: &Key, most: usize) -> Vec<Value> {
+        let mut handed = Vec::new();
+        while handed.len() < most {
+            let Some((id, prompt, call, asking)) =
+                self.queued.get_mut(key).and_then(VecDeque::pop_front)
+            else {
+                break;
+            };
+            if self.waiting.contains_key(&id) {
+                self.taken.insert(id);
+                let mut d = json!({"decideId": id, "prompt": prompt});
+                if let Some(kind) = call.said() {
+                    d["kind"] = json!(kind);
+                }
+                if let Some(a) = asking {
+                    d["asking"] = json!(a);
+                }
+                handed.push(d);
+            }
+        }
+        self.queued.retain(|_, q| !q.is_empty());
+        handed
+    }
+
+    /// Whether a take for `key` sent at `sent` has more to say than when it
+    /// came: a decision or a notice for its home not handed yet, its Act
+    /// fully ended, or a later take heard.
+    fn news(&self, key: &Key, sent: i64) -> bool {
+        let unhanded = |(_, handed): &(Note, bool)| !handed;
+        self.queued.get(key).is_some_and(|q| !q.is_empty())
+            || self
+                .notes
+                .get(&key.0)
+                .is_some_and(|n| n.iter().any(unhanded))
+            || self
+                .crowded
+                .get(&key.0)
+                .is_some_and(|c| c.iter().any(unhanded))
+            || !self.homes.contains_key(key)
+            || self.latest.get(key) != Some(&sent)
+    }
+
     fn forget(&mut self, id: Uuid) {
         self.waiting.remove(&id);
         self.taken.remove(&id);
@@ -366,6 +431,7 @@ impl Outbox {
 
     /// Ends `key`'s Act fully: what waits for it hears why.
     fn end(&mut self, key: &Key) {
+        self.wake.notify_waiters();
         self.homes.remove(key);
         self.queued.remove(key);
         let ids: Vec<Uuid> = self
@@ -564,6 +630,7 @@ impl CrewHub {
                 });
             }
             q.push_back((id, prompt, call, asking.cloned()));
+            out.wake.notify_waiters();
             out.waiting.insert(
                 id,
                 Waiting {
@@ -663,7 +730,9 @@ impl CrewHub {
             // Only a take sent lately counts as the latest: one from the future
             // would hold off every take after it.
             if let Some(at) = sent_at.filter(|_| !stale && age.is_some()) {
-                out.latest.insert(key.clone(), at);
+                if out.latest.insert(key.clone(), at) != Some(at) {
+                    out.wake.notify_waiters();
+                }
             }
             if stale {
                 Vec::new()
@@ -685,28 +754,42 @@ impl CrewHub {
                         },
                     );
                 }
-                let mut handed = Vec::new();
-                while handed.len() < most {
-                    let Some((id, prompt, call, asking)) =
-                        out.queued.get_mut(&key).and_then(VecDeque::pop_front)
-                    else {
-                        break;
-                    };
-                    if out.waiting.contains_key(&id) {
-                        out.taken.insert(id);
-                        let mut d = json!({"decideId": id, "prompt": prompt});
-                        if let Some(kind) = call.said() {
-                            d["kind"] = json!(kind);
-                        }
-                        if let Some(a) = asking {
-                            d["asking"] = json!(a);
-                        }
-                        handed.push(d);
-                    }
-                }
-                out.queued.retain(|_, q| !q.is_empty());
-                handed
+                out.hand(&key, most)
             }
+        };
+        // Nothing for its home yet: held, if it asks to be, until something
+        // is or its time is up: from when it was sent, as long again as it
+        // took to come kept for its answer to go back. Not held for less
+        // than the Mac would take again in anyway.
+        let hold = input["holdMs"].as_u64().map(Duration::from_millis);
+        let held_until = hold
+            .zip(age)
+            .filter(|_| in_force && decisions.is_empty())
+            .map(|(hold, age)| hold.min(HOLD).saturating_sub(age.saturating_mul(2)))
+            .filter(|held_for| *held_for >= TAKE_EVERY)
+            .map(|held_for| came + held_for);
+        let held = match (held_until, sent_at) {
+            (Some(until), Some(sent)) => self.hold_take(&key, sent, until).await,
+            _ => false,
+        };
+        let (decisions, here) = match (held, sent_at) {
+            (true, Some(sent)) => {
+                let handed = {
+                    let mut out = self.relayed.lock();
+                    let fresh = out.homes.get(&key).is_some_and(|h| h.at.elapsed() < FRESH)
+                        && out.latest.get(&key) == Some(&sent);
+                    match fresh {
+                        true => out.hand(&key, most),
+                        false => Vec::new(),
+                    }
+                };
+                let here = match (ours, from) {
+                    (true, Some(f)) => self.group_spent(group, f).await,
+                    _ => None,
+                };
+                (handed, here)
+            }
+            _ => (decisions, here),
         };
         if !ours {
             return refused(&workforce_desk::scope::not_ours(None));
@@ -717,14 +800,42 @@ impl CrewHub {
             .flatten()
             .filter_map(|v| v.as_str()?.parse().ok())
             .collect();
-        let notes = self.relayed.lock().notes_of(&key.0, &said);
-        let full = in_force && self.served_full(&key.0).is_some();
+        let (notes, fresh) = {
+            let mut out = self.relayed.lock();
+            let fresh = out.homes.get(&key).is_some_and(|h| h.at.elapsed() < FRESH);
+            (out.notes_of(&key.0, &said), fresh)
+        };
+        let full = in_force && fresh && self.served_full(&key.0).is_some();
         let mut body = json!({ "full": full, "decisions": decisions, "notes": notes });
+        // Said to a home that asks to be held: one held takes again at once.
+        if hold.is_some() {
+            body["held"] = json!(held);
+        }
         if let (Some(f), Some(usd)) = (from, here) {
             body["countFrom"] = json!(f.timestamp_millis());
             body["spentUsd"] = json!(usd);
         }
         (ServedStatus::Ok, body)
+    }
+
+    /// Holds the take for `key` sent at `sent` until something is for its
+    /// home ([`Outbox::news`]) or `until`: whether it held at all.
+    async fn hold_take(&self, key: &Key, sent: i64, until: Instant) -> bool {
+        let wake = Arc::clone(&self.relayed.lock().wake);
+        let until = tokio::time::Instant::from_std(until);
+        let mut held = false;
+        loop {
+            let woken = wake.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            if self.relayed.lock().news(key, sent) {
+                return held;
+            }
+            held = true;
+            if tokio::time::timeout_at(until, woken).await.is_err() {
+                return held;
+            }
+        }
     }
 
     /// The home's answer for one of `boss`'s decisions in `group`
@@ -860,6 +971,12 @@ struct Pump {
     next: Instant,
     /// A take is out.
     busy: bool,
+    /// The take out asked the machine to hold it ([`HOLD`]): when it is
+    /// overdue, its answer slow to come back, and another is taken.
+    holding: Option<Instant>,
+    /// The latest take begun: one that ends after a later one began (a
+    /// lapse told while a take was held) leaves the pump to the later.
+    took: u64,
     /// The last take said Act fully is in force.
     said: bool,
     /// Until when it is still taken, Act fully having lapsed, for the
@@ -883,6 +1000,19 @@ struct Pump {
     /// of them began.
     failed: u32,
     unreached: Option<Instant>,
+}
+
+/// How a take came back, for when to take next ([`Pump::next_after`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    /// The machine holds the boss at Act fully on the home's word.
+    Full,
+    /// Not at Act fully, its spend said for the count the take named.
+    Reported,
+    /// Answered, with neither.
+    Answered,
+    /// It didn't reach the machine.
+    Unreached,
 }
 
 /// How long after a take a machine is taken from again while Act fully
@@ -1013,13 +1143,34 @@ impl Pump {
     /// Whether to take now. Once Act fully lapses here the machine is told
     /// at once; after, it is still taken now and then for a while, for what
     /// was left to the person there, and while what it left waits.
+    /// A take held on the machine doesn't hold up telling it of a lapse.
     fn due(&self, in_force: bool, now: Instant) -> bool {
         let lapsed = !in_force && self.said;
         let left = self.notes_waiting || !self.notes_taken.is_empty();
         let wanted = in_force
             || self.noting.is_some_and(|until| now < until)
             || (left && self.failed < GIVEN_UP_AFTER);
-        !self.busy && (lapsed || (wanted && now >= self.next))
+        match self.busy {
+            true => self
+                .holding
+                .is_some_and(|overdue| lapsed || (in_force && now >= overdue)),
+            false => lapsed || (wanted && now >= self.next),
+        }
+    }
+
+    /// When to take next after a take begun at `started`: at once after
+    /// one the machine held (`held`) while Act fully is in force there,
+    /// else as often as the module says.
+    fn next_after(&self, started: Instant, got: Taken, in_force: bool, held: bool) -> Instant {
+        match got {
+            Taken::Full if held => Instant::now(),
+            Taken::Full => started + TAKE_EVERY,
+            Taken::Reported if in_force => started + TAKE_EVERY,
+            Taken::Unreached if in_force => started + TAKE_EVERY * 3,
+            Taken::Reported | Taken::Unreached | Taken::Answered => {
+                started + idle_after(self.failed)
+            }
+        }
     }
 
     /// The machine answered a call `at`, a take or any other: one that
@@ -1038,6 +1189,8 @@ impl Default for Pump {
         Self {
             next: Instant::now(),
             busy: false,
+            holding: None,
+            took: 0,
             said: false,
             noting: None,
             counts: None,
@@ -1117,24 +1270,34 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
             let in_force = crew.relay_in_force(&agent, &o);
             for k in grants {
                 seen.insert(k.clone());
-                {
+                let (hold, seq) = {
                     let now = Instant::now();
-                    let mut p = pumps.lock();
-                    let p = p.entry(k.clone()).or_default();
+                    let mut pumps = pumps.lock();
+                    // One take held per machine, so the courier's turns
+                    // there stay free for its other calls.
+                    let other_holds = pumps
+                        .iter()
+                        .any(|(other, p)| other.0 == k.0 && *other != k && p.holding.is_some());
+                    let p = pumps.entry(k.clone()).or_default();
                     if let Some(at) = crew.machine_reached(&k.0) {
                         p.reached(at, now);
                     }
                     if !p.due(in_force, now) {
                         continue;
                     }
+                    let hold = in_force && !other_holds;
                     p.busy = true;
-                }
+                    p.holding = hold.then_some(now + OVERDUE);
+                    p.took += 1;
+                    (hold, p.took)
+                };
                 tokio::spawn(take(
                     Arc::clone(&crew),
                     Arc::clone(&service),
                     o.clone(),
                     k,
                     in_force,
+                    (hold, seq),
                     Arc::clone(&pumps),
                     Arc::clone(&told),
                     Arc::clone(&lost),
@@ -1155,6 +1318,7 @@ async fn take(
     o: Oversight,
     k: (String, String),
     in_force: bool,
+    (hold, seq): (bool, u64),
     pumps: Pumps,
     told: Arc<Mutex<Told>>,
     lost: Arc<Mutex<Unanswered>>,
@@ -1172,15 +1336,19 @@ async fn take(
     // As many as there is room to decide now: none is refused for pace.
     // In force there only once the machine said it counts this budget, so
     // an engine that counts only its own spend never acts fully.
-    let (most, counts, notes_taken) = {
+    let (most, says, notes_taken) = {
         let mut p = pumps.lock();
         let p = p.entry(k.clone()).or_default();
         let counts = p
             .counts
             .is_some_and(|(f, at)| Some(f) == from && started.duration_since(at) < CONFIRMED_FOR);
-        (p.room(started), counts, p.notes_taken.clone())
+        let says = in_force && counts && elsewhere.is_some();
+        // Only a take that says Act fully is in force asks to be held.
+        if !says && p.took == seq {
+            p.holding = None;
+        }
+        (p.room(started), says, p.notes_taken.clone())
     };
-    let says = in_force && counts && elsewhere.is_some();
     let mut input = json!({
         "inForce": says,
         "sentAt": chrono::Utc::now().timestamp_millis(),
@@ -1196,6 +1364,11 @@ async fn take(
     }
     if let Some(o) = others {
         input["grantsUsd"] = json!(o);
+    }
+    // Held there while nothing is for it: a machine that doesn't hold
+    // takes answers at once, and is taken from as often as before.
+    if hold && says {
+        input["holdMs"] = json!(HOLD.as_millis() as u64);
     }
     let got = crew
         .relay(machine, group, TAKE, input, &agent, &ceiling)
@@ -1233,37 +1406,44 @@ async fn take(
     {
         let mut p = pumps.lock();
         let p = p.entry(k.clone()).or_default();
-        p.busy = false;
-        p.noting = match (in_force, p.said || !notes.is_empty()) {
-            (true, _) => None,
-            (false, true) => Some(Instant::now() + NOTED_FOR),
-            (false, false) => p.noting,
-        };
-        p.said = says && got.is_ok();
-        match &got {
-            Ok(a) => {
-                p.failed = 0;
-                p.unreached = None;
-                p.notes_waiting = a.status == ServedStatus::Ok && !notes.is_empty();
-            }
-            Err(_) => {
-                p.failed = p.failed.saturating_add(1);
-                p.unreached = Some(started);
-            }
-        }
         if let Some((f, _)) = reported {
             p.counts = Some((f, Instant::now()));
         }
-        // From when it began, so a slow round trip doesn't let Act fully
-        // lapse between takes; one that failed is tried again soon. A
-        // machine that just said it counts the budget is told at once.
-        p.next = started
-            + match (&got, full) {
-                (_, true) => TAKE_EVERY,
-                (Ok(_), false) if in_force && reported.is_some() => TAKE_EVERY,
-                (Err(_), false) if in_force => TAKE_EVERY * 3,
-                _ => idle_after(p.failed),
+        // A later take began while this one was out: the pump is its.
+        if p.took == seq {
+            p.busy = false;
+            p.holding = None;
+            p.noting = match (in_force, p.said || !notes.is_empty()) {
+                (true, _) => None,
+                (false, true) => Some(Instant::now() + NOTED_FOR),
+                (false, false) => p.noting,
             };
+            p.said = says && got.is_ok();
+            match &got {
+                Ok(a) => {
+                    p.failed = 0;
+                    p.unreached = None;
+                    p.notes_waiting = a.status == ServedStatus::Ok && !notes.is_empty();
+                }
+                Err(_) => {
+                    p.failed = p.failed.saturating_add(1);
+                    p.unreached = Some(started);
+                }
+            }
+            // From when it began, so a slow round trip doesn't let Act fully
+            // lapse between takes; one that failed is tried again soon. A
+            // machine that just said it counts the budget is told at once.
+            let taken = match (&got, full) {
+                (_, true) => Taken::Full,
+                (Ok(_), false) if reported.is_some() => Taken::Reported,
+                (Ok(_), false) => Taken::Answered,
+                (Err(_), false) => Taken::Unreached,
+            };
+            let held = got
+                .as_ref()
+                .is_ok_and(|a| a.body["held"].as_bool() == Some(true));
+            p.next = p.next_after(started, taken, in_force, held);
+        }
     }
     if got.as_ref().is_ok_and(|a| a.status == ServedStatus::Ok) {
         let mut p = pumps.lock();
@@ -1522,6 +1702,14 @@ mod tests {
         assert!(p.due(false, now), "told at once that it lapsed");
         p.busy = true;
         assert!(!p.due(false, now));
+        p.holding = Some(now + OVERDUE);
+        assert!(p.due(false, now), "told at once, a take held there or not");
+        assert!(!p.due(true, now), "never another while one is held");
+        assert!(
+            p.due(true, now + OVERDUE),
+            "another once its answer is overdue"
+        );
+        p.holding = None;
         p.busy = false;
         p.said = false;
         p.noting = Some(now + NOTED_FOR);
@@ -1561,6 +1749,44 @@ mod tests {
         assert_eq!((p.failed, p.unreached), (0, None));
         p.notes_waiting = false;
         assert!(!p.due(false, later), "and no more once none waits");
+    }
+
+    #[test]
+    fn a_take_the_machine_held_is_followed_at_once_and_one_it_didnt_as_before() {
+        let p = Pump::default();
+        let started = Instant::now();
+        let soon = |at: Instant| at <= Instant::now();
+        assert!(soon(p.next_after(started, Taken::Full, true, true)));
+        // A machine that doesn't hold, or held nothing: each second, as
+        // before.
+        assert_eq!(
+            p.next_after(started, Taken::Full, true, false),
+            started + TAKE_EVERY
+        );
+        assert_eq!(
+            p.next_after(started, Taken::Reported, true, true),
+            started + TAKE_EVERY
+        );
+        assert_eq!(
+            p.next_after(started, Taken::Unreached, true, false),
+            started + TAKE_EVERY * 3
+        );
+        for taken in [Taken::Reported, Taken::Answered, Taken::Unreached] {
+            assert_eq!(
+                p.next_after(started, taken, false, true),
+                started + IDLE_EVERY
+            );
+        }
+    }
+
+    #[test]
+    fn a_machine_holds_a_take_no_longer_than_the_homes_word_leaves_room_for() {
+        assert_eq!(HOLD + TAKE_AGE, FRESH);
+        assert!(HOLD > TAKE_EVERY * 2, "fewer takes than one a second");
+        assert!(
+            OVERDUE + TAKE_EVERY < FRESH,
+            "a take sent once one is overdue has a second to come"
+        );
     }
 
     #[test]

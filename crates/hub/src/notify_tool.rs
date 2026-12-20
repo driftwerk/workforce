@@ -31,13 +31,20 @@ const LISTED: usize = 20;
 /// How many of its promises `promises` shows the agent.
 const PROMISED: usize = 50;
 
+/// The most rounds one look of a `check` promise's job takes: it reads one
+/// thing and answers. A look that runs out of them ends unanswered, and the
+/// next looks again; a job switched off or gone fails its promise, told.
+const CHECK_ROUNDS: u32 = 8;
+
 const DESCRIPTION: &str = "Pop up a notification for the person you are working for, right now, \
      like a reminder but immediate. Use it when they asked you to tell them something, or for \
      something they would want to know the moment it happens. It reaches only them. It is not \
      for chat: your answers go in the conversation. To tell them later use `reminder`. Whenever \
      they say \"tell me when…\" or \"notify me when…\", use action \"when\" with what to wait \
      for, never a note to remember it: the hub keeps the promise, checks it as them, and pops \
-     it up as soon as it is true (or tells them why it can't be). \"promises\" lists what you \
+     it up as soon as it is true (or tells them why it can't be). Say what to wait for as prs, \
+     ci, ticket or job whenever one fits: the hub reads those itself, while a check asks a model \
+     every time it looks. \"promises\" lists what you \
      wait on for them; \"cancel\" with promise_id calls one off. Not the monitor's `notify` \
      action, which posts what a monitor saw.";
 
@@ -45,9 +52,9 @@ const DESCRIPTION: &str = "Pop up a notification for the person you are working 
 fn check_prompt(p: &Promise, prompt: &str) -> String {
     format!(
         "{prompt}\n\nYou check this for a promise to the person: \"{title}\". Check it now with \
-         your tools. If it isn't true yet, answer only `waiting` and stop. When it is true, call \
-         notify with title \"{title}\", what you found as body, and key \"{key}\": the hub \
-         tells them and stops this check.",
+         your tools, in a few steps: read what says it, no more. If it isn't true yet, answer \
+         only `waiting` and stop. When it is true, call notify with title \"{title}\", what you \
+         found as body, and key \"{key}\": the hub tells them and stops this check.",
         title = p.title,
         key = promises::key(p.id),
     )
@@ -179,7 +186,11 @@ fn waiting(p: &Promise, made: bool) -> serde_json::Value {
             p.condition.what(),
             p.expires_at.to_rfc3339()
         ),
-        false => "You promised this already: it still waits. Nothing more to do.".into(),
+        false => format!(
+            "You promised this already, as \"{}\": it still waits for {}. Nothing more to do.",
+            p.title,
+            p.condition.what()
+        ),
     };
     serde_json::json!({ "status": "waiting", "promise_id": p.id, "message": said })
 }
@@ -285,7 +296,7 @@ impl Tool for NotifyTool {
                         },
                         "check": {
                             "type": "object",
-                            "description": "Anything else: you are asked every every_minutes whether prompt is true, and call notify with the key given when it is",
+                            "description": "Only what none of prs, ci, ticket or job can say: a model is asked every every_minutes whether prompt is true, and calls notify with the key given when it is",
                             "properties": {
                                 "prompt": { "type": "string" },
                                 "every_minutes": { "type": "integer", "minimum": promises::EVERY_MINUTES.start(), "maximum": promises::EVERY_MINUTES.end() }
@@ -518,8 +529,10 @@ impl NotifyTool {
     }
 
     /// Makes the job that checks `p` every `every` minutes until it
-    /// expires, and notes it on `p`.
+    /// expires, on the agent's light model within [`CHECK_ROUNDS`], and
+    /// notes it on `p`.
     async fn check(&self, p: &Promise, prompt: &str, every: u32) -> Result<(), String> {
+        let model = crate::turn_loop::light_model(&self.scheduler.service());
         let job_id = self
             .scheduler
             .add_alarmed_job(
@@ -534,9 +547,9 @@ impl NotifyTool {
                     channel: None,
                     channel_id: None,
                     thread_id: None,
-                    model: None,
+                    model,
                     user_id: Some(p.owner.clone()),
-                    max_rounds: None,
+                    max_rounds: Some(CHECK_ROUNDS),
                     agent_owns_delivery: true,
                     tools: None,
                 },

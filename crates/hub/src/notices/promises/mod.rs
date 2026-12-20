@@ -117,7 +117,27 @@ fn repo(r: &str) -> Result<String, String> {
         .ok_or_else(|| "Say the repository as owner/name (acme/web).".into())
 }
 
+/// `s` as two wordings of the same thing compare: its words, in one case.
+fn folded(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 impl Condition {
+    /// Whether waiting for `self` is waiting for what `other` is: the same
+    /// condition, or checks asking the same, however often and whatever
+    /// the case and spacing of their asking.
+    pub fn waits_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Check { prompt: a, .. }, Self::Check { prompt: b, .. }) => {
+                folded(a) == folded(b)
+            }
+            (a, b) => a == b,
+        }
+    }
+
     /// This, checked, in the one form the same promise always takes.
     pub fn normalised(self) -> Result<Self, String> {
         match self {
@@ -292,12 +312,19 @@ impl Promise {
         self.state == PromiseState::Waiting
     }
 
-    /// Whether `new` is the same promise.
+    /// Whether `new` is the same promise: its person's, and its agent's
+    /// waiting for what this waits for ([`Condition::waits_as`]), whatever
+    /// each is called.
     pub fn same(&self, new: &NewPromise) -> bool {
         self.owner == new.owner
             && self.agent_id == new.agent_id
-            && self.title == new.title
-            && self.condition == new.condition
+            && self.condition.waits_as(&new.condition)
+    }
+
+    /// Whether `other` is its agent's waiting for what this waits for,
+    /// whoever each is for.
+    pub fn waits_alike(&self, other: &Self) -> bool {
+        self.agent_id == other.agent_id && self.condition.waits_as(&other.condition)
     }
 
     /// How long it waits, in hours.

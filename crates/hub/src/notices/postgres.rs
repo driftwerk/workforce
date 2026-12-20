@@ -501,7 +501,7 @@ impl NoticeStore for PostgresNotices {
         Ok(u64::try_from(held).unwrap_or_default())
     }
 
-    async fn reassign(&self, from: &str, into: &str) -> Result<()> {
+    async fn reassign(&self, from: &str, into: &str) -> Result<Vec<String>> {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
         tx.execute(
@@ -519,21 +519,33 @@ impl NoticeStore for PostgresNotices {
             .await?;
         tx.execute("DELETE FROM notice_keys WHERE owner = $1", &[&from])
             .await?;
-        tx.execute(
-            "DELETE FROM promises f WHERE f.owner = $1 AND f.state = 'waiting' AND EXISTS \
-               (SELECT 1 FROM promises i WHERE i.owner = $2 AND i.state = 'waiting' \
-                  AND i.agent_id = f.agent_id AND i.title = f.title \
-                  AND i.condition = f.condition)",
-            &[&from, &into],
-        )
-        .await?;
+        let owners = [into, from];
+        let (theirs, moving): (Vec<Promise>, Vec<Promise>) = tx
+            .query(
+                "SELECT * FROM promises WHERE owner = ANY($1) AND state = 'waiting' \
+                 ORDER BY created_at, id FOR UPDATE",
+                &[&owners.as_slice()],
+            )
+            .await?
+            .iter()
+            .map(promise)
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .partition(|p| p.owner == into);
+        let (doubled, jobs): (Vec<Uuid>, Vec<Option<String>>) = moving
+            .into_iter()
+            .filter(|p| theirs.iter().any(|t| t.waits_alike(p)))
+            .map(|p| (p.id, p.job_id))
+            .unzip();
+        tx.execute("DELETE FROM promises WHERE id = ANY($1)", &[&doubled])
+            .await?;
         tx.execute(
             "UPDATE promises SET owner = $2 WHERE owner = $1",
             &[&from, &into],
         )
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(jobs.into_iter().flatten().collect())
     }
 
     async fn forget(&self, owner: &str) -> Result<()> {
@@ -552,26 +564,21 @@ impl NoticeStore for PostgresNotices {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
         taker(&tx, &new.owner, &new.agent_id).await?;
-        if let Some(row) = tx
-            .query_opt(
+        let waiting = tx
+            .query(
                 "SELECT * FROM promises WHERE owner = $1 AND agent_id = $2 AND state = 'waiting' \
-                   AND title = $3 AND condition = $4",
-                &[&new.owner, &new.agent_id, &new.title, &condition],
-            )
-            .await?
-        {
-            tx.commit().await?;
-            return Ok(Made::Exists(Box::new(promise(&row)?)));
-        }
-        let waiting: i64 = tx
-            .query_one(
-                "SELECT count(*) FROM promises WHERE owner = $1 AND agent_id = $2 \
-                   AND state = 'waiting'",
+                 ORDER BY created_at, id",
                 &[&new.owner, &new.agent_id],
             )
             .await?
-            .get(0);
-        if usize::try_from(waiting).unwrap_or(usize::MAX) >= most {
+            .iter()
+            .map(promise)
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(same) = waiting.iter().find(|p| p.same(new)) {
+            tx.commit().await?;
+            return Ok(Made::Exists(Box::new(same.clone())));
+        }
+        if waiting.len() >= most {
             tx.commit().await?;
             return Ok(Made::Full);
         }
