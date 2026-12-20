@@ -2031,7 +2031,10 @@ mod tests {
             "compact_percent = \"60\"",
         ] {
             let e = parse(&format!("[oversight.wake]\n{bad}\n")).unwrap_err();
-            assert!(!e.contains("settle_seconds") && !e.contains("compact_percent"), "{e}");
+            assert!(
+                !e.contains("settle_seconds") && !e.contains("compact_percent"),
+                "{e}"
+            );
         }
         let wrong = "How long your typing in a session keeps it yours must be a whole number of minutes from 1 to 60.";
         for bad in ["0", "61", "\"2\"", "1.5"] {

@@ -216,7 +216,10 @@ async fn compacted(
     };
     let reserved = ReservedContext::default();
     let restarting = outgrown(&session, crate::cli_session::cli_window(&model), share);
-    let config = match (session.needs_compaction(&config, reserved), restarting.is_empty()) {
+    let config = match (
+        session.needs_compaction(&config, reserved),
+        restarting.is_empty(),
+    ) {
         (true, _) => config,
         (false, false) => summarising(&session, config, reserved),
         (false, true) => return Ok(()),
@@ -1007,14 +1010,20 @@ mod tests {
         session.set_engine_slot(CliKind::Codex.slot_key(), &codex);
         assert_eq!(outgrown(&session, 200_000, 0.6), [claude.id]);
         assert_eq!(outgrown(&session, 200_000, 0.5), [claude.id, codex.id]);
-        assert!(outgrown(&session, 1_000_000, 0.6).is_empty(), "a 1M window is far off");
+        assert!(
+            outgrown(&session, 1_000_000, 0.6).is_empty(),
+            "a 1M window is far off"
+        );
 
         for n in 0..30 {
             session.add_user_message(&format!("Ticket {n} finished."), None);
         }
         let config = CompactionConfig::default();
         let reserved = ReservedContext::default();
-        assert!(!session.needs_compaction(&config, reserved), "its own context is small");
+        assert!(
+            !session.needs_compaction(&config, reserved),
+            "its own context is small"
+        );
         let summarising = summarising(&session, config, reserved);
         assert!(session.needs_compaction(&summarising, reserved));
         assert_eq!(summarising.max_compaction_passes, 1);

@@ -475,14 +475,19 @@ mod tests {
         assert!(of(&session).resume, "a summary made for itself alone");
         let before = session.newest_summary().map(|m| m.id.clone());
         session.restart_from_summary(before.as_deref(), &[slot.id]);
-        assert!(of(&session).resume, "only a summary newer than the one there is marked");
+        assert!(
+            of(&session).resume,
+            "only a summary newer than the one there is marked"
+        );
         session.add_user_message("more", None);
         session.compact_with_summary("All of it.", 0, CompactionKind::Summarisation);
         session.restart_from_summary(before.as_deref(), &[slot.id]);
         let fresh = of(&session);
         assert!(!fresh.resume, "started afresh from the summary made for it");
         assert_ne!(fresh.slot.map(|s| s.id), Some(slot.id));
-        assert!(catch_up(&session, None, None).unwrap().contains("All of it."));
+        assert!(catch_up(&session, None, None)
+            .unwrap()
+            .contains("All of it."));
     }
 
     #[test]

@@ -1105,7 +1105,10 @@ pub(super) async fn turn_ends_in_a_burst_settle_into_one_round(store: Arc<dyn Bo
     let inputs = fake.inputs();
     assert_eq!(inputs.len(), 1, "the burst is one round: {inputs:?}");
     for n in 1..=3 {
-        assert!(inputs[0].contains(&format!("Ticket {n} finished.")), "{inputs:?}");
+        assert!(
+            inputs[0].contains(&format!("Ticket {n} finished.")),
+            "{inputs:?}"
+        );
     }
     assert!(store.pending(c.id, 10).await.unwrap().is_empty());
     until(|| async { r.settling.lock().is_empty() }).await;
@@ -1189,9 +1192,7 @@ pub(super) async fn a_busy_conversation_compacts_between_its_rounds(store: Arc<d
     until(|| async { *fake.compactions.lock() == 2 && r.compacting.lock().is_empty() }).await;
 }
 
-pub(super) async fn the_channels_are_given_again_only_once_they_change(
-    store: Arc<dyn BossStore>,
-) {
+pub(super) async fn the_channels_are_given_again_only_once_they_change(store: Arc<dyn BossStore>) {
     let fleet = Fleet::default();
     let fake = Fake::new(&fleet, true, []);
     let r = runner(&store, &fake);
@@ -1216,7 +1217,12 @@ pub(super) async fn the_channels_are_given_again_only_once_they_change(
     let given: Vec<(bool, bool)> = fake
         .inputs()
         .iter()
-        .map(|i| (i.contains("[Your channels, each"), i.contains(CHANNELS_GONE)))
+        .map(|i| {
+            (
+                i.contains("[Your channels, each"),
+                i.contains(CHANNELS_GONE),
+            )
+        })
         .collect();
     assert_eq!(
         given,
@@ -1225,9 +1231,7 @@ pub(super) async fn the_channels_are_given_again_only_once_they_change(
     );
 }
 
-pub(super) async fn a_context_started_over_is_given_the_channels_whole(
-    store: Arc<dyn BossStore>,
-) {
+pub(super) async fn a_context_started_over_is_given_the_channels_whole(store: Arc<dyn BossStore>) {
     let fleet = Fleet::default();
     let fake = Fake::new(&fleet, true, [Turn::Kept, Turn::Compacted]);
     let r = runner(&store, &fake);
@@ -1449,7 +1453,10 @@ fn a_block_is_given_again_only_once_it_changed() {
     assert!(said.is_empty(), "unchanged: {said:?}");
     assert_eq!(same, given);
     let (said, unread) = regive([block(None)], &given);
-    assert!(said.is_empty() && unread == given, "unread is left as it was");
+    assert!(
+        said.is_empty() && unread == given,
+        "unread is left as it was"
+    );
     let (said, changed) = regive([block(Some(Some("B")))], &given);
     assert_eq!(said, ["B"]);
     let (said, gone) = regive([block(Some(None))], &changed);
@@ -1463,7 +1470,10 @@ fn a_block_is_given_again_only_once_it_changed() {
 fn a_context_kept_before_blocks_were_owes_them_all() {
     let mark = json!({ "claude": null, "codex": null, "summary": null });
     assert!(Held::of(Some(mark.clone())).context.is_none());
-    let kept = Held::of(Some(Held::kept(&mark, BTreeMap::from([("channels".into(), "d".into())]))));
+    let kept = Held::of(Some(Held::kept(
+        &mark,
+        BTreeMap::from([("channels".into(), "d".into())]),
+    )));
     assert_eq!(kept.context, Some(mark));
     assert_eq!(kept.given.get("channels").map(String::as_str), Some("d"));
 }

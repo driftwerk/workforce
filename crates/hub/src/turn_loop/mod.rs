@@ -3172,10 +3172,8 @@ impl Compactor {
         let mut compacted = read.clone();
         let compacting = engine.compact_if_needed(&mut compacted, reserved).await;
         if matches!(compacting, Ok(true)) && !restarting.is_empty() {
-            compacted.restart_from_summary(
-                read.newest_summary().map(|m| m.id.as_str()),
-                restarting,
-            );
+            compacted
+                .restart_from_summary(read.newest_summary().map(|m| m.id.as_str()), restarting);
         }
         match compacting {
             Ok(true) => match self.saved(&read, &compacted) {
