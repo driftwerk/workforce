@@ -236,14 +236,19 @@ async fn compacted(
     let Some(_claim) = SessionTurnClaim::try_acquire(&service.sessions, &key)? else {
         return Ok(());
     };
-    crate::user_config::billed_to(
-        c.key.person.parse().ok(),
-        Compactor::of(&service).compact_restarting(
-            &session.id,
-            config,
-            Some(model),
-            reserved,
-            &restarting,
+    let principal = crate::desk_calls::principal(&service, Some(&c.key.person));
+    crate::desk_calls::counted(
+        &service,
+        &principal,
+        crate::user_config::billed_to(
+            c.key.person.parse().ok(),
+            Compactor::of(&service).compact_restarting(
+                &session.id,
+                config,
+                Some(model),
+                reserved,
+                &restarting,
+            ),
         ),
     )
     .await;

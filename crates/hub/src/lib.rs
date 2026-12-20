@@ -108,6 +108,7 @@ pub mod desk_attachments;
 pub mod desk_board_sync;
 #[cfg(feature = "postgres")]
 pub mod desk_browser;
+pub(crate) mod desk_calls;
 #[cfg(feature = "postgres")]
 pub mod desk_ceilings;
 #[cfg(feature = "postgres")]

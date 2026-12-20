@@ -263,6 +263,9 @@ pub trait LoginHost: Send + Sync {
     fn agent_id(&self) -> &str;
     /// The login a call of `kind` runs on for the current payer.
     fn resolve(&self, kind: SubscriptionKind) -> Result<Login, NoLogin>;
+    /// The login [`Self::resolve`] would run a `kind` call on, asked
+    /// before any is made: said nothing of.
+    fn probe(&self, kind: SubscriptionKind) -> Result<Login, NoLogin>;
     /// A stored login of `kind` that `accepts`, cooling or not.
     fn holding(&self, kind: SubscriptionKind, accepts: &dyn Fn(&Login) -> bool) -> Option<Login>;
     fn owner(&self) -> AgentOwner;

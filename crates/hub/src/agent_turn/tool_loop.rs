@@ -198,7 +198,7 @@ impl TurnChain {
                                 if tries < MAX_LOGINS_PER_ROUTE
                                     && names_a_login(&miss.reason)
                                     && super::personal_if(*personal, async {
-                                        service.logins.resolve(cli.login()).is_ok()
+                                        service.logins.probe(cli.login()).is_ok()
                                     })
                                     .await =>
                             {

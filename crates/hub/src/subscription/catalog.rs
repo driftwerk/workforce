@@ -336,7 +336,7 @@ pub async fn chatgpt_models(
     }
     let login = unresolved(
         SubscriptionKind::ChatGpt,
-        scope.resolve(SubscriptionKind::ChatGpt),
+        scope.probe(SubscriptionKind::ChatGpt),
     )?;
     let key = login.key.fingerprint.clone();
     PlanCatalog::global()
@@ -354,7 +354,7 @@ pub async fn claude_models(
 ) -> Option<Arc<Vec<PlanModel>>> {
     let login = unresolved(
         SubscriptionKind::Claude,
-        scope.resolve(SubscriptionKind::Claude),
+        scope.probe(SubscriptionKind::Claude),
     )?;
     claude_models_of(shared, &login).await
 }

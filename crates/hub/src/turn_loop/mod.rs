@@ -3477,7 +3477,7 @@ pub(crate) async fn route_plan(
         .map(|kind| {
             service
                 .logins
-                .resolve(kind.subscription_route()?.kind())
+                .probe(kind.subscription_route()?.kind())
                 .err()?
                 .cooling_until()
         })
@@ -3491,7 +3491,7 @@ fn first_login(
     kinds: &[workforce_agent::llm::provider::ProviderKind],
 ) -> Option<crate::hub_core::logins::resolve::Login> {
     let route = kinds.first()?.subscription_route()?;
-    service.logins.resolve(route.kind()).ok()
+    service.logins.probe(route.kind()).ok()
 }
 
 /// The routes of a turn on `model`'s chain (the agent's own when unset: its
@@ -6589,7 +6589,7 @@ pub(crate) async fn turn_has_route(service: &AgentService, model: Option<&str>) 
     crate::agent_turn::personal_if(chain.personal_only(), async {
         chain.kinds().iter().any(|kind| {
             kind.subscription_route()
-                .is_none_or(|route| service.logins.resolve(route.kind()).is_ok())
+                .is_none_or(|route| service.logins.probe(route.kind()).is_ok())
         })
     })
     .await

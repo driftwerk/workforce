@@ -77,6 +77,15 @@ impl CredentialScope {
     pub(crate) fn resolve(&self, kind: SubscriptionKind) -> std::result::Result<Login, NoLogin> {
         match self {
             Self::Agent(logins) => logins.resolve(kind),
+            Self::System { .. } => self.probe(kind),
+        }
+    }
+
+    /// The login a `kind` call made now would run on, asked without making
+    /// one: nothing is said of whom it would serve.
+    pub(crate) fn probe(&self, kind: SubscriptionKind) -> std::result::Result<Login, NoLogin> {
+        match self {
+            Self::Agent(logins) => logins.probe(kind),
             Self::System { vault, operator } => {
                 let payer = match crate::user_config::current_payer() {
                     person @ Payer::Person(_) => person,
@@ -149,6 +158,11 @@ impl PlanLogins {
     /// The login that pays for a `kind` call made now, or why none would.
     pub fn resolve(&self, kind: SubscriptionKind) -> std::result::Result<Login, NoLogin> {
         self.scope.resolve(kind)
+    }
+
+    /// [`Self::resolve`], asked without making a call ([`CredentialScope::probe`]).
+    pub fn probe(&self, kind: SubscriptionKind) -> std::result::Result<Login, NoLogin> {
+        self.scope.probe(kind)
     }
 
     /// Whether anyone has a `kind` login stored where this scope reads: an
@@ -253,7 +267,7 @@ impl SubscriptionProvider {
     fn login_key(&self) -> Option<String> {
         self.plans
             .scope
-            .resolve(SubscriptionKind::ChatGpt)
+            .probe(SubscriptionKind::ChatGpt)
             .ok()
             .map(|login| login.key.fingerprint)
     }

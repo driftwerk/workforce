@@ -1249,6 +1249,16 @@ impl From<workforce_common::work_use::WorkUse> for WorkSpan {
 pub struct WorkUsageView {
     pub as_of: DateTime<Utc>,
     pub works: Vec<WorkUsage>,
+    /// Every model call's, background work's or not, by what it was for.
+    pub origins: WorkOrigins,
+}
+
+/// What each origin's model calls came to over a day and a week.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkOrigins {
+    pub day: Vec<workforce_common::cost::OriginUse>,
+    pub week: Vec<workforce_common::cost::OriginUse>,
 }
 
 /// Each unit of background work's use, the day's and the week's, from a
@@ -1288,7 +1298,11 @@ pub fn work_usage_of(
             .total_cmp(&longest(a))
             .then(b.week.turns.cmp(&a.week.turns))
     });
-    WorkUsageView { as_of: now, works }
+    WorkUsageView {
+        as_of: now,
+        works,
+        origins: WorkOrigins::default(),
+    }
 }
 
 /// What the person's background work used of their plans: on their own hub
@@ -1304,11 +1318,29 @@ async fn work_usage(State(r): S, headers: HeaderMap, Query(q): Query<TokenQuery>
     let now = Utc::now();
     let payer = (!caller.personal).then(|| caller.id.clone());
     let read = tokio::task::spawn_blocking(move || {
-        store.work_use_rows(now - Duration::days(7), now, payer.as_deref(), None, None)
+        let payer = payer.as_deref();
+        let scope = workforce_common::persistence::CostScope {
+            agent_id: None,
+            user_id: payer,
+        };
+        let origins = |from| {
+            store
+                .cost_split(from, now, scope)
+                .map(|rows| workforce_common::cost::by_origin(&rows))
+        };
+        let rows = store.work_use_rows(now - Duration::days(7), now, payer, None, None)?;
+        let origins = WorkOrigins {
+            day: origins(now - Duration::hours(24))?,
+            week: origins(now - Duration::days(7))?,
+        };
+        Ok::<_, eyre::Report>(WorkUsageView {
+            origins,
+            ..work_usage_of(rows, now)
+        })
     })
     .await;
     match read {
-        Ok(Ok(rows)) => Json(work_usage_of(rows, now)).into_response(),
+        Ok(Ok(view)) => Json(view).into_response(),
         Ok(Err(e)) => failed(e),
         Err(e) => failed(eyre::eyre!("{e}")),
     }

@@ -2353,9 +2353,9 @@ impl AgentService {
     pub async fn has_route(&self, route: Route<'_>) -> bool {
         match route {
             Route::Model(model) => self.turn_has_route(model).await,
-            Route::Login(kind) => self.logins.resolve(kind).is_ok(),
+            Route::Login(kind) => self.logins.probe(kind).is_ok(),
             Route::LoginOrModel(kind, model) => {
-                self.logins.resolve(kind).is_ok() || self.turn_has_route(model).await
+                self.logins.probe(kind).is_ok() || self.turn_has_route(model).await
             }
         }
     }

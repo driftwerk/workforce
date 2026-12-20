@@ -983,7 +983,7 @@ impl TurnChain {
                                 if tries < MAX_LOGINS_PER_ROUTE
                                     && names_a_login(&miss.reason)
                                     && personal_if(*personal, async {
-                                        service.logins.resolve(cli.login()).is_ok()
+                                        service.logins.probe(cli.login()).is_ok()
                                     })
                                     .await =>
                             {
@@ -1057,7 +1057,7 @@ impl TurnChain {
                 continue;
             }
             seen.push(kind);
-            let Err(no_login) = service.logins.resolve(kind) else {
+            let Err(no_login) = service.logins.probe(kind) else {
                 unserved.push(connect::Unserved {
                     kind,
                     reasons: self.unserved_on(kind, misses),

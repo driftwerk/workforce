@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Work {
     /// Stable across runs: `job:<id>`, `monitor:<id>`, `boss:<agent>:<owner>`,
-    /// `heartbeat:<agent>`.
+    /// `desk:<agent>:<owner>`, `heartbeat:<agent>`.
     pub key: String,
     /// What the person calls it: the job's name, "Atlas's own turns".
     pub label: String,
@@ -109,6 +109,25 @@ impl Work {
         Self {
             class: WorkClass::Coordination,
             ..Self::boss(agent_id, owner, name)
+        }
+    }
+
+    /// An agent's model calls for Desk made off any conversation for
+    /// `owner` (the Floor's lines, sessions' accounts and notes, updates,
+    /// decisions, readings), or for the install when no person pays:
+    /// counted apart from its own turns, which its runaway is judged by.
+    pub fn desk_calls(agent_id: &str, owner: Option<&str>, name: &str) -> Self {
+        match owner {
+            Some(owner) => Self::new(
+                format!("desk:{agent_id}:{owner}"),
+                &format!("{name}'s calls for Desk"),
+                agent_id,
+            ),
+            None => Self::new(
+                format!("desk:{agent_id}:install"),
+                &format!("{name}'s calls for Desk on the install's plan"),
+                agent_id,
+            ),
         }
     }
 
