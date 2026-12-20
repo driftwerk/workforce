@@ -901,15 +901,18 @@ async fn a_boss_conversations_closing_row_carries_the_steps_its_turn_ran() {
         Some((false, false, proposed())),
         "a reply to the person's own words carries them too"
     );
-    let told = crate::boss::hands::within_boss_turn(
-        Some(crate::boss::closing::BossTurn::opened("c:1".into(), true)),
+    let heard = crate::boss::hands::within_boss_turn(
+        Some(crate::boss::closing::BossTurn::new(
+            "c:1".into(),
+            &[crate::boss::closing::tests::said_in("dm:m1")],
+        )),
         async move { settled_proposing(boss_session(), &round, "Here is Moss.") },
     )
     .await;
     assert_eq!(
-        told,
-        Some((false, true, proposed())),
-        "closing words told the person keep the steps"
+        heard,
+        Some((true, false, proposed())),
+        "closing words after the person's are a note, never told, and keep the steps"
     );
     assert_eq!(
         settled_proposing(
@@ -990,7 +993,7 @@ async fn a_boss_conversations_failed_turn_keeps_a_note_of_the_tools_it_ran() {
     );
     let ran = proposed.to_vec();
     let in_turn = crate::boss::hands::within_boss_turn(
-        Some(crate::boss::closing::BossTurn::opened("c:1".into(), false)),
+        Some(crate::boss::closing::BossTurn::new("c:1".into(), &[])),
         async move { crate::turn_loop::records::failed_note(&ran) },
     )
     .await
@@ -1002,6 +1005,89 @@ async fn a_boss_conversations_failed_turn_keeps_a_note_of_the_tools_it_ran() {
         archived(Session::new("desk", "u", "agent"), &proposed).is_empty(),
         "no Desk turn, no boss"
     );
+}
+
+/// The 19 Dec shape: a restart cut off the boss's turn after it drew the
+/// diagram between its calls. What it said is kept as its notes, in the
+/// session the turn given its notices again reads and in the DM; a turn of
+/// no boss keeps nothing.
+#[tokio::test]
+async fn a_cut_boss_turn_keeps_what_it_said_between_its_calls_as_notes() {
+    use workforce_agent::runner::ProgressEvent;
+    const DIAGRAM: &str = "The build, by status:\n\n```mermaid\nflowchart LR\n```";
+    let dir = tempfile::tempdir().unwrap();
+    let store = jsonl_store(dir.path());
+    let mut session = boss_session();
+    session.add_user_message(
+        &format!("{} [Notices]", crate::desk_surface::CHECK_IN),
+        None,
+    );
+    store.save(&session).unwrap();
+    let turn = crate::boss::closing::BossTurn::new(
+        "c:1".into(),
+        &[crate::boss::closing::tests::said_in("dm:m1")],
+    );
+    let (kept, id) = {
+        let store = std::sync::Arc::clone(&store);
+        let id = session.id.clone();
+        crate::boss::hands::within_boss_turn(Some(turn), async move {
+            let (onward, _shown) = tokio::sync::mpsc::channel(8);
+            let (heard, hearing) = crate::boss::closing::Hearing::tap(onward);
+            for event in [
+                ProgressEvent::StreamDelta {
+                    text: DIAGRAM.into(),
+                },
+                ProgressEvent::ToolStart {
+                    name: "linear.issue_update".into(),
+                    round: 1,
+                    detail: String::new(),
+                },
+            ] {
+                heard.send(event).await.unwrap();
+            }
+            hearing.caught_up().await;
+            crate::turn_loop::records::keep_cut_notes(&store, &mut session);
+            (store.get(&id).unwrap().unwrap(), id)
+        })
+        .await
+    };
+    let note = kept.messages.last().unwrap();
+    assert_eq!(note.content, DIAGRAM);
+    let mark = note.desk.clone().unwrap();
+    assert!(mark.note && !mark.told, "{mark:?}");
+    assert_eq!(mark.turn.as_deref(), Some("c:1"));
+    assert!(
+        kept.messages[kept.messages.len() - 2]
+            .content
+            .starts_with(crate::desk_surface::CHECK_IN),
+        "after the round it was cut in"
+    );
+    assert!(
+        crate::turn_loop::records::answers_boss_round(&kept),
+        "the runner gives the round again, never a resume of its own"
+    );
+    let mut again = kept.clone();
+    again.add_user_message(crate::desk_surface::CHECK_IN, None);
+    assert!(
+        build_prior_messages(&again.messages, None)
+            .iter()
+            .flat_map(|m| &m.content)
+            .any(|block| matches!(
+                block,
+                workforce_agent::llm::types::ContentBlock::Text { text } if text.contains(DIAGRAM)
+            )),
+        "read by the turn given the round again"
+    );
+    let archived = store.read_archive_page(&id, None, 10).unwrap().messages;
+    assert!(
+        archived.iter().any(|m| m.content == DIAGRAM),
+        "shown in the DM"
+    );
+
+    let mut outside = boss_session();
+    store.save(&outside).unwrap();
+    crate::turn_loop::records::keep_cut_notes(&store, &mut outside);
+    assert!(store.get(&outside.id).unwrap().unwrap().messages.is_empty());
 }
 
 // ── should_inject_session_intro visibility gating ──────────────────

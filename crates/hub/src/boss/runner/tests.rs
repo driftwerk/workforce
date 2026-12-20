@@ -11,16 +11,15 @@ use crate::boss::store::{Holder, ItemState, MemoryBossStore, NewNotice, NoticeKi
 use crate::boss::{BossKey, BossStore};
 use workforce_common::work_use::WorkClass;
 
+/// The key of the person's words an unsaid turn leaves without a reply.
+const UNSAID: &str = "dm:m1";
+
 /// How a scripted turn ends, once the test lets it.
 #[derive(Clone)]
 enum Turn {
     Kept,
-    /// Kept, its closing words its answer to the person.
-    Told,
-    /// Kept, having answered the person between its calls and closed on a
-    /// working note.
-    AnsweredBetween,
-    /// Kept, having heard the person and said nothing to them.
+    /// Kept, having heard the person's words in their DM and replied to
+    /// none of them.
     Unsaid,
     /// Kept, the engine having compacted its context on the way.
     Compacted,
@@ -54,10 +53,8 @@ struct Fake {
     follow_ups: Mutex<Vec<String>>,
     followed: Mutex<Vec<String>>,
     said: Mutex<Vec<String>>,
-    told: Mutex<Vec<String>>,
-    /// The threads of the DM what was said, and told, went to.
+    /// The threads of the DM what was said went to.
     said_in: Mutex<Vec<Option<String>>>,
-    told_in: Mutex<Vec<Option<String>>>,
     context: Mutex<Value>,
     kept: Mutex<Option<Value>>,
     held: Mutex<bool>,
@@ -92,9 +89,7 @@ impl Fake {
             follow_ups: Mutex::default(),
             followed: Mutex::default(),
             said: Mutex::default(),
-            told: Mutex::default(),
             said_in: Mutex::default(),
-            told_in: Mutex::default(),
             context: Mutex::new(json!({ "transcript": 1, "compactions": 0 })),
             kept: Mutex::default(),
             held: Mutex::new(false),
@@ -200,7 +195,7 @@ impl Hands for Fake {
         Ok(())
     }
 
-    async fn run(&self, _: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended {
+    async fn run(&self, _: &Conversation, input: &str, _: &Arc<BossTurn>, work: Work) -> Ended {
         self.works.lock().push(work);
         self.inputs.lock().push(input.to_string());
         let gate = self.gate.notified();
@@ -208,44 +203,22 @@ impl Hands for Fake {
         if *self.held.lock() {
             gate.await;
         }
-        let kept_with = |closing, reply, answers| Ended::Kept {
+        let kept = |closing| Ended::Kept {
             took: self.follow_ups.lock().drain(..).collect(),
             closing,
-            reply,
-            answers,
         };
-        let kept = |closing, reply| kept_with(closing, reply, Vec::new());
         match self.script.lock().pop_front().unwrap_or(Turn::Kept) {
-            Turn::Kept => kept(Closing::Note, None),
-            Turn::Told => kept(
-                Closing::Told,
-                Some(Reply {
-                    id: format!("reply-{}", turn.id()),
-                    text: "Here they are, by theme.".into(),
-                    thread: turn.thread(),
-                }),
-            ),
-            Turn::AnsweredBetween => kept_with(
-                Closing::Note,
-                None,
-                vec![Reply {
-                    id: format!("answer-{}", turn.id()),
-                    text: "The tickets, by theme:\n- Billing: 4".into(),
-                    thread: turn.thread(),
-                }],
-            ),
-            Turn::Unsaid => kept(Closing::Unsaid, None),
+            Turn::Kept => kept(Closing::Answered),
+            Turn::Unsaid => kept(Closing::Unanswered(vec![UNSAID.into()])),
             Turn::Compacted => {
                 self.context.lock()["compactions"] = json!(1);
-                kept(Closing::Note, None)
+                kept(Closing::Answered)
             }
             Turn::TookNothing => {
                 self.follow_ups.lock().clear();
                 Ended::Kept {
                     took: HashSet::new(),
-                    closing: Closing::Note,
-                    reply: None,
-                    answers: Vec::new(),
+                    closing: Closing::Answered,
                 }
             }
             Turn::Failed => Ended::Failed("the plan's limit was reached".into()),
@@ -266,11 +239,6 @@ impl Hands for Fake {
     async fn say(&self, _: &Conversation, word: Word) {
         self.said.lock().push(word.text);
         self.said_in.lock().push(word.thread);
-    }
-
-    async fn told(&self, _: &Conversation, reply: &Reply) {
-        self.told.lock().push(reply.id.clone());
-        self.told_in.lock().push(reply.thread.clone());
     }
 
     async fn spread(&self, _: &Conversation) {}
@@ -580,6 +548,34 @@ pub(super) async fn what_never_reached_the_boss_is_given_again_unmarked(store: A
     assert!(
         fake.inputs()[3].contains("(again"),
         "cut off by a shutdown, it may have been seen"
+    );
+}
+
+/// A reply told while the person's later words waited in a follow-up the
+/// turn never took was no reply to them: the turn given them next owes one.
+pub(super) async fn a_reply_before_a_follow_up_was_taken_is_none_to_it(store: Arc<dyn BossStore>) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, [Turn::TookNothing]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    person(store.as_ref(), &c, "dm:m1", "Draw me the board.").await;
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
+    person(store.as_ref(), &c, "dm:m2", "And the epics?").await;
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.followed.lock().len(), 1);
+    work::asks::replied(store.as_ref(), &c, None).await.unwrap();
+    fake.open();
+    task.await.unwrap();
+    let replied = |dedupe: &'static str| {
+        let (store, id) = (Arc::clone(&store), work::asks::ask_id(c.id, dedupe));
+        async move { store.item(id).await.unwrap().unwrap().replied_at }
+    };
+    assert!(replied("dm:m1").await.is_some(), "heard, it was replied to");
+    assert_eq!(
+        replied("dm:m2").await,
+        None,
+        "never heard, never replied to"
     );
 }
 
@@ -1083,48 +1079,29 @@ pub(super) async fn an_idle_conversation_compacts_apart_from_the_turns_that_come
     assert!(!fleet.lock().contains(&c.id), "no turn's claim held");
 }
 
-pub(super) async fn a_turn_s_closing_words_that_answer_the_person_are_told_them(
-    store: Arc<dyn BossStore>,
-) {
+/// A turn that replied to every word of the person's it heard is given
+/// no more, and nothing is said for it.
+pub(super) async fn a_turn_that_replied_to_the_person_is_given_no_more(store: Arc<dyn BossStore>) {
     let fleet = Fleet::default();
-    let fake = Fake::new(&fleet, true, [Turn::Told]);
+    let fake = Fake::new(&fleet, true, [Turn::Kept]);
     let r = runner(&store, &fake);
     let c = conversation(store.as_ref()).await;
-    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    person(store.as_ref(), &c, "dm:m1", "Draw me the work by status.").await;
+    notice(store.as_ref(), &c, "Watch ended: PR #12 merged.").await;
     r.woken(c.id).await.unwrap();
 
-    assert_eq!(fake.inputs().len(), 1, "no turn more");
-    assert_eq!(fake.told.lock().clone(), [format!("reply-{}:1", c.id)]);
+    assert_eq!(fake.inputs().len(), 1, "no turn more: it replied");
     assert!(fake.said.lock().is_empty());
-}
-
-pub(super) async fn what_a_turn_said_between_its_calls_that_answers_the_person_is_told_them(
-    store: Arc<dyn BossStore>,
-) {
-    for (thread, place) in [(None, "dm:m1"), (Some("p-1".to_string()), "thread:p-1:m1")] {
-        let fleet = Fleet::default();
-        let fake = Fake::new(&fleet, true, [Turn::AnsweredBetween]);
-        let r = runner(&store, &fake);
-        let c = conversation(store.as_ref()).await;
-        person(store.as_ref(), &c, place, "Draw me the work by status.").await;
-        notice(store.as_ref(), &c, "Watch ended: PR #12 merged.").await;
-        r.woken(c.id).await.unwrap();
-
-        assert_eq!(fake.inputs().len(), 1, "no turn more: it answered them");
-        assert_eq!(fake.told.lock().clone(), [format!("answer-{}:1", c.id)]);
-        assert_eq!(*fake.told_in.lock(), [thread]);
-        assert!(fake.said.lock().is_empty());
-    }
 }
 
 pub(super) async fn a_turn_that_left_the_person_unanswered_is_given_one_more_to_answer_them(
     store: Arc<dyn BossStore>,
 ) {
     let fleet = Fleet::default();
-    let fake = Fake::new(&fleet, true, [Turn::Unsaid, Turn::Told]);
+    let fake = Fake::new(&fleet, true, [Turn::Unsaid, Turn::Kept]);
     let r = runner(&store, &fake);
     let c = conversation(store.as_ref()).await;
-    notice(store.as_ref(), &c, "Categorise the todo tickets.").await;
+    person(store.as_ref(), &c, UNSAID, "Categorise the todo tickets.").await;
     r.woken(c.id).await.unwrap();
 
     let inputs = fake.inputs();
@@ -1135,10 +1112,10 @@ pub(super) async fn a_turn_that_left_the_person_unanswered_is_given_one_more_to_
         inputs[1]
     );
     assert!(inputs[1].contains("[Unanswered]"), "{}", inputs[1]);
-    assert_eq!(
-        fake.told.lock().clone(),
-        [format!("reply-{}:2", c.id)],
-        "told under the turn that answered"
+    assert!(
+        inputs[1].contains(&work::handle(work::asks::ask_id(c.id, UNSAID))),
+        "names the ask it owes a reply: {}",
+        inputs[1]
     );
     assert!(fake.said.lock().is_empty());
     assert!(
@@ -1163,26 +1140,21 @@ pub(super) async fn a_person_left_unanswered_twice_is_told_plainly_it_didn_t_fin
 
         assert_eq!(fake.inputs().len(), 2, "one more turn, never a loop");
         assert_eq!(fake.said.lock().clone(), [crate::boss::closing::UNFINISHED]);
-        assert!(fake.told.lock().is_empty());
         let pause = store.conversation(c.id).await.unwrap().unwrap().pause;
         assert_eq!(pause.map(|p| p.why), paused, "failing as any failed turn");
     }
 }
 
-/// Words the person wrote in a thread of the DM are answered there: the
-/// closing words of the turn given them, the turn given to answer them
-/// when that one said nothing, and that it didn't finish.
+/// Words the person wrote in a thread of the DM are answered there: that
+/// the turns given them didn't finish is said in that thread.
 pub(super) async fn what_answers_words_written_in_a_thread_goes_to_that_thread(
     store: Arc<dyn BossStore>,
 ) {
-    let thread = Some("p-1".to_string());
-    for (script, told, said) in [
-        (vec![Turn::Told], vec![thread.clone()], vec![]),
-        (vec![Turn::Unsaid, Turn::Told], vec![thread.clone()], vec![]),
+    for (script, said) in [
+        (vec![Turn::Unsaid, Turn::Kept], vec![]),
         (
             vec![Turn::Unsaid, Turn::Unsaid],
-            vec![],
-            vec![thread.clone()],
+            vec![Some("p-1".to_string())],
         ),
     ] {
         let fleet = Fleet::default();
@@ -1193,7 +1165,6 @@ pub(super) async fn what_answers_words_written_in_a_thread_goes_to_that_thread(
         person(store.as_ref(), &c, "thread:p-1:m1", "Only the open ones.").await;
         r.woken(c.id).await.unwrap();
 
-        assert_eq!(*fake.told_in.lock(), told);
         assert_eq!(*fake.said_in.lock(), said);
     }
 }
@@ -1216,7 +1187,6 @@ pub(super) async fn an_answer_the_person_stopped_or_the_hub_cut_says_nothing_mor
 
         assert_eq!(fake.inputs().len(), 2, "one more turn, never a loop");
         assert!(fake.said.lock().is_empty(), "{:?}", fake.said.lock());
-        assert!(fake.told.lock().is_empty());
         let pause = store.conversation(c.id).await.unwrap().unwrap().pause;
         assert_eq!(pause.map(|p| p.why), paused);
         let ask = store
@@ -1233,8 +1203,7 @@ pub(super) async fn an_answer_the_person_stopped_or_the_hub_cut_says_nothing_mor
 }
 
 contract!(
-    a_turn_s_closing_words_that_answer_the_person_are_told_them,
-    what_a_turn_said_between_its_calls_that_answers_the_person_is_told_them,
+    a_turn_that_replied_to_the_person_is_given_no_more,
     a_turn_that_left_the_person_unanswered_is_given_one_more_to_answer_them,
     a_person_left_unanswered_twice_is_told_plainly_it_didn_t_finish,
     an_answer_the_person_stopped_or_the_hub_cut_says_nothing_more,
@@ -1247,6 +1216,7 @@ contract!(
     two_replicas_run_one_turn_and_give_no_notice_twice,
     a_turn_lost_with_its_replica_is_given_again_said_so,
     what_never_reached_the_boss_is_given_again_unmarked,
+    a_reply_before_a_follow_up_was_taken_is_none_to_it,
     each_round_shows_what_it_gives_before_the_boss_has_it,
     stop_pauses_and_keeps_the_notices_until_the_person_speaks,
     the_list_is_given_again_after_a_compaction_only,

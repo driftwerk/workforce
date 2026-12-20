@@ -640,7 +640,7 @@ impl CrewHub {
                 }
                 return Err(e);
             }
-            out["met"] = json!("The goal is met on the person's word: Desk moved its ticket to Done, and the plan's closing turn comes next, where you write the person its closing summary.");
+            out["met"] = json!("The goal is met on the person's word: Desk moved its ticket to Done, and the plan closes next, with its summary for the person.");
         }
         Ok(out)
     }

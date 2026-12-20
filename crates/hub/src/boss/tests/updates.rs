@@ -252,11 +252,11 @@ async fn the_turn_given_to_answer_the_person_gets_its_answer_through_under_very_
     .await;
 }
 
-/// With working notes off, what the boss closes its turn on reaches the
-/// person as its answer when the card it asked them in that turn was held
-/// for their roundup: a held card never answered them.
+/// With working notes off, a card held for the person's roundup never
+/// answered them, and neither do the words the boss closes its turn on:
+/// the turn is given back as unanswered, and its tell reaches them.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_closing_words_answer_the_person_when_the_card_asked_them_was_held() {
+async fn a_turn_whose_card_was_held_is_given_back_and_its_tell_answers_the_person() {
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let quiet = Cadence {
@@ -275,6 +275,12 @@ async fn the_closing_words_answer_the_person_when_the_card_asked_them_was_held()
         .await;
         let answer = "The export ticket is closed; the billing one waits on your go-ahead.";
         crate::desk_crew::tests::says_once(&hub.llm, "Kept for the person", answer).await;
+        hub.calls(
+            "[Unanswered]",
+            "crew.tell_person",
+            json!({ "text": answer }),
+        )
+        .await;
         hub.tell(&c, NoticeKind::Person, asked).await;
         eventually("the answer is told", async || {
             marks(&hub, answer)
@@ -283,11 +289,13 @@ async fn the_closing_words_answer_the_person_when_the_card_asked_them_was_held()
                 .then_some(())
         })
         .await;
-        let told = marks(&hub, answer);
         assert_eq!(
-            told.iter().map(|m| (m.told, m.note)).collect::<Vec<_>>(),
-            [(true, false)],
-            "one row, told, never a note"
+            marks(&hub, answer)
+                .iter()
+                .map(|m| (m.told, m.note))
+                .collect::<Vec<_>>(),
+            [(false, true), (true, false)],
+            "its closing words a note, its tell told"
         );
         assert_eq!(
             kept.store

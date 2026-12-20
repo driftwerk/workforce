@@ -1232,6 +1232,7 @@ impl BossStore for MemoryBossStore {
             source: kept.source.clone(),
             carries: kept.carries,
             carry_at: kept.carry_at,
+            replied_at: kept.replied_at,
             created_at: kept.created_at,
             updated_at: Utc::now(),
             held_by: kept.held_by,
@@ -1312,6 +1313,24 @@ impl BossStore for MemoryBossStore {
             item.carries = 0;
             item.carry_at = None;
         }
+        Ok(())
+    }
+
+    async fn replied(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<()> {
+        let mut rows = self.rows.lock();
+        rows.items
+            .iter_mut()
+            .filter(|(id, _)| ids.contains(id))
+            .for_each(|(_, item)| item.replied_at = item.replied_at.max(Some(at)));
+        Ok(())
+    }
+
+    async fn unreplied(&self, ids: &[Uuid]) -> Result<()> {
+        let mut rows = self.rows.lock();
+        rows.items
+            .iter_mut()
+            .filter(|(id, _)| ids.contains(id))
+            .for_each(|(_, item)| item.replied_at = None);
         Ok(())
     }
 
