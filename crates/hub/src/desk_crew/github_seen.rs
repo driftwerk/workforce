@@ -481,8 +481,7 @@ where
     let fresh = |k: &Kept<Option<Pull>>| {
         freshness != Freshness::Now
             && believed(k, now, |p: &Pull, age| {
-                !p.open
-                    || (age < PULL_AGAIN && !(freshness == Freshness::Settled && p.settling()))
+                !p.open || (age < PULL_AGAIN && !(freshness == Freshness::Settled && p.settling()))
             })
     };
     through(
@@ -684,15 +683,22 @@ impl CrewHub {
             _ => Freshness::Settled,
         };
         let asked = Utc::now();
-        let seen = pull(&self.github_seen, &read, &repo, n, freshness, Instant::now())
-            .await
-            .map_err(|e| match e {
-                Unseen::NotConnected => github::NOT_CONNECTED.to_string(),
-                Unseen::NotFound => github::NOT_FOUND.to_string(),
-                Unseen::Held(Held::Limited) => RATE_LIMITED.to_string(),
-                Unseen::Held(Held::Paced) => PACED.to_string(),
-                Unseen::Failed(said) => said,
-            })?;
+        let seen = pull(
+            &self.github_seen,
+            &read,
+            &repo,
+            n,
+            freshness,
+            Instant::now(),
+        )
+        .await
+        .map_err(|e| match e {
+            Unseen::NotConnected => github::NOT_CONNECTED.to_string(),
+            Unseen::NotFound => github::NOT_FOUND.to_string(),
+            Unseen::Held(Held::Limited) => RATE_LIMITED.to_string(),
+            Unseen::Held(Held::Paced) => PACED.to_string(),
+            Unseen::Failed(said) => said,
+        })?;
         let mut out = github::shaped(github::PR, &seen.value.said);
         let tz = self.desk.timezone();
         if let Some(as_of) = seen.note(&tz).or_else(|| {
@@ -801,7 +807,12 @@ mod tests {
             open: true,
             ..Default::default()
         };
-        keep(&mut seen.pulls.kept, (repo.to_string(), 7), Some(p), t0 + MINUTE);
+        keep(
+            &mut seen.pulls.kept,
+            (repo.to_string(), 7),
+            Some(p),
+            t0 + MINUTE,
+        );
         let kept = |seen: &GithubSeen, at, within| {
             seen.branch_kept(repo, branch, at, within).map(|p| p.number)
         };
@@ -855,17 +866,35 @@ mod tests {
         let read = |name, input| h.fetch("ann", name, input);
         let seen = Mutex::new(GithubSeen::default());
         let t0 = Instant::now();
-        let open = pull(&seen, &read, "acme/web", 7, Freshness::Kept, t0).await.unwrap();
+        let open = pull(&seen, &read, "acme/web", 7, Freshness::Kept, t0)
+            .await
+            .unwrap();
         assert!(open.value.open && open.value.draft && open.held.is_none());
         assert_eq!(open.value.head.as_deref(), Some("abc"));
-        pull(&seen, &read, "acme/web", 7, Freshness::Kept, t0 + 4 * MINUTE)
-            .await
-            .unwrap();
-        pull(&seen, &read, "acme/web", 7, Freshness::Kept, t0 + 6 * MINUTE)
-            .await
-            .unwrap();
+        pull(
+            &seen,
+            &read,
+            "acme/web",
+            7,
+            Freshness::Kept,
+            t0 + 4 * MINUTE,
+        )
+        .await
+        .unwrap();
+        pull(
+            &seen,
+            &read,
+            "acme/web",
+            7,
+            Freshness::Kept,
+            t0 + 6 * MINUTE,
+        )
+        .await
+        .unwrap();
         for at in [t0, t0 + 60 * MINUTE] {
-            let merged = pull(&seen, &read, "acme/web", 8, Freshness::Kept, at).await.unwrap();
+            let merged = pull(&seen, &read, "acme/web", 8, Freshness::Kept, at)
+                .await
+                .unwrap();
             assert!(merged.value.merged && !merged.value.open);
         }
     }
@@ -899,11 +928,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_open_pull_request_is_read_again_when_asked_fresh_or_while_its_mergeability_settles() {
+    async fn an_open_pull_request_is_read_again_when_asked_fresh_or_while_its_mergeability_settles()
+    {
         let server = MockServer::start().await;
         no_writes(&server).await;
-        pr_at(&server, 7, json!({"number": 7, "state": "open", "mergeable": true}), 2).await;
-        pr_at(&server, 8, json!({"number": 8, "state": "open", "mergeable": null}), 2).await;
+        pr_at(
+            &server,
+            7,
+            json!({"number": 7, "state": "open", "mergeable": true}),
+            2,
+        )
+        .await;
+        pr_at(
+            &server,
+            8,
+            json!({"number": 8, "state": "open", "mergeable": null}),
+            2,
+        )
+        .await;
         the_rest(&server).await;
         let h = hub(&server);
         let read = |name, input| h.fetch("ann", name, input);
@@ -941,13 +983,19 @@ mod tests {
         let read = |name, input| h.fetch("ann", name, input);
         let seen = Mutex::new(GithubSeen::default());
         let t0 = Instant::now();
-        pull(&seen, &read, "acme/web", 1, Freshness::Kept, t0).await.unwrap();
+        pull(&seen, &read, "acme/web", 1, Freshness::Kept, t0)
+            .await
+            .unwrap();
         let later = t0 + 6 * MINUTE;
         for n in 2..=31 {
-            let p = pull(&seen, &read, "acme/web", n, Freshness::Kept, later).await.unwrap();
+            let p = pull(&seen, &read, "acme/web", n, Freshness::Kept, later)
+                .await
+                .unwrap();
             assert_eq!(p.held, None, "read {n}");
         }
-        let kept = pull(&seen, &read, "acme/web", 1, Freshness::Kept, later).await.unwrap();
+        let kept = pull(&seen, &read, "acme/web", 1, Freshness::Kept, later)
+            .await
+            .unwrap();
         assert_eq!(kept.held, Some(Held::Paced));
         assert!(kept
             .note(&chrono_tz::UTC)
@@ -991,22 +1039,46 @@ mod tests {
         let read = |name, input| h.fetch("ann", name, input);
         let seen = Mutex::new(GithubSeen::default());
         let t0 = Instant::now();
-        pull(&seen, &read, "acme/web", 9, Freshness::Kept, t0).await.unwrap();
-        let limited = pull(&seen, &read, "acme/web", 9, Freshness::Kept, t0 + 6 * MINUTE)
+        pull(&seen, &read, "acme/web", 9, Freshness::Kept, t0)
             .await
             .unwrap();
+        let limited = pull(
+            &seen,
+            &read,
+            "acme/web",
+            9,
+            Freshness::Kept,
+            t0 + 6 * MINUTE,
+        )
+        .await
+        .unwrap();
         assert_eq!(limited.held, Some(Held::Limited));
         assert!(limited.value.open, "what was kept");
         assert!(limited
             .note(&chrono_tz::UTC)
             .is_some_and(|n| n.starts_with("GitHub is rate-limiting Desk; CI as of ")));
         assert_eq!(
-            pull(&seen, &read, "acme/web", 10, Freshness::Kept, t0 + 7 * MINUTE).await,
+            pull(
+                &seen,
+                &read,
+                "acme/web",
+                10,
+                Freshness::Kept,
+                t0 + 7 * MINUTE
+            )
+            .await,
             Err(Unseen::Held(Held::Limited))
         );
-        let again = pull(&seen, &read, "acme/web", 9, Freshness::Kept, t0 + 9 * MINUTE)
-            .await
-            .unwrap();
+        let again = pull(
+            &seen,
+            &read,
+            "acme/web",
+            9,
+            Freshness::Kept,
+            t0 + 9 * MINUTE,
+        )
+        .await
+        .unwrap();
         assert_eq!(again.held, None, "past its retry, it reads again");
     }
 
@@ -1154,7 +1226,8 @@ mod tests {
                     .get_or_create(workforce_common::channels::DESK_CHANNEL, PERSON, "desk")
                     .unwrap();
                 a.sessions.save(&dm).unwrap();
-                let said = json!({"number": 7, "state": "open", "mergeable": true, "head_sha": "abc"});
+                let said =
+                    json!({"number": 7, "state": "open", "mergeable": true, "head_sha": "abc"});
                 crew.pull_seen("acme/web", 7, Pull::of(7, &said));
                 let check = |person: &str, input: Value| {
                     CURRENT_USER_ID.scope(person.to_string(), {
@@ -1165,10 +1238,19 @@ mod tests {
                 let ask = json!({"repo": "acme/web", "number": 7});
 
                 let kept = check(PERSON, ask.clone()).await.unwrap();
-                assert_eq!((kept["state"].as_str(), kept["head_sha"].as_str()), (Some("open"), Some("abc")));
-                assert!(kept["as_of"].as_str().is_some_and(|n| n.contains("fresh: true")));
                 assert_eq!(
-                    check(PERSON, json!({"repo": "acme/web", "number": 7, "fresh": true})).await,
+                    (kept["state"].as_str(), kept["head_sha"].as_str()),
+                    (Some("open"), Some("abc"))
+                );
+                assert!(kept["as_of"]
+                    .as_str()
+                    .is_some_and(|n| n.contains("fresh: true")));
+                assert_eq!(
+                    check(
+                        PERSON,
+                        json!({"repo": "acme/web", "number": 7, "fresh": true})
+                    )
+                    .await,
                     Err(github::NOT_CONNECTED.to_string()),
                     "read from GitHub now"
                 );

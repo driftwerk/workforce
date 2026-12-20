@@ -1368,7 +1368,8 @@ async fn a_pull_request_github_has_nothing_of_never_keeps_a_finished_session_ope
         let since = chrono::Utc::now();
         let web = base.join("web");
         repo(&web, "git@github.com:acme/web.git");
-        let elsewhere = finished(&d, &crew, &base, &web, "fix-elsewhere", &boss, How::Started).await;
+        let elsewhere =
+            finished(&d, &crew, &base, &web, "fix-elsewhere", &boss, How::Started).await;
         super::plan_watch::names_pr(&d, elsewhere.id, 21).await;
         crew.pull_missing("acme/web", 21);
         let unread = finished(&d, &crew, &base, &web, "fix-unread", &boss, How::Started).await;
