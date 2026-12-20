@@ -264,9 +264,9 @@ impl NoticeStore for MemoryNotices {
         kept.promises.retain(|p| {
             !(p.owner == from
                 && p.waiting()
-                && theirs.iter().any(|t| {
-                    (&t.agent_id, &t.title, &t.condition) == (&p.agent_id, &p.title, &p.condition)
-                }))
+                && theirs
+                    .iter()
+                    .any(|t| t.waits_alike(&p.agent_id, &p.title, &p.condition)))
         });
         kept.promises
             .iter_mut()

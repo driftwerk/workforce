@@ -519,14 +519,30 @@ impl NoticeStore for PostgresNotices {
             .await?;
         tx.execute("DELETE FROM notice_keys WHERE owner = $1", &[&from])
             .await?;
-        tx.execute(
-            "DELETE FROM promises f WHERE f.owner = $1 AND f.state = 'waiting' AND EXISTS \
-               (SELECT 1 FROM promises i WHERE i.owner = $2 AND i.state = 'waiting' \
-                  AND i.agent_id = f.agent_id AND i.title = f.title \
-                  AND i.condition = f.condition)",
-            &[&from, &into],
-        )
-        .await?;
+        let owners = [into, from];
+        let (theirs, moving): (Vec<Promise>, Vec<Promise>) = tx
+            .query(
+                "SELECT * FROM promises WHERE owner = ANY($1) AND state = 'waiting' \
+                 ORDER BY created_at, id FOR UPDATE",
+                &[&owners.as_slice()],
+            )
+            .await?
+            .iter()
+            .map(promise)
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .partition(|p| p.owner == into);
+        let doubled: Vec<Uuid> = moving
+            .into_iter()
+            .filter(|p| {
+                theirs
+                    .iter()
+                    .any(|t| t.waits_alike(&p.agent_id, &p.title, &p.condition))
+            })
+            .map(|p| p.id)
+            .collect();
+        tx.execute("DELETE FROM promises WHERE id = ANY($1)", &[&doubled])
+            .await?;
         tx.execute(
             "UPDATE promises SET owner = $2 WHERE owner = $1",
             &[&from, &into],

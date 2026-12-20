@@ -491,6 +491,56 @@ async fn a_merge_moves_promises_without_doubling_one_and_ended_ones_are_pruned()
     .await;
 }
 
+#[tokio::test]
+async fn a_merge_folds_a_check_asking_the_same_into_the_one_waiting() {
+    each_store(|store| async move {
+        let asking = |owner: &str, title: &str, prompt: &str| NewPromise {
+            owner: owner.into(),
+            ..new(
+                "sage",
+                title,
+                Condition::Check {
+                    prompt: prompt.into(),
+                    every_minutes: 15,
+                },
+            )
+        };
+        made(
+            store
+                .make(
+                    &asking("old", "v2 is live", "Is v2 live on prod?"),
+                    5,
+                    ROOMY,
+                )
+                .await
+                .unwrap(),
+        );
+        let kept = made(
+            store
+                .make(
+                    &asking("new", "V2 shipped", "is v2  live on prod?"),
+                    5,
+                    ROOMY,
+                )
+                .await
+                .unwrap(),
+        );
+        store.reassign("old", "new").await.unwrap();
+        assert_eq!(
+            store
+                .promises("new", None, 10)
+                .await
+                .unwrap()
+                .iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>(),
+            [kept.id]
+        );
+        assert_eq!(store.held("old").await.unwrap(), 0);
+    })
+    .await;
+}
+
 /// Readers that answer as the test says.
 #[derive(Default)]
 struct Fake {
