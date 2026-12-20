@@ -1465,7 +1465,10 @@ async fn a_held_take_hands_what_comes_at_once_and_an_unheld_one_is_answered_at_o
         )
         .await;
         let (out, took) = held.await.unwrap();
-        let handed = out["body"]["decisions"].as_array().cloned().unwrap_or_default();
+        let handed = out["body"]["decisions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(handed.len(), 1, "{out}");
         assert_eq!(handed[0]["kind"], "question", "{out}");
         assert!(took < HOLD - Duration::from_millis(500), "{took:?}");
@@ -1491,7 +1494,10 @@ async fn a_held_take_hands_what_comes_at_once_and_an_unheld_one_is_answered_at_o
         .await;
         let (out, took) = held.await.unwrap();
         assert_eq!(out["body"]["full"], false, "{out}");
-        assert!(took < Duration::from_secs(1) + Duration::from_millis(300), "{took:?}");
+        assert!(
+            took < Duration::from_secs(1) + Duration::from_millis(300),
+            "{took:?}"
+        );
         assert!(!crew.home_holds_full(SARAH, "acme"));
     })
     .await;

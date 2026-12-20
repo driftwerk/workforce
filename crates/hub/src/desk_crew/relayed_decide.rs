@@ -403,8 +403,14 @@ impl Outbox {
     fn news(&self, key: &Key, sent: i64) -> bool {
         let unhanded = |(_, handed): &(Note, bool)| !handed;
         self.queued.get(key).is_some_and(|q| !q.is_empty())
-            || self.notes.get(&key.0).is_some_and(|n| n.iter().any(unhanded))
-            || self.crowded.get(&key.0).is_some_and(|c| c.iter().any(unhanded))
+            || self
+                .notes
+                .get(&key.0)
+                .is_some_and(|n| n.iter().any(unhanded))
+            || self
+                .crowded
+                .get(&key.0)
+                .is_some_and(|c| c.iter().any(unhanded))
             || !self.homes.contains_key(key)
             || self.latest.get(key) != Some(&sent)
     }
@@ -1675,10 +1681,7 @@ mod tests {
         p.busy = true;
         assert!(!p.due(false, now));
         p.holding = true;
-        assert!(
-            p.due(false, now),
-            "told at once, a take held there or not"
-        );
+        assert!(p.due(false, now), "told at once, a take held there or not");
         assert!(!p.due(true, now), "never another while one is held");
         p.holding = false;
         p.busy = false;
