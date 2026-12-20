@@ -3614,7 +3614,13 @@ async fn the_overseer_answers_a_sessions_routine_question_and_gives_the_person_t
             .await
             .unwrap();
         assert_eq!(asked["answer"], "5433", "{asked}");
-        assert_eq!(asked["from"], workforce_desk::crew::Party::manager("desk", &super::name_of(&overseer)).name);
+        assert_eq!(
+            asked["from"],
+            format!(
+                "{}, the person's overseer on Desk (in one of its own turns)",
+                super::name_of(&overseer)
+            )
+        );
         // Its own conversation, not the DM's.
         let channel = super::line::line_channel(s.id);
         assert!(overseer.sessions.find(&channel, PERSON).unwrap().is_some());
