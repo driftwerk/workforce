@@ -1091,7 +1091,10 @@ mod tests {
     fn pin_cursor_never_passes_the_scans_start() {
         let started = Utc::now();
         let during = started + chrono::Duration::seconds(30);
-        assert_eq!(pin_cursor_after_scan([Some(during), None], started), started);
+        assert_eq!(
+            pin_cursor_after_scan([Some(during), None], started),
+            started
+        );
     }
 
     #[test]
