@@ -548,6 +548,9 @@ async fn when_checks_what_it_waits_for_before_promising() {
 #[tokio::test]
 async fn a_check_job_keeps_its_promise_with_notify_and_then_stops() {
     let fx = fixture().await;
+    let mut resolved = (*fx.service.resolved.snapshot()).clone();
+    resolved.background.light = Some("small-model".into());
+    fx.service.resolved.store(resolved);
     let id = promised(
         &fx.send(
             "ann",
@@ -583,7 +586,7 @@ async fn a_check_job_keeps_its_promise_with_notify_and_then_stops() {
     assert!(*agent_owns_delivery);
     assert_eq!(
         (model.clone(), *max_rounds),
-        (crate::turn_loop::light_model(&fx.service), Some(8)),
+        (Some("small-model".to_string()), Some(8)),
         "each look runs on the light model, in a few rounds at most"
     );
     assert!(message.contains(&format!("promise:{id}")), "{message}");
