@@ -573,12 +573,19 @@ async fn a_check_job_keeps_its_promise_with_notify_and_then_stops() {
     let crate::scheduler::JobPayload::AgentTurn {
         message,
         agent_owns_delivery,
+        model,
+        max_rounds,
         ..
     } = &job.payload
     else {
         panic!("an agent turn")
     };
     assert!(*agent_owns_delivery);
+    assert_eq!(
+        (model.clone(), *max_rounds),
+        (crate::turn_loop::light_model(&fx.service), Some(8)),
+        "each look runs on the light model, in a few rounds at most"
+    );
     assert!(message.contains(&format!("promise:{id}")), "{message}");
     assert_eq!(
         p.next_at, p.created_at,
@@ -712,12 +719,19 @@ async fn an_agent_keeps_at_most_so_many_promises_waiting_for_one_person() {
         },
     )
     .await;
+    let merged = |n: usize| {
+        json!({
+            "action": "when",
+            "title": format!("Merged {n}"),
+            "when": { "prs": { "repo": "acme/web", "numbers": [n + 1] } },
+        })
+    };
     for n in 0..MAX_WAITING {
-        promised(&fx.send("ann", when_merged(&format!("Merged {n}"))).await);
+        promised(&fx.send("ann", merged(n)).await);
     }
-    let over = fx.send("ann", when_merged("One more")).await;
+    let over = fx.send("ann", merged(MAX_WAITING)).await;
     assert!(!over.success);
     assert!(over.error.unwrap().contains("the most at once"));
-    promised(&fx.send("ann", when_merged("Merged 0")).await);
+    promised(&fx.send("ann", merged(0)).await);
     promised(&fx.send("bob", when_merged("Theirs")).await);
 }

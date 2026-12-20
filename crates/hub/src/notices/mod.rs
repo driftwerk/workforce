@@ -479,8 +479,8 @@ pub trait NoticeStore: Send + Sync {
     async fn reassign(&self, from: &str, into: &str) -> Result<()>;
     /// Deletes everything `owner` has.
     async fn forget(&self, owner: &str) -> Result<()>;
-    /// Keeps `new`, unless the same promise (its person, agent, title and
-    /// condition) waits already, its agent has `most` waiting for them, or
+    /// Keeps `new`, unless the same promise ([`promises::Promise::same`])
+    /// waits already, its agent has `most` waiting for them, or
     /// making it would put the agent over `limits`: it counts as the one
     /// notification its ending is. Under [`NoticeStore::admit`]'s taker.
     async fn make(&self, new: &NewPromise, most: usize, limits: Limits) -> Result<Made>;

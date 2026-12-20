@@ -552,26 +552,21 @@ impl NoticeStore for PostgresNotices {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
         taker(&tx, &new.owner, &new.agent_id).await?;
-        if let Some(row) = tx
-            .query_opt(
+        let waiting = tx
+            .query(
                 "SELECT * FROM promises WHERE owner = $1 AND agent_id = $2 AND state = 'waiting' \
-                   AND title = $3 AND condition = $4",
-                &[&new.owner, &new.agent_id, &new.title, &condition],
-            )
-            .await?
-        {
-            tx.commit().await?;
-            return Ok(Made::Exists(Box::new(promise(&row)?)));
-        }
-        let waiting: i64 = tx
-            .query_one(
-                "SELECT count(*) FROM promises WHERE owner = $1 AND agent_id = $2 \
-                   AND state = 'waiting'",
+                 ORDER BY created_at, id",
                 &[&new.owner, &new.agent_id],
             )
             .await?
-            .get(0);
-        if usize::try_from(waiting).unwrap_or(usize::MAX) >= most {
+            .iter()
+            .map(promise)
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(same) = waiting.iter().find(|p| p.same(new)) {
+            tx.commit().await?;
+            return Ok(Made::Exists(Box::new(same.clone())));
+        }
+        if waiting.len() >= most {
             tx.commit().await?;
             return Ok(Made::Full);
         }

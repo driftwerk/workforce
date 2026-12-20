@@ -238,6 +238,45 @@ async fn a_promise_made_twice_is_one_and_only_its_person_cancels_it() {
 }
 
 #[tokio::test]
+async fn a_promise_waiting_for_what_one_waits_for_already_is_that_one() {
+    each_store(|store| async move {
+        let check = |prompt: &str, every_minutes| Condition::Check {
+            prompt: prompt.into(),
+            every_minutes,
+        };
+        let make = |title: &str, condition| {
+            let store = Arc::clone(&store);
+            let new = new("sage", title, condition);
+            async move { store.make(&new, MAX_WAITING, ROOMY).await.unwrap() }
+        };
+        let merged = made(make("All merged", prs(&[412, 413])).await);
+        assert_eq!(
+            make("Both PRs are in", prs(&[412, 413])).await,
+            Made::Exists(Box::new(merged)),
+            "the same pull requests, whatever it is called"
+        );
+        let live = made(make("v2 is live", check("Is v2 live on prod?", 15)).await);
+        for (title, prompt, every) in [
+            ("Deploy done", "is v2   live on PROD?", 10),
+            ("V2  is LIVE", "Has the v2 deploy reached prod?", 30),
+        ] {
+            assert_eq!(
+                make(title, check(prompt, every)).await,
+                Made::Exists(Box::new(live.clone())),
+                "{title}: the same check, asked again however often or worded"
+            );
+        }
+        made(make("v3 is live", check("Is v3 live on prod?", 15)).await);
+        made(make("One merged", prs(&[412])).await);
+        assert_eq!(
+            store.promises(OWNER, Some("sage"), 10).await.unwrap().len(),
+            4
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn making_a_promise_counts_toward_the_hourly_limit_and_its_ending_passes_it() {
     each_store(|store| async move {
         let limits = Limits {
@@ -254,6 +293,7 @@ async fn making_a_promise_counts_toward_the_hourly_limit_and_its_ending_passes_i
                 .make(
                     &NewPromise {
                         title: "Shipped too".into(),
+                        condition: prs(&[4]),
                         ..important.clone()
                     },
                     MAX_WAITING,
