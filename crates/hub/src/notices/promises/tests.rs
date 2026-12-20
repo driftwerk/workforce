@@ -261,7 +261,13 @@ async fn a_promise_waiting_for_what_one_waits_for_already_is_that_one() {
             Made::Exists(Box::new(live)),
             "the same check, asked again however often, in any case and spacing"
         );
-        made(make("v2 is live", check("Has the v2 deploy reached staging?", 15)).await);
+        made(
+            make(
+                "v2 is live",
+                check("Has the v2 deploy reached staging?", 15),
+            )
+            .await,
+        );
         made(make("v3 is live", check("Is v3 live on prod?", 15)).await);
         made(make("One merged", prs(&[412])).await);
         assert_eq!(
@@ -527,7 +533,10 @@ async fn a_merge_folds_a_check_asking_the_same_into_the_one_waiting_and_names_it
         ids.sort();
         let mut want = vec![kept.id, other.id, theirs.id];
         want.sort();
-        assert_eq!(ids, want, "a check asking something else moves, whatever it is called");
+        assert_eq!(
+            ids, want,
+            "a check asking something else moves, whatever it is called"
+        );
         assert_eq!(store.held("old").await.unwrap(), 0);
     })
     .await;
