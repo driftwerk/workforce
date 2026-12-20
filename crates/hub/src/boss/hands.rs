@@ -221,7 +221,10 @@ async fn compacted(
         restarting.is_empty(),
     ) {
         (true, _) => config,
-        (false, false) => summarising(&session, config, reserved),
+        (false, false) => match summarising(&session, config, reserved) {
+            Some(config) => config,
+            None => return Ok(()),
+        },
         (false, true) => return Ok(()),
     };
     if crate::shutdown::in_progress() {
@@ -267,19 +270,25 @@ const SUMMARISED_SHARE: f64 = 0.9;
 
 /// `config` made to summarise `session` once, as it is now, for a CLI
 /// transcript to start afresh from, though its own context is below where
-/// it would compact.
+/// it would compact: a summary, never a prune, and none when too little is
+/// there to summarise for it to be made without the emergency's cut.
 fn summarising(
     session: &Session,
     config: CompactionConfig,
     reserved: ReservedContext,
-) -> CompactionConfig {
+) -> Option<CompactionConfig> {
+    let summarisable = session.messages[..session.keep_from(config.keep_recent_messages)]
+        .iter()
+        .filter(|m| m.role != MessageRole::System || m.is_compaction_summary())
+        .count();
     let now = f64::from(session.compaction_pressure_tokens(reserved));
-    CompactionConfig {
+    (summarisable >= config.min_messages_to_compact).then(|| CompactionConfig {
         compaction_threshold: (now * SUMMARISED_SHARE / f64::from(config.max_context_tokens.max(1)))
             as f32,
         max_compaction_passes: 1,
+        prune_tool_outputs: false,
         ..config
-    }
+    })
 }
 
 /// Keeps the transcripts of `service`'s conversations in `bosses`' store
@@ -998,8 +1007,32 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_cli_transcript_past_its_share_is_summarised_to_start_afresh_once() {
+    struct Summary;
+
+    #[async_trait]
+    impl workforce_agent::llm::provider::LlmProvider for Summary {
+        async fn create_message(
+            &self,
+            _system_prompt: Option<&str>,
+            _messages: &[workforce_agent::llm::types::LlmMessage],
+            _tools: &[workforce_agent::llm::types::LlmToolDef],
+            _model: Option<&str>,
+            _max_tokens: Option<u32>,
+            _enable_cache: bool,
+        ) -> Result<workforce_agent::llm::types::LlmResponse> {
+            Ok(workforce_agent::llm::types::LlmResponse {
+                content: vec![workforce_agent::llm::types::ContentBlock::Text {
+                    text: "All of it.".into(),
+                }],
+                stop_reason: workforce_agent::llm::types::StopReason::EndTurn,
+                usage: Default::default(),
+                model: "summary".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cli_transcript_past_its_share_is_summarised_to_start_afresh_once() {
         let mut session = Session::new("desk:checkin:boss", "person", "boss");
         let slot = |context_tokens| EngineSlot {
             context_tokens,
@@ -1015,21 +1048,57 @@ mod tests {
             "a 1M window is far off"
         );
 
-        for n in 0..30 {
-            session.add_user_message(&format!("Ticket {n} finished."), None);
-        }
-        let config = CompactionConfig::default();
+        let config = CompactionConfig {
+            enable_memory_flush: false,
+            ..CompactionConfig::default()
+        };
         let reserved = ReservedContext::default();
+        session.add_user_message("Ticket 0 finished.", None);
+        assert!(
+            summarising(&session, config.clone(), reserved).is_none(),
+            "too little to summarise is left as it is"
+        );
+        for n in 1..30 {
+            session.add_user_message(&format!("Ticket {n} finished."), None);
+            session.add_tool_message(
+                "desk.sessions",
+                &json!({}),
+                &json!({ "rows": "a long listing ".repeat(400) }),
+                true,
+                1,
+                None,
+            );
+        }
         assert!(
             !session.needs_compaction(&config, reserved),
             "its own context is small"
         );
-        let summarising = summarising(&session, config, reserved);
-        assert!(session.needs_compaction(&summarising, reserved));
-        assert_eq!(summarising.max_compaction_passes, 1);
-
-        session.compact_with_summary("All of it.", 2, CompactionKind::Summarisation);
+        let summarising = summarising(&session, config, reserved).expect("enough to summarise");
+        assert_eq!(
+            (
+                summarising.max_compaction_passes,
+                summarising.prune_tool_outputs
+            ),
+            (1, false)
+        );
+        let engine = workforce_agent::compaction::CompactionEngine::new(
+            summarising,
+            Arc::new(Summary),
+            None,
+        );
+        assert!(engine
+            .compact_if_needed(&mut session, reserved)
+            .await
+            .unwrap());
         session.restart_from_summary(None, &[claude.id]);
+        assert_eq!(
+            session
+                .newest_summary()
+                .map(|m| m.content.contains("All of it.")),
+            Some(true),
+            "a summary is made, though pruning the tool rows alone would have done"
+        );
+        assert!(session.restarts_transcript(claude.id));
         assert!(
             outgrown(&session, 200_000, 0.6).is_empty(),
             "a transcript its summary starts afresh already isn't summarised again"

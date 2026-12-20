@@ -1091,7 +1091,7 @@ pub(super) async fn an_idle_conversation_compacts_apart_from_the_turns_that_come
 pub(super) async fn turn_ends_in_a_burst_settle_into_one_round(store: Arc<dyn BossStore>) {
     let fleet = Fleet::default();
     let fake = Fake::new(&fleet, true, []);
-    *fake.settle.lock() = Duration::from_millis(400);
+    *fake.settle.lock() = Duration::from_secs(1);
     let r = runner(&store, &fake);
     let c = conversation(store.as_ref()).await;
     for text in ["Ticket 1 finished.", "Ticket 2 finished."] {
@@ -1186,7 +1186,7 @@ pub(super) async fn a_busy_conversation_compacts_between_its_rounds(store: Arc<d
     let second = fake.began.notified();
     fake.gate.notify_waiters();
     second.await;
-    until(|| async { *fake.compactions.lock() == 1 }).await;
+    until(|| async { *fake.compactions.lock() == 1 && r.compacting.lock().is_empty() }).await;
     fake.open();
     task.await.unwrap();
     assert_eq!(fake.inputs().len(), 2);
