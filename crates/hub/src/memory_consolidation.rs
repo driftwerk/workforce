@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use eyre::Result;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +49,25 @@ pub(crate) const MAX_UNITS_PER_PASS: usize = 4;
 
 /// Where each unit's consolidation cursor is kept, under `memory/`.
 const UNIT_CURSORS_FILENAME: &str = "consolidation-units.json";
+
+/// Where each session's scan has read to, under `memory/`.
+const SESSION_MARKS_FILENAME: &str = "consolidation-sessions.json";
+
+/// The log target of each session scan's counts, let through by the default
+/// log filter.
+const SCANS: &str = "workforce_hub::memory_consolidation::scans";
+
+/// How far before its cursor a session scan lists sessions: one saved by
+/// another replica's clock is listed rather than lost.
+const SCAN_OVERLAP: chrono::Duration = chrono::Duration::minutes(10);
+
+/// How long a session's mark is kept after the answer it names: a session
+/// listed again after that is read from the cursor.
+const MARKS_KEPT_FOR: chrono::Duration = chrono::Duration::days(7);
+
+/// How long a turn whose extraction keeps failing is tried again: past it,
+/// it is passed over so the session's later turns, and the cursor, move on.
+const RETRY_FOR: chrono::Duration = chrono::Duration::days(3);
 
 const CONSOLIDATION_PROMPT: &str = "\
 [BACKGROUND TASK — STRICT BUDGET]
@@ -289,27 +308,11 @@ impl UnitCursors {
     }
 
     fn load(workspace: &Path) -> Self {
-        std::fs::read_to_string(Self::path(workspace))
-            .ok()
-            .and_then(|json| {
-                serde_json::from_str(&json)
-                    .inspect_err(
-                        |e| warn!(error = %e, "Unreadable consolidation cursors; starting afresh"),
-                    )
-                    .ok()
-            })
-            .unwrap_or_default()
+        load_kept(&Self::path(workspace))
     }
 
     fn save(&self, workspace: &Path) {
-        let path = Self::path(workspace);
-        let written = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&path, serde_json::to_vec(self).unwrap_or_default()));
-        if let Err(e) = written {
-            warn!(error = %e, path = %path.display(), "Failed to save consolidation cursors");
-        }
+        save_kept(&Self::path(workspace), self);
     }
 
     fn get(&self, unit: Unit) -> Option<UnitCursor> {
@@ -329,6 +332,58 @@ impl UnitCursors {
                 attempted: started,
             },
         );
+    }
+}
+
+/// What is kept as JSON at `path`: the default when there is none, or it
+/// can't be read.
+fn load_kept<T: Default + serde::de::DeserializeOwned>(path: &Path) -> T {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|json| {
+            serde_json::from_str(&json)
+                .inspect_err(|e| warn!(error = %e, path = %path.display(), "Unreadable consolidation state; starting afresh"))
+                .ok()
+        })
+        .unwrap_or_default()
+}
+
+/// Keeps `value` as JSON at `path`.
+fn save_kept<T: Serialize>(path: &Path, value: &T) {
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(path, serde_json::to_vec(value).unwrap_or_default()));
+    if let Err(e) = written {
+        warn!(error = %e, path = %path.display(), "Failed to save consolidation state");
+    }
+}
+
+/// Where each session's scan has read to, by session id, kept per agent
+/// beside the session-scan cursor.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SessionMarks(BTreeMap<String, ReadTo>);
+
+/// The last answer of a session a scan read, and when it was said.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ReadTo {
+    answer: String,
+    at: DateTime<Utc>,
+}
+
+impl SessionMarks {
+    fn path(workspace: &Path) -> std::path::PathBuf {
+        workspace.join("memory").join(SESSION_MARKS_FILENAME)
+    }
+
+    fn load(workspace: &Path) -> Self {
+        load_kept(&Self::path(workspace))
+    }
+
+    /// Keeps the marks of answers said since `MARKS_KEPT_FOR` before `now`.
+    fn save(mut self, workspace: &Path, now: DateTime<Utc>) {
+        self.0.retain(|_, mark| mark.at >= now - MARKS_KEPT_FOR);
+        save_kept(&Self::path(workspace), &self);
     }
 }
 
@@ -620,32 +675,35 @@ pub struct ScanReport {
 struct SessionScanOutcome {
     turns_processed: usize,
     memories_stored: usize,
-    /// `true` if any turn failed extraction or the transcript could not be
-    /// read. Drives FU-1 cursor pinning so failures retry on the next run.
-    failed: bool,
+    /// The last answer read, when any was: the session's next scan reads
+    /// only what came after it.
+    read_to: Option<ReadTo>,
+    /// The turn that failed extraction, or the scan's cursor when the
+    /// transcript could not be read. The cursor is pinned there so the
+    /// session is listed, and that turn read, on the next run (FU-1).
+    retry_from: Option<DateTime<Utc>>,
 }
 
-/// Pick the cursor value for the next run, given each scanned session's
-/// `(updated_at, failed)` pair. Pins to the earliest failed session so it
-/// retries on the next scan; otherwise advances to `now` (FU-1).
-fn pin_cursor_after_scan<I>(sessions: I, now: DateTime<Utc>) -> DateTime<Utc>
+/// Pick the cursor value for the next run, given where each scanned
+/// session asks to be retried from. Pins to the earliest such turn so it
+/// retries on the next scan (FU-1); never past `started`, the moment this
+/// scan began, so a turn written while it ran is read next time.
+fn pin_cursor_after_scan<I>(retries: I, started: DateTime<Utc>) -> DateTime<Utc>
 where
-    I: IntoIterator<Item = (DateTime<Utc>, bool)>,
+    I: IntoIterator<Item = Option<DateTime<Utc>>>,
 {
-    sessions
-        .into_iter()
-        .filter_map(|(updated_at, failed)| failed.then_some(updated_at))
-        .min()
-        .unwrap_or(now)
+    retries.into_iter().flatten().fold(started, DateTime::min)
 }
 
 /// Scan recent session transcripts and extract memorable facts.
 ///
-/// Uses a cursor file to track the last scan timestamp so sessions are
-/// only scanned once. Sessions that receive new messages after scanning
-/// will be re-scanned on the next run. Each session is extracted as its
-/// owner, on their own login, and one whose payer has no login is passed
-/// over rather than retried.
+/// Uses a cursor file to list only the sessions saved since the last scan,
+/// and each session's mark of the last answer read so each turn is read
+/// once: a session that receives new messages after scanning is listed
+/// again on the next run, and only its turns after its mark are extracted,
+/// whenever they are stamped. Each session is extracted as its owner, on
+/// their own login, and one whose payer has no login is passed over rather
+/// than retried.
 pub async fn scan_sessions_and_extract(
     service: &Arc<crate::serve::AgentService>,
     store: Arc<dyn workforce_memory::store::MemoryStore>,
@@ -653,9 +711,13 @@ pub async fn scan_sessions_and_extract(
 ) -> Result<ScanReport> {
     let mem = service.effective_memory();
     let workspace = service.workspace.as_path();
-    let cutoff = read_cursor(workspace).unwrap_or_else(|| {
-        Utc::now() - chrono::Duration::seconds(mem.consolidation_lookback_secs as i64)
-    });
+    let started = Utc::now();
+    let lookback = chrono::Duration::seconds(mem.consolidation_lookback_secs as i64);
+    let cursor = read_cursor(workspace).unwrap_or(started - lookback);
+    let since = cursor - SCAN_OVERLAP;
+    // A session with no mark yet is read back over the whole window, so a
+    // turn saved long after it was stamped is read too.
+    let unmarked_since = since.min(cursor - lookback);
 
     // Push agent + cutoff filtering into the store; the channel-taxonomy
     // gate stays in Rust because it's domain logic outside the store
@@ -664,28 +726,12 @@ pub async fn scan_sessions_and_extract(
     // agents.
     let recent: Vec<_> = service
         .sessions
-        .list_since(service.agent_id.as_str(), cutoff, 2000)?
+        .list_since(service.agent_id.as_str(), since, 2000)?
         .into_iter()
         .filter(consolidatable)
         .collect();
 
-    if recent.is_empty() {
-        debug!("Session scan: no new sessions since last scan");
-        write_cursor(workspace, Utc::now())?;
-        return Ok(ScanReport {
-            sessions_scanned: 0,
-            turns_processed: 0,
-            memories_stored: 0,
-            failed_sessions: 0,
-        });
-    }
-
-    info!(
-        sessions = recent.len(),
-        cutoff = %cutoff,
-        "Session scan: scanning recent sessions"
-    );
-
+    let mut marks = SessionMarks::load(workspace);
     let extraction = Extraction {
         store,
         model,
@@ -694,14 +740,18 @@ pub async fn scan_sessions_and_extract(
     };
     let mut total_turns = 0;
     let mut total_stored = 0;
-    let mut session_outcomes: Vec<(DateTime<Utc>, bool)> = Vec::with_capacity(recent.len());
+    let mut retries: Vec<Option<DateTime<Utc>>> = Vec::with_capacity(recent.len());
 
     for session in &recent {
+        let unread = Unread {
+            read_to: marks.0.get(&session.id).cloned(),
+            since: unmarked_since,
+        };
         let outcome = service
             .in_background(
                 &scan_principal(service, &session.owner),
                 Route::Model(extraction.model.as_deref()),
-                scan_one_session(service, &extraction, session),
+                scan_one_session(service, &extraction, session, unread, cursor),
             )
             .await
             .unwrap_or_else(|| {
@@ -711,14 +761,14 @@ pub async fn scan_sessions_and_extract(
 
         total_turns += outcome.turns_processed;
         total_stored += outcome.memories_stored;
-        session_outcomes.push((session.updated_at, outcome.failed));
+        if let Some(read_to) = outcome.read_to {
+            marks.0.insert(session.id.clone(), read_to);
+        }
+        retries.push(outcome.retry_from);
     }
 
-    let failed_sessions = session_outcomes
-        .iter()
-        .filter(|(_, failed)| *failed)
-        .count();
-    let new_cursor = pin_cursor_after_scan(session_outcomes.iter().copied(), Utc::now());
+    let failed_sessions = retries.iter().flatten().count();
+    let new_cursor = pin_cursor_after_scan(retries, started);
     if failed_sessions > 0 {
         warn!(
             failed_sessions,
@@ -726,7 +776,18 @@ pub async fn scan_sessions_and_extract(
             "Session scan: pinning cursor to earliest failure for retry"
         );
     }
+    marks.save(workspace, started);
     write_cursor(workspace, new_cursor)?;
+    if !recent.is_empty() {
+        info!(
+            target: SCANS,
+            sessions = recent.len(),
+            turns = total_turns,
+            stored = total_stored,
+            failed_sessions,
+            "Session scan finished"
+        );
+    }
 
     Ok(ScanReport {
         sessions_scanned: recent.len(),
@@ -759,30 +820,35 @@ fn scan_principal(service: &crate::serve::AgentService, owner: &str) -> TurnPrin
     )
 }
 
-/// Scan one session's turns, extracting memories as whoever is in scope.
-/// Surface `failed = true` when anything went wrong so the caller can pin
-/// the cursor for a retry (audit FU-1, 2026-05-15).
+/// Scan the turns of one session that `unread` says no scan has read,
+/// extracting memories as whoever is in scope, in order up to the first
+/// that fails. Surface the last answer read, and where to retry from when
+/// anything went wrong so the caller can pin the cursor, back at `cursor`
+/// when nothing of it could be read (audit FU-1, 2026-05-15).
 async fn scan_one_session(
     service: &crate::serve::AgentService,
     extraction: &Extraction,
     session: &workforce_common::session::Session,
+    unread: Unread,
+    cursor: DateTime<Utc>,
 ) -> SessionScanOutcome {
     let transcript = match service.sessions.read_transcript(&session.id) {
         Ok(t) => t,
         Err(e) => {
             warn!(session_id = %session.id, error = %e, "Failed to read transcript");
             return SessionScanOutcome {
-                failed: true,
+                retry_from: Some(cursor),
                 ..SessionScanOutcome::default()
             };
         }
     };
 
     let mut outcome = SessionScanOutcome::default();
-    for pair in extract_turn_pairs(&transcript) {
+    for pair in unread.pairs(&transcript) {
         let turn_tokens =
             estimate_tokens(&pair.user_content) + estimate_tokens(&pair.assistant_content);
         if turn_tokens < extraction.min_turn_tokens {
+            outcome.read_to = Some(pair.read_to());
             continue;
         }
         outcome.turns_processed += 1;
@@ -804,18 +870,58 @@ async fn scan_one_session(
         .await;
 
         match result {
-            Ok(count) => outcome.memories_stored += count,
+            Ok(count) => {
+                outcome.memories_stored += count;
+                outcome.read_to = Some(pair.read_to());
+            }
+            Err(e) if Utc::now() - pair.event_time > RETRY_FOR => {
+                warn!(
+                    session_id = %session.id,
+                    error = %e,
+                    "Passing over a turn whose extraction kept failing"
+                );
+                outcome.read_to = Some(pair.read_to());
+            }
             Err(e) => {
                 warn!(
                     session_id = %session.id,
                     error = %e,
                     "Failed to extract memories from turn"
                 );
-                outcome.failed = true;
+                outcome.retry_from = Some(pair.event_time);
+                break;
             }
         }
     }
     outcome
+}
+
+/// Which of a session's turns no scan has read: those after the answer
+/// `read_to` names, else (that answer gone from the transcript) those said
+/// after it, else (the session never read) those answered at or after
+/// `since`.
+struct Unread {
+    read_to: Option<ReadTo>,
+    since: DateTime<Utc>,
+}
+
+impl Unread {
+    fn pairs(&self, transcript: &[workforce_common::session::TranscriptEntry]) -> Vec<TurnPair> {
+        let mut pairs = extract_turn_pairs(transcript);
+        match &self.read_to {
+            Some(mark) => match pairs.iter().rposition(|p| p.assistant_id == mark.answer) {
+                Some(last) => pairs.split_off(last + 1),
+                None => {
+                    pairs.retain(|p| p.event_time > mark.at);
+                    pairs
+                }
+            },
+            None => {
+                pairs.retain(|p| p.event_time >= self.since);
+                pairs
+            }
+        }
+    }
 }
 
 /// A user→assistant turn pair pulled from a session transcript, carrying the
@@ -829,6 +935,16 @@ struct TurnPair {
     /// memories backfilled from old sessions are dated when the conversation
     /// happened, not when the scanner ran.
     event_time: DateTime<Utc>,
+}
+
+impl TurnPair {
+    /// The mark of this turn's answer having been read.
+    fn read_to(&self) -> ReadTo {
+        ReadTo {
+            answer: self.assistant_id.clone(),
+            at: self.event_time,
+        }
+    }
 }
 
 /// Extract consecutive user→assistant message pairs from a transcript.
@@ -871,12 +987,17 @@ fn write_cursor(workspace: &Path, when: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
-/// Pre-seed the consolidation cursor so the next scheduled scan reprocesses
-/// every session updated on or after `since`. Used by the
-/// `workforce memory backfill` recovery tool when a window of memory
-/// extraction was lost (e.g. the FU-1 / spawn-context regression that
-/// dropped writes for sessions outside the live-extraction path).
+/// Pre-seed the consolidation cursor, and forget every session's mark, so
+/// the next scheduled scan reads every turn answered on or after `since` in
+/// each session updated since then. Used by the `workforce memory backfill`
+/// recovery tool when a window of memory extraction was lost (e.g. the FU-1
+/// / spawn-context regression that dropped writes for sessions outside the
+/// live-extraction path).
 pub fn preseed_consolidation_cursor(workspace: &Path, since: DateTime<Utc>) -> Result<()> {
+    match std::fs::remove_file(SessionMarks::path(workspace)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     write_cursor(workspace, since)
 }
 
@@ -1043,19 +1164,16 @@ mod tests {
     #[test]
     fn pin_cursor_advances_to_now_when_no_failures() {
         let now = Utc::now();
-        let t1 = now - chrono::Duration::hours(2);
-        let t2 = now - chrono::Duration::hours(1);
-        let result = pin_cursor_after_scan([(t1, false), (t2, false)], now);
+        let result = pin_cursor_after_scan([None, None], now);
         assert_eq!(result, now);
     }
 
     #[test]
     fn pin_cursor_pins_to_earliest_failure() {
         let now = Utc::now();
-        let early = now - chrono::Duration::hours(3);
         let mid = now - chrono::Duration::hours(2);
         let late = now - chrono::Duration::hours(1);
-        let result = pin_cursor_after_scan([(early, false), (mid, true), (late, true)], now);
+        let result = pin_cursor_after_scan([None, Some(mid), Some(late)], now);
         assert_eq!(result, mid);
     }
 
@@ -1063,9 +1181,118 @@ mod tests {
     fn pin_cursor_pins_to_earliest_when_first_fails() {
         let now = Utc::now();
         let early = now - chrono::Duration::hours(3);
-        let late = now - chrono::Duration::hours(1);
-        let result = pin_cursor_after_scan([(early, true), (late, false)], now);
+        let result = pin_cursor_after_scan([Some(early), None], now);
         assert_eq!(result, early);
+    }
+
+    #[test]
+    fn pin_cursor_never_passes_the_scans_start() {
+        let started = Utc::now();
+        let during = started + chrono::Duration::seconds(30);
+        assert_eq!(
+            pin_cursor_after_scan([Some(during), None], started),
+            started
+        );
+    }
+
+    /// A transcript said around `since`: a turn answered before it, one
+    /// asked before and answered after it, and one answered later still.
+    fn said_around(since: DateTime<Utc>) -> Vec<TranscriptEntry> {
+        let at = |role, content, minutes| TranscriptEntry {
+            timestamp: since + chrono::Duration::minutes(minutes),
+            ..entry(role, content)
+        };
+        vec![
+            at(MessageRole::User, "old", -3),
+            at(MessageRole::Assistant, "old reply", -2),
+            at(MessageRole::User, "asked before", -2),
+            at(MessageRole::Assistant, "answered after", 1),
+            at(MessageRole::User, "late", -30),
+            at(MessageRole::Assistant, "stamped early, written last", -20),
+        ]
+    }
+
+    fn asked(unread: &Unread, transcript: &[TranscriptEntry]) -> Vec<String> {
+        unread
+            .pairs(transcript)
+            .into_iter()
+            .map(|p| p.user_content)
+            .collect()
+    }
+
+    #[test]
+    fn a_session_never_read_is_read_from_since() {
+        let since = Utc::now();
+        let unread = Unread {
+            read_to: None,
+            since,
+        };
+        assert_eq!(asked(&unread, &said_around(since)), ["asked before"]);
+    }
+
+    #[test]
+    fn a_marked_session_is_read_after_its_mark_whenever_what_follows_is_stamped() {
+        let since = Utc::now();
+        let transcript = said_around(since);
+        let read_to = |i: usize| ReadTo {
+            answer: transcript[i].id.clone(),
+            at: transcript[i].timestamp,
+        };
+        let after_old = Unread {
+            read_to: Some(read_to(1)),
+            since,
+        };
+        assert_eq!(asked(&after_old, &transcript), ["asked before", "late"]);
+        let after_all = Unread {
+            read_to: Some(read_to(5)),
+            since,
+        };
+        assert!(asked(&after_all, &transcript).is_empty());
+    }
+
+    #[test]
+    fn a_mark_gone_from_the_transcript_reads_what_was_said_after_it() {
+        let since = Utc::now();
+        let unread = Unread {
+            read_to: Some(ReadTo {
+                answer: "compacted away".into(),
+                at: since - chrono::Duration::minutes(2),
+            }),
+            since,
+        };
+        assert_eq!(asked(&unread, &said_around(since)), ["asked before"]);
+    }
+
+    #[test]
+    fn marks_of_answers_older_than_a_week_are_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let mark = |days| ReadTo {
+            answer: format!("{days} days ago"),
+            at: now - chrono::Duration::days(days),
+        };
+        SessionMarks(BTreeMap::from([
+            ("recent".to_string(), mark(6)),
+            ("stale".to_string(), mark(8)),
+        ]))
+        .save(dir.path(), now);
+        let kept = SessionMarks::load(dir.path());
+        assert_eq!(kept.0.keys().collect::<Vec<_>>(), ["recent"]);
+    }
+
+    #[test]
+    fn a_backfill_forgets_every_sessions_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let read_to = ReadTo {
+            answer: "a".into(),
+            at: now,
+        };
+        SessionMarks(BTreeMap::from([("s".to_string(), read_to)])).save(dir.path(), now);
+        let since = now - chrono::Duration::days(3);
+        preseed_consolidation_cursor(dir.path(), since).unwrap();
+        assert!(SessionMarks::load(dir.path()).0.is_empty());
+        assert_eq!(read_cursor(dir.path()), Some(since));
     }
 
     #[test]
@@ -1081,8 +1308,8 @@ mod tests {
         let a = now - chrono::Duration::hours(1);
         let b = now - chrono::Duration::hours(2);
         let c = now - chrono::Duration::hours(3);
-        let abc = pin_cursor_after_scan([(a, true), (b, true), (c, true)], now);
-        let cba = pin_cursor_after_scan([(c, true), (b, true), (a, true)], now);
+        let abc = pin_cursor_after_scan([Some(a), Some(b), Some(c)], now);
+        let cba = pin_cursor_after_scan([Some(c), Some(b), Some(a)], now);
         assert_eq!(abc, c);
         assert_eq!(cba, c);
     }

@@ -596,8 +596,8 @@ impl CrewHub {
             Ok(Seen { value: None, .. }) => note(&format!("No PR from this branch on {origin}.")),
             Err(Unseen::NotConnected) => note(super::github::NOT_CONNECTED),
             Err(Unseen::Held(_)) => note("GitHub is rate-limiting Desk, so its PR isn't read now."),
-            Err(Unseen::Failed(e)) => {
-                tracing::info!(%origin, error = %e, "a session's pull request couldn't be read");
+            Err(e @ (Unseen::NotFound | Unseen::Failed(_))) => {
+                tracing::info!(%origin, error = ?e, "a session's pull request couldn't be read");
                 note(PULL_UNREAD)
             }
         }

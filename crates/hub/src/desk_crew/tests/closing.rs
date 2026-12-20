@@ -1354,6 +1354,36 @@ async fn a_session_judged_done_closes_after_a_restart_and_never_one_the_person_t
     .await;
 }
 
+/// A pull request a session's account names that GitHub has nothing of
+/// for the person (a number named in another repository than its
+/// folder's) keeps its finished session open, as one that couldn't be read
+/// does: Desk can't tell how the real one stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_request_github_has_nothing_of_keeps_a_finished_session_open() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", ACT, &[]).await;
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        let web = base.join("web");
+        repo(&web, "git@github.com:acme/web.git");
+        let elsewhere =
+            finished(&d, &crew, &base, &web, "fix-elsewhere", &boss, How::Started).await;
+        super::plan_watch::names_pr(&d, elsewhere.id, 21).await;
+        crew.pull_missing("acme/web", 21);
+
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let v = d.view(elsewhere.id).unwrap();
+        eventually("why it stays said", async || {
+            crew.kept_said(v.id, "GitHub couldn't say how its PR #21 stands")
+                .then_some(())
+        })
+        .await;
+        assert_ne!(state(&d, elsewhere.id), SessionState::Closed);
+    })
+    .await;
+}
+
 /// A session the boss started whose ticket a newer session carries now is
 /// finished (DW-860), its pull request still open with it: the sweep closes
 /// it. One whose ticket is still its own stays.
