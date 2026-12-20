@@ -40,8 +40,9 @@ impl Transcript {
     /// The transcript `conversation` continues on `cli` with `model`: none
     /// for a one-shot turn; else the kept one unless it is due for rotation
     /// (a boss's own conversation also on its size; a boss's one
-    /// conversation never) or the workspace it describes is gone, when a
-    /// fresh one starts.
+    /// conversation once the session's newest summary is the one it starts
+    /// afresh from) or the workspace it describes is gone, when a fresh one
+    /// starts.
     pub(super) fn of(
         conversation: Option<&Conversation<'_>>,
         cli: CliKind,
@@ -58,7 +59,10 @@ impl Transcript {
         };
         let boss = conversation.session.is_boss_conversation();
         let due = |kept: &EngineSlot| match is_crew_channel(&conversation.session.channel) {
-            _ if boss => None,
+            _ if boss => conversation
+                .session
+                .restarts_transcript(kept.id)
+                .then_some(crate::cli_session::RotationReason::Size),
             true => rotation.crew_rotation(
                 kept.turns,
                 kept.last_reply_at,
@@ -435,6 +439,55 @@ mod tests {
         session.add_user_message("asked meanwhile", None);
         session.add_user_message("now", None);
         (session, slot)
+    }
+
+    #[test]
+    fn a_boss_conversation_starts_its_transcript_afresh_only_from_the_summary_made_for_it() {
+        let mut session = Session::new(CREW, "person", "boss");
+        session.metadata_object_mut().insert(
+            workforce_common::session::BOSS_KEY.into(),
+            serde_json::json!({}),
+        );
+        let slot = EngineSlot {
+            turns: 40,
+            context_tokens: 150_000,
+            ..EngineSlot::fresh()
+        };
+        session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &slot);
+        session.add_user_message("old question", None);
+        session.add_assistant_message("old answer", 5);
+        let of = |session: &Session| {
+            let conversation = Conversation {
+                session,
+                replay: None,
+                continuity: Continuity::Session,
+            };
+            Transcript::of(
+                Some(&conversation),
+                CliKind::ClaudeCode,
+                "claude-sonnet-5",
+                &RotationPolicy::default(),
+                false,
+            )
+        };
+        assert!(of(&session).resume, "never rolled over on its own");
+        session.compact_with_summary("Before.", 0, CompactionKind::Summarisation);
+        assert!(of(&session).resume, "a summary made for itself alone");
+        let before = session.newest_summary().map(|m| m.id.clone());
+        session.restart_from_summary(before.as_deref(), &[slot.id]);
+        assert!(
+            of(&session).resume,
+            "only a summary newer than the one there is marked"
+        );
+        session.add_user_message("more", None);
+        session.compact_with_summary("All of it.", 0, CompactionKind::Summarisation);
+        session.restart_from_summary(before.as_deref(), &[slot.id]);
+        let fresh = of(&session);
+        assert!(!fresh.resume, "started afresh from the summary made for it");
+        assert_ne!(fresh.slot.map(|s| s.id), Some(slot.id));
+        assert!(catch_up(&session, None, None)
+            .unwrap()
+            .contains("All of it."));
     }
 
     #[test]

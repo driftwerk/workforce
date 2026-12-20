@@ -3127,6 +3127,22 @@ impl Compactor {
         model: Option<String>,
         reserved: workforce_common::session::ReservedContext,
     ) {
+        self.compact_restarting(session_id, config, model, reserved, &[])
+            .await;
+    }
+
+    /// [`Self::compact`], the CLI transcripts `restarting` started afresh
+    /// from the summary it makes ([`Session::restart_from_summary`]).
+    ///
+    /// [`Session::restart_from_summary`]: workforce_common::session::Session::restart_from_summary
+    pub(crate) async fn compact_restarting(
+        &self,
+        session_id: &str,
+        config: workforce_common::session::CompactionConfig,
+        model: Option<String>,
+        reserved: workforce_common::session::ReservedContext,
+        restarting: &[uuid::Uuid],
+    ) {
         let read = match self.sessions.get(session_id) {
             Ok(Some(s)) => s,
             Ok(None) => {
@@ -3154,7 +3170,12 @@ impl Compactor {
         .with_cost_tracker(Arc::clone(&self.cost_tracker), self.agent_id.to_string())
         .holding_flushes();
         let mut compacted = read.clone();
-        match engine.compact_if_needed(&mut compacted, reserved).await {
+        let compacting = engine.compact_if_needed(&mut compacted, reserved).await;
+        if matches!(compacting, Ok(true)) && !restarting.is_empty() {
+            compacted
+                .restart_from_summary(read.newest_summary().map(|m| m.id.as_str()), restarting);
+        }
+        match compacting {
             Ok(true) => match self.saved(&read, &compacted) {
                 Ok(Some(kept)) => {
                     engine.write_held_flushes(&kept).await;

@@ -7,7 +7,9 @@ use super::*;
 use crate::boss::bus::LocalBus;
 use crate::boss::limit::tests::{read, Install};
 use crate::boss::limit::Limits;
-use crate::boss::store::{Holder, ItemState, MemoryBossStore, NewNotice, NoticeKind, WorkItem};
+use crate::boss::store::{
+    ChannelState, Holder, ItemState, MemoryBossStore, NewNotice, NoticeKind, WorkItem,
+};
 use crate::boss::{BossKey, BossStore};
 use workforce_common::work_use::WorkClass;
 
@@ -77,6 +79,8 @@ struct Fake {
     compaction_gate: Notify,
     /// Its idle compactions start its context over, as the hub's own do.
     idle_compacts: Mutex<bool>,
+    /// How long its sessions' turn ends settle.
+    settle: Mutex<Duration>,
 }
 
 impl Fake {
@@ -104,6 +108,7 @@ impl Fake {
             compacting: Mutex::new(false),
             compaction_gate: Notify::new(),
             idle_compacts: Mutex::new(false),
+            settle: Mutex::new(Duration::ZERO),
         })
     }
 
@@ -252,6 +257,10 @@ impl Hands for Fake {
         if *self.idle_compacts.lock() {
             self.context.lock()["summary"] = json!(*self.compactions.lock());
         }
+    }
+
+    fn settle(&self, _: &Conversation) -> Duration {
+        *self.settle.lock()
     }
 
     fn updates(&self, _: &Conversation) -> Option<(Cadence, Tz)> {
@@ -1079,6 +1088,178 @@ pub(super) async fn an_idle_conversation_compacts_apart_from_the_turns_that_come
     assert!(!fleet.lock().contains(&c.id), "no turn's claim held");
 }
 
+pub(super) async fn turn_ends_in_a_burst_settle_into_one_round(store: Arc<dyn BossStore>) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    *fake.settle.lock() = Duration::from_secs(1);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    for text in ["Ticket 1 finished.", "Ticket 2 finished."] {
+        notice(store.as_ref(), &c, text).await;
+        r.woken(c.id).await.unwrap();
+    }
+    assert!(fake.inputs().is_empty(), "no round while they settle");
+    notice(store.as_ref(), &c, "Ticket 3 finished.").await;
+    r.woken(c.id).await.unwrap();
+    until(|| async { !fake.inputs().is_empty() }).await;
+    let inputs = fake.inputs();
+    assert_eq!(inputs.len(), 1, "the burst is one round: {inputs:?}");
+    for n in 1..=3 {
+        assert!(
+            inputs[0].contains(&format!("Ticket {n} finished.")),
+            "{inputs:?}"
+        );
+    }
+    assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+    until(|| async { r.settling.lock().is_empty() }).await;
+}
+
+pub(super) async fn what_needs_the_boss_or_the_person_never_waits_to_settle(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    *fake.settle.lock() = Duration::from_secs(600);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    r.woken(c.id).await.unwrap();
+    assert!(fake.inputs().is_empty(), "a turn end alone settles");
+    person(store.as_ref(), &c, "dm:m1", "How is it going?").await;
+    r.woken(c.id).await.unwrap();
+    let inputs = fake.inputs();
+    assert_eq!(inputs.len(), 1, "the person's words start a round at once");
+    assert!(
+        inputs[0].contains("How is it going?") && inputs[0].contains("Ticket 1 finished."),
+        "what settled goes with them: {inputs:?}"
+    );
+
+    let asked = store
+        .record(&NewNotice {
+            conversation: c.id,
+            kind: NoticeKind::Asked,
+            source: "desk".into(),
+            about: None,
+            dedupe: "asked:1".into(),
+            text: "Session 1 asks which branch to use.".into(),
+            at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    assert!(asked.is_some());
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.inputs().len(), 2, "a session's question never waits");
+}
+
+pub(super) async fn a_turn_running_takes_what_settles_at_once(store: Arc<dyn BossStore>) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    *fake.settle.lock() = Duration::from_secs(600);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    person(store.as_ref(), &c, "dm:m1", "Ship it.").await;
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    r.woken(c.id).await.unwrap();
+    assert_eq!(
+        fake.followed.lock().len(),
+        1,
+        "a follow-up goes into the running turn without settling"
+    );
+    fake.open();
+    task.await.unwrap();
+    assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+}
+
+pub(super) async fn a_busy_conversation_compacts_between_its_rounds(store: Arc<dyn BossStore>) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, false, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
+    notice(store.as_ref(), &c, "Ticket 2 finished.").await;
+    r.woken(c.id).await.unwrap();
+    assert_eq!(*fake.compactions.lock(), 0);
+    let second = fake.began.notified();
+    fake.gate.notify_waiters();
+    second.await;
+    until(|| async { *fake.compactions.lock() == 1 && r.compacting.lock().is_empty() }).await;
+    fake.open();
+    task.await.unwrap();
+    assert_eq!(fake.inputs().len(), 2);
+    until(|| async { *fake.compactions.lock() == 2 && r.compacting.lock().is_empty() }).await;
+}
+
+pub(super) async fn the_channels_are_given_again_only_once_they_change(store: Arc<dyn BossStore>) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    let thread = store
+        .ensure_child(Uuid::new_v4(), &c, None, "thread-1")
+        .await
+        .unwrap();
+    for n in 1..=2 {
+        notice(store.as_ref(), &c, &format!("Ticket {n} finished.")).await;
+        r.woken(c.id).await.unwrap();
+    }
+    notice(store.as_ref(), &thread, "For the thread.").await;
+    notice(store.as_ref(), &c, "Ticket 3 finished.").await;
+    r.woken(c.id).await.unwrap();
+    let elsewhere = Fake::new(&fleet, true, []);
+    runner(&store, &elsewhere).woken(thread.id).await.unwrap();
+    assert!(store.pending(thread.id, 10).await.unwrap().is_empty());
+    store
+        .set_channel_state(thread.id, ChannelState::Archived)
+        .await
+        .unwrap();
+    notice(store.as_ref(), &c, "Ticket 4 finished.").await;
+    r.woken(c.id).await.unwrap();
+    let given: Vec<(bool, bool)> = fake
+        .inputs()
+        .iter()
+        .map(|i| {
+            (
+                i.contains("[Your channels, each"),
+                i.contains(CHANNELS_GONE),
+            )
+        })
+        .collect();
+    assert_eq!(
+        given,
+        [(true, false), (false, false), (true, false), (false, true)],
+        "first, not again unchanged, again once it changed, and said gone"
+    );
+}
+
+pub(super) async fn a_context_started_over_is_given_the_channels_whole(store: Arc<dyn BossStore>) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, [Turn::Kept, Turn::Compacted]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    store
+        .ensure_child(Uuid::new_v4(), &c, None, "thread-1")
+        .await
+        .unwrap();
+    for n in 1..=4 {
+        notice(store.as_ref(), &c, &format!("Ticket {n} finished.")).await;
+        r.woken(c.id).await.unwrap();
+    }
+    let given: Vec<bool> = fake
+        .inputs()
+        .iter()
+        .map(|i| i.contains("[Your channels, each"))
+        .collect();
+    assert_eq!(
+        given,
+        [true, false, true, false],
+        "given again once the context it was given in started over"
+    );
+}
+
 /// A turn that replied to every word of the person's it heard is given
 /// no more, and nothing is said for it.
 pub(super) async fn a_turn_that_replied_to_the_person_is_given_no_more(store: Arc<dyn BossStore>) {
@@ -1209,6 +1390,12 @@ contract!(
     an_answer_the_person_stopped_or_the_hub_cut_says_nothing_more,
     what_answers_words_written_in_a_thread_goes_to_that_thread,
     an_idle_conversation_compacts_apart_from_the_turns_that_come_meanwhile,
+    turn_ends_in_a_burst_settle_into_one_round,
+    what_needs_the_boss_or_the_person_never_waits_to_settle,
+    a_turn_running_takes_what_settles_at_once,
+    a_busy_conversation_compacts_between_its_rounds,
+    the_channels_are_given_again_only_once_they_change,
+    a_context_started_over_is_given_the_channels_whole,
     notices_are_given_oldest_first_and_done_once_kept,
     what_arrives_mid_run_goes_into_the_running_turn,
     a_codex_boss_is_given_what_came_mid_run_once_its_run_ends,
@@ -1228,3 +1415,69 @@ contract!(
     an_ask_that_spans_turns_is_finished_without_the_person_repeating_it,
     an_ask_the_boss_keeps_leaving_is_said_to_the_person_once,
 );
+
+#[test]
+fn only_turn_ends_and_stops_settle() {
+    let of = |kind, dedupe: &str| NewNotice {
+        conversation: Uuid::nil(),
+        kind,
+        source: "desk".into(),
+        about: None,
+        dedupe: dedupe.into(),
+        text: String::new(),
+        at: Utc::now(),
+    };
+    let settles = |kind, dedupe| crate::boss::notices::settles(&of(kind, dedupe));
+    assert!(settles(NoticeKind::TurnEnd, "turn_end:s:1"));
+    assert!(settles(NoticeKind::Failed, "stopped:s:1"));
+    assert!(!settles(NoticeKind::Failed, "failed:s:1"));
+    assert!(!settles(NoticeKind::Failed, "stoppedx:s:1"));
+    for kind in [
+        NoticeKind::Person,
+        NoticeKind::Asked,
+        NoticeKind::Request,
+        NoticeKind::Limit,
+        NoticeKind::Handed,
+        NoticeKind::Quiet,
+    ] {
+        assert!(!settles(kind, "x:1"), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_block_is_given_again_only_once_it_changed() {
+    let block = |now: Option<Option<&str>>| Regiven {
+        key: "channels",
+        now: now.map(|n| n.map(str::to_string)),
+        gone: CHANNELS_GONE,
+    };
+    let (said, given) = regive([block(Some(Some("A")))], &BTreeMap::new());
+    assert_eq!(said, ["A"]);
+    let (said, same) = regive([block(Some(Some("A")))], &given);
+    assert!(said.is_empty(), "unchanged: {said:?}");
+    assert_eq!(same, given);
+    let (said, unread) = regive([block(None)], &given);
+    assert!(
+        said.is_empty() && unread == given,
+        "unread is left as it was"
+    );
+    let (said, changed) = regive([block(Some(Some("B")))], &given);
+    assert_eq!(said, ["B"]);
+    let (said, gone) = regive([block(Some(None))], &changed);
+    assert_eq!(said, [CHANNELS_GONE]);
+    assert!(gone.is_empty());
+    let (said, _) = regive([block(Some(None))], &gone);
+    assert!(said.is_empty(), "none, never given, is said nothing of");
+}
+
+#[test]
+fn a_context_kept_before_blocks_were_owes_them_all() {
+    let mark = json!({ "claude": null, "codex": null, "summary": null });
+    assert!(Held::of(Some(mark.clone())).context.is_none());
+    let kept = Held::of(Some(Held::kept(
+        &mark,
+        BTreeMap::from([("channels".into(), "d".into())]),
+    )));
+    assert_eq!(kept.context, Some(mark));
+    assert_eq!(kept.given.get("channels").map(String::as_str), Some("d"));
+}
