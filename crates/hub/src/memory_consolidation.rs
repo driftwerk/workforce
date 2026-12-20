@@ -57,14 +57,17 @@ const SESSION_MARKS_FILENAME: &str = "consolidation-sessions.json";
 /// log filter.
 const SCANS: &str = "workforce_hub::memory_consolidation::scans";
 
-/// How far before its cursor a session scan lists sessions, and reads the
-/// turns of one it holds no mark for: a turn stamped by another replica's
-/// clock is read rather than lost.
+/// How far before its cursor a session scan lists sessions: one saved by
+/// another replica's clock is listed rather than lost.
 const SCAN_OVERLAP: chrono::Duration = chrono::Duration::minutes(10);
 
 /// How long a session's mark is kept after the answer it names: a session
 /// listed again after that is read from the cursor.
 const MARKS_KEPT_FOR: chrono::Duration = chrono::Duration::days(7);
+
+/// How long a turn whose extraction keeps failing is tried again: past it,
+/// it is passed over so the session's later turns, and the cursor, move on.
+const RETRY_FOR: chrono::Duration = chrono::Duration::days(3);
 
 const CONSOLIDATION_PROMPT: &str = "\
 [BACKGROUND TASK — STRICT BUDGET]
@@ -709,10 +712,12 @@ pub async fn scan_sessions_and_extract(
     let mem = service.effective_memory();
     let workspace = service.workspace.as_path();
     let started = Utc::now();
-    let cursor = read_cursor(workspace).unwrap_or_else(|| {
-        started - chrono::Duration::seconds(mem.consolidation_lookback_secs as i64)
-    });
+    let lookback = chrono::Duration::seconds(mem.consolidation_lookback_secs as i64);
+    let cursor = read_cursor(workspace).unwrap_or(started - lookback);
     let since = cursor - SCAN_OVERLAP;
+    // A session with no mark yet is read back over the whole window, so a
+    // turn saved long after it was stamped is read too.
+    let unmarked_since = since.min(cursor - lookback);
 
     // Push agent + cutoff filtering into the store; the channel-taxonomy
     // gate stays in Rust because it's domain logic outside the store
@@ -740,7 +745,7 @@ pub async fn scan_sessions_and_extract(
     for session in &recent {
         let unread = Unread {
             read_to: marks.0.get(&session.id).cloned(),
-            since,
+            since: unmarked_since,
         };
         let outcome = service
             .in_background(
@@ -867,6 +872,14 @@ async fn scan_one_session(
         match result {
             Ok(count) => {
                 outcome.memories_stored += count;
+                outcome.read_to = Some(pair.read_to());
+            }
+            Err(e) if Utc::now() - pair.event_time > RETRY_FOR => {
+                warn!(
+                    session_id = %session.id,
+                    error = %e,
+                    "Passing over a turn whose extraction kept failing"
+                );
                 outcome.read_to = Some(pair.read_to());
             }
             Err(e) => {

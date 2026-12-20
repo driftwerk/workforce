@@ -4765,12 +4765,50 @@ async fn passive_scan_reads_a_turn_written_after_the_last_scan_however_early_it_
     let first = passive_scan(&service).await;
     turn_at(&service, session, Utc::now() - chrono::Duration::hours(1));
     let after_a_late_turn = passive_scan(&service).await;
+    turn_at(
+        &service,
+        session_of(&service, PRINCIPAL),
+        Utc::now() - chrono::Duration::hours(1),
+    );
+    let after_a_new_session = passive_scan(&service).await;
 
     assert_eq!(
-        [first.turns_processed, after_a_late_turn.turns_processed],
-        [1, 1],
-        "a turn stamped before the last scan but written since is read once"
+        [
+            first.turns_processed,
+            after_a_late_turn.turns_processed,
+            after_a_new_session.turns_processed
+        ],
+        [1, 1, 1],
+        "a turn stamped before the last scan but written since is read once, in a session read before or a new one"
     );
+}
+
+#[tokio::test]
+async fn passive_scan_passes_over_a_turn_that_kept_failing_for_days() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = wiremock::MockServer::start().await;
+    let service = owned_chatgpt_service(
+        tmp.path(),
+        &server,
+        Some((PRINCIPAL, workforce_common::settings::OwnerType::User)),
+        None,
+    )
+    .await;
+    store_global_chatgpt_login(&service, PRINCIPAL);
+    let days_ago = |days| Utc::now() - chrono::Duration::days(days);
+    crate::memory_consolidation::preseed_consolidation_cursor(&service.workspace, days_ago(5))
+        .unwrap();
+    turn_at(&service, session_of(&service, PRINCIPAL), days_ago(4));
+
+    let failing = passive_scan(&service).await;
+    let after = passive_scan(&service).await;
+
+    assert_eq!(
+        (failing.turns_processed, failing.failed_sessions),
+        (1, 0),
+        "tried once more, then passed over without pinning the cursor"
+    );
+    assert_eq!(after.turns_processed, 0);
 }
 
 #[tokio::test]
