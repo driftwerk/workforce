@@ -114,14 +114,21 @@ impl Work {
 
     /// An agent's model calls for Desk made off any conversation for
     /// `owner` (the Floor's lines, sessions' accounts and notes, updates,
-    /// decisions, readings): counted apart from its own turns, which its
-    /// runaway is judged by.
-    pub fn desk_calls(agent_id: &str, owner: &str, name: &str) -> Self {
-        Self::new(
-            format!("desk:{agent_id}:{owner}"),
-            &format!("{name}'s calls for Desk"),
-            agent_id,
-        )
+    /// decisions, readings), or for the install when no person pays:
+    /// counted apart from its own turns, which its runaway is judged by.
+    pub fn desk_calls(agent_id: &str, owner: Option<&str>, name: &str) -> Self {
+        match owner {
+            Some(owner) => Self::new(
+                format!("desk:{agent_id}:{owner}"),
+                &format!("{name}'s calls for Desk"),
+                agent_id,
+            ),
+            None => Self::new(
+                format!("desk:{agent_id}:install"),
+                &format!("{name}'s calls for Desk on the install's plan"),
+                agent_id,
+            ),
+        }
     }
 
     pub fn heartbeat(agent_id: &str, name: &str) -> Self {

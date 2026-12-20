@@ -2809,10 +2809,13 @@ mod tests {
     #[tokio::test]
     async fn a_desk_call_is_counted_toward_its_agents_calls_for_desk_tokens_and_plan_share() {
         use wiremock::matchers::{header, method, path};
+        // A person of this test's own: the hub's store is shared by every
+        // test in the process, and other tests count Alice's calls.
+        let person = uuid::Uuid::new_v4().to_string();
         let tmp = tempfile::tempdir().unwrap();
         let server = wiremock::MockServer::start().await;
-        let service = chatgpt_agent(tmp.path(), &server, Some(ALICE)).await;
-        let alice = crate::serve::testing::store_chatgpt_login(&service, ALICE);
+        let service = chatgpt_agent(tmp.path(), &server, Some(&person)).await;
+        let alice = crate::serve::testing::store_chatgpt_login(&service, &person);
         let reading = |used: &str| {
             crate::subscription::test_support::recorded(crate::subscription::test_support::TEXT)
                 .insert_header("x-codex-primary-used-percent", used)
@@ -2834,7 +2837,7 @@ mod tests {
                 Vec::new,
                 |_, _| false,
                 true,
-                Some(ALICE),
+                Some(&person),
                 "system",
                 "user",
                 Call::GIST,
@@ -2842,8 +2845,8 @@ mod tests {
             .await;
             assert!(answer.is_ok(), "{answer:?}");
         }
-        let work = crate::desk_calls::work(&service, &principal_for(&service, Some(ALICE)));
-        assert_eq!(work.key, format!("desk:allan:{ALICE}"));
+        let work = crate::desk_calls::work(&service, &principal_for(&service, Some(&person)));
+        assert_eq!(work.key, format!("desk:allan:{person}"));
         assert_eq!(
             work.kind(),
             workforce_common::work_use::WorkKind::Other,
