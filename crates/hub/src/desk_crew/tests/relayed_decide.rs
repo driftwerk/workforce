@@ -11,7 +11,7 @@ use workforce_desk::decision::Need;
 use workforce_desk::grant::BossRef;
 
 use super::super::relay::{RelayAnswer, RelayCall};
-use super::super::relayed_decide::{Call, DECIDED, FRESH, TAKE};
+use super::super::relayed_decide::{Call, DECIDED, FRESH, HOLD, TAKE};
 use super::super::served::{ServedCall, ServedStatus};
 
 const SARAH: &str = "home/sarah";
@@ -1358,6 +1358,141 @@ async fn a_question_of_a_session_the_homes_boss_runs_on_a_machine_is_answered_by
                 .all(|n| n["id"] != note["id"]),
             "taken"
         );
+    })
+    .await;
+}
+
+/// A take that finds nothing for its home is held on devbox and hands what
+/// comes the moment it comes; one that doesn't ask to be, as an older
+/// home's, is answered at once, as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_take_hands_what_comes_at_once_and_an_unheld_one_is_answered_at_once() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_any, crew, d, _llm) = overseeing(
+            dir.path(),
+            pool,
+            "ok",
+            "[oversight]\nenabled = false\n",
+            &[],
+        )
+        .await;
+        d.boss_bounds_with(workforce_desk::charge::Bounds {
+            home: dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        let acme_api = dir.path().join("acme-api");
+        std::fs::create_dir_all(&acme_api).unwrap();
+        let anchor = new_session(&d, dir.path(), "acme-web").await;
+        let item = workforce_desk::session_item(anchor.id);
+        d.change_layout(|l| l.create("acme", "Acme", std::slice::from_ref(&item), None))
+            .await
+            .unwrap();
+        let (code, out) = native(
+            &d,
+            "PUT",
+            "/api/desk/grants/acme",
+            grant(1, "full", &acme_api),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{out}");
+        let r = crew
+            .serve_crew(
+                ServedCall {
+                    tool: "crew.start_session".into(),
+                    input: json!({"folder": acme_api.to_string_lossy(), "goal": "Ship the fix",
+                                  "engine": "claude", "reason": "Next up."}),
+                    boss: BossRef::Local {
+                        agent: "sarah".into(),
+                    },
+                    link_id: Some("home-relay".into()),
+                    call_id: Some(uuid::Uuid::new_v4().to_string()),
+                    ceiling: None,
+                    outside: None,
+                },
+                "acme",
+            )
+            .await;
+        assert_eq!(r.status, ServedStatus::Ok, "{:?}", r.body);
+        let started = eventually("Sarah's session", async || {
+            d.charges()
+                .into_iter()
+                .find(|c| c.boss == SARAH)
+                .map(|c| c.session)
+        })
+        .await;
+        let url = hook_url(dir.path(), started).await;
+        let app = super::super::relay::routes(Arc::clone(&crew.state), Arc::clone(&crew));
+        let token = crew.state.auth_token.clone();
+        let take = |hold: Option<Duration>| {
+            let (app, token) = (app.clone(), token.clone());
+            async move {
+                let mut input = counted(json!({"inForce": true,
+                                               "sentAt": chrono::Utc::now().timestamp_millis()}));
+                if let Some(hold) = hold {
+                    input["holdMs"] = json!(hold.as_millis() as u64);
+                }
+                let began = std::time::Instant::now();
+                let out = post(&app, &token, relayed(TAKE, input, "local:sarah", "full")).await;
+                (out, began.elapsed())
+            }
+        };
+
+        // An older home's take: answered at once, and said nothing of holds.
+        let (out, took) = take(None).await;
+        assert_eq!(out["body"]["full"], true, "{out}");
+        assert!(out["body"].get("held").is_none(), "{out}");
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        // Nothing waits: held until its time, still at Act fully, and said
+        // held so the home takes again at once.
+        let (out, took) = take(Some(HOLD)).await;
+        assert_eq!(out["body"]["held"], true, "{out}");
+        assert_eq!(out["body"]["full"], true, "{out}");
+        assert_eq!(out["body"]["decisions"], json!([]), "{out}");
+        assert!(
+            took >= HOLD - Duration::from_millis(600) && took < FRESH,
+            "{took:?}"
+        );
+        assert!(crew.home_holds_full(SARAH, "acme"));
+        // A question comes while a take is held: handed as it comes, long
+        // before the take's time is up.
+        let held = tokio::spawn(take(Some(HOLD)));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        hook(
+            &url,
+            json!({"hook_event_name": "Stop",
+                   "last_assistant_message": "Built it. Ship it?"}),
+        )
+        .await;
+        let (out, took) = held.await.unwrap();
+        let handed = out["body"]["decisions"].as_array().cloned().unwrap_or_default();
+        assert_eq!(handed.len(), 1, "{out}");
+        assert_eq!(handed[0]["kind"], "question", "{out}");
+        assert!(took < HOLD - Duration::from_millis(500), "{took:?}");
+        // Asked to hold for less than a take's second: answered at once.
+        let (out, took) = take(Some(Duration::from_millis(500))).await;
+        assert_eq!(out["body"]["held"], false, "{out}");
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        // A home whose Act fully lapses is told at once, a take held or not:
+        // the held take ends with nothing handed.
+        let held = tokio::spawn(take(Some(HOLD)));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        post(
+            &app,
+            &token,
+            relayed(
+                TAKE,
+                counted(json!({"inForce": false,
+                               "sentAt": chrono::Utc::now().timestamp_millis()})),
+                "local:sarah",
+                "full",
+            ),
+        )
+        .await;
+        let (out, took) = held.await.unwrap();
+        assert_eq!(out["body"]["full"], false, "{out}");
+        assert!(took < Duration::from_secs(1) + Duration::from_millis(300), "{took:?}");
+        assert!(!crew.home_holds_full(SARAH, "acme"));
     })
     .await;
 }
