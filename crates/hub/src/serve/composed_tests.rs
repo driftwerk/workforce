@@ -4744,6 +4744,36 @@ async fn passive_scan_reads_each_turn_once_and_every_new_one() {
 }
 
 #[tokio::test]
+async fn passive_scan_reads_a_turn_written_after_the_last_scan_however_early_it_is_stamped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = wiremock::MockServer::start().await;
+    let service = owned_chatgpt_service(
+        tmp.path(),
+        &server,
+        Some((PRINCIPAL, workforce_common::settings::OwnerType::User)),
+        None,
+    )
+    .await;
+    let alice = store_global_chatgpt_login(&service, PRINCIPAL);
+    answer_bearer(&server, &alice).await;
+    let session = turn_at(
+        &service,
+        session_of(&service, PRINCIPAL),
+        Utc::now() - chrono::Duration::hours(2),
+    );
+
+    let first = passive_scan(&service).await;
+    turn_at(&service, session, Utc::now() - chrono::Duration::hours(1));
+    let after_a_late_turn = passive_scan(&service).await;
+
+    assert_eq!(
+        [first.turns_processed, after_a_late_turn.turns_processed],
+        [1, 1],
+        "a turn stamped before the last scan but written since is read once"
+    );
+}
+
+#[tokio::test]
 async fn passive_scan_retries_a_failed_turn_on_the_next_pass() {
     let tmp = tempfile::tempdir().unwrap();
     let server = wiremock::MockServer::start().await;
