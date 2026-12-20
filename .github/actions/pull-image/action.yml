@@ -28,4 +28,5 @@ runs:
           docker pull "$IMAGE" && exit 0
           sleep "$wait"
         done
+        echo "::error::$IMAGE could not be pulled after every try"
         exit 1

@@ -49,4 +49,5 @@ jobs:
               "public.ecr.aws/docker/library/$IMAGE" && exit 0
             sleep "$wait"
           done
+          echo "::error::$IMAGE could not be copied after every try"
           exit 1
