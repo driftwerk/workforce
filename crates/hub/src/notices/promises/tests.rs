@@ -256,21 +256,18 @@ async fn a_promise_waiting_for_what_one_waits_for_already_is_that_one() {
             "the same pull requests, whatever it is called"
         );
         let live = made(make("v2 is live", check("Is v2 live on prod?", 15)).await);
-        for (title, prompt, every) in [
-            ("Deploy done", "is v2   live on PROD?", 10),
-            ("V2  is LIVE", "Has the v2 deploy reached prod?", 30),
-        ] {
-            assert_eq!(
-                make(title, check(prompt, every)).await,
-                Made::Exists(Box::new(live.clone())),
-                "{title}: the same check, asked again however often or worded"
-            );
-        }
+        assert_eq!(
+            make("Deploy done", check("is v2   live on PROD?", 10)).await,
+            Made::Exists(Box::new(live)),
+            "the same check, asked again however often, in any case and spacing"
+        );
+        made(make("v2 is live", check("Has the v2 deploy reached staging?", 15)).await);
         made(make("v3 is live", check("Is v3 live on prod?", 15)).await);
         made(make("One merged", prs(&[412])).await);
         assert_eq!(
             store.promises(OWNER, Some("sage"), 10).await.unwrap().len(),
-            4
+            5,
+            "a check asking something else is its own, whatever it is called"
         );
     })
     .await;
@@ -492,50 +489,45 @@ async fn a_merge_moves_promises_without_doubling_one_and_ended_ones_are_pruned()
 }
 
 #[tokio::test]
-async fn a_merge_folds_a_check_asking_the_same_into_the_one_waiting() {
+async fn a_merge_folds_a_check_asking_the_same_into_the_one_waiting_and_names_its_job() {
     each_store(|store| async move {
-        let asking = |owner: &str, title: &str, prompt: &str| NewPromise {
-            owner: owner.into(),
-            ..new(
-                "sage",
-                title,
-                Condition::Check {
-                    prompt: prompt.into(),
-                    every_minutes: 15,
-                },
-            )
+        let asking = |owner: &str, title: &str, prompt: &str| {
+            let store = Arc::clone(&store);
+            let new = NewPromise {
+                owner: owner.into(),
+                ..new(
+                    "sage",
+                    title,
+                    Condition::Check {
+                        prompt: prompt.into(),
+                        every_minutes: 15,
+                    },
+                )
+            };
+            async move { made(store.make(&new, 5, ROOMY).await.unwrap()) }
         };
-        made(
-            store
-                .make(
-                    &asking("old", "v2 is live", "Is v2 live on prod?"),
-                    5,
-                    ROOMY,
-                )
-                .await
-                .unwrap(),
-        );
-        let kept = made(
-            store
-                .make(
-                    &asking("new", "V2 shipped", "is v2  live on prod?"),
-                    5,
-                    ROOMY,
-                )
-                .await
-                .unwrap(),
-        );
-        store.reassign("old", "new").await.unwrap();
+        let doubled = asking("old", "v2 is live", "Is v2 live on prod?").await;
+        store.checked_by(doubled.id, "job-v2").await.unwrap();
+        let other = asking("old", "Deploy check", "Is v3 live on prod?").await;
+        store.checked_by(other.id, "job-v3").await.unwrap();
+        let kept = asking("new", "V2 shipped", "is v2  live on prod?").await;
+        let theirs = asking("new", "Deploy check", "Is v4 live on prod?").await;
         assert_eq!(
-            store
-                .promises("new", None, 10)
-                .await
-                .unwrap()
-                .iter()
-                .map(|p| p.id)
-                .collect::<Vec<_>>(),
-            [kept.id]
+            store.reassign("old", "new").await.unwrap(),
+            ["job-v2"],
+            "the folded promise's check job is named, to be removed"
         );
+        let mut ids = store
+            .promises("new", None, 10)
+            .await
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>();
+        ids.sort();
+        let mut want = vec![kept.id, other.id, theirs.id];
+        want.sort();
+        assert_eq!(ids, want, "a check asking something else moves, whatever it is called");
         assert_eq!(store.held("old").await.unwrap(), 0);
     })
     .await;

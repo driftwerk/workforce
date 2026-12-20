@@ -501,7 +501,7 @@ impl NoticeStore for PostgresNotices {
         Ok(u64::try_from(held).unwrap_or_default())
     }
 
-    async fn reassign(&self, from: &str, into: &str) -> Result<()> {
+    async fn reassign(&self, from: &str, into: &str) -> Result<Vec<String>> {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
         tx.execute(
@@ -532,15 +532,11 @@ impl NoticeStore for PostgresNotices {
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .partition(|p| p.owner == into);
-        let doubled: Vec<Uuid> = moving
+        let (doubled, jobs): (Vec<Uuid>, Vec<Option<String>>) = moving
             .into_iter()
-            .filter(|p| {
-                theirs
-                    .iter()
-                    .any(|t| t.waits_alike(&p.agent_id, &p.title, &p.condition))
-            })
-            .map(|p| p.id)
-            .collect();
+            .filter(|p| theirs.iter().any(|t| t.waits_alike(p)))
+            .map(|p| (p.id, p.job_id))
+            .unzip();
         tx.execute("DELETE FROM promises WHERE id = ANY($1)", &[&doubled])
             .await?;
         tx.execute(
@@ -549,7 +545,7 @@ impl NoticeStore for PostgresNotices {
         )
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(jobs.into_iter().flatten().collect())
     }
 
     async fn forget(&self, owner: &str) -> Result<()> {

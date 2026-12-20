@@ -32,7 +32,8 @@ const LISTED: usize = 20;
 const PROMISED: usize = 50;
 
 /// The most rounds one look of a `check` promise's job takes: it reads one
-/// thing and answers, or says so.
+/// thing and answers. A look that runs out of them ends unanswered, and the
+/// next looks again; a job switched off or gone fails its promise, told.
 const CHECK_ROUNDS: u32 = 8;
 
 const DESCRIPTION: &str = "Pop up a notification for the person you are working for, right now, \
@@ -51,9 +52,9 @@ const DESCRIPTION: &str = "Pop up a notification for the person you are working 
 fn check_prompt(p: &Promise, prompt: &str) -> String {
     format!(
         "{prompt}\n\nYou check this for a promise to the person: \"{title}\". Check it now with \
-         your tools. If it isn't true yet, answer only `waiting` and stop. When it is true, call \
-         notify with title \"{title}\", what you found as body, and key \"{key}\": the hub \
-         tells them and stops this check.",
+         your tools, in a few steps: read what says it, no more. If it isn't true yet, answer \
+         only `waiting` and stop. When it is true, call notify with title \"{title}\", what you \
+         found as body, and key \"{key}\": the hub tells them and stops this check.",
         title = p.title,
         key = promises::key(p.id),
     )
@@ -185,7 +186,11 @@ fn waiting(p: &Promise, made: bool) -> serde_json::Value {
             p.condition.what(),
             p.expires_at.to_rfc3339()
         ),
-        false => "You promised this already: it still waits. Nothing more to do.".into(),
+        false => format!(
+            "You promised this already, as \"{}\": it still waits for {}. Nothing more to do.",
+            p.title,
+            p.condition.what()
+        ),
     };
     serde_json::json!({ "status": "waiting", "promise_id": p.id, "message": said })
 }

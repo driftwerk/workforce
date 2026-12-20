@@ -238,7 +238,7 @@ impl NoticeStore for MemoryNotices {
             + kept.promises.iter().filter(|p| p.owner == owner).count()) as u64)
     }
 
-    async fn reassign(&self, from: &str, into: &str) -> Result<()> {
+    async fn reassign(&self, from: &str, into: &str) -> Result<Vec<String>> {
         let mut kept = self.kept();
         kept.notices
             .iter_mut()
@@ -261,18 +261,19 @@ impl NoticeStore for MemoryNotices {
             .filter(|p| p.owner == into && p.waiting())
             .cloned()
             .collect();
-        kept.promises.retain(|p| {
-            !(p.owner == from
-                && p.waiting()
-                && theirs
-                    .iter()
-                    .any(|t| t.waits_alike(&p.agent_id, &p.title, &p.condition)))
-        });
+        let doubled: Vec<(Uuid, Option<String>)> = kept
+            .promises
+            .iter()
+            .filter(|p| p.owner == from && p.waiting() && theirs.iter().any(|t| t.waits_alike(p)))
+            .map(|p| (p.id, p.job_id.clone()))
+            .collect();
+        kept.promises
+            .retain(|p| !doubled.iter().any(|(id, _)| *id == p.id));
         kept.promises
             .iter_mut()
             .filter(|p| p.owner == from)
             .for_each(|p| p.owner = into.to_string());
-        Ok(())
+        Ok(doubled.into_iter().filter_map(|(_, job)| job).collect())
     }
 
     async fn forget(&self, owner: &str) -> Result<()> {

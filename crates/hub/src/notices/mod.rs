@@ -475,8 +475,10 @@ pub trait NoticeStore: Send + Sync {
     /// How many rows `owner` has.
     async fn held(&self, owner: &str) -> Result<u64>;
     /// Moves what `from` has to `into`, keeping `into`'s own settings for an
-    /// agent both set, and `into`'s own of a promise both wait on.
-    async fn reassign(&self, from: &str, into: &str) -> Result<()>;
+    /// agent both set, and `into`'s own of a promise both wait on
+    /// ([`promises::Promise::waits_alike`]); the check jobs of the promises
+    /// it folded away, which nothing waits on any more.
+    async fn reassign(&self, from: &str, into: &str) -> Result<Vec<String>>;
     /// Deletes everything `owner` has.
     async fn forget(&self, owner: &str) -> Result<()>;
     /// Keeps `new`, unless the same promise ([`promises::Promise::same`])

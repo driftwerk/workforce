@@ -312,24 +312,19 @@ impl Promise {
         self.state == PromiseState::Waiting
     }
 
-    /// Whether `new` is the same promise: its person's, and waiting as
-    /// this does ([`Self::waits_alike`]).
+    /// Whether `new` is the same promise: its person's, and its agent's
+    /// waiting for what this waits for ([`Condition::waits_as`]), whatever
+    /// each is called.
     pub fn same(&self, new: &NewPromise) -> bool {
-        self.owner == new.owner && self.waits_alike(&new.agent_id, &new.title, &new.condition)
+        self.owner == new.owner
+            && self.agent_id == new.agent_id
+            && self.condition.waits_as(&new.condition)
     }
 
-    /// Whether a promise of `agent_id`'s under `title`, waiting for
-    /// `condition`, waits as this does: for what it waits for
-    /// ([`Condition::waits_as`]), or as a check under the same title,
-    /// however each is worded in case and spacing.
-    pub fn waits_alike(&self, agent_id: &str, title: &str, condition: &Condition) -> bool {
-        let checks = matches!(
-            (&self.condition, condition),
-            (Condition::Check { .. }, Condition::Check { .. })
-        );
-        self.agent_id == agent_id
-            && (self.condition.waits_as(condition)
-                || (checks && folded(&self.title) == folded(title)))
+    /// Whether `other` is its agent's waiting for what this waits for,
+    /// whoever each is for.
+    pub fn waits_alike(&self, other: &Self) -> bool {
+        self.agent_id == other.agent_id && self.condition.waits_as(&other.condition)
     }
 
     /// How long it waits, in hours.

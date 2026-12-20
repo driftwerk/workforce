@@ -1073,8 +1073,14 @@ impl Holding for Notifications {
     ) -> Result<Tally> {
         let tally = self.held(cx, from).await?;
         if let (true, Some(store)) = (apply, cx.notices.as_ref()) {
+            let mut unchecked = Vec::new();
             for name in &from.names {
-                store.reassign(name, &into.key()).await?;
+                unchecked.extend(store.reassign(name, &into.key()).await?);
+            }
+            if !unchecked.is_empty() {
+                for scheduler in cx.services().iter().filter_map(|s| s.scheduler.clone()) {
+                    scheduler.forget_jobs(&unchecked).await;
+                }
             }
         }
         Ok(tally)
