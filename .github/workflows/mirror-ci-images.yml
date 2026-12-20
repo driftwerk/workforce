@@ -5,7 +5,8 @@ name: Mirror CI images
 # reads without the transfer limit that mirror puts on a runner's anonymous
 # pulls. Moving a version is a change to the matrix here, to
 # .github/actions/start-postgres and to NATS_IMAGE in pr-check.yml; the copy
-# runs when the matrix changes, or by hand.
+# runs when the matrix changes, and copies only what is not there yet,
+# unless it is run by hand, which copies again.
 
 on:
   workflow_dispatch:
@@ -40,8 +41,13 @@ jobs:
           IMAGE: ${{ matrix.image }}
           OWNER: ${{ github.repository_owner }}
           REPOSITORY: ${{ github.repository }}
+          REFRESH: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
           set -euo pipefail
+          if [ "$REFRESH" != true ] && docker buildx imagetools inspect "ghcr.io/$OWNER/mirror/$IMAGE" > /dev/null 2>&1; then
+            echo "ghcr.io/$OWNER/mirror/$IMAGE is already there; run this workflow by hand to copy it again"
+            exit 0
+          fi
           for wait in 15 30 60 120 240 0; do
             docker buildx imagetools create \
               --annotation "index:org.opencontainers.image.source=https://github.com/$REPOSITORY" \
