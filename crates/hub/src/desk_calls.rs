@@ -1,5 +1,6 @@
 //! Desk's own model calls made off any conversation (the Floor's lines,
-//! sessions' accounts and notes, updates, decisions, readings): who they run
+//! sessions' accounts and notes, updates, decisions, readings, a boss
+//! conversation's compaction between its turns): who they run
 //! as, and what they count toward. Each is counted toward its agent's calls
 //! for Desk ([`Work::desk_calls`]), so what it moves of a plan, and its
 //! tokens, are in Desk's usage and the plan guard's figures, as a job's are.
