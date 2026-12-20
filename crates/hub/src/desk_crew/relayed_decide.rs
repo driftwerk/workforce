@@ -19,7 +19,8 @@
 //!   hold it (`holdMs`) for up to [`HOLD`] from when it was sent, one grant
 //!   per machine at a time: a decision or a notice that comes meanwhile is
 //!   handed at once, and the Mac takes again as soon as a held take is back
-//!   (`held`). A machine that doesn't hold, or a take it didn't, is taken
+//!   (`held`), or without it once it is overdue ([`OVERDUE`]): a later take
+//!   ends one still held. A machine that doesn't hold, or a take it didn't, is taken
 //!   from every second, as before; the home's word still lasts [`FRESH`]
 //!   from when each take was sent, and a lapse is told at once, a take held
 //!   or not.
@@ -72,6 +73,10 @@ const TAKE_EVERY: Duration = Duration::from_secs(1);
 /// take has as long to come as any take may ([`TAKE_AGE`]) within the
 /// home's word ([`FRESH`]).
 pub(crate) const HOLD: Duration = FRESH.saturating_sub(TAKE_AGE);
+/// How long after a held take was sent the Mac takes again without its
+/// answer: one slow to come back, or lost with its link, never lets the
+/// home's word lapse there.
+const OVERDUE: Duration = HOLD.saturating_add(Duration::from_millis(500));
 /// How often, when the machine says its grant doesn't put the boss at Act
 /// fully, or can't be reached.
 const IDLE_EVERY: Duration = Duration::from_secs(10);
@@ -725,7 +730,9 @@ impl CrewHub {
             // Only a take sent lately counts as the latest: one from the future
             // would hold off every take after it.
             if let Some(at) = sent_at.filter(|_| !stale && age.is_some()) {
-                out.latest.insert(key.clone(), at);
+                if out.latest.insert(key.clone(), at) != Some(at) {
+                    out.wake.notify_waiters();
+                }
             }
             if stale {
                 Vec::new()
@@ -964,8 +971,9 @@ struct Pump {
     next: Instant,
     /// A take is out.
     busy: bool,
-    /// The take out asked the machine to hold it ([`HOLD`]).
-    holding: bool,
+    /// The take out asked the machine to hold it ([`HOLD`]): when it is
+    /// overdue, its answer slow to come back, and another is taken.
+    holding: Option<Instant>,
     /// The latest take begun: one that ends after a later one began (a
     /// lapse told while a take was held) leaves the pump to the later.
     took: u64,
@@ -1143,7 +1151,9 @@ impl Pump {
             || self.noting.is_some_and(|until| now < until)
             || (left && self.failed < GIVEN_UP_AFTER);
         match self.busy {
-            true => lapsed && self.holding,
+            true => self
+                .holding
+                .is_some_and(|overdue| lapsed || (in_force && now >= overdue)),
             false => lapsed || (wanted && now >= self.next),
         }
     }
@@ -1179,7 +1189,7 @@ impl Default for Pump {
         Self {
             next: Instant::now(),
             busy: false,
-            holding: false,
+            holding: None,
             took: 0,
             said: false,
             noting: None,
@@ -1267,7 +1277,7 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
                     // there stay free for its other calls.
                     let other_holds = pumps
                         .iter()
-                        .any(|(other, p)| other.0 == k.0 && *other != k && p.holding);
+                        .any(|(other, p)| other.0 == k.0 && *other != k && p.holding.is_some());
                     let p = pumps.entry(k.clone()).or_default();
                     if let Some(at) = crew.machine_reached(&k.0) {
                         p.reached(at, now);
@@ -1277,7 +1287,7 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
                     }
                     let hold = in_force && !other_holds;
                     p.busy = true;
-                    p.holding = hold;
+                    p.holding = hold.then_some(now + OVERDUE);
                     p.took += 1;
                     (hold, p.took)
                 };
@@ -1326,15 +1336,19 @@ async fn take(
     // As many as there is room to decide now: none is refused for pace.
     // In force there only once the machine said it counts this budget, so
     // an engine that counts only its own spend never acts fully.
-    let (most, counts, notes_taken) = {
+    let (most, says, notes_taken) = {
         let mut p = pumps.lock();
         let p = p.entry(k.clone()).or_default();
         let counts = p
             .counts
             .is_some_and(|(f, at)| Some(f) == from && started.duration_since(at) < CONFIRMED_FOR);
-        (p.room(started), counts, p.notes_taken.clone())
+        let says = in_force && counts && elsewhere.is_some();
+        // Only a take that says Act fully is in force asks to be held.
+        if !says && p.took == seq {
+            p.holding = None;
+        }
+        (p.room(started), says, p.notes_taken.clone())
     };
-    let says = in_force && counts && elsewhere.is_some();
     let mut input = json!({
         "inForce": says,
         "sentAt": chrono::Utc::now().timestamp_millis(),
@@ -1398,7 +1412,7 @@ async fn take(
         // A later take began while this one was out: the pump is its.
         if p.took == seq {
             p.busy = false;
-            p.holding = false;
+            p.holding = None;
             p.noting = match (in_force, p.said || !notes.is_empty()) {
                 (true, _) => None,
                 (false, true) => Some(Instant::now() + NOTED_FOR),
@@ -1688,10 +1702,14 @@ mod tests {
         assert!(p.due(false, now), "told at once that it lapsed");
         p.busy = true;
         assert!(!p.due(false, now));
-        p.holding = true;
+        p.holding = Some(now + OVERDUE);
         assert!(p.due(false, now), "told at once, a take held there or not");
         assert!(!p.due(true, now), "never another while one is held");
-        p.holding = false;
+        assert!(
+            p.due(true, now + OVERDUE),
+            "another once its answer is overdue"
+        );
+        p.holding = None;
         p.busy = false;
         p.said = false;
         p.noting = Some(now + NOTED_FOR);
@@ -1765,6 +1783,10 @@ mod tests {
     fn a_machine_holds_a_take_no_longer_than_the_homes_word_leaves_room_for() {
         assert_eq!(HOLD + TAKE_AGE, FRESH);
         assert!(HOLD > TAKE_EVERY * 2, "fewer takes than one a second");
+        assert!(
+            OVERDUE + TAKE_EVERY < FRESH,
+            "a take sent once one is overdue has a second to come"
+        );
     }
 
     #[test]

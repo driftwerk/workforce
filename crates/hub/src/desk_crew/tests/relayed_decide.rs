@@ -1472,6 +1472,15 @@ async fn a_held_take_hands_what_comes_at_once_and_an_unheld_one_is_answered_at_o
         assert_eq!(handed.len(), 1, "{out}");
         assert_eq!(handed[0]["kind"], "question", "{out}");
         assert!(took < HOLD - Duration::from_millis(500), "{took:?}");
+        // A later take, its answer overdue at home: the held one ends as it
+        // comes, with nothing handed.
+        let held = tokio::spawn(take(Some(HOLD)));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (later, _) = take(None).await;
+        assert_eq!(later["body"]["full"], true, "{later}");
+        let (out, took) = held.await.unwrap();
+        assert_eq!(out["body"]["decisions"], json!([]), "{out}");
+        assert!(took < Duration::from_secs(1), "{took:?}");
         // Asked to hold for less than a take's second: answered at once.
         let (out, took) = take(Some(Duration::from_millis(500))).await;
         assert_eq!(out["body"]["held"], false, "{out}");
