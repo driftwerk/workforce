@@ -2183,8 +2183,10 @@ impl Scheduler {
     }
 
     /// Notes where reminder `notice` was saved in its Desk conversation
-    /// (`placed`), or takes it back out of History when it was `delivered`
-    /// nowhere; then tells its person's Desks.
+    /// (`placed`); marks it seen when it reached its person elsewhere (by
+    /// voice or Slack), where no Desk answers it; or takes it back out of
+    /// History when it was `delivered` nowhere. Then tells its person's
+    /// Desks.
     async fn settle_reminder(
         &self,
         job: &ScheduledJob,
@@ -2201,7 +2203,16 @@ impl Scheduler {
                     .placed(notice.id, &at.session_id, &at.message_id)
                     .await
             }
-            (None, true) => Ok(()),
+            (None, true) => store
+                .act(
+                    &notice.owner,
+                    notice.id,
+                    crate::notices::Action::Seen,
+                    None,
+                    Utc::now(),
+                )
+                .await
+                .map(drop),
             (None, false) => store.withdraw(&notice.owner, notice.id).await,
         };
         if let Err(e) = settled {
@@ -7440,6 +7451,45 @@ pub(crate) mod tests {
             1,
             "a reminder that reached no one is taken back out"
         );
+    }
+
+    /// A reminder that reached its person in Slack is kept in their
+    /// History already seen: no Desk answers it, so it never waits there.
+    #[tokio::test]
+    async fn a_reminder_told_in_slack_is_kept_seen() {
+        use crate::notices::{Filter, MemoryNotices, NoticeStore, State};
+        let tmp = tempfile::tempdir().unwrap();
+        let (sched, slack, _server) = delivering_scheduler(tmp.path(), |_| {}).await;
+        let notices = Arc::new(MemoryNotices::default());
+        sched.set_notices(notices.clone());
+        let id = sched
+            .add_job_owned(
+                "in slack",
+                None,
+                Schedule::At {
+                    at: Utc::now() + chrono::Duration::seconds(30),
+                },
+                JobPayload::Reminder {
+                    text: "stretch".into(),
+                    user_id: "U1".into(),
+                },
+                Some("user-A".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(sched.run_job_now(&id).await.unwrap().delivered);
+        assert_eq!(slack.sent().len(), 1);
+        let page = Filter {
+            limit: 10,
+            ..Filter::default()
+        };
+        let kept = notices.list("user-A", &page).await.unwrap();
+        assert_eq!(
+            kept.iter().map(|n| n.state).collect::<Vec<_>>(),
+            [State::Seen]
+        );
+        assert_eq!(notices.unseen("user-A", None).await.unwrap(), 0);
     }
 
     /// A reminder's and a job's firing ring on Desk as each sets; what the
