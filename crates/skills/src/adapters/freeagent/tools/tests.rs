@@ -299,15 +299,11 @@ async fn the_raw_tool_holds_every_method_but_get_for_a_person() {
     assert!(raw
         .approval_requirement_for(&json!({ "method": "GET" }))
         .is_none());
-    assert_eq!(
-        raw.approval_requirement_kind(&json!({ "method": "GET" })),
-        Requirement::Default
-    );
     for m in ["POST", "put", "DELETE"] {
-        let input = json!({ "method": m });
-        let reason = raw.approval_requirement_for(&input).unwrap();
+        let reason = raw
+            .approval_requirement_for(&json!({ "method": m }))
+            .unwrap();
         assert!(reason.contains("changes the books"), "{reason}");
-        assert_eq!(raw.approval_requirement_kind(&input), Requirement::Chosen);
     }
     let named = tool("freeagent.invoice_delete", &ctx);
     assert!(named.approval_requirement_for(&json!({})).is_none());
@@ -558,6 +554,15 @@ async fn a_plain_duplicate_makes_only_the_copy() {
         json!({ "id": "900" }),
     )
     .await);
+    let said = refused(
+        call(
+            &server,
+            "freeagent.invoice_duplicate",
+            json!({ "id": "900", "replace_items": true }),
+        )
+        .await,
+    );
+    assert!(said.contains("invoice_items"), "{said}");
     assert_eq!(requests(&server).await.len(), 1);
 }
 

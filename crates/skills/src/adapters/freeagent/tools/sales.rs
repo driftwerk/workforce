@@ -182,18 +182,26 @@ fn invoice_duplicate() -> ToolSpec {
         object(props, &["id"]),
         handler(|c, input| async move {
             let id = item_id(&input, "id")?;
-            let copied = duplicate(&c, INVOICE, &id).await?;
-            let overrides = match &input["invoice"] {
-                Value::Null => return Ok(wrap_payload(copied, &INVOICE.source())),
-                Value::Object(_) => input["invoice"].clone(),
+            let replace = input["replace_items"].as_bool().unwrap_or(false);
+            let overrides = match (&input["invoice"], replace) {
+                (Value::Null, true) => {
+                    return Err(eyre!(
+                        "'replace_items' needs the new lines in 'invoice.invoice_items'"
+                    ))
+                }
+                (Value::Null, false) => None,
+                (Value::Object(_), _) => Some(input["invoice"].clone()),
                 _ => return Err(eyre!("'invoice' must be a JSON object of the changes")),
+            };
+            let copied = duplicate(&c, INVOICE, &id).await?;
+            let Some(overrides) = overrides else {
+                return Ok(wrap_payload(copied, &INVOICE.source()));
             };
             let draft = &copied["invoice"];
             let draft_url = draft["url"].as_str().ok_or_else(|| {
                 eyre!("FreeAgent copied the invoice but answered without its url")
             })?;
             let draft_id = resource_id(draft_url)?;
-            let replace = input["replace_items"].as_bool().unwrap_or(false);
             let edits = duplicate_edits(draft, overrides, replace);
             let path = INVOICE.item_path(draft_id);
             let edited = c

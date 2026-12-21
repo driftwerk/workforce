@@ -28,7 +28,7 @@ use eyre::Result;
 use serde_json::{json, Value};
 use tracing::warn;
 
-use workforce_agent::tools::{Requirement, Tool, ToolResult};
+use workforce_agent::tools::{Tool, ToolResult};
 
 use super::client::FreeAgentContext;
 use crate::adapters::utils::LIVE_INSTANCE_DESCRIPTION;
@@ -95,13 +95,6 @@ impl Tool for FreeAgentTool {
                     .to_ascii_uppercase()
             )
         })
-    }
-
-    fn approval_requirement_kind(&self, input: &Value) -> Requirement {
-        match self.held(input) {
-            true => Requirement::Chosen,
-            false => Requirement::Default,
-        }
     }
 
     async fn execute(&self, input: Value) -> Result<ToolResult> {
