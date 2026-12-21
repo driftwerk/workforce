@@ -575,7 +575,7 @@ impl Held {
 enum Gated {
     Settled(Held),
     Routed {
-        approval: RoutedApproval,
+        approval: Box<RoutedApproval>,
         ttl: Duration,
     },
     Ask(Asked),
@@ -725,7 +725,7 @@ impl GatedExecutor {
                         approver_user_ids,
                         ttl,
                     } => Gated::Routed {
-                        approval: RoutedApproval {
+                        approval: Box::new(RoutedApproval {
                             agent_id: agent_id.clone(),
                             request_id,
                             tool_name: name.to_string(),
@@ -748,7 +748,8 @@ impl GatedExecutor {
                             requester_user_id: self.site.audit.identity_id.clone(),
                             channel: self.ctx.channel_id.clone(),
                             thread: self.ctx.thread_id.clone(),
-                        },
+                            desk: self.ctx.desk.clone(),
+                        }),
                         ttl,
                     },
                     RouteResolution::DenyUnreachable => unreachable(),
@@ -788,7 +789,7 @@ impl GatedExecutor {
                     ROUTED_NEXT,
                 );
                 payload["approvers"] = approval.approver_user_ids.clone().into();
-                hand_off(routed, approval);
+                hand_off(routed, *approval);
                 ToolResult::success(payload, 0)
             }
             Gated::Ask(asked) => {
@@ -914,7 +915,7 @@ impl GatedExecutor {
             Gated::Settled(held) => held,
             Gated::Routed { approval, .. } => {
                 match &turn.routed {
-                    Some(routed) => hand_off(routed, approval),
+                    Some(routed) => hand_off(routed, *approval),
                     None => tracing::warn!(
                         request = %approval.request_id,
                         agent = %approval.agent_id,

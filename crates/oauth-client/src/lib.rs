@@ -34,5 +34,6 @@ pub use state_store::{
     StateEntry, STATE_TTL,
 };
 pub use token_store::{
-    Clock, PathLayout, SystemClock, TokenStatus, TokenStore, LAPSED_AT, REFRESH_SLACK_SECS,
+    Clock, PathLayout, SystemClock, TokenStatus, TokenStore, LAPSED_AT, REFRESHED,
+    REFRESH_SLACK_SECS,
 };

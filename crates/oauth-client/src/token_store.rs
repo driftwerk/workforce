@@ -29,6 +29,16 @@ pub const REFRESH_SLACK_SECS: u64 = 120;
 /// `invalid_grant` (Unix seconds). Cleared by the next successful token save.
 pub const LAPSED_AT: &str = "lapsed_at";
 
+/// Every entry of a sign-in a token refresh writes, by suffix: never its
+/// name, its account, or the app it was made with.
+pub const REFRESHED: [&str; 5] = [
+    "refresh_token",
+    "access_token",
+    "expires_at",
+    "scopes",
+    LAPSED_AT,
+];
+
 /// Abstract clock so tests can inject a fake `now()`.
 pub trait Clock: Send + Sync + std::fmt::Debug {
     fn now_unix(&self) -> u64;
@@ -534,6 +544,10 @@ mod tests {
                 "system:oauth_refresh".to_string()
             )]
         );
+        assert!(batches[0]
+            .0
+            .iter()
+            .all(|p| REFRESHED.iter().any(|s| p.ends_with(&format!("/{s}")))));
     }
 
     #[tokio::test]

@@ -25,6 +25,9 @@ pub enum TierPin {
     Mine,
     /// "Its own connection": just this agent's.
     Own,
+    /// One connection the agent names: read at whichever tier it is kept,
+    /// and written back there.
+    Named,
     /// The connector is off: nothing resolves.
     Nothing,
 }
@@ -32,7 +35,7 @@ pub enum TierPin {
 impl TierPin {
     pub fn admits(self, tier: VaultSource) -> bool {
         match self {
-            Self::All => true,
+            Self::All | Self::Named => true,
             Self::Nothing => false,
             Self::Mine => matches!(tier, VaultSource::GlobalPerUser | VaultSource::Global),
             Self::Own => matches!(tier, VaultSource::AgentPerUser | VaultSource::AgentSpecific),
