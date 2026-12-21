@@ -22,6 +22,7 @@ const IN_ROOM: &str = "The person's bank is read only in their own Desk conversa
 const UNNAMED: &str = "Work nobody is watching reads the person's bank only when it names the bank tools in its `tools` and answers in Desk.";
 const NOT_PRIVATE: &str = "What is sealed private to the person comes back only in their own conversation with you: their Desk DM or call, or their Slack DM with you.";
 const PRIVATE_UNNAMED: &str = "Work nobody is watching recalls what is sealed private to the person only when its `tools` name `memory` and nothing else, and it answers in their Desk DM.";
+const UNATTENDED: &str = "Everything sealed to the person is forgotten only with them there: in their Desk DM or call, or their Slack DM with you.";
 const IN_BOSS: &str =
     "Nothing sealed to the person is kept or recalled in an overseer's conversation.";
 
@@ -48,13 +49,6 @@ pub fn refusal(tool: &str) -> Option<&'static str> {
         return None;
     }
     why_not(|entry| crate::turn_loop::tools::names_tool(entry, tool))
-}
-
-/// Whether the run in hand may read the person's bank at all: what a reply
-/// carrying it (a conversation that read it, BankSync's own pages) is
-/// shown by.
-pub fn may_read() -> bool {
-    read_refusal().is_none()
 }
 
 /// Why the run in hand may not read the person's bank at all, in words.
@@ -128,6 +122,20 @@ pub fn readable_scopes() -> Scopes {
         .map(str::to_string)
         .filter(|scope| seal_refusal(&Scopes::from([scope.clone()])).is_none())
         .collect()
+}
+
+/// Why the person isn't there, in their private place, to ask for what
+/// can't be undone (forgetting everything sealed): their own Desk DM or
+/// call, watched, or their Slack DM; never work nobody watches.
+pub fn attended_refusal() -> Option<&'static str> {
+    if crate::memory_fence::in_boss_conversation() {
+        return Some(IN_BOSS);
+    }
+    let there = match workforce_agent::runner::current_desk() {
+        None => in_slack_dm(),
+        Some(desk) => is_private(&desk.target.place) && watched(&desk),
+    };
+    (!there).then_some(UNATTENDED)
 }
 
 /// Why `scope` can't be read in the run in hand: a private connector's
@@ -364,7 +372,7 @@ mod tests {
                 with_desk(
                     desk(false),
                     with_tool_whitelist(tools, async {
-                        (refusal("bank.transactions"), may_read())
+                        (refusal("bank.transactions"), read_refusal().is_none())
                     }),
                 ),
             )
@@ -397,8 +405,8 @@ mod tests {
             heartbeat(holding(&["linear.issue_get"])).await,
             (Some(UNNAMED), false)
         );
-        assert!(with_desk(desk(true), async { may_read() }).await);
-        assert!(!may_read(), "never off Desk");
+        assert!(with_desk(desk(true), async { read_refusal().is_none() }).await);
+        assert!(read_refusal().is_some(), "never off Desk");
     }
 
     #[test]

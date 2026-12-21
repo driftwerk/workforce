@@ -249,7 +249,7 @@ One person's items with one agent are few. A keep past `SEALED_MAX` (2,000) is r
 | `recall` | As today. Where any sealed item is readable and matches, it adds `sealed: [{id, content, scopes, kept_at}]`. |
 | `sealed` (new) | Lists every sealed item readable here (matching `query` when given), newest first. Refused, with why, where nothing sealed may be read. |
 | `forget` with a `sealed-<uuid>` id | Deletes that item. Allowed where its seal is readable, by its owner only. |
-| `forget_sealed` (new) | Deletes everything the person sealed with this agent, in every scope. This is crypto-shredding. Allowed wherever any scope may be read: deleting reveals nothing. |
+| `forget_sealed` (new) | Deletes everything the person sealed with this agent, in every scope. This is crypto-shredding. It can't be undone, so it is allowed only with the person there (`attended_refusal`): their watched Desk DM or call, or their Slack DM; never work nobody watches, where injected text could ask for it. |
 
 **Every sealed keep or read marks the run.** A keep, or a `recall` or `sealed` that returns sealed items, calls `personal::mark_scopes(their scopes)`, and its output carries `personal_read: true` and `sealed_scopes`. CLI-engine turns, whose calls pass through `mcp_gate`'s `answered`, are marked the same way.
 
@@ -335,6 +335,9 @@ The messages are reworded from "the person's bank" to "the person's private data
 | T27 | Root wraps deleted while data keys remain: a new root silently made | Refused while data keys are stored | review |
 | T28 | A merge stopped at the cap duplicating items on retry | Each item is deleted under the old name once kept under the new | `a_merge_moves_every_item_sealed_afresh_and_counts_follow` |
 | T29 | A recall that finds nothing sealed marking the run read, and so sealing all it keeps to the bank | Marking no scopes marks nothing | `a_recall_about_something_else_brings_nothing_sealed_and_marks_nothing`, `a_run_keeps_the_scopes_it_read_and_hands_them_up` |
+| T30 | Outward tools (Slack posts, email, web) in a watched private place after a sealed recall | As DW-719 (`designs/kat-personal-banking.md`): bank data goes nowhere but the person's own turn, and a watched turn is the person's to direct. Unattended work that reads anything sealed names nothing outward, and delivers only in their Desk DM | `unwatched_work_recalls_only_naming_the_scope_and_nothing_outward`, existing `job_refusal` tests |
+| T31 | Reading back a conversation that read only `private` marking the run `bank` | `sessions` read-back carries the session's scopes and is found only where they are readable | `a_conversation_sealed_private_is_found_only_where_private_is_read` |
+| T32 | An injection in unwatched work shredding everything sealed | `forget_sealed` needs the person there | `forgetting_is_the_person_s_where_the_seal_may_be_read_and_forget_all_reaches_every_scope` |
 
 ## Changes, by file
 

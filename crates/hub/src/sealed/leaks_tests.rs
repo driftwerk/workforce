@@ -556,6 +556,18 @@ async fn forgetting_is_the_person_s_where_the_seal_may_be_read_and_forget_all_re
     )
     .await;
     assert!(!in_channel.0);
+    let unwatched = as_person(
+        "ann",
+        with_desk(
+            desk(DeskPlace::Dm { thread: None }, false, false),
+            with_tool_whitelist(
+                Some(ToolWhitelist::for_turn(&["memory".to_string()])),
+                kat.memory(json!({ "action": "forget_sealed" })),
+            ),
+        ),
+    )
+    .await;
+    assert!(!unwatched.0, "nothing is shredded with nobody watching");
     let all = as_person(
         "ann",
         in_slack(

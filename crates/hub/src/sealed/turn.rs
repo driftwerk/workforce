@@ -170,9 +170,9 @@ impl InTurn {
     }
 
     /// Forgets everything the person sealed with this agent, in every scope,
-    /// wherever any seal may be read: forgetting reveals nothing.
+    /// only with the person there: it can't be undone.
     pub(crate) async fn forget_all(&self) -> Result<std::result::Result<usize, &'static str>> {
-        if let Some(why) = nothing_readable() {
+        if let Some(why) = crate::personal_access::attended_refusal() {
             return Ok(Err(why));
         }
         Ok(Ok(self.memory.forget_all(&self.owner).await?))
