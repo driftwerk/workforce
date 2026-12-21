@@ -36,7 +36,7 @@ pub(super) enum Access {
     Reads,
     /// Changes the books: a person approves it first.
     Writes,
-    /// Reads on a `GET`, and is held for a person on any other `method`.
+    /// Reads on a `GET`, and writes on any other `method`.
     ByMethod,
 }
 
@@ -53,8 +53,8 @@ impl Access {
 
     pub(super) fn policy_action(self) -> &'static str {
         match self {
-            Self::Writes => "require_approval",
-            Self::Reads | Self::ByMethod => "allow",
+            Self::Reads => "allow",
+            Self::Writes | Self::ByMethod => "require_approval",
         }
     }
 }

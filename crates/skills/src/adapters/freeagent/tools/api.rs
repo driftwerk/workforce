@@ -1,6 +1,6 @@
 //! `freeagent.api` — any FreeAgent endpoint the named tools don't cover,
 //! with the business's connection. A `GET` only reads; any other method
-//! changes the books and is held for a person.
+//! changes the books, and the tool is gated as every FreeAgent write is.
 
 use eyre::{eyre, Result};
 use reqwest::Method;
@@ -71,7 +71,7 @@ pub(super) fn spec() -> ToolSpec {
     let props = Map::from_iter([
         (
             "method".to_string(),
-            json!({ "type": "string", "enum": ["GET", "POST", "PUT", "DELETE"], "description": "GET reads; POST, PUT and DELETE change the books and are approved by a person first" }),
+            json!({ "type": "string", "enum": ["GET", "POST", "PUT", "DELETE"], "description": "GET reads; POST, PUT and DELETE change the books" }),
         ),
         (
             "path".to_string(),
@@ -92,8 +92,8 @@ pub(super) fn spec() -> ToolSpec {
             named freeagent.* tools don't cover: notes, price list items, properties, payroll, \
             corporation tax and self assessment returns, account locks, sales tax periods. \
             Prefer a named tool when one exists; use the *_pdf_get tools for PDFs. GET only \
-            reads; POST, PUT and DELETE change the books and are approved by a person first. \
-            Resources are referenced by their full `url`.",
+            reads; POST, PUT and DELETE change the books. Resources are referenced by their \
+            full `url`.",
         schema: object(props, &["method", "path"]),
         access: Access::ByMethod,
         handler: handler(|c, input| async move {

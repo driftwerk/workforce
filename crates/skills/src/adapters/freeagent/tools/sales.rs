@@ -4,6 +4,7 @@
 use eyre::{eyre, Result, WrapErr};
 use serde_json::{json, Map, Value};
 
+use super::super::client::FreeAgentClient;
 use super::files::{attachment, attachment_schema, pdf};
 use super::spec::{
     answer, create, create_with, delete, described, duplicate, get, handler, item_id, list, object,
@@ -39,15 +40,15 @@ fn text_field(description: &str) -> Value {
     json!({ "type": "string", "description": description })
 }
 
-/// An invoice or credit note line.
-fn line_schema() -> Value {
+/// An invoice or credit note line, of one of `item_types`.
+fn line_schema(item_types: &[&str]) -> Value {
     json!({
         "type": "object",
         "properties": {
             "id": { "type": "integer", "description": "On an update: the existing line to change or remove (the number at the end of its `url`)" },
             "_destroy": { "type": "integer", "enum": [1], "description": "With `id`: remove that line" },
             "position": { "type": "integer", "description": "Order on the document, from 1" },
-            "item_type": { "type": "string", "enum": ITEM_TYPES, "description": "The unit; omit for no unit" },
+            "item_type": { "type": "string", "enum": item_types, "description": "The unit; omit for no unit" },
             "quantity": { "type": "number", "description": "How many units (default 0)" },
             "price": { "type": "number", "description": "Price per unit, before tax" },
             "description": text_field("What the line is for (required on a new line)"),
@@ -61,8 +62,9 @@ fn line_schema() -> Value {
     })
 }
 
-/// The fields an invoice and a credit note share.
-fn document_fields(lines_key: &str) -> Map<String, Value> {
+/// The fields an invoice and a credit note share, with lines under
+/// `lines_key` of one of `item_types`.
+fn document_fields(lines_key: &str, item_types: &[&str]) -> Map<String, Value> {
     Map::from_iter(
         [
             ("contact", url_field("Who it is for (from freeagent.contacts_list)")),
@@ -84,14 +86,14 @@ fn document_fields(lines_key: &str) -> Map<String, Value> {
             ("cis_rate", text_field("CIS deduction band, for a CIS contractor")),
             ("omit_header", json!({ "type": "boolean" })),
             ("show_project_name", json!({ "type": "boolean" })),
-            (lines_key, json!({ "type": "array", "items": line_schema(), "description": "The lines. On an update, a line with `id` changes that line, `{id, _destroy: 1}` removes it, and one without `id` is added." })),
+            (lines_key, json!({ "type": "array", "items": line_schema(item_types), "description": "The lines. On an update, a line with `id` changes that line, `{id, _destroy: 1}` removes it, and one without `id` is added." })),
         ]
         .map(|(k, v)| (k.to_string(), v)),
     )
 }
 
 fn invoice_fields() -> Map<String, Value> {
-    let mut fields = document_fields("invoice_items");
+    let mut fields = document_fields("invoice_items", ITEM_TYPES);
     fields.extend(
         [
             ("include_timeslips", json!({ "type": "string", "enum": ["billed_grouped_by_single_timeslip", "billed_grouped_by_timeslip", "billed_grouped_by_timeslip_task", "billed_grouped_by_timeslip_date"], "description": "Bill the project's unbilled time, grouped this way" })),
@@ -112,6 +114,16 @@ fn invoice_schema(required: &[&str]) -> Value {
     object(invoice_fields(), required)
 }
 
+/// A credit note's fields: an invoice's lines, but never stock.
+fn credit_note_schema(required: &[&str]) -> Value {
+    let item_types: Vec<&str> = ITEM_TYPES
+        .iter()
+        .copied()
+        .filter(|t| *t != "Stock")
+        .collect();
+    object(document_fields("credit_note_items", &item_types), required)
+}
+
 const INVOICE_TRANSITIONS: &[&str] = &[
     "mark_as_sent",
     "mark_as_scheduled",
@@ -121,33 +133,68 @@ const INVOICE_TRANSITIONS: &[&str] = &[
 ];
 
 /// The edits that turn a fresh duplicate into the invoice wanted:
-/// `overrides` as given, and with `replace_items` every copied line not
-/// named by `id` in the overrides removed.
+/// `overrides` as given, and with `replace_items` every line of `copied`
+/// removed ahead of the new ones.
 pub(super) fn duplicate_edits(
-    duplicate: &Value,
+    copied: &[Value],
     mut overrides: Value,
     replace_items: bool,
 ) -> Value {
     if !replace_items {
         return overrides;
     }
-    let given: Vec<Value> = overrides["invoice_items"]
+    let removed = copied
+        .iter()
+        .filter_map(|item| item["url"].as_str().and_then(|url| resource_id(url).ok()))
+        .map(|id| json!({ "id": id.parse::<u64>().map_or_else(|_| json!(id), |n| json!(n)), "_destroy": 1 }));
+    let added = overrides["invoice_items"]
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let kept: Vec<String> = given
-        .iter()
-        .filter_map(|item| super::spec::query_value(&item["id"]))
-        .collect();
-    let removed = duplicate["invoice_items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|item| item["url"].as_str().and_then(|url| resource_id(url).ok()))
-        .filter(|id| !kept.iter().any(|k| k == id))
-        .map(|id| json!({ "id": id.parse::<u64>().map_or_else(|_| json!(id), |n| json!(n)), "_destroy": 1 }));
-    overrides["invoice_items"] = Value::Array(removed.chain(given).collect());
+    overrides["invoice_items"] = Value::Array(removed.chain(added).collect());
     overrides
+}
+
+/// The changes a duplicate call asks for, checked before anything is copied:
+/// its lines are new ones, since the copy's own lines have no ids yet.
+fn duplicate_overrides(input: &Value, replace: bool) -> Result<Option<Value>> {
+    let overrides = match &input["invoice"] {
+        Value::Null => None,
+        changes @ Value::Object(_) => Some(changes.clone()),
+        _ => return Err(eyre!("'invoice' must be a JSON object of the changes")),
+    };
+    let lines = overrides
+        .as_ref()
+        .and_then(|o| o["invoice_items"].as_array())
+        .map_or(&[][..], Vec::as_slice);
+    if replace && lines.is_empty() {
+        return Err(eyre!(
+            "'replace_items' needs the new lines in 'invoice.invoice_items'"
+        ));
+    }
+    if lines
+        .iter()
+        .any(|line| !line["id"].is_null() || !line["_destroy"].is_null())
+    {
+        return Err(eyre!(
+            "'invoice.invoice_items' here are new lines for the copy, without 'id' or \
+             '_destroy': replace the copied lines with replace_items, or change them afterwards \
+             with freeagent.invoice_update using the copy's line ids"
+        ));
+    }
+    Ok(overrides)
+}
+
+/// The copied lines: from FreeAgent's answer to the duplicate, or read
+/// from the draft when the answer leaves them out.
+async fn copied_lines(c: &FreeAgentClient, draft: &Value, path: &str) -> Result<Vec<Value>> {
+    match draft["invoice_items"].as_array() {
+        Some(lines) => Ok(lines.clone()),
+        None => Ok(c.get(path, &[]).await?["invoice"]["invoice_items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()),
+    }
 }
 
 fn invoice_duplicate() -> ToolSpec {
@@ -157,75 +204,68 @@ fn invoice_duplicate() -> ToolSpec {
             "invoice".to_string(),
             described(
                 invoice_schema(&[]),
-                "Changes to make to the copy, as on freeagent.invoice_update (e.g. dated_on, \
-                 reference, contact, payment_terms_in_days, po_reference, comments, \
-                 invoice_items). Omit to keep the copy as it is.",
+                "Changes to make to the copy, as on freeagent.invoice_update (dated_on, \
+                 reference, contact, payment_terms_in_days, po_reference, comments, ...). Lines \
+                 given in invoice_items are new lines, without `id`. Omit to keep the copy as it is.",
             ),
         ),
         (
             "replace_items".to_string(),
-            json!({ "type": "boolean", "description": "Replace the copied lines with `invoice.invoice_items` (a given line with the `id` of a copied line keeps and changes it). Default false: given lines without `id` are added to the copied ones." }),
+            json!({ "type": "boolean", "description": "Remove the copied lines, leaving only `invoice.invoice_items`. Default false: the given lines are added to the copied ones." }),
         ),
     ]);
     ToolSpec::write(
         "freeagent.invoice_duplicate",
-        "Make a new invoice from an earlier one, and edit it in the same step — the quickest way \
-         to raise a repeat invoice. FreeAgent copies the invoice as a Draft with the next number \
-         in the sequence, dated today; any `invoice` changes (new date, reference, contact, terms, \
-         lines) are then applied to that draft. To repeat a customer's last invoice: find it with \
-         freeagent.invoices_list (contact=<the contact's url>, sort=-created_at, per_page=1), \
-         check its lines with freeagent.invoice_get, then call this with its id and the changes. \
-         It stays a Draft: send it with freeagent.invoice_send_email or mark it sent with \
-         freeagent.invoice_transition. If the changes are refused, the draft already exists and \
-         the error names it, to fix with freeagent.invoice_update or remove with \
-         freeagent.invoice_delete.",
+        "Make a new invoice from an earlier one and edit it in the same step: the quickest way \
+         to raise a repeat invoice. FreeAgent copies it as a Draft with the next reference, dated \
+         today; `invoice` changes are then applied to the copy. To repeat a customer's last \
+         invoice: find it with freeagent.invoices_list (contact=<url>, sort=-created_at, \
+         per_page=1), read its lines with freeagent.invoice_get, then call this with its id and \
+         the changes (all new lines with replace_items=true to change the lines). The copy stays \
+         a Draft until freeagent.invoice_send_email or freeagent.invoice_transition. If the \
+         changes fail, the error names the draft already made.",
         object(props, &["id"]),
         handler(|c, input| async move {
             let id = item_id(&input, "id")?;
             let replace = input["replace_items"].as_bool().unwrap_or(false);
-            let overrides = match (&input["invoice"], replace) {
-                (Value::Null, true) => {
-                    return Err(eyre!(
-                        "'replace_items' needs the new lines in 'invoice.invoice_items'"
-                    ))
-                }
-                (Value::Null, false) => None,
-                (Value::Object(_), _) => Some(input["invoice"].clone()),
-                _ => return Err(eyre!("'invoice' must be a JSON object of the changes")),
-            };
+            let overrides = duplicate_overrides(&input, replace)?;
             let copied = duplicate(&c, INVOICE, &id).await?;
             let Some(overrides) = overrides else {
                 return Ok(wrap_payload(copied, &INVOICE.source()));
             };
             let draft = &copied["invoice"];
             let draft_url = draft["url"].as_str().ok_or_else(|| {
-                eyre!("FreeAgent copied the invoice but answered without its url")
+                eyre!(
+                    "Copied invoice {id}, but FreeAgent answered without the copy's url, so the \
+                     changes were not made; find the draft with freeagent.invoices_list \
+                     (view=draft, sort=-created_at)"
+                )
             })?;
-            let draft_id = resource_id(draft_url)?;
-            let edits = duplicate_edits(draft, overrides, replace);
-            let path = INVOICE.item_path(draft_id);
-            let edited = c
-                .put(&path, json!({ "invoice": edits }))
-                .await
-                .wrap_err_with(|| {
-                    format!(
-                        "Copied invoice {id} as draft {draft_url} (reference {}), but FreeAgent \
-                         refused the changes; fix the draft with freeagent.invoice_update or \
-                         remove it with freeagent.invoice_delete",
-                        draft["reference"].as_str().unwrap_or("unknown")
-                    )
-                })?;
-            Ok(match edited {
-                Value::Null => wrap_payload(c.get(&path, &[]).await?, &INVOICE.source()),
-                edited => wrap_payload(edited, &INVOICE.source()),
-            })
+            let path = INVOICE.item_path(resource_id(draft_url)?);
+            let edited = async {
+                let lines = copied_lines(&c, draft, &path).await?;
+                let edits = duplicate_edits(&lines, overrides, replace);
+                c.put(&path, json!({ "invoice": edits })).await
+            }
+            .await
+            .wrap_err_with(|| {
+                format!(
+                    "Copied invoice {id} as draft {draft_url} (reference {}), but its changes \
+                     failed; fix the draft with freeagent.invoice_update or remove it with \
+                     freeagent.invoice_delete",
+                    draft["reference"].as_str().unwrap_or("unknown")
+                )
+            })?;
+            Ok(answer(edited, &INVOICE.source(), || {
+                format!("copied invoice {id} as draft {draft_url} and made its changes")
+            }))
         }),
     )
 }
 
 /// Email one `resource` (`POST /{collection}/:id/send_email`).
 fn send_email(name: &'static str, description: &'static str, resource: Resource) -> ToolSpec {
-    let email = json!({
+    let mut email = json!({
         "type": "object",
         "description": "The email. Either `{\"use_template\": true}` to send with the saved template, or to/subject/body.",
         "properties": {
@@ -235,9 +275,12 @@ fn send_email(name: &'static str, description: &'static str, resource: Resource)
             "subject": text_field("Subject line"),
             "body": text_field("Message text; the document is attached as a PDF"),
             "email_to_sender": { "type": "boolean", "description": "Copy the sender (default true)" },
-            "attach_expense_receipts": { "type": "boolean", "description": "Invoices: attach rebilled expenses' receipts" },
         },
     });
+    if resource.singular == INVOICE.singular {
+        email["properties"]["attach_expense_receipts"] =
+            json!({ "type": "boolean", "description": "Attach rebilled expenses' receipts" });
+    }
     let props = Map::from_iter([
         ("id".to_string(), resource.id_prop()),
         ("email".to_string(), email),
@@ -389,14 +432,14 @@ pub(super) fn specs() -> Vec<ToolSpec> {
             "Create a credit note (as a Draft). Refund it by explaining the bank transaction with \
              paid_invoice set to the credit note's url.",
             CREDIT_NOTE,
-            object(document_fields("credit_note_items"), &["contact", "dated_on", "payment_terms_in_days"]),
+            credit_note_schema(&["contact", "dated_on", "payment_terms_in_days"]),
             vec![],
         ),
         update_with(
             "freeagent.credit_note_update",
             "Change a credit note's fields or lines.",
             CREDIT_NOTE,
-            object(document_fields("credit_note_items"), &[]),
+            credit_note_schema(&[]),
         ),
         delete("freeagent.credit_note_delete", "Delete a credit note.", CREDIT_NOTE),
         transition(

@@ -6,7 +6,7 @@
 //! (`freeagent.setup`), and per-workspace tokens
 //! are minted and refreshed by the shared `workforce-oauth-client`
 //! `TokenStore`. Read tools default to `allow`; mutating tools to
-//! `require_approval`, and `freeagent.api` holds every call but a `GET`.
+//! `require_approval`, `freeagent.api` among them.
 
 pub mod client;
 pub mod provider;

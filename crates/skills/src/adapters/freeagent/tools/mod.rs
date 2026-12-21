@@ -2,10 +2,9 @@
 //!
 //! Every tool accepts an optional `workspace` selecting which connected
 //! FreeAgent business to target (the caller's default when omitted, never
-//! one they have none of). Read tools default to `allow`; mutating tools to
-//! `require_approval` so the agent proposes and a human confirms before
-//! anything touches the ledger, and `freeagent.api` holds every call but a
-//! `GET` itself. All response bodies are routed through
+//! one they have none of). Read tools default to `allow`; mutating tools,
+//! `freeagent.api` among them, to `require_approval`, so the agent proposes
+//! and a human confirms before anything touches the ledger. All response bodies are routed through
 //! `wrap_external_content` to neutralise prompt injection in
 //! attacker-influenceable fields (contact names, invoice references, notes).
 
@@ -29,10 +28,13 @@ use serde_json::{json, Value};
 use tracing::warn;
 
 use workforce_agent::tools::{Tool, ToolResult};
+use workforce_core::computer::Effect;
 
 use super::client::FreeAgentContext;
 use crate::adapters::utils::LIVE_INSTANCE_DESCRIPTION;
-use spec::{Access, ToolSpec};
+use spec::ToolSpec;
+
+const CONNECTOR: &str = "freeagent";
 
 #[derive(Clone)]
 struct Ctx {
@@ -56,12 +58,6 @@ struct FreeAgentTool {
     spec: ToolSpec,
 }
 
-impl FreeAgentTool {
-    fn held(&self, input: &Value) -> bool {
-        self.spec.access == Access::ByMethod && !self.spec.access.reads(input)
-    }
-}
-
 #[async_trait]
 impl Tool for FreeAgentTool {
     fn name(&self) -> &str {
@@ -83,18 +79,11 @@ impl Tool for FreeAgentTool {
             .then_some(workforce_agent::tools::Reach::Reads)
     }
 
-    fn approval_requirement_for(&self, input: &Value) -> Option<String> {
-        self.held(input).then(|| {
-            format!(
-                "{} {} changes the books in FreeAgent, so a person approves it first",
-                self.spec.name,
-                input["method"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_ascii_uppercase()
-            )
-        })
+    fn effect(&self, input: &Value) -> Effect {
+        Effect::Connector {
+            connector: CONNECTOR.to_string(),
+            write: !self.spec.access.reads(input),
+        }
     }
 
     async fn execute(&self, input: Value) -> Result<ToolResult> {

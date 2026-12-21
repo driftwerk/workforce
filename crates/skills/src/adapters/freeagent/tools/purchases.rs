@@ -10,15 +10,16 @@ const BILL_FIELDS: &str = "required: contact (url), dated_on, due_on, bill_items
     (or \"Auto\" for the category's), manual_sales_tax_amount, sales_tax_status (TAXABLE, EXEMPT, \
     OUT_OF_SCOPE), quantity, unit, project}]); optional: reference, payment_reference, currency, \
     input_total_values_inc_tax, ec_status, comments, project, rebill_type (cost, markup, price), \
-    rebill_factor, recurring (Weekly … Annually), recurring_end_date, attachment {data (base64), \
-    file_name, content_type, description}";
+    rebill_factor, recurring (Weekly … Annually), recurring_end_date, attachment {data (base64, \
+    max 5 MB), file_name, content_type (e.g. application/x-pdf, image/png), description}";
 
 const EXPENSE_FIELDS: &str = "required: user (url), category (url), dated_on, description, \
     gross_value (negative for money spent); optional: currency, sales_tax_rate, \
     manual_sales_tax_amount, sales_tax_status, ec_status, receipt_reference, project, \
-    rebill_type, rebill_factor, recurring, recurring_end_date, attachment {data (base64), \
-    file_name, content_type, description}; mileage claims take mileage, vehicle_type (Car, \
-    Motorcycle, Bicycle), engine_type, engine_size in place of category and gross_value";
+    rebill_type, rebill_factor, recurring, recurring_end_date, attachment {data (base64, max \
+    5 MB), file_name, content_type (e.g. application/x-pdf, image/png), description}; mileage \
+    claims take mileage, vehicle_type (Car, Motorcycle, Bicycle), engine_type, engine_size in \
+    place of category and gross_value";
 
 pub(super) fn specs() -> Vec<ToolSpec> {
     vec![

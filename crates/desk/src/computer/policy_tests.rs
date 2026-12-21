@@ -710,6 +710,16 @@ fn a_freeagent_read_runs() {
             "{tool}"
         );
     }
+    assert_eq!(
+        verdict(
+            &full(),
+            false,
+            &[],
+            &connector("freeagent.api", "freeagent", false)
+        ),
+        run(),
+        "a GET through freeagent.api reads"
+    );
 }
 
 #[test]

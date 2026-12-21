@@ -45,6 +45,8 @@ fn explanation_fields() -> Map<String, Value> {
             ("sales_tax_value", field("number", "VAT amount, to override the computed one")),
             ("sales_tax_status", json!({ "type": "string", "enum": ["TAXABLE", "EXEMPT", "OUT_OF_SCOPE"] })),
             ("second_sales_tax_rate", field("number", "Second sales tax rate (US/Universal companies)")),
+            ("second_sales_tax_value", field("number", "Second sales tax amount, to override the computed one")),
+            ("second_sales_tax_status", json!({ "type": "string", "enum": ["TAXABLE", "EXEMPT", "OUT_OF_SCOPE"] })),
             ("ec_status", json!({ "type": "string", "enum": ["UK/Non-EC", "EC Goods", "EC Services", "Reverse Charge", "EC VAT MOSS"] })),
             ("place_of_supply", field("string", "EU country of supply, with EC VAT MOSS only")),
             ("project", field("string", "Project to rebill the cost to: its `url`")),
@@ -210,19 +212,17 @@ pub(super) fn specs() -> Vec<ToolSpec> {
     vec![
         list(
             "freeagent.bank_accounts_list",
-            "List the business's bank accounts with their balances: the balances of its bank \
-             feeds (e.g. HSBC, Revolut Business). Each account's `url` is what \
-             freeagent.bank_transactions_list takes.",
+            "List the business's bank accounts and their balances, such as its HSBC or Revolut \
+             Business feeds. Each account's `url` is what freeagent.bank_transactions_list takes.",
             BANK_ACCOUNT,
             vec![Param::view(&["standard_bank_accounts", "credit_card_accounts", "paypal_accounts"])],
         ),
         get("freeagent.bank_account_get", "Get one bank account with its balance.", BANK_ACCOUNT, vec![]),
         list(
             "freeagent.bank_transactions_list",
-            "List the transactions of one of the business's bank feeds (e.g. HSBC, Revolut \
-             Business), paged. view=unexplained lists what still needs explaining; each \
-             transaction has `amount` and `unexplained_amount` (negative is money out) and its \
-             explanations. Narrow by from_date/to_date.",
+            "List one bank account's transactions, paged; view=unexplained lists what still \
+             needs explaining. Each transaction has `amount` and `unexplained_amount` (negative \
+             is money out) and its explanations. Narrow by from_date/to_date.",
             BANK_TRANSACTION,
             [
                 vec![

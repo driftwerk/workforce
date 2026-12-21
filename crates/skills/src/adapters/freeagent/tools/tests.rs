@@ -1,4 +1,4 @@
-use super::spec::resource_id;
+use super::spec::{resource_id, Access};
 use super::*;
 use serde_json::json;
 use wiremock::matchers::{body_json, header, method, path, query_param};
@@ -188,7 +188,7 @@ fn every_read_and_write_is_classified_by_its_name_and_its_policy() {
             Access::ByMethod => {
                 assert_eq!(spec.name, api::NAME);
                 assert!(!by_name);
-                assert_eq!(policy.action, "allow");
+                assert_eq!(policy.action, "require_approval");
             }
         }
     }
@@ -292,21 +292,26 @@ async fn reads_say_they_only_read_and_the_raw_tool_only_on_a_get() {
 }
 
 #[tokio::test]
-async fn the_raw_tool_holds_every_method_but_get_for_a_person() {
+async fn the_raw_tool_is_gated_as_a_named_write_on_all_but_a_get() {
     let server = MockServer::start().await;
     let ctx = ctx_for(&server);
     let raw = tool(api::NAME, &ctx);
-    assert!(raw
-        .approval_requirement_for(&json!({ "method": "GET" }))
-        .is_none());
-    for m in ["POST", "put", "DELETE"] {
-        let reason = raw
-            .approval_requirement_for(&json!({ "method": m }))
-            .unwrap();
-        assert!(reason.contains("changes the books"), "{reason}");
+    let effect = |name, input| tool(name, &ctx).effect(&input);
+    let books = |write| Effect::Connector {
+        connector: "freeagent".to_string(),
+        write,
+    };
+    assert_eq!(effect(api::NAME, json!({ "method": "get" })), books(false));
+    assert_eq!(effect("freeagent.invoices_list", json!({})), books(false));
+    for m in ["POST", "put", "DELETE", ""] {
+        let input = json!({ "method": m });
+        assert_eq!(effect(api::NAME, input.clone()), books(true), "{m}");
+        assert_eq!(
+            effect("freeagent.invoice_delete", input.clone()),
+            books(true)
+        );
+        assert!(raw.approval_requirement_for(&input).is_none(), "{m}");
     }
-    let named = tool("freeagent.invoice_delete", &ctx);
-    assert!(named.approval_requirement_for(&json!({})).is_none());
 }
 
 #[test]
@@ -477,26 +482,90 @@ fn copied_invoice() -> Value {
 
 #[test]
 fn duplicate_edits_add_lines_or_replace_the_copied_ones() {
-    let copy = &copied_invoice()["invoice"];
+    let copy = copied_invoice()["invoice"]["invoice_items"]
+        .as_array()
+        .cloned()
+        .unwrap();
     let overrides =
         json!({ "dated_on": "2026-12-31", "invoice_items": [{ "description": "New" }] });
     assert_eq!(
-        sales::duplicate_edits(copy, overrides.clone(), false),
+        sales::duplicate_edits(&copy, overrides.clone(), false),
         overrides
     );
-    let kept = json!({ "invoice_items": [{ "id": 12, "price": 5 }, { "description": "New" }] });
     assert_eq!(
-        sales::duplicate_edits(copy, kept, true)["invoice_items"],
+        sales::duplicate_edits(&copy, overrides, true)["invoice_items"],
         json!([
             { "id": 11, "_destroy": 1 },
-            { "id": 12, "price": 5 },
+            { "id": 12, "_destroy": 1 },
             { "description": "New" },
         ])
     );
-    assert_eq!(
-        sales::duplicate_edits(copy, json!({}), true)["invoice_items"],
-        json!([{ "id": 11, "_destroy": 1 }, { "id": 12, "_destroy": 1 }])
+}
+
+#[tokio::test]
+async fn a_duplicate_answered_without_its_lines_reads_them_before_replacing() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/invoices/900/duplicate"))
+        .respond_with(answers(
+            200,
+            json!({ "invoice": { "url": "https://api.freeagent.com/v2/invoices/901", "reference": "INV-901" } }),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/invoices/901"))
+        .respond_with(answers(200, copied_invoice()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/invoices/901"))
+        .and(body_json(json!({ "invoice": { "invoice_items": [
+            { "id": 11, "_destroy": 1 },
+            { "id": 12, "_destroy": 1 },
+            { "description": "New" },
+        ] } })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let res = call(
+        &server,
+        "freeagent.invoice_duplicate",
+        json!({ "id": "900", "invoice": { "invoice_items": [{ "description": "New" }] }, "replace_items": true }),
+    )
+    .await;
+    ok(&res);
+    assert!(
+        res.output["done"]
+            .as_str()
+            .unwrap()
+            .contains("invoices/901"),
+        "{:?}",
+        res.output
     );
+}
+
+#[tokio::test]
+async fn a_duplicate_given_existing_line_ids_is_refused_before_copying() {
+    let server = MockServer::start().await;
+    for line in [
+        json!({ "id": 11, "price": 5 }),
+        json!({ "id": 11, "_destroy": 1 }),
+    ] {
+        let said = refused(
+            call(
+                &server,
+                "freeagent.invoice_duplicate",
+                json!({ "id": "900", "invoice": { "invoice_items": [line] } }),
+            )
+            .await,
+        );
+        assert!(said.contains("new lines"), "{said}");
+    }
+    assert!(requests(&server).await.is_empty());
 }
 
 #[tokio::test]
