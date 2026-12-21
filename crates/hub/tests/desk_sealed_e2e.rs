@@ -11,7 +11,9 @@ mod support;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures::StreamExt;
 use serde_json::{json, Value};
 use workforce_common::seal::Scopes;
 use workforce_common::session_postgres::PostgresSessionStore;
@@ -31,6 +33,20 @@ async fn call(addr: SocketAddr, token: &str, method: reqwest::Method, path: &str
         .unwrap();
     let status = response.status().as_u16();
     (status, response.json().await.unwrap_or(Value::Null))
+}
+
+/// What the hub says it has on a person's Desk link.
+async fn features(addr: SocketAddr, token: &str) -> Value {
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/desk?token={token}"))
+            .await
+            .expect("the link connects");
+    let frame = tokio::time::timeout(Duration::from_secs(10), socket.next())
+        .await
+        .expect("a frame in time")
+        .expect("a frame")
+        .expect("a readable frame");
+    serde_json::from_str::<Value>(frame.to_text().unwrap()).unwrap()["features"].take()
 }
 
 fn contents(listed: &Value) -> Vec<String> {
@@ -103,6 +119,14 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
     let addr = serve(Arc::clone(&gateway.state)).await;
     let (get, delete) = (reqwest::Method::GET, reqwest::Method::DELETE);
     let mine = "/api/desk/agents/scout/sealed";
+    assert!(
+        features(addr, &token)
+            .await
+            .as_array()
+            .unwrap()
+            .contains(&json!("desk.sealed")),
+        "the link says the hub keeps sealed memory"
+    );
 
     let (status, listed) = call(addr, &token, get.clone(), mine).await;
     assert_eq!(status, 200, "{listed}");
