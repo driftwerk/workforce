@@ -619,6 +619,12 @@ fn a_freeagent_write_asks_as_changing_the_books_even_at_full_access() {
             "freeagent.invoice_create",
             "freeagent.contact_update",
             "freeagent.expense_create",
+            "freeagent.invoice_duplicate",
+            "freeagent.invoice_transition",
+            "freeagent.invoice_send_email",
+            "freeagent.bank_transaction_explanation_create",
+            "freeagent.bank_statement_upload",
+            "freeagent.api",
         ] {
             assert_eq!(
                 verdict(
@@ -692,6 +698,10 @@ fn a_freeagent_read_runs() {
         "freeagent.bank_transactions_list",
         "freeagent.company",
         "freeagent.profit_and_loss_summary",
+        "freeagent.invoice_pdf_get",
+        "freeagent.bank_transaction_explanations_list",
+        "freeagent.journal_set_get",
+        "freeagent.trial_balance_get",
     ] {
         assert!(always_asks(tool).is_none(), "{tool}");
         assert_eq!(
@@ -700,6 +710,16 @@ fn a_freeagent_read_runs() {
             "{tool}"
         );
     }
+    assert_eq!(
+        verdict(
+            &full(),
+            false,
+            &[],
+            &connector("freeagent.api", "freeagent", false)
+        ),
+        run(),
+        "a GET through freeagent.api reads"
+    );
 }
 
 #[test]

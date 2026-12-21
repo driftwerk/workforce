@@ -2597,6 +2597,12 @@ mod tests {
                 "datadog.api",
                 json!({ "method": "DELETE", "path": "/api/v1/monitor/1" }),
             ),
+            (
+                "freeagent.api",
+                json!({ "method": "POST", "path": "/invoices/1/send_email" }),
+            ),
+            ("freeagent.invoice_transition", json!({})),
+            ("freeagent.bank_transaction_explanation_create", json!({})),
             ("github.pr_review", json!({})),
             ("github.workflow_rerun", json!({})),
             ("notion.block_append", json!({})),

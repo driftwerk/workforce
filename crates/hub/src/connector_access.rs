@@ -308,24 +308,56 @@ mod tests {
         "metabase.database_tables",
         "metabase.table_fields",
         "metabase.search",
-        "freeagent.company",
-        "freeagent.contacts_list",
-        "freeagent.contact_get",
-        "freeagent.invoices_list",
-        "freeagent.invoice_get",
-        "freeagent.bills_list",
-        "freeagent.bill_get",
-        "freeagent.estimates_list",
-        "freeagent.expenses_list",
+        "freeagent.accounting_transactions_list",
+        "freeagent.attachment_get",
+        "freeagent.balance_sheet_get",
+        "freeagent.bank_account_get",
         "freeagent.bank_accounts_list",
+        "freeagent.bank_transaction_explanation_attachments_list",
+        "freeagent.bank_transaction_explanation_get",
+        "freeagent.bank_transaction_explanations_list",
+        "freeagent.bank_transaction_get",
         "freeagent.bank_transactions_list",
-        "freeagent.projects_list",
-        "freeagent.project_get",
-        "freeagent.tasks_list",
-        "freeagent.timeslips_list",
+        "freeagent.bill_get",
+        "freeagent.bills_list",
+        "freeagent.capital_asset_get",
+        "freeagent.capital_assets_list",
+        "freeagent.cashflow_get",
         "freeagent.categories_list",
-        "freeagent.users_list",
+        "freeagent.category_get",
+        "freeagent.company",
+        "freeagent.contact_get",
+        "freeagent.contacts_list",
+        "freeagent.credit_note_get",
+        "freeagent.credit_note_pdf_get",
+        "freeagent.credit_notes_list",
+        "freeagent.estimate_get",
+        "freeagent.estimate_pdf_get",
+        "freeagent.estimates_list",
+        "freeagent.expense_get",
+        "freeagent.expenses_list",
+        "freeagent.invoice_get",
+        "freeagent.invoice_pdf_get",
+        "freeagent.invoice_timeline_get",
+        "freeagent.invoices_list",
+        "freeagent.journal_opening_balances_get",
+        "freeagent.journal_set_get",
+        "freeagent.journal_sets_list",
         "freeagent.profit_and_loss_summary",
+        "freeagent.project_get",
+        "freeagent.projects_list",
+        "freeagent.recurring_invoice_get",
+        "freeagent.recurring_invoices_list",
+        "freeagent.task_get",
+        "freeagent.tasks_list",
+        "freeagent.tax_timeline_get",
+        "freeagent.timeslip_get",
+        "freeagent.timeslips_list",
+        "freeagent.trial_balance_get",
+        "freeagent.user_get",
+        "freeagent.users_list",
+        "freeagent.vat_return_get",
+        "freeagent.vat_returns_list",
         "freeagent.workspaces",
         "bank.workspaces",
         "bank.accounts",
@@ -361,6 +393,18 @@ mod tests {
     fn an_agent_with_no_enabled_keeps_every_connector() {
         let snapshot = hidden(&ConnectorBinding::default(), names(TOOLS));
         assert!(snapshot.is_empty());
+    }
+
+    #[test]
+    fn no_freeagent_tool_reads_as_moving_money() {
+        let tools = registered("freeagent");
+        assert!(tools.contains(&"freeagent.bank_transaction_explanation_create"));
+        for tool in tools {
+            assert!(
+                !workforce_agent::tools::dispatch::moves_money(tool),
+                "{tool}"
+            );
+        }
     }
 
     #[test]
