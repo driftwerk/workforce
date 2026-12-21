@@ -80,7 +80,10 @@ impl Kat {
     }
 
     async fn plain_memories(&self) -> usize {
-        self.store.count(MemoryFilter::default()).await.unwrap()
+        self.store
+            .count(MemoryFilter::system_unscoped())
+            .await
+            .unwrap()
     }
 }
 

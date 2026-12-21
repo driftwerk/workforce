@@ -83,7 +83,7 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
     );
     let owner = Owner {
         identity: person,
-        agent: "scout".into(),
+        agent: scout.agent_id.to_string(),
     };
     let seal = |name: &str| Scopes::from([name.to_string()]);
     let rent = sealed

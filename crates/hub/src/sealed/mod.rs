@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use eyre::Result;
 use serde::Serialize;
 use uuid::Uuid;
@@ -159,7 +159,8 @@ impl SealedMemory {
         seal: &Scopes,
         content: &str,
     ) -> Result<Option<SealedItem>> {
-        self.keep_at(owner, seal, content, Utc::now()).await
+        self.keep_at(owner, seal, content, Utc::now().trunc_subsecs(6))
+            .await
     }
 
     async fn keep_at(

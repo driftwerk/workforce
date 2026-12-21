@@ -538,6 +538,10 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
         NotPersonal("the Desk (its engine) that took the request"),
     ),
     ("hub", "identity_pictures", "identity_id", By(C::Pictures)),
+    // What an agent keeps sealed to a person (`sealed`): erased, merged
+    // and counted with their memories.
+    ("hub", "data_keys", "identity_id", By(C::Memories)),
+    ("hub", "items", "identity_id", By(C::Memories)),
     ("hub", "notices", "owner", By(C::Notifications)),
     ("hub", "notice_keys", "owner", By(C::Notifications)),
     ("hub", "notice_prefs", "owner", By(C::Notifications)),
