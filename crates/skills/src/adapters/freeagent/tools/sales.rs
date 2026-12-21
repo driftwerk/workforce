@@ -197,18 +197,45 @@ async fn copied_lines(c: &FreeAgentClient, draft: &Value, path: &str) -> Result<
     }
 }
 
+/// The fields a repeat invoice usually changes, its lines all new ones;
+/// any other goes through `freeagent.invoice_update` afterwards.
+fn duplicate_changes_schema() -> Value {
+    const CHANGED: &[&str] = &[
+        "dated_on",
+        "reference",
+        "contact",
+        "payment_terms_in_days",
+        "due_on",
+        "po_reference",
+        "comments",
+        "project",
+        "discount_percent",
+        "client_contact_name",
+    ];
+    let mut line = line_schema(ITEM_TYPES);
+    if let Some(props) = line["properties"].as_object_mut() {
+        props.remove("id");
+        props.remove("_destroy");
+    }
+    let fields = invoice_fields()
+        .into_iter()
+        .filter(|(k, _)| CHANGED.contains(&k.as_str()))
+        .chain([(
+            "invoice_items".to_string(),
+            json!({ "type": "array", "items": line, "description": "New lines for the copy" }),
+        )])
+        .collect();
+    described(
+        object(fields, &[]),
+        "Changes to make to the copy; anything else afterwards with freeagent.invoice_update. \
+         Omit to keep the copy as it is.",
+    )
+}
+
 fn invoice_duplicate() -> ToolSpec {
     let props = Map::from_iter([
         ("id".to_string(), INVOICE.id_prop()),
-        (
-            "invoice".to_string(),
-            described(
-                invoice_schema(&[]),
-                "Changes to make to the copy, as on freeagent.invoice_update (dated_on, \
-                 reference, contact, payment_terms_in_days, po_reference, comments, ...). Lines \
-                 given in invoice_items are new lines, without `id`. Omit to keep the copy as it is.",
-            ),
-        ),
+        ("invoice".to_string(), duplicate_changes_schema()),
         (
             "replace_items".to_string(),
             json!({ "type": "boolean", "description": "Remove the copied lines, leaving only `invoice.invoice_items`. Default false: the given lines are added to the copied ones." }),
@@ -243,7 +270,10 @@ fn invoice_duplicate() -> ToolSpec {
             })?;
             let path = INVOICE.item_path(resource_id(draft_url)?);
             let edited = async {
-                let lines = copied_lines(&c, draft, &path).await?;
+                let lines = match replace {
+                    true => copied_lines(&c, draft, &path).await?,
+                    false => Vec::new(),
+                };
                 let edits = duplicate_edits(&lines, overrides, replace);
                 c.put(&path, json!({ "invoice": edits })).await
             }
