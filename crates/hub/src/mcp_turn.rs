@@ -1959,6 +1959,62 @@ mod tests {
         );
     }
 
+    /// A CLI round in a Desk conversation hands what it routes to delivery
+    /// with that conversation, where its person is asked; one outside Desk
+    /// hands none.
+    #[tokio::test]
+    async fn a_cli_rounds_routed_approval_names_its_desk_conversation() {
+        use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget};
+        let (service, _, _) = asking().await;
+        service.set_approval_router(Arc::new(Routes::default()));
+        let scope = DeskScope {
+            target: DeskTarget {
+                place: DeskPlace::Dm { thread: None },
+                channel: "desk:dm-1".into(),
+                device: None,
+                spoken: false,
+            },
+            owner: "alice".into(),
+            attended: true,
+            relayed: false,
+            relayed_by: None,
+        };
+        let service = &service;
+        let handed = |desk: Option<DeskScope>| async move {
+            let (tx, _progress) = mpsc::channel(16);
+            let tools = SessionContext { desk, ..session() }
+                .scope(scope_turn(
+                    Some(tx),
+                    Some(Arc::new(TurnApprovals::default())),
+                    async {
+                        RoundTools::bind(
+                            service,
+                            "alice",
+                            patterns(&["catalogue.*"]),
+                            None,
+                            ClientTimeout::CLAUDE_CODE,
+                        )
+                    },
+                ))
+                .await
+                .unwrap();
+            let (routed_tx, mut routed_rx) = mpsc::channel(4);
+            let tools = tools.adjusted(|t| {
+                t.routed = Some(routed_tx);
+                t.resume = RouteResume::InSession;
+            });
+            call(
+                tools.endpoint(),
+                "catalogue_remove_entry",
+                serde_json::json!({ "name": "figma" }),
+            )
+            .await;
+            routed_rx.try_recv().expect("handed to delivery").desk
+        };
+        assert_eq!(handed(Some(scope.clone())).await, Some(scope));
+        assert_eq!(handed(None).await, None);
+    }
+
     /// A CLI round's call routed to approvers once the turn read outside
     /// content keeps the turn's guard on its row, for the turn resumed on
     /// the decision.

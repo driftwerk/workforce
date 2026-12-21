@@ -1014,3 +1014,84 @@ async fn a_report_passes_its_dates_and_requires_the_ones_it_needs() {
     );
     assert!(said.contains("to_date"), "{said}");
 }
+
+/// A FreeAgent write to a business that only reads for the agent never
+/// reaches FreeAgent, however the call was let through (on its own, or
+/// asked and approved): the named write and the raw tool's POST are refused
+/// where the business is resolved, while the raw tool's GET still reads.
+/// Once `writable` names the business, the write goes.
+#[tokio::test]
+async fn a_write_to_a_business_that_only_reads_never_reaches_freeagent() {
+    use workforce_agent::tools::registry::ToolRegistry;
+    use workforce_common::connector_binding::ConnectorBinding;
+    use workforce_common::credential_pin::{PinSource, TierPin};
+    struct Pins(ConnectorBinding);
+    impl PinSource for Pins {
+        fn pin(&self, _: &str) -> TierPin {
+            TierPin::All
+        }
+        fn read_only_instance(&self, connector: &str, instance: &str) -> bool {
+            self.0.reads_only_instance(connector, instance)
+        }
+    }
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(answers(200, json!({ "notes": [] })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(answers(200, json!({ "bank_transaction_explanation": {} })))
+        .mount(&server)
+        .await;
+    let ctx = ctx_for(&server);
+    let registered = |writable: Vec<String>| {
+        let registry = ToolRegistry::new();
+        registry
+            .credential_pins()
+            .fill(Arc::new(Pins(ConnectorBinding {
+                enabled: Some(vec![CONNECTOR.into()]),
+                writable,
+                ..ConnectorBinding::default()
+            })));
+        build_tools(ctx.context.clone())
+            .into_iter()
+            .for_each(|t| registry.register(t));
+        registry
+    };
+    let run = |registry: &ToolRegistry, name: &str, input: Value| {
+        let tool = registry.get(name).unwrap();
+        async move { tool.execute(input).await.unwrap() }
+    };
+    let update = json!({ "id": "7", "bank_transaction_explanation": { "description": "Fuel" } });
+    let post = json!({ "method": "POST", "path": "/notes", "body": { "note": { "note": "x" } } });
+    let get = json!({ "method": "GET", "path": "/notes" });
+
+    let reads_only = registered(Vec::new());
+    for (name, input) in [
+        (
+            "freeagent.bank_transaction_explanation_update",
+            update.clone(),
+        ),
+        (api::NAME, post),
+    ] {
+        let why = refused(run(&reads_only, name, input).await);
+        assert!(why.contains("only reads"), "{name}: {why}");
+    }
+    assert!(
+        requests(&server).await.is_empty(),
+        "nothing reached FreeAgent"
+    );
+    ok(&run(&reads_only, api::NAME, get).await);
+    assert_eq!(requests(&server).await.len(), 1, "the GET read");
+
+    let writable = registered(vec!["freeagent:default".into()]);
+    ok(&run(
+        &writable,
+        "freeagent.bank_transaction_explanation_update",
+        update,
+    )
+    .await);
+    let sent = requests(&server).await;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].method.as_str(), "PUT");
+}

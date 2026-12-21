@@ -91,9 +91,10 @@ pub trait SelfLearningWake: Send + Sync {
 }
 
 /// A routed approval whose durable row exists and whose approvers still need
-/// their Slack DMs — raised by a remote MCP turn or parked call, or by a CLI
-/// round's MCP call. `channel` and `thread` are where the requester is told
-/// who was asked; a remote call has none.
+/// asking — raised by a remote MCP turn or parked call, or by a CLI round's
+/// MCP call. `channel` and `thread` are where the requester is told who was
+/// asked; a remote call has none. `desk` is the Desk conversation the run
+/// answers to, where its requester is asked rather than in Slack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutedApproval {
     pub agent_id: String,
@@ -106,6 +107,7 @@ pub struct RoutedApproval {
     pub requester_user_id: String,
     pub channel: Option<String>,
     pub thread: Option<String>,
+    pub desk: Option<workforce_common::channels::desk::DeskScope>,
 }
 
 impl RoutedApproval {

@@ -272,7 +272,7 @@ impl LayeredUserVault {
     pub fn get_github_pat(&self, owner: &str) -> Option<String> {
         use workforce_common::credential_pin::TierPin;
         let vaults = |pin: TierPin| match pin {
-            TierPin::All => Some((
+            TierPin::All | TierPin::Named => Some((
                 Some(self.agent_vault.as_ref()),
                 self.global_vault.as_deref(),
             )),
@@ -392,9 +392,10 @@ impl LayeredUserVault {
 
     /// Where an unaddressed write of `path` lands. Unpinned, the default
     /// tier. Pinned to a connection, the tier the value is read from now, else
-    /// the first the pin reads, so a refreshed token stays in the connection
-    /// it came from: one agent's own never lands in the person's shared slot.
-    /// A connector that is off takes no writes.
+    /// the first the pin reads (a named connection's: where the rest of it is
+    /// kept, else the default tier), so a refreshed token stays in the
+    /// connection it came from: one agent's own never lands in the person's
+    /// shared slot. A connector that is off takes no writes.
     fn write_tier(&self, path: &str) -> eyre::Result<workforce_common::settings::VaultSource> {
         use workforce_common::credential_pin::TierPin;
         use workforce_common::settings::VaultSource;
@@ -406,7 +407,7 @@ impl LayeredUserVault {
                     "`{path}` belongs to a connector that is off for this agent, so nothing was written"
                 ))
             }
-            TierPin::Own | TierPin::Mine => {}
+            TierPin::Own | TierPin::Mine | TierPin::Named => {}
         }
         if let Some((tier, _, _)) = self
             .tiers_in_order_for(path)
@@ -415,6 +416,11 @@ impl LayeredUserVault {
         {
             return Ok(tier);
         }
+        if pin == TierPin::Named {
+            return Ok(self
+                .connection_tier(path)
+                .unwrap_or_else(|| self.default_write_tier(path)));
+        }
         let person = Self::user_key(path).is_some();
         Ok(match (pin, person) {
             (TierPin::Own, true) => VaultSource::AgentPerUser,
@@ -422,6 +428,18 @@ impl LayeredUserVault {
             (_, true) => VaultSource::GlobalPerUser,
             (_, false) => VaultSource::Global,
         })
+    }
+
+    /// The tier the connection `path` is part of is kept at: the first, in
+    /// read order, holding anything beside it.
+    fn connection_tier(&self, path: &str) -> Option<workforce_common::settings::VaultSource> {
+        self.tiers_in_order_for(path)
+            .into_iter()
+            .find(|(_, vault, key)| {
+                key.rsplit_once('/')
+                    .is_some_and(|(dir, _)| !vault.list(Some(&format!("{dir}/"))).is_empty())
+            })
+            .map(|(tier, _, _)| tier)
     }
 
     /// List entries at a user-scoped tier (T1/T2). `prefix` is the bare
@@ -989,6 +1007,96 @@ mod layered_tests {
                         "skills/google/workspaces/acme/refresh_token"
                     ]
                 );
+            })
+            .await;
+    }
+
+    /// A connection the agent names takes its refreshed tokens back where it
+    /// is kept, a key it holds nowhere yet included: the agent's own stays
+    /// its own, never copied into the person's slot for all their agents.
+    /// One kept nowhere yet lands at the default tier.
+    #[tokio::test]
+    async fn a_named_connections_refresh_is_written_where_it_is_kept() {
+        use workforce_common::credential_pin::{PinSlot, PinSource, TierPin};
+        struct Named;
+        impl PinSource for Named {
+            fn pin(&self, path: &str) -> TierPin {
+                match path.starts_with("skills/ledger/workspaces/") {
+                    true => TierPin::Named,
+                    false => TierPin::All,
+                }
+            }
+        }
+        let agent = new_vault();
+        let global = new_vault();
+        let own = "skills/ledger/workspaces/north/refresh_token";
+        agent.set(&format!("users/kings/{own}"), "rt-old").unwrap();
+        global
+            .set("skills/ledger/workspaces/hq/refresh_token", "rt-hq-old")
+            .unwrap();
+        global
+            .set("skills/ledger/workspaces/hq/label", "Head office")
+            .unwrap();
+        let pins = Arc::new(PinSlot::default());
+        pins.fill(Arc::new(Named));
+        let store =
+            LayeredUserVault::new(Arc::clone(&agent), Some(Arc::clone(&global))).with_pins(pins);
+        CURRENT_USER_ID
+            .scope("kings".to_string(), async move {
+                store
+                    .set_many(
+                        &[
+                            (own, "rt-new"),
+                            ("skills/ledger/workspaces/north/access_token", "at-new"),
+                        ],
+                        VaultActor::System("oauth_refresh"),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    agent.get(&format!("users/kings/{own}")).as_deref(),
+                    Some("rt-new")
+                );
+                assert_eq!(
+                    agent
+                        .get("users/kings/skills/ledger/workspaces/north/access_token")
+                        .as_deref(),
+                    Some("at-new"),
+                    "beside the rest of its connection"
+                );
+                assert!(global.list(Some("users/kings/skills/ledger/")).is_empty());
+                store
+                    .set("skills/ledger/workspaces/south/refresh_token", "rt-south")
+                    .unwrap();
+                assert_eq!(
+                    global
+                        .get("users/kings/skills/ledger/workspaces/south/refresh_token")
+                        .as_deref(),
+                    Some("rt-south"),
+                    "one kept nowhere yet lands at the default tier"
+                );
+                store
+                    .set_many(
+                        &[
+                            ("skills/ledger/workspaces/hq/refresh_token", "rt-hq"),
+                            ("skills/ledger/workspaces/hq/scopes", "full"),
+                        ],
+                        VaultActor::System("oauth_refresh"),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    global
+                        .get("skills/ledger/workspaces/hq/refresh_token")
+                        .as_deref(),
+                    Some("rt-hq")
+                );
+                assert_eq!(
+                    global.get("skills/ledger/workspaces/hq/scopes").as_deref(),
+                    Some("full"),
+                    "a hub-wide connection's refresh stays hub-wide"
+                );
+                assert!(global
+                    .list(Some("users/kings/skills/ledger/workspaces/hq/"))
+                    .is_empty());
             })
             .await;
     }

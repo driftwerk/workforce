@@ -1709,6 +1709,24 @@ mod tests {
             assert_eq!(raw(harbor, "GET"), "run");
             assert_eq!(raw(harbor, "POST"), "asks once");
             assert_eq!(raw(&never, "POST"), "run");
+            // An agent that acts on its own (Desk's default) decides the
+            // books the same: a change asks once a connection takes changes,
+            // and is refused, never run, with nobody to ask or while
+            // FreeAgent only reads.
+            let decide = &decide_call;
+            let acting = |body: &str, tool: &'static str, method: &'static str| {
+                let body = body.to_string();
+                workforce_agent::runner::with_on_its_own(
+                    Some(Arc::new(workforce_agent::runner::KeptInMemory::default())),
+                    async move { decide(&body, tool, json!({ "method": method })) },
+                )
+            };
+            for tool in ["freeagent.invoice_create", "freeagent.api"] {
+                assert_eq!(acting("", tool, "POST").await.0, "refused", "{tool}");
+                assert_eq!(acting(harbor, tool, "POST").await, ("asks once", false), "{tool}");
+                assert_eq!(acting(&never, tool, "POST").await.0, "run", "{tool}");
+            }
+            assert_eq!(acting(harbor, "freeagent.api", "GET").await.0, "run");
             // Xero isn't bound by connection, but its writes still ask in
             // Desk's words, and its reads run.
             assert_eq!(decide_with("", "xero.invoices_list").0, "run");

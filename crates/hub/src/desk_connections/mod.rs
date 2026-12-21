@@ -59,7 +59,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 use workforce_common::settings::{VaultActor, VaultSource};
 use workforce_desk::connections::{Checked, ConnectionFlow, ConnectionFlowNow, Level, Status};
-use workforce_oauth_client::{SignInStateStore, SignInStates};
+use workforce_oauth_client::{SignInStateStore, SignInStates, LAPSED_AT, REFRESHED};
 
 use crate::gateway::{resolve_caller_context, AuthFailure, GatewayState};
 use crate::vault::{Vault, VaultOp};
@@ -991,7 +991,148 @@ impl Connections {
                     self.reload(c, &level, person).await;
                 }
             }
+            self.fold_refreshed_copies(c, person).await;
         }
+    }
+
+    /// Folds each copy of an agent's own connection that a token refresh
+    /// once wrote among the person's own connections for all their agents
+    /// back into it: kept under the key of the one agent that holds and
+    /// names it, holding tokens alone (no name, account or app), it showed
+    /// as a second connection without a name. The agent's own keeps the
+    /// newer tokens of the two, and the copy goes; which connections each
+    /// agent uses is by key, so it stays as it was.
+    async fn fold_refreshed_copies(&self, c: &Connector, person: &str) {
+        let copies = self
+            .instances(c, &Level::All, person)
+            .into_iter()
+            .filter(|(key, tier)| *tier == VaultSource::GlobalPerUser && key != DEFAULT_INSTANCE)
+            .filter(|(key, tier)| self.refreshed_only(c, *tier, key, person));
+        for (key, tier) in copies {
+            let holders: Vec<(Agent, VaultSource)> = self
+                .agents
+                .all()
+                .into_iter()
+                .filter_map(|a| {
+                    let level = Level::Agent(a.id.clone());
+                    self.held_at(c, &level, &key, person).map(|own| (a, own))
+                })
+                .collect();
+            let [(agent, own_tier)] = holders.as_slice() else {
+                continue;
+            };
+            if !agent
+                .binding
+                .picks(c.id)
+                .is_some_and(|picks| picks.contains(&key))
+            {
+                continue;
+            }
+            let own = Level::Agent(agent.id.clone());
+            match self.fold_copy(c, person, &key, tier, &own, *own_tier).await {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(e) => {
+                    warn!(connector = c.id, error = %format!("{e:#}"), "a refreshed copy of an agent's own connection wasn't folded back; it still shows");
+                    continue;
+                }
+            }
+            if let Err(e) = self.statuses.forget(c.id, &Level::All, &key, person).await {
+                warn!(connector = c.id, error = %format!("{e:#}"), "a folded copy's checks weren't forgotten");
+            }
+            info!(
+                connector = c.id,
+                agent = %agent.id,
+                "a refreshed copy of an agent's own connection was folded back into it"
+            );
+            self.reload(c, &Level::All, person).await;
+            self.reload(c, &own, person).await;
+        }
+    }
+
+    /// Whether instance `key` of `c` at `tier` holds only what a token
+    /// refresh writes.
+    fn refreshed_only(&self, c: &Connector, tier: VaultSource, key: &str, person: &str) -> bool {
+        let Ok(vault) = self.vault_at(tier, &Level::All) else {
+            return false;
+        };
+        let dir = key_at(tier, person, &c.at(key, ""));
+        let held = vault.list(Some(&dir));
+        !held.is_empty()
+            && held.iter().all(|path| {
+                path.strip_prefix(&dir)
+                    .is_some_and(|sub| REFRESHED.contains(&sub))
+            })
+    }
+
+    /// [`Self::fold_refreshed_copies`] of one copy, under the refresh locks
+    /// of both connections, so no refresh, here or on another instance,
+    /// lands between what is read and what is written. Whether it folded.
+    async fn fold_copy(
+        &self,
+        c: &Connector,
+        person: &str,
+        key: &str,
+        tier: VaultSource,
+        own: &Level,
+        own_tier: VaultSource,
+    ) -> eyre::Result<bool> {
+        use workforce_common::settings::SecretStore;
+        let (copy, kept) = match (
+            self.vault_at(tier, &Level::All),
+            self.vault_at(own_tier, own),
+        ) {
+            (Ok(copy), Ok(kept)) => (copy, kept),
+            _ => return Ok(false),
+        };
+        let at = |tier, sub: &str| key_at(tier, person, &c.at(key, sub));
+        let lock = kept.refresh_lock();
+        let _own = lock
+            .lock(&kept.write_location(&at(own_tier, "refresh_token")))
+            .await?;
+        let _copy = lock
+            .lock(&copy.write_location(&at(tier, "refresh_token")))
+            .await?;
+        kept.sync()?;
+        copy.sync()?;
+        if !self.refreshed_only(c, tier, key, person) {
+            return Ok(false);
+        }
+        let expires = |vault: &Vault, tier| {
+            vault
+                .get(&at(tier, "expires_at"))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        let taken: Vec<(String, Option<String>)> =
+            match expires(&copy, tier) > expires(&kept, own_tier) {
+                true => REFRESHED
+                    .iter()
+                    .filter_map(|sub| {
+                        let path = at(own_tier, sub);
+                        match copy.get(&at(tier, sub)) {
+                            Some(value) => Some((path, Some(value))),
+                            None if *sub == LAPSED_AT && kept.get(&path).is_some() => {
+                                Some((path, None))
+                            }
+                            None => None,
+                        }
+                    })
+                    .collect(),
+                false => Vec::new(),
+            };
+        let taking: Vec<VaultOp<'_>> = taken
+            .iter()
+            .map(|(path, value)| match value {
+                Some(value) => VaultOp::Set { path, value },
+                None => VaultOp::Delete { path },
+            })
+            .collect();
+        let held = copy.list(Some(&at(tier, "")));
+        let dropping: Vec<VaultOp<'_>> = held.iter().map(|path| VaultOp::Delete { path }).collect();
+        kept.apply(&taking, VaultActor::User(person))?;
+        copy.apply(&dropping, VaultActor::User(person))?;
+        Ok(true)
     }
 
     /// An agent's own connection kept before stays the one it uses once it

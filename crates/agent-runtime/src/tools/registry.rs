@@ -35,7 +35,8 @@ pub struct ToolRegistry {
 
 /// A connector's write tool, run in its connector's write scope
 /// ([`workforce_common::credential_pin::Writing`]): where its adapter
-/// resolves the instance, one the agent only reads is refused. Every other
+/// resolves the instance, one the agent only reads is refused. A call of
+/// it that only reads (`freeagent.api`'s GET) runs as a read. Every other
 /// tool is registered as it is.
 pub struct ConnectionWrite {
     inner: Arc<dyn Tool>,
@@ -83,7 +84,10 @@ impl Tool for ConnectionWrite {
     }
 
     async fn execute(&self, input: serde_json::Value) -> eyre::Result<super::ToolResult> {
-        self.writing().scope(self.inner.execute(input)).await
+        match self.inner.reach(&input) {
+            Some(super::Reach::Reads) => self.inner.execute(input).await,
+            _ => self.writing().scope(self.inner.execute(input)).await,
+        }
     }
 
     fn soft_deadline(&self) -> Option<std::time::Duration> {
@@ -452,6 +456,60 @@ mod tests {
                 .unwrap_or("no message");
             Ok(ToolResult::success(serde_json::json!({"echo": msg}), 1))
         }
+    }
+
+    /// A connector's raw tool reads on a GET and writes otherwise: a GET to
+    /// a connection that only reads goes ahead, anything else is refused.
+    #[tokio::test]
+    async fn a_write_tools_call_that_only_reads_runs_as_a_read() {
+        use workforce_common::credential_pin::{write_refused, PinSource, TierPin};
+        struct ReadsOnly;
+        impl PinSource for ReadsOnly {
+            fn pin(&self, _: &str) -> TierPin {
+                TierPin::All
+            }
+            fn read_only_instance(&self, _: &str, instance: &str) -> bool {
+                instance == "north"
+            }
+        }
+        struct Raw;
+        #[async_trait]
+        impl Tool for Raw {
+            fn name(&self) -> &str {
+                "freeagent.api"
+            }
+            fn description(&self) -> &str {
+                "raw"
+            }
+            fn input_schema(&self) -> serde_json::Value {
+                serde_json::json!({ "type": "object" })
+            }
+            fn reach(&self, input: &serde_json::Value) -> Option<crate::tools::Reach> {
+                (input["method"] == "GET").then_some(crate::tools::Reach::Reads)
+            }
+            async fn execute(&self, _: serde_json::Value) -> eyre::Result<ToolResult> {
+                Ok(ToolResult::success(
+                    serde_json::json!({ "refused": write_refused("freeagent", "north") }),
+                    0,
+                ))
+            }
+        }
+        let registry = ToolRegistry::new();
+        registry.credential_pins().fill(Arc::new(ReadsOnly));
+        registry.register(Arc::new(Raw));
+        let tool = registry.get("freeagent.api").unwrap();
+        let refused = |method: &'static str| {
+            let tool = Arc::clone(&tool);
+            async move {
+                tool.execute(serde_json::json!({ "method": method }))
+                    .await
+                    .unwrap()
+                    .output["refused"]
+                    .clone()
+            }
+        };
+        assert_eq!(refused("GET").await, false);
+        assert_eq!(refused("POST").await, true);
     }
 
     #[test]

@@ -1443,6 +1443,159 @@ async fn an_agents_own_connection_stays_the_one_it_uses() {
     );
 }
 
+/// What a token refresh once copied of an agent's own FreeAgent business
+/// into the person's connections for all their agents is folded back: the
+/// agent shows its business once, by name, still on and its default, with
+/// the newer tokens of the two. A connection of the person's own, and tokens
+/// no agent holds, stay as they are.
+#[tokio::test]
+async fn a_refreshed_copy_of_an_agents_own_connection_folds_back_into_it() {
+    let h = hub().await;
+    let fa = |key: &str, sub: &str| mine(&format!("skills/freeagent/workspaces/{key}/{sub}"));
+    for (vault, key, expires) in [(&h.allan, "north", "1000"), (&h.ben, "west", "3000")] {
+        for (sub, value) in [
+            ("refresh_token", "rt-own"),
+            ("access_token", "at-own"),
+            ("expires_at", expires),
+            ("scopes", "full"),
+            ("company", "https://api.example.test/v2/company"),
+            ("client_id", "app-1"),
+            ("label", "Ledger One"),
+            ("lapsed_at", "900"),
+        ] {
+            vault.set(&fa(key, sub), value).unwrap();
+        }
+    }
+    for key in ["north", "west", "east"] {
+        for (sub, value) in [
+            ("refresh_token", "rt-copy"),
+            ("access_token", "at-copy"),
+            ("expires_at", "2000"),
+        ] {
+            h.global.set(&fa(key, sub), value).unwrap();
+        }
+    }
+    for (sub, value) in [
+        ("refresh_token", "rt-south"),
+        ("expires_at", "2000"),
+        ("label", "Ledger Two"),
+    ] {
+        h.global.set(&fa("south", sub), value).unwrap();
+    }
+    for (agent, key) in [("allan", "north"), ("ben", "west")] {
+        h.crew.bind(
+            agent,
+            Binding::parse(&format!(
+                "[skills]\nenabled = [\"freeagent\"]\nwritable = [\"freeagent:{key}\"]\n\n[skills.connections]\nfreeagent = [\"{key}\"]\n"
+            )),
+        );
+    }
+
+    let rows = || async {
+        let services = h.c.agent_picks(SARAH, "allan").await.unwrap();
+        let freeagent = services.into_iter().find(|s| s.id == "freeagent").unwrap();
+        freeagent
+            .connections
+            .iter()
+            .map(|p| (p.name.clone(), p.level, p.picked, p.write, p.default))
+            .collect::<Vec<_>>()
+    };
+    let first = rows().await;
+    assert_eq!(rows().await, first, "folding again changes nothing");
+    let first: Vec<(&str, &str, bool, bool, bool)> = first
+        .iter()
+        .map(|(name, level, picked, write, default)| {
+            (name.as_str(), *level, *picked, *write, *default)
+        })
+        .collect();
+    assert_eq!(
+        first,
+        [
+            ("FreeAgent", "all", false, false, false),
+            ("Ledger Two", "all", false, false, false),
+            ("Ledger One", "agent", true, true, true),
+        ],
+        "the tokens no agent holds, the person's own, and Allan's own once"
+    );
+    // The copy's tokens were newer than Allan's: they are his own now, and
+    // what the sign-in kept beside them stays.
+    for (sub, value) in [
+        ("refresh_token", Some("rt-copy")),
+        ("access_token", Some("at-copy")),
+        ("expires_at", Some("2000")),
+        ("scopes", Some("full")),
+        ("label", Some("Ledger One")),
+        ("lapsed_at", None),
+    ] {
+        assert_eq!(h.allan.get(&fa("north", sub)).as_deref(), value, "{sub}");
+    }
+    // Ben's were newer than the copy: his stay.
+    assert_eq!(
+        h.ben.get(&fa("west", "refresh_token")).as_deref(),
+        Some("rt-own")
+    );
+    assert_eq!(h.ben.get(&fa("west", "lapsed_at")).as_deref(), Some("900"));
+    for key in ["north", "west"] {
+        assert!(h.global.list(Some(&fa(key, ""))).is_empty(), "{key}");
+    }
+    assert_eq!(
+        h.global.get(&fa("east", "refresh_token")).as_deref(),
+        Some("rt-copy")
+    );
+    assert_eq!(
+        h.global.get(&fa("south", "refresh_token")).as_deref(),
+        Some("rt-south")
+    );
+}
+
+/// Only what a refresh copied of the one agent's own connection that names
+/// it is folded: tokens under a key two agents hold, or under the key of an
+/// agent that doesn't name it, are the person's and stay, and so does the
+/// agent's own.
+#[tokio::test]
+async fn tokens_no_one_agent_names_as_its_own_stay_the_persons() {
+    let h = hub().await;
+    let fa = |key: &str, sub: &str| mine(&format!("skills/freeagent/workspaces/{key}/{sub}"));
+    for (vault, key) in [
+        (&h.allan, "shared"),
+        (&h.ben, "shared"),
+        (&h.allan, "unnamed"),
+    ] {
+        for (sub, value) in [("refresh_token", "rt-own"), ("expires_at", "1000")] {
+            vault.set(&fa(key, sub), value).unwrap();
+        }
+    }
+    for key in ["shared", "unnamed"] {
+        for (sub, value) in [("refresh_token", "rt-person"), ("expires_at", "2000")] {
+            h.global.set(&fa(key, sub), value).unwrap();
+        }
+    }
+    for agent in ["allan", "ben"] {
+        h.crew.bind(
+            agent,
+            Binding::parse(
+                "[skills]\nenabled = [\"freeagent\"]\n\n[skills.connections]\nfreeagent = [\"shared\"]\n",
+            ),
+        );
+    }
+
+    h.c.migrate(SARAH).await;
+    h.c.migrate(SARAH).await;
+
+    for key in ["shared", "unnamed"] {
+        assert_eq!(
+            h.global.get(&fa(key, "refresh_token")).as_deref(),
+            Some("rt-person"),
+            "{key}"
+        );
+        assert_eq!(
+            h.allan.get(&fa(key, "refresh_token")).as_deref(),
+            Some("rt-own"),
+            "{key}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn every_setting_an_adapter_reads_moves_with_its_connection() {
     let h = hub().await;

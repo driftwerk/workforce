@@ -575,7 +575,7 @@ impl Held {
 enum Gated {
     Settled(Held),
     Routed {
-        approval: RoutedApproval,
+        approval: Box<RoutedApproval>,
         ttl: Duration,
     },
     Ask(Asked),
@@ -652,13 +652,17 @@ impl GatedExecutor {
                 Outcome::Unattended,
                 Some(reason),
             );
+            tracing::info!(agent = %site.audit.agent_id, tool = %name, "a call needing a person's say was refused: nobody can be asked in this round");
             let reason = format!("{name} needs a person's say on this computer, and nobody can be asked here: {reason}");
             return Gated::Settled(Held::refused(reason.clone(), reason));
         }
         match outcome {
             GateOutcome::Blocked {
                 message, reason, ..
-            } => Gated::Settled(Held::ran(ToolExecution::blocked(message, reason))),
+            } => {
+                tracing::info!(agent = %site.audit.agent_id, tool = %name, "a call was blocked by the agent's gates");
+                Gated::Settled(Held::ran(ToolExecution::blocked(message, reason)))
+            }
             GateOutcome::Execute { exec_input, .. } => Gated::Settled(Held::ran(
                 execute_decided(
                     tools,
@@ -700,6 +704,7 @@ impl GatedExecutor {
         let router = self.router.as_deref();
         let agent_id = &self.site.audit.agent_id;
         let unreachable = || {
+            tracing::info!(agent = %agent_id, tool = %name, "a call needing approval was refused: none of its approvers can be reached");
             Gated::Settled(Held {
                 exec: ToolExecution::blocked(
                     UNREACHABLE_APPROVER.to_string(),
@@ -711,6 +716,7 @@ impl GatedExecutor {
         match self.resume() {
             RouteResume::Nowhere => match approval_route(router, agent_id, name) {
                 ApprovalDecision::Routed(route) => {
+                    tracing::info!(agent = %agent_id, tool = %name, "a call needing approval was refused: nothing here resumes it once approved");
                     let refusal = unresumable(&route.approver_user_ids, agent_id);
                     Gated::Settled(Held::refused(refusal.clone(), refusal))
                 }
@@ -725,7 +731,7 @@ impl GatedExecutor {
                         approver_user_ids,
                         ttl,
                     } => Gated::Routed {
-                        approval: RoutedApproval {
+                        approval: Box::new(RoutedApproval {
                             agent_id: agent_id.clone(),
                             request_id,
                             tool_name: name.to_string(),
@@ -748,7 +754,8 @@ impl GatedExecutor {
                             requester_user_id: self.site.audit.identity_id.clone(),
                             channel: self.ctx.channel_id.clone(),
                             thread: self.ctx.thread_id.clone(),
-                        },
+                            desk: self.ctx.desk.clone(),
+                        }),
                         ttl,
                     },
                     RouteResolution::DenyUnreachable => unreachable(),
@@ -788,7 +795,7 @@ impl GatedExecutor {
                     ROUTED_NEXT,
                 );
                 payload["approvers"] = approval.approver_user_ids.clone().into();
-                hand_off(routed, approval);
+                hand_off(routed, *approval);
                 ToolResult::success(payload, 0)
             }
             Gated::Ask(asked) => {
@@ -914,7 +921,7 @@ impl GatedExecutor {
             Gated::Settled(held) => held,
             Gated::Routed { approval, .. } => {
                 match &turn.routed {
-                    Some(routed) => hand_off(routed, approval),
+                    Some(routed) => hand_off(routed, *approval),
                     None => tracing::warn!(
                         request = %approval.request_id,
                         agent = %approval.agent_id,

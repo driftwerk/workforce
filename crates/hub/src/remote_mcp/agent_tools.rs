@@ -288,6 +288,7 @@ impl ChatTurn {
                     requester_user_id: routing.requester_user_id,
                     channel: None,
                     thread: None,
+                    desk: None,
                 };
                 self.state.send_modify(|s| s.routed.push(approval.clone()));
                 hand_off(routed, approval);

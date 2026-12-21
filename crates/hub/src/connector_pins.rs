@@ -58,7 +58,7 @@ pub fn pin_of(binding: &ConnectorBinding, path: &str) -> TierPin {
             return TierPin::Nothing;
         }
         return match workforce_common::connector_binding::instance_of(connector, path) {
-            Some(Some(instance)) if picks.iter().any(|p| p == instance) => TierPin::All,
+            Some(Some(instance)) if picks.iter().any(|p| p == instance) => TierPin::Named,
             Some(Some(_)) => TierPin::Nothing,
             // The listing: each instance's own read decides.
             Some(None) => TierPin::All,
@@ -338,8 +338,8 @@ mod tests {
         let ws = |key: &str| format!("skills/jira/workspaces/{key}/api_token");
         // Whichever level each is kept at: its own connection doesn't narrow
         // the ones it names.
-        assert_eq!(pin_of(&b, &ws("acme")), TierPin::All);
-        assert_eq!(pin_of(&b, &ws("globex")), TierPin::All);
+        assert_eq!(pin_of(&b, &ws("acme")), TierPin::Named);
+        assert_eq!(pin_of(&b, &ws("globex")), TierPin::Named);
         assert_eq!(pin_of(&b, &ws("initech")), TierPin::Nothing);
         assert_eq!(pin_of(&b, "skills/jira/workspaces/"), TierPin::All);
         assert_eq!(pin_of(&b, "skills/jira/api_token"), TierPin::Nothing);

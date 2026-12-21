@@ -3646,6 +3646,198 @@ async fn an_approved_turns_continuation_runs_armed_whatever_ran_since() {
     assert_eq!(approved.runs(), 2, "each approved call ran");
 }
 
+/// A CLI round of an agent acting on its own, in its person's Desk
+/// conversation, asks there what it may not do alone: the card lands in the
+/// conversation, the call runs exactly once when they approve it however
+/// often they answer, and not at all when they deny it, the agent told.
+#[tokio::test]
+async fn a_cli_rounds_ask_on_its_own_is_asked_on_desk_and_runs_once_approved() {
+    use crate::approvals::decide::{decide, Decided, Decider};
+    use workforce_agent::tools::approval::testing::{AskEveryCall, RecordingTool};
+    use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskScope, DeskTarget};
+    use workforce_core::policy::PermissionChoice;
+
+    let hub = hub(claude_first).await;
+    hub.claude_login(ALICE);
+    let service = &hub.service;
+    let tool = Arc::new(RecordingTool::default());
+    service
+        .tools
+        .register(Arc::clone(&tool) as Arc<dyn workforce_agent::tools::Tool>);
+    service.set_permission_gate(Arc::new(AskEveryCall));
+    let store: Arc<dyn crate::approvals::PendingApprovalStore> =
+        Arc::new(crate::approvals::SqlitePendingApprovalStore::in_memory().unwrap());
+    service.set_pending_approval_store(Arc::clone(&store));
+    let identities: Arc<dyn workforce_identity::store::IdentityStore> =
+        Arc::new(workforce_identity::sqlite::SqliteIdentityStore::in_memory().unwrap());
+    service.set_approval_router(Arc::new(crate::approvals::HubApprovalRouter::new(
+        None,
+        identities,
+        Arc::clone(&store),
+        Duration::from_secs(3600),
+    )));
+    let registry = Arc::new(crate::agent_registry::AgentRegistry::single(Arc::clone(
+        service,
+    )));
+    let weak = Arc::downgrade(&registry);
+    service.agent_registry.set(weak).expect("no registry yet");
+    let target = DeskTarget {
+        place: DeskPlace::Dm { thread: None },
+        channel: "desk:dm-1".into(),
+        device: None,
+        spoken: false,
+    };
+    let mut session = service
+        .sessions
+        .get_or_create("desk:dm-1", ALICE, service.agent_id.as_str())
+        .unwrap();
+    session.set_desk_origin(&target);
+    service.sessions.save(&session).unwrap();
+    let scope = DeskScope {
+        target,
+        owner: ALICE.into(),
+        attended: true,
+        relayed: false,
+        relayed_by: None,
+    };
+    let remove = |name: &str| {
+        calling(
+            &[("catalogue_remove_entry", json!({ "name": name }))],
+            "Asked.",
+        )
+    };
+    let asked = |message: &'static str| {
+        workforce_agent::runner::with_desk(
+            Some(scope.clone()),
+            service.process_message(
+                "desk:dm-1",
+                ALICE,
+                message,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+        )
+    };
+    let card = |seen: usize| async move {
+        for _ in 0..500 {
+            let session = service
+                .sessions
+                .get_or_create("desk:dm-1", ALICE, service.agent_id.as_str())
+                .unwrap();
+            let cards: Vec<String> = session
+                .messages
+                .iter()
+                .filter_map(|m| m.desk.as_ref())
+                .filter(|d| d.delivery == Some(DeliveryKind::Approval))
+                .filter_map(|d| d.request_id.clone())
+                .collect();
+            if cards.len() > seen {
+                assert_eq!(cards.len(), seen + 1, "asked once on Desk");
+                return cards[seen].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no card reached the Desk conversation");
+    };
+    let rounds = |n: usize| hub.claude.started(n);
+    // What the `n`th round was sent, once it has written it down.
+    let claude = &hub.claude;
+    let sent = |n: usize| async move {
+        for _ in 0..500 {
+            let text = claude.calls().get(n - 1).map(|c| c.text());
+            if let Some(text) = text.filter(|t| !t.is_empty()) {
+                return text;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("round {n} was never sent anything");
+    };
+
+    hub.claude.script(Some(1), &remove("figma"));
+    asked("remove figma").await.unwrap();
+    let approved = card(0).await;
+    assert!(
+        tool.runs().is_empty(),
+        "nothing runs before the person says"
+    );
+    assert_eq!(
+        store
+            .targets(&approved)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.approver_id)
+            .collect::<Vec<_>>(),
+        [ALICE],
+        "asked of its person alone"
+    );
+
+    hub.claude.reply(Some(2), &answer("Removed figma."));
+    let decided = decide(
+        &registry,
+        &approved,
+        Decider::Person(ALICE),
+        PermissionChoice::AllowOnce,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(decided, Decided::Resolved(_)), "{decided:?}");
+    tokio::time::timeout(Duration::from_secs(30), rounds(2))
+        .await
+        .expect("the approved turn resumed");
+    let again = decide(
+        &registry,
+        &approved,
+        Decider::Person(ALICE),
+        PermissionChoice::AllowOnce,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(again, Decided::AlreadyResolved(_)), "{again:?}");
+    for _ in 0..500 {
+        if !tool.runs().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        tool.runs(),
+        [json!({ "name": "figma" })],
+        "ran exactly once"
+    );
+    let resumed = sent(2).await;
+    assert!(
+        resumed.contains("[CALLS MADE FOR THIS TURN"),
+        "the CLI was told it ran: {resumed}"
+    );
+
+    hub.claude.script(Some(3), &remove("sketch"));
+    asked("remove sketch").await.unwrap();
+    let denied = card(1).await;
+    hub.claude.reply(Some(4), &answer("Left sketch."));
+    decide(
+        &registry,
+        &denied,
+        Decider::Person(ALICE),
+        PermissionChoice::DenyOnce,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), rounds(4))
+        .await
+        .expect("the denied turn resumed");
+    let told = sent(4).await;
+    assert!(told.contains("denied your request"), "{told}");
+    assert_eq!(tool.runs().len(), 1, "a denied call never runs");
+}
+
 #[tokio::test]
 async fn rerun_skips_a_message_the_person_moved_on_from() {
     let hub = hub(|_| {}).await;
