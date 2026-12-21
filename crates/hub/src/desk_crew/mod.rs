@@ -134,13 +134,15 @@ pub const TURN_BUDGET: usize = workforce_desk::rooms::TURN_BUDGET as usize;
 /// How often the watcher looks, how long it gathers what happened into one
 /// wake-up, how long a "minute" of `[oversight.wake]` is, and how long a
 /// boss conversation's turn waits for the person's own turn in the DM to
-/// end (shorter in tests).
+/// end, and the longest a boss's notices turn runs before it is cut off
+/// (shorter in tests).
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
     pub tick: Duration,
     pub coalesce: Duration,
     pub minute: Duration,
     pub free_within: Duration,
+    pub turn: Duration,
 }
 
 impl Default for Timing {
@@ -150,6 +152,7 @@ impl Default for Timing {
             coalesce: Duration::from_secs(60),
             minute: Duration::from_secs(60),
             free_within: Duration::from_secs(10 * 60),
+            turn: Duration::from_secs(30 * 60),
         }
     }
 }

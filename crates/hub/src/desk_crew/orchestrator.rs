@@ -49,10 +49,6 @@ pub(crate) const NOTICES_KIND: &str = "notices";
 /// reloading) before its notices are let go, a crew minute apart.
 const MAX_MISSES: u32 = 5;
 
-/// The longest a notices turn runs before it is let go as failed, in the
-/// crew's minutes: its notices are tried again, and the sweep comes back.
-pub(super) const TURN_MINUTES: u32 = 30;
-
 /// How long after a failed turn its notices are tried again, in the crew's
 /// minutes: once soon, then after a while.
 const RETRY_SOON_MINUTES: u32 = 1;
@@ -425,7 +421,7 @@ impl CrewHub {
             let ran = loop {
                 tokio::select! {
                     ran = &mut turn => break ran,
-                    () = tokio::time::sleep(self.timing.minute * TURN_MINUTES), if !stopped => {
+                    () = tokio::time::sleep(self.timing.turn), if !stopped => {
                         use crate::hub_core::live_turns::{Applied, Control};
                         let live = match service.sessions.find(&check_in_channel(boss), person) {
                             Ok(Some(s)) => service.live_turns.apply(&s.id, Control::Cancel).await,
@@ -439,7 +435,7 @@ impl CrewHub {
             // failure, never the person's Stop.
             let ran = match ran {
                 Err(Ran::Stopped) if stopped => {
-                    let why = format!("it ran past {TURN_MINUTES} minutes and was stopped");
+                    let why = "it ran past its time and was stopped".to_string();
                     self.turn_went(boss, Some(&why));
                     Err(Ran::Failed(why))
                 }
