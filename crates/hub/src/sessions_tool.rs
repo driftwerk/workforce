@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use eyre::Result;
 use serde::Deserialize;
 use workforce_agent::tools::{Tool, ToolResult};
+use workforce_common::seal::{Scopes, SEALED_SCOPES_KEY};
 use workforce_common::session::{
     SessionSearchResult, SessionStore, TranscriptEntry, PERSONAL_READ_KEY,
 };
@@ -61,15 +62,15 @@ struct SessionsInput {
 
 /// Whether the caller may read a session.
 enum Scope {
-    /// One of theirs; `personal` when it read their bank, which marks the
-    /// turn that reads it back ([`PERSONAL_READ_KEY`]).
+    /// One of theirs, with the scopes it read ([`workforce_common::seal`]),
+    /// which mark the turn that reads it back ([`PERSONAL_READ_KEY`]).
     Visible {
-        personal: bool,
+        scopes: Scopes,
     },
     /// Never a source: an eval's turns (one question's answer must not be
     /// found by the next, nor by the person's own chats), a conversation
-    /// left behind, and one that read the person's bank where the bank
-    /// can't be read either.
+    /// left behind, and one that read something private where that can't
+    /// be read either.
     Hidden,
     OtherUser,
     Missing,
@@ -186,15 +187,14 @@ impl SessionsTool {
         // matches. The counters drive the audit log below.
         let mut suppressed_other_user = 0usize;
         let mut suppressed_missing = 0usize;
-        let mut personal = std::collections::HashSet::new();
+        let mut scoped = std::collections::HashMap::new();
         let owned: Vec<SessionSearchResult> = raw
             .into_iter()
             .filter(|r| match self.scope(&r.session_id, &identity_id) {
-                Scope::Visible { personal: true } => {
-                    personal.insert(r.session_id.clone());
+                Scope::Visible { scopes } => {
+                    scoped.insert(r.session_id.clone(), scopes);
                     true
                 }
-                Scope::Visible { personal: false } => true,
                 Scope::Hidden => false,
                 Scope::OtherUser => {
                     suppressed_other_user += 1;
@@ -216,7 +216,12 @@ impl SessionsTool {
             );
         }
 
-        let read_personal = visible.iter().any(|r| personal.contains(&r.session_id));
+        let scopes: Scopes = visible
+            .iter()
+            .filter_map(|r| scoped.get(&r.session_id))
+            .flatten()
+            .cloned()
+            .collect();
         let results_json: Vec<serde_json::Value> = visible
             .iter()
             .map(|r| {
@@ -239,7 +244,8 @@ impl SessionsTool {
                 "results": results_json,
                 "suppressed_other_user": suppressed_other_user,
                 "suppressed_missing": suppressed_missing,
-                PERSONAL_READ_KEY: read_personal,
+                PERSONAL_READ_KEY: !scopes.is_empty(),
+                SEALED_SCOPES_KEY: scopes,
             }),
             start.elapsed().as_millis() as u64,
         ))
@@ -261,19 +267,19 @@ impl SessionsTool {
                 start.elapsed().as_millis() as u64,
             );
         };
-        let (entry, personal) = match self.scope(&session_id, &identity_id) {
+        let (entry, scopes) = match self.scope(&session_id, &identity_id) {
             // A turn's failure is no one's words: not read back as said.
-            Scope::Visible { personal } => (
+            Scope::Visible { scopes } => (
                 self.sessions
                     .read_archive_message(&session_id, &message_id)
                     .map(|entry| entry.filter(|e| !e.is_failure())),
-                personal,
+                scopes,
             ),
-            Scope::Hidden | Scope::OtherUser | Scope::Missing => (Ok(None), false),
+            Scope::Hidden | Scope::OtherUser | Scope::Missing => (Ok(None), Scopes::new()),
         };
         let elapsed = start.elapsed().as_millis() as u64;
         match entry {
-            Ok(Some(entry)) => ToolResult::success(read_result(&entry, personal), elapsed),
+            Ok(Some(entry)) => ToolResult::success(read_result(&entry, &scopes), elapsed),
             Ok(None) => ToolResult::failure(
                 format!("No message '{message_id}' in session '{session_id}'"),
                 elapsed,
@@ -284,18 +290,21 @@ impl SessionsTool {
 
     /// The one scope rule both actions apply: the caller's own sessions,
     /// never an eval's, nor one a boss left behind in a scope it no longer
-    /// oversees, nor one that read the person's bank where the bank itself
-    /// may not be read.
+    /// oversees, nor one that read something private where that may not be
+    /// read ([`crate::personal_access::seal_refusal`]).
     fn scope(&self, session_id: &str, identity_id: &str) -> Scope {
         match self.sessions.get(session_id) {
             Ok(Some(s)) if crate::turn_extraction::is_eval_channel(&s.channel) => Scope::Hidden,
             // Had while a boss in a scope it has left: that scope's.
             Ok(Some(s)) if crate::memory_fence::left_behind(&s) => Scope::Hidden,
-            Ok(Some(s)) if s.read_personal() && !crate::personal_access::may_read() => {
+            Ok(Some(s))
+                if s.read_personal()
+                    && crate::personal_access::seal_refusal(&s.read_scopes()).is_some() =>
+            {
                 Scope::Hidden
             }
             Ok(Some(s)) if s.owner == identity_id => Scope::Visible {
-                personal: s.read_personal(),
+                scopes: s.read_scopes(),
             },
             Ok(Some(_)) => Scope::OtherUser,
             _ => Scope::Missing,
@@ -317,7 +326,7 @@ fn scoped_identity(action: &str, start: Instant) -> Result<String, ToolResult> {
     })
 }
 
-fn read_result(entry: &TranscriptEntry, personal: bool) -> serde_json::Value {
+fn read_result(entry: &TranscriptEntry, scopes: &Scopes) -> serde_json::Value {
     serde_json::json!({
         "action": "read",
         "session_id": entry.session_id,
@@ -325,7 +334,8 @@ fn read_result(entry: &TranscriptEntry, personal: bool) -> serde_json::Value {
         "role": entry.role,
         "content": entry.content,
         "timestamp": entry.timestamp.to_rfc3339(),
-        PERSONAL_READ_KEY: personal,
+        PERSONAL_READ_KEY: !scopes.is_empty(),
+        SEALED_SCOPES_KEY: scopes,
     })
 }
 
@@ -446,6 +456,49 @@ mod tests {
             .await;
         assert_eq!(on_desk["count"], 1, "{on_desk}");
         assert_eq!(on_desk[PERSONAL_READ_KEY], true);
+        assert_eq!(on_desk[SEALED_SCOPES_KEY], serde_json::json!(["bank"]));
+    }
+
+    /// A conversation that read only what is sealed private is found in the
+    /// person's Slack DM, says it read nothing but that, and is never found
+    /// in a channel.
+    #[tokio::test]
+    async fn a_conversation_sealed_private_is_found_only_where_private_is_read() {
+        use workforce_agent::runner::{
+            CURRENT_CHANNEL_ID, CURRENT_CHAT_ORIGIN, CURRENT_WORKSPACE_ID,
+        };
+        let store = Arc::new(InMemorySessionStore::new());
+        let private = seed_session(store.as_ref(), "user-A", "cardiologist on Monday");
+        let mut marked = store.get(&private).unwrap().unwrap();
+        marked.mark_read_scopes(&Scopes::from([workforce_common::seal::PRIVATE.to_string()]));
+        store.save(&marked).unwrap();
+        let tool = SessionsTool::new(store.clone());
+        let search_in = |channel: &'static str| {
+            let tool = &tool;
+            CURRENT_USER_ID.scope(
+                "user-A".to_string(),
+                CURRENT_WORKSPACE_ID.scope(
+                    "T1".to_string(),
+                    CURRENT_CHANNEL_ID.scope(
+                        channel.to_string(),
+                        CURRENT_CHAT_ORIGIN.scope(true, async move {
+                            tool.execute(
+                                serde_json::json!({"action": "search", "query": "cardiologist"}),
+                            )
+                            .await
+                            .expect("execute")
+                            .output
+                        }),
+                    ),
+                ),
+            )
+        };
+        let in_channel = search_in("C1").await;
+        assert_eq!(in_channel["count"], 0, "{in_channel}");
+        let in_dm = search_in("D1").await;
+        assert_eq!(in_dm["count"], 1, "{in_dm}");
+        assert_eq!(in_dm[PERSONAL_READ_KEY], true);
+        assert_eq!(in_dm[SEALED_SCOPES_KEY], serde_json::json!(["private"]));
     }
 
     #[tokio::test]

@@ -731,14 +731,15 @@ impl TurnChain {
             }),
         )
         .await;
-        // A conversation that read the person's bank keeps nothing of any
-        // turn of it ([`workforce_agent::personal`]), from its first call.
-        // The routes are boxed before the layers nest them, which would
-        // otherwise overflow a worker thread's stack.
-        let read_personal = turn.session.read_personal();
+        // A conversation that read something private keeps nothing plain of
+        // any turn of it, and seals what it keeps to all it read
+        // ([`workforce_agent::personal`]), from its first call. The routes
+        // are boxed before the layers nest them, which would otherwise
+        // overflow a worker thread's stack.
+        let read_scopes = turn.session.read_scopes();
         let on_its_own = crate::sentinel_asks::on_its_own(service).await;
-        let routes = Box::pin(workforce_agent::personal::scoped(
-            read_personal,
+        let routes = Box::pin(workforce_agent::personal::scoped_with(
+            read_scopes,
             workforce_agent::runner::with_guard_keeper(
                 Some(keeps),
                 workforce_agent::runner::with_content_guard(

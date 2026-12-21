@@ -291,6 +291,8 @@ pub struct NotesTool {
     recall_scope: AgentRecallScope,
     /// Live resolved config; when present it wins over `recall_scope`.
     resolved: Option<crate::resolved_config::ConfigCell>,
+    /// Sealed memory ([`crate::sealed`]); the hub's installed one when unset.
+    sealed: Option<Arc<crate::sealed::SealedMemory>>,
 }
 
 /// `content` as a note file keeps it: marked with what outside content the
@@ -312,6 +314,7 @@ impl NotesTool {
             sessions: None,
             recall_scope: AgentRecallScope::default(),
             resolved: None,
+            sealed: None,
         }
     }
 
@@ -324,7 +327,38 @@ impl NotesTool {
             sessions: None,
             recall_scope: AgentRecallScope::default(),
             resolved: None,
+            sealed: None,
         }
+    }
+
+    /// Keep what a conversation that read something private writes in
+    /// `sealed`, not the hub's installed sealed memory.
+    pub fn with_sealed(mut self, sealed: Arc<crate::sealed::SealedMemory>) -> Self {
+        self.sealed = Some(sealed);
+        self
+    }
+
+    /// Keeps `content`, written in a conversation that read something
+    /// private, sealed to all it read ([`crate::sealed::turn`]).
+    async fn keep_sealed(&self, content: Option<String>, start: Instant) -> Result<ToolResult> {
+        let Some(content) = content.filter(|c| !c.is_empty()) else {
+            return Ok(ToolResult::failure(
+                "Missing 'content' — what should be written?",
+                start.elapsed().as_millis() as u64,
+            ));
+        };
+        crate::sealed::turn::answer(
+            self.sealed.clone().or_else(crate::sealed::installed),
+            self.agent_id.as_str(),
+            start,
+            |turn| async move {
+                Ok(turn
+                    .keep(&content, false)
+                    .await?
+                    .map(|item| crate::sealed::turn::kept(&item)))
+            },
+        )
+        .await
     }
 
     /// Apply the agent's effective `agent_recall_scope` so `read_daily`
@@ -549,10 +583,7 @@ impl Tool for NotesTool {
             "write_daily" | "append_memory" | "write_profile"
         ) && workforce_agent::personal::read()
         {
-            return Ok(ToolResult::failure(
-                crate::memory_tool::PERSONAL_KEPT_NOTHING,
-                start.elapsed().as_millis() as u64,
-            ));
+            return self.keep_sealed(input.content, start).await;
         }
 
         match input.action.as_str() {
@@ -1569,10 +1600,11 @@ mod tests {
         assert!(!result.output["has_task"].as_bool().unwrap());
     }
 
-    /// A turn that has read the person's bank writes no note, daily, memory
-    /// or profile; reading them still works.
+    /// On a hub that keeps nothing sealed, a turn that has read the person's
+    /// bank writes no note, daily, memory or profile; reading them still
+    /// works.
     #[tokio::test]
-    async fn a_turn_that_read_the_bank_writes_no_note() {
+    async fn a_turn_that_read_the_bank_writes_no_note_on_a_hub_without_sealed_memory() {
         let dir = tempfile::tempdir().unwrap();
         let tool = NotesTool::new(dir.path().to_path_buf());
         let refused = workforce_agent::personal::scoped(false, async {
@@ -1597,7 +1629,7 @@ mod tests {
                 let got = tool.execute(input).await.unwrap();
                 refused.push(
                     !got.success
-                        && got.error.as_deref() == Some(crate::memory_tool::PERSONAL_KEPT_NOTHING),
+                        && got.error.as_deref() == Some(crate::sealed::turn::SEALED_NOWHERE),
                 );
             }
             let read = tool
