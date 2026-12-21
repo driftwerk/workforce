@@ -144,6 +144,19 @@ impl InTurn {
         Ok(found)
     }
 
+    /// Every item readable here that matches `query` (all of them when it
+    /// is blank), the turn marked with their scopes; why not, in words,
+    /// where nothing sealed may be read.
+    pub(crate) async fn list(
+        &self,
+        query: &str,
+    ) -> Result<std::result::Result<Vec<SealedItem>, &'static str>> {
+        if let Some(why) = nothing_readable() {
+            return Ok(Err(why));
+        }
+        Ok(Ok(self.recall(query, super::SEALED_MAX).await?))
+    }
+
     /// Forgets the item `id` when it is the person's and readable here.
     pub(crate) async fn forget(&self, id: Uuid) -> Result<std::result::Result<(), &'static str>> {
         let wanted = super::item_id(id);
@@ -159,21 +172,34 @@ impl InTurn {
     /// Forgets everything the person sealed with this agent, in every scope,
     /// wherever any seal may be read: forgetting reveals nothing.
     pub(crate) async fn forget_all(&self) -> Result<std::result::Result<usize, &'static str>> {
-        if let Some(why) =
-            crate::personal_access::seal_refusal(&Scopes::from([PRIVATE.to_string()]))
-        {
+        if let Some(why) = nothing_readable() {
             return Ok(Err(why));
         }
         Ok(Ok(self.memory.forget_all(&self.owner).await?))
     }
 
+    /// The person's items whose every scope may be read here; none, and
+    /// nothing opened, where no scope may be.
     async fn readable(&self) -> Result<Vec<SealedItem>> {
+        let here = crate::personal_access::readable_scopes();
+        if here.is_empty() {
+            return Ok(Vec::new());
+        }
         Ok(self
             .memory
             .items(&self.owner)
             .await?
             .into_iter()
-            .filter(|i| crate::personal_access::seal_refusal(&i.scopes).is_none())
+            .filter(|i| i.scopes.is_subset(&here))
             .collect())
     }
+}
+
+/// Why nothing sealed may be read in the run in hand; `None` when some
+/// scope may.
+fn nothing_readable() -> Option<&'static str> {
+    crate::personal_access::readable_scopes()
+        .is_empty()
+        .then(|| crate::personal_access::seal_refusal(&Scopes::from([PRIVATE.to_string()])))
+        .flatten()
 }

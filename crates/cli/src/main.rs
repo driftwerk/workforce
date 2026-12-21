@@ -8174,10 +8174,11 @@ rules:
                     let wf_config = workforce_common::settings::WorkforceConfig::load(&config)?;
                     let new_passphrase = new_vault_passphrase(new_key_file.as_deref())?;
                     let moving = new_passphrase.is_some();
-                    let summary = migrate::rotate_key(&wf_config, new_passphrase.clone()).await?;
+                    // Sealed memory first: a failure there leaves the vault as it was.
                     if let Some(new_passphrase) = &new_passphrase {
                         workforce_hub::sealed::postgres::rotate(&wf_config, new_passphrase).await?;
                     }
+                    let summary = migrate::rotate_key(&wf_config, new_passphrase).await?;
                     println!(
                         "{} Re-sealed {} secret(s) in {} vault(s) under a new key.",
                         style("🔑").bold(),
@@ -8224,6 +8225,11 @@ rules:
                     println!(
                         "{} Restart every hub that uses this vault with the new key; until \
                          then they refuse vault writes, as they can no longer read the file.",
+                        style("⚠").yellow().bold()
+                    );
+                    println!(
+                        "{} A hub that keeps sealed memory in Postgres opens it only with the key \
+                         it was sealed under: rotate such a hub's key with --config instead.",
                         style("⚠").yellow().bold()
                     );
                 }
@@ -8396,8 +8402,8 @@ rules:
                 }
                 VaultCommand::RetireKey { config } => {
                     let wf_config = workforce_common::settings::WorkforceConfig::load(&config)?;
-                    let retired = migrate::retire_key(&wf_config).await?
-                        + workforce_hub::sealed::postgres::retire(&wf_config).await?;
+                    let retired = workforce_hub::sealed::postgres::retire(&wf_config).await?
+                        + migrate::retire_key(&wf_config).await?;
                     println!(
                         "{} Retired {retired} key wrap(s); only the configured passphrase opens the \
                          vault now.",

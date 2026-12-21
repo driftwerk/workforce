@@ -9,7 +9,8 @@
 //! marking a run marks the runs it is part of, and a run begun inside one
 //! that has read it starts read. The flag also keeps which scopes the run
 //! read ([`workforce_common::seal`]): a private connector's, or a sealed
-//! memory's, so what the run keeps is sealed to all of them. Runs side by side are kept apart.
+//! memory's, so what the run keeps is sealed to all of them. Runs side by
+//! side are kept apart.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -154,9 +155,11 @@ pub fn mark() {
 }
 
 /// Marks the run in hand, and those it is part of, as having read
-/// `scopes`.
+/// `scopes`; no scopes, no mark.
 pub fn mark_scopes(scopes: &Scopes) {
-    let _ = RUN.try_with(|r| r.mark(scopes));
+    if !scopes.is_empty() {
+        let _ = RUN.try_with(|r| r.mark(scopes));
+    }
 }
 
 /// The scopes the run in hand has read: none outside any run, or when it
@@ -274,7 +277,16 @@ mod tests {
     #[tokio::test]
     async fn a_run_keeps_the_scopes_it_read_and_hands_them_up() {
         let scopes = |names: &[&str]| -> Scopes { names.iter().map(|n| n.to_string()).collect() };
-        assert!(scopes_outside_any_run_are_none());
+        mark_scopes(&scopes(&["private"]));
+        assert!(self::scopes().is_empty(), "outside any run, none");
+        assert!(
+            !scoped(false, async {
+                mark_scopes(&Scopes::new());
+                read()
+            })
+            .await,
+            "marking no scopes reads nothing"
+        );
         let (inner, outer) = scoped(false, async {
             let inner = scoped(false, async {
                 calling("bank.accounts");
@@ -309,11 +321,6 @@ mod tests {
         .await;
         assert_eq!(seeded, (true, (true, scopes(&["private"]))));
         assert!(scoped(false, async { self::scopes() }).await.is_empty());
-    }
-
-    fn scopes_outside_any_run_are_none() -> bool {
-        mark_scopes(&Scopes::from(["private".to_string()]));
-        scopes().is_empty()
     }
 
     #[tokio::test]

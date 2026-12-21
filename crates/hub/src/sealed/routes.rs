@@ -70,7 +70,8 @@ async fn list(
     async {
         let (owner, memory) = caller(&state, &headers, q.token.as_deref(), &agent).await?;
         let items = memory.items(&owner).await.map_err(failed)?;
-        Ok::<_, ConversationError>(Json(json!({ "items": items })))
+        let full = items.len() >= super::SEALED_MAX;
+        Ok::<_, ConversationError>(Json(json!({ "items": items, "full": full })))
     }
     .await
     .into_response()

@@ -50,23 +50,49 @@ pub fn installed() -> Option<Arc<SealedMemory>> {
 }
 
 /// Opens the hub's sealed memory and makes it this process's: on Postgres,
-/// under the vault master key. Without either, or when the store can't be
-/// opened (said in the log), nothing is kept sealed on this hub.
+/// under the vault master key. Without either, or when this vault key opens
+/// no root, nothing is kept sealed on this hub. When it can't be opened
+/// just now (Postgres unreachable), it is tried again in the background,
+/// so no instance keeps nothing while another keeps it.
 pub async fn install(config: &workforce_common::settings::WorkforceConfig) {
     #[cfg(feature = "postgres")]
+    if !opened(config).await {
+        let config = config.clone();
+        tokio::spawn(async move {
+            let mut wait = std::time::Duration::from_secs(5);
+            loop {
+                tokio::time::sleep(wait).await;
+                if opened(&config).await {
+                    return;
+                }
+                wait = (wait * 2).min(std::time::Duration::from_secs(300));
+            }
+        });
+    }
+    #[cfg(not(feature = "postgres"))]
+    let _ = config;
+}
+
+/// Whether opening sealed memory came to an end: installed, or not kept on
+/// this hub. False when it failed and is worth trying again.
+#[cfg(feature = "postgres")]
+async fn opened(config: &workforce_common::settings::WorkforceConfig) -> bool {
     match postgres::open(config).await {
         Ok(Some(sealed)) => {
             if INSTALLED.set(Arc::new(sealed)).is_err() {
                 tracing::warn!("Sealed memory was installed twice; the first is kept");
             }
+            true
         }
-        Ok(None) => {}
+        Ok(None) => true,
         Err(e) => {
-            tracing::error!(error = %format!("{e:#}"), "Sealed memory can't be opened: nothing is kept sealed on this hub")
+            tracing::error!(
+                error = %format!("{e:#}"),
+                "Sealed memory can't be opened yet: nothing is kept sealed on this hub until it is"
+            );
+            false
         }
     }
-    #[cfg(not(feature = "postgres"))]
-    let _ = config;
 }
 
 /// Whose sealed items they are: one person's, with one agent.
@@ -228,7 +254,9 @@ impl SealedMemory {
     }
 
     /// Moves everything `from` keeps to `into` (one person's two names,
-    /// merged), sealed afresh under `into`'s key: how many moved.
+    /// merged), each item sealed afresh under `into`'s key and only then
+    /// forgotten under `from`'s, so a merge stopped part way (`into` full)
+    /// leaves nothing twice and picks up where it stopped: how many moved.
     pub async fn reassign(&self, from: &Owner, into: &Owner) -> Result<usize> {
         let items = self.items(from).await?;
         for item in &items {
@@ -238,9 +266,13 @@ impl SealedMemory {
                 .is_none()
             {
                 eyre::bail!(
-                    "{} keeps as much sealed as one may: nothing more moved",
-                    into.identity
+                    "{} keeps as much sealed as one may: the rest stays under {}",
+                    into.identity,
+                    from.identity
                 );
+            }
+            if let Some(id) = parse_id(&item.id) {
+                self.rows.delete(from, id).await?;
             }
         }
         self.rows.shred(from).await?;
@@ -282,7 +314,7 @@ fn seal_row(
 ) -> Result<SealedRow> {
     let id = Uuid::new_v4();
     let Sealed { nonce, ciphertext } =
-        dek.seal(&aad(dek.id(), owner, id, seal), content.as_bytes())?;
+        dek.seal(&aad(dek.id(), owner, id, seal, kept_at), content.as_bytes())?;
     Ok(SealedRow {
         id,
         key_id: dek.id(),
@@ -296,7 +328,10 @@ fn seal_row(
 fn open_row(dek: &Dek, owner: &Owner, row: &SealedRow) -> Result<SealedItem> {
     eyre::ensure!(row.key_id == dek.id(), "sealed under another data key");
     let sealed = Sealed::from_parts(&row.nonce, &row.ciphertext)?;
-    let plain = dek.open(&aad(row.key_id, owner, row.id, &row.seal), &sealed)?;
+    let plain = dek.open(
+        &aad(row.key_id, owner, row.id, &row.seal, row.kept_at),
+        &sealed,
+    )?;
     Ok(SealedItem {
         id: item_id(row.id),
         content: String::from_utf8(plain.to_vec())?,
@@ -305,9 +340,10 @@ fn open_row(dek: &Dek, owner: &Owner, row: &SealedRow) -> Result<SealedItem> {
     })
 }
 
-/// What an item's seal is bound to: its data key, owner, id and seal, each
-/// length-framed, so a row moved or resealed in the database never opens.
-fn aad(key_id: Uuid, owner: &Owner, id: Uuid, seal: &Scopes) -> Vec<u8> {
+/// What an item's seal is bound to: its data key, owner, id, seal and when
+/// it was kept, each length-framed, so a row moved, resealed or redated in
+/// the database never opens.
+fn aad(key_id: Uuid, owner: &Owner, id: Uuid, seal: &Scopes, kept_at: DateTime<Utc>) -> Vec<u8> {
     let seal = seal
         .iter()
         .map(String::as_str)
@@ -320,6 +356,7 @@ fn aad(key_id: Uuid, owner: &Owner, id: Uuid, seal: &Scopes) -> Vec<u8> {
         &framed(&owner.agent),
         id.as_bytes(),
         &framed(&seal),
+        &kept_at.timestamp_micros().to_be_bytes(),
     ]
     .concat()
 }
@@ -330,17 +367,20 @@ fn framed(s: &str) -> Vec<u8> {
 }
 
 /// The `max` of `items` that best match `query`: those sharing the most of
-/// its words, ties to the newest; with no words, the newest.
+/// its words, ties to the newest; with a blank query, the newest. Short
+/// words and common ones say nothing of what is asked, so they match
+/// nothing: a recall about something else never brings a sealed item into
+/// the turn.
 pub fn rank(items: Vec<SealedItem>, query: &str, max: usize) -> Vec<SealedItem> {
-    let words = words_of(query);
-    if words.is_empty() {
+    if query.trim().is_empty() {
         return items.into_iter().take(max).collect();
     }
+    let words = words_of(query);
     let mut scored: Vec<(usize, SealedItem)> = items
         .into_iter()
         .map(|item| {
             let have = words_of(&item.content);
-            (words.iter().filter(|w| have.contains(*w)).count(), item)
+            (words.intersection(&have).count(), item)
         })
         .filter(|(score, _)| *score > 0)
         .collect();
@@ -348,10 +388,20 @@ pub fn rank(items: Vec<SealedItem>, query: &str, max: usize) -> Vec<SealedItem> 
     scored.into_iter().take(max).map(|(_, item)| item).collect()
 }
 
+/// Words no recall is about.
+const COMMON: &[&str] = &[
+    "about", "after", "all", "and", "any", "are", "been", "but", "can", "could", "did", "does",
+    "for", "from", "had", "has", "have", "her", "him", "his", "how", "into", "its", "just", "keep",
+    "kept", "know", "more", "not", "now", "our", "out", "she", "should", "some", "than", "that",
+    "the", "their", "them", "then", "there", "they", "this", "was", "were", "what", "when",
+    "where", "which", "who", "why", "will", "with", "would", "you", "your",
+];
+
 fn words_of(text: &str) -> std::collections::BTreeSet<String> {
     text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() > 1)
+        .filter(|w| w.chars().count() > 2)
         .map(str::to_lowercase)
+        .filter(|w| !COMMON.contains(&w.as_str()))
         .collect()
 }
 
@@ -633,8 +683,12 @@ mod tests {
             found,
             ["The rent account is NatWest", "Rent goes out on the 3rd"]
         );
-        assert_eq!(rank(items.clone(), "", 2).len(), 2);
-        assert!(rank(items, "holiday", 5).is_empty());
+        assert_eq!(rank(items.clone(), " ", 2).len(), 2);
+        assert!(rank(items.clone(), "holiday", 5).is_empty());
+        assert!(
+            rank(items, "what's on the go for us?", 5).is_empty(),
+            "short and common words match nothing"
+        );
     }
 
     #[test]

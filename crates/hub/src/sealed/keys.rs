@@ -126,7 +126,8 @@ async fn opened<'a>(
 
 /// The root key `passphrase` opens, made now when there is none yet;
 /// `None` when there is one this passphrase doesn't open (the vault key
-/// changed without `rotate-key`), which is never replaced.
+/// changed without `rotate-key`), which is never replaced. A root is never
+/// made while data keys another wrapped are stored: it would open none.
 pub async fn open_root(pool: &PostgresPool, passphrase: &str) -> Result<Option<MasterKey>> {
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
@@ -134,6 +135,13 @@ pub async fn open_root(pool: &PostgresPool, passphrase: &str) -> Result<Option<M
     let stored = wraps(&tx).await?;
     let root = match stored.is_empty() {
         true => {
+            let orphaned: bool = tx
+                .query_one("SELECT EXISTS (SELECT 1 FROM data_keys)", &[])
+                .await?
+                .get(0);
+            if orphaned {
+                bail!("sealed memory's data keys are stored but its root key's wraps are gone");
+            }
             let mut root = Zeroizing::new([0u8; KEY_LEN]);
             rand::rngs::OsRng.try_fill_bytes(root.as_mut())?;
             insert_wrap(&tx, passphrase, &root).await?;

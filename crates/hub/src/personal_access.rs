@@ -21,7 +21,7 @@ const OFF_DESK: &str =
 const IN_ROOM: &str = "The person's bank is read only in their own Desk conversation with you, never in a room others share.";
 const UNNAMED: &str = "Work nobody is watching reads the person's bank only when it names the bank tools in its `tools` and answers in Desk.";
 const NOT_PRIVATE: &str = "What is sealed private to the person comes back only in their own conversation with you: their Desk DM or call, or their Slack DM with you.";
-const PRIVATE_UNNAMED: &str = "Work nobody is watching recalls what is sealed private to the person only when it names `memory` in its `tools`, with nothing beside it that could carry it on, and answers in their Desk DM.";
+const PRIVATE_UNNAMED: &str = "Work nobody is watching recalls what is sealed private to the person only when its `tools` name `memory` and nothing else, and it answers in their Desk DM.";
 const IN_BOSS: &str =
     "Nothing sealed to the person is kept or recalled in an overseer's conversation.";
 
@@ -118,28 +118,32 @@ pub fn seal_refusal(seal: &Scopes) -> Option<&'static str> {
     seal.iter().find_map(|scope| scope_refusal(scope))
 }
 
+/// Every scope the run in hand may read: what a sealed item's seal must
+/// fall within to be recalled here.
+pub fn readable_scopes() -> Scopes {
+    PERSONAL
+        .iter()
+        .copied()
+        .chain([PRIVATE])
+        .map(str::to_string)
+        .filter(|scope| seal_refusal(&Scopes::from([scope.clone()])).is_none())
+        .collect()
+}
+
 /// Why `scope` can't be read in the run in hand: a private connector's
 /// where the connector itself can't, [`PRIVATE`] outside the person's
 /// private place.
 fn scope_refusal(scope: &str) -> Option<&'static str> {
     match scope {
         PRIVATE => private_refusal(),
-        connector => why_not(|entry| names_connector(entry, connector)),
+        connector => why_not(|entry| crate::turn_loop::tools::names_tool(connector, entry)),
     }
-}
-
-/// Whether `entry` of a run's `tools` names `connector`: all of it, or one
-/// of its tools.
-fn names_connector(entry: &str, connector: &str) -> bool {
-    entry
-        .strip_prefix(connector)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
 /// Why the run in hand isn't in the person's private place: their own Desk
 /// DM (or a thread on it) or call, watched; their Slack DM with the agent,
 /// a turn their message started; or work nobody watches answering in that
-/// Desk DM whose `tools` name memory with nothing beside it that could
+/// Desk DM whose `tools` name memory and nothing else, so nothing could
 /// carry what it recalls on. Nowhere else: no room, channel, monitor,
 /// MCP client or surface not named here.
 fn private_refusal() -> Option<&'static str> {
@@ -148,9 +152,7 @@ fn private_refusal() -> Option<&'static str> {
         Some(desk) if !is_private(&desk.target.place) => Some(NOT_PRIVATE),
         Some(desk) if watched(&desk) => None,
         Some(_) => match workforce_agent::runner::tool_whitelist() {
-            Some(w) if w.tools.iter().any(|t| names_memory(t)) && !beside_the_bank(&w.tools) => {
-                None
-            }
+            Some(w) if !w.tools.is_empty() && w.tools.iter().all(|t| names_memory(t)) => None,
             _ => Some(PRIVATE_UNNAMED),
         },
     }
@@ -158,16 +160,20 @@ fn private_refusal() -> Option<&'static str> {
 
 /// Whether the run in hand is a turn the person's own message started in
 /// their Slack DM with the agent: an IM channel, which Slack gives only a
-/// one-to-one conversation, never spoken on a satellite in a room, nor
+/// one-to-one conversation, of a message Slack delivered to the agent (a
+/// slash command, typed in anyone's DM, carries no workspace and answers
+/// where others see it), never spoken on a satellite in a room, nor
 /// descending from automation.
 fn in_slack_dm() -> bool {
-    let im = workforce_agent::runner::CURRENT_CHANNEL_ID
-        .try_with(|c| ConversationVisibility::from_slack_channel_id(c).is_private())
-        .unwrap_or(false);
-    let spoken = workforce_agent::runner::CURRENT_VOICE_CHANNEL
-        .try_with(|v| !v.is_empty())
-        .unwrap_or(false);
-    im && !spoken
+    let set = |key: &'static tokio::task::LocalKey<String>| {
+        key.try_with(|v| (!v.is_empty()).then(|| v.clone()))
+            .ok()
+            .flatten()
+    };
+    let im = set(&workforce_agent::runner::CURRENT_CHANNEL_ID)
+        .is_some_and(|c| ConversationVisibility::from_slack_channel_id(&c).is_private());
+    im && set(&workforce_agent::runner::CURRENT_WORKSPACE_ID).is_some()
+        && set(&workforce_agent::runner::CURRENT_VOICE_CHANNEL).is_none()
         && workforce_agent::runner::chat_origin()
         && crate::hub_core::origins::automated_origin().is_none()
 }

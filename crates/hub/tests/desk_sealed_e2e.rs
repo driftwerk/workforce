@@ -132,6 +132,7 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
     assert_eq!(status, 200, "{listed}");
     assert_eq!(contents(&listed).len(), 2);
     assert_eq!(listed["items"][1]["scopes"], json!(["bank"]));
+    assert_eq!(listed["full"], false);
 
     let (_, others) = call(addr, &theirs, get.clone(), mine).await;
     assert!(

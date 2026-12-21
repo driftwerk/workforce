@@ -342,22 +342,24 @@ impl MemoryTool {
     }
 
     /// The sealed items readable here that match `query`; none when the
-    /// hub keeps none, no one is in scope, or none may be read here.
+    /// hub keeps none, no one is in scope, none may be read here, or the
+    /// query is blank (listing them is the `sealed` action's).
     async fn recall_sealed(&self, query: &str, max: usize) -> Result<Vec<SealedItem>> {
         match self.sealed_in_turn() {
-            Ok(turn) => turn.recall(query, max).await,
-            Err(_) => Ok(Vec::new()),
+            Ok(turn) if !query.trim().is_empty() => turn.recall(query, max).await,
+            _ => Ok(Vec::new()),
         }
     }
 
     async fn handle_sealed(&self, input: MemoryInput, start: Instant) -> Result<ToolResult> {
         let query = input.query.unwrap_or_default();
         self.sealed_answer(start, |turn| async move {
-            let items = turn.recall(&query, crate::sealed::SEALED_MAX).await?;
-            Ok(Ok(marked(
-                serde_json::json!({ "sealed": items, "count": items.len() }),
-                &scopes_of(&items),
-            )))
+            Ok(turn.list(&query).await?.map(|items| {
+                marked(
+                    serde_json::json!({ "sealed": items, "count": items.len() }),
+                    &scopes_of(&items),
+                )
+            }))
         })
         .await
     }

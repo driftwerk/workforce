@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use workforce_agent::runner::{
     with_desk, with_tool_whitelist, ToolWhitelist, CURRENT_CHANNEL_ID, CURRENT_CHAT_ORIGIN,
-    CURRENT_MEMORY_FENCE, CURRENT_USER_ID, CURRENT_VOICE_CHANNEL,
+    CURRENT_MEMORY_FENCE, CURRENT_USER_ID, CURRENT_VOICE_CHANNEL, CURRENT_WORKSPACE_ID,
 };
 use workforce_agent::tools::Tool;
 use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget};
@@ -123,7 +123,15 @@ fn in_desk_dm<F: Future>(fut: F) -> impl Future<Output = F::Output> {
     with_desk(desk(DeskPlace::Dm { thread: None }, true, false), fut)
 }
 
+/// A turn of a message Slack delivered in `channel`.
 async fn in_slack<F: Future>(channel: &str, chat: bool, fut: F) -> F::Output {
+    CURRENT_WORKSPACE_ID
+        .scope("T1".into(), in_slack_command(channel, chat, fut))
+        .await
+}
+
+/// A turn of a slash command typed in `channel`: no workspace.
+async fn in_slack_command<F: Future>(channel: &str, chat: bool, fut: F) -> F::Output {
     CURRENT_CHANNEL_ID
         .scope(channel.to_string(), CURRENT_CHAT_ORIGIN.scope(chat, fut))
         .await
@@ -276,6 +284,15 @@ async fn sealed_items_never_come_back_outside_the_private_place() {
         unscoped.is_empty(),
         "an MCP client, the CLI, a worker: no place at all"
     );
+    let command = as_person(
+        "ann",
+        in_slack_command("D42", true, kat.recalled("dentist rent")),
+    )
+    .await;
+    assert!(
+        command.is_empty(),
+        "a slash command, typed in anyone's DM, answers where others see it"
+    );
     let spoken = as_person(
         "ann",
         in_slack(
@@ -331,7 +348,11 @@ async fn unwatched_work_recalls_only_naming_the_scope_and_nothing_outward() {
             ),
         )
     };
-    assert_eq!(unwatched(Some(&["bank", "memory"])).await.len(), 2);
+    assert_eq!(
+        unwatched(Some(&["bank", "memory"])).await,
+        ["rent leaves NatWest on the 3rd"],
+        "beside the bank's tools, only what is sealed to the bank"
+    );
     assert_eq!(
         unwatched(Some(&["memory.recall"])).await,
         ["the dentist visit is about an abscess"]
@@ -548,4 +569,22 @@ async fn forgetting_is_the_person_s_where_the_seal_may_be_read_and_forget_all_re
     assert!(as_person("ann", in_desk_dm(kat.recalled("dentist rent")))
         .await
         .is_empty());
+}
+
+#[tokio::test]
+async fn a_recall_about_something_else_brings_nothing_sealed_and_marks_nothing() {
+    let kat = Kat::new();
+    ann_keeps(&kat).await;
+    let (seen, read) = as_person(
+        "ann",
+        in_desk_dm(conversation(async {
+            (
+                kat.recalled("what's on the go for us?").await,
+                workforce_agent::personal::read(),
+            )
+        })),
+    )
+    .await;
+    assert!(seen.is_empty());
+    assert!(!read, "nothing sealed came into the turn");
 }

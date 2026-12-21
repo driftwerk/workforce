@@ -122,6 +122,9 @@ pub async fn retire(config: &WorkforceConfig) -> Result<usize> {
     }
 }
 
+/// Each insert locks its data key's row, so keeps of one person with one
+/// agent count and insert one at a time (never past [`SEALED_MAX`]), and
+/// none lands once a shred has taken the key.
 pub struct PostgresSealedRows {
     pool: PostgresPool,
 }
@@ -177,37 +180,47 @@ impl SealedRows for PostgresSealedRows {
     }
 
     async fn insert(&self, owner: &Owner, row: &SealedRow) -> Result<Inserted> {
-        let seal: Vec<&str> = row.seal.iter().map(String::as_str).collect();
-        let inserted = self
-            .pool
-            .get()
-            .await?
-            .execute(
-                "INSERT INTO items \
-                 (item_id, key_id, identity_id, agent_id, seal, nonce, ciphertext, kept_at) \
-                 SELECT $1, $2, $3, $4, $5, $6, $7, $8 \
-                 WHERE (SELECT count(*) FROM items WHERE identity_id = $3 AND agent_id = $4) < $9",
-                &[
-                    &row.id,
-                    &row.key_id,
-                    &owner.identity,
-                    &owner.agent,
-                    &seal,
-                    &row.nonce,
-                    &row.ciphertext,
-                    &row.kept_at,
-                    &i64::try_from(SEALED_MAX)?,
-                ],
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let keyed = tx
+            .query_opt(
+                "SELECT 1 FROM data_keys WHERE key_id = $1 AND identity_id = $2 AND agent_id = $3 \
+                 FOR UPDATE",
+                &[&row.key_id, &owner.identity, &owner.agent],
             )
-            .await;
-        match inserted {
-            Ok(0) => Ok(Inserted::Full),
-            Ok(_) => Ok(Inserted::Kept),
-            Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION) => {
-                Ok(Inserted::KeyGone)
-            }
-            Err(e) => Err(e.into()),
+            .await?;
+        if keyed.is_none() {
+            return Ok(Inserted::KeyGone);
         }
+        let held: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM items WHERE identity_id = $1 AND agent_id = $2",
+                &[&owner.identity, &owner.agent],
+            )
+            .await?
+            .get(0);
+        if usize::try_from(held)? >= SEALED_MAX {
+            return Ok(Inserted::Full);
+        }
+        let seal: Vec<&str> = row.seal.iter().map(String::as_str).collect();
+        tx.execute(
+            "INSERT INTO items \
+             (item_id, key_id, identity_id, agent_id, seal, nonce, ciphertext, kept_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            &[
+                &row.id,
+                &row.key_id,
+                &owner.identity,
+                &owner.agent,
+                &seal,
+                &row.nonce,
+                &row.ciphertext,
+                &row.kept_at,
+            ],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Inserted::Kept)
     }
 
     async fn rows(&self, owner: &Owner) -> Result<Option<(WrappedKey, Vec<SealedRow>)>> {
@@ -362,7 +375,8 @@ mod tests {
             let client = pool.get().await.unwrap();
             let dump: String = client
                 .query_one(
-                    "SELECT string_agg(encode(ciphertext, 'escape') || encode(nonce, 'escape'), '') FROM items",
+                    "SELECT string_agg(encode(ciphertext, 'escape') || encode(nonce, 'escape'), '') \
+                     FROM items",
                     &[],
                 )
                 .await
@@ -385,23 +399,42 @@ mod tests {
             let pool = migrated(pool).await.unwrap();
             let memory = instance(&pool, SECRET).await.unwrap();
             let (ann, bob) = (owner("ann"), owner("bob"));
-            memory.keep(&ann, &scopes(&["bank"]), "overdrawn").await.unwrap();
-            memory.keep(&bob, &scopes(&["private"]), "bob's").await.unwrap();
-            let client = pool.get().await.unwrap();
-            client
-                .execute("UPDATE items SET seal = ARRAY['private'] WHERE identity_id = 'ann'", &[])
+            memory
+                .keep(&ann, &scopes(&["bank"]), "overdrawn")
                 .await
                 .unwrap();
-            assert!(memory.items(&ann).await.unwrap().is_empty(), "a widened seal doesn't open");
+            memory
+                .keep(&bob, &scopes(&["private"]), "bob's")
+                .await
+                .unwrap();
+            let client = pool.get().await.unwrap();
             client
                 .execute(
-                    "UPDATE items SET identity_id = 'bob', key_id = \
-                     (SELECT key_id FROM data_keys WHERE identity_id = 'bob') WHERE identity_id = 'ann'",
+                    "UPDATE items SET seal = ARRAY['private'] WHERE identity_id = 'ann'",
                     &[],
                 )
                 .await
                 .unwrap();
-            let bobs: Vec<String> = memory.items(&bob).await.unwrap().into_iter().map(|i| i.content).collect();
+            assert!(
+                memory.items(&ann).await.unwrap().is_empty(),
+                "a widened seal doesn't open"
+            );
+            client
+                .execute(
+                    "UPDATE items SET identity_id = 'bob', key_id = \
+                     (SELECT key_id FROM data_keys WHERE identity_id = 'bob') \
+                     WHERE identity_id = 'ann'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            let bobs: Vec<String> = memory
+                .items(&bob)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|i| i.content)
+                .collect();
             assert_eq!(bobs, ["bob's"], "ann's row under bob's key doesn't open");
         })
         .await;
@@ -457,20 +490,35 @@ mod tests {
             let pool = migrated(pool).await.unwrap();
             let memory = instance(&pool, SECRET).await.unwrap();
             let ann = owner("ann");
-            memory.keep(&ann, &scopes(&["private"]), "first").await.unwrap().unwrap();
+            memory
+                .keep(&ann, &scopes(&["private"]), "first")
+                .await
+                .unwrap()
+                .unwrap();
             pool.get()
                 .await
                 .unwrap()
                 .execute(
-                    "INSERT INTO items (item_id, key_id, identity_id, agent_id, seal, nonce, ciphertext) \
-                     SELECT gen_random_uuid(), key_id, identity_id, agent_id, seal, nonce, ciphertext \
-                     FROM items, generate_series(2, $1)",
+                    "INSERT INTO items \
+                     (item_id, key_id, identity_id, agent_id, seal, nonce, ciphertext) \
+                     SELECT gen_random_uuid(), key_id, identity_id, agent_id, seal, nonce, \
+                     ciphertext FROM items, generate_series(2, $1)",
                     &[&i32::try_from(SEALED_MAX).unwrap()],
                 )
                 .await
                 .unwrap();
-            assert_eq!(memory.keep(&ann, &scopes(&["private"]), "one more").await.unwrap(), None);
-            assert!(memory.keep(&owner("bob"), &scopes(&["private"]), "bob's").await.unwrap().is_some());
+            assert_eq!(
+                memory
+                    .keep(&ann, &scopes(&["private"]), "one more")
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert!(memory
+                .keep(&owner("bob"), &scopes(&["private"]), "bob's")
+                .await
+                .unwrap()
+                .is_some());
         })
         .await;
     }
