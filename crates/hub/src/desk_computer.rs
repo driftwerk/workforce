@@ -188,10 +188,11 @@ pub(crate) fn the_holders_turn() -> bool {
 /// round), so what its gate lets run there runs; what would ask still
 /// can't.
 pub(crate) fn the_person_is_in() -> bool {
-    the_holders_turn()
-        && workforce_agent::runner::current_desk()
-            .is_some_and(|desk| desk.attended && holds(Some(&desk.owner)))
-        && crate::hub_core::origins::automated_origin().is_none()
+    scoped_user().is_some_and(|user| {
+        holds(Some(&user))
+            && workforce_agent::runner::current_desk()
+                .is_some_and(|desk| desk.attended && desk.owner == user)
+    }) && crate::hub_core::origins::automated_origin().is_none()
 }
 
 /// Why the turn in scope, not the person's own, can't use their Chrome, in
@@ -1941,7 +1942,8 @@ pub(crate) mod tests {
     /// Where no card can be put to anyone (a boss's round, a job), an
     /// unbound agent opens a page in the person's Chrome only in a turn the
     /// person is in, in their own Desk: never in a job, an automated run's,
-    /// someone else's conversation or a Slack thread, each told why.
+    /// another holder's Desk, someone else's conversation or a Slack
+    /// thread, each told why.
     #[tokio::test(flavor = "multi_thread")]
     async fn with_no_card_to_put_only_the_persons_own_desk_turns_use_their_chrome() {
         with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -1993,6 +1995,12 @@ pub(crate) mod tests {
             refused(as_sarah(opened), "so this job didn't");
             refused(as_sarah(|| in_desk_of("sarah", false)), "so this job didn't");
             refused(as_sarah(|| in_desk_of("tom", true)), "so this job didn't");
+            refused(
+                CURRENT_USER_ID.sync_scope(crate::desk_crew::tests::PERSON.into(), || {
+                    in_desk_of("sarah", true)
+                }),
+                "so this job didn't",
+            );
             refused(
                 as_sarah(|| {
                     CURRENT_AUTOMATED_ORIGIN
