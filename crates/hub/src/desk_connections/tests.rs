@@ -1491,15 +1491,25 @@ async fn a_refreshed_copy_of_an_agents_own_connection_folds_back_into_it() {
         );
     }
 
-    let services = h.c.agent_picks(SARAH, "allan").await.unwrap();
-    let freeagent = services.iter().find(|s| s.id == "freeagent").unwrap();
-    let rows: Vec<(&str, &str, bool, bool, bool)> = freeagent
-        .connections
+    let rows = || async {
+        let services = h.c.agent_picks(SARAH, "allan").await.unwrap();
+        let freeagent = services.into_iter().find(|s| s.id == "freeagent").unwrap();
+        freeagent
+            .connections
+            .iter()
+            .map(|p| (p.name.clone(), p.level, p.picked, p.write, p.default))
+            .collect::<Vec<_>>()
+    };
+    let first = rows().await;
+    assert_eq!(rows().await, first, "folding again changes nothing");
+    let first: Vec<(&str, &str, bool, bool, bool)> = first
         .iter()
-        .map(|p| (p.name.as_str(), p.level, p.picked, p.write, p.default))
+        .map(|(name, level, picked, write, default)| {
+            (name.as_str(), *level, *picked, *write, *default)
+        })
         .collect();
     assert_eq!(
-        rows,
+        first,
         [
             ("FreeAgent", "all", false, false, false),
             ("Ledger Two", "all", false, false, false),

@@ -704,6 +704,7 @@ impl GatedExecutor {
         let router = self.router.as_deref();
         let agent_id = &self.site.audit.agent_id;
         let unreachable = || {
+            tracing::info!(agent = %agent_id, tool = %name, "a call needing approval was refused: none of its approvers can be reached");
             Gated::Settled(Held {
                 exec: ToolExecution::blocked(
                     UNREACHABLE_APPROVER.to_string(),
@@ -715,6 +716,7 @@ impl GatedExecutor {
         match self.resume() {
             RouteResume::Nowhere => match approval_route(router, agent_id, name) {
                 ApprovalDecision::Routed(route) => {
+                    tracing::info!(agent = %agent_id, tool = %name, "a call needing approval was refused: nothing here resumes it once approved");
                     let refusal = unresumable(&route.approver_user_ids, agent_id);
                     Gated::Settled(Held::refused(refusal.clone(), refusal))
                 }
