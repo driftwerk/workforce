@@ -1024,7 +1024,7 @@ impl Connections {
             if !agent
                 .binding
                 .picks(c.id)
-                .is_some_and(|picks| picks.iter().any(|p| *p == key))
+                .is_some_and(|picks| picks.contains(&key))
             {
                 continue;
             }
