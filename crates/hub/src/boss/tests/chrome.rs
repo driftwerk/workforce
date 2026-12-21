@@ -11,7 +11,7 @@ use workforce_core::computer::Verdict;
 
 use super::*;
 use crate::boss::store::{Holder, ItemKind};
-use crate::desk_computer::tests::{Elsewhere, UNBOUND};
+use crate::desk_computer::testing::{sarah_holds, Elsewhere, UNBOUND};
 use crate::desk_computer::HubComputerGate;
 
 /// Decides, in each round that calls it, opening a page in the person's
@@ -56,7 +56,7 @@ async fn a_boss_acting_fully_uses_the_persons_chrome_in_its_dm_threads_and_chann
         let oversight =
             format!("{UNBOUND}runtime = \"conversation\"\nwake = {{ settle_seconds = 0 }}\n");
         let hub = Hub::start(dir.path(), pool, &kept, &oversight).await;
-        crate::desk_computer::sarah_holds();
+        sarah_holds();
         crate::desk_computer::judge_unbound_with(Box::new(|_| true));
         let tools = ToolRegistry::new();
         tools.register(Arc::new(Elsewhere("browser.navigate")));
