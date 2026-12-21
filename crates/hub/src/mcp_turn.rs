@@ -1955,9 +1955,25 @@ mod tests {
         };
         let service = &service;
         let handed = |desk: Option<DeskScope>| async move {
-            let turn = workforce_agent::runner::with_desk(desk, attended(service)).await;
+            let (tx, _progress) = mpsc::channel(16);
+            let tools = SessionContext { desk, ..session() }
+                .scope(scope_turn(
+                    Some(tx),
+                    Some(Arc::new(TurnApprovals::default())),
+                    async {
+                        RoundTools::bind(
+                            service,
+                            "alice",
+                            patterns(&["catalogue.*"]),
+                            None,
+                            ClientTimeout::CLAUDE_CODE,
+                        )
+                    },
+                ))
+                .await
+                .unwrap();
             let (routed_tx, mut routed_rx) = mpsc::channel(4);
-            let tools = turn.tools.clone().adjusted(|t| {
+            let tools = tools.adjusted(|t| {
                 t.routed = Some(routed_tx);
                 t.resume = RouteResume::InSession;
             });

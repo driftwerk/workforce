@@ -863,7 +863,7 @@ mod tests {
                 }),
             }
         };
-        let routed = registry.routed_delivery();
+        let routed = crate::agent_registry::AgentRegistry::routed_delivery(&registry);
         hand_off(&routed, ask("r1", vec![person.clone()]));
         hand_off(
             &routed,
@@ -876,7 +876,11 @@ mod tests {
             let agent = service.agent_id.to_string();
             async move {
                 for _ in 0..200 {
-                    let session = sessions.get_or_create("desk:dm-1", &owner, &agent).unwrap();
+                    let id = sessions
+                        .get_or_create("desk:dm-1", &owner, &agent)
+                        .unwrap()
+                        .id;
+                    let session = sessions.get(&id).unwrap().unwrap();
                     if let Some(m) = session.messages.iter().find(|m| {
                         m.desk
                             .as_ref()
