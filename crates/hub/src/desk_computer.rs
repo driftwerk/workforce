@@ -1266,6 +1266,35 @@ mod tests {
         }
     }
 
+    /// A raw API tool that reads on a `GET` and writes on any other method.
+    struct Raw(&'static str);
+
+    #[async_trait]
+    impl Tool for Raw {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "raw"
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn effect(&self, input: &Value) -> Effect {
+            Effect::Connector {
+                connector: self
+                    .0
+                    .split_once('.')
+                    .map_or(self.0, |(c, _)| c)
+                    .to_string(),
+                write: input["method"] != "GET",
+            }
+        }
+        async fn execute(&self, _: Value) -> eyre::Result<ToolResult> {
+            Ok(ToolResult::success(json!({}), 0))
+        }
+    }
+
     fn policy() -> PolicyEngine {
         PolicyEngine::from_yaml(
             "rules:\n  - name: allow-all\n    scope: global\n    tool: \"*\"\n    action: allow\n",
@@ -1575,7 +1604,8 @@ mod tests {
             ] {
                 tools.register(Arc::new(Elsewhere(name)));
             }
-            let decide_with = |body: &str, tool: &str| {
+            tools.register(Arc::new(Raw("freeagent.api")));
+            let decide_call = |body: &str, tool: &str, input: Value| {
                 std::fs::write(&config, body).unwrap();
                 let gate: Arc<dyn ComputerGate> = Arc::new(HubComputerGate::for_agent(
                     Computer::new(Arc::clone(&store)),
@@ -1583,10 +1613,11 @@ mod tests {
                     &hub.subject,
                 ));
                 let g = gates(Some(Arc::clone(&gate)));
-                let asked = as_sarah(|| kind(&gate_tool_call(&g, &policy(), &tools, tool, &json!({}))));
-                let unattended = as_sarah(|| unattended_refusal(Some(gate.as_ref()), &tools, tool, &json!({})));
+                let asked = as_sarah(|| kind(&gate_tool_call(&g, &policy(), &tools, tool, &input)));
+                let unattended = as_sarah(|| unattended_refusal(Some(gate.as_ref()), &tools, tool, &input));
                 (asked, unattended.is_none())
             };
+            let decide_with = |body: &str, tool: &str| decide_call(body, tool, json!({}));
             let bound = "[skills]\nenabled = [\"linear\", \"slack\", \"github\"]\nread_only = [\"github\"]\n";
             assert_eq!(decide_with(bound, "linear.issue_get").0, "run");
             assert_eq!(decide_with(bound, "linear.issue_create").0, "run");
@@ -1610,6 +1641,16 @@ mod tests {
             assert_eq!(decide_with(harbor, "freeagent.invoice_create").0, "asks once");
             let never = format!("[computer]\nasks = \"never\"\n\n{harbor}");
             assert_eq!(decide_with(&never, "freeagent.invoice_create").0, "run");
+            // Its raw API is decided call by call: a GET reads, any other
+            // method changes the books as a named write does.
+            let raw = |body: &str, method: &str| {
+                decide_call(body, "freeagent.api", json!({ "method": method })).0
+            };
+            assert_eq!(raw("", "GET"), "run");
+            assert_eq!(raw("", "POST"), "refused");
+            assert_eq!(raw(harbor, "GET"), "run");
+            assert_eq!(raw(harbor, "POST"), "asks once");
+            assert_eq!(raw(&never, "POST"), "run");
             // Xero isn't bound by connection, but its writes still ask in
             // Desk's words, and its reads run.
             assert_eq!(decide_with("", "xero.invoices_list").0, "run");

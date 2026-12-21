@@ -510,6 +510,7 @@ const NAMED: &[(&str, bool)] = &[
     ("freeagent.workspaces", true),
     ("freeagent.company", true),
     ("freeagent.profit_and_loss_summary", true),
+    ("freeagent.journal_set_get", true),
     ("email.unsubscribe_lists", true),
 ];
 

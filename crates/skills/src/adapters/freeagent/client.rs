@@ -20,6 +20,42 @@ use workforce_oauth_client::{OAuthClientCreds, TokenStore as GenericTokenStore};
 use super::token_store::build_token_store;
 use crate::adapters::utils::{unknown_instance, LiveInstances};
 
+/// What a request carries: nothing, a JSON body, or one file as a
+/// multipart form field.
+pub enum Payload {
+    None,
+    Json(Value),
+    File {
+        field: &'static str,
+        bytes: Vec<u8>,
+        file_name: String,
+        mime: String,
+    },
+}
+
+impl Payload {
+    /// `req` carrying this payload, built afresh for every attempt: a form is
+    /// consumed by the send it rides.
+    fn attach(&self, req: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
+        Ok(match self {
+            Self::None => req,
+            Self::Json(body) => req.json(body),
+            Self::File {
+                field,
+                bytes,
+                file_name,
+                mime,
+            } => {
+                let part = reqwest::multipart::Part::bytes(bytes.clone())
+                    .file_name(file_name.clone())
+                    .mime_str(mime)
+                    .wrap_err_with(|| format!("'{mime}' is not a media type"))?;
+                req.multipart(reqwest::multipart::Form::new().part(*field, part))
+            }
+        })
+    }
+}
+
 /// FreeAgent's default page size and its hard upper bound.
 pub const DEFAULT_PER_PAGE: u64 = 25;
 pub const MAX_PER_PAGE: u64 = 100;
@@ -113,26 +149,42 @@ impl FreeAgentClient {
     }
 
     pub async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
-        self.dispatch(Method::GET, path, query, None, false).await
+        self.send(Method::GET, path, query, Payload::None).await
     }
 
     /// GET a list endpoint, riding through `429`s within the rate window.
     pub async fn get_paged(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
-        self.dispatch(Method::GET, path, query, None, true).await
+        self.dispatch(Method::GET, path, query, &Payload::None, true)
+            .await
     }
 
     pub async fn post(&self, path: &str, body: Value) -> Result<Value> {
-        self.dispatch(Method::POST, path, &[], Some(body), false)
+        self.send(Method::POST, path, &[], Payload::Json(body))
             .await
     }
 
     pub async fn put(&self, path: &str, body: Value) -> Result<Value> {
-        self.dispatch(Method::PUT, path, &[], Some(body), false)
-            .await
+        self.send(Method::PUT, path, &[], Payload::Json(body)).await
     }
 
     pub async fn delete(&self, path: &str) -> Result<Value> {
-        self.dispatch(Method::DELETE, path, &[], None, false).await
+        self.send(Method::DELETE, path, &[], Payload::None).await
+    }
+
+    /// Any request, once: a `401` still refreshes and retries.
+    pub async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        payload: Payload,
+    ) -> Result<Value> {
+        self.dispatch(method, path, query, &payload, false).await
+    }
+
+    /// The API root every path is joined to.
+    pub fn api_base(&self) -> &str {
+        &self.api_base
     }
 
     /// Send a request with a fresh access token, refreshing once on a `401`
@@ -143,7 +195,7 @@ impl FreeAgentClient {
         method: Method,
         path: &str,
         query: &[(&str, String)],
-        body: Option<Value>,
+        payload: &Payload,
         ride_rate_limit: bool,
     ) -> Result<Value> {
         let url = self.url(path);
@@ -151,18 +203,17 @@ impl FreeAgentClient {
         let mut rate_limit_retries = 0u32;
         loop {
             let token = self.tokens.access_token().await?;
-            let mut req = self
+            let req = self
                 .http
                 .request(method.clone(), &url)
                 .bearer_auth(token)
                 .header(ACCEPT, "application/json");
-            if !query.is_empty() {
-                req = req.query(query);
-            }
-            if let Some(ref json) = body {
-                req = req.json(json);
-            }
-            let resp = req
+            let req = match query.is_empty() {
+                true => req,
+                false => req.query(query),
+            };
+            let resp = payload
+                .attach(req)?
                 .send()
                 .await
                 .wrap_err_with(|| format!("{method} {url}"))?;
