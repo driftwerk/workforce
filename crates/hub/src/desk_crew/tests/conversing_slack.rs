@@ -937,6 +937,17 @@ async fn a_channel_tells_the_person_in_a_slack_thread_of_its_own() {
                 .any(|n| n.notice.text.contains("Semicolons for DE.")),
             "{given:?}"
         );
+        // Their words wake the channel: its round takes them before the
+        // turn both lines are told in begins, so no round begins between.
+        eventually("the channel took their words", async || {
+            s.store
+                .pending(channel.id, 1)
+                .await
+                .unwrap()
+                .is_empty()
+                .then_some(())
+        })
+        .await;
 
         s.store.begin_turn(channel.id).await.unwrap();
         let tell = s.overseer.tools.get("crew.tell_person").unwrap();
