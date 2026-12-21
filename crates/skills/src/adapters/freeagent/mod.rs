@@ -6,7 +6,7 @@
 //! (`freeagent.setup`), and per-workspace tokens
 //! are minted and refreshed by the shared `workforce-oauth-client`
 //! `TokenStore`. Read tools default to `allow`; mutating tools to
-//! `require_approval`.
+//! `require_approval`, and `freeagent.api` holds every call but a `GET`.
 
 pub mod client;
 pub mod provider;
@@ -144,9 +144,11 @@ impl FreeAgentSkill {
         SkillDefinition {
             name: "freeagent-integration".to_string(),
             version: "1.0.0".to_string(),
-            description: "Query and act on FreeAgent accounting data (invoices, bills, contacts, \
-                          estimates, expenses, bank transactions, projects, timeslips, P&L) for a \
-                          connected company."
+            description: "Query and act on FreeAgent accounting data for a connected company: \
+                          invoices (send, duplicate, transitions, PDFs), credit notes, estimates, \
+                          bills, expenses, bank transactions, statements and their explanations, \
+                          contacts, projects, tasks, timeslips, journals, VAT returns, capital \
+                          assets and reports, and any other endpoint through freeagent.api."
                 .to_string(),
             author: "workforce".to_string(),
             license: "MIT".to_string(),
