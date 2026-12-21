@@ -932,10 +932,7 @@ mod tests {
         .await;
         for (is_error, text) in [same_round, next_round] {
             assert!(is_error);
-            assert!(
-                text.contains(crate::memory_tool::PERSONAL_KEPT_NOTHING),
-                "{text}"
-            );
+            assert!(text.contains(crate::sealed::turn::SEALED_NOWHERE), "{text}");
         }
         assert_eq!(lines(), 2, "the turn that read the bank left no trace");
     }

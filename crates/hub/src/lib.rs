@@ -275,6 +275,7 @@ pub use workforce_hub_core::run_steering;
 pub mod scheduler;
 pub mod scheduler_store;
 pub mod scheduler_tool;
+pub mod sealed;
 pub use workforce_hub_core::scope_gate;
 #[cfg(test)]
 mod secondary_model_specs;

@@ -52,6 +52,7 @@ pub mod quarantine;
 pub mod redact;
 pub mod rich;
 pub mod roles;
+pub mod seal;
 pub mod secret;
 pub mod secret_lock;
 pub mod secret_marker;

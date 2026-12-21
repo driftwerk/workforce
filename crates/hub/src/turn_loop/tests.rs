@@ -2926,14 +2926,15 @@ fn a_turn_that_read_the_person_s_bank_is_never_remembered() {
             None,
         )
     };
-    assert!(super::extraction::read_personal(&[
-        read("linear.issue_get"),
-        read("bank.transactions")
-    ]));
-    assert!(!super::extraction::read_personal(&[read(
-        "linear.issue_get"
-    )]));
-    assert!(!super::extraction::read_personal(&[]));
+    let scopes = |messages: &[SessionMessage]| {
+        super::extraction::message_scopes(messages).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        scopes(&[read("linear.issue_get"), read("bank.transactions")]),
+        ["bank"]
+    );
+    assert!(scopes(&[read("linear.issue_get")]).is_empty());
+    assert!(scopes(&[]).is_empty());
 }
 
 /// A turn whose own flag says it read the bank (a call through a CLI
