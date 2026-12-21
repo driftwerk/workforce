@@ -104,7 +104,10 @@ impl NoticeStore for MemoryNotices {
     }
 
     async fn record(&self, notice: &Notice) -> Result<()> {
-        self.kept().notices.push(notice.clone());
+        let mut kept = self.kept();
+        if !kept.notices.iter().any(|n| n.id == notice.id) {
+            kept.notices.push(notice.clone());
+        }
         Ok(())
     }
 

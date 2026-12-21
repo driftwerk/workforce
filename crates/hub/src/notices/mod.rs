@@ -28,11 +28,11 @@ use workforce_common::settings::WorkforceConfig;
 use workforce_core::desk::{Importance, NoticeOpen};
 
 pub use memory::MemoryNotices;
+pub use promises::{Made, NewPromise, Promise, PromiseState};
 
 /// What a hub whose History holds reminders, and lets the person delete
 /// from it, says on its link.
 pub const HISTORY_FEATURE: &str = "desk.notices.history";
-pub use promises::{Made, NewPromise, Promise, PromiseState};
 
 /// The longest title a notification keeps.
 pub const TITLE_MAX: usize = 120;
@@ -486,6 +486,8 @@ impl Before {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
     pub agent: Option<String>,
+    /// Only these agents', when said.
+    pub among: Option<Vec<String>>,
     pub kind: Option<Kind>,
     pub show: Show,
     pub before: Option<Before>,
@@ -498,6 +500,10 @@ pub struct Filter {
 impl Filter {
     pub fn holds(&self, notice: &Notice) -> bool {
         self.agent.as_ref().is_none_or(|a| *a == notice.agent_id)
+            && self
+                .among
+                .as_ref()
+                .is_none_or(|a| a.contains(&notice.agent_id))
             && self.kind.is_none_or(|k| k == notice.kind)
             && (self.removed || notice.listed())
             && self.show.holds(notice)
@@ -514,7 +520,7 @@ pub trait NoticeStore: Send + Sync {
     /// person and agent, on every replica.
     async fn admit(&self, notice: &NewNotice, limits: Limits) -> Result<Admitted>;
     /// Keeps `notice` as it is, outside any key or limit: a reminder that
-    /// fired.
+    /// fired. Once per id: a firing made again keeps its first row.
     async fn record(&self, notice: &Notice) -> Result<()>;
     /// Notes where in the conversation notification `id` was saved.
     async fn placed(&self, id: Uuid, session_id: &str, message_id: &str) -> Result<()>;

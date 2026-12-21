@@ -19,7 +19,7 @@ use serde_json::json;
 use uuid::Uuid;
 use workforce_desk::conversations::ConversationError;
 
-use super::{changed, Action, Before, Filter, Kind, NoticePrefs, NoticeStore, Show};
+use super::{changed, Action, Before, Filter, NoticePrefs, NoticeStore, Show};
 use crate::desk_conversations::HubConversations;
 use crate::gateway::GatewayState;
 
@@ -59,7 +59,6 @@ struct TokenQuery {
 struct HistoryQuery {
     token: Option<String>,
     agent: Option<String>,
-    kind: Option<Kind>,
     #[serde(default)]
     show: Show,
     /// The page starts past the notification sent at this time, with
@@ -176,11 +175,10 @@ async fn history(
             .map_err(failed)?;
         let filter = Filter {
             agent: q.agent,
-            kind: q.kind,
             show: q.show,
             before,
-            removed: false,
             limit: q.limit.unwrap_or(PAGE_DEFAULT).clamp(1, PAGE_MAX),
+            ..Filter::default()
         };
         let notices = store.list(&owner, &filter).await.map_err(failed)?;
         Ok::<_, ConversationError>(Json(json!({ "notices": notices, "unseen": unseen })))

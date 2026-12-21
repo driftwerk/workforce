@@ -314,21 +314,14 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
     // deleted from it by the person alone; deleting tells their Desks.
     let fired = Notice::reminder(&person, "scout", "Stand-up\nRoom 4", chrono::Utc::now());
     store.record(&fired).await.unwrap();
-    let (_, reminders) = call(
-        addr,
-        &token,
-        get.clone(),
-        "/api/desk/notices?kind=reminder",
-        None,
-    )
-    .await;
+    let (_, both) = call(addr, &token, get.clone(), "/api/desk/notices", None).await;
     assert_eq!(
         (
-            reminders["notices"].as_array().unwrap().len(),
-            &reminders["notices"][0]["kind"],
-            &reminders["notices"][0]["title"]
+            both["notices"].as_array().unwrap().len(),
+            &both["notices"][0]["kind"],
+            &both["notices"][0]["title"]
         ),
-        (1, &json!("reminder"), &json!("Stand-up"))
+        (2, &json!("reminder"), &json!("Stand-up"))
     );
     let delete = reqwest::Method::DELETE;
     let one = format!("/api/desk/notices/{id}");

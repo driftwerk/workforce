@@ -48,6 +48,13 @@ impl CrewHub {
             .as_str()
             .map(|id| self.agent_seen(id, &b.seen).map(|_| id.to_string()))
             .transpose()?;
+        let among = agent.is_none().then(|| {
+            self.services()
+                .iter()
+                .map(|service| service.agent_id.to_string())
+                .filter(|id| self.agent_in(id, &b.seen))
+                .collect()
+        });
         let store = crate::notices::installed().ok_or("This hub keeps no notifications.")?;
         let Some(owner) = self.person(Some(&b.service)) else {
             return Ok(json!({ "notifications": [] }));
@@ -64,6 +71,7 @@ impl CrewHub {
                 &owner,
                 &Filter {
                     agent,
+                    among,
                     before,
                     limit,
                     ..Filter::default()
@@ -72,11 +80,7 @@ impl CrewHub {
             .await
             .map_err(unread)?;
         let older = page.last().filter(|_| page.len() == limit).map(|n| n.id);
-        let rows: Vec<Value> = page
-            .iter()
-            .filter(|n| self.agent_in(&n.agent_id, &b.seen))
-            .map(|n| self.notice_row(n))
-            .collect();
+        let rows: Vec<Value> = page.iter().map(|n| self.notice_row(n)).collect();
         Ok(json!({
             "notifications": reported(&Value::from(rows).to_string(), "the person's notifications and reminders"),
             "older_than": older,

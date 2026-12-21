@@ -673,6 +673,13 @@ async fn a_reminder_is_kept_beside_the_notifications_and_never_eats_the_agents_l
         }
         store.record(&fired).await.unwrap();
         store.placed(fired.id, "s1", "m1").await.unwrap();
+        store
+            .record(&Notice {
+                title: "made again".into(),
+                ..fired.clone()
+            })
+            .await
+            .unwrap();
         let sent = taken(
             store
                 .admit(&new("p1", "sage", "prs", Importance::Normal), LIMITS)
@@ -692,8 +699,9 @@ async fn a_reminder_is_kept_beside_the_notifications_and_never_eats_the_agents_l
         let reminders = store.list("p1", &page(Some(Kind::Reminder))).await.unwrap();
         let kept = reminders.iter().find(|n| n.id == fired.id).unwrap();
         assert_eq!(
-            (kept.kind, kept.message_id.as_deref()),
-            (Kind::Reminder, Some("m1"))
+            (kept.kind, kept.title.as_str(), kept.message_id.as_deref()),
+            (Kind::Reminder, "Stand-up", Some("m1")),
+            "a firing made again keeps its first row"
         );
         assert!(reminders.iter().all(|n| n.kind == Kind::Reminder));
         assert_eq!(

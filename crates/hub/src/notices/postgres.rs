@@ -259,7 +259,8 @@ impl NoticeStore for PostgresNotices {
             .execute(
                 "INSERT INTO notices (id, owner, agent_id, kind, title, body, open, importance, \
                    held, state, acted_at, acted_on, session_id, message_id, created_at, removed_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
+                 ON CONFLICT (id) DO NOTHING",
                 &[
                     &notice.id,
                     &notice.owner,
@@ -343,6 +344,7 @@ impl NoticeStore for PostgresNotices {
                        AND ($3::TIMESTAMPTZ IS NULL OR (created_at, id) < ($3, $4::UUID)) \
                        AND ($6::TEXT IS NULL OR kind = $6) \
                        AND ($7 OR {LISTED}) \
+                       AND ($8::TEXT[] IS NULL OR agent_id = ANY($8)) \
                        AND {} \
                      ORDER BY created_at DESC, id DESC LIMIT $5",
                     shown(filter.show)
@@ -355,6 +357,7 @@ impl NoticeStore for PostgresNotices {
                     &limit,
                     &kind,
                     &filter.removed,
+                    &filter.among,
                 ],
             )
             .await?

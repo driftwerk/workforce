@@ -116,6 +116,27 @@ fn personal_refusal(job: &ScheduledJob) -> Option<&'static str> {
     crate::personal_access::job_refusal(tools.as_deref().unwrap_or_default(), desk_target(job))
 }
 
+/// The row in its owner's History of `job`'s firing at `now`: for a firing
+/// that is due, the same until its run is counted, so one made again (after
+/// a restart, or on another replica) keeps the one row; for one run before
+/// it is due, a row of its own.
+fn firing_id(job: &ScheduledJob, now: DateTime<Utc>) -> Uuid {
+    job.next_run
+        .filter(|due| *due <= now)
+        .map_or_else(Uuid::new_v4, |due| {
+            Uuid::new_v5(
+                &Uuid::NAMESPACE_OID,
+                format!(
+                    "reminder:{}:{}:{}",
+                    job.id,
+                    job.run_count,
+                    due.timestamp_micros()
+                )
+                .as_bytes(),
+            )
+        })
+}
+
 /// Whether `job`'s output goes to the Desk conversation it was made in.
 fn desk_targeted(job: &ScheduledJob) -> bool {
     desk_target(job).is_some()
@@ -2108,9 +2129,9 @@ impl Scheduler {
         }
     }
 
-    /// Deliver `text` to the Desk conversation the job was made in, as its
-    /// owner's. `true` once it is saved there: Desk drains it whenever it
-    /// connects, so Desk being closed is no failure. `false` for a job made
+    /// Deliver `delivery` to the Desk conversation the job was made in, as
+    /// its owner's; where it was saved, once it is: Desk drains it whenever
+    /// it connects, so Desk being closed is no failure. None for a job made
     /// elsewhere, or when the conversation could not be written.
     async fn deliver_via_desk(
         &self,
@@ -2159,21 +2180,26 @@ impl Scheduler {
         delivered
     }
 
-    /// Keeps reminder `job`'s firing saying `text` in its owner's History:
-    /// none where the hub keeps no History, the reminder is no one's, or it
-    /// couldn't be kept (said in the log).
+    /// Keeps reminder `job`'s firing saying `text` in its owner's History,
+    /// once however often the firing is made ([`firing_id`]): none where the
+    /// hub keeps no History, the reminder is no one's, or it couldn't be
+    /// kept (said in the log).
     async fn keep_reminder(
         &self,
         job: &ScheduledJob,
         text: &str,
     ) -> Option<crate::notices::Notice> {
         let store = self.notices.get()?;
-        let notice = crate::notices::Notice::reminder(
-            job.owner()?,
-            self.service().agent_id.as_str(),
-            text,
-            Utc::now(),
-        );
+        let now = Utc::now();
+        let notice = crate::notices::Notice {
+            id: firing_id(job, now),
+            ..crate::notices::Notice::reminder(
+                job.owner()?,
+                self.service().agent_id.as_str(),
+                text,
+                now,
+            )
+        };
         store
             .record(&notice)
             .await
@@ -7451,6 +7477,38 @@ pub(crate) mod tests {
             1,
             "a reminder that reached no one is taken back out"
         );
+    }
+
+    /// A due reminder's firing keeps one row in History however often it is
+    /// made before its run is counted; the next run, or one run early, has
+    /// a row of its own.
+    #[tokio::test]
+    async fn a_firing_made_again_keeps_its_row_in_history() {
+        let sched = test_scheduler().await;
+        let id = sched
+            .add_job_owned(
+                "stretch",
+                None,
+                Schedule::At {
+                    at: Utc::now() + chrono::Duration::seconds(30),
+                },
+                reminder_payload(),
+                Some("user-A".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        let mut job = sched.get_job(&id).await.unwrap();
+        let due = job.next_run.unwrap();
+        let early = due - chrono::Duration::seconds(1);
+        assert_ne!(firing_id(&job, early), firing_id(&job, early), "run early");
+        assert_eq!(
+            firing_id(&job, due),
+            firing_id(&job, due + chrono::Duration::hours(1))
+        );
+        let first = firing_id(&job, due);
+        job.run_count += 1;
+        assert_ne!(firing_id(&job, due), first, "the next run");
     }
 
     /// A reminder that reached its person in Slack is kept in their
