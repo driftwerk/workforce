@@ -47,9 +47,9 @@ The vocabulary lives in `workforce_common::seal`, a new module beside `connector
 - `scope_of_tool(tool)`, the personal connector a tool belongs to;
 - `is_scope(name)`.
 
-`Session` gains two methods. Both persist under `SEALED_SCOPES_KEY`, beside the existing `personal_read` flag:
-- `sealed_scopes()`: the set saved in metadata. A session marked `personal_read` with no set returns every `PERSONAL` connector. Before this change, only a personal connector set that flag.
-- `mark_sealed(scopes)`.
+`Session` gains two methods. Both persist under `SEALED_SCOPES_KEY`, beside the existing `personal_read` flag, and a successor carries them:
+- `read_scopes()`: the set saved in metadata. A session marked `personal_read` with no set returns every `PERSONAL` connector. Before this change, only a personal connector set that flag.
+- `mark_read_scopes(scopes)`: adds to them, and sets `personal_read`.
 
 ### How a seal is chosen
 
@@ -76,7 +76,7 @@ The keep path computes the seal for every write. The agent never picks a scope t
 | `scopes()` | The run's scopes: those marked, or every `PERSONAL` connector when the run is read but carries none. |
 | `scoped_with(scopes, fut)` | Seeds a run from a session's saved scopes. `scoped(read, fut)` remains for its callers. |
 
-`agent_turn` seeds the turn with `scoped_with(session.sealed_scopes(), …)`.
+`agent_turn` seeds the turn with `scoped_with(session.read_scopes(), …)`.
 
 `turn_loop::extraction::note_personal_read` saves the run's scopes into the session's metadata. It uses the same patch it uses today, so a later turn of the conversation starts with them.
 
@@ -214,6 +214,7 @@ If wraps exist but none opens with this passphrase, the store is **unavailable**
 - every sealed action is refused with words to that effect.
 
 **Rotation:**
+- The `--data-dir` branch of `rotate-key` rotates a file vault without a config, so it can't reach Postgres. A hub that keeps a file vault but sealed memory in Postgres must rotate with `--config`. Otherwise its root stays closed (never replaced), and nothing is lost until it is.
 - `workforce vault rotate-key` with a new passphrase, in both the Postgres and the file vault branches of the CLI, also calls `sealed::rotate(config, new_passphrase)`. That inserts a wrap of the same root key under the new passphrase's KEK, on a fresh salt.
 - `retire-key` calls `sealed::retire(config)`, which deletes the wraps the configured passphrase can't open. It refuses if none would remain.
 
@@ -246,7 +247,7 @@ One person's items with one agent are few. A keep past `SEALED_MAX` (2,000) is r
 | `forget` with a `sealed-<uuid>` id | Deletes that item. Allowed where its seal is readable, by its owner only. |
 | `forget_sealed` (new) | Deletes everything the person sealed with this agent, in every scope. This is crypto-shredding. Allowed in any private place: deleting reveals nothing. |
 
-**Every sealed read marks the run.** A `recall` or `sealed` that returns sealed items calls `personal::mark_scopes(their scopes)`, and its output carries `personal_read: true` and `sealed_scopes`. CLI-engine turns, whose calls pass through `mcp_gate`'s `answered`, are marked the same way.
+**Every sealed keep or read marks the run.** A keep, or a `recall` or `sealed` that returns sealed items, calls `personal::mark_scopes(their scopes)`, and its output carries `personal_read: true` and `sealed_scopes`. CLI-engine turns, whose calls pass through `mcp_gate`'s `answered`, are marked the same way.
 
 The whole DW-719 fence then applies to the conversation, with no new code:
 - plain memory, notes and workflow and playbook saves become sealed keeps or stay refused;
@@ -268,10 +269,10 @@ The whole DW-719 fence then applies to the conversation, with no new code:
 | Route | Returns |
 |---|---|
 | `GET /api/desk/agents/{agent}/sealed` | `{ items: [{ id, content, scopes, kept_at }] }`, every scope, opened for the person. This is the person's own app, signed in as them. |
-| `DELETE /api/desk/agents/{agent}/sealed/{id}` | `{ forgotten: bool }` |
+| `DELETE /api/desk/agents/{agent}/sealed/{id}` | `{ forgotten: 1 }`, or 404 when it isn't theirs or is gone |
 | `DELETE /api/desk/agents/{agent}/sealed` | `{ forgotten: n }` |
 
-There is no admin route, and no parameter names another person. An admin can erase a person (below) but never read their seals.
+There is no admin route, and no parameter names another person. An admin can erase a person (below) but never read their seals. A hub with the store installed says `desk.sealed` on its Desk link, and Desk shows the section only for such a hub.
 
 **Desk** (`workforce-desk`) gets a **Sealed memory** section in the agent's settings (`src/crew/AgentSettings.tsx`), next to the agent's other per-agent records. It is built from the existing settings rows and the design tokens, with no new colours:
 - it lists each item's text, its scopes in words ("Bank", "Private"), and when it was kept;
@@ -281,7 +282,10 @@ There is no admin route, and no parameter names another person. An admin can era
 
 Remote hubs' agents appear in Desk the same way, so the same section serves them.
 
-**Erasure.** `identity_lifecycle`'s purge of a person's conversations and memories deletes their `data_keys` rows on every agent, which cascades to their items, beside `purge_identity`. A suspended or deleted identity's seals go with it.
+**Erasure and merges.** `identity_lifecycle`'s `Memories` holding covers sealed items beside memories:
+- **Owners and held:** count them per agent (`identity_counts`), so orphan clean-up and the admin's preview see them. Only counts, never content.
+- **Delete:** deletes the person's `data_keys` rows on every agent, which cascades to their items (`erase_identity`).
+- **Merge** (one person's two names): opens each item under the old name and seals it afresh under the new name's key, keeping its seal and when it was kept, then shreds the old key. The AAD binds the owner, so a rename in place could never open.
 
 ## What stays blocked
 
@@ -339,9 +343,9 @@ The messages are reworded from "the person's bank" to "the person's private data
 | `crates/hub/src/notes_tool.rs` | Writes in a read run become sealed keeps |
 | `crates/hub/src/turn_loop/extraction.rs` | Saves scopes |
 | `crates/hub/src/agent_turn/mod.rs` | Seeds scopes |
-| `crates/hub/src/identity_lifecycle/conversations.rs` | Erases seals |
-| `crates/hub/src/serve/…`, `gateway.rs` | Open, install, route |
-| `crates/cli/src/main.rs` | Rotate and retire hooks |
+| `crates/hub/src/identity_lifecycle/conversations.rs` | Counts, merges and erases seals |
+| `crates/cli/src/main.rs`, `gateway.rs` | Open and install at startup, routes, the `desk.sealed` feature |
+| `crates/cli/src/main.rs` (vault commands) | Rotate and retire hooks |
 | `migrations.lock` | New migration |
 | `workforce-desk` `src/crew/SealedMemory.tsx`, `hub/client.ts`, `hub/types.ts` | The Desk section, with tests |
 
@@ -362,4 +366,5 @@ Each threat-model row names its test. Beyond those:
 
 - **Transcripts stay plaintext.** A private conversation's transcript holds what was recalled into it, as DW-719's bank reads do today. The seal protects the long-term store and everything derived from it, not the conversation's own record. That record is fenced by `personal_read`.
 - **Backups before a delete-all** still hold the wrapped DEK and ciphertext until they age out, as with the vault and Weaviate.
+- **A file-vault hub rotated with `--data-dir`** leaves sealed memory closed until the old key is put back, as above.
 - **A Slack DM is private only as far as Slack is.** Slack workspace admins with export rights can read DMs. This is the same trust the hub already gives Slack DMs for relationship tracking.

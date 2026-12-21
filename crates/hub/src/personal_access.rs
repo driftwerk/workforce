@@ -5,15 +5,25 @@
 //! workflow it set up, a heartbeat, the overseer's relayed turns) only where
 //! that work names their tools in its `tools`. Everywhere else (Slack, a
 //! monitor, a channel) their tools are hidden, and a call to one is refused.
+//!
+//! Where sealed memory's scopes may be read (DW-965) follows: a private
+//! connector's scope exactly where the connector may be read, and
+//! [`PRIVATE`] in the person's private place ([`private_refusal`]).
 
 use workforce_agent::tools::access::{ToolAccess, ToolAccessSnapshot};
-use workforce_common::channels::desk::{DeskPlace, DeskTarget};
+use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget};
+use workforce_common::channels::ConversationVisibility;
 use workforce_common::connector_binding::{names_personal, PERSONAL};
+use workforce_common::seal::{Scopes, PRIVATE};
 
 const OFF_DESK: &str =
     "The person's bank is read only in a Desk conversation with them. Ask them there.";
 const IN_ROOM: &str = "The person's bank is read only in their own Desk conversation with you, never in a room others share.";
 const UNNAMED: &str = "Work nobody is watching reads the person's bank only when it names the bank tools in its `tools` and answers in Desk.";
+const NOT_PRIVATE: &str = "What is sealed private to the person comes back only in their own conversation with you: their Desk DM or call, or their Slack DM with you.";
+const PRIVATE_UNNAMED: &str = "Work nobody is watching recalls what is sealed private to the person only when it names `memory` in its `tools`, with nothing beside it that could carry it on, and answers in their Desk DM.";
+const IN_BOSS: &str =
+    "Nothing sealed to the person is kept or recalled in an overseer's conversation.";
 
 /// What a job that reads the person's bank is told when it wouldn't answer
 /// in their own Desk conversation.
@@ -21,9 +31,9 @@ pub const JOB_OFF_DESK: &str =
     "A job that reads the person's bank answers only in their own Desk conversation with you, never a room or a channel: make it from there.";
 
 /// What work that reads the person's bank is told when it holds more than
-/// reads beside it.
+/// its reads and memory beside it.
 pub const ONLY_BANK: &str =
-    "Work nobody is watching that reads the person's bank names nothing but the bank's own tools: even a read of another service sends what it asks to that service, where others can see it.";
+    "Work nobody is watching that reads the person's bank names nothing beside the bank's own tools but `memory`: even a read of another service sends what it asks to that service, where others can see it.";
 
 /// Whether `place` is the person's alone: their DM with the agent (or a
 /// thread on it), or a call.
@@ -37,7 +47,7 @@ pub fn refusal(tool: &str) -> Option<&'static str> {
     if !workforce_common::connector_binding::is_personal(tool) {
         return None;
     }
-    why_not(Some(tool))
+    why_not(|entry| crate::turn_loop::tools::names_tool(entry, tool))
 }
 
 /// Whether the run in hand may read the person's bank at all: what a reply
@@ -49,44 +59,117 @@ pub fn may_read() -> bool {
 
 /// Why the run in hand may not read the person's bank at all, in words.
 pub fn read_refusal() -> Option<&'static str> {
-    why_not(None)
+    why_not(names_personal)
 }
 
-/// Why the run in hand may not read the person's bank (`tool` of it, or any
-/// of it). Only in their own DM or call; and work nobody watches (a job, a
-/// heartbeat, a workflow, a monitor, the overseer's relayed turn) only
-/// where its `tools` name the bank and hold nothing else but reads, so
-/// nothing could carry it on.
-fn why_not(tool: Option<&str>) -> Option<&'static str> {
+/// Why the run in hand may not read the person's bank (what `names` picks
+/// out of a run's `tools`). Only in their own DM or call; and work nobody
+/// watches (a job, a heartbeat, a workflow, a monitor, the overseer's
+/// relayed turn) only where its `tools` name it and hold nothing else but
+/// reads, so nothing could carry it on.
+fn why_not(names: impl Fn(&str) -> bool) -> Option<&'static str> {
     let Some(desk) = workforce_agent::runner::current_desk() else {
         return Some(OFF_DESK);
     };
     if !is_private(&desk.target.place) {
         return Some(IN_ROOM);
     }
-    let watched =
-        desk.attended && !desk.relayed && crate::hub_core::origins::automated_origin().is_none();
-    if watched {
+    if watched(&desk) {
         return None;
     }
     let Some(whitelist) = workforce_agent::runner::tool_whitelist() else {
         return Some(UNNAMED);
     };
-    let named = whitelist.tools.iter().any(|entry| match tool {
-        Some(tool) => crate::turn_loop::tools::names_tool(entry, tool),
-        None => names_personal(entry),
-    });
-    match named {
+    match whitelist.tools.iter().any(|entry| names(entry)) {
         false => Some(UNNAMED),
         true => beside_the_bank(&whitelist.tools).then_some(ONLY_BANK),
     }
 }
 
-/// Whether `tools` holds anything but the bank's own tools. Nothing else
-/// may sit beside it: a search of Datadog, Jira or Metabase, or a web or
-/// MCP call, carries its query to a service whose admins see it.
+/// Whether the person is there to watch the Desk conversation `desk`: a
+/// turn they started, not the overseer's relay of one, nor work descending
+/// from automation.
+fn watched(desk: &DeskScope) -> bool {
+    desk.attended && !desk.relayed && crate::hub_core::origins::automated_origin().is_none()
+}
+
+/// Whether `tools` holds anything but the bank's own tools and memory.
+/// Nothing else may sit beside it: a search of Datadog, Jira or Metabase,
+/// or a web or MCP call, carries its query to a service whose admins see
+/// it. Memory carries nothing off the hub, and what a run that read the
+/// bank keeps in it is sealed.
 fn beside_the_bank(tools: &[String]) -> bool {
-    tools.iter().any(|t| !names_personal(t))
+    tools.iter().any(|t| !names_personal(t) && !names_memory(t))
+}
+
+/// Whether `entry` of a run's `tools` names memory: all of it, or one of
+/// its actions.
+fn names_memory(entry: &str) -> bool {
+    crate::turn_loop::tools::names_tool(crate::memory_tool::MEMORY_TOOL, entry)
+}
+
+/// Why `seal`, every scope of it, can't be read in the run in hand; `None`
+/// when it can. What is sealed is kept and recalled only where it may be
+/// read, and never in an overseer's conversation.
+pub fn seal_refusal(seal: &Scopes) -> Option<&'static str> {
+    if crate::memory_fence::in_boss_conversation() {
+        return Some(IN_BOSS);
+    }
+    seal.iter().find_map(|scope| scope_refusal(scope))
+}
+
+/// Why `scope` can't be read in the run in hand: a private connector's
+/// where the connector itself can't, [`PRIVATE`] outside the person's
+/// private place.
+fn scope_refusal(scope: &str) -> Option<&'static str> {
+    match scope {
+        PRIVATE => private_refusal(),
+        connector => why_not(|entry| names_connector(entry, connector)),
+    }
+}
+
+/// Whether `entry` of a run's `tools` names `connector`: all of it, or one
+/// of its tools.
+fn names_connector(entry: &str, connector: &str) -> bool {
+    entry
+        .strip_prefix(connector)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/// Why the run in hand isn't in the person's private place: their own Desk
+/// DM (or a thread on it) or call, watched; their Slack DM with the agent,
+/// a turn their message started; or work nobody watches answering in that
+/// Desk DM whose `tools` name memory with nothing beside it that could
+/// carry what it recalls on. Nowhere else: no room, channel, monitor,
+/// MCP client or surface not named here.
+fn private_refusal() -> Option<&'static str> {
+    match workforce_agent::runner::current_desk() {
+        None => (!in_slack_dm()).then_some(NOT_PRIVATE),
+        Some(desk) if !is_private(&desk.target.place) => Some(NOT_PRIVATE),
+        Some(desk) if watched(&desk) => None,
+        Some(_) => match workforce_agent::runner::tool_whitelist() {
+            Some(w) if w.tools.iter().any(|t| names_memory(t)) && !beside_the_bank(&w.tools) => {
+                None
+            }
+            _ => Some(PRIVATE_UNNAMED),
+        },
+    }
+}
+
+/// Whether the run in hand is a turn the person's own message started in
+/// their Slack DM with the agent: an IM channel, which Slack gives only a
+/// one-to-one conversation, never spoken on a satellite in a room, nor
+/// descending from automation.
+fn in_slack_dm() -> bool {
+    let im = workforce_agent::runner::CURRENT_CHANNEL_ID
+        .try_with(|c| ConversationVisibility::from_slack_channel_id(c).is_private())
+        .unwrap_or(false);
+    let spoken = workforce_agent::runner::CURRENT_VOICE_CHANNEL
+        .try_with(|v| !v.is_empty())
+        .unwrap_or(false);
+    im && !spoken
+        && workforce_agent::runner::chat_origin()
+        && crate::hub_core::origins::automated_origin().is_none()
 }
 
 /// Why a job given `tools`, answering at `desk`, may not read the person's
@@ -327,6 +410,11 @@ mod tests {
         assert_eq!(
             job_refusal(&tools(&["bank", "bank.balances"]), Some(&dm)),
             None
+        );
+        assert_eq!(
+            job_refusal(&tools(&["bank", "memory"]), Some(&dm)),
+            None,
+            "memory beside the bank: what it keeps is sealed, and nothing leaves the hub"
         );
         // Beside the bank, nothing: an org service's read carries its query
         // to that service's admins, and a name says nothing of a web, http
