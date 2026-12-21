@@ -265,6 +265,7 @@ impl ScheduledJob {
         DeskAlarm {
             name: self.name.clone(),
             alarm: self.alarm.clone(),
+            notice: None,
         }
     }
 

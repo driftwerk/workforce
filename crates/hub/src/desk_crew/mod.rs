@@ -71,6 +71,7 @@ mod machines;
 mod measure;
 mod mind;
 pub(crate) mod monitors;
+mod notifications;
 mod observe;
 mod orchestrator;
 mod own_settings;

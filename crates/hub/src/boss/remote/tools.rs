@@ -53,10 +53,21 @@ const PICKS: [&str; 3] = ["action", "decision", "kind"];
 
 /// The fields of a local boss's tools that reach what a Desk elsewhere
 /// keeps for itself: another agent, the person's logins, tickets, Desk
-/// plans, a session handed between engines, a thread of its DM.
-const LOCAL_ONLY: [&str; 10] = [
-    "agent_id", "logins", "ticket", "plan_id", "proposal", "from", "take_on", "to", "account",
+/// plans, a session handed between engines, a thread of its DM, the
+/// person's notifications.
+const LOCAL_ONLY: [&str; 12] = [
+    "agent_id",
+    "logins",
+    "ticket",
+    "plan_id",
+    "proposal",
+    "from",
+    "take_on",
+    "to",
+    "account",
     "thread",
+    "notifications",
+    "older_than",
 ];
 
 /// The fields of a local boss's waits a boss of a Desk elsewhere isn't

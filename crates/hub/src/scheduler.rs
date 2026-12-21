@@ -116,6 +116,27 @@ fn personal_refusal(job: &ScheduledJob) -> Option<&'static str> {
     crate::personal_access::job_refusal(tools.as_deref().unwrap_or_default(), desk_target(job))
 }
 
+/// The row in its owner's History of `job`'s firing at `now`: for a firing
+/// that is due, the same until its run is counted, so one made again (after
+/// a restart, or on another replica) keeps the one row; for one run before
+/// it is due, a row of its own.
+fn firing_id(job: &ScheduledJob, now: DateTime<Utc>) -> Uuid {
+    job.next_run
+        .filter(|due| *due <= now)
+        .map_or_else(Uuid::new_v4, |due| {
+            Uuid::new_v5(
+                &Uuid::NAMESPACE_OID,
+                format!(
+                    "reminder:{}:{}:{}",
+                    job.id,
+                    job.run_count,
+                    due.timestamp_micros()
+                )
+                .as_bytes(),
+            )
+        })
+}
+
 /// Whether `job`'s output goes to the Desk conversation it was made in.
 fn desk_targeted(job: &ScheduledJob) -> bool {
     desk_target(job).is_some()
@@ -353,6 +374,9 @@ pub struct Scheduler {
     /// Voice announcement delivery, for jobs whose `deliver_to` names a
     /// voice bridge. Same late-set `OnceLock` shape as the leader flag.
     voice_announcer: OnceLock<Arc<crate::voice_announce::VoiceAnnouncer>>,
+    /// The person's History, where each reminder that fires is kept. Same
+    /// late-set `OnceLock` shape; unset where the hub keeps no History.
+    notices: OnceLock<Arc<dyn crate::notices::NoticeStore>>,
     /// Ready gate — the scheduler skips `tick()` until this is true.
     /// Prevents jobs from firing before broadcast receivers (e.g. Slack)
     /// are fully initialised on startup; cleared again by [`Self::retire`].
@@ -398,6 +422,7 @@ impl Scheduler {
             messaging_contexts: Arc::new(RwLock::new(HashMap::new())),
             leader: OnceLock::new(),
             voice_announcer: OnceLock::new(),
+            notices: OnceLock::new(),
             ready: Arc::new(AtomicBool::new(false)),
             cancel: OnceLock::new(),
             store: tokio::sync::OnceCell::new(),
@@ -428,6 +453,14 @@ impl Scheduler {
     /// What speaks on a voice bridge, once the gateway set it.
     pub(crate) fn voice_announcer(&self) -> Option<&Arc<crate::voice_announce::VoiceAnnouncer>> {
         self.voice_announcer.get()
+    }
+
+    /// Set the store each reminder that fires is kept in, in its person's
+    /// History.
+    pub fn set_notices(&self, notices: Arc<dyn crate::notices::NoticeStore>) {
+        if self.notices.set(notices).is_err() {
+            warn!("Notification store already set");
+        }
     }
 
     /// Signal that all messaging surfaces are ready and the scheduler may
@@ -1947,9 +1980,10 @@ impl Scheduler {
     /// their Slack DM.
     async fn tell_owner(&self, job: &ScheduledJob, text: &str) {
         if desk_targeted(job) {
-            if !self
+            if self
                 .deliver_via_desk(job, Delivery::text(DeliveryKind::Job, text))
                 .await
+                .is_none()
             {
                 warn!(job_id = %job.id, "Telling the job's owner in Desk failed");
             }
@@ -2095,27 +2129,123 @@ impl Scheduler {
         }
     }
 
-    /// Deliver `text` to the Desk conversation the job was made in, as its
-    /// owner's. `true` once it is saved there: Desk drains it whenever it
-    /// connects, so Desk being closed is no failure. `false` for a job made
+    /// Deliver `delivery` to the Desk conversation the job was made in, as
+    /// its owner's; where it was saved, once it is: Desk drains it whenever
+    /// it connects, so Desk being closed is no failure. None for a job made
     /// elsewhere, or when the conversation could not be written.
-    async fn deliver_via_desk(&self, job: &ScheduledJob, delivery: Delivery) -> bool {
-        let (Some(target), Some(owner)) = (desk_target(job), job.owner()) else {
-            return false;
-        };
-        match crate::desk_surface::deliver(&self.service(), owner, target, delivery).await {
-            Ok(delivered) => {
+    async fn deliver_via_desk(
+        &self,
+        job: &ScheduledJob,
+        delivery: Delivery,
+    ) -> Option<crate::desk_surface::Delivered> {
+        let (target, owner) = desk_target(job).zip(job.owner())?;
+        crate::desk_surface::deliver(&self.service(), owner, target, delivery)
+            .await
+            .inspect(|delivered| {
                 info!(
                     job_id = %job.id,
                     session_id = %delivered.session_id,
                     "Delivered to Desk"
                 );
-                true
+            })
+            .inspect_err(|e| error!(job_id = %job.id, error = %e, "Failed to deliver to Desk"))
+            .ok()
+    }
+
+    /// Delivers reminder `job`'s firing saying `text`: on the voice device
+    /// it was asked from, else in its Desk conversation, else in its owner's
+    /// Slack DM (`user_id`). It is kept in its owner's History, and taken
+    /// back out when it reached them nowhere. Whether it reached them.
+    async fn deliver_reminder(&self, job: &ScheduledJob, text: &str, user_id: &str) -> bool {
+        let kept = self.keep_reminder(job, text).await;
+        let voiced = self.deliver_via_voice(job, text).await;
+        let placed = match voiced {
+            true => None,
+            false => {
+                let alarm = workforce_core::alarm::DeskAlarm {
+                    notice: kept.as_ref().map(|notice| notice.id),
+                    ..job.desk_alarm()
+                };
+                let text = format!("\u{1f514} Reminder: {text}");
+                self.deliver_via_desk(job, Delivery::fired(DeliveryKind::Reminder, text, alarm))
+                    .await
             }
-            Err(e) => {
-                error!(job_id = %job.id, error = %e, "Failed to deliver to Desk");
-                false
+        };
+        let delivered =
+            voiced || placed.is_some() || self.deliver_via_slack_dm(job, user_id, text).await;
+        if let Some(notice) = kept {
+            self.settle_reminder(job, &notice, placed.as_ref(), delivered)
+                .await;
+        }
+        delivered
+    }
+
+    /// Keeps reminder `job`'s firing saying `text` in its owner's History,
+    /// once however often the firing is made ([`firing_id`]): none where the
+    /// hub keeps no History, the reminder is no one's, or it couldn't be
+    /// kept (said in the log).
+    async fn keep_reminder(
+        &self,
+        job: &ScheduledJob,
+        text: &str,
+    ) -> Option<crate::notices::Notice> {
+        let store = self.notices.get()?;
+        let now = Utc::now();
+        let notice = crate::notices::Notice {
+            id: firing_id(job, now),
+            ..crate::notices::Notice::reminder(
+                job.owner()?,
+                self.service().agent_id.as_str(),
+                text,
+                now,
+            )
+        };
+        store
+            .record(&notice)
+            .await
+            .inspect_err(|e| warn!(job_id = %job.id, error = %format!("{e:#}"), "Keeping a reminder in its person's History"))
+            .ok()?;
+        Some(notice)
+    }
+
+    /// Notes where reminder `notice` was saved in its Desk conversation
+    /// (`placed`); marks it seen when it reached its person elsewhere (by
+    /// voice or Slack), where no Desk answers it; or takes it back out of
+    /// History when it was `delivered` nowhere. Then tells its person's
+    /// Desks.
+    async fn settle_reminder(
+        &self,
+        job: &ScheduledJob,
+        notice: &crate::notices::Notice,
+        placed: Option<&crate::desk_surface::Delivered>,
+        delivered: bool,
+    ) {
+        let Some(store) = self.notices.get() else {
+            return;
+        };
+        let settled = match (placed, delivered) {
+            (Some(at), _) => {
+                store
+                    .placed(notice.id, &at.session_id, &at.message_id)
+                    .await
             }
+            (None, true) => store
+                .act(
+                    &notice.owner,
+                    notice.id,
+                    crate::notices::Action::Seen,
+                    None,
+                    Utc::now(),
+                )
+                .await
+                .map(drop),
+            (None, false) => store.withdraw(&notice.owner, notice.id).await,
+        };
+        if let Err(e) = settled {
+            warn!(job_id = %job.id, error = %format!("{e:#}"), "Settling a reminder in its person's History");
+        }
+        if delivered {
+            crate::notices::changed(&notice.owner).await;
         }
     }
 
@@ -2338,10 +2468,10 @@ impl Scheduler {
                 // One made in Desk is delivered there, or retried: never to
                 // a Slack DM it was not asked from.
                 let delivered = match desk_targeted(job) {
-                    true => {
-                        self.deliver_via_desk(job, fired(job, DeliveryKind::Job, text))
-                            .await
-                    }
+                    true => self
+                        .deliver_via_desk(job, fired(job, DeliveryKind::Job, text))
+                        .await
+                        .is_some(),
                     false => {
                         self.deliver_system_event_to_slack(
                             job,
@@ -2679,7 +2809,8 @@ impl Scheduler {
                             && (self.deliver_via_voice(job, &response).await
                                 || self
                                     .deliver_via_desk(job, turn_delivery(job, &response, answered))
-                                    .await);
+                                    .await
+                                    .is_some());
 
                         // Send the agent's final text to the job's destination —
                         // UNLESS the job owns its own delivery (it self-posts the
@@ -2740,18 +2871,7 @@ impl Scheduler {
                 // comes first; a voice failure (bridge offline) falls back to
                 // the Slack DM, and a failure of every one rides the existing
                 // retry-with-backoff, so the reminder still arrives.
-                let delivered = self.deliver_via_voice(job, text).await
-                    || self
-                        .deliver_via_desk(
-                            job,
-                            fired(
-                                job,
-                                DeliveryKind::Reminder,
-                                format!("\u{1f514} Reminder: {text}"),
-                            ),
-                        )
-                        .await
-                    || self.deliver_via_slack_dm(job, user_id, text).await;
+                let delivered = self.deliver_reminder(job, text, user_id).await;
 
                 (true, text.clone(), delivered)
             }
@@ -7288,6 +7408,148 @@ pub(crate) mod tests {
         assert!(slack.sent().is_empty());
     }
 
+    /// A reminder that fires is kept in its person's History, named on its
+    /// Desk message so Desk can mark it answered; one that reached them
+    /// nowhere is taken back out.
+    #[tokio::test]
+    async fn a_reminder_that_fires_is_kept_in_its_persons_history() {
+        use crate::notices::{Filter, Kind, MemoryNotices, NoticeStore};
+        let sched = test_scheduler().await;
+        let notices = Arc::new(MemoryNotices::default());
+        sched.set_notices(notices.clone());
+        let scope = desk_thread();
+        let page = Filter {
+            limit: 10,
+            ..Filter::default()
+        };
+
+        let id = add_job_on_desk(&sched, Some("user-A"), scope.clone(), reminder_payload()).await;
+        assert!(sched.run_job_now(&id).await.unwrap().delivered);
+        let kept = notices.list("user-A", &page).await.unwrap();
+        let [fired] = kept.as_slice() else {
+            panic!("one kept: {kept:?}");
+        };
+        let said = sched
+            .service()
+            .sessions
+            .find(&scope.target.channel, "user-A")
+            .unwrap()
+            .unwrap()
+            .messages
+            .last()
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            (
+                fired.kind,
+                fired.title.as_str(),
+                fired.agent_id.as_str(),
+                fired.message_id.as_deref()
+            ),
+            (
+                Kind::Reminder,
+                "stretch",
+                sched.service().agent_id.as_str(),
+                Some(said.id.as_str())
+            )
+        );
+        assert_eq!(
+            said.desk.and_then(|mark| mark.alarm).and_then(|a| a.notice),
+            Some(fired.id)
+        );
+
+        let nowhere = sched
+            .add_job_owned(
+                "nowhere",
+                None,
+                Schedule::At {
+                    at: Utc::now() + chrono::Duration::seconds(30),
+                },
+                reminder_payload(),
+                Some("user-A".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!sched.run_job_now(&nowhere).await.unwrap().delivered);
+        assert_eq!(
+            notices.list("user-A", &page).await.unwrap().len(),
+            1,
+            "a reminder that reached no one is taken back out"
+        );
+    }
+
+    /// A due reminder's firing keeps one row in History however often it is
+    /// made before its run is counted; the next run, or one run early, has
+    /// a row of its own.
+    #[tokio::test]
+    async fn a_firing_made_again_keeps_its_row_in_history() {
+        let sched = test_scheduler().await;
+        let id = sched
+            .add_job_owned(
+                "stretch",
+                None,
+                Schedule::At {
+                    at: Utc::now() + chrono::Duration::seconds(30),
+                },
+                reminder_payload(),
+                Some("user-A".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        let mut job = sched.get_job(&id).await.unwrap();
+        let due = job.next_run.unwrap();
+        let early = due - chrono::Duration::seconds(1);
+        assert_ne!(firing_id(&job, early), firing_id(&job, early), "run early");
+        assert_eq!(
+            firing_id(&job, due),
+            firing_id(&job, due + chrono::Duration::hours(1))
+        );
+        let first = firing_id(&job, due);
+        job.run_count += 1;
+        assert_ne!(firing_id(&job, due), first, "the next run");
+    }
+
+    /// A reminder that reached its person in Slack is kept in their
+    /// History already seen: no Desk answers it, so it never waits there.
+    #[tokio::test]
+    async fn a_reminder_told_in_slack_is_kept_seen() {
+        use crate::notices::{Filter, MemoryNotices, NoticeStore, State};
+        let tmp = tempfile::tempdir().unwrap();
+        let (sched, slack, _server) = delivering_scheduler(tmp.path(), |_| {}).await;
+        let notices = Arc::new(MemoryNotices::default());
+        sched.set_notices(notices.clone());
+        let id = sched
+            .add_job_owned(
+                "in slack",
+                None,
+                Schedule::At {
+                    at: Utc::now() + chrono::Duration::seconds(30),
+                },
+                JobPayload::Reminder {
+                    text: "stretch".into(),
+                    user_id: "U1".into(),
+                },
+                Some("user-A".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(sched.run_job_now(&id).await.unwrap().delivered);
+        assert_eq!(slack.sent().len(), 1);
+        let page = Filter {
+            limit: 10,
+            ..Filter::default()
+        };
+        let kept = notices.list("user-A", &page).await.unwrap();
+        assert_eq!(
+            kept.iter().map(|n| n.state).collect::<Vec<_>>(),
+            [State::Seen]
+        );
+        assert_eq!(notices.unseen("user-A", None).await.unwrap(), 0);
+    }
+
     /// A reminder's and a job's firing ring on Desk as each sets; what the
     /// scheduler tells the owner about a job never rings.
     #[tokio::test]
@@ -7331,6 +7593,7 @@ pub(crate) mod tests {
             Some(DeskAlarm {
                 name: "from desk".into(),
                 alarm,
+                notice: None,
             })
         );
 

@@ -1841,6 +1841,7 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         .chain(deliveries.then(|| workforce_common::channels::desk::DeskSignal::Channels.feature()))
         .chain(deliveries.then_some(DESK_DELIVERIES))
         .chain(deliveries.then(|| workforce_common::channels::desk::DeskSignal::Notices.feature()))
+        .chain(deliveries.then_some(crate::notices::HISTORY_FEATURE))
         .chain(signals)
         .chain(reads)
         .chain(in_postgres.then_some(DESK_CLIENT_IDS))

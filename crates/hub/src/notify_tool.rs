@@ -22,7 +22,7 @@ use crate::notices::promises::{
     self, Condition, Ending, Made, NewPromise, Promise, DEFAULT_HOURS, HOURS, MAX_PRS, MAX_WAITING,
 };
 use crate::notices::send::{send, Reach, Sending, Sent};
-use crate::notices::{changed, Filter, Held, Notice, NoticeStore, BODY_MAX, TITLE_MAX};
+use crate::notices::{changed, Filter, Held, Kind, Notice, NoticeStore, BODY_MAX, TITLE_MAX};
 use crate::scheduler::{JobPayload, Schedule, Scheduler};
 
 /// How many of its notifications `list` shows the agent.
@@ -367,6 +367,8 @@ impl NotifyTool {
                 owner,
                 &Filter {
                     agent: Some(self.agent_id()),
+                    kind: Some(Kind::Notification),
+                    removed: true,
                     limit: LISTED,
                     ..Filter::default()
                 },
