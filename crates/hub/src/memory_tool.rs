@@ -16,6 +16,11 @@ use crate::lessons::{
     APPLIED_TAG_PREFIX, CONFIDENCE_TAG_PREFIX, DATE_TAG_PREFIX, SOURCE_TAG, TRIGGER_TAG_PREFIX,
 };
 use crate::memory::MemoryManager;
+use crate::sealed::turn::{kept, marked, scopes_of, InTurn};
+use crate::sealed::{SealedItem, SealedMemory};
+
+/// The memory tool's name.
+pub(crate) const MEMORY_TOOL: &str = "memory";
 
 fn default_max_results() -> usize {
     10
@@ -37,6 +42,8 @@ pub struct MemoryTool {
     decay_rate: f64,
     team_id: Option<String>,
     min_certainty: Option<f32>,
+    /// Sealed memory ([`crate::sealed`]); the hub's installed one when unset.
+    sealed: Option<Arc<SealedMemory>>,
 }
 
 impl MemoryTool {
@@ -49,7 +56,32 @@ impl MemoryTool {
             decay_rate: 0.005,
             team_id: None,
             min_certainty: None,
+            sealed: None,
         }
+    }
+
+    /// Keep and recall sealed items in `sealed`, not the hub's installed one.
+    pub fn with_sealed(mut self, sealed: Arc<SealedMemory>) -> Self {
+        self.sealed = Some(sealed);
+        self
+    }
+
+    fn sealed(&self) -> Option<Arc<SealedMemory>> {
+        self.sealed.clone().or_else(crate::sealed::installed)
+    }
+
+    fn sealed_in_turn(&self) -> std::result::Result<InTurn, &'static str> {
+        crate::sealed::turn::in_turn(self.sealed(), self.agent_id.as_str())
+    }
+
+    async fn sealed_answer<F, Fut>(&self, start: Instant, act: F) -> Result<ToolResult>
+    where
+        F: FnOnce(InTurn) -> Fut,
+        Fut: std::future::Future<
+            Output = Result<std::result::Result<serde_json::Value, &'static str>>,
+        >,
+    {
+        crate::sealed::turn::answer(self.sealed(), self.agent_id.as_str(), start, act).await
     }
 
     /// Inject the agent's session store so `fetch_source` honours the
@@ -115,12 +147,15 @@ struct MemoryInput {
     /// (recap artefacts, consolidation self-reports). Off by default.
     #[serde(default)]
     include_polluted: bool,
+    /// For `remember`: keep it sealed to the person.
+    #[serde(default)]
+    sealed: bool,
 }
 
 #[async_trait]
 impl Tool for MemoryTool {
     fn name(&self) -> &str {
-        "memory"
+        MEMORY_TOOL
     }
 
     fn description(&self) -> &str {
@@ -133,8 +168,12 @@ impl Tool for MemoryTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["remember", "recall", "forget", "count", "overview", "timeline", "pin", "unpin", "fetch_source"],
-                    "description": "Action to perform. `fetch_source` returns the transcript passage that produced a recalled memory, if it has a source link."
+                    "enum": ["remember", "recall", "forget", "count", "overview", "timeline", "pin", "unpin", "fetch_source", "sealed", "forget_sealed"],
+                    "description": "Action to perform. `fetch_source` returns the transcript passage that produced a recalled memory, if it has a source link. `sealed` lists what you keep sealed to the person that may be read here; `forget_sealed` forgets all of it (forget one with `forget` and its `sealed-` id)."
+                },
+                "sealed": {
+                    "type": "boolean",
+                    "description": "For remember: keep it sealed to the person, recalled only in their own private conversation with you. Use it when they ask to keep something between you, or it is sensitive (health, HR, legal, their relationships). After the conversation read something private (their bank, or a sealed memory), everything remembered is sealed anyway."
                 },
                 "content": {
                     "type": "string",
@@ -242,13 +281,10 @@ impl Tool for MemoryTool {
             input.visibility = Some("private".into());
         }
 
-        // A conversation that read the person's bank, or a turn that has
-        // read it so far, keeps nothing of it.
-        if input.action == "remember" && workforce_agent::personal::read() {
-            return Ok(ToolResult::failure(
-                PERSONAL_KEPT_NOTHING,
-                start.elapsed().as_millis() as u64,
-            ));
+        // What a conversation that read something private keeps is sealed
+        // to all it read, never plain memory.
+        if input.action == "remember" && (input.sealed || workforce_agent::personal::read()) {
+            return self.handle_remember_sealed(input, start).await;
         }
 
         match input.action.as_str() {
@@ -261,19 +297,17 @@ impl Tool for MemoryTool {
             "pin" => self.handle_pin(input, start).await,
             "unpin" => self.handle_unpin(input, start).await,
             "fetch_source" => self.handle_fetch_source(input, start).await,
+            "sealed" => self.handle_sealed(input, start).await,
+            "forget_sealed" => self.handle_forget_sealed(start).await,
             other => Ok(ToolResult::failure(
                 format!(
-                    "Unknown action '{other}'. Use: remember, recall, forget, count, overview, timeline, pin, unpin, fetch_source"
+                    "Unknown action '{other}'. Use: remember, recall, forget, count, overview, timeline, pin, unpin, fetch_source, sealed, forget_sealed"
                 ),
                 start.elapsed().as_millis() as u64,
             )),
         }
     }
 }
-
-/// What a write of memory or notes is told in a conversation that read the
-/// person's bank.
-pub(crate) const PERSONAL_KEPT_NOTHING: &str = "Nothing is remembered from a conversation that read the person's bank: it stays in this conversation alone.";
 
 /// Failure result for the `MemoryTool` handlers when no `CURRENT_USER_ID`
 /// is in scope. Centralises the message and timing so every handler
@@ -287,6 +321,58 @@ fn unscoped_identity_failure(action: &str, start: Instant) -> ToolResult {
 }
 
 impl MemoryTool {
+    async fn handle_remember_sealed(
+        &self,
+        input: MemoryInput,
+        start: Instant,
+    ) -> Result<ToolResult> {
+        let Some(content) = input.content.filter(|c| !c.is_empty()) else {
+            return Ok(ToolResult::failure(
+                "Missing 'content' — what should be remembered?",
+                start.elapsed().as_millis() as u64,
+            ));
+        };
+        self.sealed_answer(start, |turn| async move {
+            Ok(turn
+                .keep(&content, input.sealed)
+                .await?
+                .map(|item| kept(&item)))
+        })
+        .await
+    }
+
+    /// The sealed items readable here that match `query`; none when the
+    /// hub keeps none, no one is in scope, none may be read here, or the
+    /// query is blank (listing them is the `sealed` action's).
+    async fn recall_sealed(&self, query: &str, max: usize) -> Result<Vec<SealedItem>> {
+        match self.sealed_in_turn() {
+            Ok(turn) if !query.trim().is_empty() => turn.recall(query, max).await,
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    async fn handle_sealed(&self, input: MemoryInput, start: Instant) -> Result<ToolResult> {
+        let query = input.query.unwrap_or_default();
+        self.sealed_answer(start, |turn| async move {
+            Ok(turn.list(&query).await?.map(|items| {
+                marked(
+                    serde_json::json!({ "sealed": items, "count": items.len() }),
+                    &scopes_of(&items),
+                )
+            }))
+        })
+        .await
+    }
+
+    async fn handle_forget_sealed(&self, start: Instant) -> Result<ToolResult> {
+        self.sealed_answer(start, |turn| async move {
+            Ok(turn.forget_all().await?.map(
+                |forgotten| serde_json::json!({ "forgotten": forgotten, "status": "forgotten" }),
+            ))
+        })
+        .await
+    }
+
     async fn handle_remember(&self, input: MemoryInput, start: Instant) -> Result<ToolResult> {
         let content = match input.content {
             Some(c) if !c.is_empty() => c,
@@ -485,13 +571,28 @@ impl MemoryTool {
         all_results.truncate(input.max_results);
 
         let count = all_results.len();
+        let mut output = serde_json::json!({
+            "results": all_results,
+            "count": count,
+            "query": query,
+        });
+        let sealed = match self.recall_sealed(&query, input.max_results).await {
+            Ok(sealed) => sealed,
+            Err(e) => {
+                tracing::warn!(error = %e, "Sealed recall failed");
+                output["sealed_warning"] =
+                    "Sealed memory is temporarily unavailable — results may be incomplete".into();
+                Vec::new()
+            }
+        };
+        if !sealed.is_empty() {
+            let scopes = scopes_of(&sealed);
+            output["sealed"] = serde_json::json!(sealed);
+            output = marked(output, &scopes);
+        }
 
         Ok(ToolResult::success(
-            serde_json::json!({
-                "results": all_results,
-                "count": count,
-                "query": query,
-            }),
+            output,
             start.elapsed().as_millis() as u64,
         ))
     }
@@ -506,6 +607,16 @@ impl MemoryTool {
                 ));
             }
         };
+
+        if let Some(id) = crate::sealed::parse_id(&memory_id) {
+            return self
+                .sealed_answer(start, |turn| async move {
+                    Ok(turn.forget(id).await?.map(
+                        |()| serde_json::json!({ "memory_id": memory_id, "status": "forgotten" }),
+                    ))
+                })
+                .await;
+        }
 
         // Ownership check: only allow deleting your own or unscoped memories
         if let Some(ref current_uid) = crate::user_config::current_identity_id() {
@@ -1604,10 +1715,11 @@ mod tests {
         .await;
     }
 
-    /// A turn that has read the person's bank, or any turn of a conversation
-    /// that had, remembers nothing; recalling still works.
+    /// On a hub that keeps nothing sealed, a turn that has read the person's
+    /// bank, or any turn of a conversation that had, remembers nothing;
+    /// recalling still works.
     #[tokio::test]
-    async fn a_turn_that_read_the_bank_remembers_nothing() {
+    async fn a_turn_that_read_the_bank_remembers_nothing_on_a_hub_without_sealed_memory() {
         let store: Arc<dyn MemoryStore> = Arc::new(InMemoryStore::new());
         let dir = tempfile::tempdir().unwrap();
         let tool = MemoryTool::new(
@@ -1636,7 +1748,10 @@ mod tests {
             .await;
             assert!(kept.0, "before the bank call, as ever");
             assert!(!kept.1.success);
-            assert_eq!(kept.1.error.as_deref(), Some(PERSONAL_KEPT_NOTHING));
+            assert_eq!(
+                kept.1.error.as_deref(),
+                Some(crate::sealed::turn::SEALED_NOWHERE)
+            );
             assert!(kept.2);
             let flagged = workforce_agent::personal::scoped(true, remember())
                 .await

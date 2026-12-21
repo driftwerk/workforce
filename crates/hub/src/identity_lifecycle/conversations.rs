@@ -291,16 +291,33 @@ fn driver_homes(session: &workforce_common::session::Session) -> Vec<String> {
         .collect()
 }
 
+/// What agents remember of the person: their memories, and what they keep
+/// sealed to them ([`crate::sealed`]).
 pub struct Memories;
+
+impl Memories {
+    fn sealed_owner(name: &str, service: &crate::serve::AgentService) -> crate::sealed::Owner {
+        crate::sealed::Owner {
+            identity: name.to_string(),
+            agent: service.agent_id.to_string(),
+        }
+    }
+}
 
 #[async_trait]
 impl Holding for Memories {
     async fn owners(&self, cx: &Context<'_>) -> Result<Owners> {
         let mut owners = Owners::default();
+        let sealed = crate::sealed::installed();
         for service in cx.services() {
             if let Some(store) = &service.memory_store {
                 owners.absorb(Owners::counted(
                     store.identity_counts(&service.agent_id).await?,
+                ));
+            }
+            if let Some(sealed) = &sealed {
+                owners.absorb(Owners::counted(
+                    sealed.identity_counts(service.agent_id.as_str()).await?,
                 ));
             }
         }
@@ -309,20 +326,27 @@ impl Holding for Memories {
 
     async fn held(&self, cx: &Context<'_>, who: &Person) -> Result<Tally> {
         let mut tally = Tally::default();
+        let sealed = crate::sealed::installed();
         for service in cx.services() {
-            if let Some(store) = &service.memory_store {
-                for name in &who.names {
-                    let held = store
+            let sealed_counts = match &sealed {
+                Some(sealed) => sealed.identity_counts(service.agent_id.as_str()).await?,
+                None => Default::default(),
+            };
+            for name in &who.names {
+                let remembered = match &service.memory_store {
+                    Some(store) => store
                         .identity_memories(&service.agent_id, name)
                         .await?
-                        .len();
-                    if held > 0 {
-                        tally.absorb(Tally {
-                            count: held,
-                            items: vec![format!("{}: {held}", service.agent_id)],
-                            ..Tally::default()
-                        });
-                    }
+                        .len(),
+                    None => 0,
+                };
+                let held = remembered + sealed_counts.get(name).copied().unwrap_or_default();
+                if held > 0 {
+                    tally.absorb(Tally {
+                        count: held,
+                        items: vec![format!("{}: {held}", service.agent_id)],
+                        ..Tally::default()
+                    });
                 }
             }
         }
@@ -338,11 +362,20 @@ impl Holding for Memories {
     ) -> Result<Tally> {
         let tally = self.held(cx, from).await?;
         if apply {
+            let sealed = crate::sealed::installed();
             for service in cx.services() {
-                if let Some(store) = &service.memory_store {
-                    for name in from.names.iter().filter(|n| **n != into.key()) {
+                for name in from.names.iter().filter(|n| **n != into.key()) {
+                    if let Some(store) = &service.memory_store {
                         store
                             .reassign_identity(&service.agent_id, name, &into.key())
+                            .await?;
+                    }
+                    if let Some(sealed) = &sealed {
+                        sealed
+                            .reassign(
+                                &Self::sealed_owner(name, &service),
+                                &Self::sealed_owner(&into.key(), &service),
+                            )
                             .await?;
                     }
                 }
@@ -352,6 +385,7 @@ impl Holding for Memories {
     }
 
     /// Purged, forgotten ones included: forgetting only hides a memory.
+    /// Everything sealed to them goes with their data keys, on every agent.
     async fn delete(
         &self,
         cx: &Context<'_>,
@@ -366,6 +400,11 @@ impl Holding for Memories {
                     for name in &who.names {
                         store.purge_identity(&service.agent_id, name).await?;
                     }
+                }
+            }
+            if let Some(sealed) = crate::sealed::installed() {
+                for name in &who.names {
+                    sealed.erase_identity(name).await?;
                 }
             }
         }

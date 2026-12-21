@@ -70,7 +70,7 @@ struct MessageInput {
 
 /// What a send is told in a turn that read the person's bank.
 pub(crate) const PERSONAL_SENDS_NOTHING: &str =
-    "A conversation that read the person's bank sends nothing on to another agent.";
+    "A conversation that read something private to the person (their bank, or what is sealed to them) sends nothing on to another agent.";
 
 #[async_trait]
 impl Tool for AgentMessageTool {

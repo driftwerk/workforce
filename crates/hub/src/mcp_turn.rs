@@ -650,6 +650,32 @@ pub(crate) mod testing {
         names
     }
 
+    impl RoundTools {
+        /// The same round, its calls decided by `gate`, as a hub running
+        /// Desk installs one for every agent.
+        pub(crate) fn decided_by(
+            self,
+            gate: Arc<dyn workforce_agent::tools::computer::ComputerGate>,
+        ) -> Self {
+            let frame = &self.frame;
+            let site = CallSite {
+                gates: workforce_agent::tools::dispatch::ToolGates {
+                    computer_gate: Some(gate),
+                    ..frame.site.gates.clone()
+                },
+                ..frame.site.clone()
+            };
+            let frame = Frame {
+                site,
+                router: frame.router.clone(),
+                server_name: frame.server_name.clone(),
+                instructions: frame.instructions.clone(),
+                timeout: frame.timeout,
+            };
+            Self::assemble(Arc::new(frame), (*self.turn).clone())
+        }
+    }
+
     /// A service serving a probe under each of `patterns`, and its tools bound
     /// for a round run as `alice` whose client waits `timeout` on a call.
     pub(crate) async fn round_tools(
@@ -906,10 +932,7 @@ mod tests {
         .await;
         for (is_error, text) in [same_round, next_round] {
             assert!(is_error);
-            assert!(
-                text.contains(crate::memory_tool::PERSONAL_KEPT_NOTHING),
-                "{text}"
-            );
+            assert!(text.contains(crate::sealed::turn::SEALED_NOWHERE), "{text}");
         }
         assert_eq!(lines(), 2, "the turn that read the bank left no trace");
     }

@@ -1129,6 +1129,31 @@ impl Session {
             .insert(PERSONAL_READ_KEY.into(), serde_json::Value::Bool(true));
     }
 
+    /// The scopes a turn of this session read ([`crate::seal`]): those it
+    /// keeps, or every private connector's when it read one before scopes
+    /// were kept; none when it read nothing private.
+    pub fn read_scopes(&self) -> crate::seal::Scopes {
+        match self.read_personal() {
+            false => crate::seal::Scopes::new(),
+            true => self
+                .metadata
+                .get(crate::seal::SEALED_SCOPES_KEY)
+                .and_then(crate::seal::scopes_in)
+                .filter(|scopes| !scopes.is_empty())
+                .unwrap_or_else(crate::seal::personal_scopes),
+        }
+    }
+
+    /// Mark this session as having read `scopes`, beside what it read before.
+    pub fn mark_read_scopes(&mut self, scopes: &crate::seal::Scopes) {
+        let all: crate::seal::Scopes = self.read_scopes().union(scopes).cloned().collect();
+        self.mark_read_personal();
+        self.metadata_object_mut().insert(
+            crate::seal::SEALED_SCOPES_KEY.into(),
+            serde_json::json!(all),
+        );
+    }
+
     /// Whether this session is never read in its agent's other
     /// conversations: [left behind](Self::left_behind) by a boss, or a Desk
     /// group's boss conversation on a boss hub, whose talk is that group's.
@@ -1212,7 +1237,7 @@ impl Session {
             next.context_type = self.context_type.clone();
         }
         if self.read_personal() {
-            next.mark_read_personal();
+            next.mark_read_scopes(&self.read_scopes());
         }
         next
     }
@@ -7843,6 +7868,29 @@ mod tests {
         assert!(next.read_personal());
         let saved: Session = serde_json::from_value(serde_json::to_value(&next).unwrap()).unwrap();
         assert!(saved.read_personal());
+    }
+
+    #[test]
+    fn the_scopes_read_are_kept_added_to_and_follow_every_successor() {
+        let scopes = |names: &[&str]| -> crate::seal::Scopes {
+            names.iter().map(|n| n.to_string()).collect()
+        };
+        let mut current = Session::new("desk", "u1", "kat");
+        assert!(current.read_scopes().is_empty());
+        current.mark_read_personal();
+        assert_eq!(
+            current.read_scopes(),
+            scopes(&["bank"]),
+            "read before scopes were kept"
+        );
+        let mut fresh = Session::new("desk", "u1", "kat");
+        fresh.mark_read_scopes(&scopes(&["private"]));
+        assert!(fresh.read_personal());
+        assert_eq!(fresh.read_scopes(), scopes(&["private"]));
+        fresh.mark_read_scopes(&scopes(&["bank"]));
+        let next = fresh.successor();
+        let saved: Session = serde_json::from_value(serde_json::to_value(&next).unwrap()).unwrap();
+        assert_eq!(saved.read_scopes(), scopes(&["bank", "private"]));
     }
 
     /// `reopen` models a process restart between resets: a file store must

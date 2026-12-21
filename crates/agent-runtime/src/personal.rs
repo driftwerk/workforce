@@ -7,13 +7,18 @@
 //!
 //! Each run has its own flag ([`scoped`]), a child of the one around it:
 //! marking a run marks the runs it is part of, and a run begun inside one
-//! that has read it starts read. Runs side by side are kept apart.
+//! that has read it starts read. The flag also keeps which scopes the run
+//! read ([`workforce_common::seal`]): a private connector's, or a sealed
+//! memory's, so what the run keeps is sealed to all of them. Runs side by
+//! side are kept apart.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
-use workforce_common::connector_binding::is_personal;
+use workforce_common::seal::{
+    personal_scopes, scope_of_tool, scopes_in, Scopes, SEALED_SCOPES_KEY,
+};
 use workforce_common::session::PERSONAL_READ_KEY;
 
 /// What a run's end is told: whether it read the bank.
@@ -23,15 +28,17 @@ type OnEnd = Box<dyn FnOnce(bool) + Send>;
 #[derive(Default)]
 pub struct RunPersonal {
     read: AtomicBool,
+    scopes: Mutex<Scopes>,
     parent: Option<Arc<RunPersonal>>,
     /// What is told when the run ends ([`on_end`]), however it ends.
-    ends: std::sync::Mutex<Vec<OnEnd>>,
+    ends: Mutex<Vec<OnEnd>>,
 }
 
 impl std::fmt::Debug for RunPersonal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunPersonal")
             .field("read", &self.read)
+            .field("scopes", &self.scopes)
             .field("parent", &self.parent)
             .finish_non_exhaustive()
     }
@@ -51,10 +58,26 @@ impl Drop for RunPersonal {
 }
 
 impl RunPersonal {
-    fn mark(&self) {
+    fn mark(&self, scopes: &Scopes) {
         self.read.store(true, Ordering::SeqCst);
+        self.scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(scopes.iter().cloned());
         if let Some(parent) = &self.parent {
-            parent.mark();
+            parent.mark(scopes);
+        }
+    }
+
+    fn scopes(&self) -> Scopes {
+        let marked = self
+            .scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match (self.read.load(Ordering::SeqCst), marked.is_empty()) {
+            (true, true) => personal_scopes(),
+            _ => marked,
         }
     }
 }
@@ -78,18 +101,27 @@ pub fn current_or_new() -> Arc<RunPersonal> {
 /// `fut` as a run of its own, under the flag around it: it has read the
 /// bank already when `read`, or when the run around it has.
 pub async fn scoped<F: std::future::Future>(read: bool, fut: F) -> F::Output {
+    let scopes = match read {
+        true => personal_scopes(),
+        false => Scopes::new(),
+    };
+    scoped_with(scopes, fut).await
+}
+
+/// `fut` as a run of its own, under the flag around it, having read
+/// `scopes` already (a session's, [`workforce_common::session::Session::read_scopes`]),
+/// and whatever the run around it has.
+pub async fn scoped_with<F: std::future::Future>(scopes: Scopes, fut: F) -> F::Output {
     let parent = current();
+    let inherited = parent.as_ref().filter(|p| p.read.load(Ordering::SeqCst));
     let run = Arc::new(RunPersonal {
-        read: AtomicBool::new(
-            read || parent
-                .as_ref()
-                .is_some_and(|p| p.read.load(Ordering::SeqCst)),
-        ),
+        read: AtomicBool::new(inherited.is_some()),
+        scopes: Mutex::new(inherited.map(|p| p.scopes()).unwrap_or_default()),
         parent,
         ends: Default::default(),
     });
-    if read {
-        run.mark();
+    if !scopes.is_empty() {
+        run.mark(&scopes);
     }
     RUN.scope(run, fut).await
 }
@@ -119,7 +151,21 @@ pub fn read() -> bool {
 
 /// Marks the run in hand, and those it is part of, as having read the bank.
 pub fn mark() {
-    let _ = RUN.try_with(|r| r.mark());
+    mark_scopes(&personal_scopes());
+}
+
+/// Marks the run in hand, and those it is part of, as having read
+/// `scopes`; no scopes, no mark.
+pub fn mark_scopes(scopes: &Scopes) {
+    if !scopes.is_empty() {
+        let _ = RUN.try_with(|r| r.mark(scopes));
+    }
+}
+
+/// The scopes the run in hand has read: none outside any run, or when it
+/// read nothing private.
+pub fn scopes() -> Scopes {
+    RUN.try_with(|r| r.scopes()).unwrap_or_default()
 }
 
 /// What tells one run's lines from another's: the address of its flag,
@@ -146,18 +192,23 @@ pub fn on_end(end: impl FnOnce(bool) + Send + 'static) {
 }
 
 /// Notes a call of `tool` before it runs: a personal connector's marks the
-/// run, whether or not it then succeeds.
+/// run with its scope, whether or not it then succeeds.
 pub fn calling(tool: &str) {
-    if is_personal(tool) {
-        mark();
+    if let Some(scope) = scope_of_tool(tool) {
+        mark_scopes(&Scopes::from([scope.to_string()]));
     }
 }
 
-/// Notes what `tool` handed back: a conversation that read the bank, read
-/// back, marks the run too.
+/// Notes what `tool` handed back: a conversation that read something
+/// private, read back, or a sealed memory recalled, marks the run with the
+/// scopes it says, or every private connector's when it says none.
 pub fn answered(output: &Value) {
     if output[PERSONAL_READ_KEY] == Value::Bool(true) {
-        mark();
+        mark_scopes(
+            &scopes_in(&output[SEALED_SCOPES_KEY])
+                .filter(|scopes| !scopes.is_empty())
+                .unwrap_or_else(personal_scopes),
+        );
     }
 }
 
@@ -221,6 +272,55 @@ mod tests {
             })
             .await
         );
+    }
+
+    #[tokio::test]
+    async fn a_run_keeps_the_scopes_it_read_and_hands_them_up() {
+        let scopes = |names: &[&str]| -> Scopes { names.iter().map(|n| n.to_string()).collect() };
+        mark_scopes(&scopes(&["private"]));
+        assert!(self::scopes().is_empty(), "outside any run, none");
+        assert!(
+            !scoped(false, async {
+                mark_scopes(&Scopes::new());
+                read()
+            })
+            .await,
+            "marking no scopes reads nothing"
+        );
+        let (inner, outer) = scoped(false, async {
+            let inner = scoped(false, async {
+                calling("bank.accounts");
+                answered(
+                    &serde_json::json!({ "personal_read": true, "sealed_scopes": ["private"] }),
+                );
+                self::scopes()
+            })
+            .await;
+            (inner, self::scopes())
+        })
+        .await;
+        assert_eq!(inner, scopes(&["bank", "private"]));
+        assert_eq!(outer, inner, "the run it is part of has read them too");
+        assert_eq!(
+            scoped(true, async { self::scopes() }).await,
+            scopes(&["bank"]),
+            "a session read before scopes were kept read the bank"
+        );
+        assert_eq!(
+            scoped(false, async {
+                answered(&serde_json::json!({ "personal_read": true }));
+                self::scopes()
+            })
+            .await,
+            scopes(&["bank"])
+        );
+        let seeded = scoped_with(scopes(&["private"]), async {
+            let child = scoped(false, async { (read(), self::scopes()) }).await;
+            (read(), child)
+        })
+        .await;
+        assert_eq!(seeded, (true, (true, scopes(&["private"]))));
+        assert!(scoped(false, async { self::scopes() }).await.is_empty());
     }
 
     #[tokio::test]
