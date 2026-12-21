@@ -163,6 +163,9 @@ pub fn decide_unattended(
     input: &Value,
 ) -> Option<Decision> {
     let mut decision = decide(gate, tools, tool_name, input)?;
+    if matches!(decision.verdict, Verdict::Refuse { .. }) {
+        return Some(decision);
+    }
     if let Some(sentence) = gate.and_then(|g| g.refuses_unattended(tool_name, &decision.effect)) {
         decision.verdict = Verdict::Refuse {
             refusal: workforce_core::computer::Refusal {

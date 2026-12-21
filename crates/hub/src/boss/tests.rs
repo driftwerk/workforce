@@ -3,6 +3,7 @@
 //! notices, over Desk's own sessions, its model scripted round by round.
 
 mod chained;
+mod chrome;
 mod restart;
 mod rounds;
 mod scopes;

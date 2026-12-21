@@ -105,11 +105,7 @@ fn page_now(agent: &str) -> (Option<String>, bool) {
 }
 
 fn current_user() -> String {
-    CURRENT_USER_ID
-        .try_with(|u| u.clone())
-        .ok()
-        .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| workforce_agent::runner::SYSTEM_USER_ID.to_string())
+    scoped_user().unwrap_or_else(|| workforce_agent::runner::SYSTEM_USER_ID.to_string())
 }
 
 /// Who judges, call by call, whether an agent is unbound in the browser
@@ -156,22 +152,71 @@ pub fn judge_holder_with(judge: HolderJudge) -> bool {
     HOLDER.set(judge).is_ok()
 }
 
-/// Whether the turn in scope is the person whose Desk this is. With no
-/// check installed, it isn't: their Chrome is never assumed someone's.
-/// Sarah holds the test hub: her turns use her Chrome.
-#[cfg(test)]
-pub(crate) fn sarah_holds() {
-    let _ = judge_holder_with(Box::new(|user| user == Some("sarah")));
+/// Whether `identity` is the person whose Desk this is. With no check
+/// installed, nobody is: their Chrome is never assumed someone's.
+fn holds(identity: Option<&str>) -> bool {
+    HOLDER.get().is_some_and(|judge| judge(identity))
+}
+
+/// The identity the turn in scope runs as, when it names one.
+fn scoped_user() -> Option<String> {
+    CURRENT_USER_ID
+        .try_with(|u| u.clone())
+        .ok()
+        .filter(|u| !u.is_empty())
 }
 
 /// Whether this turn is the hub holder's own: the identity in scope is
 /// the person whose Desk this is.
 pub(crate) fn the_holders_turn() -> bool {
-    let user = CURRENT_USER_ID
-        .try_with(|u| u.clone())
-        .ok()
-        .filter(|u| !u.is_empty());
-    HOLDER.get().is_some_and(|judge| judge(user.as_deref()))
+    holds(scoped_user().as_deref())
+}
+
+fn in_slack() -> bool {
+    CURRENT_SESSION_KEY
+        .try_with(|key| key.starts_with("slack:"))
+        .unwrap_or(false)
+}
+
+/// Why the turn in scope may not use the person's Chrome, signed in as
+/// them, in words the agent can pass on: only the person whose Desk this
+/// is does, in a conversation of their Desk.
+fn not_theirs() -> Option<&'static str> {
+    let user = scoped_user().filter(|u| u != workforce_agent::runner::SYSTEM_USER_ID);
+    if in_slack() {
+        Some("this turn is in a Slack conversation, not in their Desk")
+    } else if user.is_none() {
+        Some("this turn runs for no one: no person started it")
+    } else if !holds(user.as_deref()) {
+        Some("this turn is someone else's conversation")
+    } else if workforce_agent::runner::current_desk().is_none() {
+        Some("this turn isn't in their Desk")
+    } else {
+        None
+    }
+}
+
+/// Why the turn in scope, where no card can be put to anyone, may not use
+/// the person's Chrome: there it is used only in a turn of a conversation
+/// of the person's own Desk that Desk marks theirs (its DM, a thread of
+/// it, a boss's work channel or check-in), started by nothing automated;
+/// never in a job, a resumed or carried-on turn, or another person's.
+fn not_theirs_without_a_card() -> Option<&'static str> {
+    if crate::hub_core::origins::automated_origin().is_some() {
+        return Some(
+            "something automated started this turn (a job, a monitor or a webhook), not the person",
+        );
+    }
+    not_theirs().or_else(|| {
+        let desk = workforce_agent::runner::current_desk()?;
+        if scoped_user().as_deref() != Some(desk.owner.as_str()) {
+            Some("this turn is in someone else's Desk")
+        } else if !desk.attended {
+            Some("this turn runs in their Desk without them (a job, a resumed or carried-on turn)")
+        } else {
+            None
+        }
+    })
 }
 
 /// The automated origins that are the agent's own jobs: what the person
@@ -1003,21 +1048,23 @@ impl ComputerGate for HubComputerGate {
     }
 
     fn refuses_unattended(&self, tool: &str, effect: &Effect) -> Option<String> {
+        use workforce_core::computer::{SIGNED_IN, SIGN_IN};
+        // Signing in waits on the person's card: a turn with none can't.
+        if tool == SIGN_IN || tool == SIGNED_IN {
+            return Some(format!(
+                "{} can't wait here while you sign in to that site yourself: no card can be put to you in this turn. Sign in to it in your Chrome, then ask again.",
+                self.policy.name
+            ));
+        }
+        let why = not_theirs_without_a_card()?;
         // A change to a page, or anything in the person's own Chrome.
         let acts = match effect {
             Effect::Connector { connector, write } => *write || connector.starts_with("chrome"),
             _ => false,
         };
-        if tool == workforce_core::computer::SIGN_IN || tool == workforce_core::computer::SIGNED_IN
-        {
-            return Some(format!(
-                "{} needs you to sign in to that site yourself, and you weren't there for this job. Ask it in Desk.",
-                self.policy.name
-            ));
-        }
         (tool.starts_with("browser.") && acts).then(|| {
             format!(
-                "{} changes a page only in a turn you're in, so this job didn't. Ask it in Desk.",
+                "{} can't use the browser here, where nobody can be asked: {why}. Ask it in Desk.",
                 self.policy.name
             )
         })
@@ -1034,16 +1081,16 @@ impl ComputerGate for HubComputerGate {
     }
 
     fn verdict(&self, tool: &str, effect: &Effect) -> Verdict {
-        use workforce_core::computer::{SIGNED_IN, SIGN_IN};
-        // The person's Chrome is signed in as them: only their own turns
-        // use it, never another identity's (a Slack thread, someone else's
-        // conversation, a client), whoever would answer the card.
-        if uses_their_chrome(tool, effect) && !the_holders_turn() {
+        use workforce_core::computer::SIGNED_IN;
+        // The person's Chrome is signed in as them: only their own turns in
+        // their Desk use it, never another identity's, a Slack thread or
+        // another client, whoever would answer the card.
+        if let Some(why) = uses_their_chrome(tool, effect).then(not_theirs).flatten() {
             return Verdict::Refuse {
                 refusal: Refusal {
                     rule: Refused::OutsideLevel,
                     sentence: format!(
-                        "{} uses the browser only in a turn of the person whose Desk this is: it is their own Chrome, signed in as them.",
+                        "{} can't use the browser here: {why}. It is the person's own Chrome, signed in as them, so only their own turns in their Desk use it.",
                         self.policy.name
                     ),
                 },
@@ -1056,21 +1103,6 @@ impl ComputerGate for HubComputerGate {
                 refusal: Refusal {
                     rule: Refused::OutsideLevel,
                     sentence: why.to_string(),
-                },
-            };
-        }
-        // "Sign in for me" is for the person in Desk on this computer, who
-        // can see Desk's browser: never a turn in Slack or another client.
-        if (tool == SIGN_IN || tool == SIGNED_IN)
-            && workforce_agent::runner::current_desk().is_none()
-        {
-            return Verdict::Refuse {
-                refusal: Refusal {
-                    rule: Refused::OutsideLevel,
-                    sentence: format!(
-                        "{} signs you in to a site only from Desk on your computer, where you can see its browser. Ask it there, or sign in to the site yourself.",
-                        self.policy.name
-                    ),
                 },
             };
         }
@@ -1183,6 +1215,46 @@ pub fn install(computer: Computer, config: Arc<WorkforceConfig>) {
 }
 
 #[cfg(test)]
+pub(crate) mod testing {
+    use async_trait::async_trait;
+    use serde_json::{json, Value};
+    use workforce_agent::tools::{Tool, ToolResult};
+
+    /// Sarah holds the test hub, and so does the person of the boss
+    /// scenarios: their turns use their Chrome.
+    pub(crate) fn sarah_holds() {
+        let _ = super::judge_holder_with(Box::new(|user| {
+            matches!(user, Some("sarah" | crate::desk_crew::tests::PERSON))
+        }));
+    }
+
+    /// Every `[oversight.act]` switch on, Act fully anywhere.
+    pub(crate) const UNBOUND: &str = "[oversight]\nenabled = true\nlevel = \"full\"\n\
+        act = { nudge = true, resume_restart = true, read_only_approvals = true, hand_out_work = true, \
+        interrupt = true, message_agents = true, message_terminal_sessions = true, answer_sessions = true, \
+        hand_off = true, set_mode = true }\nfull = { anywhere = true }\n";
+
+    /// A tool in a namespace that touches nothing here.
+    pub(crate) struct Elsewhere(pub(crate) &'static str);
+
+    #[async_trait]
+    impl Tool for Elsewhere {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "elsewhere"
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        async fn execute(&self, _: Value) -> eyre::Result<ToolResult> {
+            Ok(ToolResult::success(json!({}), 0))
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::path::Path;
     use std::time::Duration;
@@ -1245,26 +1317,8 @@ mod tests {
     use workforce_policy::engine::PolicyEngine;
     use workforce_postgres::test_support::with_test_pool;
 
+    use super::testing::{sarah_holds, Elsewhere, UNBOUND};
     use super::*;
-
-    /// A tool in a namespace that touches nothing here.
-    struct Elsewhere(&'static str);
-
-    #[async_trait]
-    impl Tool for Elsewhere {
-        fn name(&self) -> &str {
-            self.0
-        }
-        fn description(&self) -> &str {
-            "elsewhere"
-        }
-        fn input_schema(&self) -> Value {
-            json!({"type": "object"})
-        }
-        async fn execute(&self, _: Value) -> eyre::Result<ToolResult> {
-            Ok(ToolResult::success(json!({}), 0))
-        }
-    }
 
     /// A raw API tool that reads on a `GET` and writes on any other method.
     struct Raw(&'static str);
@@ -1359,12 +1413,13 @@ mod tests {
         }
     }
 
-    /// In sarah's Desk conversation, as a turn there is.
-    fn in_desk<T>(f: impl FnOnce() -> T) -> T {
+    /// In sarah's Desk conversation: a turn she is in there when
+    /// `attended`, else one that runs there without her (a job's).
+    fn in_desk<T>(attended: bool, f: impl FnOnce() -> T) -> T {
         use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget};
         let scope = DeskScope {
             target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, "desk", None, false),
-            attended: true,
+            attended,
             relayed: false,
             relayed_by: None,
             owner: "sarah".into(),
@@ -1372,13 +1427,16 @@ mod tests {
         workforce_agent::runner::CURRENT_DESK.sync_scope(Some(scope), f)
     }
 
-    use super::sarah_holds;
-
     fn as_sarah<T>(f: impl FnOnce() -> T) -> T {
         sarah_holds();
         CURRENT_USER_ID.sync_scope("sarah".into(), || {
             CURRENT_SESSION_KEY.sync_scope("s1".into(), f)
         })
+    }
+
+    /// As sarah, in her own Desk conversation, as a turn she is in there.
+    fn sarah_in_her_desk<T>(f: impl FnOnce() -> T) -> T {
+        as_sarah(|| in_desk(true, f))
     }
 
     fn kind(outcome: &GateOutcome) -> &'static str {
@@ -1626,7 +1684,7 @@ mod tests {
             assert_eq!(decide_with(bound, "github.pr_merge").0, "refused");
             assert_eq!(decide_with(bound, "jira.search").0, "refused");
             // The browser is the person's own Chrome: asked once a session.
-            assert_eq!(decide_with(bound, "browser.navigate").0, "asks once");
+            assert_eq!(in_desk(true, || decide_with(bound, "browser.navigate")).0, "asks once");
             // Asking before nothing: a send runs too.
             let never = format!("[computer]\nasks = \"never\"\n\n{bound}");
             assert_eq!(decide_with(&never, "slack.send").0, "run");
@@ -1658,12 +1716,6 @@ mod tests {
         })
         .await;
     }
-
-    /// Every `[oversight.act]` switch on, Act fully anywhere.
-    const UNBOUND: &str = "[oversight]\nenabled = true\nlevel = \"full\"\n\
-        act = { nudge = true, resume_restart = true, read_only_approvals = true, hand_out_work = true, \
-        interrupt = true, message_agents = true, message_terminal_sessions = true, answer_sessions = true, \
-        hand_off = true, set_mode = true }\nfull = { anywhere = true }\n";
 
     #[test]
     fn unbound_is_act_fully_whatever_its_lists_and_switches_say() {
@@ -1731,6 +1783,8 @@ mod tests {
                     as_sarah(|| unattended_refusal(Some(gate.as_ref()), &tools, tool, &json!({})));
                 (asked, unattended.is_none(), gate.unbound())
             };
+            // In their Desk, where a job of theirs runs too.
+            let in_their_desk = |body: &str, tool: &str| in_desk(false, || decide_with(body, tool));
             let suggest = UNBOUND.replace("level = \"full\"", "level = \"suggest\"");
             let act = UNBOUND.replace("level = \"full\"", "level = \"act\"");
             // Reading in the person's Chrome asks once a session below
@@ -1738,22 +1792,22 @@ mod tests {
             // use it at all.
             for body in ["", act.as_str()] {
                 for read in ["browser.snapshot", "browser.navigate"] {
-                    let (asked, ran_unattended, _) = decide_with(body, read);
+                    let (asked, ran_unattended, _) = in_their_desk(body, read);
                     assert!(asked.starts_with("asks"), "{read} in {body:?}: {asked}");
                     assert!(!ran_unattended, "a job never uses the person's Chrome");
                 }
             }
-            assert_eq!(decide_with(&suggest, "browser.snapshot").0, "refused");
+            assert_eq!(in_their_desk(&suggest, "browser.snapshot").0, "refused");
             for body in ["", act.as_str()] {
-                let (asked, ran_unattended, unbound) = decide_with(body, "browser.click");
+                let (asked, ran_unattended, unbound) = in_their_desk(body, "browser.click");
                 assert!(asked.starts_with("asks"), "{asked} in {body:?}");
                 assert!(!ran_unattended, "a job never clicks without the person");
                 assert!(!unbound);
             }
             // One that only suggests is refused.
-            assert_eq!(decide_with(&suggest, "browser.click").0, "refused");
+            assert_eq!(in_their_desk(&suggest, "browser.click").0, "refused");
             // With no judge, unbound settings aren't enough: it asks.
-            let (asked, _, unbound) = decide_with(UNBOUND, "browser.click");
+            let (asked, _, unbound) = in_their_desk(UNBOUND, "browser.click");
             assert!(asked.starts_with("asks"), "fails closed: {asked}");
             assert!(!unbound);
             // The judge says this turn is unbound: it runs; a job never
@@ -1763,29 +1817,34 @@ mod tests {
             judge_unbound_with(Box::new(|_| {
                 !JUDGED_OUT.load(std::sync::atomic::Ordering::SeqCst)
             }));
-            assert_eq!(decide_with(UNBOUND, "browser.click"), ("run", false, true));
-            assert_eq!(decide_with(UNBOUND, "browser.fill").0, "run");
-            assert_eq!(decide_with(UNBOUND, "browser.snapshot").0, "run");
+            assert_eq!(
+                in_their_desk(UNBOUND, "browser.click"),
+                ("run", false, true)
+            );
+            assert_eq!(in_their_desk(UNBOUND, "browser.fill").0, "run");
+            assert_eq!(in_their_desk(UNBOUND, "browser.snapshot").0, "run");
             // "Sign in for me": opening the page is opening a site in the
             // person's Chrome (asked below unbound, run unbound, refused
             // at Suggest); the wait for the person is put to them at every
-            // level, acting fully too, and a job is refused both.
+            // level, acting fully too. Where no card can be put, neither is
+            // done: not in a job, nor in a turn of theirs with no card (a
+            // boss's round), as nothing would wait while they sign in.
             for body in ["", act.as_str(), suggest.as_str(), UNBOUND] {
-                let (opened, opened_unattended, _) =
-                    in_desk(|| decide_with(body, "browser.sign_in"));
                 let expected = match body {
                     b if b == UNBOUND => "run",
                     b if b == suggest.as_str() => "refused",
                     _ => "asks once",
                 };
-                assert_eq!(opened, expected, "{body:?}");
-                assert!(
-                    !opened_unattended,
-                    "nothing is opened to sign in to for a job"
-                );
-                let (asked, ran_unattended, _) = in_desk(|| decide_with(body, "browser.signed_in"));
-                assert_eq!(asked, "asks once", "{body:?}");
-                assert!(!ran_unattended, "nobody signs in for a job");
+                for attended in [true, false] {
+                    let (opened, opened_without_a_card, _) =
+                        in_desk(attended, || decide_with(body, "browser.sign_in"));
+                    assert_eq!(opened, expected, "{body:?}");
+                    assert!(!opened_without_a_card, "{body:?}, attended {attended}");
+                    let (asked, waited_without_a_card, _) =
+                        in_desk(attended, || decide_with(body, "browser.signed_in"));
+                    assert_eq!(asked, "asks once", "{body:?}");
+                    assert!(!waited_without_a_card, "{body:?}, attended {attended}");
+                }
                 // Outside Desk (Slack, a client's turn) neither is done.
                 assert_eq!(
                     decide_with(body, "browser.sign_in").0,
@@ -1801,7 +1860,7 @@ mod tests {
             // A judged-out turn (a job's, another person's, a spent budget)
             // is not unbound however the settings read.
             JUDGED_OUT.store(true, std::sync::atomic::Ordering::SeqCst);
-            let (asked, _, unbound) = decide_with(UNBOUND, "browser.click");
+            let (asked, _, unbound) = in_their_desk(UNBOUND, "browser.click");
             assert!(asked.starts_with("asks"), "{asked}");
             assert!(!unbound);
         })
@@ -1826,7 +1885,7 @@ mod tests {
                 connector: "chrome:https://shop.example".into(),
                 write: true,
             };
-            let verdict = as_sarah(|| in_desk(|| gate.verdict("browser.signed_in", &site)));
+            let verdict = sarah_in_her_desk(|| gate.verdict("browser.signed_in", &site));
             let card = gate.card(&site, &verdict);
             let facts = card.facts.as_deref().unwrap();
             assert_eq!(facts.effect, "sign_in");
@@ -1842,7 +1901,10 @@ mod tests {
             assert!(card.allow_once && card.deny_once);
             assert!(!card.allow_session && card.allow_in_folder.is_none() && !card.allow_always);
             let refused = gate.refuses_unattended("browser.signed_in", &site).unwrap();
-            assert!(refused.contains("needs you to sign in"), "{refused}");
+            assert!(
+                refused.contains("while you sign in to that site yourself"),
+                "{refused}"
+            );
         })
         .await;
     }
@@ -1872,13 +1934,13 @@ mod tests {
                     CURRENT_SESSION_KEY.sync_scope("slack:T1:C1:1.0".into(), || gate.verdict(tool, &site))
                 });
                 assert!(
-                    matches!(&theirs, Verdict::Refuse { refusal } if refusal.sentence.contains("the person whose Desk this is")),
+                    matches!(&theirs, Verdict::Refuse { refusal } if refusal.sentence.contains("only their own turns in their Desk")),
                     "{tool} for another identity: {theirs:?}"
                 );
                 let nobody = gate.verdict(tool, &site);
                 assert!(matches!(nobody, Verdict::Refuse { .. }), "{tool} with nobody in scope");
             }
-            let mine = as_sarah(|| gate.verdict("browser.snapshot", &site));
+            let mine = sarah_in_her_desk(|| gate.verdict("browser.snapshot", &site));
             assert!(!matches!(mine, Verdict::Refuse { .. }), "{mine:?}");
             // A card in the person's Chrome is theirs alone.
             let card = gate.card(&site, &mine);
@@ -1886,6 +1948,218 @@ mod tests {
             // And on a Desk hub no browser card is routed to an approver.
             workforce_core::computer::browser_is_the_persons_chrome();
             assert!(workforce_core::computer::person_only("browser.click"));
+        })
+        .await;
+    }
+
+    /// The person's Chrome is used only in their own turns in their Desk:
+    /// never in a Slack thread (their own DM there included), another
+    /// client, someone else's conversation or a turn for no one. Where no
+    /// card can be put (a boss's round, its check-ins, a job), an unbound
+    /// agent uses it only in a turn of theirs Desk marks theirs, in their
+    /// own Desk: never a job's or an automated run's there, nor in another
+    /// person's Desk. Each refusal says why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_the_persons_own_desk_turns_use_their_chrome() {
+        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+            use workforce_agent::runner::CURRENT_AUTOMATED_ORIGIN;
+            use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget};
+            let store = Arc::new(DeskStore::with_pool(pool).await.unwrap());
+            let hub = hub();
+            let config = hub.subject.workspace.join("config.toml");
+            let tools = ToolRegistry::new();
+            tools.register(Arc::new(Elsewhere("browser.navigate")));
+            sarah_holds();
+            judge_unbound_with(Box::new(|_| true));
+            let gate_at = |body: &str| {
+                std::fs::write(&config, body).unwrap();
+                HubComputerGate::for_agent(Computer::new(Arc::clone(&store)), &hub.config, &hub.subject)
+            };
+            let gate = gate_at(UNBOUND);
+            let decided = |gate: &HubComputerGate| {
+                workforce_agent::tools::computer::decide_unattended(
+                    Some(gate as &dyn ComputerGate),
+                    &tools,
+                    "browser.navigate",
+                    &json!({}),
+                )
+                .unwrap()
+                .verdict
+            };
+            let opened = || decided(&gate);
+            let carded = || gate.verdict("browser.navigate", &Effect::Unknown);
+            let desk_of = |owner: &str, attended: bool| DeskScope {
+                target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, "desk", None, false),
+                owner: owner.into(),
+                attended,
+                relayed: true,
+                relayed_by: None,
+            };
+            let in_desk_of = |owner: &str, attended: bool, key: &str, f: &dyn Fn() -> Verdict| {
+                CURRENT_SESSION_KEY.sync_scope(key.into(), || {
+                    workforce_agent::runner::CURRENT_DESK
+                        .sync_scope(Some(desk_of(owner, attended)), f)
+                })
+            };
+            let as_user = |user: &str, f: &dyn Fn() -> Verdict| CURRENT_USER_ID.sync_scope(user.into(), f);
+            let refused = |verdict: Verdict, why: &str| {
+                assert!(
+                    matches!(&verdict, Verdict::Refuse { refusal } if refusal.sentence.contains(why)),
+                    "{why}: {verdict:?}"
+                );
+            };
+
+            // A boss's round in their DM, a thread, a work channel, and its
+            // check-in: the verdict stands, so unbound runs.
+            for key in ["desk", "desk:checkin:allan"] {
+                let theirs = as_user("sarah", &|| in_desk_of("sarah", true, key, &opened));
+                assert!(matches!(theirs, Verdict::Run { .. }), "{key}: {theirs:?}");
+            }
+            // Below unbound it would ask, and nobody can be asked there.
+            let act = gate_at(&UNBOUND.replace("level = \"full\"", "level = \"act\""));
+            let asks = as_user("sarah", &|| in_desk_of("sarah", true, "desk", &|| decided(&act)));
+            assert!(matches!(asks, Verdict::Ask { .. }), "{asks:?}");
+            // An agent the boss relays work to, asking first, only asks.
+            let default = gate_at("");
+            let relayed = as_user("sarah", &|| {
+                workforce_agent::runner::CURRENT_DESK.sync_scope(
+                    Some(DeskScope {
+                        relayed_by: Some("boss".into()),
+                        ..desk_of("sarah", true)
+                    }),
+                    || decided(&default),
+                )
+            });
+            assert!(matches!(relayed, Verdict::Ask { .. }), "{relayed:?}");
+
+            refused(
+                as_user("sarah", &|| in_desk_of("sarah", false, "desk", &opened)),
+                "runs in their Desk without them",
+            );
+            refused(
+                as_user("sarah", &|| in_desk_of("tom", true, "desk", &opened)),
+                "in someone else's Desk",
+            );
+            refused(
+                as_user(crate::desk_crew::tests::PERSON, &|| {
+                    in_desk_of("sarah", true, "desk", &opened)
+                }),
+                "in someone else's Desk",
+            );
+            refused(
+                as_user("sarah", &|| {
+                    CURRENT_AUTOMATED_ORIGIN.sync_scope("monitor".into(), || {
+                        in_desk_of("sarah", true, "desk", &opened)
+                    })
+                }),
+                "something automated started this turn",
+            );
+            refused(
+                as_user("sarah", &|| in_desk_of("sarah", true, "scheduler:job-1", &opened)),
+                "something automated started this turn",
+            );
+            refused(
+                as_user("tom", &|| in_desk_of("sarah", true, "desk", &opened)),
+                "someone else's conversation",
+            );
+            refused(opened(), "no person started it");
+            // Their own Slack DM, their own client: with a card or none.
+            for check in [&opened as &dyn Fn() -> Verdict, &carded] {
+                refused(
+                    as_user("sarah", &|| {
+                        CURRENT_SESSION_KEY.sync_scope("slack:T1:D1:1.0".into(), check)
+                    }),
+                    "in a Slack conversation",
+                );
+                refused(
+                    as_user("sarah", &|| CURRENT_SESSION_KEY.sync_scope("teams:19:abc".into(), check)),
+                    "isn't in their Desk",
+                );
+                refused(
+                    as_user("tom", &|| {
+                        CURRENT_SESSION_KEY.sync_scope("slack:T1:C1:1.0".into(), check)
+                    }),
+                    "in a Slack conversation",
+                );
+            }
+        })
+        .await;
+    }
+
+    /// A CLI engine's round (Claude Code, Codex) calls through the gated
+    /// MCP from outside its turn's task, decided in the scope the round
+    /// was bound in: a boss's round in the person's own Desk opens a page
+    /// in their Chrome; bound for a job there, an automated run or a Slack
+    /// thread of theirs, it doesn't.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cli_round_bound_in_the_persons_own_desk_uses_their_chrome() {
+        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+            use crate::mcp_turn::{testing, ClientTimeout, McpExposure, RoundTools};
+            use workforce_agent::runner::{CURRENT_AUTOMATED_ORIGIN, CURRENT_DESK};
+            use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget};
+            let store = Arc::new(DeskStore::with_pool(pool).await.unwrap());
+            let hub = hub();
+            std::fs::write(hub.subject.workspace.join("config.toml"), UNBOUND).unwrap();
+            let gate: Arc<dyn ComputerGate> = Arc::new(HubComputerGate::for_agent(
+                Computer::new(Arc::clone(&store)),
+                &hub.config,
+                &hub.subject,
+            ));
+            sarah_holds();
+            judge_unbound_with(Box::new(|_| true));
+            let service = testing::service().await;
+            service
+                .tools
+                .register(Arc::new(Elsewhere("browser.navigate")));
+            let bound = |attended: bool, key: &str| {
+                let desk = DeskScope {
+                    target: DeskTarget::of_turn(
+                        &DeskPlace::Dm { thread: None },
+                        "desk",
+                        None,
+                        false,
+                    ),
+                    owner: "sarah".into(),
+                    attended,
+                    relayed: true,
+                    relayed_by: None,
+                };
+                CURRENT_USER_ID.sync_scope("sarah".into(), || {
+                    CURRENT_SESSION_KEY.sync_scope(key.into(), || {
+                        CURRENT_DESK.sync_scope(Some(desk), || {
+                            RoundTools::bind(
+                                &service,
+                                "sarah",
+                                McpExposure::Patterns(["browser.*".to_string()].into()),
+                                None,
+                                ClientTimeout::CLAUDE_CODE,
+                            )
+                            .expect("the browser is served")
+                            .unattended()
+                            .decided_by(Arc::clone(&gate))
+                        })
+                    })
+                })
+            };
+            let opened = |round: RoundTools| async move {
+                testing::text_of(
+                    &testing::call(round.endpoint(), "browser.navigate", json!({})).await,
+                )
+            };
+
+            let (failed, said) = opened(bound(true, "desk")).await;
+            assert!(!failed, "a boss's round in their Desk: {said}");
+            for (round, why) in [
+                (bound(false, "desk"), "runs in their Desk without them"),
+                (bound(true, "slack:T1:D1:1.0"), "in a Slack conversation"),
+                (
+                    CURRENT_AUTOMATED_ORIGIN.sync_scope("monitor".into(), || bound(true, "desk")),
+                    "something automated started this turn",
+                ),
+            ] {
+                let (failed, said) = opened(round).await;
+                assert!(failed && said.contains(why), "{why}: {said}");
+            }
         })
         .await;
     }
@@ -1913,7 +2187,7 @@ mod tests {
                 "the tool's own effect stands"
             );
             let first = Decision {
-                verdict: as_sarah(|| gate.verdict("browser.navigate", &visit)),
+                verdict: sarah_in_her_desk(|| gate.verdict("browser.navigate", &visit)),
                 effect: visit,
                 reach: None,
             };
@@ -1928,10 +2202,10 @@ mod tests {
                 "{:?}",
                 first.verdict
             );
-            let card = as_sarah(|| gate.prompt(&first));
+            let card = sarah_in_her_desk(|| gate.prompt(&first));
             assert!(card.allow_session);
             assert_eq!(card.allow_in_folder, None, "no always for a browser");
-            as_sarah(|| gate.keep(&first, PermissionChoice::AllowSession)).unwrap();
+            sarah_in_her_desk(|| gate.keep(&first, PermissionChoice::AllowSession)).unwrap();
             let mut kept: Vec<String> = store
                 .grants(Some("allan"))
                 .await
@@ -1942,7 +2216,7 @@ mod tests {
             kept.sort();
             assert_eq!(kept, ["chrome", "chrome-visit:shop.example"]);
             // Now the visit runs on the session's allowance.
-            let again = as_sarah(|| {
+            let again = sarah_in_her_desk(|| {
                 gate.verdict(
                     "browser.navigate",
                     &Effect::Connector {
