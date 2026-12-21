@@ -12,8 +12,8 @@ use workforce_desk::update_write::EventKind;
 use crate::boss::roundup::{Line, Written};
 
 use super::super::{
-    board, closing, directives, find, github, inside, items, machines, plan, plan_conversing,
-    preferences, tickets, tools, watches,
+    board, closing, directives, find, github, inside, items, machines, notifications, plan,
+    plan_conversing, preferences, tickets, tools, watches,
 };
 
 /// What a tool's call is, as the crew does it.
@@ -158,7 +158,7 @@ fn crew_calls(tool: &str) -> Vec<&'static str> {
     }
     match tool {
         "crew.sessions" => vec!["crew.overview"],
-        "crew.read" => vec!["crew.history", inside::NAME],
+        "crew.read" => vec!["crew.history", inside::NAME, notifications::NAME],
         "crew.start" => vec![
             "crew.start_session",
             "crew.assign_ticket",
@@ -234,9 +234,10 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
         "crew.sessions" => Call::Sessions {
             logins: input["logins"].as_bool().unwrap_or(false),
         },
-        "crew.read" => match text(input, "facet") {
-            Some(_) => Call::Read(inside::NAME, input.clone()),
-            None => Call::Read("crew.history", input.clone()),
+        "crew.read" => match (input["notifications"].as_bool(), text(input, "facet")) {
+            (Some(true), _) => Call::Read(notifications::NAME, input.clone()),
+            (_, Some(_)) => Call::Read(inside::NAME, input.clone()),
+            _ => Call::Read("crew.history", input.clone()),
         },
         "crew.start" => match (
             text(input, "from"),
@@ -549,6 +550,10 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
         "crew.ask_person" => vec![(
             "action",
             json!({ "type": "string", "enum": ["ask", "open", "settle"], "description": "ask (default) puts a question to the person; open lists what you asked that is still open, with item ids; settle closes one (item_id) once they answered it anywhere (answer, in their words) or it no longer applies (why)" }),
+        )],
+        "crew.read" => vec![(
+            "notifications",
+            json!({ "type": "boolean", "description": "Read the person's notifications and reminders instead, newest first: agent_id gives one agent's, older_than reads on" }),
         )],
         "crew.sessions" => vec![(
             "logins",

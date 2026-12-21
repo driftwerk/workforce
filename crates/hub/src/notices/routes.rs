@@ -1,7 +1,8 @@
 //! Desk's routes for a person's notifications on this hub: how they want
-//! each agent's, the history of what agents sent them, the state of those
-//! their Desk just heard, what they did with one, and what agents promised
-//! to tell them, which they may call off. Each person reads and
+//! each agent's, the history of what agents sent them and the reminders
+//! that fired, the state of those their Desk just heard, what they did with
+//! one, deleting one or all from that history, and what agents promised to
+//! tell them, which they may call off. Each person reads and
 //! changes only their own; whatever changes is signalled to every one of
 //! their Desks, so the others close what was handled elsewhere.
 
@@ -10,7 +11,7 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -18,7 +19,7 @@ use serde_json::json;
 use uuid::Uuid;
 use workforce_desk::conversations::ConversationError;
 
-use super::{changed, Action, Before, Filter, NoticePrefs, NoticeStore, Show};
+use super::{changed, Action, Before, Filter, Kind, NoticePrefs, NoticeStore, Show};
 use crate::desk_conversations::HubConversations;
 use crate::gateway::GatewayState;
 
@@ -41,6 +42,8 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/desk/notices", get(history))
         .route("/api/desk/notices/state", post(states))
         .route("/api/desk/notices/seen", post(seen_all))
+        .route("/api/desk/notices/clear", post(remove_all))
+        .route("/api/desk/notices/{id}", delete(remove))
         .route("/api/desk/notices/{id}/act", post(act))
         .route("/api/desk/promises", get(promises))
         .route("/api/desk/promises/{id}/cancel", post(cancel_promise))
@@ -56,6 +59,7 @@ struct TokenQuery {
 struct HistoryQuery {
     token: Option<String>,
     agent: Option<String>,
+    kind: Option<Kind>,
     #[serde(default)]
     show: Show,
     /// The page starts past the notification sent at this time, with
@@ -70,8 +74,10 @@ struct StatesBody {
     ids: Vec<Uuid>,
 }
 
+/// Whose of the person's notifications a call is about: one agent's, or
+/// all of them.
 #[derive(Debug, Default, Deserialize)]
-struct SeenBody {
+struct AgentBody {
     agent: Option<String>,
 }
 
@@ -170,8 +176,10 @@ async fn history(
             .map_err(failed)?;
         let filter = Filter {
             agent: q.agent,
+            kind: q.kind,
             show: q.show,
             before,
+            removed: false,
             limit: q.limit.unwrap_or(PAGE_DEFAULT).clamp(1, PAGE_MAX),
         };
         let notices = store.list(&owner, &filter).await.map_err(failed)?;
@@ -205,7 +213,7 @@ async fn seen_all(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
-    Json(body): Json<SeenBody>,
+    Json(body): Json<AgentBody>,
 ) -> Response {
     async {
         let (owner, store) = caller(&state, &headers, q.token.as_deref()).await?;
@@ -217,6 +225,45 @@ async fn seen_all(
             changed(&owner).await;
         }
         Ok::<_, ConversationError>(Json(json!({ "marked": marked })))
+    }
+    .await
+    .into_response()
+}
+
+async fn remove(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    async {
+        let (owner, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        if !store.remove(&owner, id, Utc::now()).await.map_err(failed)? {
+            return Err(ConversationError::NotFound("no such notification".into()));
+        }
+        changed(&owner).await;
+        Ok::<_, ConversationError>(Json(json!({ "removed": 1 })))
+    }
+    .await
+    .into_response()
+}
+
+async fn remove_all(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<AgentBody>,
+) -> Response {
+    async {
+        let (owner, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let removed = store
+            .remove_all(&owner, body.agent.as_deref(), Utc::now())
+            .await
+            .map_err(failed)?;
+        if removed > 0 {
+            changed(&owner).await;
+        }
+        Ok::<_, ConversationError>(Json(json!({ "removed": removed })))
     }
     .await
     .into_response()

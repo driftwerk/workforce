@@ -314,6 +314,12 @@ fn pointed_at(name: &str, mine: Option<&str>, other: &Client, dir: &Path) -> Vec
         "crew.github_branch" => vec![(json!({ "repo": "acme/web", "branch": "main" }), false)],
         "crew.github_ci" => vec![(json!({ "repo": "acme/web", "branch": "main" }), false)],
         "crew.decisions" => vec![(json!({}), false)],
+        // The person's History, only of the agents it oversees.
+        "crew.notifications" => vec![
+            (json!({}), false),
+            (json!({ "agent_id": other.agent }), true),
+            (json!({ "agent_id": other.boss }), true),
+        ],
         "crew.open_items" => vec![(json!({}), false)],
         // Kept under its own scope, and only its own read or changed.
         "crew.prefer" => vec![(

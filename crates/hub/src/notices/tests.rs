@@ -613,3 +613,180 @@ async fn two_replicas_sending_one_key_at_once_notify_once_and_keep_the_limit() {
     )
     .await;
 }
+
+/// The ids of what `filter` lists of p1's.
+async fn ids(store: &dyn NoticeStore, filter: &Filter) -> Vec<uuid::Uuid> {
+    store
+        .list("p1", filter)
+        .await
+        .unwrap()
+        .iter()
+        .map(|n| n.id)
+        .collect()
+}
+
+#[test]
+fn a_reminder_keeps_its_first_line_as_its_title_and_the_rest_as_its_body() {
+    let at = Utc::now();
+    let r = Notice::reminder("p1", "sage", "  Stand-up\nRoom 4, bring the notes\n", at);
+    assert_eq!(
+        (
+            r.kind,
+            r.title.as_str(),
+            r.body.as_str(),
+            r.state,
+            r.created_at
+        ),
+        (
+            Kind::Reminder,
+            "Stand-up",
+            "Room 4, bring the notes",
+            State::Unseen,
+            at
+        )
+    );
+    let long = Notice::reminder("p1", "sage", &"t".repeat(TITLE_MAX + 5), at);
+    assert_eq!(
+        (long.title.chars().count(), long.body.as_str()),
+        (TITLE_MAX, "")
+    );
+    assert!(
+        r.unseen() && !r.counted(),
+        "a reminder waits, and is no agent's notification"
+    );
+}
+
+#[tokio::test]
+async fn a_reminder_is_kept_beside_the_notifications_and_never_eats_the_agents_limit() {
+    each_store(|store| async move {
+        let fired = Notice::reminder("p1", "sage", "Stand-up", Utc::now());
+        for _ in 0..LIMITS.per_hour {
+            store
+                .record(&Notice::reminder(
+                    "p1",
+                    "sage",
+                    "Water the plants",
+                    Utc::now(),
+                ))
+                .await
+                .unwrap();
+        }
+        store.record(&fired).await.unwrap();
+        store.placed(fired.id, "s1", "m1").await.unwrap();
+        let sent = taken(
+            store
+                .admit(&new("p1", "sage", "prs", Importance::Normal), LIMITS)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(sent.held, None, "reminders count toward no limit");
+        let page = |kind| Filter {
+            agent: Some("sage".into()),
+            kind,
+            limit: 50,
+            ..Filter::default()
+        };
+        let all = store.list("p1", &page(None)).await.unwrap();
+        assert_eq!(all.len(), LIMITS.per_hour as usize + 2);
+        assert_eq!(all[0].id, sent.id, "newest first");
+        let reminders = store.list("p1", &page(Some(Kind::Reminder))).await.unwrap();
+        let kept = reminders.iter().find(|n| n.id == fired.id).unwrap();
+        assert_eq!(
+            (kept.kind, kept.message_id.as_deref()),
+            (Kind::Reminder, Some("m1"))
+        );
+        assert!(reminders.iter().all(|n| n.kind == Kind::Reminder));
+        assert_eq!(
+            store
+                .list("p1", &page(Some(Kind::Notification)))
+                .await
+                .unwrap()
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            [sent.id]
+        );
+        assert_eq!(
+            store.unseen("p1", Some("sage")).await.unwrap(),
+            u64::from(LIMITS.per_hour) + 2
+        );
+        assert!(store.list("p2", &page(None)).await.unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn one_deleted_from_history_is_gone_there_but_the_agent_still_sees_and_counts_it() {
+    each_store(|store| async move {
+        let send = |key: &str| new("p1", "sage", key, Importance::Normal);
+        let a = taken(store.admit(&send("a"), LIMITS).await.unwrap());
+        let b = taken(store.admit(&send("b"), LIMITS).await.unwrap());
+        let theirs = taken(
+            store
+                .admit(&new("p2", "sage", "a", Importance::Normal), LIMITS)
+                .await
+                .unwrap(),
+        );
+        let at = Utc::now();
+        assert!(
+            !store.remove("p1", theirs.id, at).await.unwrap(),
+            "only their own"
+        );
+        assert!(store.remove("p1", a.id, at).await.unwrap());
+        assert!(!store.remove("p1", a.id, at).await.unwrap(), "once");
+        let history = Filter {
+            limit: 50,
+            ..Filter::default()
+        };
+        assert_eq!(ids(store.as_ref(), &history).await, [b.id]);
+        assert_eq!(store.unseen("p1", None).await.unwrap(), 1);
+        assert!(store.states("p1", &[a.id]).await.unwrap().is_empty());
+        assert_eq!(
+            store
+                .act("p1", a.id, Action::Opened, None, at)
+                .await
+                .unwrap(),
+            None
+        );
+        let agents = Filter {
+            agent: Some("sage".into()),
+            removed: true,
+            limit: 50,
+            ..Filter::default()
+        };
+        assert_eq!(store.list("p1", &agents).await.unwrap().len(), 2);
+        assert_eq!(
+            store.admit(&send("a"), LIMITS).await.unwrap(),
+            Admitted::Duplicate(a.id),
+            "its key still holds"
+        );
+        let c = taken(store.admit(&send("c"), LIMITS).await.unwrap());
+        assert_eq!(c.held, None);
+        assert_eq!(
+            taken(store.admit(&send("d"), LIMITS).await.unwrap()).held,
+            Some(Held::Limited),
+            "the deleted one still counts toward the limit"
+        );
+
+        store
+            .record(&Notice::reminder("p1", "scout", "Stand-up", at))
+            .await
+            .unwrap();
+        assert_eq!(store.remove_all("p1", Some("sage"), at).await.unwrap(), 3);
+        assert_eq!(
+            store
+                .list("p1", &history)
+                .await
+                .unwrap()
+                .iter()
+                .map(|n| n.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            ["scout"]
+        );
+        assert_eq!(store.remove_all("p1", None, at).await.unwrap(), 1);
+        assert!(ids(store.as_ref(), &history).await.is_empty());
+        assert_eq!(store.seen_all("p1", None, at).await.unwrap(), 0);
+        assert_eq!(store.unseen("p2", None).await.unwrap(), 1, "theirs stays");
+    })
+    .await;
+}

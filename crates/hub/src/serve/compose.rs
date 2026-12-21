@@ -3166,6 +3166,7 @@ async fn prepare_scheduler(
         ));
         info!("Scheduler and reminder tools registered");
         if let Some(store) = crate::notices::install(shared_config).await {
+            sched.set_notices(Arc::clone(&store));
             tools.register(Arc::new(NotifyTool::new(Arc::clone(sched), store)));
         }
 

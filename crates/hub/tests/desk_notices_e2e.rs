@@ -16,7 +16,7 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 use workforce_common::session_postgres::PostgresSessionStore;
 use workforce_core::desk::Importance;
-use workforce_hub::notices::{Admitted, Limits, NewNotice, NAMED_KEY_HOLDS};
+use workforce_hub::notices::{Admitted, Limits, NewNotice, Notice, NAMED_KEY_HOLDS};
 use workforce_hub::serve::{AgentService, Compose};
 use workforce_hub::session_push::SessionPush;
 use workforce_identity::types::{Identity, IdentityRole};
@@ -299,7 +299,7 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
     let (status, marked) = call(
         addr,
         &token,
-        post,
+        post.clone(),
         "/api/desk/notices/seen",
         Some(json!({})),
     )
@@ -308,5 +308,76 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
         (status, &marked["marked"]),
         (200, &json!(0)),
         "nothing left unseen"
+    );
+
+    // A reminder that fired is in the history beside it, and either can be
+    // deleted from it by the person alone; deleting tells their Desks.
+    let fired = Notice::reminder(&person, "scout", "Stand-up\nRoom 4", chrono::Utc::now());
+    store.record(&fired).await.unwrap();
+    let (_, reminders) = call(
+        addr,
+        &token,
+        get.clone(),
+        "/api/desk/notices?kind=reminder",
+        None,
+    )
+    .await;
+    assert_eq!(
+        (
+            reminders["notices"].as_array().unwrap().len(),
+            &reminders["notices"][0]["kind"],
+            &reminders["notices"][0]["title"]
+        ),
+        (1, &json!("reminder"), &json!("Stand-up"))
+    );
+    let delete = reqwest::Method::DELETE;
+    let one = format!("/api/desk/notices/{id}");
+    let (status, _) = call(addr, &theirs, delete.clone(), &one, None).await;
+    assert_eq!(status, 404, "another person can't delete it");
+    let (status, _) = call(addr, &token, delete.clone(), &one, None).await;
+    assert_eq!(status, 200);
+    loop {
+        if next(&mut laptop).await["type"] == "notices_changed" {
+            break;
+        }
+    }
+    let (status, _) = call(addr, &token, delete, &one, None).await;
+    assert_eq!(status, 404, "deleted once");
+    let (_, left) = call(addr, &token, get.clone(), "/api/desk/notices", None).await;
+    assert_eq!(
+        left["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].clone())
+            .collect::<Vec<_>>(),
+        [json!(fired.id)]
+    );
+    let (_, none) = call(
+        addr,
+        &theirs,
+        post.clone(),
+        "/api/desk/notices/clear",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(
+        none["removed"],
+        json!(0),
+        "another person clears only their own"
+    );
+    let (_, cleared) = call(
+        addr,
+        &token,
+        post,
+        "/api/desk/notices/clear",
+        Some(json!({ "agent": "scout" })),
+    )
+    .await;
+    assert_eq!(cleared["removed"], json!(1));
+    let (_, empty) = call(addr, &token, get, "/api/desk/notices", None).await;
+    assert_eq!(
+        (empty["notices"].as_array().unwrap().len(), &empty["unseen"]),
+        (0, &json!(0))
     );
 }

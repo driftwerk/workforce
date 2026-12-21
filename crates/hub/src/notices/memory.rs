@@ -103,6 +103,11 @@ impl NoticeStore for MemoryNotices {
         Ok(Admitted::Taken(Box::new(notice)))
     }
 
+    async fn record(&self, notice: &Notice) -> Result<()> {
+        self.kept().notices.push(notice.clone());
+        Ok(())
+    }
+
     async fn placed(&self, id: Uuid, session_id: &str, message_id: &str) -> Result<()> {
         if let Some(n) = self.kept().notices.iter_mut().find(|n| n.id == id) {
             n.session_id = Some(session_id.to_string());
@@ -124,7 +129,7 @@ impl NoticeStore for MemoryNotices {
             .kept()
             .notices
             .iter()
-            .filter(|n| n.owner == owner && ids.contains(&n.id))
+            .filter(|n| n.owner == owner && n.listed() && ids.contains(&n.id))
             .cloned()
             .collect())
     }
@@ -163,7 +168,7 @@ impl NoticeStore for MemoryNotices {
         let Some(notice) = kept
             .notices
             .iter_mut()
-            .find(|n| n.id == id && n.owner == owner)
+            .find(|n| n.id == id && n.owner == owner && n.listed())
         else {
             return Ok(None);
         };
@@ -183,12 +188,33 @@ impl NoticeStore for MemoryNotices {
             .filter(|n| {
                 n.owner == owner
                     && agent.is_none_or(|a| a == n.agent_id)
+                    && n.listed()
                     && n.state == State::Unseen
             })
             .map(|n| {
                 n.state = State::Seen;
                 n.acted_at = Some(at);
             })
+            .count() as u64)
+    }
+
+    async fn remove(&self, owner: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+        Ok(self
+            .kept()
+            .notices
+            .iter_mut()
+            .find(|n| n.id == id && n.owner == owner && n.listed())
+            .map(|n| n.removed_at = Some(at))
+            .is_some())
+    }
+
+    async fn remove_all(&self, owner: &str, agent: Option<&str>, at: DateTime<Utc>) -> Result<u64> {
+        Ok(self
+            .kept()
+            .notices
+            .iter_mut()
+            .filter(|n| n.owner == owner && agent.is_none_or(|a| a == n.agent_id) && n.listed())
+            .map(|n| n.removed_at = Some(at))
             .count() as u64)
     }
 

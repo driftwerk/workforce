@@ -256,13 +256,16 @@ impl Alarm {
     }
 }
 
-/// A firing's alarm as Desk is given it: the job's name and its own
-/// settings.
+/// A firing's alarm as Desk is given it: the job's name, its own settings,
+/// and a reminder's row in its person's History on the hub that fired it,
+/// which Desk marks once the person answers it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeskAlarm {
     pub name: String,
     #[serde(flatten)]
     pub alarm: Alarm,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<uuid::Uuid>,
 }
 
 #[cfg(test)]
@@ -367,10 +370,18 @@ mod tests {
                 snoozes: Some(2),
                 ..Alarm::default()
             },
+            notice: None,
         };
         let wire = serde_json::to_value(&alarm).unwrap();
         assert_eq!(wire, json!({"name": "stand-up", "snoozes": 2}));
         assert_eq!(serde_json::from_value::<DeskAlarm>(wire).unwrap(), alarm);
+        let noticed = DeskAlarm {
+            notice: Some(uuid::Uuid::nil()),
+            ..alarm
+        };
+        let wire = serde_json::to_value(&noticed).unwrap();
+        assert_eq!(wire["notice"], json!(uuid::Uuid::nil()));
+        assert_eq!(serde_json::from_value::<DeskAlarm>(wire).unwrap(), noticed);
     }
 
     #[test]

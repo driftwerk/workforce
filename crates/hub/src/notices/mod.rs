@@ -28,6 +28,10 @@ use workforce_common::settings::WorkforceConfig;
 use workforce_core::desk::{Importance, NoticeOpen};
 
 pub use memory::MemoryNotices;
+
+/// What a hub whose History holds reminders, and lets the person delete
+/// from it, says on its link.
+pub const HISTORY_FEATURE: &str = "desk.notices.history";
 pub use promises::{Made, NewPromise, Promise, PromiseState};
 
 /// The longest title a notification keeps.
@@ -127,6 +131,31 @@ impl State {
     }
 }
 
+/// What a row of a person's History is: a notification an agent sent with
+/// `notify`, or a reminder that fired.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    #[default]
+    Notification,
+    Reminder,
+}
+
+impl Kind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Notification => "notification",
+            Self::Reminder => "reminder",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Notification, Self::Reminder]
+            .into_iter()
+            .find(|kind| kind.as_str() == s)
+    }
+}
+
 /// What the person did with a notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -142,6 +171,7 @@ pub struct Notice {
     pub id: Uuid,
     pub owner: String,
     pub agent_id: String,
+    pub kind: Kind,
     pub title: String,
     pub body: String,
     pub open: Option<NoticeOpen>,
@@ -155,18 +185,56 @@ pub struct Notice {
     pub session_id: Option<String>,
     pub message_id: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// When the person deleted it from their History: kept until pruned, so
+    /// the agent's limit and its own list of what it sent stand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_at: Option<DateTime<Utc>>,
 }
 
 impl Notice {
-    /// Whether it waits for the person: nobody has seen or acted on it, and
-    /// it was sent or held for their quiet hours.
-    pub fn unseen(&self) -> bool {
-        self.state == State::Unseen && self.held.is_none_or(Held::waits)
+    /// A reminder that fired at `at` saying `text`, from `agent_id` to
+    /// `owner`, as History keeps it: its first line the title, the rest its
+    /// body, each within what a notification keeps, with what looks like a
+    /// secret redacted.
+    pub fn reminder(owner: &str, agent_id: &str, text: &str, at: DateTime<Utc>) -> Self {
+        let text = workforce_common::redact::redact_secrets(text.trim());
+        let (title, body) = text.split_once('\n').unwrap_or((&text, ""));
+        let within = |s: &str, most: usize| s.trim().chars().take(most).collect::<String>();
+        Self {
+            id: Uuid::new_v4(),
+            owner: owner.to_string(),
+            agent_id: agent_id.to_string(),
+            kind: Kind::Reminder,
+            title: within(title, TITLE_MAX),
+            body: within(body, BODY_MAX),
+            open: None,
+            importance: Importance::Normal,
+            held: None,
+            state: State::Unseen,
+            acted_at: None,
+            acted_on: None,
+            session_id: None,
+            message_id: None,
+            created_at: at,
+            removed_at: None,
+        }
     }
 
-    /// Whether it counts toward its agent's hourly limit.
+    /// Whether the person's History shows it: they haven't deleted it.
+    pub fn listed(&self) -> bool {
+        self.removed_at.is_none()
+    }
+
+    /// Whether it waits for the person: it is in their History, nobody has
+    /// seen or acted on it, and it was sent or held for their quiet hours.
+    pub fn unseen(&self) -> bool {
+        self.listed() && self.state == State::Unseen && self.held.is_none_or(Held::waits)
+    }
+
+    /// Whether it counts toward its agent's hourly limit: a notification
+    /// the agent sent, deleted from History or not.
     pub fn counted(&self) -> bool {
-        self.held.is_none_or(Held::counted)
+        self.kind == Kind::Notification && self.held.is_none_or(Held::counted)
     }
 }
 
@@ -214,6 +282,7 @@ impl NewNotice {
             id: Uuid::new_v4(),
             owner: self.owner.clone(),
             agent_id: self.agent_id.clone(),
+            kind: Kind::Notification,
             title: self.title.clone(),
             body: if limited {
                 String::new()
@@ -229,6 +298,7 @@ impl NewNotice {
             session_id: None,
             message_id: None,
             created_at: self.at,
+            removed_at: None,
         }
     }
 }
@@ -416,14 +486,20 @@ impl Before {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
     pub agent: Option<String>,
+    pub kind: Option<Kind>,
     pub show: Show,
     pub before: Option<Before>,
+    /// With those the person deleted from their History, as the agent that
+    /// sent them still sees them.
+    pub removed: bool,
     pub limit: usize,
 }
 
 impl Filter {
     pub fn holds(&self, notice: &Notice) -> bool {
         self.agent.as_ref().is_none_or(|a| *a == notice.agent_id)
+            && self.kind.is_none_or(|k| k == notice.kind)
+            && (self.removed || notice.listed())
             && self.show.holds(notice)
             && self.before.is_none_or(|b| b.precedes(notice))
     }
@@ -437,6 +513,9 @@ pub trait NoticeStore: Send + Sync {
     /// their endings, which the making counted. One taker at a time per
     /// person and agent, on every replica.
     async fn admit(&self, notice: &NewNotice, limits: Limits) -> Result<Admitted>;
+    /// Keeps `notice` as it is, outside any key or limit: a reminder that
+    /// fired.
+    async fn record(&self, notice: &Notice) -> Result<()>;
     /// Notes where in the conversation notification `id` was saved.
     async fn placed(&self, id: Uuid, session_id: &str, message_id: &str) -> Result<()>;
     /// Takes back notification `id` of `owner`, which reached them nowhere,
@@ -463,6 +542,12 @@ pub trait NoticeStore: Send + Sync {
     /// Marks every one of `owner`'s (from `agent`, when named) seen; how
     /// many it marked.
     async fn seen_all(&self, owner: &str, agent: Option<&str>, at: DateTime<Utc>) -> Result<u64>;
+    /// Deletes `owner`'s notification `id` from their History at `at`;
+    /// whether it was there.
+    async fn remove(&self, owner: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool>;
+    /// Deletes every one of `owner`'s (from `agent`, when named) from their
+    /// History at `at`; how many it deleted.
+    async fn remove_all(&self, owner: &str, agent: Option<&str>, at: DateTime<Utc>) -> Result<u64>;
     async fn prefs(&self, owner: &str, agent_id: &str) -> Result<NoticePrefs>;
     async fn set_prefs(&self, owner: &str, agent_id: &str, prefs: &NoticePrefs) -> Result<()>;
     /// Deletes notifications older than [`KEPT`] at `now`, keys that no

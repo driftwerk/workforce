@@ -12,7 +12,7 @@ use workforce_postgres::{
 };
 
 use super::{
-    Action, Admitted, Filter, Held, Limits, Made, NewNotice, NewPromise, Notice, NoticePrefs,
+    Action, Admitted, Filter, Held, Kind, Limits, Made, NewNotice, NewPromise, Notice, NoticePrefs,
     NoticeStore, Promise, PromiseState, QuietHours, Show, State, KEPT, LIMIT_WINDOW,
 };
 
@@ -34,14 +34,15 @@ impl MigrationRun for Migrations {
 
 const SEARCH_PATH: &str = "SET search_path TO notices, public";
 
-const COLUMNS: &str = "id, owner, agent_id, title, body, open, importance, held, state, \
-     acted_at, acted_on, session_id, message_id, created_at";
+const COLUMNS: &str = "id, owner, agent_id, kind, title, body, open, importance, held, state, \
+     acted_at, acted_on, session_id, message_id, created_at, removed_at";
 
 pub struct PostgresNotices {
     pool: PostgresPool,
 }
 
 fn notice(row: &tokio_postgres::Row) -> Result<Notice> {
+    let kind: String = row.get("kind");
     let importance: String = row.get("importance");
     let state: String = row.get("state");
     let held: Option<String> = row.get("held");
@@ -50,6 +51,7 @@ fn notice(row: &tokio_postgres::Row) -> Result<Notice> {
         id: row.get("id"),
         owner: row.get("owner"),
         agent_id: row.get("agent_id"),
+        kind: Kind::parse(&kind).ok_or_else(|| eyre::eyre!("unknown kind {kind:?}"))?,
         title: row.get("title"),
         body: row.get("body"),
         open: open
@@ -67,6 +69,7 @@ fn notice(row: &tokio_postgres::Row) -> Result<Notice> {
         session_id: row.get("session_id"),
         message_id: row.get("message_id"),
         created_at: row.get("created_at"),
+        removed_at: row.get("removed_at"),
     })
 }
 
@@ -131,7 +134,7 @@ async fn sent(
             "SELECT count(*), count(*) FILTER (WHERE importance = 'important') FROM ( \
                SELECT importance FROM notices \
                  WHERE owner = $1 AND agent_id = $2 AND created_at > $3 \
-                   AND (held IS NULL OR held = 'quiet') \
+                   AND kind = 'notification' AND (held IS NULL OR held = 'quiet') \
                    AND NOT EXISTS (SELECT 1 FROM promises p \
                      WHERE p.owner = $1 AND p.agent_id = $2 AND p.notice_id = notices.id) \
                UNION ALL \
@@ -156,7 +159,10 @@ const fn shown(show: Show) -> &'static str {
 }
 
 /// A notification that waits for the person ([`Notice::unseen`]).
-const UNSEEN: &str = "state = 'unseen' AND (held IS NULL OR held = 'quiet')";
+const UNSEEN: &str = "removed_at IS NULL AND state = 'unseen' AND (held IS NULL OR held = 'quiet')";
+
+/// A notification the person's History shows ([`Notice::listed`]).
+const LISTED: &str = "removed_at IS NULL";
 
 impl PostgresNotices {
     pub const SCHEMA: &'static str = "notices";
@@ -245,6 +251,38 @@ impl NoticeStore for PostgresNotices {
         Ok(Admitted::Taken(Box::new(notice(&row)?)))
     }
 
+    async fn record(&self, notice: &Notice) -> Result<()> {
+        let open = notice.open.as_ref().map(serde_json::to_value).transpose()?;
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "INSERT INTO notices (id, owner, agent_id, kind, title, body, open, importance, \
+                   held, state, acted_at, acted_on, session_id, message_id, created_at, removed_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+                &[
+                    &notice.id,
+                    &notice.owner,
+                    &notice.agent_id,
+                    &notice.kind.as_str(),
+                    &notice.title,
+                    &notice.body,
+                    &open,
+                    &notice.importance.as_str(),
+                    &notice.held.map(Held::as_str),
+                    &notice.state.as_str(),
+                    &notice.acted_at,
+                    &notice.acted_on,
+                    &notice.session_id,
+                    &notice.message_id,
+                    &notice.created_at,
+                    &notice.removed_at,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn placed(&self, id: Uuid, session_id: &str, message_id: &str) -> Result<()> {
         self.pool
             .get()
@@ -279,7 +317,9 @@ impl NoticeStore for PostgresNotices {
             .get()
             .await?
             .query(
-                &format!("SELECT {COLUMNS} FROM notices WHERE owner = $1 AND id = ANY($2)"),
+                &format!(
+                    "SELECT {COLUMNS} FROM notices WHERE owner = $1 AND id = ANY($2) AND {LISTED}"
+                ),
                 &[&owner, &ids],
             )
             .await?
@@ -291,6 +331,7 @@ impl NoticeStore for PostgresNotices {
     async fn list(&self, owner: &str, filter: &Filter) -> Result<Vec<Notice>> {
         let before_at = filter.before.map(|b| b.at);
         let before_id = filter.before.map(|b| b.id);
+        let kind = filter.kind.map(Kind::as_str);
         let limit = i64::try_from(filter.limit).unwrap_or(i64::MAX);
         self.pool
             .get()
@@ -300,11 +341,21 @@ impl NoticeStore for PostgresNotices {
                     "SELECT {COLUMNS} FROM notices WHERE owner = $1 \
                        AND ($2::TEXT IS NULL OR agent_id = $2) \
                        AND ($3::TIMESTAMPTZ IS NULL OR (created_at, id) < ($3, $4::UUID)) \
+                       AND ($6::TEXT IS NULL OR kind = $6) \
+                       AND ($7 OR {LISTED}) \
                        AND {} \
                      ORDER BY created_at DESC, id DESC LIMIT $5",
                     shown(filter.show)
                 ),
-                &[&owner, &filter.agent, &before_at, &before_id, &limit],
+                &[
+                    &owner,
+                    &filter.agent,
+                    &before_at,
+                    &before_id,
+                    &limit,
+                    &kind,
+                    &filter.removed,
+                ],
             )
             .await?
             .iter()
@@ -341,7 +392,10 @@ impl NoticeStore for PostgresNotices {
         let tx = conn.transaction().await?;
         let Some(row) = tx
             .query_opt(
-                &format!("SELECT {COLUMNS} FROM notices WHERE owner = $1 AND id = $2 FOR UPDATE"),
+                &format!(
+                    "SELECT {COLUMNS} FROM notices WHERE owner = $1 AND id = $2 AND {LISTED} \
+                     FOR UPDATE"
+                ),
                 &[&owner, &id],
             )
             .await?
@@ -371,8 +425,41 @@ impl NoticeStore for PostgresNotices {
             .get()
             .await?
             .execute(
-                "UPDATE notices SET state = 'seen', acted_at = $3 \
-                 WHERE owner = $1 AND ($2::TEXT IS NULL OR agent_id = $2) AND state = 'unseen'",
+                &format!(
+                    "UPDATE notices SET state = 'seen', acted_at = $3 \
+                     WHERE owner = $1 AND ($2::TEXT IS NULL OR agent_id = $2) \
+                       AND state = 'unseen' AND {LISTED}"
+                ),
+                &[&owner, &agent, &at],
+            )
+            .await?)
+    }
+
+    async fn remove(&self, owner: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .execute(
+                &format!(
+                    "UPDATE notices SET removed_at = $3 WHERE owner = $1 AND id = $2 AND {LISTED}"
+                ),
+                &[&owner, &id, &at],
+            )
+            .await?
+            > 0)
+    }
+
+    async fn remove_all(&self, owner: &str, agent: Option<&str>, at: DateTime<Utc>) -> Result<u64> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .execute(
+                &format!(
+                    "UPDATE notices SET removed_at = $3 \
+                     WHERE owner = $1 AND ($2::TEXT IS NULL OR agent_id = $2) AND {LISTED}"
+                ),
                 &[&owner, &agent, &at],
             )
             .await?)
