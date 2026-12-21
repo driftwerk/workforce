@@ -88,6 +88,18 @@ pub(super) async fn boss_over(
     gh: &wiremock::MockServer,
     stop: CancellationToken,
 ) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
+    boss_timed(dir, d, oversight, gh, stop, FAST).await
+}
+
+/// [`boss_over`], its crew keeping `timing`.
+pub(super) async fn boss_timed(
+    dir: &Path,
+    d: Desk,
+    oversight: &str,
+    gh: &wiremock::MockServer,
+    stop: CancellationToken,
+    timing: Timing,
+) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
     let uri = gh.uri();
     let (overseer, llm) = agent_configured(dir, "desk", "ok", &[], |c| {
         c.github.base_url = uri;
@@ -116,7 +128,7 @@ pub(super) async fn boss_over(
             .then_some(())
     })
     .await;
-    let crew = CrewHub::start(state, d.clone(), FAST, stop);
+    let crew = CrewHub::start(state, d.clone(), timing, stop);
     eventually("the plan tools", async || {
         overseer.tools.has("crew.plan").then_some(())
     })

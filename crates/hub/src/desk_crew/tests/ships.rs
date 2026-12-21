@@ -32,7 +32,7 @@ use super::super::directives::NAME as DIRECTIVES;
 use super::super::github_seen::Pull;
 use super::super::review::{tests::github, NO_VERDICT, RECORD};
 use super::act_fully::{git, repo};
-use super::goals::{boss_over, run};
+use super::goals::{boss_timed, run};
 use super::plan_watch::{asked_with, names_pr, turn_ends};
 use super::plans::started;
 use super::unbound::UNBOUND;
@@ -61,6 +61,17 @@ async fn shipping_with(
     gh: &MockServer,
     oversight: &str,
 ) -> (Arc<AgentService>, Arc<CrewHub>, Desk, MockServer) {
+    shipping_timed(base, pool, gh, oversight, FAST).await
+}
+
+/// [`shipping_with`], its crew keeping `timing`.
+async fn shipping_timed(
+    base: &Path,
+    pool: workforce_postgres::PostgresPool,
+    gh: &MockServer,
+    oversight: &str,
+    timing: Timing,
+) -> (Arc<AgentService>, Arc<CrewHub>, Desk, MockServer) {
     let home = base.join("home");
     std::fs::create_dir_all(home.join(".claude/projects/-acme-web")).unwrap();
     let mut options = options(base, installed_cli(base), not_installed(base));
@@ -77,7 +88,7 @@ async fn shipping_with(
     };
     let d = desk_on(pool, options, floor).await;
     let (overseer, crew, d, llm) =
-        boss_over(base, d, oversight, gh, CancellationToken::new()).await;
+        boss_timed(base, d, oversight, gh, CancellationToken::new(), timing).await;
     crew.read_spent_today(&crew.overseers()).await;
     // As the hub sets it at start.
     d.boss_bounds_with(workforce_desk::charge::Bounds {
@@ -562,7 +573,9 @@ async fn a_review_is_recorded_only_as_its_session_said_it_at_the_head() {
 
 /// The boss's model, scripted: once the person's directive says releases
 /// need their OK, which every turn is told, it asks them at once; and
-/// nothing is written to GitHub.
+/// nothing is written to GitHub. Its crew minute is long, so a slow runner
+/// never cuts a turn short at the turn cutoff, which would spend the
+/// scripted answers on turns the test isn't following.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_directive_that_releases_need_the_persons_ok_has_the_boss_ask_at_once() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -572,7 +585,11 @@ async fn a_directive_that_releases_need_the_persons_ok_has_the_boss_ask_at_once(
         let gh = MockServer::start().await;
         super::super::github::tests::no_writes(&gh).await;
         github(&gh, &head, json!(true)).await;
-        let (overseer, _crew, d, llm) = shipping(&base, pool, &gh).await;
+        let calm = Timing {
+            minute: Duration::from_secs(10),
+            ..FAST
+        };
+        let (overseer, _crew, d, llm) = shipping_timed(&base, pool, &gh, UNBOUND, calm).await;
         let web = implementing(&d, &overseer, &base).await;
         let tell = async |text: &str| {
             d.line_call(web.id, "tell", &json!({ "to": "desk", "text": text }), None)
