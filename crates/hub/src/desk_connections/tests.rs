@@ -1538,6 +1538,54 @@ async fn a_refreshed_copy_of_an_agents_own_connection_folds_back_into_it() {
     );
 }
 
+/// Only what a refresh copied of the one agent's own connection that names
+/// it is folded: tokens under a key two agents hold, or under the key of an
+/// agent that doesn't name it, are the person's and stay, and so does the
+/// agent's own.
+#[tokio::test]
+async fn tokens_no_one_agent_names_as_its_own_stay_the_persons() {
+    let h = hub().await;
+    let fa = |key: &str, sub: &str| mine(&format!("skills/freeagent/workspaces/{key}/{sub}"));
+    for (vault, key) in [
+        (&h.allan, "shared"),
+        (&h.ben, "shared"),
+        (&h.allan, "unnamed"),
+    ] {
+        for (sub, value) in [("refresh_token", "rt-own"), ("expires_at", "1000")] {
+            vault.set(&fa(key, sub), value).unwrap();
+        }
+    }
+    for key in ["shared", "unnamed"] {
+        for (sub, value) in [("refresh_token", "rt-person"), ("expires_at", "2000")] {
+            h.global.set(&fa(key, sub), value).unwrap();
+        }
+    }
+    for agent in ["allan", "ben"] {
+        h.crew.bind(
+            agent,
+            Binding::parse(
+                "[skills]\nenabled = [\"freeagent\"]\n\n[skills.connections]\nfreeagent = [\"shared\"]\n",
+            ),
+        );
+    }
+
+    h.c.migrate(SARAH).await;
+    h.c.migrate(SARAH).await;
+
+    for key in ["shared", "unnamed"] {
+        assert_eq!(
+            h.global.get(&fa(key, "refresh_token")).as_deref(),
+            Some("rt-person"),
+            "{key}"
+        );
+        assert_eq!(
+            h.allan.get(&fa(key, "refresh_token")).as_deref(),
+            Some("rt-own"),
+            "{key}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn every_setting_an_adapter_reads_moves_with_its_connection() {
     let h = hub().await;

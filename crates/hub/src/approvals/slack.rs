@@ -309,7 +309,8 @@ fn pending_row(store: &Arc<dyn PendingApprovalStore>, request_id: &str) -> Optio
 }
 
 /// Ask `row`'s requester in `desk`, the Desk conversation the run answers
-/// to, when they are one of `approvers`. The approvers left for Slack.
+/// to, when they are one of `approvers`. The approvers left for Slack: the
+/// requester too when Desk couldn't take the ask.
 async fn ask_on_desk(
     svc: &Arc<AgentService>,
     store: &Arc<dyn PendingApprovalStore>,
@@ -318,13 +319,17 @@ async fn ask_on_desk(
     approvers: &[String],
     desk: Option<&DeskScope>,
 ) -> Vec<String> {
-    let (on_desk, in_slack): (Vec<&String>, Vec<&String>) = approvers
+    let asked = match desk.filter(|_| approvers.contains(&row.requester_id)) {
+        Some(scope) => {
+            super::desk::deliver_routed_approval(svc, store, row, detail, &scope.target).await
+        }
+        None => false,
+    };
+    approvers
         .iter()
-        .partition(|approver| desk.is_some() && **approver == row.requester_id);
-    if let (Some(scope), false) = (desk, on_desk.is_empty()) {
-        super::desk::deliver_routed_approval(svc, store, row, detail, &scope.target).await;
-    }
-    in_slack.into_iter().cloned().collect()
+        .filter(|approver| !asked || **approver != row.requester_id)
+        .cloned()
+        .collect()
 }
 
 /// One routed approval carried out of a non-progress run in its invocation
@@ -914,6 +919,25 @@ mod tests {
                 "the person decides it from Desk; nobody else is reached without Slack"
             );
         }
+        let row = store.get("r2").unwrap().unwrap();
+        let approvers = [person.clone(), "approver-2".to_string()];
+        let scope = DeskScope {
+            target,
+            owner: person.clone(),
+            attended: true,
+            relayed: false,
+            relayed_by: None,
+        };
+        assert_eq!(
+            ask_on_desk(&service, &store, &row, "", &approvers, Some(&scope)).await,
+            ["approver-2"],
+            "a designated approver is still asked in Slack, the person not twice"
+        );
+        assert_eq!(
+            ask_on_desk(&service, &store, &row, "", &approvers, None).await,
+            approvers,
+            "outside Desk everyone is asked in Slack"
+        );
     }
 
     #[test]

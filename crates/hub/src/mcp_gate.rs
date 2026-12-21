@@ -652,13 +652,17 @@ impl GatedExecutor {
                 Outcome::Unattended,
                 Some(reason),
             );
+            tracing::info!(agent = %site.audit.agent_id, tool = %name, "a call needing a person's say was refused: nobody can be asked in this round");
             let reason = format!("{name} needs a person's say on this computer, and nobody can be asked here: {reason}");
             return Gated::Settled(Held::refused(reason.clone(), reason));
         }
         match outcome {
             GateOutcome::Blocked {
                 message, reason, ..
-            } => Gated::Settled(Held::ran(ToolExecution::blocked(message, reason))),
+            } => {
+                tracing::info!(agent = %site.audit.agent_id, tool = %name, "a call was blocked by the agent's gates");
+                Gated::Settled(Held::ran(ToolExecution::blocked(message, reason)))
+            }
             GateOutcome::Execute { exec_input, .. } => Gated::Settled(Held::ran(
                 execute_decided(
                     tools,

@@ -1031,6 +1031,12 @@ mod layered_tests {
         let global = new_vault();
         let own = "skills/ledger/workspaces/north/refresh_token";
         agent.set(&format!("users/kings/{own}"), "rt-old").unwrap();
+        global
+            .set("skills/ledger/workspaces/hq/refresh_token", "rt-hq-old")
+            .unwrap();
+        global
+            .set("skills/ledger/workspaces/hq/label", "Head office")
+            .unwrap();
         let pins = Arc::new(PinSlot::default());
         pins.fill(Arc::new(Named));
         let store =
@@ -1068,6 +1074,29 @@ mod layered_tests {
                     Some("rt-south"),
                     "one kept nowhere yet lands at the default tier"
                 );
+                store
+                    .set_many(
+                        &[
+                            ("skills/ledger/workspaces/hq/refresh_token", "rt-hq"),
+                            ("skills/ledger/workspaces/hq/scopes", "full"),
+                        ],
+                        VaultActor::System("oauth_refresh"),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    global
+                        .get("skills/ledger/workspaces/hq/refresh_token")
+                        .as_deref(),
+                    Some("rt-hq")
+                );
+                assert_eq!(
+                    global.get("skills/ledger/workspaces/hq/scopes").as_deref(),
+                    Some("full"),
+                    "a hub-wide connection's refresh stays hub-wide"
+                );
+                assert!(global
+                    .list(Some("users/kings/skills/ledger/workspaces/hq/"))
+                    .is_empty());
             })
             .await;
     }
