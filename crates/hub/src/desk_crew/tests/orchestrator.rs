@@ -11,7 +11,7 @@ use workforce_desk::crew::Party;
 use workforce_desk::plan::{Draft, DraftTicket, PlanState};
 use workforce_desk::NewPlan;
 
-use super::super::orchestrator::{Notice, TURN_MINUTES};
+use super::super::orchestrator::Notice;
 use super::super::watcher::check_in_channel;
 
 const FULL: &str =
@@ -451,12 +451,7 @@ async fn notices_wait_their_turn_and_the_persons_dm_words_come_with_them() {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let gh = github(0).await;
-        // A long crew minute keeps the turn cutoff out of reach of a slow runner.
-        let calm = Timing {
-            minute: Duration::from_secs(10),
-            ..FAST
-        };
-        let (overseer, crew, _d, llm) = hub_on(&base, pool, &gh, calm).await;
+        let (overseer, crew, _d, llm) = hub_on(&base, pool, &gh, FAST).await;
         // The person answered in the DM (after the boss's own first words
         // there, its ask for their directives): the next turn has it.
         eventually("the boss's first words in its DM", async || {
@@ -531,11 +526,15 @@ async fn a_notices_turn_that_runs_too_long_is_cut_off_and_its_notices_given_agai
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let gh = github(0).await;
-        let (_overseer, crew, _d, llm) = hub_on(&base, pool, &gh, FAST).await;
+        let short = Timing {
+            turn: Duration::from_secs(3),
+            ..FAST
+        };
+        let (_overseer, crew, _d, llm) = hub_on(&base, pool, &gh, short).await;
         super::one_picture::slow_once(
             &llm,
             "FIRST-NOTICE",
-            FAST.minute * (TURN_MINUTES * 2),
+            short.turn * 2,
             super::one_picture::Answer::Tool("crew_watches", json!({})),
         )
         .await;
