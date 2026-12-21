@@ -18,7 +18,7 @@ const FIXTURE: &str = include_str!("protocol-v1.json");
 
 /// `f` in a turn of the hub's holder.
 async fn held<T>(f: impl std::future::Future<Output = T>) -> T {
-    crate::desk_computer::sarah_holds();
+    crate::desk_computer::testing::sarah_holds();
     workforce_agent::runner::CURRENT_USER_ID
         .scope("sarah".into(), f)
         .await
@@ -363,7 +363,7 @@ fn only_the_keys_own_signature_verifies() {
 async fn a_call_in_someone_elses_turn_never_reaches_the_extension() {
     let dir = tempfile::tempdir().unwrap();
     let chrome = Chrome::new(dir.path().join("p.json"));
-    crate::desk_computer::sarah_holds();
+    crate::desk_computer::testing::sarah_holds();
     let theirs = workforce_agent::runner::CURRENT_USER_ID
         .scope(
             "tom".into(),
