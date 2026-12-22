@@ -57,12 +57,12 @@ use crate::session::{
     appended, compute_stats, context_usage_for, coordination_score, delete_live_message,
     discarded_metadata_keys, format_excerpt_rows, is_searched, matches_every_term,
     message_to_transcript_entry, owning, paginate_entries, rank_search_results, reassigned_channel,
-    redact_message_secrets, redact_messages_in_place, replies_to, search_terms, tool_calls_for,
-    ArchivePage, DeletedMessage, InterruptedTurn, JournalEntry, MessageRole, Reassigned,
-    RedactionStats, Session, SessionAttachment, SessionContextType, SessionContextUsage,
-    SessionExport, SessionKind, SessionMessage, SessionSearchResult, SessionStats, SessionStore,
-    SetAside, SetAsideRows, SetAsideStale, ToolCallRecord, TranscriptEntry, TurnPrincipal,
-    UnknownCursor, CARRYING_KEY,
+    replies_to, scrub_message, scrub_messages, search_terms, tool_calls_for, ArchivePage,
+    DeletedMessage, InterruptedTurn, JournalEntry, MessageRole, Reassigned, RedactionStats,
+    Session, SessionAttachment, SessionContextType, SessionContextUsage, SessionExport,
+    SessionKind, SessionMessage, SessionSearchResult, SessionStats, SessionStore, SetAside,
+    SetAsideRows, SetAsideStale, ToolCallRecord, TranscriptEntry, TurnPrincipal, UnknownCursor,
+    CARRYING_KEY,
 };
 
 mod embedded {
@@ -1751,7 +1751,7 @@ impl SessionStore for PostgresSessionStore {
         Ok(tool_calls_for(&session))
     }
 
-    fn redact_secrets_in_session(&self, session_id: &str, dry_run: bool) -> Result<RedactionStats> {
+    fn scrub_session(&self, session_id: &str, dry_run: bool) -> Result<RedactionStats> {
         let id = match parse_uuid(session_id) {
             Ok(id) => id,
             Err(_) => return Ok(RedactionStats::default()),
@@ -1780,7 +1780,7 @@ impl SessionStore for PostgresSessionStore {
             let messages_json: serde_json::Value = cur.get(0);
             let mut messages: Vec<SessionMessage> =
                 serde_json::from_value(messages_json).context("decode messages for redaction")?;
-            let stats = redact_messages_in_place(&mut messages);
+            let stats = scrub_messages(&mut messages);
             if !dry_run && stats.messages_redacted > 0 {
                 let json = serde_json::to_value(&messages).context("encode redacted messages")?;
                 tx.execute(
@@ -1796,7 +1796,7 @@ impl SessionStore for PostgresSessionStore {
         })
     }
 
-    fn redact_archive_secrets(&self, session_id: &str, dry_run: bool) -> Result<usize> {
+    fn scrub_archive(&self, session_id: &str, dry_run: bool) -> Result<usize> {
         let id = parse_uuid(session_id)?;
         self.block_on(async move {
             let mut conn = self.pool.get().await?;
@@ -1827,7 +1827,7 @@ impl SessionStore for PostgresSessionStore {
                     actor: None,
                     desk: None,
                 };
-                if redact_message_secrets(&mut msg) {
+                if scrub_message(&mut msg).changed() {
                     redacted += 1;
                     if !dry_run {
                         tx.execute(
@@ -2858,7 +2858,7 @@ impl PostgresSessionStore {
     }
 
     /// Redact the archive and fold its count into the live-message stats.
-    /// Split out so `redact_secrets_in_session` (already inside `block_on`)
+    /// Split out so `scrub_session` (already inside `block_on`)
     /// can chain it without nesting another runtime call.
     async fn redact_archive_into(
         &self,
@@ -2895,7 +2895,7 @@ impl PostgresSessionStore {
                 actor: None,
                 desk: None,
             };
-            if redact_message_secrets(&mut msg) {
+            if scrub_message(&mut msg).changed() {
                 redacted += 1;
                 if !dry_run {
                     tx.execute(
@@ -3750,14 +3750,14 @@ pub(crate) mod tests {
             s.append_to_archive(&sess.id, &user_msg(&format!("archived {secret}")))
                 .unwrap();
 
-            let dry = s.redact_secrets_in_session(&sess.id, true).unwrap();
+            let dry = s.scrub_session(&sess.id, true).unwrap();
             assert!(dry.changed());
             // Dry run leaves the secret in place.
             assert!(s.get(&sess.id).unwrap().unwrap().messages[0]
                 .content
                 .contains(secret));
 
-            let stats = s.redact_secrets_in_session(&sess.id, false).unwrap();
+            let stats = s.scrub_session(&sess.id, false).unwrap();
             assert!(stats.messages_redacted >= 1);
             assert!(stats.archive_messages_redacted >= 1);
             assert!(!s.get(&sess.id).unwrap().unwrap().messages[0]
@@ -4247,7 +4247,7 @@ pub(crate) mod tests {
 
             s.truncate_from_message(&session.id, &cut).unwrap();
             assert_eq!(
-                s.redact_secrets_in_session(&session.id, false)
+                s.scrub_session(&session.id, false)
                     .unwrap()
                     .messages_redacted,
                 1
@@ -4441,7 +4441,7 @@ pub(crate) mod tests {
                 sess.messages
                     .push(user_msg("written from a blocking thread"));
                 s2.save(&sess).unwrap();
-                s2.redact_secrets_in_session(&id, false).unwrap();
+                s2.scrub_session(&id, false).unwrap();
                 s2.get(&id).unwrap().unwrap().messages.len()
             })
             .await

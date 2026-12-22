@@ -766,7 +766,7 @@ impl CompactionEngine {
             "{done}"
         );
 
-        Ok(text)
+        Ok(workforce_common::financial::masked_text(&text))
     }
 
     /// One compaction LLM call, recorded against the agent under its own

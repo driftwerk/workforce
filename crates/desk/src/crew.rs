@@ -524,6 +524,16 @@ pub struct ItemQuestion {
     pub options: Option<Vec<String>>,
 }
 
+impl ItemQuestion {
+    /// The question with its bank and financial identifiers masked.
+    pub fn masked(self) -> Self {
+        Self {
+            text: workforce_common::financial::masked_text(&self.text),
+            ..self
+        }
+    }
+}
+
 /// An agent or a session as the overview shows it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -688,13 +698,15 @@ impl SuggestionState {
 pub const OWN_OVERSIGHT_TOOL: &str = "crew.ask_oversight_change";
 
 /// The crew tools whose suggestions change an overseer's own limits, or
-/// the person's preferences, directives and updates it keeps.
-pub const HOLDERS_TOOLS: [&str; 5] = [
+/// the person's preferences, directives, updates and where their agents'
+/// asks open.
+pub const HOLDERS_TOOLS: [&str; 6] = [
     OWN_OVERSIGHT_TOOL,
     "crew.prefer",
     "crew.preferences",
     "crew.directives",
     "crew.updates_cadence",
+    "crew.agent_asks_in",
 ];
 
 /// Whether accepting `suggestion` is for the hub's holder alone: one that

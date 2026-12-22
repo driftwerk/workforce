@@ -71,16 +71,42 @@ impl CrewHub {
     /// the person: its own as a boss, else its group's boss's, else none
     /// (Balanced).
     fn monitor_oversight(&self, service: &AgentService) -> Oversight {
-        let agent = service.agent_id.as_str();
-        if let Some((_, o)) = self.overseer_named(agent) {
-            return o;
-        }
-        let group = self
-            .desk
-            .group_of_member(&workforce_desk::local_agent_item(agent));
-        self.overseer_of_group(group.as_deref())
+        self.answers_to(service.agent_id.as_str())
             .map(|(_, o)| o)
             .unwrap_or_default()
+    }
+
+    /// The boss `agent` answers to: itself when it oversees, else its
+    /// group's boss, else the boss of everything ungrouped.
+    pub(crate) fn answers_to(&self, agent: &str) -> Option<(Arc<AgentService>, Oversight)> {
+        self.overseer_named(agent).or_else(|| {
+            let group = self
+                .desk
+                .group_of_member(&workforce_desk::local_agent_item(agent));
+            self.overseer_of_group(group.as_deref())
+        })
+    }
+
+    /// The boss chat an ask of `agent`'s for `person` opens in: the DM of
+    /// the boss it answers to, when `person` is the one this Desk is for
+    /// and that boss isn't `agent` itself, notifying as the boss's cadence
+    /// weighs what needs them now.
+    pub(crate) fn boss_chat(
+        &self,
+        agent: &str,
+        person: &str,
+        now: DateTime<Utc>,
+    ) -> Option<crate::approvals::place::BossChat> {
+        let (boss, o) = self
+            .answers_to(agent)
+            .filter(|(boss, _)| boss.agent_id.as_str() != agent)?;
+        (self.person(Some(&boss)).as_deref() == Some(person)).then(|| {
+            crate::approvals::place::BossChat {
+                stamp: crate::boss::deliver::needs_you(&o.updates.cadence, now, &self.timezone()),
+                target: crate::boss::person::told_target(None),
+                boss,
+            }
+        })
     }
 
     /// Tell `owner` what one of their monitors saw, in their DM with

@@ -151,7 +151,7 @@ pub(crate) async fn in_conversation(service: &AgentService, owner: &str, text: &
     let Some(conversation) = turn_conversation(service.agent_id.as_str(), owner) else {
         return false;
     };
-    let text = workforce_common::redact::redact_secrets(text);
+    let text = workforce_common::financial::scrubbed(text);
     match post(service, &conversation, &text).await {
         Ok(()) => {
             tracing::info!(

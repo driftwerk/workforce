@@ -94,7 +94,7 @@ async fn put_line_on(client: &(impl GenericClient + Sync), m: &LineMessage) -> R
                 &serde_json::to_value(&m.from)?,
                 &serde_json::to_value(&m.to)?,
                 &m.kind.as_str(),
-                &m.text,
+                &workforce_common::financial::masked_text(&m.text),
                 &m.in_reply_to,
                 &m.hop,
                 &m.delivery.as_str(),
@@ -932,7 +932,7 @@ impl DeskStore {
                 &serde_json::to_value(&answer.from)?,
                 &serde_json::to_value(&answer.to)?,
                 &answer.kind.as_str(),
-                &answer.text,
+                &workforce_common::financial::masked_text(&answer.text),
                 &answer.in_reply_to,
                 &answer.hop,
                 &answer.delivery.as_str(),
@@ -980,7 +980,7 @@ impl DeskStore {
                              WHERE id = $1 AND sender ->> 'kind' = 'you' \
                              AND delivery IN ('queued', 'held') RETURNING {COLUMNS}"
                         ),
-                        &[&id, &text],
+                        &[&id, &workforce_common::financial::masked_text(text)],
                     )
                     .await?
             }

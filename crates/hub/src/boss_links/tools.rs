@@ -45,7 +45,8 @@ pub fn serve_for(state: &Arc<GatewayState>) {
     *HUB.write() = Arc::downgrade(state);
 }
 
-fn hub() -> Option<Arc<GatewayState>> {
+/// The hub this process serves, once its gateway is built.
+pub(crate) fn hub() -> Option<Arc<GatewayState>> {
     HUB.read().upgrade()
 }
 

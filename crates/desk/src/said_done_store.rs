@@ -45,7 +45,12 @@ impl DeskStore {
                  ON CONFLICT (session_id) DO UPDATE \
                  SET boss = EXCLUDED.boss, why = EXCLUDED.why, \
                  turn_at = EXCLUDED.turn_at, said_at = now()",
-                &[&session, &boss, &why, &turn_at],
+                &[
+                    &session,
+                    &boss,
+                    &workforce_common::financial::masked_text(why),
+                    &turn_at,
+                ],
             )
             .await?;
         Ok(())

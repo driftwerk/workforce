@@ -1095,6 +1095,60 @@ async fn the_person_changes_their_updates_by_their_word_at_once_and_on_anything_
     .await;
 }
 
+/// A boss conversation changes where an agent's asks open on the person's
+/// own word, and only reads it on anything else.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_person_moves_where_asks_open_by_their_word_and_only_theirs() {
+    use workforce_common::sentinel_asks::AsksIn;
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(
+            dir.path(),
+            pool,
+            &kept,
+            &written(&all_day(Cadence::default())),
+        )
+        .await;
+        *hub.overseer.owner_override.write() = Some((
+            Some(PERSON.into()),
+            workforce_common::settings::OwnerType::User,
+        ));
+        let c = hub.conversation().await;
+        let done = async || {
+            eventually("its turn is done", async || {
+                let rows = kept.inbox(c.id).await;
+                rows.iter().all(|r| r.state == "done").then_some(())
+            })
+            .await
+        };
+        let asks_in = async || {
+            crate::sentinel_asks::sentinel_in(&hub.overseer, None)
+                .await
+                .asks_in
+        };
+        let move_it = json!({ "of": "approvals", "agent": BOSS, "asks_in": "agent" });
+
+        let idle = "A job of yours finished";
+        hub.calls(idle, "crew.preferences", move_it.clone()).await;
+        hub.tell(&c, NoticeKind::TurnEnd, idle).await;
+        done().await;
+        assert_eq!(asks_in().await, AsksIn::Boss, "never on a session's word");
+        assert!(hub
+            .sent()
+            .await
+            .iter()
+            .any(|b| b.contains("Only the person changes where an agent's asks open")));
+
+        let asked = "Ask me about your jobs in your own chat";
+        hub.calls(asked, "crew.preferences", move_it).await;
+        hub.tell(&c, NoticeKind::Person, asked).await;
+        done().await;
+        assert_eq!(asks_in().await, AsksIn::Agent, "theirs: changed at once");
+        assert!(hub.sent().await.iter().any(|b| b.contains("Changed.")));
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_in_desk_is_kept_in_the_bosss_config_any_row_left_goes_and_the_boss_is_told() {
     use crate::boss::store::SetBy;

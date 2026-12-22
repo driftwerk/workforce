@@ -183,11 +183,12 @@ impl Tool for DeepNodeRecordTool {
         })
     }
 
-    async fn execute(&self, input: Value) -> Result<ToolResult> {
+    async fn execute(&self, mut input: Value) -> Result<ToolResult> {
         let start = Instant::now();
         let elapsed = || start.elapsed().as_millis() as u64;
 
         let ctx = self.ctx.clone();
+        workforce_common::financial::mask_json(&mut input);
 
         let params: RecordNodeInput = match serde_json::from_value(input) {
             Ok(p) => p,

@@ -155,6 +155,7 @@ pub(super) async fn start_sweeps(service: &Arc<AgentService>) {
                         target: "sentinel.audit",
                         sessions = report.sessions_redacted,
                         messages = report.messages_redacted,
+                        masked = report.messages_masked,
                         archive = report.archive_messages_redacted,
                         "scheduled session redaction swept"
                     );

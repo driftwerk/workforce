@@ -494,6 +494,15 @@ async fn resolve_memory_store_as(
     config: &WorkforceConfig,
     opening: MemoryOpening,
 ) -> eyre::Result<Arc<dyn MemoryStore>> {
+    open_memory_store_as(config, opening)
+        .await
+        .map(crate::memory_masked::masked)
+}
+
+async fn open_memory_store_as(
+    config: &WorkforceConfig,
+    opening: MemoryOpening,
+) -> eyre::Result<Arc<dyn MemoryStore>> {
     let MemoryOpening { budget, noting } = opening;
     // Checked here, where memories are opened, rather than when the config
     // is read: a process that never opens them is not stopped by it.

@@ -395,7 +395,7 @@ mod tests {
 
     #[test]
     fn a_signal_reads_as_itself_on_every_replica() {
-        for signal in [DeskSignal::Floor, DeskSignal::Usage] {
+        for signal in [DeskSignal::Floor, DeskSignal::Usage, DeskSignal::Library] {
             for owner in [Some("person-1".to_string()), None] {
                 let relayed = Relayed::Signal {
                     signal,
@@ -416,6 +416,42 @@ mod tests {
         })
         .unwrap();
         assert_eq!(wire, serde_json::json!({"signal": "usage", "owner": null}));
+    }
+
+    /// A replica on the build before the Library reads its signal as none of
+    /// what it knows, so drops it, as it drops any frame it can't read.
+    #[test]
+    fn a_replica_before_the_library_drops_its_signal() {
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Before {
+            Floor,
+            Usage,
+            Read,
+            Notices,
+            Channels,
+        }
+        #[derive(Debug, Deserialize)]
+        struct Signal {
+            signal: Before,
+        }
+        let wire = serde_json::to_vec(&Relayed::Signal {
+            signal: DeskSignal::Library,
+            owner: Some("person-1".into()),
+        })
+        .unwrap();
+        assert!(serde_json::from_slice::<Signal>(&wire).is_err());
+        let known = serde_json::to_vec(&Relayed::Signal {
+            signal: DeskSignal::Usage,
+            owner: None,
+        })
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<Signal>(&known),
+            Ok(Signal {
+                signal: Before::Usage
+            })
+        ));
     }
 
     /// A read moved on one replica is read as itself on another, never as

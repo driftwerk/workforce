@@ -383,7 +383,7 @@ impl BossTurn {
             .lock()
             .iter()
             .map(|said| {
-                let text = workforce_common::redact::redact_secrets(&said.text);
+                let text = workforce_common::financial::scrubbed(&said.text);
                 SessionMessage {
                     id: uuid::Uuid::new_v4().to_string(),
                     role: MessageRole::Assistant,

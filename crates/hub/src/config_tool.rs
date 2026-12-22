@@ -368,7 +368,8 @@ fn key_path(key: &str) -> Result<Vec<&str>, String> {
 /// Why the agent can't change `[sentinel]`, by key or by a save carrying a
 /// change made to the file.
 const SENTINEL: &str = "sentinel is human-only: you can't change what you ask the person \
-                        about. Tell them plainly; they change it in your settings";
+                        about, or where you ask it. Tell them plainly; they change it in your \
+                        settings";
 
 /// Refuse the settings only a human changes: the agent's environments decide
 /// which instances it may reach, `[oversight]` what it oversees and may do
@@ -653,6 +654,7 @@ voice_model = \"gemini-3.8-flash\" # spoken turns\n";
             // What it asks the person about first.
             "sentinel",
             "sentinel.asks",
+            "sentinel.asks_in",
         ] {
             assert!(
                 human_only(&key_path(key).unwrap()).is_err(),

@@ -104,6 +104,12 @@ impl BossTool {
                 super::updates::said(bosses, &hands, &c, &input).await
             }
             Call::Read(tool, input) => crew.crew_read(&self.agent, &self.scope, tool, input).await,
+            Call::Own(tool, input) if tool == crate::desk_crew::asks_in_tool::NAME => {
+                let c = self.conversation().await?;
+                let theirs = super::updates::heard(self.store.as_ref(), &c).await;
+                crew.asks_in_as(&self.agent, &input, Some(&c.key.person), theirs)
+                    .await
+            }
             Call::Own(tool, input) => {
                 let (_, turn) = self.turn().await?;
                 crew.crew_call(&self.agent, &self.scope, tool, input, turn)
@@ -249,7 +255,7 @@ fn describe(name: &str) -> &'static str {
         "crew.react" => "React with one emoji (like 👍) on what the person wrote in this turn: the whole answer to words that need none (thanks, ok, got it), with nothing else said.",
         "crew.github" => "Read GitHub as the person: kind pr (a pull request: state, checks, reviews), run (a workflow run) or branch. It only reads.",
         "crew.machines" => "The person's machines: list them, folders (what is on one, or a repository's checkouts), make_folder, or run a short read-only check (command). Making and running are weighed as acting.",
-        "crew.preferences" => "The person's preferences (of: preferences), directives (directives) and how you update them (updates): action list reads them at every level. Any change is a card the person accepts: you never change their settings yourself.",
+        "crew.preferences" => "The person's preferences (of: preferences), directives (directives) and how you update them (updates): action list reads them at every level. Any change is a card the person accepts: you never change their settings yourself. Where an agent's approval requests from its jobs and monitors open (approvals: agent, asks_in boss or agent) is read at every level, and changed only when the person says so in their own message this turn.",
         _ => "",
     }
 }
