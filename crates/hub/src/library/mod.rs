@@ -173,8 +173,9 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn refreshing(&self, at: DateTime<Utc>) -> bool {
-        self.next_at <= at
+    /// Whether a refresh is on its way: due, and someone watches it.
+    pub fn refreshing(&self, at: DateTime<Utc>, watched: bool) -> bool {
+        watched && self.next_at <= at
     }
 }
 
@@ -199,6 +200,12 @@ pub enum Settled {
         error: String,
         next_at: DateTime<Utc>,
     },
+    /// It couldn't run yet, through no fault of its own (its inputs have
+    /// no data, its owner is suspended): not counted as a failure.
+    Waiting {
+        error: String,
+        next_at: DateTime<Utc>,
+    },
 }
 
 #[async_trait]
@@ -208,9 +215,12 @@ pub trait LibraryStore: Send + Sync {
     /// per entry, on every replica. A feed's data is due again at once.
     async fn save(&self, draft: &Draft, at: DateTime<Utc>) -> Result<Result<Entry, Refused>>;
     async fn entry(&self, id: Uuid) -> Result<Option<Entry>>;
+    /// The entries of `ids` there are, each with its live version's spec.
+    async fn live(&self, ids: &[Uuid]) -> Result<Vec<(Entry, Value)>>;
     async fn version(&self, id: Uuid, version: i32) -> Result<Option<Version>>;
-    /// The entries `reader` may read that `filter` holds, newest first.
-    async fn list(&self, reader: &str, filter: &Filter) -> Result<Vec<Entry>>;
+    /// The first `limit` entries `reader` may read that `filter` holds,
+    /// newest first.
+    async fn list(&self, reader: &str, filter: &Filter, limit: usize) -> Result<Vec<Entry>>;
     /// Points the owner's entry `id` at `version` (`None`: back to draft).
     async fn publish(
         &self,

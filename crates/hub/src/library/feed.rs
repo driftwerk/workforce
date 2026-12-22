@@ -11,11 +11,12 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_agent::tools::registry::ToolRegistry;
 use workforce_agent::tools::Reach;
-use workforce_wasm_runtime::SkillManifest;
+use workforce_wasm_runtime::manifest::is_denied_family;
+use workforce_wasm_runtime::{Capability, SkillManifest};
 
 use super::frame::{self, Frame, Select};
-use super::{Entry, Kind, LibraryStore};
-use crate::serve::AgentService;
+use super::{Kind, LibraryStore};
+use crate::monitor::{GovernedInvoker, ToolCall};
 
 pub const MIN_LIVE_SECS: u32 = 15;
 pub const MIN_EVERY_SECS: u32 = 60;
@@ -155,33 +156,38 @@ pub fn parse(value: &Value) -> Result<FeedSpec, String> {
     Ok(spec)
 }
 
-/// Whether `name`, called with `args`, only reads: what it says of itself,
-/// the adapters' read lists, or a wasm skill's tool that reaches no host and
-/// may call only reads. `skill` finds an installed skill's manifest.
+/// What a wasm skill a feed reads through may do besides its tools: none
+/// of these writes anything (with no `allowed_hosts`, `http` reaches nowhere).
+const READ_CAPABILITIES: [Capability; 3] =
+    [Capability::Http, Capability::Config, Capability::Tools];
+
+/// Whether `name`, called with `args`, only reads: what it says of this
+/// call, or [`always_reads`].
 pub fn reads_only(tools: &ToolRegistry, skill: &Skills, name: &str, args: &Value) -> bool {
-    reads_within(tools, skill, name, args, 0)
+    tools
+        .get(name)
+        .is_some_and(|tool| tool.reach(args) == Some(Reach::Reads))
+        || always_reads(skill, name, 0)
 }
 
-fn reads_within(
-    tools: &ToolRegistry,
-    skill: &Skills,
-    name: &str,
-    args: &Value,
-    depth: usize,
-) -> bool {
-    let says = tools
-        .get(name)
-        .is_some_and(|tool| tool.reach(args) == Some(Reach::Reads));
-    says || workforce_skills::adapters::feed_read_tools().contains(&name)
+/// Whether every call of `name`, whatever its arguments, only reads: one of
+/// the adapters' reads, or a wasm skill's tool that reaches no host, keeps
+/// nothing, and may call only such tools itself.
+fn always_reads(skill: &Skills, name: &str, depth: usize) -> bool {
+    workforce_skills::adapters::feed_read_tools().contains(&name)
         || (depth < MAX_DEPTH
             && name.split_once('.').is_some_and(|(skill_name, tool)| {
                 skill(skill_name).is_some_and(|manifest| {
                     manifest.tools.iter().any(|t| t.name == tool)
                         && manifest.allowed_hosts.is_empty()
                         && manifest
+                            .capabilities
+                            .iter()
+                            .all(|c| READ_CAPABILITIES.contains(c))
+                        && manifest
                             .permissions
                             .iter()
-                            .all(|p| reads_within(tools, skill, &p.tool, &Value::Null, depth + 1))
+                            .all(|p| always_reads(skill, &p.tool, depth + 1))
                 })
             }))
 }
@@ -193,9 +199,41 @@ pub fn installed_skill(name: &str) -> Option<SkillManifest> {
         .map(|installed| installed.manifest)
 }
 
+/// Why a feed can't read with `tool` and `args`, if it can't: it is the
+/// Library's own, in a family nothing unattended calls, or may change
+/// something.
+fn unreadable(
+    tools: &ToolRegistry,
+    skill: &Skills,
+    tool: &str,
+    args: &Value,
+) -> Result<(), String> {
+    if tool.starts_with("library.") {
+        return Err(
+            "A feed reads from a connector or a skill, not from the Library itself; name the \
+             feed it would read as an input instead."
+                .into(),
+        );
+    }
+    if is_denied_family(tool) {
+        return Err(format!(
+            "A feed can't read with {tool}: the hub's admin, vault and execution tools stay out \
+             of reach of anything that runs with no one there."
+        ));
+    }
+    match reads_only(tools, skill, tool, args) {
+        true => Ok(()),
+        false => Err(format!(
+            "A feed only reads, and {tool} may change things. Use a tool that only reads, or make \
+             an app action for it."
+        )),
+    }
+}
+
 /// `spec`, made by `owner` for `id` (none: a new feed), refused when its
-/// tool isn't one the agent has, changes anything, or its inputs aren't
-/// the owner's feeds in a chain of at most [`MAX_DEPTH`] without a loop.
+/// tool isn't one the agent has, may change anything, or its inputs aren't
+/// the owner's feeds in a chain of at most [`MAX_DEPTH`] that never comes
+/// back to it.
 pub async fn checked(
     store: &dyn LibraryStore,
     tools: &ToolRegistry,
@@ -205,74 +243,62 @@ pub async fn checked(
     spec: &FeedSpec,
 ) -> Result<(), String> {
     let tool = &spec.source.tool;
-    if tool.starts_with("library.") {
-        return Err(
-            "A feed reads from a connector or a skill, not from the Library itself; name the \
-             feed it would read as an input instead."
-                .into(),
-        );
-    }
-    if tools.get(tool).is_none() {
+    if tools.get(tool).is_none() && !tool.starts_with("library.") {
         return Err(format!(
             "This agent has no tool called {tool}, so a feed can't read with it. Connect it first, \
              or choose one of the agent's tools."
         ));
     }
-    if !reads_only(tools, skill, tool, &spec.source.args) {
-        return Err(format!(
-            "A feed only reads, and {tool} may change things. Use a tool that only reads, or make \
-             an app action for it."
-        ));
-    }
+    unreadable(tools, skill, tool, &spec.source.args)?;
     inputs_ok(store, owner, id, &spec.source.inputs).await
 }
 
-async fn inputs_ok(
+fn library_unread(e: &eyre::Report) -> String {
+    format!("The Library couldn't be read: {e:#}")
+}
+
+/// Every earlier save was checked the same way, so a loop could only come
+/// back through `id`: the walk refuses that, and stops at the depth cap.
+pub async fn inputs_ok(
     store: &dyn LibraryStore,
     owner: &str,
     id: Option<Uuid>,
     inputs: &BTreeMap<String, Uuid>,
 ) -> Result<(), String> {
-    let mut seen: BTreeSet<Uuid> = id.into_iter().collect();
     let mut level: Vec<Uuid> = inputs.values().copied().collect();
     for depth in 1.. {
+        level.sort();
+        level.dedup();
         if level.is_empty() {
             return Ok(());
+        }
+        if id.is_some_and(|id| level.contains(&id)) {
+            return Err(
+                "A feed's inputs loop back to it, so none of them could ever refresh.".into(),
+            );
         }
         if depth > MAX_DEPTH {
             return Err(format!(
                 "A feed's inputs chain at most {MAX_DEPTH} feeds deep; this one goes deeper."
             ));
         }
-        let mut next = Vec::new();
-        for input in level {
-            if !seen.insert(input) {
-                return Err(
-                    "A feed's inputs loop back to it, so none of them could ever refresh.".into(),
-                );
-            }
-            let entry = store
-                .entry(input)
-                .await
-                .map_err(|e| format!("The Library couldn't be read: {e:#}"))?
-                .filter(|e| e.owner == owner && e.kind == Kind::Feed)
-                .ok_or_else(|| format!("An input ({input}) isn't one of your feeds."))?;
-            next.extend(input_feeds(store, &entry).await?);
+        let found = store.live(&level).await.map_err(|e| library_unread(&e))?;
+        if let Some(input) = level.iter().find(|input| {
+            !found
+                .iter()
+                .any(|(e, _)| e.id == **input && e.owner == owner && e.kind == Kind::Feed)
+        }) {
+            return Err(format!("An input ({input}) isn't one of your feeds."));
         }
-        level = next;
+        level = found.iter().flat_map(|(_, spec)| inputs_of(spec)).collect();
     }
     Ok(())
 }
 
-async fn input_feeds(store: &dyn LibraryStore, entry: &Entry) -> Result<Vec<Uuid>, String> {
-    let version = store
-        .version(entry.id, entry.live())
-        .await
-        .map_err(|e| format!("The Library couldn't be read: {e:#}"))?;
-    Ok(version
-        .and_then(|v| parse(&v.spec).ok())
+fn inputs_of(spec: &Value) -> Vec<Uuid> {
+    parse(spec)
         .map(|spec| spec.source.inputs.into_values().collect())
-        .unwrap_or_default())
+        .unwrap_or_default()
 }
 
 /// What a run gave: its frame, and the sealed scopes of what it read.
@@ -282,62 +308,57 @@ pub struct Ran {
     pub sealed_scopes: Vec<String>,
 }
 
-/// Runs `spec` once as `owner`, in `service`, with no one there: through
-/// the same gates as a workflow's tool step, its inputs' frames handed to
-/// the tool under `args.inputs`.
+/// Who a feed's calls are recorded as, and what their tools are told they
+/// descend from.
+pub const ACTOR: &str = "library";
+
+/// Runs `spec` once as `owner` through `invoker`, with no one there: the
+/// gauntlet an agent's call faces, nothing on it able to ask, its inputs'
+/// frames handed to the tool under `args.inputs`. Whether its tool only
+/// reads is asked again here, as the tool or its skill may have changed
+/// since the feed was saved.
 pub async fn run(
-    service: &AgentService,
+    invoker: &GovernedInvoker,
+    skill: &Skills,
     owner: &str,
     spec: &FeedSpec,
     inputs: BTreeMap<String, Frame>,
     inputs_sealed: Vec<String>,
 ) -> Result<Ran, String> {
+    let tool = spec.source.tool.as_str();
     let mut args = spec.source.args.clone();
     if !inputs.is_empty() {
         args["inputs"] = serde_json::to_value(&inputs).map_err(|e| e.to_string())?;
     }
+    invoker.resolve_for(tool, Some(owner), ACTOR).await?;
+    unreadable(invoker.tools(), skill, tool, &args)?;
     let call = async {
-        let result = workforce_agent::tools::dispatch::unattended_call(
-            &service.tools,
-            service.agent_id.as_str(),
-            &spec.source.tool,
-            args,
-            service.config.tools.validation.mode,
-            service.computer_gate().as_deref(),
-        )
-        .await;
-        (result, workforce_agent::personal::scopes())
+        let answer = invoker
+            .invoke_fenced_by_caller(ToolCall {
+                owner: Some(owner),
+                actor: ACTOR,
+                tool,
+                input: args,
+            })
+            .await;
+        (answer, workforce_agent::personal::scopes())
     };
-    let (result, scopes) = tokio::time::timeout(
+    let (answer, scopes) = tokio::time::timeout(
         RUN_FOR,
-        workforce_agent::runner::CURRENT_USER_ID.scope(
-            owner.to_string(),
-            workforce_agent::personal::scoped_with(Default::default(), call),
-        ),
+        workforce_agent::personal::scoped_with(Default::default(), call),
     )
     .await
-    .map_err(|_| format!("{} didn't answer within a minute.", spec.source.tool))?;
-    let result = result?;
-    if !result.success {
-        return Err(format!(
-            "{} said: {}",
-            spec.source.tool,
-            result
-                .error
-                .as_deref()
-                .unwrap_or("it failed, without saying why")
-        ));
-    }
-    let size = serde_json::to_vec(&result.output).map_or(0, |b| b.len());
+    .map_err(|_| format!("{tool} didn't answer within a minute."))?;
+    let answer = answer.map_err(|e| format!("{tool} said: {}", e.message()))?;
+    let size = serde_json::to_vec(&answer).map_or(0, |b| b.len());
     if size > MAX_ANSWER {
         return Err(format!(
-            "{} answered with {} MiB, more than a feed takes ({} MiB). Ask it for less.",
-            spec.source.tool,
+            "{tool} answered with {} MiB, more than a feed takes ({} MiB). Ask it for less.",
             size / (1024 * 1024),
             MAX_ANSWER / (1024 * 1024)
         ));
     }
-    let frame = frame::take(&result.output, spec.select.as_ref())?;
+    let frame = frame::take(&answer, spec.select.as_ref())?;
     let sealed_scopes: BTreeSet<String> = scopes.into_iter().chain(inputs_sealed).collect();
     Ok(Ran {
         frame,
@@ -345,26 +366,51 @@ pub async fn run(
     })
 }
 
-/// The frames of `spec`'s inputs, as they are kept now, and their sealed
-/// scopes; refused while any has no data yet.
+/// Why a feed's inputs can't be handed to it now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unready {
+    /// One has no data yet: it will soon.
+    Waiting(String),
+    /// One is gone, or no longer the owner's: it never will.
+    Gone(String),
+}
+
+impl Unready {
+    pub fn said(self) -> String {
+        match self {
+            Self::Waiting(said) | Self::Gone(said) => said,
+        }
+    }
+}
+
+/// The frames of `owner`'s feed `spec`'s inputs, as they are kept now, and
+/// their sealed scopes.
 pub async fn input_frames(
     store: &dyn LibraryStore,
+    owner: &str,
     spec: &FeedSpec,
-) -> Result<(BTreeMap<String, Frame>, Vec<String>), String> {
+) -> Result<(BTreeMap<String, Frame>, Vec<String>), Unready> {
     let ids: Vec<Uuid> = spec.source.inputs.values().copied().collect();
     if ids.is_empty() {
         return Ok((BTreeMap::new(), Vec::new()));
     }
-    let kept = store
-        .snapshots(&ids)
-        .await
-        .map_err(|e| format!("The Library couldn't be read: {e:#}"))?;
+    let unread = |e: eyre::Report| Unready::Waiting(library_unread(&e));
+    let found = store.live(&ids).await.map_err(unread)?;
+    let kept = store.snapshots(&ids).await.map_err(unread)?;
     let mut sealed = BTreeSet::new();
     let frames = spec
         .source
         .inputs
         .iter()
         .map(|(name, id)| {
+            if !found
+                .iter()
+                .any(|(e, _)| e.id == *id && e.owner == owner && e.kind == Kind::Feed)
+            {
+                return Err(Unready::Gone(format!(
+                    "Its input '{name}' was removed from the Library; give it another input."
+                )));
+            }
             let snapshot = kept.iter().find(|s| s.feed == *id);
             sealed.extend(
                 snapshot
@@ -374,28 +420,33 @@ pub async fn input_frames(
             snapshot
                 .and_then(|s| s.frame.clone())
                 .map(|frame| (name.clone(), frame))
-                .ok_or_else(|| format!("Its input '{name}' has no data yet; it's waiting for it."))
+                .ok_or_else(|| {
+                    Unready::Waiting(format!(
+                        "Its input '{name}' has no data yet; it's waiting for it."
+                    ))
+                })
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     Ok((frames, sealed.into_iter().collect()))
 }
 
 /// Every feed `roots` read through, themselves included.
-pub async fn with_inputs(store: &dyn LibraryStore, roots: &[Uuid]) -> Vec<Uuid> {
+pub async fn with_inputs(store: &dyn LibraryStore, roots: &[Uuid]) -> Result<Vec<Uuid>, String> {
     let mut all: Vec<Uuid> = roots.to_vec();
     let mut level: Vec<Uuid> = roots.to_vec();
     for _ in 0..MAX_DEPTH {
-        let mut next = Vec::new();
-        for id in level {
-            if let Ok(Some(entry)) = store.entry(id).await {
-                next.extend(input_feeds(store, &entry).await.unwrap_or_default());
-            }
-        }
-        next.retain(|id| !all.contains(id));
+        let mut next: Vec<Uuid> = store
+            .live(&level)
+            .await
+            .map_err(|e| library_unread(&e))?
+            .iter()
+            .flat_map(|(_, spec)| inputs_of(spec))
+            .filter(|id| !all.contains(id))
+            .collect();
         next.sort();
         next.dedup();
         all.extend(&next);
         level = next;
     }
-    all
+    Ok(all)
 }

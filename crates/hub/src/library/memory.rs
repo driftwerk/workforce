@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::Result;
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::frame::fingerprint;
@@ -55,11 +56,14 @@ impl Kept {
             },
             lease_until: None,
         });
-        if row.snapshot.version != entry.live() || row.snapshot.fetched_at.is_none() {
+        let moved = row.snapshot.version != entry.live();
+        if moved || row.snapshot.fetched_at.is_none() {
             row.snapshot.version = entry.live();
             row.snapshot.next_at = at;
             row.snapshot.failures = 0;
-            row.lease_until = None;
+            if moved {
+                row.lease_until = None;
+            }
         }
     }
 
@@ -143,11 +147,25 @@ impl LibraryStore for MemoryLibrary {
         Ok(self.kept().entries.iter().find(|e| e.id == id).cloned())
     }
 
+    async fn live(&self, ids: &[Uuid]) -> Result<Vec<(Entry, Value)>> {
+        let kept = self.kept();
+        Ok(kept
+            .entries
+            .iter()
+            .filter(|e| ids.contains(&e.id))
+            .filter_map(|e| {
+                kept.versions
+                    .get(&(e.id, e.live()))
+                    .map(|v| (e.clone(), v.spec.clone()))
+            })
+            .collect())
+    }
+
     async fn version(&self, id: Uuid, version: i32) -> Result<Option<Version>> {
         Ok(self.kept().versions.get(&(id, version)).cloned())
     }
 
-    async fn list(&self, reader: &str, filter: &Filter) -> Result<Vec<Entry>> {
+    async fn list(&self, reader: &str, filter: &Filter, limit: usize) -> Result<Vec<Entry>> {
         let kept = self.kept();
         let mut found: Vec<Entry> = kept
             .entries
@@ -161,6 +179,7 @@ impl LibraryStore for MemoryLibrary {
             .cloned()
             .collect();
         found.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+        found.truncate(limit);
         Ok(found)
     }
 
@@ -307,10 +326,10 @@ impl LibraryStore for MemoryLibrary {
                 snapshot.next_at = *next_at;
                 changed
             }
-            Settled::Failed { error, next_at } => {
+            Settled::Failed { error, next_at } | Settled::Waiting { error, next_at } => {
                 let changed = snapshot.error.as_deref() != Some(error.as_str());
                 snapshot.error = Some(error.clone());
-                snapshot.failures += 1;
+                snapshot.failures += i32::from(matches!(settled, Settled::Failed { .. }));
                 snapshot.next_at = *next_at;
                 changed
             }

@@ -15,15 +15,15 @@ use workforce_agent::tools::{Reach, Tool, ToolResult};
 
 use super::feed::{self, FeedSpec, Skills};
 use super::refresh::{gone, Runner};
-use super::{ops, Draft, Filter, Kind, LibraryStore, Status};
+use super::{ops, Draft, Filter, Kind, LibraryStore, Refused, Status};
 
-pub const NAMES: [&str; 6] = [
-    "library.list",
-    "library.get",
-    "library.define_feed",
-    "library.preview_feed",
-    "library.publish",
-    "library.delete",
+const OPS: [(&str, Op); 6] = [
+    ("library.list", Op::List),
+    ("library.get", Op::Get),
+    ("library.define_feed", Op::DefineFeed),
+    ("library.preview_feed", Op::PreviewFeed),
+    ("library.publish", Op::Publish),
+    ("library.delete", Op::Delete),
 ];
 
 const PREVIEW_ROWS: usize = 20;
@@ -42,17 +42,6 @@ enum Op {
 }
 
 impl Op {
-    fn of(name: &str) -> Self {
-        match name {
-            "library.list" => Self::List,
-            "library.get" => Self::Get,
-            "library.define_feed" => Self::DefineFeed,
-            "library.preview_feed" => Self::PreviewFeed,
-            "library.publish" => Self::Publish,
-            _ => Self::Delete,
-        }
-    }
-
     const fn reads(self) -> bool {
         matches!(self, Self::List | Self::Get | Self::PreviewFeed)
     }
@@ -85,11 +74,10 @@ pub struct LibraryTool {
 
 impl LibraryTool {
     pub fn all(agent: &str, parts: Option<Parts>) -> Vec<Self> {
-        NAMES
-            .into_iter()
-            .map(|name| Self {
+        OPS.into_iter()
+            .map(|(name, op)| Self {
                 name,
-                op: Op::of(name),
+                op,
                 agent: agent.to_string(),
                 parts: parts.clone(),
             })
@@ -221,30 +209,48 @@ struct PublishInput {
 struct DefineInput {
     id: Option<Uuid>,
     name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    shared: bool,
+    description: Option<String>,
+    shared: Option<bool>,
     #[serde(default)]
     note: String,
 }
 
 fn the_spec(input: &Value) -> Value {
-    json!({
-        "source": input.get("source").cloned().unwrap_or(Value::Null),
-        "select": input.get("select").cloned(),
-        "refresh": input.get("refresh").cloned(),
-    })
-    .as_object()
-    .map(|o| {
-        Value::Object(
-            o.iter()
-                .filter(|(_, v)| !v.is_null())
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-        )
-    })
-    .unwrap_or_default()
+    Value::Object(
+        ["source", "select", "refresh"]
+            .into_iter()
+            .filter_map(|key| {
+                input
+                    .get(key)
+                    .filter(|v| !v.is_null())
+                    .map(|v| (key.to_string(), v.clone()))
+            })
+            .collect(),
+    )
+}
+
+/// Whether a feed `spec` (saved as `id`) reads the person's own data: its
+/// tool is one of their private connectors', or it or anything it reads
+/// through was sealed when last fetched.
+async fn reads_the_persons_own(
+    store: &dyn LibraryStore,
+    id: Option<Uuid>,
+    spec: &FeedSpec,
+) -> Result<bool, String> {
+    if workforce_common::connector_binding::is_personal(&spec.source.tool) {
+        return Ok(true);
+    }
+    let roots: Vec<Uuid> = id
+        .into_iter()
+        .chain(spec.source.inputs.values().copied())
+        .collect();
+    let read = feed::with_inputs(store, &roots).await?;
+    Ok(store
+        .snapshots(&read)
+        .await
+        .map_err(|e| format!("The Library couldn't be read: {e:#}"))?
+        .iter()
+        .any(|s| !s.sealed_scopes.is_empty()))
 }
 
 fn input<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, String> {
@@ -267,7 +273,7 @@ impl LibraryTool {
             }
             Op::Get => {
                 let ask: IdInput = input(given)?;
-                ops::view(store, person, ask.id).await
+                Ok(ops::view(store, person, ask.id).await?)
             }
             Op::DefineFeed => self.define(person, parts, given).await,
             Op::PreviewFeed => self.preview(person, parts, given).await,
@@ -310,40 +316,47 @@ impl LibraryTool {
 
     async fn define(&self, person: &str, parts: &Parts, given: &Value) -> Result<Value, String> {
         let ask: DefineInput = input(given)?;
-        ops::named(&ask.name, &ask.description)?;
-        let spec = self.feed_checked(person, parts, ask.id, given).await?;
-        if ask.shared {
-            let sealed = match ask.id {
-                Some(id) => parts
-                    .store
-                    .snapshots(&[id])
+        let store = parts.store.as_ref();
+        let was = match ask.id {
+            Some(id) => Some(
+                store
+                    .entry(id)
                     .await
                     .map_err(|e| format!("The Library couldn't be read: {e:#}"))?
-                    .iter()
-                    .any(|s| !s.sealed_scopes.is_empty()),
-                None => false,
-            };
-            if sealed {
-                return Err(
-                    "This feed reads the person's own data (their bank or mail), so it \
-                            stays theirs alone and can't be shared."
-                        .into(),
-                );
-            }
+                    .filter(|e| e.owner == person && e.kind == Kind::Feed)
+                    .ok_or_else(|| Refused::Missing.said(Kind::Feed))?,
+            ),
+            None => None,
+        };
+        let description = ask
+            .description
+            .or_else(|| was.as_ref().map(|e| e.description.clone()))
+            .unwrap_or_default();
+        let shared = ask
+            .shared
+            .or_else(|| was.as_ref().map(|e| e.shared))
+            .unwrap_or_default();
+        ops::named(&ask.name, &description)?;
+        let spec = self.feed_checked(person, parts, ask.id, given).await?;
+        if shared && reads_the_persons_own(store, ask.id, &spec).await? {
+            return Err(
+                "This feed reads the person's own data (their bank or mail), so it stays theirs \
+                 alone and can't be shared."
+                    .into(),
+            );
         }
         let draft = Draft {
             id: ask.id,
             owner: person.to_string(),
             kind: Kind::Feed,
             name: ask.name.trim().to_string(),
-            description: ask.description,
-            shared: ask.shared,
+            description,
+            shared,
             agent: self.agent.clone(),
             spec: serde_json::to_value(&spec).map_err(|e| e.to_string())?,
             note: ask.note,
         };
-        let entry = parts
-            .store
+        let entry = store
             .save(&draft, Utc::now())
             .await
             .map_err(|e| format!("The Library couldn't keep it: {e:#}"))?
@@ -365,7 +378,9 @@ impl LibraryTool {
     async fn preview(&self, person: &str, parts: &Parts, given: &Value) -> Result<Value, String> {
         let spec = self.feed_checked(person, parts, None, given).await?;
         let (inputs, sealed): (BTreeMap<_, _>, _) =
-            feed::input_frames(parts.store.as_ref(), &spec).await?;
+            feed::input_frames(parts.store.as_ref(), person, &spec)
+                .await
+                .map_err(feed::Unready::said)?;
         let ran = parts
             .runner
             .run(&self.agent, person, &spec, inputs, sealed)

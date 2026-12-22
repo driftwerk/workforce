@@ -78,13 +78,19 @@ fn snapshot(row: &tokio_postgres::Row) -> Result<Snapshot> {
     })
 }
 
-/// One saver at a time per owner, on every replica.
-async fn saver(tx: &tokio_postgres::Transaction<'_>, owner: &str) -> Result<()> {
-    tx.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended('library:' || $1, 0))",
-        &[&owner],
-    )
-    .await?;
+/// One saver at a time per owner, on every replica: `owners` are locked in
+/// one order, so two who each wait for the other never deadlock.
+async fn saver(tx: &tokio_postgres::Transaction<'_>, owners: &[&str]) -> Result<()> {
+    let mut owners = owners.to_vec();
+    owners.sort_unstable();
+    owners.dedup();
+    for owner in owners {
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('library:' || $1, 0))",
+            &[&owner],
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -118,7 +124,9 @@ async fn due_again(
     tx.execute(
         "INSERT INTO feed_snapshots (feed, version, next_at) VALUES ($1, $2, $3) \
          ON CONFLICT (feed) DO UPDATE SET version = EXCLUDED.version, next_at = EXCLUDED.next_at, \
-           failures = 0, lease_until = NULL \
+           failures = 0, \
+           lease_until = CASE WHEN feed_snapshots.version <> EXCLUDED.version THEN NULL \
+                              ELSE feed_snapshots.lease_until END \
          WHERE feed_snapshots.version <> EXCLUDED.version OR feed_snapshots.fetched_at IS NULL",
         &[&entry.id, &entry.live(), &at],
     )
@@ -157,7 +165,7 @@ impl LibraryStore for PostgresLibrary {
     async fn save(&self, draft: &Draft, at: DateTime<Utc>) -> Result<Result<Entry, Refused>> {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
-        saver(&tx, &draft.owner).await?;
+        saver(&tx, &[draft.owner.as_str()]).await?;
         if taken(&tx, &draft.owner, draft.kind, &draft.name, draft.id).await? {
             return Ok(Err(Refused::NameTaken(draft.name.clone())));
         }
@@ -242,6 +250,24 @@ impl LibraryStore for PostgresLibrary {
             .transpose()
     }
 
+    async fn live(&self, ids: &[Uuid]) -> Result<Vec<(Entry, serde_json::Value)>> {
+        self.pool
+            .get()
+            .await?
+            .query(
+                &format!(
+                    "SELECT {ENTRY}, v.spec FROM entries e \
+                     JOIN versions v ON v.entry = e.id AND v.version = COALESCE(e.published, e.head) \
+                     WHERE e.id = ANY($1) AND e.deleted_at IS NULL"
+                ),
+                &[&ids],
+            )
+            .await?
+            .iter()
+            .map(|row| Ok((entry(row)?, row.get("spec"))))
+            .collect()
+    }
+
     async fn version(&self, id: Uuid, version: i32) -> Result<Option<Version>> {
         Ok(self
             .pool
@@ -264,7 +290,8 @@ impl LibraryStore for PostgresLibrary {
             }))
     }
 
-    async fn list(&self, reader: &str, filter: &Filter) -> Result<Vec<Entry>> {
+    async fn list(&self, reader: &str, filter: &Filter, limit: usize) -> Result<Vec<Entry>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let kind = filter.kind.map(Kind::as_str);
         let published = filter.status.map(|s| s == Status::Published);
         let search = filter.search.as_deref().map(|q| {
@@ -287,9 +314,9 @@ impl LibraryStore for PostgresLibrary {
                        AND ($3::bool IS NULL OR (e.published IS NOT NULL) = $3) \
                        AND ($4::text IS NULL OR e.name ILIKE $4 OR e.description ILIKE $4 \
                             OR v.spec::text ILIKE $4) \
-                     ORDER BY e.updated_at DESC, e.id"
+                     ORDER BY e.updated_at DESC, e.id LIMIT $5"
                 ),
-                &[&reader, &kind, &published, &search],
+                &[&reader, &kind, &published, &search, &limit],
             )
             .await?
             .iter()
@@ -306,7 +333,7 @@ impl LibraryStore for PostgresLibrary {
     ) -> Result<Option<Entry>> {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
-        saver(&tx, owner).await?;
+        saver(&tx, &[owner]).await?;
         let Some(row) = tx
             .query_opt(
                 &format!(
@@ -460,15 +487,16 @@ impl LibraryStore for PostgresLibrary {
                 )
                 .await?
             }
-            Settled::Failed { error, next_at } => {
+            Settled::Failed { error, next_at } | Settled::Waiting { error, next_at } => {
+                let failed = i32::from(matches!(settled, Settled::Failed { .. }));
                 conn.query_opt(
                     "WITH was AS (SELECT error FROM feed_snapshots \
                                   WHERE feed = $1 AND version = $2 FOR UPDATE) \
-                     UPDATE feed_snapshots s SET error = $3, failures = s.failures + 1, \
+                     UPDATE feed_snapshots s SET error = $3, failures = s.failures + $5, \
                        next_at = $4, lease_until = NULL \
                      FROM was WHERE s.feed = $1 AND s.version = $2 \
                      RETURNING (was.error IS DISTINCT FROM $3) AS changed",
-                    &[&feed, &version, error, next_at],
+                    &[&feed, &version, error, next_at, &failed],
                 )
                 .await?
             }
@@ -524,7 +552,7 @@ impl LibraryStore for PostgresLibrary {
     async fn reassign(&self, from: &str, into: &str) -> Result<()> {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
-        saver(&tx, into).await?;
+        saver(&tx, &[from, into]).await?;
         let moving = tx
             .query(
                 "SELECT id, kind, name FROM entries WHERE owner = $1 AND deleted_at IS NULL ORDER BY created_at",

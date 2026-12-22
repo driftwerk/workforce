@@ -739,10 +739,30 @@ async fn dispatch_tool_step(
     validation: workforce_agent::tools::arguments::ArgumentValidation,
     computer: Option<&dyn workforce_agent::tools::computer::ComputerGate>,
 ) -> Result<String, String> {
-    let result = workforce_agent::tools::dispatch::unattended_call(
-        tools, agent_id, tool_name, input, validation, computer,
-    )
-    .await?;
+    if let Some(refusal) = workforce_agent::tools::dispatch::unattended_refusal(tools, tool_name) {
+        return Err(refusal);
+    }
+    let Some(tool) = tools.get(tool_name) else {
+        return Err(format!("tool '{tool_name}' is not registered"));
+    };
+    if let Some(workforce_agent::tools::dispatch::GateOutcome::Blocked { reason, .. }) =
+        workforce_agent::tools::dispatch::argument_gate(
+            validation, agent_id, tools, tool_name, &input,
+        )
+    {
+        return Err(format!("'{tool_name}' did not run: {reason}"));
+    }
+    // A workflow step asks nobody: what the computer gate would ask about is
+    // refused here.
+    if let Some(refusal) =
+        workforce_agent::tools::computer::unattended_refusal(computer, tools, tool_name, &input)
+    {
+        return Err(refusal);
+    }
+    let result = workforce_agent::runner::CURRENT_AGENT_ID
+        .scope(agent_id.to_string(), tool.execute(input))
+        .await
+        .map_err(|e| e.to_string())?;
     if !result.success {
         return Err(result
             .error

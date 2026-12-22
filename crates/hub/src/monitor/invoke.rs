@@ -156,6 +156,8 @@ pub struct GovernedInvoker {
     refusals: SkillLoads,
     /// The hub's config: which of a skill's tools it registers.
     config: Arc<WorkforceConfig>,
+    /// What the tools it calls are told they descend from.
+    origin: &'static str,
 }
 
 impl GovernedInvoker {
@@ -175,7 +177,28 @@ impl GovernedInvoker {
             loads: Arc::default(),
             refusals: SkillLoads::default(),
             config: Arc::default(),
+            origin: MONITOR_ORIGIN,
         }
+    }
+
+    /// This invoker, the tools it calls told they descend from `origin`.
+    pub fn from_origin(self, origin: &'static str) -> Self {
+        Self { origin, ..self }
+    }
+
+    /// [`ToolInvoke::invoke`] for a caller that keeps its own list of the
+    /// tools it never calls in place of a monitor's: every other part of
+    /// the gauntlet, as `call.owner`.
+    pub async fn invoke_fenced_by_caller(&self, call: ToolCall<'_>) -> Result<Value, InvokeError> {
+        self.resolve_for(call.tool, call.owner, call.actor)
+            .await
+            .map_err(InvokeError::Unavailable)?;
+        let principal = TurnPrincipal {
+            run_as: call.owner.map(str::to_string),
+            bill_to: None,
+        };
+        crate::user_config::as_principal(&principal, self.run(call.actor, call.tool, call.input))
+            .await
     }
 
     /// How long what a load came to, or a refusal, is answered from memory.
@@ -220,9 +243,14 @@ impl GovernedInvoker {
         Self { loads, ..self }
     }
 
+    /// The registry it calls into.
+    pub fn tools(&self) -> &ToolRegistry {
+        &self.tools
+    }
+
     /// The agent's `tool`, loading the skill that names it as `owner` when
     /// the agent has not loaded it; why not, with the fix.
-    async fn resolve_for(
+    pub(crate) async fn resolve_for(
         &self,
         tool: &str,
         owner: Option<&str>,
@@ -399,7 +427,7 @@ impl GovernedInvoker {
             .scope(
                 gates.agent_id.as_str().to_string(),
                 CURRENT_AUTOMATED_ORIGIN.scope(
-                    MONITOR_ORIGIN.to_string(),
+                    self.origin.to_string(),
                     execute_gated(&self.tools, &(self.access)(), tool, &input, exec_input),
                 ),
             )
@@ -450,15 +478,7 @@ impl ToolInvoke for GovernedInvoker {
             );
             return Err(InvokeError::Denied(reason));
         }
-        self.resolve_for(call.tool, call.owner, call.actor)
-            .await
-            .map_err(InvokeError::Unavailable)?;
-        let principal = TurnPrincipal {
-            run_as: call.owner.map(str::to_string),
-            bill_to: None,
-        };
-        crate::user_config::as_principal(&principal, self.run(call.actor, call.tool, call.input))
-            .await
+        self.invoke_fenced_by_caller(call).await
     }
 }
 

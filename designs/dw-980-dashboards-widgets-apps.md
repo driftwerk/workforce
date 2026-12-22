@@ -33,7 +33,7 @@ The Floor stays until Dashboards can replace all of it. The last phase turns its
   - the `take_due … FOR UPDATE SKIP LOCKED` lease;
   - the `DeskSignal` push;
   - the `desk_themes` tool family;
-  - the workflow runtime's `dispatch_tool_step` gates;
+  - the monitors' `GovernedInvoker` gauntlet;
   - `@workforce/rich`'s validators and renderers;
   - Desk's `grids/engine.ts`.
 - **Comments.** Write only the ones that are strictly needed.
@@ -76,13 +76,17 @@ A feed has:
 
 - `tool` is any tool in the agent's registry that only reads. Connector reads and wasm skill tools are both tools, so they need no separate source kinds.
 - `inputs`, when given, names other feeds of the same owner on the same hub. Their current frames are passed to the tool as `args.inputs.<name>`. This covers "FreeAgent → skill: cashflow" and combinations such as Slack data shaped by code.
-  - A cycle is refused, and so is a chain deeper than 3.
-  - An input feed refreshes first if it's stale.
+  - A cycle is refused, and so is a chain deeper than 3. Two inputs may share an input of their own.
+  - Saving checks the chain, and so does publishing a version, since the version that runs may read other feeds than the one it replaces.
+  - Reading a feed watches its inputs too, so they refresh on their own schedule. A refresh hands on the inputs' frames as they are kept at that moment.
 
-**Reads only.** A feed refreshes unattended and often, so its tool must never change anything. The define step refuses a feed whose tool isn't a known read. One predicate, `library::feed::reads_only(tools, name, args)`, decides this, and it holds when any of these is true:
-- `Tool::reach(args)` is `Some(Reach::Reads)`;
-- the name is one of an adapter's `READ_TOOLS` (`read_only_adapter_tools()` plus the bank, GitHub, email and Notion read lists, gathered in one new `workforce_skills::adapters::feed_read_tools()`);
-- it is a wasm skill tool whose manifest has no `allowed_hosts`, and whose every `permissions[].tool` is itself a read by this same predicate.
+**Reads only.** A feed refreshes unattended and often, so its tool must never change anything. The define step refuses a feed whose tool isn't a known read, and every run asks again, because a skill can be updated or a tool re-registered after the feed was saved. One predicate, `library::feed::reads_only(tools, skills, name, args)`, decides this, and it holds when any of these is true:
+- `Tool::reach(args)` is `Some(Reach::Reads)` for this call's own arguments;
+- the tool **always reads**, whatever it's asked:
+  - the name is one of an adapter's `READ_TOOLS` (`read_only_adapter_tools()` plus the bank, GitHub, email and Notion read lists, gathered in one new `workforce_skills::adapters::feed_read_tools()`); or
+  - it is a wasm skill tool whose manifest has no `allowed_hosts`, asks for no capability but `http` (which reaches nowhere without hosts), `config` and `tools`, and whose every `permissions[].tool` always reads by this same rule. `store`, `memory`, `vault`, `nats` and `artifacts` can all keep something, so a skill with any of them is refused.
+
+A skill's permitted tools are never judged by `reach`: the skill calls them with arguments of its own, and a tool that reads for one call can write for another (`view_attachment` with `save_to`). The Library's own tools, and the families no skill may be granted (`vault.`, `system.`, `exec.` and the rest of `DENIED_TOOL_PREFIXES`), are refused outright.
 
 The refusal names the tool and says why: "A feed only reads, and datadog.monitors_mute changes things. Use a read such as datadog.monitors_list, or make an app action for it."
 
@@ -107,7 +111,9 @@ The refusal names the tool and says why: "A feed only reads, and datadog.monitor
 | `on_open` | Refreshed when someone opens it and it's older than `max_age_secs`. | Default 5 min, minimum 60 s. |
 
 - A feed nobody watches or has placed never refreshes by itself.
-- A feed whose input has no data yet looks again in 15 s, saying "Its input 'x' has no data yet; it's waiting for it."
+- A feed whose input has no data yet looks again in 15 s, saying "Its input 'x' has no data yet; it's waiting for it." Waiting isn't a failure, so it doesn't lengthen a later backoff.
+- A feed whose input was removed fails, saying "Its input 'x' was removed from the Library; give it another input.", and backs off.
+- A suspended owner's feed waits, looking again every 5 minutes, and runs nothing until they're back. Waiting isn't a failure, so it resumes at once.
 - A failure backs off: the next try is at `min(every × 2^failures, 1 h)`. The last good frame stays, with the error beside it in plain words, such as "Datadog said the API key is wrong (at 14:02). Showing what it had at 13:47."
 
 **Personal data.**
@@ -117,7 +123,8 @@ The refusal names the tool and says why: "A feed only reads, and datadog.monitor
   - can't be shared (`shared: true`);
   - hands its sealed scopes on to any feed that takes it as an input;
   - is never served to a caller other than its owner.
-- The bank-detail redaction paths (DW-974) apply to the tool's output before the frame is taken, because the runner goes through the same tool execution.
+- The run goes through `execute_gated`, which marks the run with the scopes of what it read (`personal::calling` and `personal::answered`). A refresh of a bank tool is sealed by that call itself.
+- Once the bank-detail redaction paths (DW-974) land, they apply to the tool's output before the frame is taken, because the runner goes through the same tool execution.
 
 ### Snapshot cache, across replicas
 
@@ -278,7 +285,8 @@ The Library lists widgets, apps and feeds, filtered by kind, by status (All, Pub
 
 - Every call is the turn's person's (`desk_jobs::current_person()`), and only their items are visible.
 - `effect()` is `Effect::None` and `reach()` is `Reads` for list, get and preview, tested as `desk_themes` does. They only touch the Library, so nothing asks.
-- `library.define_feed` with `shared: true` is refused for a feed that carries sealed scopes, and a sealed feed's data is never served to anyone but its owner even if it was shared before it read sealed data.
+- `library.define_feed` with `shared: true` is refused when the tool is a private connector's (`bank`), or when the feed, or anything it reads through, carries sealed scopes. A sealed feed's data is never served to anyone but its owner, even if it was shared before it read sealed data.
+- A new version keeps the description and sharing the feed had, unless the call changes them.
 
 ### REST, for Desk
 
@@ -321,7 +329,12 @@ CREATE TABLE feed_watches (feed uuid NOT NULL REFERENCES entries ON DELETE CASCA
 - **Phase 3:** `V002__dashboards.sql` adds `dashboards(id, owner, name, layout jsonb, theme, revision, …)` and `placements(dashboard, area, hub, item, follow)`. The refresh loop's "or placed" clause then joins placements made on this hub.
 - **Phase 4:** `V003__actions.sql` adds `action_log(id, owner, app, version, action, call jsonb, undo jsonb, done_at, undone_at)`.
 
-**Identity merge and delete.** A new `Library` category in the identity lifecycle (merge: move, renaming a clashing name to "Name (2)"; delete: erase; suspend: unaffected, since a suspended person's Desk can't watch and their feeds stop within 2 minutes) calls `reassign(from, into)` and `forget(owner)`. `schema_guard` claims both personal columns.
+**Identity merge and delete.** A new `Library` category in the identity lifecycle calls `reassign(from, into)` and `forget(owner)`:
+- merge moves the items, renaming a clashing name to "Name (2)", with both people's save locks held;
+- delete erases them;
+- suspend changes no rows. The runner asks `AgentService::suspended(owner)` before every refresh, so a suspended person's feeds stop at the next pass, even ones others still watch.
+
+`schema_guard` claims both personal columns.
 
 **Pruning.** Watches older than a day, and action log rows older than a day, are pruned hourly on every replica. Pruning deletes by age, so running it twice is harmless.
 
@@ -343,15 +356,14 @@ crates/hub/src/library/
 
 Phase 2 adds `widget.rs`, phase 3 `dashboard.rs`, and phase 4 `app.rs` and `act.rs`.
 
-**The runner.** `feed::run(spec, owner, services) -> Result<Run, String>` finds the agent's `ToolRegistry`, which the hub's compose wiring provides through an installed resolver. It then runs:
-1. `unattended_refusal`;
-2. `argument_gate`;
-3. the computer `unattended_refusal`;
-4. `tool.execute` under `CURRENT_USER_ID = owner` and `CURRENT_AGENT_ID = agent`, inside `personal::scoped_with`.
+**The runner.** A feed reads with a connector's tool directly, with no agent turn, as the person. So it faces the whole gauntlet an agent's call faces, the one monitors already use: `monitor::GovernedInvoker`. `feed::run(invoker, skills, owner, spec, inputs, sealed) -> Result<Ran, String>` does this:
+1. It merges the inputs' frames into `args.inputs`.
+2. It finds the tool on the agent, loading its skill as the owner if the agent hasn't yet, as after a restart.
+3. It asks `reads_only` again, and refuses the Library's own tools and the never-grantable families.
+4. Inside `personal::scoped_with` and a one-minute timeout, it calls `GovernedInvoker::invoke_fenced_by_caller` as the owner. That covers `unattended_refusal`, the policy engine, the capability and cascade gates scored against the owner, argument validation, the computer gate's unattended decision, the tool access snapshot, and `execute_gated` with the tool's deadline. The caller fences off its own families in step 3, so the person's own bank tools stay readable, where monitors refuse them.
+5. It applies `select`, and returns the frame and the run's scopes.
 
-This is the same sequence as `dispatch_tool_step`, so that sequence moves into one shared function, `workforce_agent::tools::dispatch::unattended_call`, which both use. The runner then applies `select`, and returns the frame and the run's scopes. The refresh loop and the preview tool reach it through one `Runner` trait (`HubRunner` over the hub's `AgentRegistry`), which tests replace with a direct one.
-
-Input feeds are read (and refreshed if stale) first. Their frames are merged into `args.inputs`.
+The refresh loop and the preview tool reach it through one `Runner` trait, `HubRunner` over the hub's `AgentRegistry`. Tests run the same `feed::run` over a test registry and a `GovernedInvoker` of their own.
 
 ## Desk (workforce-desk)
 
@@ -417,6 +429,7 @@ Input feeds are read (and refreshed if stale) first. Their frames are merged int
   - the read route watches, returns only the frames that changed, and refuses another person's feed;
   - publish and delete.
 - **Signals:** a changed fingerprint signals each watcher, and an unchanged one signals no one. An old-build relay drops `library` cleanly.
+- **Gauntlet:** a refresh asks again whether its tool only reads, is refused what its owner may not call, waits without failing for a suspended owner, and is sealed by a bank read itself.
 
 **Phase 2:** the widget validator's goldens, run in both Rust and TypeScript; the renderers for each view, theme tokens included; the Library UI (filters, search, details, publish).
 

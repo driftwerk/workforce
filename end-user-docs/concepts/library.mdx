@@ -36,8 +36,14 @@ keeps its last good data, shows why it failed, and waits longer before each
 new try, up to an hour.
 
 A feed's tool never changes anything. The hub refuses a feed whose tool isn't
-a known read. A wasm skill's tool counts as a read only when the skill
-reaches no outside host and calls only reads.
+a known read, and asks again before every fetch. A wasm skill's tool counts
+as a read only when the skill reaches no outside host, keeps nothing (no
+store, memory, vault, messages or files), and calls only tools that always
+read.
+
+A feed runs as the person it's for, through the same checks as their agent's
+own calls: what they may not call, it can't read with. While they're
+suspended, their feeds aren't fetched.
 
 A feed that reads the person's own data, such as their bank or mail, stays
 theirs alone. It's never shared, and nobody else is shown its data.

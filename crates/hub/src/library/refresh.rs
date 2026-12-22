@@ -14,20 +14,26 @@ use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 use workforce_agent::tools::registry::ToolRegistry;
 
-use super::feed::{self, FeedSpec, Ran, Refresh};
+use super::feed::{self, FeedSpec, Ran, Refresh, Unready};
 use super::{changed, Due, Frame, LibraryStore, Settled};
 use crate::agent_registry::AgentRegistry;
+use crate::monitor::GovernedInvoker;
 
 const PASS: Duration = Duration::from_secs(5);
 const LEASE: TimeDelta = TimeDelta::minutes(2);
 const BATCH: usize = 8;
 /// How soon a feed waiting for its inputs' first data looks again.
 const INPUT_WAIT: TimeDelta = TimeDelta::seconds(15);
+/// How soon a suspended owner's feed looks again whether they're back.
+const HELD_WAIT: TimeDelta = TimeDelta::minutes(5);
 
 /// What runs a feed's tool in its agent: the hub's agents, or a test's.
 #[async_trait]
 pub trait Runner: Send + Sync {
     fn tools(&self, agent: &str) -> Option<Arc<ToolRegistry>>;
+    /// Why nothing may run as `owner` in `agent` for now, if so: they're
+    /// suspended.
+    fn held(&self, agent: &str, owner: &str) -> Option<String>;
     async fn run(
         &self,
         agent: &str,
@@ -47,6 +53,15 @@ impl Runner for HubRunner {
         self.0.get(agent).map(|service| Arc::clone(&service.tools))
     }
 
+    fn held(&self, agent: &str, owner: &str) -> Option<String> {
+        self.0
+            .get(agent)
+            .and_then(|service| service.suspended(owner))
+            .map(|_| {
+                "Its owner is suspended, so it isn't refreshed until they're back.".to_string()
+            })
+    }
+
     async fn run(
         &self,
         agent: &str,
@@ -56,7 +71,16 @@ impl Runner for HubRunner {
         inputs_sealed: Vec<String>,
     ) -> Result<Ran, String> {
         let service = self.0.get(agent).ok_or_else(|| gone(agent))?;
-        feed::run(&service, owner, spec, inputs, inputs_sealed).await
+        let invoker = GovernedInvoker::for_service(service).from_origin(feed::ACTOR);
+        feed::run(
+            &invoker,
+            &feed::installed_skill,
+            owner,
+            spec,
+            inputs,
+            inputs_sealed,
+        )
+        .await
     }
 }
 
@@ -100,8 +124,11 @@ pub async fn pass(store: &dyn LibraryStore, runner: &dyn Runner) -> Result<usize
         futures::stream::iter(taken)
             .for_each_concurrent(BATCH, |due| async move {
                 let id = due.entry.id;
-                if let Err(e) = refresh(store, runner, due).await {
-                    tracing::warn!(target: "library", error = %format!("{e:#}"), feed = %id, "a feed couldn't be refreshed");
+                match refresh(store, runner, due).await {
+                    Ok(told) => changed(&told).await,
+                    Err(e) => {
+                        tracing::warn!(target: "library", error = %format!("{e:#}"), feed = %id, "a feed couldn't be refreshed");
+                    }
                 }
             })
             .await;
@@ -112,40 +139,54 @@ pub async fn pass(store: &dyn LibraryStore, runner: &dyn Runner) -> Result<usize
     }
 }
 
-async fn refresh(store: &dyn LibraryStore, runner: &dyn Runner, due: Due) -> Result<()> {
+/// Refreshes `due` and keeps how it ended; who to tell its data changed.
+pub(super) async fn refresh(
+    store: &dyn LibraryStore,
+    runner: &dyn Runner,
+    due: Due,
+) -> Result<Vec<String>> {
     let at = Utc::now();
+    let (agent, owner) = (due.entry.agent.as_str(), due.entry.owner.as_str());
     let settled = match feed::parse(&due.spec) {
         Err(error) => Settled::Failed {
             error,
             next_at: Refresh::default().retry_at(due.failures, at),
         },
-        Ok(spec) => match feed::input_frames(store, &spec).await {
-            Err(error) => Settled::Failed {
+        Ok(spec) => match runner.held(agent, owner) {
+            Some(error) => Settled::Waiting {
                 error,
-                next_at: at + INPUT_WAIT,
+                next_at: at + HELD_WAIT,
             },
-            Ok((inputs, sealed)) => match runner
-                .run(&due.entry.agent, &due.entry.owner, &spec, inputs, sealed)
-                .await
-            {
-                Ok(ran) => Settled::Fetched {
-                    frame: ran.frame,
-                    sealed_scopes: ran.sealed_scopes,
-                    fetched_at: at,
-                    next_at: at + spec.refresh.interval(),
+            None => match feed::input_frames(store, owner, &spec).await {
+                Err(Unready::Waiting(error)) => Settled::Waiting {
+                    error,
+                    next_at: at + INPUT_WAIT,
                 },
-                Err(error) => Settled::Failed {
+                Err(Unready::Gone(error)) => Settled::Failed {
                     error,
                     next_at: spec.refresh.retry_at(due.failures, at),
+                },
+                Ok((inputs, sealed)) => match runner.run(agent, owner, &spec, inputs, sealed).await
+                {
+                    Ok(ran) => Settled::Fetched {
+                        frame: ran.frame,
+                        sealed_scopes: ran.sealed_scopes,
+                        fetched_at: at,
+                        next_at: at + spec.refresh.interval(),
+                    },
+                    Err(error) => Settled::Failed {
+                        error,
+                        next_at: spec.refresh.retry_at(due.failures, at),
+                    },
                 },
             },
         },
     };
-    if store
+    match store
         .settle(due.entry.id, due.entry.live(), &settled)
         .await?
     {
-        changed(&store.watchers(due.entry.id, Utc::now()).await?).await;
+        true => store.watchers(due.entry.id, Utc::now()).await,
+        false => Ok(Vec::new()),
     }
-    Ok(())
 }

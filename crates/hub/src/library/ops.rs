@@ -16,11 +16,30 @@ pub const READ_MAX: usize = 100;
 pub const LIST_MAX: usize = 200;
 pub const MAX_NAME: usize = 80;
 pub const MAX_DESCRIPTION: usize = 500;
-pub const MISSING: &str = "There's no such item in the Library that you can see.";
-pub const NOT_YOURS: &str = "There's no such item of yours in the Library.";
+const MISSING: &str = "There's no such item in the Library that you can see.";
+const NOT_YOURS: &str = "There's no such item of yours in the Library.";
 
-fn unreadable(e: &eyre::Report) -> String {
-    format!("The Library couldn't be read: {e:#}")
+/// Why the Library didn't do what was asked, in plain words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// There's no such item the asker may see.
+    Missing(String),
+    /// What was asked can't be done as asked.
+    Invalid(String),
+    /// The Library itself couldn't be reached.
+    Broken(String),
+}
+
+impl From<Refusal> for String {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Missing(said) | Refusal::Invalid(said) | Refusal::Broken(said) => said,
+        }
+    }
+}
+
+fn unreadable(e: &eyre::Report) -> Refusal {
+    Refusal::Broken(format!("The Library couldn't be read: {e:#}"))
 }
 
 pub fn summary(entry: &Entry) -> Value {
@@ -55,20 +74,16 @@ pub async fn list(
     store: &dyn LibraryStore,
     reader: &str,
     filter: &Filter,
-) -> Result<Vec<Entry>, String> {
+) -> Result<Vec<Entry>, Refusal> {
     store
-        .list(reader, filter)
+        .list(reader, filter, LIST_MAX)
         .await
-        .map(|mut found| {
-            found.truncate(LIST_MAX);
-            found
-        })
         .map_err(|e| unreadable(&e))
 }
 
 /// `reader`'s view of entry `id`: what it is, its live spec, its latest
 /// draft when that is newer, and a feed's data as it is kept now.
-pub async fn view(store: &dyn LibraryStore, reader: &str, id: Uuid) -> Result<Value, String> {
+pub async fn view(store: &dyn LibraryStore, reader: &str, id: Uuid) -> Result<Value, Refusal> {
     let entry = readable(store, reader, id).await?;
     let spec = |version| async move {
         store
@@ -83,9 +98,17 @@ pub async fn view(store: &dyn LibraryStore, reader: &str, id: Uuid) -> Result<Va
         false => None,
     };
     let data = match entry.kind {
-        Kind::Feed => snapshot(store, reader, &entry)
-            .await?
-            .map(|s| data(&s, Utc::now(), Some(10))),
+        Kind::Feed => {
+            let at = Utc::now();
+            let watched = !store
+                .watchers(id, at)
+                .await
+                .map_err(|e| unreadable(&e))?
+                .is_empty();
+            snapshot(store, reader, &entry)
+                .await?
+                .map(|s| data(&s, at, watched, Some(10)))
+        }
         Kind::Widget | Kind::App => None,
     };
     Ok(json!({
@@ -96,13 +119,13 @@ pub async fn view(store: &dyn LibraryStore, reader: &str, id: Uuid) -> Result<Va
     }))
 }
 
-async fn readable(store: &dyn LibraryStore, reader: &str, id: Uuid) -> Result<Entry, String> {
+async fn readable(store: &dyn LibraryStore, reader: &str, id: Uuid) -> Result<Entry, Refusal> {
     store
         .entry(id)
         .await
         .map_err(|e| unreadable(&e))?
         .filter(|e| e.readable_by(reader))
-        .ok_or_else(|| MISSING.into())
+        .ok_or_else(|| Refusal::Missing(MISSING.into()))
 }
 
 /// `entry`'s kept data, when `reader` may see it: a feed read from the
@@ -111,7 +134,7 @@ async fn snapshot(
     store: &dyn LibraryStore,
     reader: &str,
     entry: &Entry,
-) -> Result<Option<Snapshot>, String> {
+) -> Result<Option<Snapshot>, Refusal> {
     let kept = store
         .snapshots(&[entry.id])
         .await
@@ -123,7 +146,7 @@ async fn snapshot(
 }
 
 /// A snapshot as a reader is given it: its whole frame, or its first `rows`.
-pub fn data(snapshot: &Snapshot, at: DateTime<Utc>, rows: Option<usize>) -> Value {
+pub fn data(snapshot: &Snapshot, at: DateTime<Utc>, watched: bool, rows: Option<usize>) -> Value {
     let frame = snapshot.frame.as_ref().map(|f| match rows {
         Some(n) => f.head(n),
         None => f.clone(),
@@ -134,7 +157,7 @@ pub fn data(snapshot: &Snapshot, at: DateTime<Utc>, rows: Option<usize>) -> Valu
         "fingerprint": snapshot.fingerprint,
         "error": snapshot.error,
         "fetched_at": snapshot.fetched_at,
-        "refreshing": snapshot.refreshing(at),
+        "refreshing": snapshot.refreshing(at, watched),
         "sealed": !snapshot.sealed_scopes.is_empty(),
     })
 }
@@ -154,91 +177,97 @@ pub async fn read_feeds(
     person: &str,
     asks: &[Ask],
     at: DateTime<Utc>,
-) -> Result<Value, String> {
+) -> Result<Value, Refusal> {
     if asks.len() > READ_MAX {
-        return Err(format!("Ask after at most {READ_MAX} feeds at a time."));
+        return Err(Refusal::Invalid(format!(
+            "Ask after at most {READ_MAX} feeds at a time."
+        )));
     }
-    let mut seen = Vec::new();
-    let mut missing = Vec::new();
-    for ask in asks {
-        match store.entry(ask.id).await.map_err(|e| unreadable(&e))? {
-            Some(entry) if entry.kind == Kind::Feed && entry.readable_by(person) => {
-                seen.push((ask, entry));
-            }
-            _ => missing.push(ask.id),
-        }
-    }
-    let ids: Vec<Uuid> = seen.iter().map(|(_, e)| e.id).collect();
+    let ids: Vec<Uuid> = asks.iter().map(|ask| ask.id).collect();
+    let found = store.live(&ids).await.map_err(|e| unreadable(&e))?;
     let kept = store.snapshots(&ids).await.map_err(|e| unreadable(&e))?;
-    let (allowed, sealed): (Vec<_>, Vec<_>) = seen.into_iter().partition(|(_, entry)| {
-        entry.owner == person
-            || kept
-                .iter()
-                .find(|s| s.feed == entry.id)
-                .is_none_or(|s| s.sealed_scopes.is_empty())
+    let snapshot_of = |id: Uuid| kept.iter().find(|s| s.feed == id);
+    let (allowed, missing): (Vec<&Ask>, Vec<&Ask>) = asks.iter().partition(|ask| {
+        found.iter().any(|(entry, _)| {
+            entry.id == ask.id
+                && entry.kind == Kind::Feed
+                && entry.readable_by(person)
+                && (entry.owner == person
+                    || snapshot_of(entry.id).is_none_or(|s| s.sealed_scopes.is_empty()))
+        })
     });
-    missing.extend(sealed.iter().map(|(_, e)| e.id));
-    let watched: Vec<Uuid> = allowed.iter().map(|(_, e)| e.id).collect();
+    let watched: Vec<Uuid> = allowed.iter().map(|ask| ask.id).collect();
+    let watched = feed::with_inputs(store, &watched)
+        .await
+        .map_err(Refusal::Broken)?;
     store
-        .watch(
-            &feed::with_inputs(store, &watched).await,
-            person,
-            at + WATCH_FOR,
-        )
+        .watch(&watched, person, at + WATCH_FOR)
         .await
         .map_err(|e| unreadable(&e))?;
     let feeds: Vec<Value> = allowed
         .iter()
-        .map(|(ask, entry)| {
-            let snapshot = kept.iter().find(|s| s.feed == entry.id);
+        .map(|ask| {
+            let snapshot = snapshot_of(ask.id);
             let mut data = snapshot.map_or_else(
                 || json!({ "frame": null, "fingerprint": null, "refreshing": true }),
-                |s| data(s, at, None),
+                |s| data(s, at, true, None),
             );
             if snapshot.is_some_and(|s| s.fingerprint.is_some() && s.fingerprint == ask.fingerprint)
             {
                 data["frame"] = Value::Null;
                 data["same"] = json!(true);
             }
-            data["id"] = json!(entry.id);
+            data["id"] = json!(ask.id);
             data
         })
         .collect();
+    let missing: Vec<Uuid> = missing.iter().map(|ask| ask.id).collect();
     Ok(json!({ "feeds": feeds, "missing": missing }))
 }
 
 /// The owner publishes `version` of entry `id` (its latest when none), or
-/// takes it back to draft.
+/// takes it back to draft. A feed's inputs are checked again, as the
+/// version it will run may read others than the one it runs now.
 pub async fn publish(
     store: &dyn LibraryStore,
     owner: &str,
     id: Uuid,
     version: Option<i32>,
     draft: bool,
-) -> Result<Entry, String> {
+) -> Result<Entry, Refusal> {
     let entry = store
         .entry(id)
         .await
         .map_err(|e| unreadable(&e))?
         .filter(|e| e.owner == owner)
-        .ok_or_else(|| NOT_YOURS.to_string())?;
+        .ok_or_else(|| Refusal::Missing(NOT_YOURS.into()))?;
     let version = match draft {
         true => None,
         false => Some(version.unwrap_or(entry.head)),
     };
-    if version.is_some_and(|v| v < 1 || v > entry.head) {
-        return Err(format!(
-            "\"{}\" has versions 1 to {}; there's no version {}.",
-            entry.name,
-            entry.head,
-            version.unwrap_or_default()
-        ));
+    if let Some(v) = version.filter(|v| *v < 1 || *v > entry.head) {
+        return Err(Refusal::Invalid(format!(
+            "\"{}\" has versions 1 to {}; there's no version {v}.",
+            entry.name, entry.head
+        )));
+    }
+    if let (Kind::Feed, Some(v)) = (entry.kind, version) {
+        let spec = store
+            .version(id, v)
+            .await
+            .map_err(|e| unreadable(&e))?
+            .ok_or_else(|| Refusal::Missing(NOT_YOURS.into()))?
+            .spec;
+        let spec = feed::parse(&spec).map_err(Refusal::Invalid)?;
+        feed::inputs_ok(store, owner, Some(id), &spec.source.inputs)
+            .await
+            .map_err(Refusal::Invalid)?;
     }
     store
         .publish(owner, id, version, Utc::now())
         .await
         .map_err(|e| unreadable(&e))?
-        .ok_or_else(|| NOT_YOURS.into())
+        .ok_or_else(|| Refusal::Missing(NOT_YOURS.into()))
 }
 
 pub fn published_said(entry: &Entry) -> String {
@@ -255,13 +284,13 @@ pub fn published_said(entry: &Entry) -> String {
     }
 }
 
-pub async fn delete(store: &dyn LibraryStore, owner: &str, id: Uuid) -> Result<(), String> {
+pub async fn delete(store: &dyn LibraryStore, owner: &str, id: Uuid) -> Result<(), Refusal> {
     match store
         .delete(owner, id, Utc::now())
         .await
         .map_err(|e| unreadable(&e))?
     {
         true => Ok(()),
-        false => Err(NOT_YOURS.into()),
+        false => Err(Refusal::Missing(NOT_YOURS.into())),
     }
 }

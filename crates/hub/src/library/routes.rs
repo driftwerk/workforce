@@ -15,7 +15,7 @@ use serde_json::json;
 use uuid::Uuid;
 use workforce_desk::conversations::ConversationError;
 
-use super::ops::{self, Ask};
+use super::ops::{self, Ask, Refusal};
 use super::{Filter, Kind, LibraryStore, Status};
 use crate::desk_conversations::HubConversations;
 use crate::gateway::GatewayState;
@@ -67,10 +67,11 @@ async fn caller(
     Ok((person, store))
 }
 
-fn refused(said: String) -> ConversationError {
-    match said.as_str() {
-        ops::MISSING | ops::NOT_YOURS => ConversationError::NotFound(said),
-        _ => ConversationError::Invalid(said),
+fn refused(refusal: Refusal) -> ConversationError {
+    match refusal {
+        Refusal::Missing(said) => ConversationError::NotFound(said),
+        Refusal::Invalid(said) => ConversationError::Invalid(said),
+        Refusal::Broken(said) => ConversationError::Internal(said),
     }
 }
 
