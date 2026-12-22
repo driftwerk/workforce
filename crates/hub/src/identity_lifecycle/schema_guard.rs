@@ -268,6 +268,21 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     ),
     (
         "desk",
+        "needs_you_sources",
+        "changed_by",
+        NotPersonal("where a Needs you source was last changed (desk or chat), not who"),
+    ),
+    (
+        "desk",
+        "needs_you_sources",
+        "scope",
+        NotPersonal(
+            "which accounts, senders, channels and boards a Needs you source counts: the \
+             settings of the one person whose own hub this is, never a hub user's identity",
+        ),
+    ),
+    (
+        "desk",
         "boss_open_items",
         "closed_by",
         NotPersonal("which side closed it (person, session, boss, superseded, lapsed), not who"),

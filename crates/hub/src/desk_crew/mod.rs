@@ -72,6 +72,9 @@ mod machines;
 mod measure;
 mod mind;
 pub(crate) mod monitors;
+mod needs_nudge;
+mod needs_roundup;
+mod needs_sources;
 mod needs_you;
 mod notifications;
 mod observe;
@@ -2142,6 +2145,18 @@ impl Crew for CrewHub {
         act: workforce_desk::crew::NeedsAct,
     ) -> Result<workforce_desk::needs_you::NeedsItem, workforce_desk::crew::ItemRefused> {
         self.me().needs_act(id, act).await
+    }
+
+    async fn needs_sources(&self) -> Result<Vec<workforce_desk::needs_you::SourceSetting>, String> {
+        self.me().needs_sources().await
+    }
+
+    async fn needs_source_set(
+        &self,
+        from: workforce_desk::needs_you::NeedsFrom,
+        change: workforce_desk::needs_you::SourceChange,
+    ) -> Result<workforce_desk::needs_you::SourceSetting, workforce_desk::crew::ItemRefused> {
+        self.me().needs_source_set(from, change).await
     }
 
     async fn drop_item(&self, id: uuid::Uuid) -> Result<String, workforce_desk::crew::ItemRefused> {

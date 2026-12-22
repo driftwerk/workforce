@@ -264,61 +264,224 @@ All colours come from tokens (`--surface`, `--raised`, `--card-fill`, `--border`
 - Open goes through `openNotice`, which with `needs` opens the item view instead of the agent DM.
 - History: a row of kind `needs_you` shows a **Needs you** chip, and Open goes to the item.
 
-## 4. Nudges, quiet hours and the roundup (PR 2)
+## 4. Nudges, the morning roundup and where Needs you looks (PR 2)
+
+PR 2 makes the list follow up by itself, and lets the person say where it looks. Three parts share one rule: **Needs you owns the follow-up of every item it follows.** It follows an item that has `needs` set and whose source is on (`needs_you::follows`). The older reminders (`resurface`, the composer's `due_again`, and `remind_waiting`) skip exactly those items. So an item is never both restated in the DM and nudged, and an item whose source is switched off later goes back to the DM's restatements. The nightly sweep and parking are unchanged.
+
+What changes for the person: a session's or agent's ask now lands in Needs you by default (both sources are on, with popups). So its DM restatements, parking after the third one, and the waiting reminders no longer come; the nudges below take their place. With a source switched off (§4.5), its asks go back to the DM's restatements and reminders exactly as before. The existing tests of those reminders switch their source off to keep covering that path.
+
+The same build rules apply as in PR 1:
+- no TODOs or partial implementations;
+- idiomatic, functional Rust and TypeScript in the existing patterns;
+- no comment that isn't strictly needed;
+- no duplicated code;
+- state only in Postgres, so it is safe on two or more replicas;
+- tests for every rule below (§8).
 
 ### 4.1 Store
 
-Desk migration **`V<next>__needs_you_nudges.sql`**, at the next free version when PR 2 is built (the grouped approvals work, DW-970, takes the one after V111), adds:
-- `nudges INT NOT NULL DEFAULT 0`;
-- `next_nudge_at TIMESTAMPTZ`;
-- `nudge_lease TIMESTAMPTZ`;
-- index `(next_nudge_at) WHERE needs IS NOT NULL AND state <> 'closed'`;
-- table `needs_you_roundups(boss TEXT, day DATE, slot TEXT, at TIMESTAMPTZ, PRIMARY KEY (boss, day, slot))`.
+The Desk migration **`crates/desk/migrations/V113__needs_you_nudges.sql`** takes V113, because the grouped approvals work (DW-970, #735) holds V112. It is additive only.
 
-### 4.2 Nudge schedule
+On `boss_open_items`:
+- `nudges INT NOT NULL DEFAULT 0`: the nudges sent for this item;
+- `next_nudge_at TIMESTAMPTZ`: when the item is looked at next;
+- `nudge_lease TIMESTAMPTZ`: the replica that took the item holds it until then;
+- index `boss_open_items_nudge_due ON (next_nudge_at) WHERE needs IS NOT NULL AND state <> 'closed'`.
 
-`needs_you::next_nudge(item, cadence, tz, now) -> Option<DateTime<Utc>>` is a pure function.
-- **Blocking items**: after the opening popup, nudges come at +1h, +3h, +8h, +24h, then every 48h. This is the "slowing down" schedule, one popup each.
-- **Follow-ups**: no individual nudge. They appear in the roundups (§4.4).
-- **Quiet hours**: a time in the person's quiet hours moves to their end. The quiet hours are the boss cadence's `quiet_hours`, the person's own update setting (`[oversight.updates]`, overridable per person in `boss.update_settings`). They are the one source for Needs you, because "adjust in words through the boss" already edits them. The agent's notification prefs still apply to each popup (mute, quiet), and a popup they hold stays in History; no third setting is added.
-- **Snooze**: a snoozed item's next nudge is its `snoozed_until`, which pops it again when it wakes.
+Two new tables:
 
-### 4.3 Single taker
+| Table | Columns | Holds |
+|---|---|---|
+| `needs_you_roundups` | `boss TEXT, day DATE, at TIMESTAMPTZ NOT NULL, PRIMARY KEY (boss, day)` | Each boss's morning roundup, one per local day, taken once however many replicas look. |
+| `needs_you_sources` | `kind TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL, loudness TEXT NOT NULL, scope JSONB NOT NULL DEFAULT '{}', changed_at TIMESTAMPTZ NOT NULL, changed_by TEXT NOT NULL CHECK (changed_by IN ('desk', 'chat'))` | The person's source settings (§4.5). A missing row is the default. |
 
-`items_nudge_due(now, lease, limit)` does:
+`OpenItem` gains `nudges` and `next_nudge_at`. `COLUMNS` and `item()` read them.
 
-```sql
-UPDATE boss_open_items SET nudge_lease = $2
-FROM (SELECT id FROM boss_open_items
-      WHERE needs IS NOT NULL AND state <> 'closed'
-        AND next_nudge_at <= $1 AND (nudge_lease IS NULL OR nudge_lease < $1)
-      ORDER BY next_nudge_at FOR UPDATE SKIP LOCKED LIMIT $3) d
-WHERE boss_open_items.id = d.id
-RETURNING …
-```
+New store functions in `open_item_store.rs`:
+- `items_nudge_due(now, lease_until, limit)` is the single taker (§4.3).
+- `item_nudged(id, n, counted, next, now)` advances `nudges` by one when `counted`. It sets `next_nudge_at` and clears the lease. It clears a `snoozed_until` that is past, unless the step neither counted nor ended the item's plan (a wake held by the quiet hours keeps its snooze until the step that pops it). All of it is `WHERE id = $1 AND nudges = $2 AND state <> 'closed'`, so a late or second replica changes nothing.
+- `item_snooze` also clears `next_nudge_at`, so snoozing or waking an item plans its reminders again from then.
+- `item_nudge_planned(id, n, next)` gives an item its first planned time: `SET next_nudge_at = $3 WHERE id = $1 AND nudges = $2 AND next_nudge_at IS NULL AND state <> 'closed'`.
+- `item_reopen` also sets `nudges = 0, next_nudge_at = NULL, nudge_lease = NULL`, so an item taken back starts its schedule again.
+- `roundup_take(boss, day, at) -> bool` is `INSERT … ON CONFLICT DO NOTHING RETURNING`. `roundup_release(boss, day)` deletes the row when posting failed, so the next look retries. `roundup_before(boss, day)` gives the `at` of the boss's last roundup before `day`.
+- `needs_closed_since(boss, since)` gives the boss's items with `needs` set that closed since `since`. The roundup counts those whose `state_of` is `Resolved`, so "settled without you" has one definition, PR 1's.
+- `needs_sources()` and `needs_sources_set(settings, by)` read and upsert §4.5's rows; the upsert keeps every setting given in one transaction, or none.
 
-1. Each taken item sends its popup with key `needs:<item>:<n>`, so a replica that dies after sending and is retaken still notifies once.
-2. It then calls `item_nudged(id, n, next)`, which advances `nudges`, sets `next_nudge_at` and clears the lease, `WHERE nudges = n`.
-3. Before sending the new popup, the previous popups of the item are settled. There is only ever one live popup per item.
+### 4.2 The nudge schedule (pure, `workforce_desk::needs_you`)
 
-**Restating.** `resurface` (the DM restatement after `FIRST_RESTATE`) skips items with `needs` set, so an item is never both restated in the DM and nudged. The nightly sweep and parking are unchanged.
+- `NUDGE_GAPS = [1h, 2h, 5h, 16h, 48h]`: after the opening popup, nudges come at +1h, +3h, +8h and +24h, then every 48h. `nudge_at(n, quiet, tz, from)` is `from + NUDGE_GAPS[min(n, 4)]`, moved out of the quiet hours.
+- `out_of_quiet(at, quiet, tz)`: a time inside the quiet hours moves to their end, on that local day or the next. It reuses `update_cadence::in_quiet`. A local time that the clock skips takes the earliest valid instant, as `snoozed_till` does.
+- **Quiet hours** are the person's effective cadence (`boss::updates::of`: their row laid over the boss's `[oversight.updates]`), as for every other update. Nudges always wait for the quiet hours to end, whatever `quiet_needs_you` says. That key keeps governing the *first* card and its popup, which PR 1 already sends through the card's delivery. A reminder is never urgent.
+- **Mute and the agent's own quiet hours** still apply to each popup in the ledger, and a popup they hold stays in History. Nudges are **not** `exempt`, so the ledger's hourly limit holds any extra nudges in History. The opening popup stays exempt, as in PR 1.
 
-### 4.4 Roundups
+`planned(item, loudness, cadence, tz, now) -> Option<DateTime<Utc>>` is when an item should next be looked at, given that it has no planned time yet:
+- not open, not anchored (its card isn't in the DM yet), or loudness not `right_away`: none;
+- snoozed: its `snoozed_until`, so it pops again when it wakes;
+- blocking: `nudge_at(nudges, …, now)`;
+- otherwise none. Follow-ups get no nudge of their own; the roundup carries them.
 
-**When.** Cadence gains `needs_you_at: Vec<(u8, u8)>`, default `[(8, 30), (15, 0)]`, in `[oversight.updates]` (`common/src/oversight.rs`) and in the per-person settings.
-- The boss changes it by the existing preference card. The person can say "send my morning roundup at 9".
-- An empty list turns roundups off.
-- The morning slot is the first one.
+`nudge_step(item, loudness, cadence, tz, now) -> NudgeStep { pops, counted, next }` is what a taken item does now:
+1. Still snoozed: it doesn't pop, isn't counted, and is looked at again at `snoozed_until`.
+2. It wants a popup when its loudness is `right_away` and it is blocking or has just woken from a snooze. Otherwise it doesn't pop, isn't counted, and `next` is none.
+3. In the quiet hours: it doesn't pop, isn't counted, and `next` is their end.
+4. **No pile-up before the roundup.** When the person's morning roundup comes within `ROUNDUP_FOLDS` (1h), the nudge folds into it. It doesn't pop, but it counts, and `next` is `nudge_at(n + 1, …)`. The roundup's time is `roundup_at` (§4.4), so a roundup moved to the end of the quiet hours folds the nudges due then.
+5. Otherwise it pops and counts, and `next` is `nudge_at(n + 1, …)` for a blocking item, or none for one that only woke.
 
-**What it posts.** When a slot passes, its row in `needs_you_roundups` is taken (`INSERT … ON CONFLICT DO NOTHING RETURNING`; one taker). The hub then posts in the boss DM:
-- "Good morning. 4 things need you today, 2 of them are holding up work." The afternoon slot says "Still waiting on you: …".
-- One row per open item, linking to its channel (`Extras.needs_list = [item ids]`, which Desk draws as rows with Open ›).
-- In the morning: "Done since yesterday without you: …". This comes from items resolved by themselves since the last morning slot, and from the boss's `work_items` closed since then. It is counted in words: "3 pull requests merged, 2 sessions finished".
-- Follow-ups are listed in both slots. A slot with nothing open and nothing done posts nothing.
+### 4.3 The single taker (`desk_crew/needs_nudge.rs`)
 
-**The roundup popup.** The roundup gives one popup, "4 things need you today", key `roundup:<day>:<slot>`, which opens the boss DM at the roundup.
+Every minute's look (`look_at_items`) runs `CrewHub::nudge_needs()` after `close_past` and before `settle_alerts`:
+
+1. **Plan.** Of the open items it already read, those whose `planned` is some and whose `next_nudge_at` is none get `item_nudge_planned`. This covers several cases:
+   - a newly anchored card, within the minute;
+   - an item taken back (its reopen cleared the plan);
+   - an item that became blocking on a later `Again`;
+   - a snoozed follow-up;
+   - items opened before this release.
+2. **Take.** `items_nudge_due(now, now + NUDGE_LEASE, NUDGES_AT_ONCE)` runs this:
+
+   ```sql
+   UPDATE boss_open_items SET nudge_lease = $2
+   WHERE id IN (SELECT id FROM boss_open_items
+         WHERE needs IS NOT NULL AND state <> 'closed'
+           AND next_nudge_at <= $1 AND (nudge_lease IS NULL OR nudge_lease < $1)
+         ORDER BY next_nudge_at FOR UPDATE SKIP LOCKED LIMIT $3)
+   RETURNING …
+   ```
+
+   Its constants are `NUDGE_LEASE = 5 minutes` and `NUDGES_AT_ONCE = 20`.
+3. **Step.** While the person is away, a taken item is left to its lease, as `remind_waiting` waits too: their catch-up lists what waits. Otherwise each taken item goes through `nudge_step`. When it pops:
+   - First, a notification is sent through `notices::send::send`, from the item's boss to the person:
+     - `key = needs:<item>:<n+1>`: a named key holds for 24 hours, so a replica that dies after sending and is retaken notifies once;
+     - the title is "Still waiting: <title>";
+     - the body is as PR 1's popup;
+     - `item` is the item with its kind, so the Desk popup is the Needs-you popup (Answer, Snooze 1 hr, Dismiss) and opens the item.
+   - Then, by what `send` answered:
+     - `Delivered(id)` or `Duplicate(id)`: the item's other open popups are acted on as `Dismissed` on "Desk", so there is only ever one live popup per item. This is `settle_alerts`' first-wins core, factored into `CrewHub::dismiss_popups(store, owner, notices)`, which both use.
+     - `Held` (mute, the agent's quiet hours, the hourly limit) or an error: nothing is dismissed, so the popup already live stays live. Sending first is what keeps a held nudge, or a retaken one, from leaving the person no popup at all.
+4. **Mark.** `item_nudged(id, n, counted, next, now)` records the step, whether or not anything popped. A taker that fails to send still records the step, so a failing ledger never loops on one item every minute; the failure is logged.
+
+`Sending.item` becomes `Option<NeedsRef { id, kind }>`. The kind reaches `DeskNotification.needs_kind` through `shown()` in both `ride` and `send`. That replaces PR 1's after-the-fact patch in `pops_up`, so there is one way a popup says its kind.
+
+### 4.4 The morning roundup (`desk_crew/needs_roundup.rs`)
+
+**When.** It is sent once a day, as the brief asks. The cadence gains `needs_you_roundup: Option<(u32, u32)>`, default `08:30`, in `[oversight.updates]` and in the per-person settings (`boss::updates`). It is a string key like `quiet_hours`: `needs_you_roundup = "08:30"`, and `""` turns it off.
+- It is a plain `(u32, u32)`, so `Cadence` stays `Copy`.
+- It is in `Cadence::KEYS`, `written()`, `cadence_of` (one shared `clock` parser with `quiet_hours`), `laid()`, the cadence tool's schema and description, `describe()`, and Desk's `src/crew/cadence.ts` (read, written, and shown in the boss's update settings). No side drops or refuses it.
+- The hub's updates `OPTIONS` gain `needs_you_roundup`. Desk shows the roundup time in the boss's update settings only to a hub that offers it, and never writes the key into a classic boss's config (`withCadence` keeps to the keys every hub reads), so an older hub never refuses a file. A classic boss's roundup time is changed in words.
+- Presets don't set it.
+- The person says "send my morning roundup at 9" and the boss changes it through `crew.updates_cadence` or `crew.preferences of:"updates"`, on their word, as every cadence key is changed.
+
+`roundup_at(cadence, tz, day)` is when the roundup of local `day` comes: its time, or the end of the quiet hours when its time falls inside them, as every other update waits. `roundup_due(cadence, tz, now) -> Option<(NaiveDate, DateTime<Utc>)>` is pure: today's or yesterday's slot is due from when it comes until `ROUNDUP_GRACE` (3h) after, so a late roundup's grace runs past midnight. A hub that was down through the window skips that day, rather than saying "Good morning" in the afternoon.
+
+**Once across replicas.** Every minute's look runs `CrewHub::roundup_needs()`. For each overseer whose effective cadence has a due slot, it takes `needs_you_roundups (boss, day)`. Only the taker goes on:
+1. Once it holds the day, it reads the boss's open items fresh from the store (`items_not_closed`), not the minute's earlier snapshot, so an item that arrived during the look still counts. It keeps those with `needs` set, not snoozed, whose source loudness isn't `ask` (list only), in `listed` order. It also reads what settled without the person since the boss's last roundup (`roundup_before`), else in the last 24 hours. That is `needs_closed_since` (counted as above), plus, for a boss that runs as one conversation, its `work_items` done since then.
+2. `roundup_words(open, done) -> Option<Roundup>` is pure:
+   - The headline is "Good morning. 4 things need you today, 2 of them are holding up work." With nothing blocking: "Good morning. 2 things need you today." With nothing open but something done: "Good morning. Nothing needs you today."
+   - Then one line per open item, its title only. The ids go in `Extras.needs_list`, which Desk draws as rows that open the item (§4.6). Older Desks and the Slack copy read the plain lines.
+   - "Done since yesterday without you: 3 pull requests merged, 2 other pieces of work finished, 1 question settled itself." ("N questions settled themselves" for more than one.) The counts are in words, and a part with none is left out. A boss that runs classic has no `work_items`, so only settled items count there.
+   - Nothing open and nothing done is `None`: nothing is posted, and the day's row stays taken.
+3. It posts the roundup with `deliver_with_extras` in the boss's DM, riding one popup (`ride`), not exempt:
+   - `key = roundup:<boss>:<day>`;
+   - the title is the headline's count ("4 things need you today"), and the body is the items' titles, or what was done when nothing waits (`Roundup.body`);
+   - `open` is none, so opening it goes to the boss DM at the roundup row.
+
+   If reading what waits or saving fails, `roundup_release` lets the next look try again within the window.
+
+### 4.5 Where Needs you looks: source settings
+
+The person asked to "make it configurable where the needs you looks for datasources e.g email, slack, sessions, etc".
+
+**Per hub, per person.** Items live on the person's Desk engine hub (`owner` is always `YOU` there), so the settings live in that hub's Desk Postgres, `needs_you_sources`. That is like Settings → Memory, which also reads the local hub's own store. One store is read by every replica at each decision, and written by its two writers: Desk's pane and the boss's tool. A missing row is the default, so nothing needs seeding.
+
+**The model (`workforce_desk::needs_you`, pure).**
+- `NeedsFrom`, a `text_enum` of where items come from: `sessions`, `agents`, `email`, `slack`, `calendar`, `promises`, `tickets`. It is not "source": `source` already names who an item is from, in words.
+- `NeedsFrom::of(dedupe_key)` reads the key families:
+  - `line:`, `waiting:`, `approval:` and `stalled:` are **sessions**;
+  - `email:`, `slack:`, `calendar:`, `follow:` and `ticket:` are PR 3's sources, as their constants say;
+  - every other family (`ask:` from `crew.ask_person`, `todo:`, the boss's plans, limits and stops) is **agents**.
+  - It is table-tested over every family.
+- `Loudness` reuses the cadence's own grammar, `Route`:
+  - `right_away` is **popup now**: PR 1's popup plus §4.2's nudges, and the roundup;
+  - `roundup` is **roundup only**: in the list and the roundup, with no popup and no nudges;
+  - `ask` is **list only**: in the list, nothing else.
+- `Scope`, with every field defaulted, and only some taken by each source:
+
+  | Field | Taken by | Meaning |
+  |---|---|---|
+  | `accounts: Vec<String>` | email, calendar | Which connected accounts; empty is all of them. |
+  | `dms: bool`, `mentions: bool` | Slack | DMs and @mentions; both on by default. |
+  | `channels: Vec<String>` | Slack | Channels the person chose; none by default, so Slack channels are off. |
+  | `people: Vec<String>` | email, Slack | Only from these people; empty is anyone. This is "only Slack DMs from X". |
+  | `boards: Vec<String>` | tickets | Which boards; empty is every board. |
+
+  Email always counts only mail that asks something of the person, never newsletters or receipts. That is a rule of the source, said under it, not a switch.
+- `SourceSetting { from, enabled, loudness, scope, live }`. `live` says whether the source makes items yet: `sessions` and `agents` in PR 2. Desk says "Desk doesn't collect from here yet; a later version will." under the others.
+- `default_setting(from)`:
+  - sessions and agents: on, `right_away`;
+  - email: on, `roundup`;
+  - Slack: on, `roundup`, DMs and mentions on, no channels;
+  - calendar, promises and tickets: on, `roundup`.
+- `SourceChange { enabled?, loudness?, accounts?, dms?, mentions?, channels?, people?, boards? }` (serde, camelCase on the wire, snake_case in the tool). `changed(setting, change) -> Result<SourceSetting, String>`:
+  - lays the change over the setting; a list replaces the list, so "only Slack DMs from X" is `{dms: true, mentions: false, channels: [], people: ["X"]}`;
+  - refuses, in words, a field the source doesn't take ("Boards are for tickets only.");
+  - trims and dedups each list, keeping up to 50 names of up to 200 characters each.
+
+**Where it is read.** Gating is on the read side, so switching a source back on is lossless, and a session's question is never dropped:
+- `item_open` gates membership. With the item's `NeedsFrom` off, `needs` is stored as none, read in the same transaction (`SELECT enabled FROM needs_you_sources WHERE kind = $1`). The item exists and its DM card still goes out exactly as before PR 1; it just isn't in the list. Items already listed stay until settled. Needs you no longer follows them (`follows`), so they are restated and reminded in the DM as before, and their loudness is list only.
+- `pops_up` sends the opening popup only for `right_away`.
+- `nudge_step` and `planned` nudge only for `right_away`.
+- `roundup_needs` leaves out `ask`.
+
+**Desk's pane.**
+- `GET /api/desk/needs-you/sources` returns `{ sources: [SourceSetting] }` in `NeedsFrom` order.
+- `PUT /api/desk/needs-you/sources/{from}` takes a `SourceChange` body and returns `{ source }`. It is `400` with the refusal's words, and only the person's guard passes.
+- Both go through `Crew::needs_sources` and `Crew::needs_source_set`, which `CrewHub` implements over the store, recorded `changed_by = 'desk'`.
+- The hub advertises `desk.needs_you.sources` beside `desk.needs_you`, so Desk shows the pane only to hubs that have it.
+- Nobody tells the boss about a change made in Desk. It holds no copy of the settings: it reads them in its tool each time.
+
+**The boss, in words.** `crew.updates_cadence`, and `crew.preferences of:"updates"` (which routes to it), gain `needs_you_from: { <from>: SourceChange }`, in the same snake_case grammar as the cadence keys, with `ask` for "list only". There is no new tool name.
+- The tool's existing "only in a turn answering the person's own message" check covers it on both runtimes: `cadence_tool` for a classic boss, and `updates_changed` behind `Acting::Updates` for one that runs as one conversation.
+- `cadence_tool::looks_only(input)` replaces the two `changes(input).is_empty()` checks (`tools.rs`, `conversing/route.rs`), so a sources change is never mistaken for a look, and an empty `needs_you_from` is one.
+- `CrewHub::with_needs_from(input, cadence)` wraps the cadence change on every path (`cadence_tool`, `updates_changed`, and the Desk-approved `Action::Preference`). It checks every source change against what is kept before anything is written, runs the cadence part (with no cadence keys, that is the cadence as it is, written nowhere), then keeps each source's change, recorded `changed_by = 'chat'`. It answers with the sources in plain words in Desk's own words for each loudness ("Needs you looks at: sessions (pop up now); agents (pop up now); email (morning roundup only, from any account); Slack (morning roundup only, DMs and mentions, only from Ann)…"). A refusal changes nothing, because every change is checked before any is kept.
+- The examples in the description: "stop making items from email" is `{email: {enabled: false}}`; "only Slack DMs from X" is as above.
+
+### 4.6 Desk (PR 2)
+
+All colours come from tokens, as in §3.
+
+- **Roundup rows.** `DeskExtras.needsList?: string[]`. `OverseerBody` draws `NeedsRoundup` for it: the message's headline in bold, then one row per id from the Needs-you store. Each row has the dot (`dot-blocked` for blocking), the title, the meta (`rowMeta`) and `Open ›`, and opens the item with `openNeed`.
+  - A row whose item is settled is faint and struck through.
+  - An id not in the store shows the hub's own line for it, without opening; one with no line either is left out. The list re-reads its hubs on its own cadence.
+  - The "Done since yesterday" line is the message's own last paragraph, muted.
+  - `overseerShown` counts `needsList`.
+- **Snoozed fold wake.** Each row in the Snoozed fold gets a `Wake` chip-button (`actOnNeed(…, {act: "wake"})`) beside its title.
+- **Settings → Needs you** (`src/settings/NeedsYou.tsx`). `SETTINGS_SECTIONS` gains `needs: "Needs you"`, `search.ts` gains its words ("needs you email slack sessions agents calendar promises tickets popup roundup sources"), and `Settings.tsx` gains its case. It follows `Memory.tsx`.
+  - There is one block per hub that advertises `desk.needs_you.sources`. The hub's name shows only when there is more than one.
+  - Each source is a row with:
+    - a `SwitchRow` for on/off;
+    - a three-way `.seg` for loudness ("Pop up now", "Morning roundup only", "Only in the list");
+    - its scope where it takes one: a field of comma-separated names for accounts, channels, people and boards, kept on Enter or on leaving it, and switches for Slack DMs and mentions;
+    - a plain line saying what it looks at;
+    - under a source that isn't live yet, the line "Desk doesn't collect from here yet; a later version will.";
+    - under email, its rule, "Only mail that asks something of you, never newsletters or receipts."
+  - The sources are rows of one `prov-list` card.
+  - Each change is `PUT` at once and the returned setting is applied. A refusal shows in `state-blocked` under its row.
+- **The roundup time** is in the boss's update settings, beside the quiet hours, as "Morning roundup of what needs you" with a time field and an Off switch. It is written as `needs_you_roundup`.
+- **`hub.ref`** is pinned to the hub PR's head, and re-pinned after every hub push.
+
+### 4.7 Act fully
+
+PR 2 gives the boss no new way to decide anything. Nudges and roundups only remind the person. The boss changing source settings on the person's word is how it changes their cadence today. No guard is added that stops the boss settling items itself: at Act fully that stays as it is.
 
 ## 5. More sources (PR 3)
+
+Every source here is built against its §4.5 setting:
+- its items use the key family `NeedsFrom::of` already maps;
+- it makes nothing while it is off;
+- it keeps to its scope: email accounts and people; Slack DMs, mentions, channels and people; ticket boards;
+- its `live` flag turns on, so Desk drops the "doesn't collect from here yet" note.
+
+Calendar and Slack join email and promises here.
 
 **A boss tool action**, `crew.work {needs: {kind, title, what, why, options: [{label, then}], suggested, check_in, source}}`. It extends `crew.work`, so no new tool name is added.
 - It is for follow-ups and promises (things the person said they'd do or asked for) and for emails.
@@ -352,7 +515,7 @@ Stacked PRs. Each comes as a hub and Desk pair, with Desk's `hub.ref` pinned to 
 | PR | Hub | Desk |
 |---|---|---|
 | 1 | V111, `needs_you` model, store functions, `needs_you`/`settle_alerts`, notices V004 and `needs`, routes, thread opening brief, `crew.work` settle, feature flag | Sidebar section, item view with the decision card, popup with Answer and Snooze 1h, History tag |
-| 2 | The next free Desk migration, nudges, roundups, cadence `needs_you_at` | Roundup rows, Snoozed fold wake |
+| 2 | V113, nudges, the morning roundup, cadence `needs_you_roundup`, source settings and their routes, `needs_you_from` in the cadence tool | Roundup rows, Snoozed fold wake, Settings → Needs you, the roundup time in the boss's update settings |
 | 3 | `crew.work needs`, stalled sessions, email monitor setup, prompt lines | Kinds' pills and wording |
 | 4 | Approval cards and plans as items | Approval and plan choices on the card |
 
@@ -388,12 +551,29 @@ Stacked PRs. Each comes as a hub and Desk pair, with Desk's `hub.ref` pinned to 
 - **Routes**: each route's happy path; 409 on a closed item; 400 on an empty answer; only the person's guard passes.
 
 **Hub, PR 2**:
-- `next_nudge` across the schedule, quiet hours spanning midnight, and snooze;
-- the single taker against Postgres with two takers;
-- a crash between send and mark notifies once;
-- the roundup slot is taken once by two replicas;
-- the roundup's wording with and without blocking items and with nothing done;
-- no restatement of a needs item.
+- `nudge_at` and `out_of_quiet`: each gap, the 48h repeat, quiet hours the same day and over midnight, a DST gap;
+- `planned`: unanchored, snoozed, blocking, a follow-up, each loudness;
+- `nudge_step`: still snoozed, woken (blocking and not), quiet hours whatever `quiet_needs_you` says, folded into a roundup within the hour, popping, and not `right_away`;
+- the single taker against Postgres: two takers take an item once; a lapsed lease is retaken and its popup, keyed `needs:<item>:<n>`, notifies once;
+- `item_nudged` from a stale `n` changes nothing; `item_reopen` clears the plan;
+- one live popup per item: a nudge settles the one before it;
+- a blocking session question gets exactly the nudge schedule, and `remind_waiting`, `due_again` and `resurface` say nothing of it;
+- `roundup_due` inside and outside its window, across a DST change; the slot is taken once by two replicas, and released when posting fails;
+- `roundup_words` with and without blocking items, with nothing open but something done, with nothing at all, and the counts in words;
+- the roundup leaves out list-only items and snoozed ones;
+- the cadence key `needs_you_roundup`: parsed, written, laid, refused in words, described, and set by the tool;
+- `NeedsFrom::of` over every key family; `changed` over each field, its refusals and list limits;
+- a source turned off still makes the item and its card, without `needs`; a session question is never lost;
+- loudness: `roundup` and `ask` make no opening popup and no nudges; `ask` is left out of the roundup;
+- the sources routes: list, change, 400 in words, only the person;
+- `needs_you_from` in the cadence tool: refused outside the person's turn, applied whole or not at all, and not taken as a look.
+
+**Desk, PR 2**:
+- the roundup rows: order, settled rows, unknown ids re-reading their hub, Open going to the item;
+- the Snoozed fold's Wake;
+- Settings → Needs you: each switch, loudness and scope list sends its change and shows the result; a refusal shows; the note under sources not yet live;
+- the roundup time read and written with the boss's other update settings;
+- search finds the section.
 
 **Hub, PR 3**:
 - `crew.work needs` makes one item per title and per email;

@@ -31,7 +31,14 @@ pub(crate) struct Sending {
     /// The end of a promise: never held for the hourly limits.
     pub exempt: bool,
     /// The item of the person's Needs you list it pops up.
-    pub item: Option<Uuid>,
+    pub item: Option<NeedsRef>,
+}
+
+/// An item of the person's Needs you list, as its popup names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NeedsRef {
+    pub id: Uuid,
+    pub kind: workforce_desk::needs_you::NeedsKind,
 }
 
 /// Where a notification reached the person.
@@ -101,7 +108,8 @@ async fn admitted(
     tz: Tz,
     sending: Sending,
     at: DateTime<Utc>,
-) -> Result<(Admitted, NoticePrefs)> {
+) -> Result<(Admitted, NoticePrefs, Option<NeedsRef>)> {
+    let needs = sending.item;
     let (title, body) = kept_text(&sending.title, &sending.body);
     let prefs = store.prefs(owner, agent_id).await?;
     let tz = prefs
@@ -121,10 +129,10 @@ async fn admitted(
         importance: sending.importance,
         held: held_by(&prefs, sending.importance, at.with_timezone(&tz).time()),
         exempt: sending.exempt,
-        item: sending.item,
+        item: sending.item.map(|i| i.id),
         at,
     };
-    Ok((store.admit(&notice, prefs.limits()).await?, prefs))
+    Ok((store.admit(&notice, prefs.limits()).await?, prefs, needs))
 }
 
 /// Sends `sending` from `reach`'s agent to `owner`, at `at`.
@@ -136,7 +144,7 @@ pub(crate) async fn send(
     at: DateTime<Utc>,
 ) -> Result<Sent> {
     let service = reach.service;
-    let (admitted, prefs) = admitted(
+    let (admitted, prefs, needs) = admitted(
         store,
         owner,
         service.agent_id.as_str(),
@@ -152,7 +160,7 @@ pub(crate) async fn send(
     let sent = match taken.held {
         Some(held) => Sent::Held(taken.id, held),
         None => {
-            let shown = shown(*taken);
+            let shown = shown(*taken, needs);
             let reached = deliver(store, &reach, owner, &shown, &prefs).await;
             if !reached.anywhere() {
                 store.withdraw(owner, shown.id).await?;
@@ -187,7 +195,7 @@ pub(crate) async fn ride(
     sending: Sending,
     at: DateTime<Utc>,
 ) -> Result<Option<Ride>> {
-    let (admitted, prefs) = admitted(
+    let (admitted, prefs, needs) = admitted(
         store.as_ref(),
         owner,
         service.agent_id.as_str(),
@@ -205,7 +213,7 @@ pub(crate) async fn ride(
     }
     Ok(Some(Ride {
         store,
-        shown: shown(*taken),
+        shown: shown(*taken, needs),
         slack: prefs.slack_copy,
     }))
 }
@@ -253,14 +261,14 @@ pub(crate) async fn send_agentless(
     sending: Sending,
     at: DateTime<Utc>,
 ) -> Result<Uuid> {
-    let (admitted, prefs) = admitted(store, owner, agent_id, tz, sending, at).await?;
+    let (admitted, prefs, needs) = admitted(store, owner, agent_id, tz, sending, at).await?;
     let taken = match admitted {
         Admitted::Duplicate(id) => return Ok(id),
         Admitted::Taken(taken) => taken,
     };
     let id = taken.id;
     if taken.held.is_none() {
-        let shown = shown(*taken);
+        let shown = shown(*taken, needs);
         let (dm, rest): (Vec<_>, Vec<_>) = carriers
             .iter()
             .partition(|service| desk_target(service, owner).is_some());
@@ -284,8 +292,8 @@ pub(crate) async fn send_agentless(
     Ok(id)
 }
 
-/// `taken`, as a Desk shows it.
-fn shown(taken: Notice) -> DeskNotification {
+/// `taken`, popping up `needs` when it does, as a Desk shows it.
+fn shown(taken: Notice, needs: Option<NeedsRef>) -> DeskNotification {
     DeskNotification {
         id: taken.id,
         title: taken.title,
@@ -293,7 +301,7 @@ fn shown(taken: Notice) -> DeskNotification {
         open: taken.open,
         importance: taken.importance,
         needs: taken.item,
-        needs_kind: None,
+        needs_kind: needs.map(|n| n.kind.as_str().to_string()),
     }
 }
 
