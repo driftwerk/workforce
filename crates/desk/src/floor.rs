@@ -143,8 +143,16 @@ pub enum DecideRef {
         session_id: String,
         request_id: String,
     },
-    /// A routed approval the person is an approver of.
-    Routed { request_id: String },
+    /// A routed approval the person is an approver of. `chat` is the agent
+    /// whose conversation its card is in, when not the one that asked;
+    /// `from`, the unattended work it came from, in words.
+    Routed {
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
     /// A change made to an agent's settings file outside the hub, by the
     /// hash of what the file held when it was shown: Allow uses it, Deny
     /// keeps the saved one.
@@ -169,10 +177,16 @@ pub enum DecideRef {
     /// it off. Only the person answers it.
     Hand { agent: String },
     /// A batch of routed approvals the person is an approver of, by the
-    /// requests of it the Floor showed: the answer is given to each.
+    /// requests of it the Floor showed: the answer is given to each. `chat`
+    /// is the agent whose conversation its card is in, when not the one
+    /// that asked; `from`, the unattended work it came from, in words.
     Batch {
         batch: String,
         request_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// A need a newer hub answers in a way this one doesn't know: shown,
     /// with nothing to answer it by here.
@@ -2326,6 +2340,8 @@ mod tests {
         let batch = DecideRef::Batch {
             batch: "b1".into(),
             request_ids: vec!["r1".into(), "r2".into()],
+            chat: None,
+            from: None,
         };
         let said = serde_json::to_value(&batch).unwrap();
         assert_eq!(
@@ -2333,6 +2349,25 @@ mod tests {
             serde_json::json!({ "kind": "batch", "batch": "b1", "requestIds": ["r1", "r2"] })
         );
         assert_eq!(serde_json::from_value::<DecideRef>(said).unwrap(), batch);
+        let in_boss_chat = DecideRef::Routed {
+            request_id: "r1".into(),
+            chat: Some("boss".into()),
+            from: Some("the scheduled job “Daily books”".into()),
+        };
+        let said = serde_json::to_value(&in_boss_chat).unwrap();
+        assert_eq!(
+            said,
+            serde_json::json!({
+                "kind": "routed",
+                "requestId": "r1",
+                "chat": "boss",
+                "from": "the scheduled job “Daily books”",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<DecideRef>(said).unwrap(),
+            in_boss_chat
+        );
         assert_eq!(
             serde_json::from_value::<DecideRef>(serde_json::json!({ "kind": "newer", "x": 1 }))
                 .unwrap(),

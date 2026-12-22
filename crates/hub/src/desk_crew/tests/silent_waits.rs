@@ -172,8 +172,15 @@ async fn a_session_stopped_on_its_boss_is_the_persons_and_reminded_until_answere
             reminded.contains(" now). Cufflink Migration waits on a decision"),
             "{reminded}"
         );
-        let item = d.store().open_item(wait.id).await.unwrap().unwrap();
-        assert_eq!(item.said_count, 2, "said, then reminded once");
+        // Counted once its post is in, so read as it settles.
+        eventually("said, then reminded once", async || {
+            d.store()
+                .open_item(wait.id)
+                .await
+                .unwrap()
+                .filter(|item| item.said_count == 2)
+        })
+        .await;
         assert_eq!(
             d.store().open_item(wait.id).await.unwrap().unwrap().state,
             OpenState::Open,

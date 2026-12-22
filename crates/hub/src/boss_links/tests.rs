@@ -1118,6 +1118,96 @@ async fn a_link_stays_with_exactly_its_agent() {
     );
 }
 
+/// An ask with no conversation behind it opens in the conversation of the
+/// person's boss on this hub, reached through their live link once it
+/// opened it: never another person's, never the boss's own asks, and no
+/// more once the link is revoked.
+#[tokio::test]
+async fn an_ask_with_no_conversation_opens_in_the_persons_hub_boss_conversation() {
+    use super::conversation::{boss_channel, boss_chat, ensure_for};
+    let hub = hub(on()).await;
+    let (sam, device, _) = hub.sam();
+    let person = sam.id.to_string();
+    let minted = links::mint(
+        hub.state(),
+        sam.id,
+        &device.id,
+        &request(&key(), "acme", "devbox"),
+    )
+    .unwrap();
+    let now = chrono::Utc::now();
+    assert!(
+        boss_chat(hub.state(), "bea", &person, now).is_none(),
+        "not until its link opened the conversation"
+    );
+    ensure_for(hub.state(), sam.id, &minted.link, false)
+        .await
+        .unwrap();
+    let chat = boss_chat(hub.state(), "bea", &person, now).expect("the boss's conversation");
+    assert_eq!(chat.target.channel, boss_channel(&minted.link.group_key));
+    assert!(Arc::ptr_eq(
+        &chat.boss,
+        &hub.fx.state.registry.get("allan").unwrap()
+    ));
+    assert_eq!(chat.stamp.said, Some("needs_you"));
+    let bea = hub.fx.state.registry.get("bea").unwrap();
+    let store: Arc<dyn crate::approvals::store::PendingApprovalStore> =
+        Arc::new(crate::approvals::store::SqlitePendingApprovalStore::in_memory().unwrap());
+    let core = workforce_agent::runner::PendingApprovalCore {
+        request_id: "r1".into(),
+        agent_id: "bea".into(),
+        session_key: "scheduler:j1".into(),
+        channel_id: String::new(),
+        requester_user_id: person.clone(),
+        tool_name: "ledger.entry_update".into(),
+        tool_input: serde_json::json!({}),
+        reason: "Changes your books".into(),
+        allow_self_approval: true,
+        approver_user_ids: vec![person.clone()],
+        ttl: std::time::Duration::from_secs(3600),
+        chat: false,
+        origin: None,
+        content_scope: None,
+        source: None,
+    };
+    store
+        .insert_core(&core, None, None, now + Duration::hours(1))
+        .unwrap();
+    let row = store.get("r1").unwrap().unwrap();
+    let channel = chat.target.channel.clone();
+    let place = crate::approvals::place::Place::Chat {
+        outbox: Arc::clone(&chat.boss),
+        target: chat.target,
+        boss: Some(chat.stamp),
+    };
+    assert!(crate::approvals::card::ask(&bea, &store, &row, Some(&person), place).await);
+    let asked = chat
+        .boss
+        .sessions
+        .find(&channel, &person)
+        .unwrap()
+        .unwrap()
+        .messages
+        .into_iter()
+        .filter(|m| {
+            m.desk.as_ref().and_then(|d| d.delivery)
+                == Some(workforce_common::channels::desk::DeliveryKind::Approval)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(asked.len(), 1, "the card is in the boss conversation");
+    assert!(asked[0].content.ends_with("won't decide it for you."));
+    assert!(
+        boss_chat(hub.state(), "allan", &person, now).is_none(),
+        "a boss's own asks open in its own chat"
+    );
+    assert!(boss_chat(hub.state(), "bea", &Uuid::new_v4().to_string(), now).is_none());
+    assert!(links::revoke(hub.state(), sam.id, &device.id, minted.record.id).unwrap());
+    assert!(
+        boss_chat(hub.state(), "bea", &person, now).is_none(),
+        "a revoked link reaches no boss"
+    );
+}
+
 /// Two people, or two Desks, naming the same group key get different keys
 /// here.
 #[tokio::test]

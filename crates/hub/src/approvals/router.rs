@@ -256,7 +256,7 @@ fn for_on_its_own(
 }
 
 /// `id` when it names a person (an identity), not a system caller.
-fn person(id: &str) -> Option<String> {
+pub(crate) fn person(id: &str) -> Option<String> {
     Uuid::from_str(id).is_ok().then(|| id.to_string())
 }
 

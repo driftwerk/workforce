@@ -27,7 +27,7 @@ use workforce_identity::store::IdentityStore;
 use crate::gateway::GatewayState;
 use crate::serve::{AgentService, MessageProgress};
 
-use crate::approvals::slack::hand_off;
+use crate::approvals::slack::{hand_off, routed_ask};
 use crate::ephemeral::{Ephemeral, EphemeralRegistry};
 use crate::hosts::RoutedApproval;
 use crate::mcp_gate::{choice_names, offered, PendingCalls, DECIDE_NEXT};
@@ -264,35 +264,14 @@ impl ChatTurn {
     /// Note what the turn reports. A prompt for the caller is answered for
     /// across the fleet before it is shown.
     async fn observe(&self, event: ProgressEvent, routed: &mpsc::Sender<RoutedApproval>) {
+        if let Some(approval) = routed_ask(&event, None, None, None) {
+            self.state.send_modify(|s| s.routed.push(approval.clone()));
+            hand_off(routed, approval);
+            return;
+        }
         match event {
             ProgressEvent::ToolStart { name, .. } => self.tools_used.lock().push(name),
             ProgressEvent::ApprovalResolved { request_id } => self.forget(&request_id),
-            ProgressEvent::ApprovalRequired {
-                request_id,
-                agent_id,
-                tool_name,
-                detail,
-                reason,
-                options,
-                routing: Some(routing),
-                ..
-            } => {
-                let approval = RoutedApproval {
-                    agent_id,
-                    request_id,
-                    tool_name,
-                    detail,
-                    reason,
-                    options,
-                    approver_user_ids: routing.approver_user_ids,
-                    requester_user_id: routing.requester_user_id,
-                    channel: None,
-                    thread: None,
-                    desk: None,
-                };
-                self.state.send_modify(|s| s.routed.push(approval.clone()));
-                hand_off(routed, approval);
-            }
             ProgressEvent::ApprovalRequired {
                 request_id,
                 tool_name,

@@ -849,7 +849,7 @@ async fn execute_asks(
     person: Option<&str>,
     args: Option<&str>,
 ) -> CommandResult {
-    use crate::sentinel_switch::{flip, said, By};
+    use crate::sentinel_switch::{flip, said, By, Change};
     use workforce_common::sentinel_asks::Asks;
     let store = crate::serve::shared_workflow_store(&service.config).await;
     let to =
@@ -875,8 +875,12 @@ async fn execute_asks(
         admin: false,
         via: "slack",
     };
-    match flip(service, store.as_deref(), to, by).await {
-        Ok(asks) => CommandResult::info(said(asks)),
+    let change = Change {
+        asks: Some(to),
+        asks_in: None,
+    };
+    match flip(service, store.as_deref(), change, by).await {
+        Ok(now) => CommandResult::info(said(now.asks)),
         Err(e) => CommandResult::info(e.to_string()),
     }
 }
