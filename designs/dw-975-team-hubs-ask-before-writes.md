@@ -108,6 +108,7 @@ A runtime `/api/policy/rules` allow also names the call and lifts the default, b
 - **Routes are unchanged.** A `RequireApproval` from policy already travels each existing route: the turn's prompt, mcp_gate's routed ask, the boss chat for unattended work (DW-968), Slack and the web UI. It is parked for a remote caller.
 - **An agent on its own is still asked,** because policy decisions aren't lifted by `on_its_own`.
 - **Act fully:** an agent at Act fully keeps its own rules. Act fully exists only with a computer gate, which only a Desk hub has, and a Desk hub has no defaults. Nothing more is needed.
+- **Desk's board sync is never held by the defaults.** It carries a change the person just made on their own board. `ToolGates.board_sync` is set for a remote MCP program caller: a paired device's token, or a linked hub's sync marked `BOARD_SYNC_CALLER`. `gate_with` turns it into `PolicyContext.board_sync`, but only for the board's own tools (`workforce_core::desk::syncs_a_board`, built over the `BOARD_SYNC_*` lists that also make the device surface). The engine skips its defaults for such a call, and the admin's rules still decide it. Because the mark is not a credential, its reach stops at those ticket tools.
 - **WASM skills and workflow tool steps can't ask.** Their connector writes are refused on a team hub, in the invoker's existing words ("…which a skill cannot prompt for"), and the reason says an admin can allow them. This is what any ask already does there. A test pins it.
 
 ### 7. local-mcp applies `approval_requirement`
@@ -132,6 +133,7 @@ local-mcp ran adapter tools straight through. Now:
 - **A tool's own `approval_requirement` together with a default ask:** policy's reason is kept and Always-Allow stays withdrawn (`combine_with_tool_requirement`).
 - **Money tools:** `moves_money` still asks independently. A default ask only adds the same prompt.
 - **`freeagent.api` with GET on a team hub:** it runs, because its effect says it reads. With POST, it asks.
+- **A board sync that calls a tool outside its board's lists** (`freeagent.api`, `jira.delete_issue`): it is asked, like any other caller.
 - **Two or more replicas:** the defaults are built from config at boot. There is no state and no migration.
 
 ## Code rules
