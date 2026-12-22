@@ -173,7 +173,7 @@ pub fn read_only_adapter_tools() -> Vec<&'static str> {
     #[cfg(feature = "jira")]
     tools.extend_from_slice(jira::READ_TOOLS);
     #[cfg(feature = "linear")]
-    tools.extend_from_slice(linear::READ_TOOLS);
+    tools.extend(linear::read_tools());
     #[cfg(feature = "metabase")]
     tools.extend_from_slice(metabase::READ_TOOLS);
     #[cfg(feature = "postmark")]
@@ -199,7 +199,7 @@ pub fn outside_reads() -> Vec<String> {
     #[cfg(feature = "jira")]
     tools.extend_from_slice(jira::READ_TOOLS);
     #[cfg(feature = "linear")]
-    tools.extend_from_slice(linear::READ_TOOLS);
+    tools.extend(linear::read_tools());
     #[cfg(feature = "metabase")]
     tools.extend_from_slice(metabase::READ_TOOLS);
     #[cfg(feature = "notion")]

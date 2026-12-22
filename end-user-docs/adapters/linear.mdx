@@ -1,11 +1,11 @@
 ---
 title: Linear
-description: Work with Linear issues, comments, documents, teams, and projects.
+description: Work with Linear issues, comments, labels, projects, initiatives, documents, and teams.
 ---
 
 # Linear adapter
 
-Manage your Linear workspace directly through agents. This skill provides tools to read, create, update, and search for Linear issues, comments, documents, teams, projects, and workflow states.
+Manage your Linear workspace directly through agents. This skill provides tools to read, create, update, and search for Linear issues, comments, labels, projects, initiatives, documents, teams, and workflow states.
 
 ## Authentication
 
@@ -22,38 +22,71 @@ You can connect to multiple Linear workspaces. Configure them in your skill's `c
 
 ## Available tools
 
-The Linear skill provides over 20 tools. Here are the key categories:
+The Linear skill provides over 70 tools. Here are the key categories:
 
-### Issues & Comments
+### Issues
 - `linear.issue_list`: List issues with filters.
 - `linear.issue_get`: Get a single issue by its identifier (like `ENG-42`).
-- `linear.issue_create`: Create a new issue.
-- `linear.issue_update`: Update an existing issue.
-- `linear.issue_bulk_update`: Update multiple issues at once.
-- `linear.issue_link`: Create a relation between two issues (blocks, blocked_by, related, duplicate).
+- `linear.issue_search`: Full-text search for issues.
+- `linear.issue_create` / `linear.issue_update`: Create or change an issue, including its due date, estimate, cycle, parent, milestone, subscribers, project and team.
+- `linear.issue_bulk_update`: Change up to 50 issues at once, all or none (state, priority, assignee, project, milestone, cycle, estimate, due date or parent).
+- `linear.issue_cancel`: Move an issue to its team's canceled state, with an optional comment.
+- `linear.issue_archive` / `linear.issue_unarchive`: Archive an issue, or restore it (also from the trash).
+- `linear.issue_delete`: Move an issue and its sub-issues to the trash.
+- `linear.issue_link` / `linear.issue_relation_delete`: Relate two issues (blocks, blocked_by, related, duplicate), or remove the relation.
 - `linear.issue_children`: List child (sub) issues of a parent.
 - `linear.issue_history`: What happened to an issue: changes of state, assignee, priority, estimate, cycle, parent, labels and links, by whom.
-- `linear.issue_search`: Full-text search for issues.
-- `linear.comment_list`: List comments on an issue.
-- `linear.comment_add`: Add a comment to an issue.
+- `linear.issue_subscribe` / `linear.issue_unsubscribe`: Follow or unfollow an issue's updates.
+- `linear.attachment_link` / `linear.attachment_delete`: Link a web page to an issue, or remove a link.
+- `linear.cycles_list`: List a team's cycles.
+
+### Comments
+- `linear.comment_list` / `linear.comment_add`: Read and add comments on an issue.
+- `linear.comment_update` / `linear.comment_delete`: Edit or delete a comment.
+- `linear.comment_resolve` / `linear.comment_unresolve`: Resolve or reopen a comment thread.
+
+### Labels
+- `linear.labels_list`: List labels and label groups, by team, group or name.
+- `linear.label_create` / `linear.label_update`: Create or change a label or label group.
+- `linear.label_retire` / `linear.label_restore`: Stop a label being used, or allow it again.
+- `linear.label_delete`: Delete a label for good.
+- `linear.issue_labels_update`: Add, remove or set one issue's labels.
+- `linear.issue_labels_bulk_update`: Add, remove or set the labels of up to 50 issues at once.
+
+### Projects
+- `linear.project_list` / `linear.project_get`: List and get projects, by id, slug or URL.
+- `linear.project_create` / `linear.project_update`: Create or change a project.
+- `linear.project_archive` / `linear.project_unarchive` / `linear.project_delete`: Archive, restore or trash a project.
+- `linear.project_statuses_list`: List the workspace's project statuses.
+- `linear.project_milestone_create` / `linear.project_milestone_update` / `linear.project_milestone_delete`: Manage a project's milestones.
+- `linear.project_updates_list` / `linear.project_update_create` / `linear.project_update_edit` / `linear.project_update_archive` / `linear.project_update_unarchive`: Read and post project updates with their health.
+- `linear.project_relation_create` / `linear.project_relation_delete`: Add or remove a dependency between projects.
+
+### Initiatives
+- `linear.initiatives_list` / `linear.initiative_get`: List and get initiatives.
+- `linear.initiative_create` / `linear.initiative_update`: Create or change an initiative.
+- `linear.initiative_archive` / `linear.initiative_unarchive` / `linear.initiative_delete`: Archive, restore or trash an initiative.
+- `linear.initiative_projects_update`: Add projects to an initiative or take them out.
 
 ### Documents
-- `linear.document_get`: Get a document by its UUID or URL. The `content` field is returned as Markdown.
-- `linear.document_list`: List documents, optionally filtered by project.
-- `linear.document_create`: Create a new document. Provide content as Markdown.
-- `linear.document_update`: Update an existing document.
-- `linear.document_delete`: Delete a document.
-- `linear.document_search`: Search documents by title.
+- `linear.document_get`: Get a document by its id, slug or URL. The `content` field is returned as Markdown.
+- `linear.document_list`: List documents, filtered by project, initiative, team, creator, title or time changed.
+- `linear.document_search`: Search documents by their title and text.
+- `linear.document_create`: Create a document in a project, initiative, team or issue, or under another document. Provide content as Markdown.
+- `linear.document_update`: Change a document, or move it to another place.
+- `linear.document_delete` / `linear.document_unarchive`: Move a document to the trash, or restore it.
 
-### Teams, Projects & Metadata
+### Teams & metadata
 - `linear.states_list`: List workflow states for a team.
 - `linear.teams_list`: List all teams.
-- `linear.project_list` / `linear.project_get`: List and get projects.
-- `linear.labels_list`: List issue labels.
 - `linear.members_list`: List workspace members.
 - `linear.view_ordering`: How a view orders its issues: a custom view's settings, or your own setting for a kind of team view (Linear's API reads no team's own settings).
 
-All tools support an optional `workspace` parameter for multi-workspace setups.
+All tools support an optional `workspace` parameter for multi-workspace setups. The label, cycle, project, project update, initiative and document lists take `limit` and `after`, and return `next_cursor` when there is another page; `linear.issue_list` returns `page_info` instead.
+
+### Approval
+
+A person approves every call of `linear.label_delete`, `linear.issue_delete`, `linear.project_delete`, `linear.initiative_delete`, `linear.document_delete` and `linear.issue_labels_bulk_update` first, unless the agent acts on its own.
 
 ## Webhooks (Event sources)
 
