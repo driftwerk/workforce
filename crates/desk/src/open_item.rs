@@ -65,6 +65,8 @@ pub fn settled_by(i: &OpenItem) -> Option<crate::update::SettledBy> {
 pub const DONE_WHY: &str = "You did it.";
 /// Why an item closed when the person dropped it unanswered.
 pub const DROPPED_WHY: &str = "You dropped it.";
+/// Why a session's question closed when the person set it aside.
+pub const SET_ASIDE_WHY: &str = "You set it aside unanswered.";
 /// How an item the person left to Desk to decide closed begins.
 pub const DELEGATED_WHY: &str = "You left it to Desk";
 
@@ -404,6 +406,9 @@ pub fn order_text_key(text: &str, sessions: &[Uuid]) -> String {
     let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
     format!("order:text:{}:{hex}", ids.join(","))
 }
+
+/// What a waiting item's key starts with: `waiting:{session}:{message}`.
+pub const WAITING_KEY: &str = "waiting:";
 
 /// What every stalled session's item's key starts with.
 pub const STALLED_KEY: &str = "stalled:";

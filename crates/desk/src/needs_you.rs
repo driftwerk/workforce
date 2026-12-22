@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::model::text_enum;
 use crate::open_item::{
     matching_option, ClosedBy, NewItem, OpenItem, OpenKind, OpenState, DELEGATED_WHY, DONE_WHY,
-    DROPPED_WHY,
+    DROPPED_WHY, SET_ASIDE_WHY, WAITING_KEY,
 };
 
 text_enum!(NeedsKind {
@@ -125,13 +125,18 @@ const APPROVAL_KEY: &str = "approval:";
 
 /// The channel an item titled `title` is shown as.
 pub fn channel_of(title: &str) -> String {
-    let slug = crate::rooms::slug_for(title);
-    let mut name = format!("needs-you-{slug}");
-    if name.chars().count() > CHANNEL_CHARS {
-        name = name.chars().take(CHANNEL_CHARS).collect();
-        name.truncate(name.trim_end_matches('-').len());
-    }
+    let name: String = format!("needs-you-{}", crate::rooms::slug_for(title))
+        .chars()
+        .take(CHANNEL_CHARS)
+        .collect();
     name.trim_end_matches('-').to_string()
+}
+
+/// `text` trimmed, when there is any.
+fn given(text: Option<&str>) -> Option<String> {
+    text.map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
 }
 
 /// When an item snoozed at `now` with `snooze` wakes, in `tz`.
@@ -165,7 +170,9 @@ pub fn blocks(item: &OpenItem) -> bool {
 /// Where `item` stands, at `now`.
 pub fn state_of(item: &OpenItem, now: DateTime<Utc>) -> NeedsState {
     match (item.state, item.closed_by, item.closed_why.as_deref()) {
-        (OpenState::Closed, Some(ClosedBy::Person), Some(DROPPED_WHY)) => NeedsState::Dismissed,
+        (OpenState::Closed, Some(ClosedBy::Person), Some(DROPPED_WHY | SET_ASIDE_WHY)) => {
+            NeedsState::Dismissed
+        }
         (OpenState::Closed, Some(ClosedBy::Person), Some(DONE_WHY)) => NeedsState::Done,
         (OpenState::Closed, Some(ClosedBy::Person), Some(w)) if w.starts_with(DELEGATED_WHY) => {
             NeedsState::Delegated
@@ -179,26 +186,28 @@ pub fn state_of(item: &OpenItem, now: DateTime<Utc>) -> NeedsState {
 
 /// What came of a settled item, in one line.
 fn result_of(item: &OpenItem, state: NeedsState) -> Option<String> {
-    let why = item
-        .closed_why
-        .as_deref()
-        .map(str::trim)
-        .filter(|w| !w.is_empty());
+    let why = given(item.closed_why.as_deref());
     match state {
         NeedsState::Open | NeedsState::Snoozed => None,
         NeedsState::Dismissed => Some("Marked as not needed. Desk stopped tracking it.".into()),
-        NeedsState::Resolved => {
-            Some(why.map_or_else(|| "It was settled without you.".to_string(), str::to_string))
-        }
-        NeedsState::Answered | NeedsState::Delegated | NeedsState::Done => why.map(str::to_string),
+        NeedsState::Resolved => Some(why.unwrap_or_else(|| "It was settled without you.".into())),
+        NeedsState::Answered | NeedsState::Delegated | NeedsState::Done => why,
     }
 }
 
-/// Whether how `item` was settled, as `state`, can be taken back.
+/// Whether `item` is a session's question, whose answer or setting aside
+/// went to the session itself.
+pub fn sessions_own(item: &OpenItem) -> bool {
+    item.line_message.is_some() || item.dedupe_key.starts_with(WAITING_KEY)
+}
+
+/// Whether how `item` was settled, as `state`, can be taken back: not
+/// what settled by itself, nor what already reached its session.
 fn undoable(item: &OpenItem, state: NeedsState) -> bool {
     match state {
-        NeedsState::Dismissed | NeedsState::Done => true,
-        NeedsState::Answered | NeedsState::Delegated => item.line_message.is_none(),
+        NeedsState::Dismissed => item.line_message.is_none(),
+        NeedsState::Done => true,
+        NeedsState::Answered | NeedsState::Delegated => !sessions_own(item),
         NeedsState::Open | NeedsState::Snoozed | NeedsState::Resolved => false,
     }
 }
@@ -209,11 +218,6 @@ fn undoable(item: &OpenItem, state: NeedsState) -> bool {
 /// first when it is none of them.
 pub fn choices_of(item: &OpenItem, full: bool) -> Vec<Choice> {
     let offer = item.offer(full);
-    let given = |r: Option<&str>| {
-        r.map(str::trim)
-            .filter(|r| !r.is_empty())
-            .map(str::to_string)
-    };
     let recommended = given(offer.recommendation.as_deref());
     let named = recommended
         .as_deref()
@@ -248,18 +252,8 @@ pub fn needs_item(item: &OpenItem, full: bool, now: DateTime<Utc>) -> Option<Nee
         state,
         blocking: blocks(item),
         what: item.text.trim().to_string(),
-        why: item
-            .cant_decide
-            .as_deref()
-            .map(str::trim)
-            .filter(|w| !w.is_empty())
-            .map(str::to_string),
-        holding_up: item
-            .holding_up
-            .as_deref()
-            .map(str::trim)
-            .filter(|h| !h.is_empty())
-            .map(str::to_string),
+        why: given(item.cant_decide.as_deref()),
+        holding_up: given(item.holding_up.as_deref()),
         source: item.source.clone(),
         since: item.opened_at,
         choices: choices_of(item, full),
@@ -497,6 +491,36 @@ mod tests {
         assert!(
             !needs_item(&answered_session, false, now).unwrap().undo,
             "the session has the answer"
+        );
+        let set_aside = needs_item(
+            &OpenItem {
+                line_message: Some(Uuid::new_v4()),
+                ..closed(ClosedBy::Person, SET_ASIDE_WHY)
+            },
+            false,
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            (set_aside.state, set_aside.undo),
+            (NeedsState::Dismissed, false),
+            "a session's question set aside stays set aside"
+        );
+        let answered_wait = OpenItem {
+            dedupe_key: format!("{WAITING_KEY}s:m"),
+            ..closed(ClosedBy::Person, "You answered: Erase now")
+        };
+        assert!(
+            !needs_item(&answered_wait, false, now).unwrap().undo,
+            "the waiting session has the answer"
+        );
+        let dropped_wait = OpenItem {
+            dedupe_key: format!("{WAITING_KEY}s:m"),
+            ..closed(ClosedBy::Person, DROPPED_WHY)
+        };
+        assert!(
+            needs_item(&dropped_wait, false, now).unwrap().undo,
+            "nothing went to the session"
         );
         let mut snoozed = item(Some(NeedsKind::Followup));
         snoozed.snoozed_until = Some(now + Duration::hours(1));

@@ -6,13 +6,13 @@
 
 use std::collections::HashSet;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use uuid::Uuid;
 use workforce_core::desk::Importance;
 use workforce_desk::crew::{ItemRefused, NeedsAct};
 use workforce_desk::needs_you::{
-    choices_of, listed, needs_item, snoozed_till, NeedsItem, NeedsState, KEPT_SETTLED,
+    choices_of, listed, needs_item, sessions_own, snoozed_till, NeedsItem, NeedsState, KEPT_SETTLED,
 };
 use workforce_desk::open_item::{ClosedBy, OpenItem, OpenState, DELEGATED_WHY};
 
@@ -42,7 +42,22 @@ fn popup_body(n: &NeedsItem) -> String {
         .collect()
 }
 
+/// Whether `state` is the person's answer, theirs or left to Desk.
+fn answered(state: NeedsState) -> bool {
+    matches!(state, NeedsState::Answered | NeedsState::Delegated)
+}
+
 impl CrewHub {
+    /// `item` as the person's Needs you list shows it at `now`: nothing
+    /// suggested at Act fully, and no Undo of an answer a boss that can't
+    /// be told otherwise already has.
+    fn needs_shown(&self, item: &OpenItem, now: DateTime<Utc>) -> Option<NeedsItem> {
+        needs_item(item, self.acts_fully(&item.boss), now).map(|n| NeedsItem {
+            undo: n.undo && !(answered(n.state) && self.runs_classic(&item.boss)),
+            ..n
+        })
+    }
+
     /// The popup item `item`'s card in `service`'s DM with `owner` carries:
     /// its first card's, while it waits on them in their Needs you list,
     /// once however many replicas post it.
@@ -62,7 +77,8 @@ impl CrewHub {
             .ok()
             .flatten()
             .filter(|i| i.anchor.is_none())?;
-        let n = needs_item(&i, self.acts_fully(&i.boss), Utc::now())
+        let n = self
+            .needs_shown(&i, Utc::now())
             .filter(|n| n.state == NeedsState::Open)?;
         let sending = Sending {
             title: n.title.chars().take(TITLE_MAX).collect(),
@@ -81,6 +97,10 @@ impl CrewHub {
             .inspect_err(|e| tracing::warn!(item = %item, error = %format!("{e:#}"), "an item of the person's Needs you didn't pop up: it is in their list"))
             .ok()
             .flatten()
+            .map(|mut ride| {
+                ride.shown.needs_kind = Some(n.kind.as_str().to_string());
+                ride
+            })
     }
 
     /// Item `item`'s card was posted as `message`: its first is the anchor
@@ -168,7 +188,7 @@ impl CrewHub {
         Ok(listed(
             items
                 .iter()
-                .filter_map(|i| needs_item(i, self.acts_fully(&i.boss), now))
+                .filter_map(|i| self.needs_shown(i, now))
                 .collect(),
         ))
     }
@@ -215,7 +235,8 @@ impl CrewHub {
         self.show_asks().await;
         self.needs_moved().await;
         let now = read(id).await?;
-        needs_item(&now, self.acts_fully(&now.boss), Utc::now()).ok_or(ItemRefused::NotFound)
+        self.needs_shown(&now, Utc::now())
+            .ok_or(ItemRefused::NotFound)
     }
 
     /// The person answers `item` with `answer`, which its result says
@@ -286,63 +307,80 @@ impl CrewHub {
     }
 
     /// Takes back how the person settled `item`: it waits on them again,
-    /// and its boss is told. A session's question whose answer the session
-    /// already has can't be taken back here.
+    /// and a boss that runs as one conversation is told not to act on
+    /// what they did. Reopened first, so of two at once only one tells it;
+    /// when it can't be told, `item` is closed again as it was.
     async fn undo_needs(&self, item: &OpenItem) -> Result<(), ItemRefused> {
-        let n = needs_item(item, false, Utc::now()).ok_or(ItemRefused::NotFound)?;
+        let store = self.desk.store();
+        let n = self
+            .needs_shown(item, Utc::now())
+            .ok_or(ItemRefused::NotFound)?;
         if n.state == NeedsState::Snoozed {
-            return self
-                .desk
-                .store()
+            return store
                 .item_snooze(item.id, None)
                 .await
                 .map_err(|e| ItemRefused::Cant(Self::item_err(e)))
                 .map(drop);
         }
         if !n.undo {
-            return Err(ItemRefused::Cant(match item.line_message {
-                Some(_) if item.state == OpenState::Closed => {
-                    "The session already has your answer: tell it in its chat if you've changed your mind."
+            return Err(ItemRefused::Cant(
+                match n.state {
+                    NeedsState::Dismissed if sessions_own(item) => {
+                        "You set the session's question aside: tell it in its chat if you want to answer after all."
+                    }
+                    s if answered(s) && sessions_own(item) => {
+                        "The session already has your answer: tell it in its chat if you've changed your mind."
+                    }
+                    s if answered(s) => {
+                        "Desk already has your answer: tell it in your DM if you've changed your mind."
+                    }
+                    _ => "There is nothing to take back.",
                 }
-                _ => "There is nothing to take back.",
-            }
-            .into()));
+                .into(),
+            ));
         }
-        if !self.runs_classic(&item.boss) {
-            let said = format!(
-                "The person took back what they did with {}: it waits on them again. Don't act on their earlier answer.",
-                crate::boss::notices::quoted_own(&item.headline(), "their item")
-            );
-            let how = format!(
-                "item:{}:undone:{}",
-                item.id,
-                item.closed_at.unwrap_or_default().timestamp_millis()
-            );
-            self.notice_conversing(
+        if !store
+            .item_reopen(item.id)
+            .await
+            .map_err(|e| ItemRefused::Cant(Self::item_err(e)))?
+        {
+            return Err(ItemRefused::Cant(
+                "It was asked again meanwhile: answer the newer one.".into(),
+            ));
+        }
+        if self.runs_classic(&item.boss) {
+            return Ok(());
+        }
+        let said = format!(
+            "The person took back what they did with {}: it waits on them again. Don't act on their earlier answer.",
+            crate::boss::notices::quoted_own(&item.headline(), "their item")
+        );
+        let how = format!(
+            "item:{}:undone:{}",
+            item.id,
+            item.closed_at.unwrap_or_default().timestamp_millis()
+        );
+        let told = self
+            .notice_conversing(
                 &item.boss,
                 Some(item.id),
                 item.session.map(|s| format!("session:{s}")),
                 how,
                 said,
             )
-            .await
-            .map_err(|_| {
-                ItemRefused::Cant(
-                    "That didn't reach Desk just now, so nothing changed: try again.".into(),
-                )
-            })?;
+            .await;
+        if told.is_ok() {
+            return Ok(());
         }
-        let reopened = self
-            .desk
-            .store()
-            .item_reopen(item.id)
-            .await
-            .map_err(|e| ItemRefused::Cant(Self::item_err(e)))?;
-        match reopened {
-            true => Ok(()),
-            false => Err(ItemRefused::Cant(
-                "It was asked again meanwhile: answer the newer one.".into(),
-            )),
+        let (by, why) = (
+            item.closed_by.unwrap_or(ClosedBy::Person),
+            item.closed_why.as_deref().unwrap_or_default(),
+        );
+        if let Err(e) = store.item_close(item.id, by, why).await {
+            tracing::warn!(item = %item.id, error = %format!("{e:#}"), "an item taken back that its boss wasn't told of didn't close again");
         }
+        Err(ItemRefused::Cant(
+            "That didn't reach Desk just now, so nothing changed: try again.".into(),
+        ))
     }
 }

@@ -257,7 +257,113 @@ async fn you_decide_desk_goes_with_the_suggestion_or_hands_it_to_the_boss() {
             left.result.as_deref(),
             Some("You left it to Desk: it went with “Dublin”.")
         );
-        assert!(left.undo);
+        assert!(!left.undo, "its boss already has the answer");
+        assert!(matches!(
+            crew.needs_act(item.id, NeedsAct::Undo).await,
+            Err(ItemRefused::Cant(why)) if why.contains("already has your answer")
+        ));
+        assert_eq!(popups(item.id).await, 0);
+    })
+    .await;
+}
+
+/// A session's question set aside from its form is dismissed for good: its
+/// popup settles, and Undo says in words that the session has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn setting_a_sessions_question_aside_dismisses_it_for_good() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        notices().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, crew, d, _llm) = overseeing(
+            dir.path(),
+            pool,
+            "ok",
+            "[oversight]\nenabled = true\nlevel = \"watch\"\n",
+            &[],
+        )
+        .await;
+        let s = new_session(&d, dir.path(), "acme-api").await;
+        let asked = d
+            .line_call(
+                s.id,
+                "ask",
+                &json!({"to": "desk", "text": "May I drop the legacy table?", "wait_seconds": 60}),
+                Some(std::time::Duration::from_millis(10)),
+            )
+            .await
+            .unwrap();
+        let ask: uuid::Uuid = serde_json::from_value(asked["id"].clone()).unwrap();
+        let item = eventually("its item", async || {
+            d.store().item_of_line(ask).await.unwrap()
+        })
+        .await;
+        let item = anchored(&d, item.id).await;
+        eventually("its popup", async || {
+            (popups(item.id).await == 1).then_some(())
+        })
+        .await;
+
+        let dropped = crew.needs_act(item.id, NeedsAct::Dismiss).await.unwrap();
+        assert_eq!(dropped.state, NeedsState::Dismissed);
+        assert!(!dropped.undo, "the session's question stays set aside");
+        assert_eq!(popups(item.id).await, 0);
+        assert!(matches!(
+            crew.needs_act(item.id, NeedsAct::Undo).await,
+            Err(ItemRefused::Cant(why)) if why.contains("set the session's question aside")
+        ));
+    })
+    .await;
+}
+
+/// Two hubs on one database: a question one has given the person is
+/// neither posted nor popped up again by the other, and both settling its
+/// popup at once settle it once.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_hubs_make_one_item_one_popup_and_settle_it_once() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        notices().await;
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let watch = "[oversight]\nenabled = true\nlevel = \"watch\"\n";
+        let other = desk(pool.clone(), two.path()).await;
+        let (_overseer, crew, d, _llm) = overseeing(one.path(), pool, "ok", watch, &[]).await;
+        let (overseer2, crew2, _, _llm2) =
+            overseeing_on(two.path(), other, "ok", watch, &[], FAST).await;
+        let s = new_session(&d, one.path(), "acme-web").await;
+        let asked = d
+            .line_call(
+                s.id,
+                "ask",
+                &json!({"to": "desk", "text": "May I rotate the signing key?", "wait_seconds": 60}),
+                Some(std::time::Duration::from_millis(10)),
+            )
+            .await
+            .unwrap();
+        let ask: uuid::Uuid = serde_json::from_value(asked["id"].clone()).unwrap();
+        let item = eventually("its item", async || {
+            d.store().item_of_line(ask).await.unwrap()
+        })
+        .await;
+        let item = anchored(&d, item.id).await;
+        eventually("its popup", async || {
+            (popups(item.id).await == 1).then_some(())
+        })
+        .await;
+
+        let q = d.store().line_message(ask).await.unwrap().unwrap();
+        crew2.post_question(&q).await;
+        assert!(super::items::dm_posts(&overseer2, "acme-web asks:").is_empty());
+        assert_eq!(popups(item.id).await, 1, "one popup");
+
+        d.store()
+            .item_close(
+                item.id,
+                workforce_desk::open_item::ClosedBy::Boss,
+                "Not needed.",
+            )
+            .await
+            .unwrap();
+        let (a, b) = tokio::join!(crew.settle_alerts(), crew2.settle_alerts());
+        assert_eq!(a + b, 1, "settled once");
         assert_eq!(popups(item.id).await, 0);
     })
     .await;

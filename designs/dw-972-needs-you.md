@@ -268,7 +268,7 @@ All colours come from tokens (`--surface`, `--raised`, `--card-fill`, `--border`
 
 ### 4.1 Store
 
-Desk migration **`V112__needs_you_nudges.sql`** adds:
+Desk migration **`V<next>__needs_you_nudges.sql`**, at the next free version when PR 2 is built (the grouped approvals work, DW-970, takes the one after V111), adds:
 - `nudges INT NOT NULL DEFAULT 0`;
 - `next_nudge_at TIMESTAMPTZ`;
 - `nudge_lease TIMESTAMPTZ`;
@@ -352,7 +352,7 @@ Stacked PRs. Each comes as a hub and Desk pair, with Desk's `hub.ref` pinned to 
 | PR | Hub | Desk |
 |---|---|---|
 | 1 | V111, `needs_you` model, store functions, `needs_you`/`settle_alerts`, notices V004 and `needs`, routes, thread opening brief, `crew.work` settle, feature flag | Sidebar section, item view with the decision card, popup with Answer and Snooze 1h, History tag |
-| 2 | V112, nudges, roundups, cadence `needs_you_at` | Roundup rows, Snoozed fold wake |
+| 2 | The next free Desk migration, nudges, roundups, cadence `needs_you_at` | Roundup rows, Snoozed fold wake |
 | 3 | `crew.work needs`, stalled sessions, email monitor setup, prompt lines | Kinds' pills and wording |
 | 4 | Approval cards and plans as items | Approval and plan choices on the card |
 

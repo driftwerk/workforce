@@ -276,6 +276,7 @@ fn shown(taken: Notice) -> DeskNotification {
         open: taken.open,
         importance: taken.importance,
         needs: taken.item,
+        needs_kind: None,
     }
 }
 

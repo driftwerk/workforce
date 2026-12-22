@@ -265,7 +265,7 @@ fn line_closed(
             format!("{session} went ahead without your answer."),
         )),
         Asked::Withdrawn => Some((ClosedBy::Session, "The session withdrew it.".into())),
-        Asked::Dismissed => Some((ClosedBy::Person, "You set it aside unanswered.".into())),
+        Asked::Dismissed => Some((ClosedBy::Person, open_item::SET_ASIDE_WHY.into())),
     }
 }
 
