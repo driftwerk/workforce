@@ -293,9 +293,28 @@ pub(crate) async fn thread(
     anchor: &str,
 ) -> Result<Conversation> {
     let child = ensured(bosses, sessions, session, main, None, anchor).await?;
-    let brief = [None, said(sessions, main.id, None, SeedScope::Main)?];
+    let brief = [
+        on_row(sessions, main.id, anchor)?,
+        said(sessions, main.id, None, SeedScope::Main)?,
+    ];
     begun(bosses, &child, brief).await?;
     Ok(child)
+}
+
+/// What the row `anchor` of `main`'s DM says, which a thread on it is
+/// about: a question to the person is settled with what they answer there.
+fn on_row(sessions: &dyn SessionStore, main: Uuid, anchor: &str) -> Result<Option<String>> {
+    Ok(sessions.get(&main.to_string())?.and_then(|dm| {
+        dm.messages
+            .iter()
+            .find(|m| m.id == anchor)
+            .map(|m| {
+                format!(
+                    "This thread is on this row of your DM with the person: “{}”. When it asks them something and they answer here, carry their answer out and settle it with crew.ask_person action settle.",
+                    m.content.trim()
+                )
+            })
+    }))
 }
 
 /// The child of `main` for `item`, or the thread on `anchor`, in the

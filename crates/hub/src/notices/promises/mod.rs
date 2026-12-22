@@ -480,6 +480,7 @@ impl Ending {
             importance,
             key: Some(key(p.id)),
             exempt: true,
+            item: None,
         })
     }
 }

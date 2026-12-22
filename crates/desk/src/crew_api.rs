@@ -24,8 +24,8 @@ use serde_json::json;
 
 use crate::api::{Authorize, Signed};
 use crate::crew::{
-    By, Card, Crew, Filter, GroupBoss, ItemRefused, Kind, ManagerView, RoundupNow, SuggestionState,
-    UndoRefused,
+    By, Card, Crew, Filter, GroupBoss, ItemRefused, Kind, ManagerView, NeedsAct, RoundupNow,
+    SuggestionState, UndoRefused,
 };
 use crate::preference::{plain_when, PrefScope, PrefState, Preference};
 use crate::preference_store::PrefChange;
@@ -375,6 +375,72 @@ async fn item_done(
         Err(r) => return r,
     };
     item_result(s.crew.done_item(id).await)
+}
+
+/// The person's Needs you list: what waits on them, blocking work first.
+async fn needs_you(State(s): S, h: HeaderMap, Query(q): Query<TokenQuery>) -> Response {
+    if let Err(r) = guard(&s, &h, q.token.as_deref()).await {
+        return r;
+    }
+    match s.crew.needs_listed().await {
+        Ok(items) => Json(json!({ "items": items })).into_response(),
+        Err(why) => error(StatusCode::SERVICE_UNAVAILABLE, why),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct NeedsBody {
+    #[serde(default)]
+    answer: Option<String>,
+    #[serde(default)]
+    until: Option<String>,
+}
+
+/// What `act`, with `body`, asks of an item; why not, in words.
+fn needs_act_of(act: &str, body: NeedsBody) -> Result<NeedsAct, &'static str> {
+    match act {
+        "answer" => body
+            .answer
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .map(NeedsAct::Answer)
+            .ok_or("Say your answer."),
+        "snooze" => body
+            .until
+            .as_deref()
+            .and_then(|u| crate::needs_you::Snooze::parse(u).ok())
+            .map(NeedsAct::Snooze)
+            .ok_or("Say until when: hour, tomorrow or week."),
+        "wake" => Ok(NeedsAct::Wake),
+        "dismiss" => Ok(NeedsAct::Dismiss),
+        "delegate" => Ok(NeedsAct::Delegate),
+        "done" => Ok(NeedsAct::Done),
+        "undo" => Ok(NeedsAct::Undo),
+        _ => Err("Say answer, snooze, wake, dismiss, delegate, done or undo."),
+    }
+}
+
+/// The person answers, snoozes, dismisses, delegates, does or takes back
+/// an item of their Needs you list: the item as it is now.
+async fn needs_you_act(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Path((id, act)): Path<(String, String)>,
+    body: Option<Json<NeedsBody>>,
+) -> Response {
+    let id = match own(&s, &h, q.token.as_deref(), (&id, Card::Item), GONE).await {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let act = match needs_act_of(&act, body.map(|Json(b)| b).unwrap_or_default()) {
+        Ok(act) => act,
+        Err(why) => return error(StatusCode::BAD_REQUEST, why),
+    };
+    match s.crew.needs_act(id, act).await {
+        Ok(item) => Json(json!({ "item": item })).into_response(),
+        Err(e) => item_result(Err(e)),
+    }
 }
 
 /// The person is typing in `agent`'s DM: Desk sends it every few seconds
@@ -969,6 +1035,8 @@ pub(crate) fn crew_router(desk: Desk, auth: Arc<dyn Authorize>, crew: Arc<dyn Cr
         .route("/api/desk/items/{id}/drop", post(item_drop))
         .route("/api/desk/items/{id}/done", post(item_done))
         .route("/api/desk/items/{id}/always", post(item_always))
+        .route("/api/desk/needs-you", get(needs_you))
+        .route("/api/desk/needs-you/{id}/{act}", post(needs_you_act))
         .route("/api/desk/handled", get(handled))
         .route("/api/desk/dm/{agent}/typing", post(dm_typing))
         .route("/api/desk/updates/{agent}", get(updates_of))
@@ -1089,6 +1157,21 @@ mod tests {
                 _ => Err(ItemRefused::NotFound),
             }
         }
+        async fn needs_listed(&self) -> Result<Vec<crate::needs_you::NeedsItem>, String> {
+            Ok(vec![needs_item(1)])
+        }
+        async fn needs_act(
+            &self,
+            id: uuid::Uuid,
+            act: NeedsAct,
+        ) -> Result<crate::needs_you::NeedsItem, ItemRefused> {
+            self.0.lock().push(format!("{act:?}"));
+            match id.as_u128() {
+                1 => Ok(needs_item(1)),
+                2 => Err(ItemRefused::Closed),
+                _ => Err(ItemRefused::NotFound),
+            }
+        }
         fn dm_typing(&self, agent: &str) -> bool {
             self.0.lock().push(format!("typing {agent}"));
             agent == "desk"
@@ -1096,6 +1179,131 @@ mod tests {
         fn presence(&self, attending: bool, dm: Option<&str>) {
             self.0.lock().push(format!("presence {attending} {dm:?}"));
         }
+    }
+
+    fn needs_item(n: u128) -> crate::needs_you::NeedsItem {
+        let mut new = crate::open_item::NewItem::ask(
+            "desk",
+            crate::open_item::OpenKind::Ask,
+            None,
+            "Which fix?",
+        );
+        new.needs = Some(crate::needs_you::NeedsKind::Decision);
+        let item = crate::open_item::OpenItem {
+            id: uuid::Uuid::from_u128(n),
+            boss: "desk".into(),
+            owner: "you".into(),
+            kind: new.kind,
+            session: None,
+            line_message: None,
+            text: new.text,
+            holding_up: None,
+            recommendation: None,
+            options: vec!["Warm runner".into()],
+            generalizes: None,
+            done_when: None,
+            dedupe_key: new.dedupe_key,
+            opened_at: Utc::now(),
+            last_said_at: None,
+            said_count: 1,
+            raised_at: None,
+            sessions: vec![],
+            prefer_scope: None,
+            changed_at: Utc::now(),
+            state: crate::open_item::OpenState::Open,
+            closed_at: None,
+            closed_by: None,
+            closed_why: None,
+            layout: Default::default(),
+            cant_decide: None,
+            due_at: None,
+            chased_at: None,
+            delivered_at: None,
+            needs: new.needs,
+            source: None,
+            option_notes: BTreeMap::new(),
+            snoozed_until: None,
+            anchor: None,
+        };
+        crate::needs_you::needs_item(&item, false, Utc::now()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_needs_you_routes_list_and_act_on_items() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let d = desk(pool, dir.path()).await;
+            let hub = Arc::new(Hub::default());
+            let app = crew_router(d, Arc::new(Bearer), hub.clone());
+            let (status, listed) = call(&app, "GET", "/api/desk/needs-you").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(listed["items"][0]["kind"], "decision");
+            assert_eq!(listed["items"][0]["choices"][0]["label"], "Warm runner");
+            let act =
+                |n: u128, a: &str| format!("/api/desk/needs-you/{}/{a}", uuid::Uuid::from_u128(n));
+            let (status, done) = call_json(
+                &app,
+                &act(1, "answer"),
+                &json!({ "answer": " Warm runner " }),
+            )
+            .await;
+            assert_eq!(
+                (status, done["item"]["state"].as_str()),
+                (StatusCode::OK, Some("open"))
+            );
+            assert_eq!(
+                call_json(&app, &act(1, "answer"), &json!({ "answer": " " }))
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                call_json(&app, &act(1, "snooze"), &json!({ "until": "tomorrow" }))
+                    .await
+                    .0,
+                StatusCode::OK
+            );
+            assert_eq!(
+                call_json(&app, &act(1, "snooze"), &json!({ "until": "someday" }))
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+            for a in ["wake", "dismiss", "delegate", "done", "undo"] {
+                assert_eq!(
+                    call(&app, "POST", &act(1, a)).await.0,
+                    StatusCode::OK,
+                    "{a}"
+                );
+            }
+            assert_eq!(
+                call(&app, "POST", &act(1, "shout")).await.0,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                call(&app, "POST", &act(2, "dismiss")).await.0,
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                call(&app, "POST", &act(9, "dismiss")).await.0,
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                hub.0.lock().clone(),
+                vec![
+                    "Answer(\"Warm runner\")",
+                    "Snooze(Tomorrow)",
+                    "Wake",
+                    "Dismiss",
+                    "Delegate",
+                    "Done",
+                    "Undo",
+                    "Dismiss",
+                    "Dismiss",
+                ]
+            );
+        })
+        .await;
     }
 
     #[tokio::test]

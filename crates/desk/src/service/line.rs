@@ -1950,7 +1950,7 @@ impl Desk {
     pub async fn line_dismiss(&self, ask: Uuid) -> Result<LineMessage, LineError> {
         match self.0.store.line_dismiss(ask).await? {
             Some(m) => {
-                self.close_line_item(ask, ClosedBy::Person, "You set it aside unanswered.")
+                self.close_line_item(ask, ClosedBy::Person, crate::open_item::SET_ASIDE_WHY)
                     .await;
                 self.line_announce(&m);
                 Ok(m)

@@ -196,9 +196,16 @@ impl CrewHub {
                 Ok(()) => Some(Delivered::Held(Some(at))),
                 Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "keeping a needs-you for the person's cadence failed: it goes now");
-                    self.deliver_card(boss, DeliveryKind::Question, &card.text, &card.extras, None)
-                        .await
-                        .then_some(Delivered::Now)
+                    self.deliver_card(
+                        boss,
+                        DeliveryKind::Question,
+                        &card.text,
+                        &card.extras,
+                        None,
+                        card.item_id,
+                    )
+                    .await
+                    .then_some(Delivered::Now)
                 }
             };
         }
@@ -259,7 +266,7 @@ impl CrewHub {
             .filter(|t| t.holds(Utc::now(), quiet, cap));
         let Some(typing) = typing else {
             return self
-                .deliver_card(boss, DeliveryKind::Question, &text, &extras, None)
+                .deliver_card(boss, DeliveryKind::Question, &text, &extras, None, item_id)
                 .await;
         };
         let card = HeldCard {
@@ -343,7 +350,14 @@ impl CrewHub {
             return done(true).await;
         }
         if self
-            .deliver_card(&card.boss, kind, &card.text, &card.extras, Some(request))
+            .deliver_card(
+                &card.boss,
+                kind,
+                &card.text,
+                &card.extras,
+                Some(request),
+                card.item_id,
+            )
             .await
         {
             return done(true).await;
@@ -437,6 +451,7 @@ impl CrewHub {
         text: &str,
         extras: &Extras,
         request: Option<String>,
+        item: Option<Uuid>,
     ) -> bool {
         let Some((service, _)) = self.overseer_named(boss) else {
             return false;
@@ -444,20 +459,29 @@ impl CrewHub {
         let Some(owner) = self.person(Some(&service)) else {
             return false;
         };
+        let ride = match item {
+            Some(item) => self.pops_up(&service, &owner, item).await,
+            None => None,
+        };
         let delivery = crate::desk_surface::Delivery {
             request_id: request,
+            notification: ride.as_ref().map(|r| r.shown.clone()),
             ..crate::desk_surface::Delivery::text(kind, text.to_string())
         };
         // Its buttons kept first: the person's Desk reads the card whole
         // the moment it is in the DM.
-        if let Err(e) = self
+        let posted = self
             .deliver_with_extras(&service, &owner, delivery, extras)
             .await
-        {
-            tracing::warn!(error = %e, "putting what needs the person in the boss's DM failed");
-            return false;
+            .inspect_err(|e| tracing::warn!(error = %e, "putting what needs the person in the boss's DM failed"))
+            .ok();
+        if let (Some(item), Some(posted)) = (item, &posted) {
+            self.anchor(item, &posted.message_id).await;
         }
-        true
+        if let Some(ride) = ride {
+            crate::notices::send::rode(&service, &owner, ride, posted.as_ref()).await;
+        }
+        posted.is_some()
     }
 
     /// Looks at the updates again once the person's typing in `boss`'s DM

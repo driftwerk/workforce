@@ -139,6 +139,8 @@ pub enum Kind {
     #[default]
     Notification,
     Reminder,
+    /// The popup of an item of the person's Needs you list.
+    NeedsYou,
 }
 
 impl Kind {
@@ -146,11 +148,12 @@ impl Kind {
         match self {
             Self::Notification => "notification",
             Self::Reminder => "reminder",
+            Self::NeedsYou => "needs_you",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        [Self::Notification, Self::Reminder]
+        [Self::Notification, Self::Reminder, Self::NeedsYou]
             .into_iter()
             .find(|kind| kind.as_str() == s)
     }
@@ -189,6 +192,9 @@ pub struct Notice {
     /// the agent's limit and its own list of what it sent stand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removed_at: Option<DateTime<Utc>>,
+    /// The item of the person's Needs you list it pops up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<Uuid>,
 }
 
 impl Notice {
@@ -217,6 +223,7 @@ impl Notice {
             message_id: None,
             created_at: at,
             removed_at: None,
+            item: None,
         }
     }
 
@@ -255,6 +262,8 @@ pub struct NewNotice {
     /// The end of a promise the person asked for: never held for the
     /// hourly limits.
     pub exempt: bool,
+    /// The item of the person's Needs you list it pops up.
+    pub item: Option<Uuid>,
     pub at: DateTime<Utc>,
 }
 
@@ -282,7 +291,10 @@ impl NewNotice {
             id: Uuid::new_v4(),
             owner: self.owner.clone(),
             agent_id: self.agent_id.clone(),
-            kind: Kind::Notification,
+            kind: match self.item {
+                Some(_) => Kind::NeedsYou,
+                None => Kind::Notification,
+            },
             title: self.title.clone(),
             body: if limited {
                 String::new()
@@ -299,6 +311,7 @@ impl NewNotice {
             message_id: None,
             created_at: self.at,
             removed_at: None,
+            item: self.item,
         }
     }
 }
@@ -527,6 +540,9 @@ pub trait NoticeStore: Send + Sync {
     /// Takes back notification `id` of `owner`, which reached them nowhere,
     /// with its key, so sending it again is not a duplicate.
     async fn withdraw(&self, owner: &str, id: Uuid) -> Result<()>;
+    /// `owner`'s popups of Needs you items nobody has opened or dismissed
+    /// yet: each one's id and its item's.
+    async fn open_items(&self, owner: &str) -> Result<Vec<(Uuid, Uuid)>>;
     /// `owner`'s notifications among `ids`.
     async fn states(&self, owner: &str, ids: &[Uuid]) -> Result<Vec<Notice>>;
     /// A page of `owner`'s notifications, newest first.

@@ -401,6 +401,7 @@ impl NotifyTool {
                 importance: input.importance,
                 key: input.key,
                 exempt: false,
+                item: None,
             },
             Utc::now(),
         )

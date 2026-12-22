@@ -127,6 +127,16 @@ impl NoticeStore for MemoryNotices {
         Ok(())
     }
 
+    async fn open_items(&self, owner: &str) -> Result<Vec<(Uuid, Uuid)>> {
+        Ok(self
+            .kept()
+            .notices
+            .iter()
+            .filter(|n| n.owner == owner && matches!(n.state, State::Unseen | State::Seen))
+            .filter_map(|n| n.item.map(|item| (n.id, item)))
+            .collect())
+    }
+
     async fn states(&self, owner: &str, ids: &[Uuid]) -> Result<Vec<Notice>> {
         Ok(self
             .kept()
