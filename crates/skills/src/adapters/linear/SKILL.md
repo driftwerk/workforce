@@ -48,7 +48,7 @@ Reads and ordinary writes run under the hub's own policy. These ask a person bef
 
 ### Lists
 
-Lists take `limit`, `after` and `include_archived`, and answer `next_cursor` when there is another page.
+The label, cycle, project, project status, project update, initiative and document lists take `limit`, `after` and `include_archived`, and answer `next_cursor` when there is another page. `issue_list` answers `page_info` instead.
 
 ## Content safety
 

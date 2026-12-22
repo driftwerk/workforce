@@ -82,7 +82,7 @@ The Linear skill provides over 70 tools. Here are the key categories:
 - `linear.members_list`: List workspace members.
 - `linear.view_ordering`: How a view orders its issues: a custom view's settings, or your own setting for a kind of team view (Linear's API reads no team's own settings).
 
-All tools support an optional `workspace` parameter for multi-workspace setups. Lists take `limit` and `after`, and return `next_cursor` when there is another page.
+All tools support an optional `workspace` parameter for multi-workspace setups. The label, cycle, project, project update, initiative and document lists take `limit` and `after`, and return `next_cursor` when there is another page; `linear.issue_list` returns `page_info` instead.
 
 ### Approval
 
