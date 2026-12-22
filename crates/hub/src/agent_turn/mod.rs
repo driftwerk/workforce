@@ -927,8 +927,9 @@ impl TurnChain {
                     let seat_wait = rig.seat_wait().of(at == last);
                     let mut inbox = inbox;
                     let mut tried = HashSet::new();
-                    let until = tokio::time::Instant::now() + AGENT_TURN_TIMEOUT;
+                    let mut spent = Duration::ZERO;
                     loop {
+                        let started = tokio::time::Instant::now();
                         let attempt = Box::pin(personal_if(
                             *personal,
                             rig.run(
@@ -946,8 +947,7 @@ impl TurnChain {
                                     journal: config.journal.clone(),
                                     progress: progress.clone(),
                                     cancel: cancel.clone(),
-                                    timeout: until
-                                        .saturating_duration_since(tokio::time::Instant::now()),
+                                    timeout: AGENT_TURN_TIMEOUT.saturating_sub(spent),
                                     seat_wait,
                                 },
                                 Some(&conversation),
@@ -999,6 +999,7 @@ impl TurnChain {
                                     .await =>
                             {
                                 tracing::warn!(agent = %service.agent_id, route = %miss.route, reason = %miss.reason, "turn route's login can't serve; trying the next login");
+                                spent += started.elapsed();
                                 inbox = match &relay {
                                     Some(relay) => Some(relay.next_route().await),
                                     None => None,

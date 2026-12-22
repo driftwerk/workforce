@@ -147,13 +147,16 @@ impl TurnChain {
                     // then, so the route runs again on the payer's next login
                     // of the same plan, as a turn's own route does.
                     let mut tried = std::collections::HashSet::new();
-                    let until = request.budget.map_or_else(
-                        || Instant::now() + AGENT_TURN_TIMEOUT,
-                        |budget| budget.research_deadline + budget.write_up_reserve,
-                    );
+                    let mut spent = std::time::Duration::ZERO;
                     loop {
                         let started = Instant::now();
-                        let timeout = until.saturating_duration_since(started);
+                        let timeout = request.budget.map_or(
+                            AGENT_TURN_TIMEOUT.saturating_sub(spent),
+                            |budget| {
+                                (budget.research_deadline + budget.write_up_reserve)
+                                    .saturating_duration_since(started)
+                            },
+                        );
                         let principal = CURRENT_USER_ID
                             .try_with(String::clone)
                             .unwrap_or_else(|_| format!("agent:{}", service.agent_id.as_str()));
@@ -199,6 +202,7 @@ impl TurnChain {
                                     .await =>
                             {
                                 tracing::warn!(agent = %service.agent_id, route = %miss.route, reason = %miss.reason, "advisor route's login can't serve; trying the next login");
+                                spent += started.elapsed();
                             }
                             Ok(CliAttempt::Unserved(miss)) => {
                                 misses.push(miss);
