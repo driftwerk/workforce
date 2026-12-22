@@ -1190,7 +1190,8 @@ pub async fn mount(
     let app = app.merge(crate::gateway::hardened(
         crate::surface_allows::routes(Arc::clone(state)).merge(crate::desk_floor::router(
             Arc::clone(state),
-            crate::desk_floor::Sources::installed(),
+            crate::desk_floor::Sources::installed()
+                .map(|sources| sources.reading_plans(state, cancel.clone())),
         )),
     ));
     if let Some(floor) = crate::floor::installed() {

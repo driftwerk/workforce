@@ -41,7 +41,7 @@ use parking_lot::Mutex;
 use workforce_common::settings::PlanGuardConfig;
 use workforce_common::subscription::SubscriptionKind;
 use workforce_common::telemetry::TelemetryStore;
-use workforce_common::usage::{account_key, PlanKind, PlanReading, Window};
+use workforce_common::usage::{account_key, PlanKind, PlanReading, Window, SEVEN_DAY};
 #[cfg(test)]
 use workforce_common::work_use::Allowed;
 use workforce_common::work_use::{self, Work, WorkUseRow};
@@ -460,6 +460,14 @@ impl PlanGuard {
             })
     }
 
+    /// Whether the freshest reading of `login`'s plan, from any instance,
+    /// was taken after `noted` with room in every plan window: what ends a
+    /// cooldown whose refusal was heard at `noted`.
+    pub fn room_since(&self, login: &Login, noted: DateTime<Utc>) -> bool {
+        self.freshest(&Self::keys_of(login))
+            .is_some_and(|book| book.at > noted && has_room(&book.windows))
+    }
+
     /// Where `login`'s plan stands at `now`: its fullest live window, if it
     /// has been read.
     pub fn standing(&self, login: &Login, now: DateTime<Utc>) -> Option<PlanStanding> {
@@ -677,6 +685,13 @@ impl PlanGuard {
             .insert(work.key.clone(), (Instant::now(), since, rate.clone()));
         rate
     }
+}
+
+/// Whether `windows` have room in every window of the plan's own (a week
+/// or shorter), and say at least one.
+pub fn has_room(windows: &[Window]) -> bool {
+    let plan: Vec<&Window> = windows.iter().filter(|w| w.minutes <= SEVEN_DAY).collect();
+    !plan.is_empty() && plan.iter().all(|w| w.used_percent < 100.0)
 }
 
 /// The key a login's readings are kept under.
@@ -1501,6 +1516,56 @@ mod tests {
         assert!(other
             .stopped(&job.key, None, Utc::now() + chrono::Duration::minutes(61))
             .is_none());
+    }
+
+    #[test]
+    fn only_a_reading_with_room_taken_after_a_refusal_ends_it_on_every_instance() {
+        let store: Arc<dyn TelemetryStore> =
+            Arc::new(workforce_common::persistence::SqliteStore::in_memory().unwrap());
+        let (a, b) = (PlanGuard::new(), PlanGuard::new());
+        a.keep_in(Arc::clone(&store));
+        b.keep_in(Arc::clone(&store));
+        let l = login(&format!("room-since-{}", uuid::Uuid::new_v4()));
+        let noted = Utc::now();
+        let minutes = chrono::Duration::minutes;
+        assert!(!b.room_since(&l, noted), "nothing read");
+        a.observe(
+            &l,
+            &[week(40.0, "2099-11-23T09:00:00Z")],
+            noted - minutes(1),
+        );
+        assert!(!a.room_since(&l, noted), "read before the refusal");
+        a.observe(
+            &l,
+            &[week(100.0, "2099-11-23T09:00:00Z")],
+            noted + minutes(1),
+        );
+        let fresh = PlanGuard::new();
+        fresh.keep_in(Arc::clone(&store));
+        assert!(!fresh.room_since(&l, noted), "read since, still full");
+        a.observe(
+            &l,
+            &[
+                week(40.0, "2099-11-23T09:00:00Z"),
+                Window {
+                    used_percent: 100.0,
+                    resets_at: None,
+                    minutes: 43_200,
+                },
+            ],
+            noted + minutes(2),
+        );
+        let fresh = PlanGuard::new();
+        fresh.keep_in(Arc::clone(&store));
+        assert!(
+            fresh.room_since(&l, noted),
+            "room in every plan window since"
+        );
+        assert!(
+            !fresh.room_since(&l, noted + minutes(2)),
+            "not taken after it"
+        );
+        assert!(!has_room(&[]), "a reading of no window says nothing");
     }
 
     #[test]

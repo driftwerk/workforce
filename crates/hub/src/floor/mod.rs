@@ -14,6 +14,8 @@ pub mod gists;
 #[cfg(feature = "postgres")]
 mod log;
 #[cfg(feature = "postgres")]
+pub mod plan_reads;
+#[cfg(feature = "postgres")]
 pub mod plans;
 #[cfg(feature = "postgres")]
 pub mod postgres;
