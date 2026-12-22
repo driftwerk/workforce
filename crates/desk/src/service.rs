@@ -6319,6 +6319,7 @@ impl Desk {
                 attachments: new.attachments,
                 source: new.source,
                 request_id: new.request_id.filter(|_| new.delivery.is_some()),
+                batch: new.batch.filter(|_| new.delivery.is_some()),
                 delivery: new.delivery,
                 in_reply_to: new.in_reply_to,
                 steps: new.steps,

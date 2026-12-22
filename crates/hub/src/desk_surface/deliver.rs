@@ -363,6 +363,7 @@ pub(crate) async fn into_own_room(
             source: Some(source_key(LOCAL_HUB, agent_id, &delivered.message_id)),
             delivery: mark.delivery,
             request_id: mark.request_id.clone(),
+            batch: mark.batch.clone(),
             ..NewMessage::default()
         },
     )
@@ -794,9 +795,15 @@ mod tests {
                 channel: format!("desk:{}", Uuid::new_v4()),
                 ..target.clone()
             };
+            let batch = DeskBatch {
+                id: "b1".into(),
+                since: chrono::Utc::now(),
+                card: "m2".into(),
+            };
             let approval = DeskMark {
                 delivery: Some(DeliveryKind::Approval),
                 request_id: Some("req-1".into()),
+                batch: Some(batch.clone()),
                 ..target.place.mark()
             };
             let asked = Delivered {
@@ -816,6 +823,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(thread[1].request_id.as_deref(), Some("req-1"));
+            assert_eq!(
+                thread[1].batch.as_ref(),
+                Some(&batch),
+                "the room's card reads its batch"
+            );
             for elsewhere in [elsewhere, target.dm()] {
                 assert!(
                     !into_own_room(&desk, "scout", &elsewhere, &delivered, "x", &approval)
