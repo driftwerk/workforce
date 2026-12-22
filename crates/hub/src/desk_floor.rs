@@ -337,6 +337,11 @@ fn routed_need(
                 .map(|target| place_in_desk(&target.place))
         })
         .unwrap_or(Place::Dm);
+    let chat = row
+        .card
+        .as_ref()
+        .map(|card| card.agent.clone())
+        .filter(|agent| *agent != row.agent_id);
     let (id, ask, at) = match (rows, &row.batch) {
         (rows, Some(batch)) if rows.len() > 1 => (
             format!("batch:{batch}"),
@@ -344,6 +349,7 @@ fn routed_need(
             DecideRef::Batch {
                 batch: batch.clone(),
                 request_ids: rows.iter().map(|r| r.request_id.clone()).collect(),
+                chat,
             },
         ),
         _ => (
@@ -354,6 +360,7 @@ fn routed_need(
             },
             DecideRef::Routed {
                 request_id: row.request_id.clone(),
+                chat,
             },
         ),
     };
@@ -888,7 +895,7 @@ pub(crate) async fn answer(
                 crate::prompt_answer::Unanswered::NotLive => Unanswered::AlreadyAnswered,
             }))
         }
-        DecideRef::Routed { request_id } => {
+        DecideRef::Routed { request_id, .. } => {
             use crate::approvals::decide::{decide, Decider};
             let Some(permission) = choice.permission() else {
                 return Ok(Err(Unanswered::NotOffered));
