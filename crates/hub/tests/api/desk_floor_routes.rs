@@ -492,6 +492,38 @@ async fn a_routed_approval_needs_its_approver_alone_and_is_decided_once_and_a_ne
             .unwrap();
         assert_eq!(one["status"], json!("denied"));
         assert_eq!(one["batch"], json!("b-ops"));
+
+        // Its card in another agent's conversation (the person's boss) is
+        // said, for Desk to open that one; in the asker's own, it isn't.
+        for (holder, chat) in [("boss", json!({"chat": "boss"})), ("scout", json!({}))] {
+            let request = ask("Posts outside Desk");
+            let since = store.get(&request).unwrap().unwrap().created_at;
+            store
+                .claim_card(
+                    &request,
+                    &format!("b-{holder}"),
+                    &workforce_hub::approvals::store::ApprovalCard {
+                        agent: holder.into(),
+                        owner: alice.id.to_string(),
+                        channel: format!("desk:dm-{holder}"),
+                        place: workforce_common::channels::desk::DeskPlace::Dm { thread: None },
+                        message_id: format!("card-{request}"),
+                        opener: request.clone(),
+                        since,
+                    },
+                )
+                .unwrap();
+            let (_, floor) = get(addr, &path, Some(&token_for(&alice))).await;
+            let needs = floor["needs"].as_array().unwrap();
+            assert_eq!(needs.len(), 1, "{floor}");
+            assert_eq!(needs[0]["who"]["id"], json!("scout"));
+            let mut at = json!({"kind": "routed", "requestId": request});
+            at.as_object_mut()
+                .unwrap()
+                .extend(chat.as_object().unwrap().clone());
+            assert_eq!(needs[0]["answer"]["at"], at, "{holder}");
+            assert_eq!(decide(addr, &token_for(&alice), &at, "deny").await.0, 204);
+        }
     })
     .await;
 }

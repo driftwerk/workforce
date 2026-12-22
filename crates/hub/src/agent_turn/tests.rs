@@ -613,6 +613,61 @@ async fn rejected_rate_limit_event_cools_login_and_hops_before_output() {
     assert!(cooling.cooling_until().is_some(), "{cooling}");
 }
 
+/// A turn's route runs on each of the person's Claude logins in turn: past
+/// their own at its limit, an account in Desk whose sign-in can't be read
+/// and one at its limit, to the account with room; never to another
+/// provider while one of the plan's logins has room.
+#[tokio::test]
+async fn a_turn_rolls_past_full_and_unreadable_logins_to_one_with_room() {
+    use crate::hub_core::logins::install_pool;
+    use crate::subscription::test_support::DeskAccounts;
+    let hub = hub(claude_first).await;
+    hub.chatgpt_login(ALICE).await;
+    let own = hub.claude_login(ALICE);
+    let global = Arc::clone(hub.service.global_vault.as_ref().unwrap());
+    let id = |name: &str| format!("{name}-{}", uuid::Uuid::new_v4());
+    let (unreadable, full, room) = (id("unreadable"), id("full"), id("room"));
+    let (full_token, room_token) = (id("full-token"), id("room-token"));
+    install_pool::set(
+        &global,
+        Some(Arc::new(DeskAccounts {
+            person: uuid::Uuid::parse_str(ALICE).ok(),
+            accounts: vec![
+                (unreadable.clone(), None),
+                (full.clone(), Some(full_token.clone())),
+                (room.clone(), Some(room_token.clone())),
+            ],
+        })),
+    );
+    hub.claude.reply(Some(1), &rejected());
+    hub.claude.reply(Some(2), &rejected());
+    hub.claude
+        .reply(Some(3), &answer("Served on the account with room."));
+
+    let reply = hub.ask(ALICE, "hello").await.unwrap();
+
+    assert_eq!(reply, "Served on the account with room.");
+    let tokens: Vec<String> = hub.claude.calls().into_iter().map(|c| c.token).collect();
+    assert_eq!(
+        tokens,
+        [own, full_token, room_token],
+        "each login once, the unreadable one passed over without a round"
+    );
+    assert_eq!(hub.chatgpt_requests().await, 0, "never another provider");
+    let unread = install_pool::login_key(&unreadable);
+    let cooldowns = crate::subscription::CooldownStore::global();
+    assert!(cooldowns
+        .unreadable_until(&unread, chrono::Utc::now())
+        .is_some());
+    assert_eq!(
+        cooldowns.until(&unread, chrono::Utc::now()),
+        None,
+        "never taken for an account at its limit"
+    );
+    cooldowns.note_readable(&unread);
+    install_pool::set(&global, None);
+}
+
 #[tokio::test]
 async fn cooling_login_skipped_until_reset() {
     let hub = hub(claude_first).await;

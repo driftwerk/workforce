@@ -510,6 +510,9 @@ pub struct ClaudeCodeResult {
     pub engine: String,
     /// The model the round asked for.
     pub model: Option<String>,
+    /// The model the CLI said served the round's last model call: the full
+    /// id an alias ran on (`opus` → `claude-opus-5-6`).
+    pub served_model: Option<String>,
     pub exit_code: i32,
     pub duration: Duration,
     pub input_tokens: u64,
@@ -829,6 +832,8 @@ struct StreamCapture {
     /// Each model call's usage as its assistant events reported it, in
     /// order: the CLI repeats one call's usage on each of its content blocks.
     calls: Vec<(Option<String>, TokenUsage)>,
+    /// The model the CLI said its last model call ran on.
+    served_model: Option<String>,
     /// The CLI compacted its transcript during the round (a
     /// `compact_boundary`).
     compacted: bool,
@@ -928,6 +933,11 @@ impl StreamCapture {
                 self.assistant_turns += 1;
                 self.between_turns = false;
                 self.note_call(event);
+                if !reports_api_error(event) {
+                    if let Some(model) = event.pointer("/message/model").and_then(|m| m.as_str()) {
+                        self.served_model = Some(model.to_string());
+                    }
+                }
                 let blocks = || {
                     event
                         .pointer("/message/content")
@@ -1423,12 +1433,7 @@ impl ResolvedAuth {
                 // One of the person's own accounts: its token read now, for
                 // this round's CLI alone.
                 crate::subscription::Credential::Pooled(id) => {
-                    crate::hub_core::logins::install_pool::token_of(&login.slot.vault, id)
-                        .await
-                        .map(Self::Subscription)
-                        .ok_or_else(|| {
-                            eyre!("the sign-in of one of your Claude accounts couldn't be read just now")
-                        })
+                    Ok(Self::Subscription(login.pool_token(id).await?))
                 }
                 crate::subscription::Credential::ChatGpt(_) => Err(eyre!(
                     "Claude Code runs on a Claude login, not a {} one",
@@ -2127,6 +2132,7 @@ fn assemble_result(
         text,
         engine: String::new(),
         model: config.model.clone(),
+        served_model: run.capture.served_model.clone(),
         exit_code,
         duration,
         input_tokens,
@@ -4223,6 +4229,7 @@ pub(crate) mod tests {
         ClaudeCodeResult {
             engine: String::new(),
             model: None,
+            served_model: None,
             text: text.to_string(),
             exit_code,
             duration: Duration::from_secs(0),
@@ -4275,6 +4282,28 @@ pub(crate) mod tests {
             ] },
         });
         assert!(capture_of(&[assistant("let me look"), tool]).acted);
+    }
+
+    /// The model an alias ran on is the one the CLI names on its calls; an
+    /// API error it makes into a message names none.
+    #[test]
+    fn a_round_is_served_by_the_model_its_last_call_named() {
+        let call = |model: &str| {
+            serde_json::json!({
+                "type": "assistant",
+                "message": { "model": model, "content": [{ "type": "text", "text": "…" }] },
+            })
+        };
+        assert_eq!(
+            capture_of(&[assistant("no model named")]).served_model,
+            None
+        );
+        let served = capture_of(&[
+            call("claude-sonnet-5-5"),
+            call("claude-opus-5-6"),
+            call("<synthetic>"),
+        ]);
+        assert_eq!(served.served_model.as_deref(), Some("claude-opus-5-6"));
     }
 
     #[test]

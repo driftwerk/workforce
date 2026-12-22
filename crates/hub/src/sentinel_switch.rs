@@ -1,6 +1,7 @@
-//! The switch an agent's owner or an admin flips, shown to everyone the agent
-//! is listed to: whether it acts on its own or asks first (`[sentinel] asks`,
-//! read by [`crate::sentinel_asks`]).
+//! The switches an agent's owner or an admin flips, shown to everyone the
+//! agent is listed to: whether it acts on its own or asks first (`[sentinel]
+//! asks`), and where an ask from its jobs and monitors opens (`[sentinel]
+//! asks_in`), both read by [`crate::sentinel_asks`].
 //!
 //! It is shown and flipped the same way from the hub's API, its settings page
 //! and Slack's `cmd: asks on|off`. A flip is saved through the settings' own
@@ -8,10 +9,10 @@
 //! the next turn on every replica reads it. Each flip is kept in the audit
 //! log.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use workforce_common::admin::AuditOutcome;
 use workforce_common::config_files::{self, WORKSPACE_CONFIG};
-use workforce_common::sentinel_asks::Asks;
+use workforce_common::sentinel_asks::{Asks, AsksIn, Sentinel};
 use workforce_common::settings::OwnerType;
 use workforce_core::never::{WithoutYou, WITHOUT_YOU};
 use workforce_orchestrator::workflow_store::{EditContext, WorkflowStore};
@@ -27,10 +28,15 @@ pub const FLIPPED: &str = "sentinel.asks";
 /// to declares to a Desk (`/api/agents/{id}/sentinel-asks`).
 pub const FEATURE: &str = "desk.acts_on_its_own";
 
-/// The switch as whoever looks sees it.
+/// The feature a hub declares whose `/api/agents/{id}/sentinel-asks` also
+/// shows and sets where an ask from the agent's jobs and monitors opens.
+pub const PLACE_FEATURE: &str = "desk.approvals_place";
+
+/// The switches as whoever looks sees them.
 #[derive(Debug, Serialize)]
 pub struct Shown {
     pub asks: Asks,
+    pub asks_in: AsksIn,
     /// Whether whoever looks may flip it ([`may_flip`]).
     pub can_change: bool,
     /// What it asks about even when it acts on its own.
@@ -50,9 +56,28 @@ pub struct StillAsked {
     pub tool: String,
 }
 
+/// What a flip sets: each key given, the rest as they are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub struct Change {
+    pub asks: Option<Asks>,
+    pub asks_in: Option<AsksIn>,
+}
+
+impl Change {
+    /// `was` as it is once changed.
+    fn applied(self, was: Sentinel) -> Sentinel {
+        Sentinel {
+            asks: self.asks.unwrap_or(was.asks),
+            asks_in: self.asks_in.unwrap_or(was.asks_in),
+        }
+    }
+}
+
 /// Why a flip didn't happen.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unflipped {
+    /// It named nothing to change.
+    Nothing,
     /// Only the agent's owner or an admin flips it.
     NotYours,
     /// Its config.toml couldn't be read or saved, and why.
@@ -62,6 +87,7 @@ pub enum Unflipped {
 impl std::fmt::Display for Unflipped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Nothing => f.write_str("Say what to change: asks, asks_in or both."),
             Self::NotYours => f.write_str(
                 "Only this agent's owner or an admin can change what it asks you about.",
             ),
@@ -70,11 +96,13 @@ impl std::fmt::Display for Unflipped {
     }
 }
 
-/// `service`'s switch, as `store`'s history says, as `by` sees it.
+/// `service`'s switches, as `store`'s history says, as `by` sees them.
 pub async fn shown(service: &AgentService, store: Option<&WorkflowStore>, by: &By<'_>) -> Shown {
     let can_change = may_flip(service, by);
+    let Sentinel { asks, asks_in } = crate::sentinel_asks::sentinel_in(service, store).await;
     Shown {
-        asks: crate::sentinel_asks::asks_in(service, store).await,
+        asks,
+        asks_in,
         can_change,
         never: WITHOUT_YOU.map(WithoutYou::why).to_vec(),
         still_asked_by: if can_change {
@@ -156,27 +184,30 @@ pub struct By<'a> {
     /// Whether the way they came in already makes them an admin (an admin's
     /// token, the hub's own); an admin's identity is one too.
     pub admin: bool,
-    /// `web` or `slack`.
+    /// `web`, `slack` or `boss`.
     pub via: &'static str,
 }
 
-/// Set `service`'s switch to `asks`, as `by` says, saved where `store`
-/// keeps the history, and kept in the audit log.
+/// Set `service`'s switches as `change` says, as `by` says, saved where
+/// `store` keeps the history, and kept in the audit log. What they are now.
 pub async fn flip(
     service: &AgentService,
     store: Option<&WorkflowStore>,
-    asks: Asks,
+    change: Change,
     by: By<'_>,
-) -> Result<Asks, Unflipped> {
+) -> Result<Sentinel, Unflipped> {
+    if change == Change::default() {
+        return Err(Unflipped::Nothing);
+    }
     if !may_flip(service, &by) {
         return Err(Unflipped::NotYours);
     }
     let By { person, via, .. } = by;
-    let was = crate::sentinel_asks::asks_in(service, store).await;
+    let was = crate::sentinel_asks::sentinel_in(service, store).await;
     let current = config_files::read(&service.workspace.join(WORKSPACE_CONFIG))
         .map_err(|e| Unflipped::NotSaved(format!("its config.toml can't be read ({e})")))?
         .unwrap_or_default();
-    let body = with_asks(&current, asks)
+    let body = with_sentinel(&current, change)
         .ok_or_else(|| Unflipped::NotSaved("its config.toml doesn't parse".into()))?;
     let agent = service.agent_id.as_str();
     crate::agent_config_write::save(
@@ -189,7 +220,8 @@ pub async fn flip(
     )
     .await
     .map_err(|refused| Unflipped::NotSaved(refused.to_string()))?;
-    let detail = serde_json::json!({ "from": was, "to": asks, "via": via }).to_string();
+    let now = change.applied(was);
+    let detail = serde_json::json!({ "from": was, "to": now, "via": via }).to_string();
     let (telemetry, person, agent) = (
         std::sync::Arc::clone(&service.telemetry_store),
         person.unwrap_or(TOKEN_ACTOR).to_string(),
@@ -208,22 +240,24 @@ pub async fn flip(
     if let Err(e) = kept.map_err(eyre::Report::from).and_then(|kept| kept) {
         tracing::warn!(agent_id = %service.agent_id, error = %e, "A flip of what the agent asks wasn't kept in the audit log");
     }
-    Ok(asks)
+    Ok(now)
 }
 
-/// `body` with its `[sentinel] asks` set to `asks`, everything else as it
-/// was. `None` when it doesn't parse or its `sentinel` isn't a table.
-pub fn with_asks(body: &str, asks: Asks) -> Option<String> {
+/// `body` with the `[sentinel]` keys `change` gives set, everything else as
+/// it was. `None` when it doesn't parse or its `sentinel` isn't a table.
+pub fn with_sentinel(body: &str, change: Change) -> Option<String> {
     let mut doc: toml_edit::DocumentMut = body.parse().ok()?;
-    match doc.entry("sentinel").or_insert(toml_edit::table()) {
-        toml_edit::Item::Table(t) => {
-            t.insert("asks", toml_edit::value(asks.as_str()));
-        }
-        toml_edit::Item::Value(toml_edit::Value::InlineTable(t)) => {
-            t.insert("asks", asks.as_str().into());
-        }
-        _ => return None,
-    }
+    let keys = [
+        change.asks.map(|asks| ("asks", asks.as_str())),
+        change.asks_in.map(|asks_in| ("asks_in", asks_in.as_str())),
+    ];
+    let sentinel = doc
+        .entry("sentinel")
+        .or_insert(toml_edit::table())
+        .as_table_like_mut()?;
+    keys.into_iter().flatten().for_each(|(key, value)| {
+        sentinel.insert(key, toml_edit::value(value));
+    });
     Some(doc.to_string())
 }
 
@@ -238,33 +272,81 @@ pub fn said(asks: Asks) -> String {
     }
 }
 
+/// Where `asks_in` opens an ask from the agent's jobs and monitors, as the
+/// person reads it.
+pub fn said_in(asks_in: AsksIn) -> &'static str {
+    match asks_in {
+        AsksIn::Boss => {
+            "What it asks from its jobs and monitors opens in your boss's chat, or its own chat when you have no boss."
+        }
+        AsksIn::Agent => "What it asks from its jobs and monitors opens in its own chat.",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn of(body: &str) -> Sentinel {
+        workforce_common::sentinel_asks::of_config(body, Sentinel::default())
+    }
+
+    const ASKS_FIRST: Change = Change {
+        asks: Some(Asks::Risky),
+        asks_in: None,
+    };
+
+    const IN_ITS_CHAT: Change = Change {
+        asks: None,
+        asks_in: Some(AsksIn::Agent),
+    };
+
     #[test]
-    fn the_switch_is_set_and_the_rest_of_the_file_kept() {
+    fn the_switches_are_set_and_the_rest_of_the_file_kept() {
         let body = "# mine\n[llm]\nmodel = \"m\"\n";
-        let set = with_asks(body, Asks::Risky).unwrap();
+        let set = with_sentinel(body, ASKS_FIRST).unwrap();
         assert!(set.starts_with("# mine\n[llm]\nmodel = \"m\"\n"), "{set}");
         assert_eq!(
-            workforce_common::sentinel_asks::of_config(&set, Asks::Dangerous),
-            Asks::Risky
+            of(&set),
+            Sentinel {
+                asks: Asks::Risky,
+                asks_in: AsksIn::Boss
+            }
         );
-        let back = with_asks(&set, Asks::Dangerous).unwrap();
+        let placed = with_sentinel(&set, IN_ITS_CHAT).unwrap();
+        assert!(
+            placed.starts_with("# mine\n[llm]\nmodel = \"m\"\n"),
+            "{placed}"
+        );
         assert_eq!(
-            workforce_common::sentinel_asks::of_config(&back, Asks::Risky),
-            Asks::Dangerous
+            of(&placed),
+            Sentinel {
+                asks: Asks::Risky,
+                asks_in: AsksIn::Agent
+            },
+            "where it asks is set, what it asks kept"
         );
+        let back = with_sentinel(
+            &placed,
+            Change {
+                asks: Some(Asks::Dangerous),
+                asks_in: Some(AsksIn::Boss),
+            },
+        )
+        .unwrap();
+        assert_eq!(of(&back), Sentinel::default());
         assert_eq!(back.matches("[sentinel]").count(), 1);
-        let inline = with_asks("sentinel = { asks = \"risky\" }\n", Asks::Dangerous).unwrap();
+        let inline = with_sentinel("sentinel = { asks = \"risky\" }\n", IN_ITS_CHAT).unwrap();
         assert!(inline.starts_with("sentinel = {"), "{inline}");
         assert_eq!(
-            workforce_common::sentinel_asks::of_config(&inline, Asks::Risky),
-            Asks::Dangerous
+            of(&inline),
+            Sentinel {
+                asks: Asks::Risky,
+                asks_in: AsksIn::Agent
+            }
         );
-        assert_eq!(with_asks("sentinel = 1\n", Asks::Risky), None);
-        assert_eq!(with_asks("not toml [", Asks::Risky), None);
+        assert_eq!(with_sentinel("sentinel = 1\n", ASKS_FIRST), None);
+        assert_eq!(with_sentinel("not toml [", ASKS_FIRST), None);
     }
 
     const OWNER: &str = "0b7f3d52-8f0a-4c2f-9d44-3c1e6a1f4e22";
@@ -287,14 +369,23 @@ mod tests {
         *service.owner_override.write() = Some((Some(OWNER.into()), OwnerType::User));
         let first = shown(&service, None, &by(SOMEONE, "web")).await;
         assert_eq!(first.asks, Asks::Dangerous);
+        assert_eq!(first.asks_in, AsksIn::Boss);
         assert!(
             !first.can_change,
             "someone else sees it but can't change it"
         );
 
         assert_eq!(
-            flip(&service, None, Asks::Risky, by(SOMEONE, "web")).await,
+            flip(&service, None, ASKS_FIRST, by(SOMEONE, "web")).await,
             Err(Unflipped::NotYours)
+        );
+        assert_eq!(
+            flip(&service, None, IN_ITS_CHAT, by(SOMEONE, "web")).await,
+            Err(Unflipped::NotYours)
+        );
+        assert_eq!(
+            flip(&service, None, Change::default(), by(OWNER, "web")).await,
+            Err(Unflipped::Nothing)
         );
         assert_eq!(
             crate::sentinel_asks::asks_in(&service, None).await,
@@ -302,29 +393,54 @@ mod tests {
         );
 
         assert_eq!(
-            flip(&service, None, Asks::Risky, by(OWNER, "slack")).await,
-            Ok(Asks::Risky)
+            flip(&service, None, ASKS_FIRST, by(OWNER, "slack")).await,
+            Ok(Sentinel {
+                asks: Asks::Risky,
+                asks_in: AsksIn::Boss
+            })
         );
         assert_eq!(
             crate::sentinel_asks::asks_in(&service, None).await,
             Asks::Risky
         );
+        assert_eq!(
+            flip(&service, None, IN_ITS_CHAT, by(OWNER, "boss")).await,
+            Ok(Sentinel {
+                asks: Asks::Risky,
+                asks_in: AsksIn::Agent
+            })
+        );
         let shown = shown(&service, None, &by(OWNER, "web")).await;
         assert_eq!(shown.asks, Asks::Risky);
+        assert_eq!(shown.asks_in, AsksIn::Agent);
         assert!(shown.can_change);
         assert_eq!(shown.never.len(), WITHOUT_YOU.len());
         let kept = service.telemetry_store.recent_audit(10).unwrap();
-        let flipped = kept.iter().find(|e| e.action == FLIPPED).expect("kept");
-        assert_eq!(
-            (flipped.actor.as_str(), flipped.resource.as_str()),
-            (OWNER, service.agent_id.as_str())
-        );
-        let detail: serde_json::Value =
-            serde_json::from_str(flipped.detail.as_deref().unwrap()).unwrap();
-        assert_eq!(
-            detail,
-            serde_json::json!({"from": "dangerous", "to": "risky", "via": "slack"})
-        );
+        let flips: Vec<serde_json::Value> = kept
+            .iter()
+            .filter(|e| e.action == FLIPPED)
+            .inspect(|e| {
+                assert_eq!(
+                    (e.actor.as_str(), e.resource.as_str()),
+                    (OWNER, service.agent_id.as_str())
+                )
+            })
+            .map(|e| serde_json::from_str(e.detail.as_deref().unwrap()).unwrap())
+            .collect();
+        let said = |from: (&str, &str), to: (&str, &str), via: &str| {
+            serde_json::json!({
+                "from": {"asks": from.0, "asks_in": from.1},
+                "to": {"asks": to.0, "asks_in": to.1},
+                "via": via,
+            })
+        };
+        assert_eq!(flips.len(), 2, "{flips:?}");
+        for flip in [
+            said(("dangerous", "boss"), ("risky", "boss"), "slack"),
+            said(("risky", "boss"), ("risky", "agent"), "boss"),
+        ] {
+            assert!(flips.contains(&flip), "{flip} in {flips:?}");
+        }
     }
 
     /// A rule a person set that asks before a tool is listed, a hub-wide

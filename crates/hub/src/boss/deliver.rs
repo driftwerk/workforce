@@ -237,6 +237,16 @@ fn weighed(
     }
 }
 
+/// How what needs the person, which is always put before them, is weighed
+/// by `cadence` at `now` in `tz`: it notifies only as their needs-you
+/// setting would let it now, never in their quiet hours unless they asked.
+pub(crate) fn needs_you(cadence: &Cadence, now: DateTime<Utc>, tz: &Tz) -> Stamp {
+    weighed(Saying::NeedsYou, cadence, now, tz).unwrap_or(Stamp {
+        notify: false,
+        said: Some(HeldKind::NeedsYou.as_str()),
+    })
+}
+
 /// What a word or card kept as `keeping` at `now` became.
 fn unsent(keeping: Keeping, cadence: &Cadence, now: DateTime<Utc>, tz: &Tz) -> Delivered {
     match keeping {
@@ -398,6 +408,37 @@ mod tests {
             .ensure(Uuid::new_v4(), &BossKey::main("desk", "the-person"))
             .await
             .unwrap()
+    }
+
+    /// What needs the person notifies as their needs-you setting says,
+    /// and in their quiet hours only when they asked to hear it then; it is
+    /// stamped as needing them either way.
+    #[test]
+    fn what_needs_the_person_notifies_as_their_cadence_weighs_it() {
+        let night = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 22, 2, 0, 0).unwrap();
+        let day = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 22, 12, 0, 0).unwrap();
+        let quiet = Cadence {
+            quiet_hours: Some(((22, 0), (7, 0))),
+            quiet_needs_you: false,
+            ..Cadence::default()
+        };
+        let said = |c: &Cadence, at| needs_you(c, at, &chrono_tz::UTC);
+        let stamp = |notify| Stamp {
+            notify,
+            said: Some("needs_you"),
+        };
+        assert_eq!(said(&quiet, day), stamp(true));
+        assert_eq!(said(&quiet, night), stamp(false));
+        let woken = Cadence {
+            quiet_needs_you: true,
+            ..quiet
+        };
+        assert_eq!(said(&woken, night), stamp(true));
+        let roundup = Cadence {
+            needs_you: Route::Roundup,
+            ..quiet_hours_off(Cadence::default())
+        };
+        assert_eq!(said(&roundup, day), stamp(false));
     }
 
     fn quiet_hours_off(c: Cadence) -> Cadence {

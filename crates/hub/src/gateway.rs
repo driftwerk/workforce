@@ -1846,6 +1846,7 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         DESK_SPEECH,
         workforce_common::channels::desk::PROGRESS_FEATURE,
         crate::sentinel_switch::FEATURE,
+        crate::sentinel_switch::PLACE_FEATURE,
         DESK_APPROVAL_BATCHES,
     ]
     .into_iter()
@@ -2203,9 +2204,12 @@ mod desk_frame_tests {
     #[test]
     fn a_desk_is_told_it_may_read_whether_an_agent_acts_on_its_own() {
         for of_a_person in [true, false] {
-            assert!(desk_features(of_a_person)
-                .iter()
-                .any(|f| f == crate::sentinel_switch::FEATURE));
+            for feature in [
+                crate::sentinel_switch::FEATURE,
+                crate::sentinel_switch::PLACE_FEATURE,
+            ] {
+                assert!(desk_features(of_a_person).iter().any(|f| f == feature));
+            }
         }
     }
 

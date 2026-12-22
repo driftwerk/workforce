@@ -182,6 +182,7 @@ asks_in = "boss"     # boss (default) | agent
 - `sentinel_switch`: `Shown` gains `asks_in`. `flip(service, store, Change { asks, asks_in }, by)` writes only the keys given (`with_sentinel`) under the same owner/admin rule, save path and audit.
 - `GET/PUT /api/agents/{id}/sentinel-asks` carries `asks_in`. The hub declares `desk.approvals_place`.
 - In words through the boss: `crew.agent_asks_in {agent, asks_in}` changes an agent in the boss's scope (`boss_may_change`) or the boss itself. It works only in a turn answering the person's own message (`persons_turn`), and it saves through `sentinel_switch::flip` as that person with `via: "boss"`. With nothing given, it says where the agent's asks go now. It is registered beside `crew.updates_cadence`.
+- The classic hub boss runs the same tool, on the person's own word (`updates::heard`). A remote boss of a Desk elsewhere answers `crew.preferences {of: "approvals", agent, asks_in}` on the person's own message, for any agent that person may change (`may_flip`), saved as them: the same reach the person has in the agent's settings.
 
 **The place** comes from a pure `approvals::place::place(facts) -> Place`:
 

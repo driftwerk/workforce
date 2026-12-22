@@ -347,16 +347,89 @@ pub async fn chatgpt_models(
 }
 
 /// The Claude models `scope`'s login runs, as the Claude Code CLI lists
-/// them.
+/// them, asked on the login the hub's own calls would run on, else one at
+/// its limit ([`CredentialScope::listing`]). When the plan couldn't be
+/// asked, the models it was seen serving here lately ([`seen`]).
 pub async fn claude_models(
     shared: &SharedSubscriptions,
     scope: &CredentialScope,
 ) -> Option<Arc<Vec<PlanModel>>> {
-    let login = unresolved(
+    let asked = match unresolved(
         SubscriptionKind::Claude,
-        scope.probe(SubscriptionKind::Claude),
-    )?;
-    claude_models_of(shared, &login).await
+        scope.listing(SubscriptionKind::Claude),
+    ) {
+        Some(login) => claude_models_of(shared, &login).await,
+        None => None,
+    };
+    asked.or_else(|| seen(SubscriptionKind::Claude))
+}
+
+/// How long a model a plan was seen serving stays offered while the plan's
+/// own list can't be read.
+const SEEN_FOR: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+
+/// The models each plan was seen serving here, and when last. Kept by each
+/// hub for itself, as the plans' own lists are: a hub that has served none
+/// yet offers its built-in list, as before.
+static SEEN: LazyLock<parking_lot::Mutex<HashMap<(&'static str, String), Instant>>> =
+    LazyLock::new(Default::default);
+
+/// A round on a `kind` plan was served on `model`: it stays offered while
+/// the plan's own list can't be read. Only a model's full id
+/// (`claude-opus-5-6`) is kept: an alias (`opus`) names one the plan
+/// offers already.
+pub fn note_seen(kind: SubscriptionKind, model: Option<&str>) {
+    if let Some(model) = model.filter(|m| seen_name(m) != *m) {
+        SEEN.lock()
+            .insert((kind.label(), model.to_string()), Instant::now());
+    }
+}
+
+/// The models a `kind` plan was seen serving within [`SEEN_FOR`], by id;
+/// none when it served none.
+fn seen(kind: SubscriptionKind) -> Option<Arc<Vec<PlanModel>>> {
+    let mut seen = SEEN.lock();
+    seen.retain(|_, at| at.elapsed() < SEEN_FOR);
+    let mut models: Vec<PlanModel> = seen
+        .keys()
+        .filter(|(plan, _)| *plan == kind.label())
+        .map(|(_, id)| PlanModel {
+            name: seen_name(id),
+            id: id.clone(),
+            resolves_to: None,
+            description: String::new(),
+            efforts: Vec::new(),
+            default_effort: None,
+            context_window: None,
+            fast: None,
+        })
+        .collect();
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    (!models.is_empty()).then(|| Arc::new(models))
+}
+
+/// A model's id as a person reads it: `claude-opus-5-6` is "Opus 5.6"; an
+/// id of another shape is said as it is.
+fn seen_name(id: &str) -> String {
+    let mut parts = id.strip_prefix("claude-").unwrap_or(id).split('-');
+    let Some(line) = parts.next().filter(|l| l.chars().all(char::is_alphabetic)) else {
+        return id.to_string();
+    };
+    let version: Vec<&str> = parts.collect();
+    match version
+        .iter()
+        .all(|p| p.len() <= 2 && p.chars().all(|c| c.is_ascii_digit()))
+    {
+        true if !version.is_empty() && !line.is_empty() => {
+            let mut letters = line.chars();
+            let line: String = letters
+                .next()
+                .map(|c| c.to_uppercase().chain(letters).collect())
+                .unwrap_or_default();
+            format!("{line} {}", version.join("."))
+        }
+        _ => id.to_string(),
+    }
 }
 
 /// The Claude models `login` runs, as the Claude Code CLI lists them for
@@ -388,6 +461,36 @@ pub(crate) mod tests {
             default_effort: None,
             context_window: None,
             fast: None,
+        }
+    }
+
+    #[test]
+    fn a_model_the_plan_was_seen_serving_is_offered_by_its_full_id_and_name() {
+        note_seen(SubscriptionKind::Claude, Some("claude-opus-5-6"));
+        note_seen(SubscriptionKind::Claude, Some("opus"));
+        note_seen(SubscriptionKind::Claude, None);
+        let claude = seen(SubscriptionKind::Claude).expect("one seen");
+        let opus = claude.iter().find(|m| m.id == "claude-opus-5-6").unwrap();
+        assert_eq!(opus.name, "Opus 5.6");
+        assert!(
+            claude.iter().all(|m| m.id != "opus"),
+            "an alias names a model offered already"
+        );
+        assert!(seen(SubscriptionKind::ChatGpt)
+            .is_none_or(|m| m.iter().all(|m| m.id != "claude-opus-5-6")));
+    }
+
+    #[test]
+    fn a_model_id_is_said_as_a_person_reads_it() {
+        assert_eq!(seen_name("claude-opus-5-6"), "Opus 5.6");
+        assert_eq!(seen_name("claude-haiku-5"), "Haiku 5");
+        for as_is in [
+            "opus",
+            "sonnet[1m]",
+            "claude-haiku-4-5-20251001",
+            "gpt-6.1-sol",
+        ] {
+            assert_eq!(seen_name(as_is), as_is);
         }
     }
 

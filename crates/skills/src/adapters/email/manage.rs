@@ -22,7 +22,7 @@ use super::error::server_said;
 use super::journal::{self, BulkAction, BulkJob, MarkFlag, Origin};
 use super::mailbox::{decoded, Mailbox, Role};
 use super::schemas;
-use super::session::{MailSession, Timed};
+use super::session::{on_session, MailSession, Timed};
 use super::tools::{only_reads, refused_write};
 use super::uids::UidSet;
 use super::unsubscribe::{self, Method};
@@ -77,25 +77,17 @@ fn job_of(input: &Value) -> Option<&str> {
 }
 
 /// Runs `work` on the account's live session, with its settings and its
-/// mailbox as the server describes it. The account's client is lent out of
-/// the connector meanwhile, so the work holds up no other account.
+/// mailbox as the server describes it.
 async fn on_account<T>(
     connector: &Mutex<ImapConnector>,
     account: &str,
     work: impl AsyncFnOnce(&mut Timed<'_>, &EmailAccountConfig, &Mailbox) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut lent = ImapConnector::lend(connector, account)
-        .await
-        .map_err(|e| e.to_string())?;
-    let config = lent.config.clone();
-    let done = async {
-        let mut session = Timed::new(lent.client().await.map_err(|e| e.fenced())?);
-        let mailbox = Mailbox::probe(&mut session).await.map_err(|e| e.fenced())?;
-        work(&mut session, &config, &mailbox).await
-    }
-    .await;
-    connector.lock().await.restore(lent);
-    done
+    on_session(connector, account, async |session, config| {
+        let mailbox = Mailbox::probe(session).await.map_err(|e| e.fenced())?;
+        work(session, config, &mailbox).await
+    })
+    .await
 }
 
 /// A dry run's count, saying the account only reads when it does.

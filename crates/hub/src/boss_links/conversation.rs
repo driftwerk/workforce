@@ -38,6 +38,49 @@ pub fn boss_channel(group_key: &str) -> String {
     format!("{BOSS_CHANNEL_PREFIX}{group_key}")
 }
 
+/// The boss conversation an ask of `agent`'s for `person` opens in here:
+/// of the bosses of their live links that still act for them, other than
+/// `agent` itself, the one whose group's conversation, once its link opened
+/// it, they used last; notifying as that boss's cadence weighs what needs
+/// them now.
+pub(crate) fn boss_chat(
+    state: &GatewayState,
+    agent: &str,
+    person: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<crate::approvals::place::BossChat> {
+    let id = Uuid::parse_str(person).ok()?;
+    let links = links::person_links(state, id)
+        .inspect_err(|e| tracing::warn!(error = %e, "a person's boss links couldn't be read"))
+        .ok()?;
+    links
+        .into_iter()
+        .filter(|link| link.agent_id != agent)
+        .filter(|link| links::still_bossed(state, id, &link.agent_id, &link.group_key).is_ok())
+        .filter_map(|link| {
+            let boss = state.registry.get(&link.agent_id)?;
+            let channel = boss_channel(&link.group_key);
+            let session = boss.sessions.find(&channel, person).ok().flatten()?;
+            BossConversation::of(&session, &link.agent_id, person)?;
+            Some((session.updated_at, boss, channel))
+        })
+        .max_by_key(|(used, ..)| *used)
+        .map(|(_, boss, channel)| crate::approvals::place::BossChat {
+            stamp: crate::boss::deliver::needs_you(
+                &state.uplinks.oversight.of(&boss).updates.cadence,
+                now,
+                &boss.config.user_timezone(),
+            ),
+            target: workforce_common::channels::desk::DeskTarget {
+                place: workforce_common::channels::desk::DeskPlace::Dm { thread: None },
+                channel,
+                device: None,
+                spoken: false,
+            },
+            boss,
+        })
+}
+
 /// What a caller that names a channel is told when it names a boss
 /// conversation's, which only a link opens.
 pub const REFUSED: &str = "That is a Desk group's boss conversation: only its link opens it.";

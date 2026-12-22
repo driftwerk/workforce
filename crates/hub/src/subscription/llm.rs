@@ -36,7 +36,7 @@ use super::completion::CliCompletion;
 use super::cooldown::{CooldownStore, LimitSignal, LimitStatus};
 use super::limits::{chatgpt_limit, chatgpt_usage_limit};
 use super::logins::AgentLogins;
-use super::resolve::{resolve, Login, NoLogin, Vaults};
+use super::resolve::{holding, pool_listing, resolve, Login, NoLogin, Vaults};
 use super::CliKind;
 use super::Subscriptions;
 use crate::vault::Vault;
@@ -86,30 +86,78 @@ impl CredentialScope {
     pub(crate) fn probe(&self, kind: SubscriptionKind) -> std::result::Result<Login, NoLogin> {
         match self {
             Self::Agent(logins) => logins.probe(kind),
-            Self::System { vault, operator } => {
-                let payer = match crate::user_config::current_payer() {
-                    person @ Payer::Person(_) => person,
-                    _ => operator.map_or_else(
-                        || Payer::Background(SYSTEM_CALLER.to_string()),
-                        Payer::Person,
-                    ),
-                };
-                resolve(
+            Self::System { vault, .. } => resolve(
+                kind,
+                &system_vaults(vault),
+                &self.system_payer(),
+                &AgentOwner::Unowned,
+                &system_policy(),
+                CooldownStore::global(),
+                Utc::now(),
+            ),
+        }
+    }
+
+    /// The login a `kind` plan's models are listed on, for the hub's own
+    /// work for its person: the one a call would run on now, else one at
+    /// its limit, as a list takes no room (the plan's own sign-in, then the
+    /// person's accounts in Desk). Never one refused, or whose sign-in
+    /// couldn't be read just now.
+    pub(crate) fn listing(&self, kind: SubscriptionKind) -> std::result::Result<Login, NoLogin> {
+        crate::hub_core::logins::install_pool::hub_own_work_now(|| {
+            self.probe(kind)
+                .or_else(|no_login| self.held(kind).ok_or(no_login))
+        })
+    }
+
+    /// The first `kind` login of this scope that may be asked something
+    /// now, at its limit or not.
+    fn held(&self, kind: SubscriptionKind) -> Option<Login> {
+        let (cooldowns, now) = (CooldownStore::global(), Utc::now());
+        let usable = |login: &Login| {
+            cooldowns
+                .dead_at(&login.slot, &login.credential.fingerprint(), now)
+                .is_none()
+        };
+        let (held, vaults, payer, owner) = match self {
+            Self::Agent(logins) => (
+                logins.holding(kind, usable),
+                logins.vaults(),
+                crate::user_config::current_payer(),
+                logins.owner(),
+            ),
+            Self::System { vault, .. } => {
+                let (vaults, payer) = (system_vaults(vault), self.system_payer());
+                let held = holding(
                     kind,
-                    &Vaults {
-                        agent: None,
-                        global: Some(vault),
-                    },
+                    &vaults,
                     &payer,
                     &AgentOwner::Unowned,
-                    &LoginPolicy {
-                        tiers: vec![CredentialTier::GlobalUser, CredentialTier::SystemShared],
-                        shared_serves: SharedServes::Anyone,
-                    },
-                    CooldownStore::global(),
-                    Utc::now(),
-                )
+                    &system_policy(),
+                    usable,
+                );
+                (held, vaults, payer, AgentOwner::Unowned)
             }
+        };
+        held.or_else(|| match kind {
+            SubscriptionKind::Claude => pool_listing(&vaults, &payer, &owner, cooldowns, now),
+            SubscriptionKind::ChatGpt => None,
+        })
+    }
+
+    /// Who pays for the hub's own call made now: the person in scope, else
+    /// `[subscription] operator`, else the hub itself.
+    fn system_payer(&self) -> Payer {
+        let operator = match self {
+            Self::System { operator, .. } => *operator,
+            Self::Agent(_) => None,
+        };
+        match crate::user_config::current_payer() {
+            person @ Payer::Person(_) => person,
+            _ => operator.map_or_else(
+                || Payer::Background(SYSTEM_CALLER.to_string()),
+                Payer::Person,
+            ),
         }
     }
 
@@ -128,6 +176,23 @@ impl CredentialScope {
             Self::Agent(logins) => logins.agent_id(),
             Self::System { .. } => SYSTEM_CALLER,
         }
+    }
+}
+
+/// The hub's own vaults: its global one alone.
+fn system_vaults(vault: &Arc<Vault>) -> Vaults<'_> {
+    Vaults {
+        agent: None,
+        global: Some(vault),
+    }
+}
+
+/// Where the hub's own calls find a login: the paying person's own, else
+/// the hub's at the bare key.
+fn system_policy() -> LoginPolicy {
+    LoginPolicy {
+        tiers: vec![CredentialTier::GlobalUser, CredentialTier::SystemShared],
+        shared_serves: SharedServes::Anyone,
     }
 }
 
@@ -611,6 +676,65 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/../agent-runtime/src/llm/testdata/chatgpt/reasoning_round2_tampered.sse"
     ));
+
+    /// A plan's models are listed on the login the hub's own calls run on,
+    /// else one at its limit, as a list takes no room: the plan's own
+    /// sign-in, then the person's accounts in Desk, never one whose sign-in
+    /// couldn't be read just now.
+    #[test]
+    fn a_plans_models_are_listed_on_a_login_at_its_limit_never_one_unreadable() {
+        use crate::hub_core::logins::install_pool;
+        use crate::subscription::test_support::DeskAccounts;
+        use crate::subscription::Credential;
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(Vault::open(&dir.path().join("global.enc"), "test-key").unwrap());
+        let claude = SubscriptionKind::Claude;
+        let scope = CredentialScope::system(Arc::clone(&vault), &Default::default());
+        let cooldowns = CooldownStore::global();
+        let full = |key: &LoginKey| {
+            cooldowns.note(
+                key,
+                &LimitSignal {
+                    status: LimitStatus::Rejected,
+                    resets_at: Some(Utc::now() + TimeDelta::days(3)),
+                    window: None,
+                },
+                Utc::now(),
+            )
+        };
+        assert!(scope.listing(claude).is_err(), "no login at all");
+
+        let own = format!("sk-ant-oat01-own-{}", Uuid::new_v4());
+        vault.set(claude.vault_key(), &own).unwrap();
+        let own_key = LoginKey::of(&Credential::Token(own.clone())).unwrap();
+        full(&own_key);
+        assert!(scope.probe(claude).is_err(), "no call runs on it");
+        assert!(
+            matches!(scope.listing(claude).unwrap().credential, Credential::Token(t) if t == own),
+            "the plan's own sign-in lists, at its limit"
+        );
+
+        vault.delete(claude.vault_key()).unwrap();
+        let (unreadable, room) = (
+            format!("unreadable-{}", Uuid::new_v4()),
+            format!("full-{}", Uuid::new_v4()),
+        );
+        install_pool::set(
+            &vault,
+            Some(Arc::new(DeskAccounts {
+                person: None,
+                accounts: vec![(unreadable.clone(), None), (room.clone(), None)],
+            })),
+        );
+        cooldowns.note_unreadable(&install_pool::login_key(&unreadable), Utc::now());
+        full(&install_pool::login_key(&room));
+        assert!(
+            matches!(scope.listing(claude).unwrap().credential, Credential::Pooled(id) if id == room),
+            "the person's account at its limit lists, never the unreadable one"
+        );
+        cooldowns.note_readable(&install_pool::login_key(&unreadable));
+        install_pool::set(&vault, None);
+    }
 
     struct Harness {
         server: MockServer,

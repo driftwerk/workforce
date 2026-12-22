@@ -62,6 +62,19 @@ pub enum SubscriptionError {
         reason: String,
         detail: String,
     },
+    /// The sign-in of one of the person's own accounts couldn't be read
+    /// from where Desk keeps it: passed over until `until`, the next login
+    /// serving meanwhile.
+    #[error(
+        "{}: the sign-in of one of your Claude accounts{} couldn't be read just now; it is read again after {}",
+        SUBSCRIPTION_UNAVAILABLE_MARKER,
+        who_suffix(.who),
+        .until.format("%H:%M UTC")
+    )]
+    SignInUnreadable {
+        who: Option<String>,
+        until: DateTime<Utc>,
+    },
     #[error("{marker}: {0}", marker = UNSUPPORTED_REQUEST_MARKER)]
     Uncarried(String),
     #[error(
