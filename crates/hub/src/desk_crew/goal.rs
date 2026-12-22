@@ -79,6 +79,9 @@ fn not_yes(q: &str, says: Consent) -> String {
     }
 }
 
+/// The person's messages, each with when they wrote it.
+type Heard = [(DateTime<Utc>, String)];
+
 /// Why the person's words `quote` don't count for `said`, and how the boss
 /// gets them to.
 pub(super) fn not_said(quote: &str, why: NotSaid, said: Said) -> String {
@@ -719,7 +722,7 @@ impl CrewHub {
         service: &AgentService,
         quote: &str,
         what: &str,
-        finds: &dyn Fn(&[(DateTime<Utc>, String)], DateTime<Utc>) -> Result<DateTime<Utc>, NotSaid>,
+        finds: &dyn Fn(&Heard, DateTime<Utc>) -> Result<DateTime<Utc>, NotSaid>,
     ) -> Result<DateTime<Utc>, String> {
         let now = crew::now();
         let since = now - AGREED_WITHIN;
