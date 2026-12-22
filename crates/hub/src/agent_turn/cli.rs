@@ -781,10 +781,9 @@ impl AgentTurnRig {
                     failure_of(login, service.agent_id.as_str(), turn.cli.route(), &result);
                 let called = tools.as_ref().is_some_and(|t| !t.invocations().is_empty());
                 if !produced && !called && tally.rounds == 0 {
-                    return Ok(CliAttempt::Unserved(RouteMiss::new(
-                        route,
-                        failure.to_string(),
-                    )));
+                    return Ok(CliAttempt::Unserved(
+                        RouteMiss::new(route, failure.to_string()).on_login(login.key.clone()),
+                    ));
                 }
                 return Err(failure);
             }
@@ -895,7 +894,7 @@ fn task_text(task: &[ContentBlock]) -> String {
 }
 
 /// `wait` as a person reads it: whole minutes once it is a minute or more.
-fn spoken_duration(wait: Duration) -> String {
+pub(super) fn spoken_duration(wait: Duration) -> String {
     match wait.as_secs() {
         secs @ 0..=59 => format!("{secs}s"),
         60..=119 => "a minute".to_string(),

@@ -25,6 +25,7 @@ pub(crate) use cli::SeatWait;
 pub use round::TOOL_SEARCH;
 pub use tool_loop::{ProviderLoop, ToolLoop, UsageFn};
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,6 +41,7 @@ use workforce_agent::runner::{
 use workforce_common::session::{EngineSlot, Session};
 use workforce_common::subscription::{Payer, SubscriptionKind, SubscriptionRoute};
 
+use crate::hub_core::logins::resolve::LoginKey;
 use crate::mcp_gate::RouteResume;
 use crate::serve::{AgentService, SharedReplay};
 use crate::subscription::CliKind;
@@ -493,6 +495,8 @@ pub struct RouteMiss {
     /// The coding worker had no workspace for the turn: every scope on it
     /// was busy for as long as the turn could wait.
     pub worker_full: bool,
+    /// The login the route ran on when it missed.
+    pub login: Option<LoginKey>,
 }
 
 impl RouteMiss {
@@ -502,6 +506,15 @@ impl RouteMiss {
             reason: reason.into(),
             plan: None,
             worker_full: false,
+            login: None,
+        }
+    }
+
+    /// This miss, on `login`.
+    fn on_login(self, login: LoginKey) -> Self {
+        Self {
+            login: Some(login),
+            ..self
         }
     }
 
@@ -913,9 +926,8 @@ impl TurnChain {
                     };
                     let seat_wait = rig.seat_wait().of(at == last);
                     let mut inbox = inbox;
-                    let mut tries = 0;
+                    let mut tried = HashSet::new();
                     loop {
-                        tries += 1;
                         let attempt = Box::pin(personal_if(
                             *personal,
                             rig.run(
@@ -981,11 +993,7 @@ impl TurnChain {
                             // now, so the route runs again on the payer's next
                             // login of the same plan, when there is one.
                             CliAttempt::Unserved(miss)
-                                if tries < MAX_LOGINS_PER_ROUTE
-                                    && names_a_login(&miss.reason)
-                                    && personal_if(*personal, async {
-                                        service.logins.probe(cli.login()).is_ok()
-                                    })
+                                if next_login(service, *cli, *personal, &miss, &mut tried)
                                     .await =>
                             {
                                 tracing::warn!(agent = %service.agent_id, route = %miss.route, reason = %miss.reason, "turn route's login can't serve; trying the next login");
@@ -1128,9 +1136,23 @@ fn names_a_login(reason: &str) -> bool {
         .contains(SUBSCRIPTION_UNAVAILABLE_MARKER)
 }
 
-/// The most logins one CLI route of a turn is tried on, each refused one
-/// skipped.
-const MAX_LOGINS_PER_ROUTE: usize = 3;
+/// Whether a CLI route on `cli` that missed on `miss` runs again on the
+/// payer's next login of its plan: it missed for its login, which is
+/// skipped from then, and the login a call would use now is one the route
+/// hasn't tried. So it goes through every login the payer has, each once.
+pub(crate) async fn next_login(
+    service: &AgentService,
+    cli: CliKind,
+    personal: bool,
+    miss: &RouteMiss,
+    tried: &mut HashSet<LoginKey>,
+) -> bool {
+    tried.extend(miss.login.clone());
+    names_a_login(&miss.reason)
+        && personal_if(personal, async { service.logins.probe(cli.login()) })
+            .await
+            .is_ok_and(|next| !tried.contains(&next.key))
+}
 
 /// Whether a runner route produced output: always, with no slice to ask.
 fn answered(slice: Option<&ChainSlice>) -> bool {

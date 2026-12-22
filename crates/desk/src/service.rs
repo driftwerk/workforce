@@ -2101,8 +2101,8 @@ impl Desk {
             // their logins of the same provider is an ordinary one.
             Ok(kept) => kept.is_none_or(|e| e.value != serde_json::json!(false)),
             Err(e) => {
-                tracing::warn!(error = %e, "couldn't read whether accounts switch by themselves");
-                false
+                tracing::warn!(error = %e, "couldn't read whether accounts switch by themselves; they do, as by default");
+                true
             }
         };
         let hidden = store

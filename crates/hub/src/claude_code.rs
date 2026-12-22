@@ -1423,12 +1423,7 @@ impl ResolvedAuth {
                 // One of the person's own accounts: its token read now, for
                 // this round's CLI alone.
                 crate::subscription::Credential::Pooled(id) => {
-                    crate::hub_core::logins::install_pool::token_of(&login.slot.vault, id)
-                        .await
-                        .map(Self::Subscription)
-                        .ok_or_else(|| {
-                            eyre!("the sign-in of one of your Claude accounts couldn't be read just now")
-                        })
+                    Ok(Self::Subscription(login.pool_token(id).await?))
                 }
                 crate::subscription::Credential::ChatGpt(_) => Err(eyre!(
                     "Claude Code runs on a Claude login, not a {} one",

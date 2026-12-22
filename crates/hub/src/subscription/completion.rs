@@ -142,13 +142,16 @@ impl CliCompletion {
         let budget = budget(self.plans.scope().request_cap(model));
         let deadline = Instant::now() + budget;
         let system = system.unwrap_or_default();
-        // A login the round finds at its limit or turned away is skipped
-        // from here on: the call moves straight to the payer's next login of
-        // the same plan, never retried on the one that refused it.
+        // A login the round finds at its limit, turned away or unreadable is
+        // skipped from here on: the call moves straight to the payer's next
+        // login of the same plan, each tried once, until one serves or none
+        // is left.
+        let mut tried = std::collections::HashSet::new();
         let mut refused: Option<eyre::Report> = None;
-        for _ in 0..MAX_LOGINS_PER_CALL {
+        loop {
             let login = match self.plans.scope().resolve(route.kind()) {
-                Ok(login) => login,
+                Ok(login) if tried.insert(login.key.clone()) => login,
+                Ok(_) => break,
                 Err(_) if refused.is_some() => break,
                 Err(no_login) => return Err(SubscriptionError::NoLogin(no_login).into()),
             };
@@ -204,7 +207,10 @@ impl CliCompletion {
                         .await
                 }
             }
-            .map_err(|e| eyre!("{} completion failed: {e}", route.label()))
+            .map_err(|e| match e.downcast_ref::<SubscriptionError>() {
+                Some(SubscriptionError::SignInUnreadable { .. }) => e,
+                _ => eyre!("{} completion failed: {e}", route.label()),
+            })
         })
         .await?;
         let result = self.served(login, run)?;
@@ -340,11 +346,9 @@ impl CliCompletion {
     }
 }
 
-/// The most logins one call is tried on, each refused one skipped.
-const MAX_LOGINS_PER_CALL: usize = 3;
-
 /// Whether `error` says the login it ran on can't serve now, so the payer's
-/// next login of the same plan may: at its limit, signed out or turned away.
+/// next login of the same plan may: at its limit, signed out, turned away
+/// or its sign-in unreadable.
 fn moves_on(error: &eyre::Report) -> bool {
     matches!(
         error.downcast_ref::<SubscriptionError>(),
@@ -352,6 +356,7 @@ fn moves_on(error: &eyre::Report) -> bool {
             SubscriptionError::LimitReached { .. }
                 | SubscriptionError::LoginInvalid { .. }
                 | SubscriptionError::AccountRefused { .. }
+                | SubscriptionError::SignInUnreadable { .. }
         )
     )
 }
@@ -1285,6 +1290,80 @@ mod tests {
             [on_agent, on_global],
             "the refused one once, then the next"
         );
+    }
+
+    /// The person's accounts as Desk keeps them: each by its id, with its
+    /// token, none when it can't be read.
+    struct DeskAccounts(Vec<(String, Option<String>)>);
+
+    impl crate::hub_core::logins::install_pool::InstallPool for DeskAccounts {
+        fn claude_accounts(&self) -> Vec<crate::hub_core::logins::install_pool::PoolAccount> {
+            self.0
+                .iter()
+                .map(
+                    |(id, _)| crate::hub_core::logins::install_pool::PoolAccount {
+                        id: id.clone(),
+                        full_until: None,
+                        cleared_at: None,
+                    },
+                )
+                .collect()
+        }
+        fn token(&self, id: &str) -> Option<String> {
+            self.0.iter().find(|(i, _)| i == id)?.1.clone()
+        }
+        fn serves(&self, _: uuid::Uuid) -> bool {
+            false
+        }
+        fn cooling(&self, _: &str, _: chrono::DateTime<Utc>, _: chrono::DateTime<Utc>) {}
+    }
+
+    /// 01:41 on 12/22: the hub's own login was at its weekly limit, the
+    /// person's next account at its limit too, and the one after's sign-in
+    /// couldn't be read as Desk was updated under it. The call goes on to
+    /// the account with room, past as many logins as it takes, and reads
+    /// the unreadable one again only after a while.
+    #[tokio::test]
+    async fn the_hubs_own_call_rolls_past_full_and_unreadable_accounts_to_one_with_room() {
+        let (hub, install) = Hub::with_login();
+        let id = |name: &str| format!("{name}-{}", uuid::Uuid::new_v4());
+        let (apple, unreadable, gmail) = (id("apple"), id("unreadable"), id("gmail"));
+        let (apple_token, gmail_token) = (id("apple-token"), id("gmail-token"));
+        crate::hub_core::logins::install_pool::set(
+            &hub.vault,
+            Some(Arc::new(DeskAccounts(vec![
+                (apple.clone(), Some(apple_token.clone())),
+                (unreadable.clone(), None),
+                (gmail.clone(), Some(gmail_token.clone())),
+            ]))),
+        );
+        hub.claude.reply(Some(1), &rejected());
+        hub.claude.reply(Some(2), &rejected());
+        hub.claude.reply(Some(3), &[result("Hello.")]);
+        let completion = hub.completion();
+        let response = crate::hub_core::logins::install_pool::hub_own_work(
+            hub.claude.scoped(ask(&completion)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.text().as_deref(), Some("Hello."));
+        let tokens: Vec<String> = hub.claude.calls().into_iter().map(|c| c.token).collect();
+        assert_eq!(
+            tokens,
+            [install, apple_token, gmail_token],
+            "each login once, the unreadable one passed over without a round"
+        );
+        let unread = crate::hub_core::logins::install_pool::login_key(&unreadable);
+        assert!(CooldownStore::global()
+            .unreadable_until(&unread, Utc::now())
+            .is_some());
+        assert_eq!(
+            CooldownStore::global().until(&unread, Utc::now()),
+            None,
+            "never taken for an account at its limit"
+        );
+        CooldownStore::global().note_readable(&unread);
+        crate::hub_core::logins::install_pool::set(&hub.vault, None);
     }
 
     /// With no other login of the plan, the chain does not go to another

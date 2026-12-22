@@ -245,6 +245,24 @@ impl Login {
         }
     }
 
+    /// The token of the person's own account `id` this login is, read now
+    /// for the one call it serves. One that can't be read is passed over
+    /// for a while ([`super::cooldown::UNREADABLE_RETRY`]), so the payer's
+    /// next login serves meanwhile.
+    pub async fn pool_token(&self, id: &str) -> Result<String, SubscriptionError> {
+        let cooldowns = CooldownStore::global();
+        match super::install_pool::token_of(&self.slot.vault, id).await {
+            Some(token) => {
+                cooldowns.note_readable(&self.key);
+                Ok(token)
+            }
+            None => Err(SubscriptionError::SignInUnreadable {
+                who: self.who(),
+                until: cooldowns.note_unreadable(&self.key, Utc::now()),
+            }),
+        }
+    }
+
     /// [`Self::mark_refused`], naming why.
     pub fn refuse(&self, reason: String, caller: &str) -> SubscriptionError {
         self.mark_refused();
@@ -344,6 +362,11 @@ pub enum Miss {
         who: Option<String>,
     },
     Malformed(String),
+    /// The sign-in of one of the person's own accounts couldn't be read
+    /// just now, the only one with room: read again after `until`.
+    Unreadable {
+        until: DateTime<Utc>,
+    },
 }
 
 impl Miss {
@@ -371,6 +394,11 @@ impl fmt::Display for Miss {
             } => write!(f, "({who}) was refused: {reason}"),
             Self::Refused { reason, who: None } => write!(f, "was refused: {reason}"),
             Self::Malformed(reason) => write!(f, "unusable ({reason})"),
+            Self::Unreadable { until } => write!(
+                f,
+                "couldn't be read just now (read again after {})",
+                until.format("%H:%M UTC")
+            ),
         }
     }
 }
@@ -473,6 +501,7 @@ fn pooled(
         return None;
     }
     let mut soonest: Option<DateTime<Utc>> = None;
+    let mut unreadable: Option<DateTime<Utc>> = None;
     let mut refused = false;
     let mut turned_away: Option<super::cooldown::Refusal> = None;
     for account in pool.claude_accounts() {
@@ -496,6 +525,10 @@ fn pooled(
                 continue;
             }
             None => {}
+        }
+        if let Some(until) = cooldowns.unreadable_until(&key, now) {
+            unreadable = Some(unreadable.map_or(until, |u| u.min(until)));
+            continue;
         }
         if let Some((until, at)) = cooldowns.cooling_at(&key, now) {
             if account.full_until.is_none_or(|f| f < until) {
@@ -522,6 +555,11 @@ fn pooled(
             slot,
             key,
         }));
+    }
+    // An account passed over only for a sign-in that couldn't be read is
+    // read again shortly: never a plan spent until the others' resets.
+    if let Some(until) = unreadable {
+        return Some(Err(Miss::Unreadable { until }));
     }
     match (soonest, turned_away, refused) {
         (Some(until), _, _) => Some(Err(Miss::Cooling { until })),
@@ -1328,12 +1366,14 @@ mod tests {
                 )
                 .collect()
         }
+        /// An account whose token is empty can't be read.
         fn token(&self, id: &str) -> Option<String> {
             self.read.lock().push(id.to_string());
             self.accounts
                 .iter()
                 .find(|(i, _, _)| *i == id)
                 .map(|(_, t, _)| (*t).to_string())
+                .filter(|t| !t.is_empty())
         }
         fn serves(&self, person: Uuid) -> bool {
             person == self.person
@@ -1724,6 +1764,92 @@ mod tests {
             )
             .is_err());
         assert!(pool.read.lock().is_empty());
+        super::super::install_pool::set(&f.global, None);
+    }
+
+    #[tokio::test]
+    async fn an_account_whose_sign_in_cant_be_read_is_passed_over_and_the_next_serves() {
+        let f = Fixture::new();
+        let cooldowns = CooldownStore::global();
+        let pool = Pool::of(vec![
+            ("unreadable-apple", "", None),
+            ("unreadable-gmail", "sk-ant-oat01-gmail", None),
+        ]);
+        let call = || {
+            pooled_for(
+                &f,
+                &pool,
+                &alice(),
+                &AgentOwner::Unowned,
+                &install_policy(),
+                cooldowns,
+            )
+        };
+        let first = call().unwrap();
+        assert!(matches!(&first.credential, Credential::Pooled(id) if id == "unreadable-apple"));
+        let unread = first.pool_token("unreadable-apple").await.unwrap_err();
+        assert!(
+            matches!(unread, SubscriptionError::SignInUnreadable { until, .. } if until > Utc::now()),
+            "{unread}"
+        );
+        assert!(unread
+            .to_string()
+            .contains(workforce_agent::llm::failover::SUBSCRIPTION_UNAVAILABLE_MARKER));
+        let next = call().unwrap();
+        assert!(matches!(&next.credential, Credential::Pooled(id) if id == "unreadable-gmail"));
+        assert_eq!(
+            next.pool_token("unreadable-gmail").await.unwrap(),
+            "sk-ant-oat01-gmail"
+        );
+        assert!(
+            pool.told.lock().is_empty(),
+            "a sign-in that couldn't be read is never told to Desk as a limit"
+        );
+        cooldowns.note_readable(&first.key);
+        assert!(
+            matches!(&call().unwrap().credential, Credential::Pooled(id) if id == "unreadable-apple"),
+            "read again, it serves again"
+        );
+        super::super::install_pool::set(&f.global, None);
+    }
+
+    #[tokio::test]
+    async fn the_only_account_with_room_unreadable_is_tried_again_soon_never_spent_till_a_reset() {
+        let f = Fixture::new();
+        let cooldowns = CooldownStore::global();
+        let week = Utc::now() + chrono::Duration::days(3);
+        let pool = Pool::of(vec![
+            ("unreadable-full", "sk-ant-oat01-full", Some(week)),
+            ("unreadable-room", "", None),
+        ]);
+        let call = || {
+            pooled_for(
+                &f,
+                &pool,
+                &alice(),
+                &AgentOwner::Unowned,
+                &install_policy(),
+                cooldowns,
+            )
+        };
+        let room = call().unwrap();
+        room.pool_token("unreadable-room").await.unwrap_err();
+        let none = call().unwrap_err();
+        let until = match none.misses.last() {
+            Some((CredentialTier::SystemShared, Miss::Unreadable { until })) => *until,
+            other => panic!("{other:?}"),
+        };
+        assert!(until <= Utc::now() + super::super::cooldown::UNREADABLE_RETRY);
+        assert_eq!(
+            none.cooling_until(),
+            None,
+            "nothing says the plan is spent until the full account's reset"
+        );
+        assert!(
+            none.to_string().contains("couldn't be read just now"),
+            "{none}"
+        );
+        cooldowns.note_readable(&room.key);
         super::super::install_pool::set(&f.global, None);
     }
 
