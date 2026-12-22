@@ -1013,6 +1013,7 @@ fn options(config: &WorkforceConfig) -> Options {
         },
         adopt_every: (desk.adopt_interval_secs > 0)
             .then(|| Duration::from_secs(desk.adopt_interval_secs)),
+        read_usage_every: Some(workforce_desk::engine_accounts::READ_LOOK_EVERY),
         holder: holder_options(desk),
         hub_internal: hub_internal(config),
         account_keys: account_keys(&desk.accounts),

@@ -1337,8 +1337,88 @@ pub fn merge_limits(prev: Option<&Value>, msg: &Value) -> Option<Value> {
     Some(merged)
 }
 
+/// What opens a conversation with an app-server: who Desk is.
+fn greeting() -> [Value; 2] {
+    [
+        json!({ "id": 1, "method": "initialize",
+            "params": { "clientInfo": { "name": "workforce-desk", "version": env!("CARGO_PKG_VERSION") } } }),
+        json!({ "method": "initialized" }),
+    ]
+}
+
+/// The ask for the account's rate limits.
+fn limits_read() -> Value {
+    json!({ "id": LIMITS_READ, "method": "account/rateLimits/read",
+        "params": { "excludeResetCreditDetails": true } })
+}
+
+/// The longest a one-off read of the account's rate limits may take.
+const LIMITS_WAIT: Duration = Duration::from_secs(30);
+
+/// This computer's Codex sign-in's rate-limit snapshot, as a one-off
+/// app-server run as `program` with `env` in `cwd` answers
+/// `account/rateLimits/read` over stdio: no model call. Why not, in plain
+/// words.
+pub async fn read_limits(
+    program: &Path,
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+) -> std::result::Result<Value, String> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let mut child = Command::new(program)
+        .arg("app-server")
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "Codex couldn't be run".to_string())?;
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err("Codex couldn't be run".into());
+    };
+    let said: String = greeting()
+        .into_iter()
+        .chain([limits_read()])
+        .map(|m| format!("{m}\n"))
+        .collect();
+    stdin
+        .write_all(said.as_bytes())
+        .await
+        .map_err(|_| "Codex stopped before it was asked".to_string())?;
+    let mut lines = tokio::io::BufReader::new(stdout).lines();
+    let answer = async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if v.get("id").and_then(Value::as_i64) != Some(LIMITS_READ) {
+                continue;
+            }
+            return match v.get("result") {
+                Some(result) => {
+                    merge_limits(None, result).ok_or_else(|| "Codex said no limits".to_string())
+                }
+                None => Err(v
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Codex refused to say its limits")
+                    .to_string()),
+            };
+        }
+        Err("Codex stopped without answering".to_string())
+    };
+    let read = tokio::time::timeout(LIMITS_WAIT, answer)
+        .await
+        .map_err(|_| "Codex didn't answer in time".to_string())?;
+    drop(stdin);
+    read
+}
+
 /// Who a snapshot's account is, and its plan.
-fn account_of(snapshot: &Value) -> LocalAccount {
+pub fn account_of(snapshot: &Value) -> LocalAccount {
     let text = |p: &str| {
         snapshot
             .pointer(p)
@@ -2161,17 +2241,11 @@ async fn follow(
         .await
         .context("opening the app-server websocket")?;
     let (mut tx, mut rx) = ws.split();
-    let init = json!({ "id": 1, "method": "initialize",
-        "params": { "clientInfo": { "name": "workforce-desk", "version": env!("CARGO_PKG_VERSION") } } });
-    tx.send(Message::text(init.to_string())).await?;
-    tx.send(Message::text(
-        json!({ "method": "initialized" }).to_string(),
-    ))
-    .await?;
+    for hello in greeting() {
+        tx.send(Message::text(hello.to_string())).await?;
+    }
     if plans.is_some() {
-        let read = json!({ "id": LIMITS_READ, "method": "account/rateLimits/read",
-            "params": { "excludeResetCreditDetails": true } });
-        tx.send(Message::text(read.to_string())).await?;
+        tx.send(Message::text(limits_read().to_string())).await?;
     }
     if let Some(subscribe) = follower.joined() {
         tx.send(Message::text(subscribe.to_string())).await?;

@@ -47,6 +47,7 @@ mod accounts;
 mod asks;
 mod engine_sign_ins;
 mod failover;
+mod usage_reads;
 mod identities;
 pub use accounts::Added;
 mod board;
@@ -204,6 +205,9 @@ pub struct Options {
     /// How often other terminals' Claude Code sessions are looked for;
     /// `None` turns adoption off.
     pub adopt_every: Option<Duration>,
+    /// How often Desk looks for logins whose plans it should read itself
+    /// ([`usage_reads`]); `None` leaves them to what sessions report.
+    pub read_usage_every: Option<Duration>,
     /// The PTY holder that keeps terminals across hub restarts; without
     /// one (or while it can't be reached) they are the hub's own children.
     pub holder: Option<HolderOptions>,
@@ -995,6 +999,11 @@ struct State {
     /// Logins (`None`: the CLI's own sign-in) whose probe didn't answer, when
     /// and their names: left out of moves for a while.
     unchecked: HashMap<Option<Uuid>, (std::time::Instant, String)>,
+    /// Each login whose reads of its plan failed in a row: how many, and
+    /// until when it isn't read again ([`usage_reads`]).
+    usage_backoff: HashMap<usage_reads::ReadOf, (u32, DateTime<Utc>)>,
+    /// When this computer's Codex plan was last read here.
+    codex_read_at: Option<DateTime<Utc>>,
     /// What the person was last told of no login having room (kept).
     no_room_told: Option<String>,
     /// Each turned-away account's refusal the person was told of: its
@@ -1390,6 +1399,10 @@ struct Inner {
     failing_over: tokio::sync::Mutex<()>,
     /// Asked for again while one ran: it runs once more.
     fail_over_again: std::sync::atomic::AtomicBool,
+    /// Held over each round of Desk's own reads of its logins' plans.
+    usage_reads: tokio::sync::Mutex<()>,
+    /// Wakes those reads at once: a login was just signed in.
+    usage_kick: tokio::sync::Notify,
     /// The accounts' standing as last written ([`accounts::STANDING`]).
     standing_kept: Mutex<Option<accounts::KeptStanding>>,
     /// The budgets and every subject's breaker.
@@ -2244,6 +2257,8 @@ impl Desk {
             accounts_moving: tokio::sync::Mutex::new(()),
             failing_over: tokio::sync::Mutex::new(()),
             fail_over_again: std::sync::atomic::AtomicBool::new(false),
+            usage_reads: tokio::sync::Mutex::new(()),
+            usage_kick: tokio::sync::Notify::new(),
             standing_kept: Mutex::new(Some(kept_standing.clone())),
             breakers: Mutex::new(breaker::BreakerRun::default()),
             agent_spend: Mutex::new(None),
@@ -2289,6 +2304,7 @@ impl Desk {
         tokio::spawn(desk.clone().index_loop());
         tokio::spawn(desk.clone().derive_loop());
         tokio::spawn(desk.clone().account_loop());
+        tokio::spawn(desk.clone().usage_loop());
         desk.breaker_load().await;
         tokio::spawn(desk.clone().breaker_loop());
         desk.charge_load().await;
@@ -3277,6 +3293,25 @@ impl Desk {
             let ids = Self::plan_ids(&st, &raw);
             (raw, ids)
         };
+        let by = session.map_or(
+            identities::Writer::Unattributed,
+            identities::Writer::Session,
+        );
+        self.report_usage_on(plans, &raw, ids, limits, at, by);
+    }
+
+    /// `limits` read at `at` of the sign-in `raw`, whose plan's readings are
+    /// kept by `ids`: kept as the plan card's reading, the account's
+    /// standing and its print. The windows it says.
+    pub(super) fn report_usage_on(
+        &self,
+        plans: &Arc<dyn PlanSink>,
+        raw: &identities::Raw,
+        ids: Option<Vec<String>>,
+        limits: Value,
+        at: DateTime<Utc>,
+        by: identities::Writer,
+    ) -> Vec<crate::usage::LimitWindow> {
         let on_own = matches!(raw, identities::Raw::Own(_));
         let own = self.sign_ins().of(Engine::Claude).plan_account();
         let account = match ids {
@@ -3288,12 +3323,9 @@ impl Desk {
         };
         let windows = plans.windows(LocalPlan::Claude, &limits);
         plans.local_at(LocalPlan::Claude, limits, account, at);
-        self.observe_print(&raw, &windows, at);
-        let by = session.map_or(
-            identities::Writer::Unattributed,
-            identities::Writer::Session,
-        );
-        self.plan_read(&raw, windows, at, by);
+        self.observe_print(raw, &windows, at);
+        self.plan_read(raw, windows.clone(), at, by);
+        windows
     }
 
     /// The process a session's own background work runs under: its
@@ -10174,6 +10206,7 @@ mod tests {
             approval_timeout: Duration::from_secs(30),
             restore: RestorePolicy::Ask,
             adopt_every: None,
+            read_usage_every: None,
             holder: None,
             hub_internal: HubInternal::default(),
             account_keys: None,

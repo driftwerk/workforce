@@ -247,6 +247,33 @@ pub fn claude_mod_usage(limits: &Value) -> Vec<Window> {
     ordered(windows)
 }
 
+/// The `rateLimits` a Claude Code `rate_limit_event` says, in the shape
+/// Desk's plugin reports them ([`claude_mod_usage`]): `unifiedWindows` by
+/// name, each `{utilization, resetsAt}`, the utilisation a fraction, the
+/// reset epoch seconds. `None` for any other event, or one with no windows.
+pub fn claude_event_limits(event: &Value) -> Option<Value> {
+    if event.get("type").and_then(Value::as_str) != Some("rate_limit_event") {
+        return None;
+    }
+    let limits: Vec<Value> = event
+        .pointer("/rate_limit_info/unifiedWindows")?
+        .as_object()?
+        .iter()
+        .filter_map(|(kind, w)| {
+            Some(serde_json::json!({
+                "kind": kind,
+                "percentUsed": w.get("utilization")?.as_f64()? * 100.0,
+                "resetsAt": w
+                    .get("resetsAt")
+                    .and_then(Value::as_i64)
+                    .and_then(|at| DateTime::from_timestamp(at, 0))
+                    .map(|at| at.to_rfc3339()),
+            }))
+        })
+        .collect();
+    (!limits.is_empty()).then_some(Value::Array(limits))
+}
+
 /// The windows of a Codex rate-limit snapshot: `rateLimits.primary` and
 /// `.secondary`, each `{usedPercent, windowDurationMins, resetsAt}`, the
 /// reset in epoch seconds. A window without a length is left out.
@@ -345,6 +372,39 @@ mod tests {
         assert!(claude_account_refusal("You’ve hit your weekly limit · resets 4pm").is_none());
         // Said mid-answer, it isn't Claude Code's notice.
         assert!(claude_account_refusal("I read that your account is on hold upstream.").is_none());
+    }
+
+    #[test]
+    fn a_rate_limit_events_windows_are_said_as_the_plugin_says_them() {
+        let event = json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected",
+            "unifiedWindows": {
+                "five_hour": {"utilization": 1.0, "resetsAt": 1_790_676_600},
+                "seven_day": {"utilization": 0.69},
+                "seven_day_opus": {"utilization": 0.2, "resetsAt": 1_790_956_800},
+                "broken": {"resetsAt": 1}
+            }}});
+        let limits = claude_event_limits(&event).unwrap();
+        assert_eq!(
+            claude_mod_usage(&limits),
+            [
+                Window {
+                    used_percent: 100.0,
+                    resets_at: DateTime::from_timestamp(1_790_676_600, 0),
+                    minutes: FIVE_HOUR
+                },
+                Window {
+                    used_percent: 69.0,
+                    resets_at: None,
+                    minutes: SEVEN_DAY
+                },
+            ],
+            "a model's own window and one with no utilisation are left out"
+        );
+        assert_eq!(claude_event_limits(&json!({"type": "result"})), None);
+        assert_eq!(
+            claude_event_limits(&json!({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {}}})),
+            None
+        );
     }
 
     #[test]

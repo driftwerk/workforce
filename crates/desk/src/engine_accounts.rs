@@ -902,6 +902,67 @@ impl Standing {
     }
 }
 
+/// How often Desk looks for logins whose plans it should read itself.
+pub const READ_LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long nothing may be heard of a login before Desk reads its plan
+/// itself.
+pub const READ_EVERY: chrono::Duration = chrono::Duration::minutes(15);
+/// How long after a reset a login is read: the provider has begun its
+/// window again by then.
+pub const RESET_GRACE: chrono::Duration = chrono::Duration::minutes(1);
+/// The longest a login whose reads keep failing waits for the next.
+pub const READ_BACKOFF_MAX: chrono::Duration = chrono::Duration::hours(4);
+
+impl Standing {
+    /// When anything was last heard of the account: a reading, or a call on
+    /// it that succeeded.
+    pub fn heard_at(&self) -> Option<DateTime<Utc>> {
+        self.read_at.max(self.ok_at)
+    }
+
+    /// Whether Desk reads the account's plan itself `now`: nothing heard of
+    /// it for [`READ_EVERY`], or a reset it waited on (a window's, or the
+    /// one a stop said) passed [`RESET_GRACE`] ago with nothing heard since.
+    pub fn read_due(&self, now: DateTime<Utc>) -> bool {
+        self.heard_at().is_none_or(|heard| {
+            now - heard >= READ_EVERY
+                || self
+                    .windows
+                    .iter()
+                    .filter_map(|w| w.resets_at)
+                    .chain(self.hit_until)
+                    .any(|reset| reset > heard && reset + RESET_GRACE <= now)
+        })
+    }
+}
+
+/// How long a login waits for its next read once `failures` reads of it in
+/// a row failed: [`READ_EVERY`], doubled for each failure after the first,
+/// at most [`READ_BACKOFF_MAX`].
+pub fn read_backoff(failures: u32) -> chrono::Duration {
+    let doublings = failures.saturating_sub(1).min(8);
+    (READ_EVERY * 2_i32.pow(doublings)).min(READ_BACKOFF_MAX)
+}
+
+/// "5-hour 12%, weekly 40%": each plan window as last read, in order.
+pub fn windows_said(windows: &[crate::usage::LimitWindow]) -> String {
+    windows
+        .iter()
+        .filter(|w| w.minutes <= PLAN_WINDOW_MAX)
+        .map(|w| {
+            let name = match w.minutes {
+                300 => "5-hour".to_string(),
+                PLAN_WINDOW_MAX => "weekly".to_string(),
+                m if m % 1440 == 0 => format!("{}-day", m / 1440),
+                m if m % 60 == 0 => format!("{}-hour", m / 60),
+                m => format!("{m}-minute"),
+            };
+            format!("{name} {}%", w.used_percent.round())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// One account's standing as another of the person's computers knew it:
 /// by its name (the same on each, as Desk copies them) and, when known,
 /// its identity.
@@ -1153,6 +1214,16 @@ pub fn claude_probe_said(out: &str) -> Probe {
     }
 }
 
+/// The plan's limits a probe said, from the last `rate_limit_event` of its
+/// stream, in the shape Desk's plugin reports them: none from a CLI that
+/// said none.
+pub fn claude_probe_limits(out: &str) -> Option<serde_json::Value> {
+    out.lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+        .find_map(|event| workforce_common::usage::claude_event_limits(&event))
+}
+
 /// The account needs, from what Desk read of each account's plan.
 /// `on` is the running sessions on each side; `own_signed_in` whether the
 /// CLI's own sign-in is a plan this computer runs on (a side, from and to);
@@ -1258,6 +1329,91 @@ mod tests {
             [(a, 95.0), (b, 85.0)].into_iter().collect();
         assert_eq!(with_headroom(&[a, b], &past), Some(a));
         assert_eq!(with_headroom(&[], &past), None);
+    }
+
+    #[test]
+    fn a_probes_stream_says_the_plans_limits_from_its_last_event() {
+        let stream = [
+            r#"{"type":"system","subtype":"init"}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":1790676600}}}}"#,
+            "not json",
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.12,"resetsAt":1790676600}}}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"OK"}"#,
+        ]
+        .join("\n");
+        let limits = claude_probe_limits(&stream).unwrap();
+        assert_eq!(limits[0]["kind"], "five_hour");
+        assert!((limits[0]["percentUsed"].as_f64().unwrap() - 12.0).abs() < 1e-9);
+        assert_eq!(claude_probe_said(&stream), Probe::Serves, "its verdict as before");
+        assert_eq!(claude_probe_limits(r#"{"type":"result","result":"OK"}"#), None);
+        assert_eq!(claude_probe_limits(""), None);
+    }
+
+    #[test]
+    fn a_login_is_read_when_nothing_was_heard_for_a_while_or_a_reset_it_waited_on_passed() {
+        let now = Utc::now();
+        let mins = |m: i64| chrono::Duration::minutes(m);
+        let window = |resets: DateTime<Utc>| crate::usage::LimitWindow {
+            used_percent: 100.0,
+            resets_at: Some(resets),
+            minutes: 300,
+        };
+        assert!(Standing::default().read_due(now), "nothing heard");
+        let heard = |at: DateTime<Utc>| Standing {
+            read_at: Some(at),
+            ..Default::default()
+        };
+        assert!(!heard(now - mins(5)).read_due(now), "heard lately");
+        assert!(heard(now - READ_EVERY).read_due(now), "a quarter of an hour on");
+        let served = Standing {
+            ok_at: Some(now - mins(2)),
+            read_at: Some(now - mins(40)),
+            ..Default::default()
+        };
+        assert!(!served.read_due(now), "a call served lately");
+        let waited = Standing {
+            windows: vec![window(now - mins(2))],
+            ..heard(now - mins(10))
+        };
+        assert!(waited.read_due(now), "its window reset two minutes ago");
+        let just = Standing {
+            windows: vec![window(now - chrono::Duration::seconds(20))],
+            ..heard(now - mins(10))
+        };
+        assert!(!just.read_due(now), "a moment for the provider first");
+        let since = Standing {
+            windows: vec![window(now - mins(8))],
+            ..heard(now - mins(5))
+        };
+        assert!(!since.read_due(now), "heard since it reset");
+        let stopped = Standing {
+            hit_at: Some(now - mins(30)),
+            hit_until: Some(now - mins(3)),
+            ..heard(now - mins(10))
+        };
+        assert!(stopped.read_due(now), "the reset its stop said passed");
+    }
+
+    #[test]
+    fn a_login_whose_reads_fail_waits_twice_as_long_each_time_up_to_four_hours() {
+        let waits: Vec<i64> = (1..=7).map(|n| read_backoff(n).num_minutes()).collect();
+        assert_eq!(waits, [15, 30, 60, 120, 240, 240, 240]);
+        assert_eq!(read_backoff(u32::MAX), READ_BACKOFF_MAX);
+    }
+
+    #[test]
+    fn a_plans_windows_are_said_in_plain_words_extra_usage_left_out() {
+        let w = |used: f64, minutes: u32| crate::usage::LimitWindow {
+            used_percent: used,
+            resets_at: None,
+            minutes,
+        };
+        assert_eq!(
+            windows_said(&[w(12.4, 300), w(39.6, 10_080), w(80.0, 43_200)]),
+            "5-hour 12%, weekly 40%"
+        );
+        assert_eq!(windows_said(&[w(5.0, 120), w(5.0, 1440)]), "2-hour 5%, 1-day 5%");
+        assert_eq!(windows_said(&[]), "");
     }
 
     #[test]

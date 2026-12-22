@@ -445,6 +445,7 @@ fn options(dir: &Path, claude: PathBuf, codex: PathBuf) -> Options {
         approval_timeout: Duration::from_secs(60),
         restore: RestorePolicy::Off,
         adopt_every: None,
+        read_usage_every: None,
         holder: None,
         hub_internal: Default::default(),
         account_keys: None,

@@ -1193,6 +1193,7 @@ impl Desk {
         self.keep_prints();
         self.keep_standing();
         self.announce_accounts();
+        self.read_usage_soon();
         self.accounts_moved().await;
         tracing::info!(account = %id, "engine account signed in again");
         Ok(account)
@@ -1237,6 +1238,7 @@ impl Desk {
             st.signed_in_accounts.insert(account.id);
         }
         self.announce_accounts();
+        self.read_usage_soon();
         tracing::info!(account = %account.id, engine = engine.as_str(), "engine account added");
         Ok(account)
     }

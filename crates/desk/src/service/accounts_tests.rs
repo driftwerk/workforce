@@ -24,6 +24,12 @@ use crate::store::{build_pool, DeskStore};
 /// What the fake CLI takes as a working token.
 const GOOD: &str = "sk-ant-oat01-good-0123456789abcdefghijklmnopqrstuvwxyz";
 const OTHER: &str = "sk-ant-oat01-good-other-9876543210zyxwvutsrqponmlkjihgf";
+/// Signs in, and its probe reports the plan's windows with room.
+const USAGE: &str = "sk-ant-oat01-good-usage-0123456789abcdefghijklmnopqrstu";
+/// Signs in, and its probe is refused at the 5-hour limit, the windows said.
+const FULL_READ: &str = "sk-ant-oat01-good-fullread-0123456789abcdefghijklmnop";
+/// Signs in, and its probe says nothing.
+const MUTE: &str = "sk-ant-oat01-good-mute-0123456789abcdefghijklmnopqrstuv";
 /// Signs in, but the provider turns its account away: its organisation
 /// turned Claude Code off.
 const REFUSED: &str = "sk-ant-oat01-good-refused-5555555555abcdefghijklmnopqr";
@@ -56,7 +62,14 @@ fn claude(dir: &Path) -> PathBuf {
                *) echo '{{\"loggedIn\":false}}' ;;\n\
              esac ;;\n\
              '-p --model') t=$(cat <&3 2>/dev/null); echo \"$t\" >> '{d}/probes'\n\
+               r=$(( $(date +%s) + 7200 )); w=$(( $(date +%s) + 259200 ))\n\
                case \"$t\" in\n\
+                 *mute*) ;;\n\
+                 *fullread*) echo '{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"status\":\"rejected\",\"rateLimitType\":\"five_hour\",\"resetsAt\":'$r',\"unifiedWindows\":{{\"five_hour\":{{\"utilization\":1.0,\"resetsAt\":'$r'}},\"seven_day\":{{\"utilization\":0.5,\"resetsAt\":'$w'}}}}}}}}'\n\
+                   echo '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You’ve hit your weekly limit · resets 4pm (Europe/London)\"}}' ;;\n\
+                 *usage*) echo '{{\"type\":\"system\",\"subtype\":\"init\"}}'\n\
+                   echo '{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"status\":\"allowed\",\"unifiedWindows\":{{\"five_hour\":{{\"utilization\":0.12,\"resetsAt\":'$r'}},\"seven_day\":{{\"utilization\":0.4,\"resetsAt\":'$w'}}}}}}}}'\n\
+                   echo '{{\"type\":\"result\",\"is_error\":false,\"result\":\"OK\"}}' ;;\n\
                  *refused*) echo '{{\"type\":\"result\",\"is_error\":true,\"result\":\"Your organization has disabled Claude subscription access for Claude Code · Use an Anthropic API key instead\"}}' ;;\n\
                  *full*) echo '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You’ve hit your weekly limit · resets 4pm (Europe/London)\"}}' ;;\n\
                  *) echo '{{\"type\":\"result\",\"is_error\":false,\"result\":\"OK\"}}' ;;\n\
@@ -5301,6 +5314,197 @@ async fn a_switch_that_cant_start_it_again_keeps_it_on_its_own_login() {
         assert_eq!(
             (v.account.map(|a| a.id), v.switching_to),
             (Some(gmail), None)
+        );
+    })
+    .await;
+}
+
+/// Keeps every reading the desk passes on, its windows read as the hub
+/// reads them.
+#[derive(Default)]
+struct Readings(parking_lot::Mutex<Vec<(crate::usage::LocalPlan, serde_json::Value)>>);
+
+impl crate::usage::PlanSink for Readings {
+    fn local(
+        &self,
+        plan: crate::usage::LocalPlan,
+        payload: serde_json::Value,
+        _: crate::usage::LocalAccount,
+    ) {
+        self.0.lock().push((plan, payload));
+    }
+
+    fn windows(
+        &self,
+        _: crate::usage::LocalPlan,
+        payload: &serde_json::Value,
+    ) -> Vec<crate::usage::LimitWindow> {
+        workforce_common::usage::claude_mod_usage(payload)
+            .into_iter()
+            .map(|w| crate::usage::LimitWindow {
+                used_percent: w.used_percent,
+                resets_at: w.resets_at,
+                minutes: w.minutes,
+            })
+            .collect()
+    }
+}
+
+/// A Desk keeping accounts, whose readings go to the sink it returns.
+async fn reading_desk(
+    pool: workforce_postgres::PostgresPool,
+    o: Options,
+) -> (Desk, Arc<Readings>) {
+    DeskStore::migrate(&pool).await.unwrap();
+    let readings = Arc::new(Readings::default());
+    let d = Desk::start(
+        DeskStore::from_pool(pool),
+        o,
+        super::Floor {
+            plans: Some(readings.clone()),
+            ..Default::default()
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    (d, readings)
+}
+
+/// What a check found of the login called `name`.
+fn checked<'a>(checks: &'a [crate::usage::UsageCheck], name: &str) -> &'a crate::usage::UsageCheck {
+    checks
+        .iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("{name} wasn't checked: {checks:?}"))
+}
+
+#[tokio::test]
+async fn a_read_with_room_ends_a_stop_whose_reset_never_moved_here_and_in_the_hubs_pool() {
+    use crate::usage::CheckState;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, readings) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let work = paste(&d, "Work", USAGE, true).await;
+        let refused_at = chrono::Utc::now() - chrono::Duration::hours(1);
+        let until = chrono::Utc::now() + chrono::Duration::days(3);
+        d.hub_cooling(work, until, refused_at);
+        assert_eq!(d.pool_accounts()[0].1, Some(until), "full until its old reset");
+        let checks = d.check_usage().await;
+        let c = checked(&checks, "Work");
+        assert_eq!(
+            (c.state, c.said.as_str()),
+            (CheckState::Room, "Work has room: 5-hour 12%, weekly 40%"),
+            "{checks:?}"
+        );
+        let (_, full_until, cleared) = d.pool_accounts()[0];
+        assert_eq!(full_until, None, "the hub's pool takes it again");
+        assert!(cleared.is_some_and(|c| c > refused_at), "its cooldown ends there too");
+        let kept = readings.0.lock().clone();
+        assert!(
+            kept.iter().any(|(plan, payload)| *plan == crate::usage::LocalPlan::Claude
+                && payload[0]["kind"] == "five_hour"),
+            "the reading reaches the plan cards: {kept:?}"
+        );
+        let st = d.0.state.lock();
+        let s = &st.standing[&Some(work)];
+        assert_eq!(s.windows.len(), 2);
+        assert!(s.read_at.is_some() && s.ok_at.is_some());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_read_at_the_limit_keeps_the_account_full_until_the_window_said() {
+    use crate::usage::CheckState;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let work = paste(&d, "Work", FULL_READ, true).await;
+        let checks = d.check_usage().await;
+        let c = checked(&checks, "Work");
+        assert_eq!(c.state, CheckState::Full, "{checks:?}");
+        let until = c.until.expect("when it resets");
+        assert!(c.said.starts_with("Work is at its 5-hour limit until "), "{}", c.said);
+        assert_eq!(d.pool_accounts()[0], (work, Some(until), None));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_read_that_fails_is_said_plainly_and_waits_longer_each_time() {
+    use super::usage_reads::ReadOf;
+    use crate::usage::CheckState;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let work = paste(&d, "Work", MUTE, true).await;
+        let gone = paste(&d, "Old", GOOD, false).await;
+        d.0.state
+            .lock()
+            .sign_in_problems
+            .insert(gone, crate::engine_accounts::SignInProblem::Gone);
+        let checks = d.check_usage().await;
+        let c = checked(&checks, "Work");
+        assert_eq!(
+            (c.state, c.said.as_str()),
+            (
+                CheckState::Unread,
+                "Desk couldn't read Work's plan just now: Claude Code didn't answer"
+            )
+        );
+        assert_eq!(
+            checked(&checks, "Old").said,
+            "Old isn't signed in: sign it in again in Settings → Engines"
+        );
+        let now = chrono::Utc::now();
+        let waits = |d: &Desk| d.0.state.lock().usage_backoff[&ReadOf::Claude(Some(work))];
+        let (failures, until) = waits(&d);
+        assert_eq!(failures, 1);
+        assert!(until > now + chrono::Duration::minutes(14));
+        assert!(!Desk::read_due(&d.0.state.lock(), ReadOf::Claude(Some(work)), now));
+        d.check_usage().await;
+        let (failures, until) = waits(&d);
+        assert_eq!(failures, 2);
+        assert!(until > now + chrono::Duration::minutes(29), "it waits longer");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn desk_reads_a_login_once_signed_in_and_not_again_while_it_is_fresh() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = key_options(dir.path(), Arc::new(MemoryKeys::default()));
+        o.read_usage_every = Some(Duration::from_millis(50));
+        let (d, _) = reading_desk(pool, o).await;
+        let work = paste(&d, "Work", USAGE, true).await;
+        until(|| {
+            d.0.state
+                .lock()
+                .standing
+                .get(&Some(work))
+                .and_then(|s| s.read_at)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let probes = std::fs::read_to_string(dir.path().join("probes")).unwrap_or_default();
+        assert_eq!(
+            probes.lines().filter(|t| *t == USAGE).count(),
+            1,
+            "read once, then fresh: {probes}"
         );
     })
     .await;
