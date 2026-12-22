@@ -128,6 +128,7 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
                 title: "All three PRs are merged".into(),
                 body: String::new(),
                 open: None,
+                item: None,
                 importance: Importance::Important,
                 held: None,
                 exempt: false,

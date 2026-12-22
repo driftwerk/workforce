@@ -17,6 +17,260 @@ use crate::adapters::utils::{
     coerce_to_i64, coerce_to_u64, instance_choices, LiveInstances, LIVE_INSTANCE_DESCRIPTION,
 };
 
+macro_rules! page_of {
+    ($nodes:expr) => {
+        concat!("nodes { ", $nodes, " } pageInfo { hasNextPage endCursor }")
+    };
+}
+
+mod documents;
+mod initiatives;
+mod issues;
+mod labels;
+mod projects;
+mod spec;
+
+#[cfg(test)]
+mod spec_tests;
+
+use spec::{Call, Field, Kind, ToolSpec};
+
+/// What a ticket is planned as, set on create and changed or cleared on
+/// update.
+const ISSUE_PLAN_FIELDS: &[Field] = &[
+    issues::DUE_DATE,
+    issues::ESTIMATE,
+    issues::CYCLE,
+    issues::PARENT,
+    issues::MILESTONE,
+    Field::new(
+        "subscriber_ids",
+        "subscriberIds",
+        Kind::Ids,
+        "User ids to subscribe (replaces the subscribers on an update)",
+    ),
+];
+
+/// Where an update moves a ticket.
+const ISSUE_MOVE_FIELDS: &[Field] = &[
+    issues::PROJECT,
+    Field::new("team_id", "teamId", Kind::Id, "Move it to this team"),
+];
+
+/// `schema` with `fields` among its properties.
+fn with_fields(mut schema: Value, fields: &[Field]) -> Value {
+    if let Some(props) = schema["properties"].as_object_mut() {
+        props.extend(spec::props(fields));
+    }
+    schema
+}
+
+/// What every tool of a skill is built with.
+#[derive(Clone)]
+pub struct Ctx {
+    pub clients: Arc<LiveInstances<LinearClient>>,
+    pub default_workspace: String,
+    pub default_team_id: Option<String>,
+    pub prefix_map: Arc<HashMap<String, String>>,
+}
+
+impl Ctx {
+    /// A context with no workspace, for the tools' static description.
+    pub fn unbound() -> Self {
+        Self {
+            clients: Arc::new(LiveInstances::from(HashMap::new())),
+            default_workspace: "default".to_string(),
+            default_team_id: None,
+            prefix_map: Arc::default(),
+        }
+    }
+}
+
+/// The tools with their own struct, by name, each with whether it only
+/// reads, in the order [`all`] registers them.
+const STRUCT_TOOLS: &[(&str, bool)] = &[
+    ("linear.issue_list", true),
+    ("linear.issue_get", true),
+    ("linear.issue_search", true),
+    ("linear.issue_create", false),
+    ("linear.issue_update", false),
+    ("linear.issue_link", false),
+    ("linear.issue_children", true),
+    ("linear.issue_history", true),
+    ("linear.comment_list", true),
+    ("linear.comment_add", false),
+    ("linear.states_list", true),
+    ("linear.teams_list", true),
+    ("linear.workspaces", true),
+    ("linear.members_list", true),
+    ("linear.viewer", true),
+    ("linear.view_ordering", true),
+    ("linear.upload_read", true),
+];
+
+/// Every tool declared as a [`ToolSpec`].
+fn specs() -> Vec<ToolSpec> {
+    [
+        labels::specs(),
+        issues::specs(),
+        projects::specs(),
+        initiatives::specs(),
+        documents::specs(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Every tool's name, in the order [`all`] registers them.
+pub fn tool_names() -> Vec<&'static str> {
+    STRUCT_TOOLS
+        .iter()
+        .map(|(name, _)| *name)
+        .chain(specs().into_iter().map(|s| s.name))
+        .collect()
+}
+
+/// The tools that only read, or (`reads` false) that change something.
+pub fn tools_that_read(reads: bool) -> Vec<&'static str> {
+    STRUCT_TOOLS
+        .iter()
+        .filter(|(_, r)| *r == reads)
+        .map(|(name, _)| *name)
+        .chain(
+            specs()
+                .into_iter()
+                .filter(|s| s.access.reads() == reads)
+                .map(|s| s.name),
+        )
+        .collect()
+}
+
+/// Every tool, built with `ctx`.
+pub fn all(ctx: &Ctx) -> Vec<Arc<dyn Tool>> {
+    let Ctx {
+        clients,
+        default_workspace: ws,
+        default_team_id: team,
+        prefix_map: pm,
+    } = ctx;
+    let structs: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(LinearIssueListTool::new(Arc::clone(clients), ws.clone(), team.clone(), Arc::clone(pm))),
+        Arc::new(LinearIssueGetTool::new(Arc::clone(clients), ws.clone(), Arc::clone(pm))),
+        Arc::new(LinearIssueSearchTool::new(Arc::clone(clients), ws.clone(), Arc::clone(pm))),
+        Arc::new(LinearIssueCreateTool::new(Arc::clone(clients), ws.clone(), team.clone(), Arc::clone(pm))),
+        Arc::new(LinearIssueUpdateTool::new(Arc::clone(clients), ws.clone(), Arc::clone(pm))),
+        Arc::new(LinearIssueLinkTool::new(Arc::clone(clients), ws.clone(), Arc::clone(pm))),
+        Arc::new(LinearIssueChildrenTool::new(Arc::clone(clients), ws.clone(), Arc::clone(pm))),
+        Arc::new(LinearIssueHistoryTool::new(Arc::clone(clients), ws.clone(), Arc::clone(pm))),
+        Arc::new(LinearCommentListTool::new(Arc::clone(clients), ws.clone(), Arc::clone(pm))),
+        Arc::new(LinearCommentAddTool::new(Arc::clone(clients), ws.clone(), Arc::clone(pm))),
+        Arc::new(LinearStatesListTool::new(Arc::clone(clients), ws.clone(), team.clone(), Arc::clone(pm))),
+        Arc::new(LinearTeamsListTool::new(Arc::clone(clients), ws.clone(), Arc::clone(pm))),
+        Arc::new(crate::adapters::utils::WorkspacesTool::new(
+            "linear.workspaces",
+            "The Linear workspaces you can use, by name, as {workspaces, default}: default is the one a call without `workspace` goes to, or null when you must pass one. Takes no arguments.",
+            Arc::clone(clients),
+            Some(ws.clone()),
+        )),
+        Arc::new(LinearMembersListTool::new(Arc::clone(clients), ws.clone(), Arc::clone(pm))),
+        Arc::new(LinearViewerTool::new(Arc::clone(clients), ws.clone(), Arc::clone(pm))),
+        Arc::new(LinearViewOrderingTool::new(Arc::clone(clients), ws.clone(), Arc::clone(pm))),
+        Arc::new(LinearUploadReadTool::new(Arc::clone(clients), ws.clone(), Arc::clone(pm))),
+    ];
+    structs
+        .into_iter()
+        .chain(specs().into_iter().map(|spec| {
+            Arc::new(LinearSpecTool {
+                ctx: ctx.clone(),
+                spec,
+            }) as Arc<dyn Tool>
+        }))
+        .collect()
+}
+
+/// A tool declared as a [`ToolSpec`], run in the workspace its call
+/// resolves to.
+struct LinearSpecTool {
+    ctx: Ctx,
+    spec: ToolSpec,
+}
+
+#[async_trait]
+impl Tool for LinearSpecTool {
+    fn name(&self) -> &str {
+        self.spec.name
+    }
+
+    fn description(&self) -> &str {
+        self.spec.description
+    }
+
+    fn input_schema(&self) -> Value {
+        let mut schema = self.spec.schema.clone();
+        if let Some(props) = schema["properties"].as_object_mut() {
+            props.insert(
+                "workspace".to_string(),
+                serde_json::json!({
+                    "type": "string",
+                    "description": workspace_description(&self.ctx.clients, &self.ctx.default_workspace)
+                }),
+            );
+        }
+        schema
+    }
+
+    fn approval_requirement(&self) -> Option<String> {
+        self.spec.access.requirement().map(str::to_string)
+    }
+
+    fn reach(&self, _input: &Value) -> Option<workforce_agent::tools::Reach> {
+        self.spec
+            .access
+            .reads()
+            .then_some(workforce_agent::tools::Reach::Reads)
+    }
+
+    fn effect(&self, _input: &Value) -> workforce_core::computer::Effect {
+        workforce_core::computer::Effect::Connector {
+            connector: "linear".to_string(),
+            write: !self.spec.access.reads(),
+        }
+    }
+
+    async fn execute(&self, input: Value) -> Result<ToolResult> {
+        let start = std::time::Instant::now();
+        let result = match resolve_client(
+            &self.ctx.clients,
+            &self.ctx.default_workspace,
+            &self.ctx.prefix_map,
+            &input,
+        ) {
+            Ok(client) => {
+                let default_team = client
+                    .default_team_id()
+                    .map(str::to_string)
+                    .or_else(|| self.ctx.default_team_id.clone());
+                (self.spec.handler)(Call {
+                    client,
+                    default_team,
+                    input,
+                })
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        let elapsed = start.elapsed().as_millis() as u64;
+        Ok(match result {
+            Ok(output) => ToolResult::success(output, elapsed),
+            Err(e) => {
+                warn!(tool = self.spec.name, error = %e, "Linear tool failed");
+                ToolResult::from_report(&e, elapsed)
+            }
+        })
+    }
+}
+
 /// The largest page a `rich` listing reads: its labels, files, relations
 /// and sub-issues raise each issue's share of Linear's per-query
 /// complexity (at most 10,000 a query), to about 280 points an issue.
@@ -363,43 +617,71 @@ impl Tool for LinearIssueListTool {
                 .unwrap_or(50)
                 .min(if rich { RICH_PAGE } else { 100 });
 
-        // Build filter conditions
-        let mut filters = Vec::new();
-
-        if let Some(team_id) = input["team_id"]
+        // Every value goes in as a variable, never into the query.
+        let team = input["team_id"]
             .as_str()
             .or(client.default_team_id())
-            .or(self.default_team_id.as_deref())
-        {
-            filters.push(format!(r#"team: {{ id: {{ eq: "{}" }} }}"#, team_id));
-        }
-
-        if let Some(state) = input["state"].as_str() {
-            filters.push(format!(r#"state: {{ name: {{ eq: "{}" }} }}"#, state));
-        }
-
-        if let Some(priority) = coerce_to_i64(&input["priority"]) {
-            filters.push(format!("priority: {{ eq: {} }}", priority));
-        }
-
-        if let Some(assignee_id) = input["assignee_id"].as_str() {
-            filters.push(format!(
-                r#"assignee: {{ id: {{ eq: "{}" }} }}"#,
-                assignee_id
-            ));
-        }
-
-        if let Some(project_id) = input["project_id"].as_str() {
-            filters.push(format!(r#"project: {{ id: {{ eq: "{}" }} }}"#, project_id));
-        }
-        if let Some(parent_id) = input["parent_id"].as_str() {
-            filters.push(format!(r#"parent: {{ id: {{ eq: "{}" }} }}"#, parent_id));
-        }
-        // Times and the cursor go in as variables, never into the query.
+            .or(self.default_team_id.as_deref());
+        let bound = [
+            team.map(|t| {
+                (
+                    "teamId",
+                    "ID",
+                    serde_json::json!(t),
+                    "team: { id: { eq: $teamId } }",
+                )
+            }),
+            input["state"].as_str().map(|s| {
+                (
+                    "state",
+                    "String",
+                    serde_json::json!(s),
+                    "state: { name: { eq: $state } }",
+                )
+            }),
+            coerce_to_i64(&input["priority"]).map(|p| {
+                (
+                    "priority",
+                    "Float",
+                    serde_json::json!(p),
+                    "priority: { eq: $priority }",
+                )
+            }),
+            input["assignee_id"].as_str().map(|a| {
+                (
+                    "assigneeId",
+                    "ID",
+                    serde_json::json!(a),
+                    "assignee: { id: { eq: $assigneeId } }",
+                )
+            }),
+            input["project_id"].as_str().map(|p| {
+                (
+                    "projectId",
+                    "ID",
+                    serde_json::json!(p),
+                    "project: { id: { eq: $projectId } }",
+                )
+            }),
+            input["parent_id"].as_str().map(|p| {
+                (
+                    "parentId",
+                    "ID",
+                    serde_json::json!(p),
+                    "parent: { id: { eq: $parentId } }",
+                )
+            }),
+        ];
         let mut variables = serde_json::Map::new();
-        let mut params = vec![];
+        let mut params: Vec<String> = vec![];
+        let mut filters: Vec<String> = vec![];
+        for (name, ty, value, filter) in bound.into_iter().flatten() {
+            params.push(format!("${name}: {ty}"));
+            variables.insert(name.to_string(), value);
+            filters.push(filter.to_string());
+        }
         if let Some(since) = input["updated_since"].as_str().filter(|s| !s.is_empty()) {
-            params.push("$updatedSince: DateTimeOrDuration");
+            params.push("$updatedSince: DateTimeOrDuration".to_string());
             variables.insert("updatedSince".into(), serde_json::json!(since));
             filters.push("updatedAt: { gte: $updatedSince }".to_string());
         }
@@ -407,7 +689,7 @@ impl Tool for LinearIssueListTool {
             let open = r#"state: { type: { nin: ["completed", "canceled"] } }"#;
             match input["completed_since"].as_str().filter(|s| !s.is_empty()) {
                 Some(done) => {
-                    params.push("$completedSince: DateTimeOrDuration");
+                    params.push("$completedSince: DateTimeOrDuration".to_string());
                     variables.insert("completedSince".into(), serde_json::json!(done));
                     filters.push(format!(
                         "or: [{{ {open} }}, {{ completedAt: {{ gte: $completedSince }} }}]"
@@ -418,7 +700,7 @@ impl Tool for LinearIssueListTool {
         }
         let mut page = String::new();
         if let Some(after) = input["after"].as_str().filter(|s| !s.is_empty()) {
-            params.push("$after: String");
+            params.push("$after: String".to_string());
             variables.insert("after".into(), serde_json::json!(after));
             page = ", after: $after".to_string();
         }
@@ -683,7 +965,9 @@ impl Tool for LinearIssueGetTool {
                         }
                     }
                     estimate
-                    cycle { number name startsAt endsAt }
+                    cycle { id number name startsAt endsAt }
+                    projectMilestone { id name }
+                    subscribers(first: 25) { nodes { id name } }
                     creator { id name }
                     relations(first: 10) {
                         nodes { type relatedIssue { identifier title state { name type } } }
@@ -948,7 +1232,7 @@ impl Tool for LinearIssueCreateTool {
     }
 
     fn input_schema(&self) -> Value {
-        serde_json::json!({
+        let schema = serde_json::json!({
             "type": "object",
             "properties": {
                 "title": {
@@ -991,7 +1275,8 @@ impl Tool for LinearIssueCreateTool {
                 }
             },
             "required": ["title"]
-        })
+        });
+        with_fields(schema, ISSUE_PLAN_FIELDS)
     }
 
     async fn execute(&self, input: Value) -> Result<ToolResult> {
@@ -1054,6 +1339,19 @@ impl Tool for LinearIssueCreateTool {
         }
         if let Some(label_ids) = input["label_ids"].as_array() {
             issue_input["labelIds"] = serde_json::json!(label_ids);
+        }
+        match spec::input_of(ISSUE_PLAN_FIELDS, &input, spec::Mode::Create) {
+            Ok(plan) => {
+                if let Some(fields) = issue_input.as_object_mut() {
+                    fields.extend(plan);
+                }
+            }
+            Err(e) => {
+                return Ok(ToolResult::failure(
+                    e.to_string(),
+                    start.elapsed().as_millis() as u64,
+                ))
+            }
         }
 
         let mutation = r#"
@@ -1153,7 +1451,7 @@ impl Tool for LinearIssueUpdateTool {
     }
 
     fn input_schema(&self) -> Value {
-        serde_json::json!({
+        let schema = serde_json::json!({
             "type": "object",
             "properties": {
                 "identifier": {
@@ -1181,14 +1479,10 @@ impl Tool for LinearIssueUpdateTool {
                     "type": "string",
                     "description": "New assignee user UUID string (empty string to unassign)"
                 },
-                "project_id": {
-                    "type": "string",
-                    "description": "New project UUID string"
-                },
                 "label_ids": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "New label UUID strings (replaces existing)"
+                    "description": "New label UUID strings (replaces existing; to add or remove some, use linear.issue_labels_update)"
                 },
                 "sort_order": {
                     "type": "number",
@@ -1200,7 +1494,8 @@ impl Tool for LinearIssueUpdateTool {
                 }
             },
             "required": ["identifier"]
-        })
+        });
+        with_fields(with_fields(schema, ISSUE_MOVE_FIELDS), ISSUE_PLAN_FIELDS)
     }
 
     async fn execute(&self, input: Value) -> Result<ToolResult> {
@@ -1226,6 +1521,20 @@ impl Tool for LinearIssueUpdateTool {
             None => {
                 return Ok(ToolResult::failure(
                     "Missing required 'identifier' parameter",
+                    start.elapsed().as_millis() as u64,
+                ))
+            }
+        };
+
+        let moves = [ISSUE_MOVE_FIELDS, ISSUE_PLAN_FIELDS]
+            .into_iter()
+            .map(|fields| spec::input_of(fields, &input, spec::Mode::Update))
+            .collect::<Result<Vec<_>>>();
+        let moves = match moves {
+            Ok(moves) => moves,
+            Err(e) => {
+                return Ok(ToolResult::failure(
+                    e.to_string(),
                     start.elapsed().as_millis() as u64,
                 ))
             }
@@ -1287,15 +1596,13 @@ impl Tool for LinearIssueUpdateTool {
                 update_input.insert("assigneeId".to_string(), serde_json::json!(assignee_id));
             }
         }
-        if let Some(project_id) = input["project_id"].as_str() {
-            update_input.insert("projectId".to_string(), serde_json::json!(project_id));
-        }
         if let Some(label_ids) = input["label_ids"].as_array() {
             update_input.insert("labelIds".to_string(), serde_json::json!(label_ids));
         }
         if let Some(at) = input["sort_order"].as_f64().filter(|f| f.is_finite()) {
             update_input.insert("sortOrder".to_string(), serde_json::json!(at));
         }
+        update_input.extend(moves.into_iter().flatten());
 
         if update_input.is_empty() {
             return Ok(ToolResult::failure(
@@ -1323,6 +1630,13 @@ impl Tool for LinearIssueUpdateTool {
                             id
                             name
                         }
+                        team { id key }
+                        project { id name }
+                        projectMilestone { id name }
+                        cycle { id number }
+                        parent { identifier }
+                        estimate
+                        dueDate
                         url
                     }
                 }
@@ -1480,6 +1794,8 @@ impl Tool for LinearCommentListTool {
                             createdAt
                             updatedAt
                             editedAt
+                            resolvedAt
+                            resolvingUser { id name }
                         }
                     }
                 }
@@ -1962,398 +2278,6 @@ impl Tool for LinearTeamsListTool {
                 warn!(error = %e, "Failed to list teams");
                 Ok(ToolResult::from_report(
                     &e.wrap_err("Failed to list teams"),
-                    duration_ms,
-                ))
-            }
-        }
-    }
-}
-
-// ── linear.project_list ────────────────────────────────────────────────
-
-pub struct LinearProjectListTool {
-    clients: Arc<LiveInstances<LinearClient>>,
-    default_workspace: String,
-    prefix_map: Arc<HashMap<String, String>>,
-}
-
-impl LinearProjectListTool {
-    pub fn new(
-        clients: Arc<LiveInstances<LinearClient>>,
-        default_workspace: String,
-        prefix_map: Arc<HashMap<String, String>>,
-    ) -> Self {
-        Self {
-            clients,
-            default_workspace,
-            prefix_map,
-        }
-    }
-}
-
-#[async_trait]
-impl Tool for LinearProjectListTool {
-    fn name(&self) -> &str {
-        "linear.project_list"
-    }
-
-    fn description(&self) -> &str {
-        "List all projects in the workspace."
-    }
-
-    fn input_schema(&self) -> Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "limit": {
-                    "type": "integer",
-                    "description": "Maximum number of projects (integer, default: 50, max: 100)",
-                    "minimum": 1,
-                    "maximum": 100
-                },
-                "include_archived": {
-                    "type": "boolean",
-                    "description": "Include archived projects (default: false)"
-                },
-                "workspace": {
-                    "type": "string",
-                    "description": workspace_description(&self.clients, &self.default_workspace)
-                }
-            },
-            "required": []
-        })
-    }
-
-    async fn execute(&self, input: Value) -> Result<ToolResult> {
-        let start = std::time::Instant::now();
-
-        let client = match resolve_client(
-            &self.clients,
-            &self.default_workspace,
-            &self.prefix_map,
-            &input,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                return Ok(ToolResult::failure(
-                    format!("{e}"),
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        };
-
-        let limit = coerce_to_u64(&input["limit"]).unwrap_or(50).min(100);
-        let include_archived = input["include_archived"].as_bool().unwrap_or(false);
-
-        let query = r#"
-            query($first: Int!, $includeArchived: Boolean) {
-                projects(first: $first, includeArchived: $includeArchived) {
-                    nodes {
-                        id
-                        name
-                        description
-                        slugId
-                        icon
-                        color
-                        state
-                        status {
-                            id
-                            name
-                        }
-                        lead {
-                            id
-                            name
-                        }
-                        startDate
-                        targetDate
-                        url
-                        progress
-                        createdAt
-                        updatedAt
-                    }
-                }
-            }
-        "#;
-
-        let variables = serde_json::json!({
-            "first": limit,
-            "includeArchived": include_archived
-        });
-        let duration_ms = start.elapsed().as_millis() as u64;
-
-        match client.query(query, variables).await {
-            Ok(data) => {
-                let projects = data
-                    .get("projects")
-                    .and_then(|p| p.get("nodes"))
-                    .cloned()
-                    .unwrap_or(serde_json::json!([]));
-                let count = projects.as_array().map(|a| a.len()).unwrap_or(0);
-                info!(count, "Listed Linear projects");
-                Ok(ToolResult::success(
-                    serde_json::json!({ "count": count, "projects": projects }),
-                    duration_ms,
-                ))
-            }
-            Err(e) => {
-                warn!(error = %e, "Failed to list projects");
-                Ok(ToolResult::from_report(
-                    &e.wrap_err("Failed to list projects"),
-                    duration_ms,
-                ))
-            }
-        }
-    }
-}
-
-// ── linear.project_get ────────────────────────────────────────────────
-
-pub struct LinearProjectGetTool {
-    clients: Arc<LiveInstances<LinearClient>>,
-    default_workspace: String,
-    prefix_map: Arc<HashMap<String, String>>,
-}
-
-impl LinearProjectGetTool {
-    pub fn new(
-        clients: Arc<LiveInstances<LinearClient>>,
-        default_workspace: String,
-        prefix_map: Arc<HashMap<String, String>>,
-    ) -> Self {
-        Self {
-            clients,
-            default_workspace,
-            prefix_map,
-        }
-    }
-}
-
-#[async_trait]
-impl Tool for LinearProjectGetTool {
-    fn name(&self) -> &str {
-        "linear.project_get"
-    }
-
-    fn description(&self) -> &str {
-        "Get a specific project by its ID."
-    }
-
-    fn input_schema(&self) -> Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "id": {
-                    "type": "string",
-                    "description": "Project UUID string"
-                },
-                "workspace": {
-                    "type": "string",
-                    "description": workspace_description(&self.clients, &self.default_workspace)
-                }
-            },
-            "required": ["id"]
-        })
-    }
-
-    async fn execute(&self, input: Value) -> Result<ToolResult> {
-        let start = std::time::Instant::now();
-
-        let client = match resolve_client(
-            &self.clients,
-            &self.default_workspace,
-            &self.prefix_map,
-            &input,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                return Ok(ToolResult::failure(
-                    format!("{e}"),
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        };
-
-        let id = match input["id"].as_str() {
-            Some(id) => id,
-            None => {
-                return Ok(ToolResult::failure(
-                    "Missing required 'id' parameter",
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        };
-
-        let query = r#"
-            query($id: String!) {
-                project(id: $id) {
-                    id
-                    name
-                    description
-                    slugId
-                    icon
-                    color
-                    state
-                    status {
-                        id
-                        name
-                    }
-                    lead {
-                        id
-                        name
-                        email
-                    }
-                    startDate
-                    targetDate
-                    url
-                    progress
-                    createdAt
-                    updatedAt
-                    completedAt
-                    canceledAt
-                }
-            }
-        "#;
-
-        let variables = serde_json::json!({ "id": id });
-        let duration_ms = start.elapsed().as_millis() as u64;
-
-        match client.query(query, variables).await {
-            Ok(data) => {
-                if let Some(project) = data.get("project") {
-                    if project.is_null() {
-                        return Ok(ToolResult::failure(
-                            format!("Project '{}' not found", id),
-                            duration_ms,
-                        ));
-                    }
-                    info!(id, "Retrieved Linear project");
-                    let wrapped = wrap_description_field(project, "Linear project description");
-                    Ok(ToolResult::success(
-                        serde_json::json!({ "project": wrapped }),
-                        duration_ms,
-                    ))
-                } else {
-                    Ok(ToolResult::failure(
-                        format!("Project '{}' not found", id),
-                        duration_ms,
-                    ))
-                }
-            }
-            Err(e) => {
-                warn!(error = %e, id, "Failed to get project");
-                Ok(ToolResult::from_report(
-                    &e.wrap_err("Failed to get project"),
-                    duration_ms,
-                ))
-            }
-        }
-    }
-}
-
-// ── linear.labels_list ────────────────────────────────────────────────
-
-pub struct LinearLabelsListTool {
-    clients: Arc<LiveInstances<LinearClient>>,
-    default_workspace: String,
-    prefix_map: Arc<HashMap<String, String>>,
-}
-
-impl LinearLabelsListTool {
-    pub fn new(
-        clients: Arc<LiveInstances<LinearClient>>,
-        default_workspace: String,
-        prefix_map: Arc<HashMap<String, String>>,
-    ) -> Self {
-        Self {
-            clients,
-            default_workspace,
-            prefix_map,
-        }
-    }
-}
-
-#[async_trait]
-impl Tool for LinearLabelsListTool {
-    fn name(&self) -> &str {
-        "linear.labels_list"
-    }
-
-    fn description(&self) -> &str {
-        "List all issue labels in the workspace."
-    }
-
-    fn input_schema(&self) -> Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "limit": {
-                    "type": "integer",
-                    "description": "Maximum number of labels (integer, default: 100, max: 250)",
-                    "minimum": 1,
-                    "maximum": 250
-                },
-                "workspace": {
-                    "type": "string",
-                    "description": workspace_description(&self.clients, &self.default_workspace)
-                }
-            },
-            "required": []
-        })
-    }
-
-    async fn execute(&self, input: Value) -> Result<ToolResult> {
-        let start = std::time::Instant::now();
-
-        let client = match resolve_client(
-            &self.clients,
-            &self.default_workspace,
-            &self.prefix_map,
-            &input,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                return Ok(ToolResult::failure(
-                    format!("{e}"),
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        };
-
-        let limit = coerce_to_u64(&input["limit"]).unwrap_or(100).min(250);
-
-        let query = r#"
-            query($first: Int!) {
-                issueLabels(first: $first) {
-                    nodes {
-                        id
-                        name
-                        color
-                    }
-                }
-            }
-        "#;
-
-        let variables = serde_json::json!({ "first": limit });
-        let duration_ms = start.elapsed().as_millis() as u64;
-
-        match client.query(query, variables).await {
-            Ok(data) => {
-                let labels = data
-                    .get("issueLabels")
-                    .and_then(|l| l.get("nodes"))
-                    .cloned()
-                    .unwrap_or(serde_json::json!([]));
-                let count = labels.as_array().map(|a| a.len()).unwrap_or(0);
-                info!(count, "Listed Linear labels");
-                Ok(ToolResult::success(
-                    serde_json::json!({ "count": count, "labels": labels }),
-                    duration_ms,
-                ))
-            }
-            Err(e) => {
-                warn!(error = %e, "Failed to list labels");
-                Ok(ToolResult::from_report(
-                    &e.wrap_err("Failed to list labels"),
                     duration_ms,
                 ))
             }
@@ -2976,234 +2900,6 @@ impl Tool for LinearMembersListTool {
     }
 }
 
-// ── linear.issue_bulk_update ────────────────────────────────────────────────
-
-pub struct LinearIssueBulkUpdateTool {
-    clients: Arc<LiveInstances<LinearClient>>,
-    default_workspace: String,
-    prefix_map: Arc<HashMap<String, String>>,
-}
-
-impl LinearIssueBulkUpdateTool {
-    pub fn new(
-        clients: Arc<LiveInstances<LinearClient>>,
-        default_workspace: String,
-        prefix_map: Arc<HashMap<String, String>>,
-    ) -> Self {
-        Self {
-            clients,
-            default_workspace,
-            prefix_map,
-        }
-    }
-}
-
-#[async_trait]
-impl Tool for LinearIssueBulkUpdateTool {
-    fn name(&self) -> &str {
-        "linear.issue_bulk_update"
-    }
-
-    fn description(&self) -> &str {
-        "Bulk update multiple issues at once (state, priority, assignee, labels)."
-    }
-
-    fn input_schema(&self) -> Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "identifiers": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Array of issue identifier strings like ['DW-101', 'DW-102']"
-                },
-                "state_id": {
-                    "type": "string",
-                    "description": "New workflow state UUID string"
-                },
-                "priority": {
-                    "type": "integer",
-                    "description": "New priority (integer)",
-                    "enum": [0, 1, 2, 3, 4]
-                },
-                "assignee_id": {
-                    "type": "string",
-                    "description": "New assignee user UUID string"
-                },
-                "label_ids": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "New label UUID strings (replaces existing)"
-                },
-                "workspace": {
-                    "type": "string",
-                    "description": workspace_description(&self.clients, &self.default_workspace)
-                }
-            },
-            "required": ["identifiers"]
-        })
-    }
-
-    async fn execute(&self, input: Value) -> Result<ToolResult> {
-        let start = std::time::Instant::now();
-
-        let client = match resolve_client(
-            &self.clients,
-            &self.default_workspace,
-            &self.prefix_map,
-            &input,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                return Ok(ToolResult::failure(
-                    format!("{e}"),
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        };
-
-        let identifiers = match input["identifiers"].as_array() {
-            Some(arr) => arr
-                .iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect::<Vec<_>>(),
-            None => {
-                return Ok(ToolResult::failure(
-                    "Missing required 'identifiers' parameter (array of strings)",
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        };
-
-        if identifiers.is_empty() {
-            return Ok(ToolResult::failure(
-                "'identifiers' array must not be empty",
-                start.elapsed().as_millis() as u64,
-            ));
-        }
-
-        // Resolve identifiers to UUIDs by looking them up one by one
-        // (Linear's issue(id:) accepts human-readable identifiers)
-        let mut uuids = Vec::new();
-        for ident in &identifiers {
-            let get_query = r#"
-                query($id: String!) {
-                    issue(id: $id) {
-                        id
-                        identifier
-                    }
-                }
-            "#;
-            match client
-                .query(get_query, serde_json::json!({ "id": ident }))
-                .await
-            {
-                Ok(data) => {
-                    if let Some(uuid) = data.get("issue").and_then(|i| i["id"].as_str()) {
-                        uuids.push(uuid.to_string());
-                    } else {
-                        return Ok(ToolResult::failure(
-                            format!("Issue '{}' not found", ident),
-                            start.elapsed().as_millis() as u64,
-                        ));
-                    }
-                }
-                Err(e) => {
-                    return Ok(ToolResult::from_report(
-                        &e.wrap_err(format!("Failed to resolve issue '{}'", ident)),
-                        start.elapsed().as_millis() as u64,
-                    ));
-                }
-            }
-        }
-
-        // Build the update input
-        let mut update_input = serde_json::Map::new();
-
-        if let Some(state_id) = input["state_id"].as_str() {
-            update_input.insert("stateId".to_string(), serde_json::json!(state_id));
-        }
-        if let Some(priority) = coerce_to_i64(&input["priority"]) {
-            update_input.insert("priority".to_string(), serde_json::json!(priority));
-        }
-        if let Some(assignee_id) = input["assignee_id"].as_str() {
-            if assignee_id.is_empty() {
-                update_input.insert("assigneeId".to_string(), serde_json::json!(null));
-            } else {
-                update_input.insert("assigneeId".to_string(), serde_json::json!(assignee_id));
-            }
-        }
-        if let Some(label_ids) = input["label_ids"].as_array() {
-            update_input.insert("labelIds".to_string(), serde_json::json!(label_ids));
-        }
-
-        if update_input.is_empty() {
-            return Ok(ToolResult::failure(
-                "No fields to update. Provide at least one of: state_id, priority, assignee_id, label_ids",
-                start.elapsed().as_millis() as u64,
-            ));
-        }
-
-        let mutation = r#"
-            mutation($ids: [UUID!]!, $input: IssueUpdateInput!) {
-                issueBatchUpdate(ids: $ids, input: $input) {
-                    success
-                    issues {
-                        id
-                        identifier
-                        title
-                        state {
-                            name
-                        }
-                        priority
-                    }
-                }
-            }
-        "#;
-
-        let variables = serde_json::json!({
-            "ids": uuids,
-            "input": Value::Object(update_input)
-        });
-
-        let duration_ms = start.elapsed().as_millis() as u64;
-
-        match client.mutate(mutation, variables).await {
-            Ok(data) => {
-                if let Some(result) = data.get("issueBatchUpdate") {
-                    let success = result["success"].as_bool().unwrap_or(false);
-                    if success {
-                        let issues = result
-                            .get("issues")
-                            .cloned()
-                            .unwrap_or(serde_json::json!([]));
-                        let count = issues.as_array().map(|a| a.len()).unwrap_or(0);
-                        info!(count, "Bulk updated Linear issues");
-                        Ok(ToolResult::success(
-                            serde_json::json!({ "success": true, "count": count, "issues": issues }),
-                            duration_ms,
-                        ))
-                    } else {
-                        Ok(ToolResult::failure("Bulk update failed", duration_ms))
-                    }
-                } else {
-                    Ok(ToolResult::failure(
-                        "Unexpected response format",
-                        duration_ms,
-                    ))
-                }
-            }
-            Err(e) => {
-                warn!(error = %e, "Failed to bulk update issues");
-                Ok(ToolResult::from_report(
-                    &e.wrap_err("Failed to bulk update issues"),
-                    duration_ms,
-                ))
-            }
-        }
-    }
-}
-
 // ── linear.issue_link ────────────────────────────────────────────────
 
 pub struct LinearIssueLinkTool {
@@ -3445,925 +3141,6 @@ impl Tool for LinearIssueLinkTool {
                 warn!(error = %e, identifier, related_identifier, "Failed to create issue relation");
                 Ok(ToolResult::from_report(
                     &e.wrap_err("Failed to create issue relation"),
-                    duration_ms,
-                ))
-            }
-        }
-    }
-}
-
-// ── linear.document_get ────────────────────────────────────────────────
-
-pub struct LinearDocumentGetTool {
-    clients: Arc<LiveInstances<LinearClient>>,
-    default_workspace: String,
-    prefix_map: Arc<HashMap<String, String>>,
-}
-
-impl LinearDocumentGetTool {
-    pub fn new(
-        clients: Arc<LiveInstances<LinearClient>>,
-        default_workspace: String,
-        prefix_map: Arc<HashMap<String, String>>,
-    ) -> Self {
-        Self {
-            clients,
-            default_workspace,
-            prefix_map,
-        }
-    }
-}
-
-/// Extract a document ID from a Linear URL or return the input as-is.
-/// Linear document URLs end with `/<title>-<uuid>` so we take the last path segment.
-fn extract_document_id(input: &str) -> &str {
-    if input.starts_with("http") {
-        input
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or(input)
-    } else {
-        input
-    }
-}
-
-#[async_trait]
-impl Tool for LinearDocumentGetTool {
-    fn name(&self) -> &str {
-        "linear.document_get"
-    }
-
-    fn description(&self) -> &str {
-        "Get a specific Linear document by its UUID or URL."
-    }
-
-    fn input_schema(&self) -> Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "id": {
-                    "type": "string",
-                    "description": "Document UUID or Linear document URL"
-                },
-                "workspace": {
-                    "type": "string",
-                    "description": workspace_description(&self.clients, &self.default_workspace)
-                }
-            },
-            "required": ["id"]
-        })
-    }
-
-    async fn execute(&self, input: Value) -> Result<ToolResult> {
-        let start = std::time::Instant::now();
-
-        let client = match resolve_client(
-            &self.clients,
-            &self.default_workspace,
-            &self.prefix_map,
-            &input,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                return Ok(ToolResult::failure(
-                    format!("{e}"),
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        };
-
-        let raw_id = match input["id"].as_str() {
-            Some(id) => id,
-            None => {
-                return Ok(ToolResult::failure(
-                    "Missing required 'id' parameter",
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        };
-
-        let doc_id = extract_document_id(raw_id);
-
-        let query = r#"
-            query($id: String!) {
-                document(id: $id) {
-                    id
-                    title
-                    content
-                    icon
-                    color
-                    project {
-                        id
-                        name
-                    }
-                    creator {
-                        id
-                        name
-                        email
-                    }
-                    updatedBy {
-                        id
-                        name
-                    }
-                    createdAt
-                    updatedAt
-                    url
-                }
-            }
-        "#;
-
-        let variables = serde_json::json!({ "id": doc_id });
-        let duration_ms = start.elapsed().as_millis() as u64;
-
-        match client.query(query, variables).await {
-            Ok(data) => {
-                if let Some(doc) = data.get("document") {
-                    if doc.is_null() {
-                        return Ok(ToolResult::failure(
-                            format!("Document '{}' not found", doc_id),
-                            duration_ms,
-                        ));
-                    }
-                    info!(doc_id, "Retrieved Linear document");
-                    let mut wrapped = doc.clone();
-                    if let Some(obj) = wrapped.as_object_mut() {
-                        if let Some(content) = obj.get("content").and_then(|c| c.as_str()) {
-                            if !content.is_empty() {
-                                let w = wrap_external_content(content, "Linear document content")
-                                    .wrapped_content;
-                                obj.insert("content".to_string(), Value::String(w));
-                            }
-                        }
-                    }
-                    Ok(ToolResult::success(
-                        serde_json::json!({ "document": wrapped }),
-                        duration_ms,
-                    ))
-                } else {
-                    Ok(ToolResult::failure(
-                        format!("Document '{}' not found", doc_id),
-                        duration_ms,
-                    ))
-                }
-            }
-            Err(e) => {
-                warn!(error = %e, doc_id, "Failed to get document");
-                Ok(ToolResult::from_report(
-                    &e.wrap_err("Failed to get document"),
-                    duration_ms,
-                ))
-            }
-        }
-    }
-}
-
-// ── linear.document_list ────────────────────────────────────────────────
-
-pub struct LinearDocumentListTool {
-    clients: Arc<LiveInstances<LinearClient>>,
-    default_workspace: String,
-    prefix_map: Arc<HashMap<String, String>>,
-}
-
-impl LinearDocumentListTool {
-    pub fn new(
-        clients: Arc<LiveInstances<LinearClient>>,
-        default_workspace: String,
-        prefix_map: Arc<HashMap<String, String>>,
-    ) -> Self {
-        Self {
-            clients,
-            default_workspace,
-            prefix_map,
-        }
-    }
-}
-
-#[async_trait]
-impl Tool for LinearDocumentListTool {
-    fn name(&self) -> &str {
-        "linear.document_list"
-    }
-
-    fn description(&self) -> &str {
-        "List documents, optionally filtered by project."
-    }
-
-    fn input_schema(&self) -> Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "project_id": {
-                    "type": "string",
-                    "description": "Filter documents by project UUID string"
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "Maximum number of documents to return (integer, default: 50, max: 100)",
-                    "minimum": 1,
-                    "maximum": 100
-                },
-                "workspace": {
-                    "type": "string",
-                    "description": workspace_description(&self.clients, &self.default_workspace)
-                }
-            },
-            "required": []
-        })
-    }
-
-    async fn execute(&self, input: Value) -> Result<ToolResult> {
-        let start = std::time::Instant::now();
-
-        let client = match resolve_client(
-            &self.clients,
-            &self.default_workspace,
-            &self.prefix_map,
-            &input,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                return Ok(ToolResult::failure(
-                    format!("{e}"),
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        };
-
-        let limit = coerce_to_u64(&input["limit"]).unwrap_or(50).min(100);
-
-        let filter_clause = if let Some(project_id) = input["project_id"].as_str() {
-            format!(
-                r#"filter: {{ project: {{ id: {{ eq: "{}" }} }} }}"#,
-                project_id
-            )
-        } else {
-            String::new()
-        };
-
-        let query = format!(
-            r#"
-            query {{
-                documents(first: {limit}, {filter_clause}) {{
-                    nodes {{
-                        id
-                        title
-                        icon
-                        color
-                        project {{
-                            id
-                            name
-                        }}
-                        creator {{
-                            id
-                            name
-                        }}
-                        createdAt
-                        updatedAt
-                        url
-                    }}
-                }}
-            }}
-            "#
-        );
-
-        let duration_ms = start.elapsed().as_millis() as u64;
-
-        match client.query(&query, serde_json::json!({})).await {
-            Ok(data) => {
-                let documents = data
-                    .get("documents")
-                    .and_then(|d| d.get("nodes"))
-                    .cloned()
-                    .unwrap_or(serde_json::json!([]));
-                let count = documents.as_array().map(|a| a.len()).unwrap_or(0);
-                info!(count, "Listed Linear documents");
-                Ok(ToolResult::success(
-                    serde_json::json!({ "count": count, "documents": documents }),
-                    duration_ms,
-                ))
-            }
-            Err(e) => {
-                warn!(error = %e, "Failed to list documents");
-                Ok(ToolResult::from_report(
-                    &e.wrap_err("Failed to list documents"),
-                    duration_ms,
-                ))
-            }
-        }
-    }
-}
-
-// ── linear.document_create ────────────────────────────────────────────────
-
-pub struct LinearDocumentCreateTool {
-    clients: Arc<LiveInstances<LinearClient>>,
-    default_workspace: String,
-    prefix_map: Arc<HashMap<String, String>>,
-}
-
-impl LinearDocumentCreateTool {
-    pub fn new(
-        clients: Arc<LiveInstances<LinearClient>>,
-        default_workspace: String,
-        prefix_map: Arc<HashMap<String, String>>,
-    ) -> Self {
-        Self {
-            clients,
-            default_workspace,
-            prefix_map,
-        }
-    }
-}
-
-#[async_trait]
-impl Tool for LinearDocumentCreateTool {
-    fn name(&self) -> &str {
-        "linear.document_create"
-    }
-
-    fn description(&self) -> &str {
-        "Create a new Linear document."
-    }
-
-    fn input_schema(&self) -> Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "title": {
-                    "type": "string",
-                    "description": "Document title"
-                },
-                "content": {
-                    "type": "string",
-                    "description": "Document content in Markdown format"
-                },
-                "project_id": {
-                    "type": "string",
-                    "description": "Project UUID string to associate the document with"
-                },
-                "icon": {
-                    "type": "string",
-                    "description": "Document icon emoji or identifier"
-                },
-                "color": {
-                    "type": "string",
-                    "description": "Document color (hex code)"
-                },
-                "workspace": {
-                    "type": "string",
-                    "description": workspace_description(&self.clients, &self.default_workspace)
-                }
-            },
-            "required": ["title"]
-        })
-    }
-
-    async fn execute(&self, input: Value) -> Result<ToolResult> {
-        let start = std::time::Instant::now();
-
-        let client = match resolve_client(
-            &self.clients,
-            &self.default_workspace,
-            &self.prefix_map,
-            &input,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                return Ok(ToolResult::failure(
-                    format!("{e}"),
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        };
-
-        let title = match input["title"].as_str() {
-            Some(t) => t,
-            None => {
-                return Ok(ToolResult::failure(
-                    "Missing required 'title' parameter",
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        };
-
-        let mut doc_input = serde_json::json!({ "title": title });
-
-        if let Some(content) = input["content"].as_str() {
-            doc_input["content"] = serde_json::json!(content);
-        }
-        if let Some(project_id) = input["project_id"].as_str() {
-            doc_input["projectId"] = serde_json::json!(project_id);
-        }
-        if let Some(icon) = input["icon"].as_str() {
-            doc_input["icon"] = serde_json::json!(icon);
-        }
-        if let Some(color) = input["color"].as_str() {
-            doc_input["color"] = serde_json::json!(color);
-        }
-
-        let mutation = r#"
-            mutation($input: DocumentCreateInput!) {
-                documentCreate(input: $input) {
-                    success
-                    document {
-                        id
-                        title
-                        url
-                        project {
-                            id
-                            name
-                        }
-                        createdAt
-                    }
-                }
-            }
-        "#;
-
-        let variables = serde_json::json!({ "input": doc_input });
-        let duration_ms = start.elapsed().as_millis() as u64;
-
-        match client.mutate(mutation, variables).await {
-            Ok(data) => {
-                if let Some(result) = data.get("documentCreate") {
-                    let success = result["success"].as_bool().unwrap_or(false);
-                    if success {
-                        let doc = result
-                            .get("document")
-                            .cloned()
-                            .unwrap_or(serde_json::json!(null));
-                        info!(title, "Created Linear document");
-                        Ok(ToolResult::success(
-                            serde_json::json!({ "success": true, "document": doc }),
-                            duration_ms,
-                        ))
-                    } else {
-                        Ok(ToolResult::failure(
-                            "Failed to create document",
-                            duration_ms,
-                        ))
-                    }
-                } else {
-                    Ok(ToolResult::failure(
-                        "Unexpected response format",
-                        duration_ms,
-                    ))
-                }
-            }
-            Err(e) => {
-                warn!(error = %e, title, "Failed to create document");
-                Ok(ToolResult::from_report(
-                    &e.wrap_err("Failed to create document"),
-                    duration_ms,
-                ))
-            }
-        }
-    }
-}
-
-// ── linear.document_update ────────────────────────────────────────────────
-
-pub struct LinearDocumentUpdateTool {
-    clients: Arc<LiveInstances<LinearClient>>,
-    default_workspace: String,
-    prefix_map: Arc<HashMap<String, String>>,
-}
-
-impl LinearDocumentUpdateTool {
-    pub fn new(
-        clients: Arc<LiveInstances<LinearClient>>,
-        default_workspace: String,
-        prefix_map: Arc<HashMap<String, String>>,
-    ) -> Self {
-        Self {
-            clients,
-            default_workspace,
-            prefix_map,
-        }
-    }
-}
-
-#[async_trait]
-impl Tool for LinearDocumentUpdateTool {
-    fn name(&self) -> &str {
-        "linear.document_update"
-    }
-
-    fn description(&self) -> &str {
-        "Update an existing Linear document."
-    }
-
-    fn input_schema(&self) -> Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "id": {
-                    "type": "string",
-                    "description": "Document UUID to update"
-                },
-                "title": {
-                    "type": "string",
-                    "description": "New document title"
-                },
-                "content": {
-                    "type": "string",
-                    "description": "New document content in Markdown format"
-                },
-                "icon": {
-                    "type": "string",
-                    "description": "New document icon emoji or identifier"
-                },
-                "color": {
-                    "type": "string",
-                    "description": "New document color (hex code)"
-                },
-                "workspace": {
-                    "type": "string",
-                    "description": workspace_description(&self.clients, &self.default_workspace)
-                }
-            },
-            "required": ["id"]
-        })
-    }
-
-    async fn execute(&self, input: Value) -> Result<ToolResult> {
-        let start = std::time::Instant::now();
-
-        let client = match resolve_client(
-            &self.clients,
-            &self.default_workspace,
-            &self.prefix_map,
-            &input,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                return Ok(ToolResult::failure(
-                    format!("{e}"),
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        };
-
-        let doc_id = match input["id"].as_str() {
-            Some(id) => id,
-            None => {
-                return Ok(ToolResult::failure(
-                    "Missing required 'id' parameter",
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        };
-
-        let mut update_input = serde_json::Map::new();
-
-        if let Some(title) = input["title"].as_str() {
-            update_input.insert("title".to_string(), serde_json::json!(title));
-        }
-        if let Some(content) = input["content"].as_str() {
-            update_input.insert("content".to_string(), serde_json::json!(content));
-        }
-        if let Some(icon) = input["icon"].as_str() {
-            update_input.insert("icon".to_string(), serde_json::json!(icon));
-        }
-        if let Some(color) = input["color"].as_str() {
-            update_input.insert("color".to_string(), serde_json::json!(color));
-        }
-
-        if update_input.is_empty() {
-            return Ok(ToolResult::failure(
-                "No fields to update. Provide at least one of: title, content, icon, color",
-                start.elapsed().as_millis() as u64,
-            ));
-        }
-
-        let mutation = r#"
-            mutation($id: String!, $input: DocumentUpdateInput!) {
-                documentUpdate(id: $id, input: $input) {
-                    success
-                    document {
-                        id
-                        title
-                        url
-                        updatedAt
-                    }
-                }
-            }
-        "#;
-
-        let variables = serde_json::json!({
-            "id": doc_id,
-            "input": Value::Object(update_input)
-        });
-
-        let duration_ms = start.elapsed().as_millis() as u64;
-
-        match client.mutate(mutation, variables).await {
-            Ok(data) => {
-                if let Some(result) = data.get("documentUpdate") {
-                    let success = result["success"].as_bool().unwrap_or(false);
-                    if success {
-                        let doc = result
-                            .get("document")
-                            .cloned()
-                            .unwrap_or(serde_json::json!(null));
-                        info!(doc_id, "Updated Linear document");
-                        Ok(ToolResult::success(
-                            serde_json::json!({ "success": true, "document": doc }),
-                            duration_ms,
-                        ))
-                    } else {
-                        Ok(ToolResult::failure(
-                            "Failed to update document",
-                            duration_ms,
-                        ))
-                    }
-                } else {
-                    Ok(ToolResult::failure(
-                        "Unexpected response format",
-                        duration_ms,
-                    ))
-                }
-            }
-            Err(e) => {
-                warn!(error = %e, doc_id, "Failed to update document");
-                Ok(ToolResult::from_report(
-                    &e.wrap_err("Failed to update document"),
-                    duration_ms,
-                ))
-            }
-        }
-    }
-}
-
-// ── linear.document_delete ────────────────────────────────────────────────
-
-pub struct LinearDocumentDeleteTool {
-    clients: Arc<LiveInstances<LinearClient>>,
-    default_workspace: String,
-    prefix_map: Arc<HashMap<String, String>>,
-}
-
-impl LinearDocumentDeleteTool {
-    pub fn new(
-        clients: Arc<LiveInstances<LinearClient>>,
-        default_workspace: String,
-        prefix_map: Arc<HashMap<String, String>>,
-    ) -> Self {
-        Self {
-            clients,
-            default_workspace,
-            prefix_map,
-        }
-    }
-}
-
-#[async_trait]
-impl Tool for LinearDocumentDeleteTool {
-    fn name(&self) -> &str {
-        "linear.document_delete"
-    }
-
-    fn description(&self) -> &str {
-        "Delete a Linear document by its UUID."
-    }
-
-    fn input_schema(&self) -> Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "id": {
-                    "type": "string",
-                    "description": "Document UUID to delete"
-                },
-                "workspace": {
-                    "type": "string",
-                    "description": workspace_description(&self.clients, &self.default_workspace)
-                }
-            },
-            "required": ["id"]
-        })
-    }
-
-    async fn execute(&self, input: Value) -> Result<ToolResult> {
-        let start = std::time::Instant::now();
-
-        let client = match resolve_client(
-            &self.clients,
-            &self.default_workspace,
-            &self.prefix_map,
-            &input,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                return Ok(ToolResult::failure(
-                    format!("{e}"),
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        };
-
-        let doc_id = match input["id"].as_str() {
-            Some(id) => id,
-            None => {
-                return Ok(ToolResult::failure(
-                    "Missing required 'id' parameter",
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        };
-
-        let mutation = r#"
-            mutation($id: String!) {
-                documentDelete(id: $id) {
-                    success
-                }
-            }
-        "#;
-
-        let variables = serde_json::json!({ "id": doc_id });
-        let duration_ms = start.elapsed().as_millis() as u64;
-
-        match client.mutate(mutation, variables).await {
-            Ok(data) => {
-                if let Some(result) = data.get("documentDelete") {
-                    let success = result["success"].as_bool().unwrap_or(false);
-                    if success {
-                        info!(doc_id, "Deleted Linear document");
-                        Ok(ToolResult::success(
-                            serde_json::json!({ "success": true, "id": doc_id }),
-                            duration_ms,
-                        ))
-                    } else {
-                        Ok(ToolResult::failure(
-                            "Failed to delete document",
-                            duration_ms,
-                        ))
-                    }
-                } else {
-                    Ok(ToolResult::failure(
-                        "Unexpected response format",
-                        duration_ms,
-                    ))
-                }
-            }
-            Err(e) => {
-                warn!(error = %e, doc_id, "Failed to delete document");
-                Ok(ToolResult::from_report(
-                    &e.wrap_err("Failed to delete document"),
-                    duration_ms,
-                ))
-            }
-        }
-    }
-}
-
-// ── linear.document_search ────────────────────────────────────────────────
-
-pub struct LinearDocumentSearchTool {
-    clients: Arc<LiveInstances<LinearClient>>,
-    default_workspace: String,
-    prefix_map: Arc<HashMap<String, String>>,
-}
-
-impl LinearDocumentSearchTool {
-    pub fn new(
-        clients: Arc<LiveInstances<LinearClient>>,
-        default_workspace: String,
-        prefix_map: Arc<HashMap<String, String>>,
-    ) -> Self {
-        Self {
-            clients,
-            default_workspace,
-            prefix_map,
-        }
-    }
-}
-
-#[async_trait]
-impl Tool for LinearDocumentSearchTool {
-    fn name(&self) -> &str {
-        "linear.document_search"
-    }
-
-    fn description(&self) -> &str {
-        "Search Linear documents by title."
-    }
-
-    fn input_schema(&self) -> Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Search query to match against document titles"
-                },
-                "project_id": {
-                    "type": "string",
-                    "description": "Optional project UUID string to narrow search scope"
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "Maximum number of results (integer, default: 25, max: 100)",
-                    "minimum": 1,
-                    "maximum": 100
-                },
-                "workspace": {
-                    "type": "string",
-                    "description": workspace_description(&self.clients, &self.default_workspace)
-                }
-            },
-            "required": ["query"]
-        })
-    }
-
-    async fn execute(&self, input: Value) -> Result<ToolResult> {
-        let start = std::time::Instant::now();
-
-        let client = match resolve_client(
-            &self.clients,
-            &self.default_workspace,
-            &self.prefix_map,
-            &input,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                return Ok(ToolResult::failure(
-                    format!("{e}"),
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        };
-
-        let search_query = match input["query"].as_str() {
-            Some(q) => q,
-            None => {
-                return Ok(ToolResult::failure(
-                    "Missing required 'query' parameter",
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        };
-
-        let limit = coerce_to_u64(&input["limit"]).unwrap_or(25).min(100);
-
-        let mut filter_parts = vec![format!(
-            r#"title: {{ containsIgnoreCase: "{}" }}"#,
-            search_query.replace('"', r#"\""#)
-        )];
-
-        if let Some(project_id) = input["project_id"].as_str() {
-            filter_parts.push(format!(r#"project: {{ id: {{ eq: "{}" }} }}"#, project_id));
-        }
-
-        let filter_clause = format!("filter: {{ {} }}", filter_parts.join(", "));
-
-        let query = format!(
-            r#"
-            query {{
-                documents(first: {limit}, {filter_clause}) {{
-                    nodes {{
-                        id
-                        title
-                        icon
-                        color
-                        project {{
-                            id
-                            name
-                        }}
-                        creator {{
-                            id
-                            name
-                        }}
-                        createdAt
-                        updatedAt
-                        url
-                    }}
-                }}
-            }}
-            "#
-        );
-
-        let duration_ms = start.elapsed().as_millis() as u64;
-
-        match client.query(&query, serde_json::json!({})).await {
-            Ok(data) => {
-                let documents = data
-                    .get("documents")
-                    .and_then(|d| d.get("nodes"))
-                    .cloned()
-                    .unwrap_or(serde_json::json!([]));
-                let count = documents.as_array().map(|a| a.len()).unwrap_or(0);
-                info!(query = %search_query, count, "Searched Linear documents");
-                Ok(ToolResult::success(
-                    serde_json::json!({ "query": search_query, "count": count, "documents": documents }),
-                    duration_ms,
-                ))
-            }
-            Err(e) => {
-                warn!(error = %e, query = %search_query, "Failed to search documents");
-                Ok(ToolResult::from_report(
-                    &e.wrap_err("Failed to search documents"),
                     duration_ms,
                 ))
             }

@@ -33,15 +33,12 @@ use workforce_common::oversight::{Oversight, Runtime};
 use workforce_desk::crew::{self, PartyKind};
 use workforce_desk::line::{Delivery, LineKind, LineMessage};
 use workforce_desk::model::{SessionState, SessionView};
-use workforce_desk::open_item::{ClosedBy, NewItem, OpenItem, OpenKind};
+use workforce_desk::open_item::{ClosedBy, NewItem, OpenItem, OpenKind, WAITING_KEY as KEY};
 use workforce_desk::open_item_store::Opened;
 
 use super::orchestrator::Notice;
 use super::{name_of, CrewHub};
 use crate::serve::AgentService;
-
-/// What a waiting item's key starts with: `waiting:{session}:{message}`.
-pub(crate) const KEY: &str = "waiting:";
 
 /// How far back a session's line is read for who spoke last.
 const LOOK_BACK: i64 = 30;

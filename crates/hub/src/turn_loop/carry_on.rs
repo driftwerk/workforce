@@ -432,6 +432,7 @@ impl Told {
                     self.asked.timestamp_millis()
                 )),
                 exempt: false,
+                item: None,
             },
             Utc::now(),
         )
