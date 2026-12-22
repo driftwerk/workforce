@@ -6495,6 +6495,10 @@ async fn an_approval_resumes_on_the_model_of_the_turn_that_asked() {
         chat,
         origin: None,
         content_scope: None,
+        source: None,
+        batch: None,
+        card: None,
+        resolved_at: None,
     };
     let models = || async {
         server
@@ -6735,6 +6739,10 @@ async fn an_approval_decided_later_resumes_in_its_desk_conversation() {
         chat: false,
         origin: None,
         content_scope: None,
+        source: None,
+        batch: None,
+        card: None,
+        resolved_at: None,
     };
     let registry = Arc::new(crate::agent_registry::AgentRegistry::from_parts(
         [(agent.clone(), Arc::clone(&service))]
