@@ -9,13 +9,19 @@
 //!   person's own message in the boss's DM ([`CrewHub::persons_turn`]).
 //! - **Its own scope only.** An agent the boss oversees, or the boss
 //!   itself ([`CrewHub::boss_may_change`]).
+//!
+//! A boss of a Desk elsewhere, and a boss conversation of a Desk group,
+//! answer it the same way ([`answer`]), on the person's word in their own
+//! conversation, for an agent the person may change.
 
 use serde_json::{json, Value};
 use workforce_common::sentinel_asks::AsksIn;
+use workforce_orchestrator::workflow_store::WorkflowStore;
 
 use super::tools::Bound;
 use super::CrewHub;
 use crate::sentinel_switch::{flip, said_in, By, Change};
+use crate::serve::AgentService;
 
 pub const NAME: &str = "crew.agent_asks_in";
 
@@ -45,54 +51,94 @@ pub(crate) fn only_reads(input: &Value) -> bool {
     input["asks_in"].is_null()
 }
 
+/// The agent `input` names.
+pub(crate) fn agent_of(input: &Value) -> Result<&str, String> {
+    input["agent"]
+        .as_str()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "Say which agent: its id.".to_string())
+}
+
+/// Where `service`'s agent's asks open, or changed as `input` says for
+/// `person` when it is their own word this turn (`theirs`), saved as theirs
+/// through the switch's own path: what a boss of any kind answers.
+pub(crate) async fn answer(
+    service: &AgentService,
+    store: Option<&WorkflowStore>,
+    input: &Value,
+    person: Option<&str>,
+    theirs: bool,
+) -> Result<Value, String> {
+    let Some(asks_in) = asks_in_of(input)? else {
+        let now = crate::sentinel_asks::sentinel_in(service, store).await;
+        return Ok(json!(said_in(now.asks_in)));
+    };
+    if !theirs {
+        return Err("Only the person changes where an agent's asks open, in their own message to you: suggest it to them instead.".into());
+    }
+    let person = person.ok_or("There is no person to change it for.")?;
+    let by = By {
+        person: Some(person),
+        admin: false,
+        via: "boss",
+    };
+    let change = Change {
+        asks: None,
+        asks_in: Some(asks_in),
+    };
+    let now = flip(service, store, change, by)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(json!(format!(
+        "Changed. {} Tell the person in one line what you changed.",
+        said_in(now.asks_in)
+    )))
+}
+
 impl CrewHub {
     /// `crew.agent_asks_in` for the boss `b`: where the asks of an agent of
     /// its scope open, or changed as `input` says, in a turn answering the
     /// person's own message alone.
     pub(super) async fn asks_in_tool(&self, b: &Bound, input: &Value) -> Result<Value, String> {
-        let agent = input["agent"]
-            .as_str()
-            .map(str::trim)
-            .filter(|a| !a.is_empty())
-            .ok_or("Say which agent: its id.")?;
-        let change = asks_in_of(input)?;
-        self.boss_may_change(b.service.agent_id.as_str(), agent)?;
-        let service = self
-            .state
-            .registry
-            .get(agent)
-            .ok_or_else(|| self.not_ours(&b.oversight.scope))?;
-        let store = self.state.def_store.as_deref();
-        let Some(asks_in) = change else {
-            let now = crate::sentinel_asks::sentinel_in(&service, store).await;
-            return Ok(json!(said_in(now.asks_in)));
-        };
         let theirs = workforce_agent::runner::CURRENT_SESSION_ID
             .try_with(Clone::clone)
             .ok()
             .is_some_and(|sid| self.persons_turn(b, &sid));
-        if !theirs {
-            return Err("Only the person changes where an agent's asks open, in their own message to you: suggest it to them instead.".into());
-        }
-        let person = self
-            .person(Some(&b.service))
-            .ok_or("There is no person to change it for.")?;
-        let by = By {
-            person: Some(&person),
-            admin: false,
-            via: "boss",
-        };
-        let change = Change {
-            asks: None,
-            asks_in: Some(asks_in),
-        };
-        let now = flip(&service, store, change, by)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(json!(format!(
-            "Changed. {} Tell the person in one line what you changed.",
-            said_in(now.asks_in)
-        )))
+        let person = self.person(Some(&b.service));
+        self.asks_in_as(
+            b.service.agent_id.as_str(),
+            input,
+            person.as_deref(),
+            theirs,
+        )
+        .await
+    }
+
+    /// Where the asks of an agent of `boss`'s scope open, or changed as
+    /// `input` says for `person` on their own word this turn (`theirs`).
+    pub(crate) async fn asks_in_as(
+        &self,
+        boss: &str,
+        input: &Value,
+        person: Option<&str>,
+        theirs: bool,
+    ) -> Result<Value, String> {
+        let agent = agent_of(input)?;
+        self.boss_may_change(boss, agent)?;
+        let service = self
+            .state
+            .registry
+            .get(agent)
+            .ok_or_else(|| format!("There is no agent {agent} on this hub."))?;
+        answer(
+            &service,
+            self.state.def_store.as_deref(),
+            input,
+            person,
+            theirs,
+        )
+        .await
     }
 }
 

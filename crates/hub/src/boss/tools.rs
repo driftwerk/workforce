@@ -104,6 +104,12 @@ impl BossTool {
                 super::updates::said(bosses, &hands, &c, &input).await
             }
             Call::Read(tool, input) => crew.crew_read(&self.agent, &self.scope, tool, input).await,
+            Call::Own(tool, input) if tool == crate::desk_crew::asks_in_tool::NAME => {
+                let c = self.conversation().await?;
+                let theirs = super::updates::heard(self.store.as_ref(), &c).await;
+                crew.asks_in_as(&self.agent, &input, Some(&c.key.person), theirs)
+                    .await
+            }
             Call::Own(tool, input) => {
                 let (_, turn) = self.turn().await?;
                 crew.crew_call(&self.agent, &self.scope, tool, input, turn)

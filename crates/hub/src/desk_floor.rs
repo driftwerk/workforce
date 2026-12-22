@@ -342,6 +342,7 @@ fn routed_need(
         .as_ref()
         .map(|card| card.agent.clone())
         .filter(|agent| *agent != row.agent_id);
+    let from = row.source.as_ref().map(|source| source.said());
     let (id, ask, at) = match (rows, &row.batch) {
         (rows, Some(batch)) if rows.len() > 1 => (
             format!("batch:{batch}"),
@@ -350,6 +351,7 @@ fn routed_need(
                 batch: batch.clone(),
                 request_ids: rows.iter().map(|r| r.request_id.clone()).collect(),
                 chat,
+                from,
             },
         ),
         _ => (
@@ -361,6 +363,7 @@ fn routed_need(
             DecideRef::Routed {
                 request_id: row.request_id.clone(),
                 chat,
+                from,
             },
         ),
     };
