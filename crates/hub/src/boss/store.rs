@@ -75,6 +75,29 @@ impl PauseWhy {
         current == Some(Self::GlobalStop) && !matches!(self, Self::Stop | Self::GlobalStop)
     }
 
+    /// What lifts a pause for `self`, each kind once: a new kind can't be
+    /// added without saying.
+    pub fn lifted_by(self) -> Lifter {
+        match self {
+            Self::Stop | Self::GlobalStop => Lifter::Person,
+            Self::Runaway | Self::Limit => Lifter::GoOn,
+            Self::Plan | Self::Budget => Lifter::Recheck,
+            Self::Failing => Lifter::Retry,
+            Self::Config | Self::Channels => Lifter::Setting,
+        }
+    }
+
+    /// Whether the person's Resume lifts a pause for `self`, or reads it
+    /// again now: all but their stop of everything and a setting, which are
+    /// changed where they are set.
+    pub fn resumable(self) -> bool {
+        match self.lifted_by() {
+            Lifter::Person => self == Self::Stop,
+            Lifter::Setting => false,
+            Lifter::GoOn | Lifter::Recheck | Lifter::Retry => true,
+        }
+    }
+
     /// What pausing for `self` does to a conversation paused for `current`.
     pub fn over(self, current: Option<Self>) -> Pausing {
         match current {
@@ -84,6 +107,25 @@ impl PauseWhy {
             Some(_) => Pausing::Outranked,
         }
     }
+}
+
+/// What lifts a pause. Each but the person's own word is also lifted by
+/// every replica's sweep once what made it no longer holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lifter {
+    /// Their Stop of it, or of everything: lifted only by their word.
+    Person,
+    /// The person's go on, or the plan's limit or the runaway's stop being
+    /// over, read on the limits' sweep.
+    GoOn,
+    /// A spent plan or budget being over, read on the sweep, or now when
+    /// asked.
+    Recheck,
+    /// Its back-off lapsing, or the person asking it to try now.
+    Retry,
+    /// A setting changed back: the boss runs as one conversation, or work
+    /// channels are on, as every sweep readies its conversations.
+    Setting,
 }
 
 /// The answer to a pause.

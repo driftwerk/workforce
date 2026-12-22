@@ -47,6 +47,23 @@ impl Conducted {
     }
 }
 
+/// What the next turn is told of one that was stopped: why, and what it
+/// had got through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Handover {
+    pub(crate) directive: &'static str,
+    pub(crate) notes: Vec<String>,
+}
+
+impl Default for Handover {
+    fn default() -> Self {
+        Self {
+            directive: crate::slack_manager::INTERRUPTED_DIRECTIVE,
+            notes: Vec::new(),
+        }
+    }
+}
+
 /// Run a started turn to its end and settle it: its progress goes to
 /// `forward` until a stop silences it, a stop before the answer aborts
 /// the run, and the claim is released before this returns. The caller
@@ -57,6 +74,21 @@ pub(crate) async fn conduct<Fut>(
     svc: &AgentService,
     progress: MessageProgress,
     forward: impl FnOnce(mpsc::Receiver<ProgressEvent>) -> Fut,
+) -> Conducted
+where
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    conduct_handing_over(turn, svc, progress, forward, Handover::default).await
+}
+
+/// [`conduct`], a stopped turn handed over to the next as `handover` says
+/// once it has stopped.
+pub(crate) async fn conduct_handing_over<Fut>(
+    turn: &mut LiveTurn,
+    svc: &AgentService,
+    progress: MessageProgress,
+    forward: impl FnOnce(mpsc::Receiver<ProgressEvent>) -> Fut,
+    handover: impl FnOnce() -> Handover,
 ) -> Conducted
 where
     Fut: Future<Output = ()> + Send + 'static,
@@ -86,14 +118,9 @@ where
     }
     relay.abort();
     if matches!(ending, Ending::Stopped) {
-        crate::slack_manager::annotate_stopped_session(
-            svc,
-            &session_id,
-            Some(&turn_token),
-            crate::slack_manager::INTERRUPTED_DIRECTIVE,
-            &crate::serve::TurnSteps::default(),
-        )
-        .await;
+        let Handover { directive, notes } = handover();
+        crate::slack_manager::hand_over(svc, &session_id, Some(&turn_token), directive, notes)
+            .await;
     }
     // Follow-ups a stopped turn leaves are saved before its claim goes, so
     // no next turn's question lands ahead of them.
@@ -194,6 +221,15 @@ where
 /// How often a running turn says it still runs.
 const ALIVE: Duration = Duration::from_secs(15);
 
+/// What each of a running turn's alive beats says beside its start: the
+/// thread of the DM a boss's own turn answers in, and what it is doing once
+/// it has said nothing for a while.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Beat {
+    pub(crate) thread: Option<String>,
+    pub(crate) doing: Option<workforce_core::desk::Doing>,
+}
+
 /// Where a turn the person never wrote shows, from its start to its end, so
 /// Desk shows it working and offers Stop (a boss's in its DM, a request's
 /// pass in its conversation): to the
@@ -236,27 +272,29 @@ impl Shown {
         }
     }
 
-    /// Says every [`ALIVE`] that the turn, begun now, still runs, and the
-    /// `thread` it answers the person in as it stands, until dropped: Desk
-    /// shows it working from that alone, between its answers and through
-    /// its longest calls, where it answers.
+    /// Says every [`ALIVE`] that the turn, begun now, still runs, and its
+    /// `beat` as it stands, until dropped: Desk shows it working from that
+    /// alone, between its answers and through its longest calls, where it
+    /// answers.
     pub(crate) fn alive(
         &self,
         sid: &str,
-        thread: impl Fn() -> Option<String> + Send + 'static,
+        beat: impl Fn() -> Beat + Send + 'static,
     ) -> tokio_util::task::AbortOnDropHandle<()> {
         let (shown, sid, since) = (self.clone(), sid.to_string(), chrono::Utc::now());
         tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-            let mut beat = tokio::time::interval(ALIVE);
-            beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut tick = tokio::time::interval(ALIVE);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                beat.tick().await;
+                tick.tick().await;
+                let Beat { thread, doing } = beat();
                 shown
                     .say(
                         &sid,
                         ChatProgress::Alive {
                             since,
-                            thread: thread(),
+                            thread,
+                            doing,
                         },
                     )
                     .await;

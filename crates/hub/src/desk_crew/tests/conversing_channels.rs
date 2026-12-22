@@ -761,6 +761,16 @@ async fn desk_lists_opens_and_stops_only_the_callers_own_channels() {
                 .map(|p| p.why)
         };
         assert_eq!(paused().await, Some(PauseWhy::Stop));
+        let (_, listed) = send("GET", list.clone(), &ann_jwt, None).await;
+        let row = &listed["conversations"][0]["channels"][0];
+        assert_eq!(row["paused"], "stop", "{row}");
+        assert_eq!(row["resumable"], true, "{row}");
+        assert!(
+            row["paused_said"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("Paused: you stopped me.")),
+            "a pause says why: {row}"
+        );
         let (status, read) = send("GET", format!("{banner}/state"), &ann_jwt, None).await;
         assert_eq!(status, StatusCode::OK, "{read}");
         let shown = read["conversations"].as_array().unwrap();
@@ -803,7 +813,12 @@ async fn desk_lists_opens_and_stops_only_the_callers_own_channels() {
             .pause(channel, PauseWhy::Channels, None)
             .await
             .unwrap();
-        assert_eq!(resume(channel).await.1["resumed"], Value::Null);
+        let stays = resume(channel).await.1;
+        assert_eq!(stays["resumed"], Value::Null);
+        assert_eq!(
+            stays["said"], "It stays paused until the setting that paused it changes back.",
+            "{stays}"
+        );
         assert_eq!(
             paused().await,
             Some(PauseWhy::Channels),

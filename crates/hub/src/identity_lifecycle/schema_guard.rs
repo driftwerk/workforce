@@ -611,6 +611,7 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
         "slack_user_id",
         By(C::Approvals),
     ),
+    ("hub", "approval_trust", "person", By(C::Approvals)),
     ("hub-core", "vault_entries", "scope", By(C::Vault)),
     ("hub-core", "vault_audit", "scope", By(C::AuditRecords)),
     (

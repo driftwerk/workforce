@@ -678,31 +678,55 @@ impl GatedExecutor {
                 reason,
                 allow_save_allow,
                 holds,
-            } => self.route(
-                tools,
-                name,
-                input,
-                Asked {
-                    reason,
-                    allow_save_allow,
-                    holds,
-                    decided: workforce_agent::tools::computer::asking(decided),
-                },
-            ),
+                trustable,
+            } => {
+                self.route(
+                    tools,
+                    name,
+                    input,
+                    trustable,
+                    Asked {
+                        reason,
+                        allow_save_allow,
+                        holds,
+                        decided: workforce_agent::tools::computer::asking(decided),
+                    },
+                )
+                .await
+            }
         }
     }
 
     /// Route a call that needs approval the way the runner would: to
-    /// designated approvers when a rule says so, else to the person asking.
-    fn route(
+    /// designated approvers when a rule says so, else to the person asking,
+    /// unless they trusted it for the day and nothing their trust can't
+    /// answer asks (`trustable`).
+    async fn route(
         &self,
         tools: &ToolRegistry,
         name: &str,
         input: &serde_json::Value,
+        trustable: bool,
         asked: Asked,
     ) -> Gated {
         let router = self.router.as_deref();
         let agent_id = &self.site.audit.agent_id;
+        let trust = trustable.then_some(tools);
+        let trusted = || async {
+            let site = &self.site;
+            Gated::Settled(Held::ran(
+                execute_approved(
+                    &site.gates,
+                    &site.policy,
+                    tools,
+                    &site.access,
+                    name,
+                    input,
+                    None,
+                )
+                .await,
+            ))
+        };
         let unreachable = || {
             tracing::info!(agent = %agent_id, tool = %name, "a call needing approval was refused: none of its approvers can be reached");
             Gated::Settled(Held {
@@ -714,7 +738,7 @@ impl GatedExecutor {
             })
         };
         match self.resume() {
-            RouteResume::Nowhere => match approval_route(router, agent_id, name) {
+            RouteResume::Nowhere => match approval_route(router, agent_id, name, input, trust) {
                 ApprovalDecision::Routed(route) => {
                     tracing::info!(agent = %agent_id, tool = %name, "a call needing approval was refused: nothing here resumes it once approved");
                     let refusal = unresumable(&route.approver_user_ids, agent_id);
@@ -722,10 +746,11 @@ impl GatedExecutor {
                 }
                 ApprovalDecision::DenyUnreachable => unreachable(),
                 ApprovalDecision::SelfServe => Gated::Ask(asked),
+                ApprovalDecision::Trusted => trusted().await,
             },
             RouteResume::InSession => {
                 let guard = self.site.gates.content_guard.as_deref();
-                match route_approval(router, agent_id, name, &asked.reason, input, guard) {
+                match route_approval(router, agent_id, name, &asked.reason, input, guard, trust) {
                     RouteResolution::Routed {
                         request_id,
                         approver_user_ids,
@@ -760,6 +785,7 @@ impl GatedExecutor {
                     },
                     RouteResolution::DenyUnreachable => unreachable(),
                     RouteResolution::SelfServe => Gated::Ask(asked),
+                    RouteResolution::Trusted => trusted().await,
                 }
             }
         }

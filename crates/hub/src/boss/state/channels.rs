@@ -20,6 +20,7 @@ use workforce_nats::chat::TurnControl;
 
 use super::{asker, boss_of, failed, refusal, refused, theirs, Asked, Routes, S};
 use crate::boss::channels::{self, Event, ARCHIVE_AFTER, FULL, OFF};
+use crate::boss::resume::Resumed;
 use crate::boss::store::{ChannelState, Conversation, Holder, PauseWhy, WorkItem};
 use crate::boss::{slack, updates, work, Bosses};
 use crate::serve::AgentService;
@@ -51,6 +52,10 @@ struct ShownChannel {
     slack: Option<String>,
     channel_state: &'static str,
     paused: Option<&'static str>,
+    /// Why it is paused and what ends it, in words.
+    paused_said: Option<String>,
+    /// Whether the person's Resume lifts its pause, or reads it again now.
+    resumable: bool,
     running: bool,
     /// Its notices wait for one of its family's slots.
     queued: bool,
@@ -271,6 +276,12 @@ async fn shown_channel(
             }),
         channel_state: child.state.as_str(),
         paused: c.pause.as_ref().map(|p| p.why.as_str()),
+        paused_said: c.pause.as_ref().map(|p| {
+            super::pause_words(p, c.failures, |at| {
+                crate::desk_crew::at_time(at, Utc::now(), timezone(r))
+            })
+        }),
+        resumable: c.pause.as_ref().is_some_and(|p| p.why.resumable()),
         running: tally.given > 0,
         queued: tally.given == 0 && tally.pending > 0 && c.pause.is_none(),
         sessions,
@@ -283,6 +294,13 @@ async fn shown_channel(
         read,
         unread,
     })
+}
+
+/// The person's timezone, as this hub's Desk keeps it.
+fn timezone(r: &Routes) -> chrono_tz::Tz {
+    r.crew
+        .as_ref()
+        .map_or(chrono_tz::UTC, |crew| crew.desk().timezone())
 }
 
 /// The title of the ticket `ticket` names, where this hub's Desk has it.
@@ -463,24 +481,18 @@ pub(super) async fn resume(
         Ok(found) => found,
         Err(refused) => return refused,
     };
-    let lifting = match channel.pause.as_ref().map(|p| p.why) {
-        Some(PauseWhy::GlobalStop) => Ok(None),
-        _ => {
-            found
-                .bosses
-                .store
-                .resume(id, &[PauseWhy::Stop, PauseWhy::Failing])
-                .await
-        }
-    };
-    match lifting {
-        Ok(lifted) => {
-            if lifted.is_some() {
-                found.bosses.bus.kick(id).await;
-            }
+    let limits = super::limits_of(&r);
+    match crate::boss::resume::resume(&found.bosses, limits.as_deref(), &channel).await {
+        Ok(resumed) => {
+            let (lifted, said) = match resumed {
+                Resumed::Lifted(why) => (Some(why.as_str()), None),
+                Resumed::Stays(said) => (None, Some(said)),
+                Resumed::Running => (None, None),
+            };
             Json(json!({
                 "conversation": channel.id,
-                "resumed": lifted.map(|p| p.why.as_str()),
+                "resumed": lifted,
+                "said": said,
             }))
             .into_response()
         }
