@@ -1344,8 +1344,15 @@ mod tests {
         let limits = claude_probe_limits(&stream).unwrap();
         assert_eq!(limits[0]["kind"], "five_hour");
         assert!((limits[0]["percentUsed"].as_f64().unwrap() - 12.0).abs() < 1e-9);
-        assert_eq!(claude_probe_said(&stream), Probe::Serves, "its verdict as before");
-        assert_eq!(claude_probe_limits(r#"{"type":"result","result":"OK"}"#), None);
+        assert_eq!(
+            claude_probe_said(&stream),
+            Probe::Serves,
+            "its verdict as before"
+        );
+        assert_eq!(
+            claude_probe_limits(r#"{"type":"result","result":"OK"}"#),
+            None
+        );
         assert_eq!(claude_probe_limits(""), None);
     }
 
@@ -1364,7 +1371,10 @@ mod tests {
             ..Default::default()
         };
         assert!(!heard(now - mins(5)).read_due(now), "heard lately");
-        assert!(heard(now - READ_EVERY).read_due(now), "a quarter of an hour on");
+        assert!(
+            heard(now - READ_EVERY).read_due(now),
+            "a quarter of an hour on"
+        );
         let served = Standing {
             ok_at: Some(now - mins(2)),
             read_at: Some(now - mins(40)),
@@ -1412,7 +1422,10 @@ mod tests {
             windows_said(&[w(12.4, 300), w(39.6, 10_080), w(80.0, 43_200)]),
             "5-hour 12%, weekly 40%"
         );
-        assert_eq!(windows_said(&[w(5.0, 120), w(5.0, 1440)]), "2-hour 5%, 1-day 5%");
+        assert_eq!(
+            windows_said(&[w(5.0, 120), w(5.0, 1440)]),
+            "2-hour 5%, 1-day 5%"
+        );
         assert_eq!(windows_said(&[]), "");
     }
 

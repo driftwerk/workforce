@@ -377,12 +377,12 @@ mod tests {
     #[test]
     fn a_rate_limit_events_windows_are_said_as_the_plugin_says_them() {
         let event = json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected",
-            "unifiedWindows": {
-                "five_hour": {"utilization": 1.0, "resetsAt": 1_790_676_600},
-                "seven_day": {"utilization": 0.69},
-                "seven_day_opus": {"utilization": 0.2, "resetsAt": 1_790_956_800},
-                "broken": {"resetsAt": 1}
-            }}});
+        "unifiedWindows": {
+            "five_hour": {"utilization": 1.0, "resetsAt": 1_790_676_600},
+            "seven_day": {"utilization": 0.69},
+            "seven_day_opus": {"utilization": 0.2, "resetsAt": 1_790_956_800},
+            "broken": {"resetsAt": 1}
+        }}});
         let limits = claude_event_limits(&event).unwrap();
         assert_eq!(
             claude_mod_usage(&limits),
@@ -402,7 +402,9 @@ mod tests {
         );
         assert_eq!(claude_event_limits(&json!({"type": "result"})), None);
         assert_eq!(
-            claude_event_limits(&json!({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {}}})),
+            claude_event_limits(
+                &json!({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {}}})
+            ),
             None
         );
     }

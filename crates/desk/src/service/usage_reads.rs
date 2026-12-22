@@ -176,14 +176,14 @@ impl Desk {
                 })
                 .collect();
             let (fresh, stale): (Vec<_>, Vec<_>) =
-                self.usage_logins(&st).into_iter().partition(|(of, _)| match of {
-                    ReadOf::Claude(side) => {
-                        Self::standing_of(&st, Self::canonical(&st, *side))
+                self.usage_logins(&st)
+                    .into_iter()
+                    .partition(|(of, _)| match of {
+                        ReadOf::Claude(side) => Self::standing_of(&st, Self::canonical(&st, *side))
                             .heard_at()
-                            .is_some_and(|heard| now - heard < CHECKED_WITHIN)
-                    }
-                    ReadOf::Codex => false,
-                });
+                            .is_some_and(|heard| now - heard < CHECKED_WITHIN),
+                        ReadOf::Codex => false,
+                    });
             let fresh: Vec<UsageCheck> = fresh
                 .into_iter()
                 .filter_map(|(of, name)| match of {
@@ -288,7 +288,11 @@ impl Desk {
                 &name,
                 format!("Desk couldn't read {name}'s plan just now: {why}"),
             ),
-            Ok(Read { name, said, windows }) => {
+            Ok(Read {
+                name,
+                said,
+                windows,
+            }) => {
                 let st = self.0.state.lock();
                 let standing = Self::standing_of(&st, Self::canonical(&st, side));
                 let refused = match &said {
@@ -483,7 +487,10 @@ mod tests {
         );
         assert_eq!(
             (c.state, c.said.as_str()),
-            (CheckState::Refused, "Work was turned away: the account is on hold")
+            (
+                CheckState::Refused,
+                "Work was turned away: the account is on hold"
+            )
         );
         let c = unread(PlanKind::Chatgpt, OWN_CODEX, "no answer".into());
         assert_eq!((c.state, c.windows.len()), (CheckState::Unread, 0));

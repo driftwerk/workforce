@@ -192,10 +192,14 @@ impl Desk {
         let raw = Self::raw_of(&self.0.state.lock(), side);
         let out = self.probe_claude(token.as_ref()).await;
         let now = Utc::now();
-        let said = out
-            .as_deref()
-            .map_or_else(|w| Probe::Failed(w.to_string()), accounts::claude_probe_said);
-        let windows = match (&said, out.as_deref().ok().and_then(accounts::claude_probe_limits)) {
+        let said = out.as_deref().map_or_else(
+            |w| Probe::Failed(w.to_string()),
+            accounts::claude_probe_said,
+        );
+        let windows = match (
+            &said,
+            out.as_deref().ok().and_then(accounts::claude_probe_limits),
+        ) {
             (Probe::Serves | Probe::Full, Some(limits)) => self.file_read(&raw, limits, now),
             _ => Vec::new(),
         };

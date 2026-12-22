@@ -5351,10 +5351,7 @@ impl crate::usage::PlanSink for Readings {
 }
 
 /// A Desk keeping accounts, whose readings go to the sink it returns.
-async fn reading_desk(
-    pool: workforce_postgres::PostgresPool,
-    o: Options,
-) -> (Desk, Arc<Readings>) {
+async fn reading_desk(pool: workforce_postgres::PostgresPool, o: Options) -> (Desk, Arc<Readings>) {
     DeskStore::migrate(&pool).await.unwrap();
     let readings = Arc::new(Readings::default());
     let d = Desk::start(
@@ -5393,7 +5390,11 @@ async fn a_read_with_room_ends_a_stop_whose_reset_never_moved_here_and_in_the_hu
         let refused_at = chrono::Utc::now() - chrono::Duration::hours(1);
         let until = chrono::Utc::now() + chrono::Duration::days(3);
         d.hub_cooling(work, until, refused_at);
-        assert_eq!(d.pool_accounts()[0].1, Some(until), "full until its old reset");
+        assert_eq!(
+            d.pool_accounts()[0].1,
+            Some(until),
+            "full until its old reset"
+        );
         let checks = d.check_usage().await;
         let c = checked(&checks, "Work");
         assert_eq!(
@@ -5403,11 +5404,15 @@ async fn a_read_with_room_ends_a_stop_whose_reset_never_moved_here_and_in_the_hu
         );
         let (_, full_until, cleared) = d.pool_accounts()[0];
         assert_eq!(full_until, None, "the hub's pool takes it again");
-        assert!(cleared.is_some_and(|c| c > refused_at), "its cooldown ends there too");
+        assert!(
+            cleared.is_some_and(|c| c > refused_at),
+            "its cooldown ends there too"
+        );
         let kept = readings.0.lock().clone();
         assert!(
-            kept.iter().any(|(plan, payload)| *plan == crate::usage::LocalPlan::Claude
-                && payload[0]["kind"] == "five_hour"),
+            kept.iter()
+                .any(|(plan, payload)| *plan == crate::usage::LocalPlan::Claude
+                    && payload[0]["kind"] == "five_hour"),
             "the reading reaches the plan cards: {kept:?}"
         );
         let st = d.0.state.lock();
@@ -5433,7 +5438,11 @@ async fn a_read_at_the_limit_keeps_the_account_full_until_the_window_said() {
         let c = checked(&checks, "Work");
         assert_eq!(c.state, CheckState::Full, "{checks:?}");
         let until = c.until.expect("when it resets");
-        assert!(c.said.starts_with("Work is at its 5-hour limit until "), "{}", c.said);
+        assert!(
+            c.said.starts_with("Work is at its 5-hour limit until "),
+            "{}",
+            c.said
+        );
         assert_eq!(d.pool_accounts()[0], (work, Some(until), None));
     })
     .await;
@@ -5474,11 +5483,18 @@ async fn a_read_that_fails_is_said_plainly_and_waits_longer_each_time() {
         let (failures, until) = waits(&d);
         assert_eq!(failures, 1);
         assert!(until > now + chrono::Duration::minutes(14));
-        assert!(!Desk::read_due(&d.0.state.lock(), ReadOf::Claude(Some(work)), now));
+        assert!(!Desk::read_due(
+            &d.0.state.lock(),
+            ReadOf::Claude(Some(work)),
+            now
+        ));
         d.check_usage().await;
         let (failures, until) = waits(&d);
         assert_eq!(failures, 2);
-        assert!(until > now + chrono::Duration::minutes(29), "it waits longer");
+        assert!(
+            until > now + chrono::Duration::minutes(29),
+            "it waits longer"
+        );
     })
     .await;
 }
