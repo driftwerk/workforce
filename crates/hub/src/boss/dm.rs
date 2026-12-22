@@ -116,7 +116,7 @@ pub(crate) fn weight(n: &Notice) -> Weight {
 /// person reads it, marked a notice of its kind, never the model's history
 /// and never for the person's attention; one of a channel's points to it.
 fn row(conversation: Uuid, n: &Notice) -> SessionMessage {
-    let text = workforce_common::redact::redact_secrets(
+    let text = workforce_common::financial::scrubbed(
         &workforce_agent::security::external_content::unfenced(&n.notice.text),
     );
     SessionMessage {

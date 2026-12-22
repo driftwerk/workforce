@@ -146,13 +146,13 @@ impl McpServingAgent {
         // Weaviate outage: here a down store surfaces as a tool error.
         let backend = memory_backend(&config)?;
         let memory_store: Arc<dyn MemoryStore> = match backend {
-            MemoryBackend::Persistent => {
+            MemoryBackend::Persistent => crate::memory_masked::masked(
                 crate::embeddings::switched_memory_store(
                     &config,
                     crate::embeddings::base_store(&config)?,
                 )
-                .await?
-            }
+                .await?,
+            ),
             MemoryBackend::Ephemeral => Arc::new(InMemoryStore::new()),
         };
         let sessions = crate::session_store_factory::build_session_store(

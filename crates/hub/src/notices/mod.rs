@@ -201,9 +201,9 @@ impl Notice {
     /// A reminder that fired at `at` saying `text`, from `agent_id` to
     /// `owner`, as History keeps it: its first line the title, the rest its
     /// body, each within what a notification keeps, with what looks like a
-    /// secret redacted.
+    /// secret redacted and bank details masked.
     pub fn reminder(owner: &str, agent_id: &str, text: &str, at: DateTime<Utc>) -> Self {
-        let text = workforce_common::redact::redact_secrets(text.trim());
+        let text = workforce_common::financial::scrubbed(text.trim());
         let (title, body) = text.split_once('\n').unwrap_or((&text, ""));
         let within = |s: &str, most: usize| s.trim().chars().take(most).collect::<String>();
         Self {

@@ -245,6 +245,14 @@ impl Drop for AgentTurn {
     }
 }
 
+/// What the floor shows of a step: a private connector's by its name alone.
+fn step_shown(name: &str, detail: &str) -> String {
+    match workforce_common::seal::scope_of_tool(name) {
+        Some(_) => format!("● {name}"),
+        None => format!("● {name} {detail}"),
+    }
+}
+
 impl Heard {
     pub(crate) fn saw(&mut self, event: &ProgressEvent) {
         let doing = match event {
@@ -265,7 +273,7 @@ impl Heard {
                 })
             }
             ProgressEvent::ToolStart { name, detail, .. } => {
-                Some(crew::clip(&format!("● {name} {detail}"), 160))
+                Some(crew::clip(&step_shown(name, detail), 160))
             }
             ProgressEvent::LlmCall { .. } => None,
             _ => return,

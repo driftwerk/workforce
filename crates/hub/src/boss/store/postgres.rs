@@ -201,7 +201,7 @@ pub async fn record_in(
                 &notice.source,
                 &notice.about,
                 &notice.dedupe,
-                &notice.text,
+                &workforce_common::financial::masked_text(&notice.text),
                 &notice.at,
             ],
         )

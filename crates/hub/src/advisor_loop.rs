@@ -289,11 +289,12 @@ async fn run_tool_uses(
             .is_none()
             .then(|| tool_not_found_message(&llm_name, registry));
         joinset.spawn(async move {
-            let input_preview: String = serde_json::to_string(&input)
-                .unwrap_or_default()
-                .chars()
-                .take(160)
-                .collect();
+            let input_preview: String = workforce_common::financial::mask(
+                &serde_json::to_string(&input).unwrap_or_default(),
+            )
+            .chars()
+            .take(160)
+            .collect();
             let (content, is_error) = match tool {
                 Some(t) => match t.execute(input).await {
                     Ok(r) => format_tool_result(&r),
@@ -304,7 +305,13 @@ async fn run_tool_uses(
                     true,
                 ),
             };
-            let result_preview: String = content.chars().take(160).collect();
+            let result_preview: String = match workforce_common::seal::scope_of_tool(&llm_name) {
+                Some(_) => workforce_common::seal::PRIVATE_TEXT.to_string(),
+                None => workforce_common::financial::mask(&content)
+                    .chars()
+                    .take(160)
+                    .collect(),
+            };
             tracing::info!(
                 target: "advisor_loop",
                 label,

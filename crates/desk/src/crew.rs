@@ -524,6 +524,16 @@ pub struct ItemQuestion {
     pub options: Option<Vec<String>>,
 }
 
+impl ItemQuestion {
+    /// The question with its bank and financial identifiers masked.
+    pub fn masked(self) -> Self {
+        Self {
+            text: workforce_common::financial::masked_text(&self.text),
+            ..self
+        }
+    }
+}
+
 /// An agent or a session as the overview shows it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

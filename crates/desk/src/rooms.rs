@@ -775,7 +775,7 @@ impl DeskStore {
                     &m.room_id,
                     &m.thread_id,
                     &m.author,
-                    &m.content,
+                    &workforce_common::financial::masked_text(&m.content),
                     &m.hop,
                     &m.created_at,
                     &serde_json::to_value(&m.attachments)?,
@@ -1327,6 +1327,20 @@ pub(crate) mod tests {
                 ids[8..],
                 "short after it at the end"
             );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn desk_shared_places_mask_identifiers() {
+        with_test_pool(build_pool, |pool| async move {
+            DeskStore::migrate(&pool).await.unwrap();
+            let store = DeskStore::from_pool(pool);
+            let r = room_fixture("finance");
+            store.put_room(&r).await.unwrap();
+            let m = msg(&r, YOU, "Pay GB82 WEST 1234 5698 7654 32 please", t0());
+            let posted = store.add_message(&m).await.unwrap();
+            assert_eq!(posted.message.content, "Pay •••• 5432 please");
         })
         .await;
     }

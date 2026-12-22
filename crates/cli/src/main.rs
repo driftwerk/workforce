@@ -3660,7 +3660,7 @@ async fn run() -> Result<()> {
     let is_mcp_serve = command.as_deref() == Some("mcp-serve");
     if command.as_deref() == Some("decide") {
         let _ = tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
+            .with_writer(workforce_common::logging::masked_stderr)
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
                     .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
@@ -6514,7 +6514,7 @@ rules:
         }
         Commands::ExecRunner { socket, accept_uid } => {
             let _ = tracing_subscriber::fmt()
-                .with_writer(std::io::stderr)
+                .with_writer(workforce_common::logging::masked_stderr)
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
                         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -6536,7 +6536,7 @@ rules:
         }
         Commands::PtyHolder { socket } => {
             let _ = tracing_subscriber::fmt()
-                .with_writer(std::io::stderr)
+                .with_writer(workforce_common::logging::masked_stderr)
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
                         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -6593,7 +6593,7 @@ rules:
             // Route logs to stderr so stdout stays clean for JSON-RPC.
             // try_init() — yield silently if a subscriber is already installed.
             let _ = tracing_subscriber::fmt()
-                .with_writer(std::io::stderr)
+                .with_writer(workforce_common::logging::masked_stderr)
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
                         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -10384,7 +10384,7 @@ rules:
         Commands::Worker { command } => {
             use workforce_worker::{backup, doctor, refresh, serve, WorkerConfig};
             let _ = tracing_subscriber::fmt()
-                .with_writer(std::io::stderr)
+                .with_writer(workforce_common::logging::masked_stderr)
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
                         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),

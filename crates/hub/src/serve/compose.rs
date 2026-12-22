@@ -2598,6 +2598,13 @@ impl Stores {
             }
         }
 
+        crate::financial_backfill::spawn(
+            Arc::clone(&memory_store),
+            agent_id.clone(),
+            workspace.clone(),
+            Arc::clone(&leader_gate),
+        );
+
         // The agent's own handle on memory: fenced to its scope while it is
         // a boss, read live from its config (boss-gaps W8). The cleanup
         // sweep above keeps the hub's.

@@ -91,6 +91,18 @@ pub struct Gist {
 }
 
 impl Gist {
+    /// The gist as it is kept: its bank and financial identifiers masked.
+    pub fn masked(&self) -> Self {
+        Self {
+            purpose: self
+                .purpose
+                .as_deref()
+                .map(workforce_common::financial::masked_text),
+            now: workforce_common::financial::masked_text(&self.now),
+            ..self.clone()
+        }
+    }
+
     pub fn said(&self) -> Said {
         Said {
             purpose: self.purpose.clone(),
@@ -707,6 +719,22 @@ mod tests {
     }
 
     const MIN: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_gist_is_kept_with_identifiers_masked() {
+        let gist = Gist {
+            purpose: Some("Pay GB82 WEST 1234 5698 7654 32".into()),
+            purpose_at: None,
+            now: "Checking account number 12345678".into(),
+            now_at: Utc::now(),
+            turn: Uuid::new_v4(),
+            by_model: true,
+        };
+        let kept = gist.masked();
+        assert_eq!(kept.purpose.as_deref(), Some("Pay •••• 5432"));
+        assert_eq!(kept.now, "Checking account number •••• 5678");
+        assert_eq!(kept.turn, gist.turn);
+    }
 
     #[test]
     fn a_gist_is_written_as_a_turn_begins_and_ends_and_on_new_steps_every_two_minutes() {

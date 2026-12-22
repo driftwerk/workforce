@@ -97,7 +97,7 @@ pub async fn put(client: &(impl GenericClient + Sync), n: &Outgoing) -> Result<b
                 &n.link,
                 &n.kind,
                 &n.about,
-                &n.text,
+                &workforce_common::financial::masked_text(&n.text),
                 &n.sees.as_str(),
                 &n.at,
             ],

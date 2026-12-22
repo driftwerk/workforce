@@ -216,7 +216,12 @@ fn build_memory(
         format!("{CORPUS_TAG_PREFIX}{}", corpus.name),
         format!("{DOC_TAG_PREFIX}{doc_short}"),
     ];
-    tags.extend(chunk.tags.iter().cloned());
+    tags.extend(
+        chunk
+            .tags
+            .iter()
+            .map(|t| workforce_common::financial::masked_text(t)),
+    );
     let mut m = Memory::new(body, MemoryLayer::Organisation, owner);
     m.visibility = Visibility::Global;
     m.importance = TRAINING_IMPORTANCE;
@@ -225,11 +230,13 @@ fn build_memory(
     m
 }
 
+/// What a chunk is kept as: its title over its body, bank and financial
+/// identifiers masked, whatever store it is kept in.
 fn chunk_body(chunk: &RawChunk) -> String {
-    match &chunk.title {
+    workforce_common::financial::masked_text(&match &chunk.title {
         Some(title) if !title.trim().is_empty() => format!("{title}\n\n{}", chunk.body),
         _ => chunk.body.clone(),
-    }
+    })
 }
 
 pub fn doc_short_id(uuid: Uuid) -> String {
@@ -432,6 +439,20 @@ mod tests {
             tags: vec![],
         };
         assert_eq!(chunk_body(&chunk), "Title\n\nBody");
+    }
+
+    #[test]
+    fn chunk_body_masks_bank_details() {
+        let chunk = RawChunk {
+            title: Some("Supplier".into()),
+            body: "Pay GB82 WEST 1234 5698 7654 32, sort code 12-34-56".into(),
+            locator: "x".into(),
+            tags: vec![],
+        };
+        assert_eq!(
+            chunk_body(&chunk),
+            "Supplier\n\nPay •••• 5432, sort code ••-••-••"
+        );
     }
 
     #[test]

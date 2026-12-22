@@ -245,6 +245,34 @@ pub struct NewItem {
 }
 
 impl NewItem {
+    /// The item as it is kept: every text it says, and its key, with bank
+    /// and financial identifiers masked.
+    pub fn masked(&self) -> Self {
+        let mask = |text: &String| workforce_common::financial::masked_text(text);
+        Self {
+            text: mask(&self.text),
+            holding_up: self.holding_up.as_ref().map(mask),
+            recommendation: self.recommendation.as_ref().map(mask),
+            options: self.options.iter().map(mask).collect(),
+            generalizes: self.generalizes.as_ref().map(mask),
+            done_when: self.done_when.as_ref().map(mask),
+            dedupe_key: mask(&self.dedupe_key),
+            layout: AskLayout {
+                question: self.layout.question.as_ref().map(mask),
+                points: self.layout.points.iter().map(mask).collect(),
+                recommended: self.layout.recommended.as_ref().map(mask),
+                not_blocking: self.layout.not_blocking.as_ref().map(mask),
+            },
+            cant_decide: self.cant_decide.as_ref().map(mask),
+            option_notes: self
+                .option_notes
+                .iter()
+                .map(|(option, note)| (mask(option), mask(note)))
+                .collect(),
+            ..self.clone()
+        }
+    }
+
     /// An ask of `boss`'s, keyed by what it is about.
     pub fn ask(boss: &str, kind: OpenKind, session: Option<Uuid>, text: &str) -> Self {
         Self {

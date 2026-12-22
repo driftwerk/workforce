@@ -218,6 +218,7 @@ impl DeskStore {
     /// transaction, the row locked, so two openings of one matter make one
     /// item and say it once.
     pub async fn item_open(&self, new: &NewItem) -> Result<Opened> {
+        let new = &new.masked();
         let mut client = self.pool().get().await?;
         let tx = client.transaction().await?;
         let now = crate::crew::now();

@@ -350,11 +350,12 @@ impl Tool for SelfLearningRecordTool {
         })
     }
 
-    async fn execute(&self, input: Value) -> Result<ToolResult> {
+    async fn execute(&self, mut input: Value) -> Result<ToolResult> {
         let start = Instant::now();
         let elapsed = || start.elapsed().as_millis() as u64;
 
         let ctx = self.ctx.clone();
+        workforce_common::financial::mask_json(&mut input);
 
         let params: RecordInput = match serde_json::from_value(input) {
             Ok(p) => p,
@@ -613,6 +614,34 @@ mod tests {
             .unwrap();
         assert!(res.success);
         assert_eq!(ctx.recorded.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn learned_knowledge_holds_no_identifier() {
+        let store: Arc<dyn SelfLearningStore> = Arc::new(
+            workforce_self_learning::sqlite::SqliteSelfLearningStore::new(":memory:").unwrap(),
+        );
+        let memory: Arc<dyn MemoryStore> =
+            Arc::new(workforce_memory::in_memory::InMemoryStore::new());
+        let ctx = CurationCtx::new("agent".into(), "plan".into(), 50, 30);
+        let tool = SelfLearningRecordTool::new(
+            Arc::clone(&store),
+            memory,
+            SelfLearningConfig::default(),
+            ctx,
+        );
+        let res = tool
+            .execute(json!({
+                "topic": "billing",
+                "claim": "refunds go to GB82 WEST 1234 5698 7654 32",
+                "source": { "reference": "page-1" }
+            }))
+            .await
+            .unwrap();
+        assert!(res.success);
+        let items = store.list_items("agent", &Default::default()).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].claim, "refunds go to •••• 5432");
     }
 
     #[tokio::test]

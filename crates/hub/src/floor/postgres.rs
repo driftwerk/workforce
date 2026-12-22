@@ -1,6 +1,7 @@
 //! The floor's tables in Postgres, schema `floor`.
 
 use std::collections::HashSet;
+use workforce_desk::masked_rows::{mask_columns, Column};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -48,6 +49,58 @@ const GIST_COLUMNS: &str = "purpose, purpose_at, now_text, now_at, turn, by_mode
 const FIRST_ASKS: i64 = 2;
 const LATEST_ASKS: i64 = 4;
 
+/// The floor's stored text, by table.
+const FLOOR_COLUMNS: [Column; 8] = [
+    Column {
+        table: "turns",
+        key: "id",
+        name: "task",
+        json: false,
+    },
+    Column {
+        table: "turns",
+        key: "id",
+        name: "doing",
+        json: false,
+    },
+    Column {
+        table: "turns",
+        key: "id",
+        name: "answer",
+        json: false,
+    },
+    Column {
+        table: "turns",
+        key: "id",
+        name: "question",
+        json: true,
+    },
+    Column {
+        table: "turns",
+        key: "id",
+        name: "waits",
+        json: true,
+    },
+    Column {
+        table: "gists",
+        key: "coalesce(owner, '') || '/' || subject",
+        name: "purpose",
+        json: false,
+    },
+    Column {
+        table: "gists",
+        key: "coalesce(owner, '') || '/' || subject",
+        name: "now_text",
+        json: false,
+    },
+    Column {
+        table: "summaries",
+        key: "owner || '/' || personal::text",
+        name: "paragraph",
+        json: false,
+    },
+];
+
 pub struct PgFloorStore {
     pool: PostgresPool,
 }
@@ -82,6 +135,7 @@ impl PgFloorStore {
     /// under its row lock. Whose turns it wrote, if it wrote any: an op only
     /// ever touches one owner's (`None`, a personal hub's Desk sessions).
     pub async fn apply(&self, op: &TurnOp) -> Result<Option<Option<String>>> {
+        let op = &op.clone().masked();
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
         if let Some(settling) = floor::settles(op) {
@@ -280,6 +334,13 @@ impl PgFloorStore {
         Ok(row.as_ref().map(gist_of))
     }
 
+    /// Masks the identifiers the floor kept before it masked what it keeps
+    /// (what turns were asked, did, answered and asked, gists and
+    /// paragraphs): how many rows it rewrote.
+    pub async fn mask_stored(&self) -> Result<usize> {
+        mask_columns(&**self.pool.get().await?, &FLOOR_COLUMNS).await
+    }
+
     /// Keeps `gist` as `owner`'s of `subject`, unless the one kept was
     /// written later: replicas each write what they saw.
     pub async fn put_gist(
@@ -288,6 +349,7 @@ impl PgFloorStore {
         subject: &SubjectKey,
         gist: &Gist,
     ) -> Result<()> {
+        let gist = &gist.masked();
         let conn = self.pool.get().await?;
         // A gist of a turn begun before its subject was forgotten (a job
         // already under way) is dropped.
@@ -361,7 +423,7 @@ impl PgFloorStore {
             &[
                 &owner,
                 &personal,
-                &paragraph.text,
+                &workforce_common::financial::masked_text(&paragraph.text),
                 &paragraph.at,
                 &fingerprint,
             ],
