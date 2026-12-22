@@ -2428,6 +2428,15 @@ impl Scheduler {
     /// context. The job is billed as [`Self::billing_of`] says.
     async fn execute_job_as(&self, job: &ScheduledJob) -> JobRunRecord {
         let billing = self.billing_of(job).unwrap_or_default();
+        // What it asks is said to come from the job.
+        let run = workforce_agent::runner::with_run_source(
+            Some(workforce_agent::runner::RunSource::new(
+                workforce_agent::runner::RunKind::Job,
+                &job.id,
+                &job.name,
+            )),
+            self.execute_job_inner(job),
+        );
         // Billing scoped even when empty: an empty value is treated as unset
         // by `current_billing_identity_id`, so nesting stays uniform.
         match job.effective_run_as_identity() {
@@ -2435,14 +2444,13 @@ impl Scheduler {
                 workforce_agent::runner::CURRENT_USER_ID
                     .scope(
                         id.to_string(),
-                        workforce_agent::runner::CURRENT_BILLING_IDENTITY
-                            .scope(billing, self.execute_job_inner(job)),
+                        workforce_agent::runner::CURRENT_BILLING_IDENTITY.scope(billing, run),
                     )
                     .await
             }
             None => {
                 workforce_agent::runner::CURRENT_BILLING_IDENTITY
-                    .scope(billing, self.execute_job_inner(job))
+                    .scope(billing, run)
                     .await
             }
         }

@@ -13,6 +13,7 @@ pub mod llm;
 pub mod model_router;
 pub mod personal;
 pub mod rollover;
+pub mod run_source;
 pub mod runner;
 pub mod security;
 pub mod spill;

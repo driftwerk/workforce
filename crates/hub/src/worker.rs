@@ -479,7 +479,7 @@ async fn execute_task(state: &HubState, assignment: &TaskAssignment) -> Result<T
         // The distributed worker process never routes approvals or
         // resumes pre-executed actions — both are hub-orchestrated.
         approval_router: None,
-        preexecute: None,
+        preexecute: Vec::new(),
         journal: None,
         collect: Vec::new(),
         seeds: None,

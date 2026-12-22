@@ -853,7 +853,7 @@ impl TurnChain {
                         RunnerConfig {
                             model: raws.first().cloned(),
                             seeds: Some(seeds.clone()),
-                            preexecute: None,
+                            preexecute: Vec::new(),
                             collect: Vec::new(),
                             ..config.clone()
                         },
