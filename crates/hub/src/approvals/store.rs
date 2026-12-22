@@ -188,7 +188,7 @@ pub(crate) fn batches_contract(store: &dyn PendingApprovalStore) {
     assert!(resolved.resolved_at.is_some());
     assert_eq!(
         listed(reopened.since, &reopened.message_id),
-        [third.clone()]
+        std::slice::from_ref(&third)
     );
     assert_eq!(
         listed(opened.since, &opened.message_id),

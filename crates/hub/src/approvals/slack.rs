@@ -965,7 +965,14 @@ mod tests {
             relayed_by: None,
         };
         assert_eq!(
-            ask_on_desk(&service, &store, &first, &[person.clone()], Some(&scope)).await,
+            ask_on_desk(
+                &service,
+                &store,
+                &first,
+                std::slice::from_ref(&person),
+                Some(&scope)
+            )
+            .await,
             Vec::<String>::new()
         );
         assert_eq!(cards().len(), 1, "a repeat delivery posts nothing");
