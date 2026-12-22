@@ -345,7 +345,7 @@ fn said_writes(tools: &ToolRegistry, tool_name: &str, input: &Value) -> Option<b
     match (tool.approval_requirement_for(input), tool.effect(input)) {
         (Some(_), _) => Some(true),
         (None, crate::tools::CallEffect::Connector { write, .. }) => Some(write),
-        (None, _) => (tool.reach(input) == Some(crate::tools::Reach::Reads)).then_some(false),
+        (None, _) => tool.reach(input).map(|_| false),
     }
 }
 

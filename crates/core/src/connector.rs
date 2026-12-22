@@ -29,11 +29,29 @@ pub const ADAPTERS: &[&str] = &[
 /// The adapters that browse rather than change a connected service.
 const BROWSING: &[&str] = &["browser", "obscura"];
 
+/// An adapter's tools that set up its connection, or keep the agent's own
+/// state, on the hub: never a change in the service itself.
+const OWN: &[&str] = &[
+    "email.setup",
+    "email.sort_rule_save",
+    "freeagent.setup",
+    "github.clone",
+    "google.setup",
+    "slack.app_configure",
+    "slack.app_scaffold",
+    "slack.connect",
+    "slack.disconnect",
+    "slack.user_token_clear",
+    "slack.user_token_set",
+    "spotify.setup",
+];
+
 /// Whether `tool` acts on a connected service: an adapter's tool other
-/// than a browser's.
+/// than a browser's or one that sets the agent up ([`OWN`]).
 pub fn reaches_a_service(tool: &str) -> bool {
     tool.split_once('.')
         .is_some_and(|(prefix, _)| ADAPTERS.contains(&prefix) && !BROWSING.contains(&prefix))
+        && !OWN.contains(&tool)
 }
 
 /// Whether a call of `tool` writes to a connected service
@@ -230,6 +248,10 @@ mod tests {
             "slack.history",
             "browser.click",
             "obscura.fetch",
+            "slack.connect",
+            "google.setup",
+            "email.sort_rule_save",
+            "github.clone",
             "connections.connect",
             "vault.set",
             "mcp.install",

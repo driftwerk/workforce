@@ -55,7 +55,7 @@ Private helpers keep `evaluate` a single expression over iterators: `matches(rul
 New module `workforce_core::connector`:
 
 - `ADAPTERS`: every built-in adapter's `tool_prefix`. It moves here from the connector half of Desk's `NAMESPACES`.
-- `reaches_a_service(tool)`: an adapter's tool other than a browser's.
+- `reaches_a_service(tool)`: an adapter's tool, other than a browser's and the adapters' own setup and state tools (`OWN`: `google.setup`, `slack.connect`, `slack.user_token_set`, `email.sort_rule_save`, `github.clone` and the like), which never change the service.
 - `is_read` and `reads_only`, with their word lists (`WRITES`, `READS`, `NAMED`), move here unchanged from `workforce_common::connector_binding`. `connector_binding` re-exports them, so no caller changes.
 - `pub fn writes(tool: &str, said: Option<bool>) -> bool`:
   - `false` unless `reaches_a_service(tool)`. Browsing (`browser`, `obscura`) is automation's tool, and Chrome on Desk is decided by Desk;
@@ -76,7 +76,7 @@ The agent's own setup and state never fall in the class: `connections.*`, `vault
 
 - `approval_requirement_for(input)` is set: the call writes;
 - else `effect(input)` is `Effect::Connector { write }`: as it says. This is how `freeagent.api` and `linear.api` tell a `GET` from a write;
-- else `reach(input) == Some(Reach::Reads)`: the call reads;
+- else `reach(input)` is `Reads` or `Stays`: the call doesn't write to the service;
 - else `None`: decided by name.
 
 ### 4. The hub installs the defaults off Desk

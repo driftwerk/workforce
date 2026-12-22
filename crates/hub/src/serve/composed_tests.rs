@@ -5938,6 +5938,8 @@ fn a_hub_without_desk_asks_before_every_connector_write_and_never_before_a_read(
         "freeagent.invoice_list",
         "browser.click",
         "connections.connect",
+        "slack.connect",
+        "google.setup",
         "vault.set",
         "mcp.install",
         "memory.recall",
