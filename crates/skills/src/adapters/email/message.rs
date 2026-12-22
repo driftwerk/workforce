@@ -440,25 +440,22 @@ impl<'a, S: MessageParts> Reading<'a, S> {
         retried!(self, source => source.outline(uid))
     }
 
-    /// `node`'s bytes up to `most`, a chunk to a command. A multipart's
-    /// size is not given, so it is read to its end or to `most`.
+    /// `node`'s bytes up to `most`, a chunk to a command, until the server
+    /// answers short. The size a BODYSTRUCTURE gives is only trusted to say a
+    /// part ended when `most` stops the read, since some servers state it
+    /// short; a multipart's is not given at all.
     async fn fetch(&mut self, node: &Node, most: u64) -> Result<Fetched, EmailError> {
         let (uid, spec, chunk) = (self.uid, node.spec(), self.limits.chunk);
-        let sized = !node.is_multipart();
-        let want = match sized {
-            true => node.octets.min(most),
-            false => most,
-        };
         let mut data = Vec::new();
         loop {
             let offset = data.len() as u64;
-            if offset >= want {
+            if offset >= most {
                 return Ok(Fetched {
-                    complete: sized && offset >= node.octets,
+                    complete: !node.is_multipart() && offset >= node.octets,
                     data,
                 });
             }
-            let len = chunk.min(want - offset);
+            let len = chunk.min(most - offset);
             let got = retried!(self, source => source.chunk(uid, spec, offset, len))?;
             let ended = (got.len() as u64) < len;
             data.extend(got);
@@ -706,6 +703,30 @@ pub struct Attachment {
     pub data: Vec<u8>,
 }
 
+impl<S: MessageParts> Reading<'_, S> {
+    /// `node`'s file, fetched alone in chunks and decoded; none when it runs
+    /// past `most` bytes encoded or decoded.
+    async fn file(
+        &mut self,
+        node: &Node,
+        most: u64,
+        envelope: &Envelope,
+    ) -> Result<Option<Attachment>, String> {
+        let fetched = self
+            .fetch(node, most * 78 / 57 + 4)
+            .await
+            .map_err(|e| self.failed(Some(envelope), &e))?;
+        let data = node.bytes(&fetched.data);
+        Ok(
+            (fetched.complete && data.len() as u64 <= most).then(|| Attachment {
+                filename: node.filename(),
+                mime_type: node.mime_type.clone(),
+                data,
+            }),
+        )
+    }
+}
+
 /// The file `part` of message `uid` in `folder`, fetched alone, in chunks,
 /// and only when it is within the size an agent can view.
 pub async fn attachment<S: MessageParts>(
@@ -719,25 +740,105 @@ pub async fn attachment<S: MessageParts>(
     let outline = reading.outlined().await?;
     let layout = Layout::of(&outline.root);
     let node = layout.file(part)?.node;
-    let filename = node.filename();
     let over = |size: u64| {
-        format!("Attachment `{filename}` is {size} bytes, over the {MAX_VIEW_BYTES}-byte limit")
+        format!(
+            "Attachment `{}` is {size} bytes, over the {MAX_VIEW_BYTES}-byte limit",
+            node.filename()
+        )
     };
     if !within_view_cap(node.decoded_size()) {
         return Err(over(node.decoded_size()));
     }
-    let fetched = reading
-        .fetch(node, MAX_VIEW_BYTES * 78 / 57 + 4)
+    reading
+        .file(node, MAX_VIEW_BYTES, &outline.envelope)
+        .await?
+        .ok_or_else(|| over(node.decoded_size()))
+}
+
+/// A message as `email.forward` re-sends it.
+#[derive(Debug)]
+pub struct ToForward {
+    pub envelope: Envelope,
+    pub text: String,
+    pub html: String,
+    pub files: Vec<Attachment>,
+}
+
+/// Message `uid` in `folder` for forwarding: its text and HTML, and, when
+/// `with_files`, each attachment (not the inline images), all fetched in
+/// chunks. Its files must come to no more than `most_files` bytes, which is
+/// checked before any is fetched.
+pub async fn to_forward<S: MessageParts>(
+    source: &mut S,
+    folder: &str,
+    uid: u32,
+    with_files: bool,
+    most_files: u64,
+    limits: Limits,
+) -> Result<ToForward, String> {
+    let mut reading = Reading::new(source, folder, uid, limits);
+    let outline = reading.outlined().await?;
+    let layout = Layout::of(&outline.root);
+    let nodes: Vec<&Node> = layout
+        .files
+        .iter()
+        .filter(|f| with_files && !f.inline)
+        .map(|f| f.node)
+        .collect();
+    let size: u64 = nodes.iter().map(|n| n.decoded_size()).sum();
+    if size > most_files {
+        return Err(format!(
+            "Total attachment size ({}) exceeds the {} MB limit — set include_attachments=false to forward without attachments",
+            format_size(size),
+            most_files / (1024 * 1024),
+        ));
+    }
+    let failed =
+        |reading: &Reading<'_, S>, e: EmailError| reading.failed(Some(&outline.envelope), &e);
+    let (text, text_cut) = reading
+        .text(&layout.text)
         .await
-        .map_err(|e| reading.failed(Some(&outline.envelope), &e))?;
-    let data = node.bytes(&fetched.data);
-    match fetched.complete && within_view_cap(data.len() as u64) {
-        true => Ok(Attachment {
-            filename,
-            mime_type: node.mime_type.clone(),
-            data,
-        }),
-        false => Err(over(data.len() as u64)),
+        .map_err(|e| failed(&reading, e))?;
+    let (html, html_cut) = reading
+        .text(&layout.html)
+        .await
+        .map_err(|e| failed(&reading, e))?;
+    let mut files = Vec::with_capacity(nodes.len());
+    let mut left = most_files;
+    for node in nodes {
+        let file = reading
+            .file(node, left, &outline.envelope)
+            .await?
+            .ok_or_else(|| {
+                format!(
+                    "Total attachment size exceeds the {} MB limit — set include_attachments=false to forward without attachments",
+                    most_files / (1024 * 1024)
+                )
+            })?;
+        left -= file.data.len() as u64;
+        files.push(file);
+    }
+    Ok(ToForward {
+        text: cut_note(
+            text,
+            text_cut,
+            "\n\n[The rest of this email's text was too long to forward.]",
+        ),
+        html: cut_note(
+            html,
+            html_cut,
+            "<p>[The rest of this email's text was too long to forward.]</p>",
+        ),
+        envelope: outline.envelope,
+        files,
+    })
+}
+
+/// `body` followed by `note` when it was `cut` short.
+fn cut_note(body: String, cut: bool, note: &str) -> String {
+    match cut {
+        true => body + note,
+        false => body,
     }
 }
 
@@ -1393,5 +1494,256 @@ mod tests {
         assert_eq!(layout.text.len(), 1);
         assert_eq!(layout.files[0].listing()["filename"], "chart.png");
         assert_eq!(layout.files[0].listing()["size_bytes"], 5700);
+    }
+
+    const MB: u64 = 1024 * 1024;
+
+    /// A multipart/mixed message of `text/plain`, and the parts given.
+    fn mixed(parts: &str) -> String {
+        format!(
+            "{}--b\r\nContent-Type: text/plain\r\n\r\nBody\r\n{parts}--b--\r\n",
+            headers("multipart/mixed; boundary=\"b\"")
+        )
+    }
+
+    /// The (filename, type, inline) of each file `email.read` lists.
+    async fn listed(raw: String) -> Vec<(String, String, bool)> {
+        read_of(&mut FakeMail::new(raw), Limits::default())
+            .await
+            .unwrap()
+            .attachments
+            .iter()
+            .map(|a| {
+                (
+                    a["filename"].as_str().unwrap().to_string(),
+                    a["mime_type"].as_str().unwrap().to_string(),
+                    a["inline"].as_bool().unwrap_or(false),
+                )
+            })
+            .collect()
+    }
+
+    fn entry(name: &str, kind: &str, inline: bool) -> (String, String, bool) {
+        (name.to_string(), kind.to_string(), inline)
+    }
+
+    #[tokio::test]
+    async fn attachments_are_listed_and_inline_images_marked() {
+        let raw = mixed(
+            "--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"doc.pdf\"\r\n\r\npdf_data\r\n\
+             --b\r\nContent-Type: image/png; name=\"logo.png\"\r\n\r\npng_data\r\n",
+        );
+        assert_eq!(
+            listed(raw).await,
+            vec![
+                entry("doc.pdf", "application/pdf", false),
+                entry("logo.png", "image/png", true)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_single_part_attachment_is_the_message_itself() {
+        let raw = format!(
+            "{}pdf",
+            headers("application/pdf\r\nContent-Disposition: attachment; filename=\"only.pdf\"")
+        );
+        assert_eq!(
+            listed(raw).await,
+            vec![entry("only.pdf", "application/pdf", false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_attachment_is_listed_but_an_empty_inline_part_is_not() {
+        let raw = mixed(
+            "--b\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=\"empty.txt\"\r\n\r\n\
+             --b\r\nContent-Type: image/png\r\n\r\n",
+        );
+        assert_eq!(
+            listed(raw).await,
+            vec![entry("empty.txt", "text/plain", false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_files_name_comes_from_the_disposition_then_the_type_then_a_fallback() {
+        let name = async |disposition: &str, kind: &str| {
+            let raw = mixed(&format!(
+                "--b\r\nContent-Type: {kind}\r\nContent-Disposition: {disposition}\r\n\r\ndata\r\n"
+            ));
+            listed(raw).await.remove(0).0
+        };
+        let pdf = "application/pdf";
+        assert_eq!(
+            name(
+                "attachment; filename=\"disp.pdf\"",
+                "application/pdf; name=\"ct.pdf\""
+            )
+            .await,
+            "disp.pdf"
+        );
+        assert_eq!(
+            name("attachment", "application/pdf; name=\"ct.pdf\"").await,
+            "ct.pdf"
+        );
+        assert_eq!(name("attachment", pdf).await, "unnamed");
+        assert_eq!(
+            name("attachment; filename=\"Q1; final.pdf\"; size=4", pdf).await,
+            "Q1; final.pdf"
+        );
+        assert_eq!(
+            name("attachment; filename*=UTF-8''%E2%82%AC%20rates.pdf", pdf).await,
+            "€ rates.pdf"
+        );
+        assert_eq!(
+            name("attachment; filename=\"=?UTF-8?B?w6l0w6kucGRm?=\"", pdf).await,
+            "été.pdf"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_base64_attachment_decodes_to_its_original_bytes() {
+        let raw = mixed(
+            "--b\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\
+             Content-Disposition: attachment; filename=\"blob.bin\"\r\n\r\nAAEC/w==\r\n",
+        );
+        let file = attachment(&mut FakeMail::new(raw), FOLDER, UID, "2", SMALL)
+            .await
+            .unwrap();
+        assert_eq!(file.data, vec![0x00, 0x01, 0x02, 0xff]);
+    }
+
+    #[tokio::test]
+    async fn text_in_other_charsets_and_encodings_decodes_across_chunk_boundaries() {
+        let latin1 = "Caf=E9 cr=E8me br=FBl=E9e =E0 la carte, r=E9sum=E9 du plan. ".repeat(12);
+        let raw = format!(
+            "{}{latin1}",
+            headers(
+                "text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable"
+            )
+        );
+        let opened = read_of(&mut FakeMail::new(raw), SMALL).await.unwrap();
+        assert!(
+            opened
+                .body_text
+                .starts_with("Café crème brûlée à la carte, résumé du plan."),
+            "{}",
+            opened.body_text
+        );
+        assert!(!opened.body_text.contains('\u{fffd}'));
+        let words = "Çà et là, œuvres d'été. ".repeat(60);
+        let raw = format!(
+            "{}{}",
+            headers("text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64"),
+            b64(words.as_bytes())
+        );
+        let mut fake = FakeMail::new(raw);
+        let opened = read_of(&mut fake, SMALL).await.unwrap();
+        assert_eq!(opened.body_text, words);
+        assert!(fake.fetched().len() > 2, "chunked: {:?}", fake.fetched());
+    }
+
+    fn with_files() -> String {
+        format!(
+            "{}--b\r\nContent-Type: multipart/alternative; boundary=\"alt\"\r\n\r\n\
+             --alt\r\nContent-Type: text/plain\r\n\r\nPlain body\r\n\
+             --alt\r\nContent-Type: text/html\r\n\r\n<p>Html body</p>\r\n--alt--\r\n\
+             --b\r\nContent-Type: application/pdf; name=\"plan.pdf\"\r\n\
+             Content-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"plan.pdf\"\r\n\r\n{}\r\n\
+             --b\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\n\
+             Content-Disposition: inline; filename=\"logo.png\"\r\n\r\n{}\r\n--b--\r\n",
+            headers("multipart/mixed; boundary=\"b\""),
+            b64(&image(1)),
+            b64(&image(2))
+        )
+    }
+
+    async fn forwarded(
+        fake: &mut FakeMail,
+        with_files: bool,
+        most: u64,
+    ) -> Result<ToForward, String> {
+        to_forward(fake, FOLDER, UID, with_files, most, SMALL).await
+    }
+
+    #[tokio::test]
+    async fn a_forward_fetches_the_text_and_each_attachment_in_chunks() {
+        let mut fake = FakeMail::new(with_files());
+        let sent = forwarded(&mut fake, true, 25 * MB).await.unwrap();
+        assert_eq!(sent.text.trim_end(), "Plain body");
+        assert_eq!(sent.html.trim_end(), "<p>Html body</p>");
+        assert_eq!(sent.envelope.subject, "Quarterly plans");
+        assert_eq!(sent.files.len(), 1, "the inline image is not re-attached");
+        assert_eq!(sent.files[0].filename, "plan.pdf");
+        assert_eq!(sent.files[0].data, image(1));
+        let fetched = fake.fetched();
+        assert!(
+            !fetched.contains(&"TEXT".to_string()),
+            "never the whole message: {fetched:?}"
+        );
+        assert!(
+            fetched.iter().filter(|s| *s == "2").count() > 1,
+            "the attachment is chunked: {fetched:?}"
+        );
+        assert!(!fetched.contains(&"3".to_string()), "{fetched:?}");
+    }
+
+    #[tokio::test]
+    async fn a_forward_without_attachments_fetches_none() {
+        let mut fake = FakeMail::new(with_files());
+        let sent = forwarded(&mut fake, false, 25 * MB).await.unwrap();
+        assert!(sent.files.is_empty());
+        assert_eq!(fake.fetched(), vec!["1.1", "1.2"]);
+    }
+
+    #[tokio::test]
+    async fn attachments_over_the_forward_limit_are_refused_before_any_is_fetched() {
+        let mut fake = FakeMail::new(with_files());
+        let err = forwarded(&mut fake, true, 1000).await.unwrap_err();
+        assert!(err.contains("exceeds the"), "{err}");
+        assert!(err.contains("include_attachments=false"), "{err}");
+        assert!(fake.fetched().is_empty(), "{:?}", fake.fetched());
+    }
+
+    #[tokio::test]
+    async fn a_connection_reset_while_fetching_an_attachment_to_forward_carries_on() {
+        let mut fake = FakeMail::dropping(with_files(), &[4]);
+        let sent = forwarded(&mut fake, true, 25 * MB).await.unwrap();
+        assert_eq!(sent.files[0].data, image(1));
+        assert_eq!(fake.reconnects, 1);
+    }
+
+    #[tokio::test]
+    async fn a_forward_of_text_past_the_cap_says_so() {
+        let (raw, _) = long_plain(20_000);
+        let sent = forwarded(&mut FakeMail::new(raw), true, 25 * MB)
+            .await
+            .unwrap();
+        assert!(
+            sent.text.ends_with("too long to forward.]"),
+            "{}",
+            &sent.text[sent.text.len() - 80..]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_part_the_server_states_too_short_is_still_read_to_its_end() {
+        let (raw, body) = long_plain(600);
+        let mut fake = FakeMail::new(raw);
+        let node = Node {
+            section: "0".into(),
+            mime_type: "text/plain".into(),
+            params: Vec::new(),
+            disposition: None,
+            encoding: "7bit".into(),
+            octets: 10,
+            children: Vec::new(),
+        };
+        let mut reading = Reading::new(&mut fake, FOLDER, UID, SMALL);
+        reading.outline().await.unwrap();
+        let fetched = reading.fetch(&node, 4096).await.unwrap();
+        assert!(fetched.complete);
+        assert_eq!(String::from_utf8(fetched.data).unwrap(), body);
     }
 }

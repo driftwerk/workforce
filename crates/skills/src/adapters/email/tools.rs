@@ -39,7 +39,7 @@ use super::client::ImapSession;
 use super::connector::ImapConnector;
 use super::criteria::Criteria;
 use super::mailbox::{Mailbox as Folders, Role};
-use super::message::{self, Limits, Opened};
+use super::message::{self, Envelope, Limits, Opened, ToForward};
 use super::session::{on_session, MailSession};
 
 use crate::adapters::outbound_mail::{assemble, MailPart};
@@ -1162,78 +1162,11 @@ fn fenced_body(body: &str, from: &str) -> String {
     }
 }
 
-/// A file carried by a message: an attachment-disposition node, or an inline
-/// non-text leaf.
-struct MimePart {
-    filename: String,
-    mime_type: String,
-    inline: bool,
-    data: Vec<u8>,
-}
-
-/// Everything readable in a message: its text and HTML bodies (each joined
-/// with a blank line) and its files in walk order.
-#[derive(Default)]
-struct MimeContent {
-    text: String,
-    html: String,
-    parts: Vec<MimePart>,
-}
-
-impl MimeContent {
-    fn merge(mut self, other: Self) -> Self {
-        self.text = join_bodies(self.text, other.text);
-        self.html = join_bodies(self.html, other.html);
-        self.parts.extend(other.parts);
-        self
-    }
-}
-
 pub(super) fn join_bodies(first: String, second: String) -> String {
     match (first.is_empty(), second.is_empty()) {
         (_, true) => first,
         (true, false) => second,
         (false, false) => format!("{first}\n\n{second}"),
-    }
-}
-
-fn walk_mime(node: &mailparse::ParsedMail) -> MimeContent {
-    let disposition = node.get_content_disposition();
-    let file = |inline| MimePart {
-        filename: part_filename(node, &disposition),
-        mime_type: node.ctype.mimetype.clone(),
-        inline,
-        data: node.get_body_raw().unwrap_or_default(),
-    };
-    if disposition.disposition == mailparse::DispositionType::Attachment {
-        return MimeContent {
-            parts: vec![file(false)],
-            ..MimeContent::default()
-        };
-    }
-    if !node.subparts.is_empty() {
-        return node
-            .subparts
-            .iter()
-            .map(walk_mime)
-            .fold(MimeContent::default(), MimeContent::merge);
-    }
-    match node.ctype.mimetype.as_str() {
-        "text/plain" => MimeContent {
-            text: node.get_body().unwrap_or_default(),
-            ..MimeContent::default()
-        },
-        "text/html" => MimeContent {
-            html: node.get_body().unwrap_or_default(),
-            ..MimeContent::default()
-        },
-        _ => MimeContent {
-            parts: Some(file(true))
-                .filter(|p| !p.data.is_empty())
-                .into_iter()
-                .collect(),
-            ..MimeContent::default()
-        },
     }
 }
 
@@ -2533,13 +2466,7 @@ fn forward_subject(subject: &str) -> String {
 }
 
 /// Maximum allowed total attachment size when forwarding (25 MB).
-const MAX_FORWARD_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
-
-/// The parts a forward re-attaches: attachment-disposition parts only, never
-/// inline ones, and none when the caller opted out.
-fn forwardable_attachments(parts: Vec<MimePart>, include: bool) -> Vec<MimePart> {
-    parts.into_iter().filter(|p| include && !p.inline).collect()
-}
+const MAX_FORWARD_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 
 pub struct EmailForwardTool {
     connector: Arc<tokio::sync::Mutex<ImapConnector>>,
@@ -2660,106 +2587,57 @@ impl Tool for EmailForwardTool {
         let include_attachments = input["include_attachments"].as_bool().unwrap_or(true);
 
         // ── Resolve account configs ──────────────────────────────────
-        let mut connector = self.connector.lock().await;
-
         let send_from = input["send_from"].as_str().unwrap_or(account).to_string();
 
-        let source_config = match connector.resolve_account_config(account) {
-            Some(c) => c.clone(),
-            None => {
-                return Ok(ToolResult::failure(
-                    format!("Email account '{account}' not found — check configured account names"),
-                    start.elapsed().as_millis() as u64,
-                ));
-            }
-        };
-
-        let send_config = if send_from == account {
-            source_config.clone()
-        } else {
-            match connector.resolve_account_config(&send_from) {
-                Some(c) => c.clone(),
-                None => {
-                    return Ok(ToolResult::failure(
-                        format!("Send-from account '{send_from}' not found"),
-                        start.elapsed().as_millis() as u64,
-                    ));
-                }
-            }
-        };
-
-        // ── Fetch the original message via IMAP ──────────────────────
-        let fetch = match fetch_message(
-            &mut connector,
-            account,
-            folder,
-            uid,
-            "(FLAGS ENVELOPE BODY[])",
-        )
-        .await
-        {
-            Ok(f) => f,
-            Err(e) => {
-                return Ok(ToolResult::from_report(
-                    &e,
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        };
-
-        // ── Extract envelope metadata ────────────────────────────────
-        let (orig_from, orig_to, orig_date, orig_subject) = if let Some(env) = fetch.envelope() {
-            let from_str = format_address_list(env.from.as_deref());
-            let to_env = format_address_list(env.to.as_deref());
-            let date_str = env
-                .date
-                .as_ref()
-                .map(|d| cow_to_string(d))
-                .unwrap_or_default();
-            let subj_str = env
-                .subject
-                .as_ref()
-                .map(|s| cow_to_string(s))
-                .unwrap_or_else(|| "(no subject)".to_string());
-            (from_str, to_env, date_str, subj_str)
-        } else {
+        let (source_known, send_config) = {
+            let connector = self.connector.lock().await;
             (
-                String::new(),
-                String::new(),
-                String::new(),
-                "(no subject)".to_string(),
+                connector.resolve_account_config(account).is_some(),
+                connector.resolve_account_config(&send_from),
             )
         };
-
-        // ── Parse the MIME body ──────────────────────────────────────
-        let raw_body = fetch.body().unwrap_or(b"");
-        let MimeContent {
-            text: orig_text,
-            html: orig_html,
-            parts,
-        } = mailparse::parse_mail(raw_body)
-            .map(|mail| walk_mime(&mail))
-            .unwrap_or_else(|e| {
-                warn!(error = %e, uid, "Failed to parse MIME body for forward — using raw bytes");
-                MimeContent {
-                    text: String::from_utf8_lossy(raw_body).to_string(),
-                    ..MimeContent::default()
-                }
-            });
-        let fwd_attachments = forwardable_attachments(parts, include_attachments);
-
-        // ── Check total attachment size ──────────────────────────────
-        let total_att_bytes: usize = fwd_attachments.iter().map(|a| a.data.len()).sum();
-        if total_att_bytes > MAX_FORWARD_ATTACHMENT_BYTES {
+        if !source_known {
             return Ok(ToolResult::failure(
-                format!(
-                    "Total attachment size ({}) exceeds the {} MB limit — set include_attachments=false to forward without attachments",
-                    format_size(total_att_bytes as u64),
-                    MAX_FORWARD_ATTACHMENT_BYTES / (1024 * 1024),
-                ),
+                format!("Email account '{account}' not found — check configured account names"),
                 start.elapsed().as_millis() as u64,
             ));
         }
+        let Some(send_config) = send_config else {
+            return Ok(ToolResult::failure(
+                format!("Send-from account '{send_from}' not found"),
+                start.elapsed().as_millis() as u64,
+            ));
+        };
+
+        // ── Fetch the original message, a part at a time ─────────────
+        let forwarded = on_session(&self.connector, account, async |session, _| {
+            message::to_forward(
+                session,
+                folder,
+                uid,
+                include_attachments,
+                MAX_FORWARD_ATTACHMENT_BYTES,
+                Limits::default(),
+            )
+            .await
+        })
+        .await;
+        let ToForward {
+            envelope:
+                Envelope {
+                    from: orig_from,
+                    to: orig_to,
+                    date: orig_date,
+                    subject: orig_subject,
+                    ..
+                },
+            text: orig_text,
+            html: orig_html,
+            files: fwd_attachments,
+        } = match forwarded {
+            Ok(f) => f,
+            Err(msg) => return Ok(ToolResult::failure(msg, start.elapsed().as_millis() as u64)),
+        };
 
         // ── Validate recipient addresses ─────────────────────────────
         let to_mailboxes = match parse_and_validate_addresses(&to_str) {
@@ -3840,186 +3718,6 @@ mod tests {
         assert_eq!(forward_subject(""), "Fwd: ");
     }
 
-    fn walk(raw: &[u8]) -> MimeContent {
-        walk_mime(&mailparse::parse_mail(raw).unwrap())
-    }
-
-    fn summary(content: &MimeContent) -> Vec<(&str, &str, bool)> {
-        content
-            .parts
-            .iter()
-            .map(|p| (p.filename.as_str(), p.mime_type.as_str(), p.inline))
-            .collect()
-    }
-
-    #[test]
-    fn walk_mime_plain_text_has_no_parts() {
-        let content = walk(b"Content-Type: text/plain\r\n\r\nHello World");
-        assert_eq!(content.text, "Hello World");
-        assert!(content.html.is_empty());
-        assert!(content.parts.is_empty());
-    }
-
-    #[test]
-    fn walk_mime_html_only() {
-        let content = walk(b"Content-Type: text/html\r\n\r\n<p>Hello</p>");
-        assert!(content.text.is_empty());
-        assert!(content.html.contains("<p>Hello</p>"));
-        assert!(content.parts.is_empty());
-    }
-
-    #[test]
-    fn walk_mime_flat_multipart_classification() {
-        let content = walk(
-            b"Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
-              --b\r\nContent-Type: text/plain\r\n\r\nBody text\r\n\
-              --b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"doc.pdf\"\r\n\r\npdf_data\r\n\
-              --b\r\nContent-Type: image/png; name=\"logo.png\"\r\n\r\npng_data\r\n\
-              --b--",
-        );
-        assert_eq!(content.text.trim_end(), "Body text");
-        assert_eq!(
-            summary(&content),
-            vec![
-                ("doc.pdf", "application/pdf", false),
-                ("logo.png", "image/png", true),
-            ]
-        );
-    }
-
-    #[test]
-    fn walk_mime_nested_multipart_body_concatenation() {
-        let content = walk(
-            b"Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n\
-              --outer\r\nContent-Type: multipart/alternative; boundary=\"inner\"\r\n\r\n\
-              --inner\r\nContent-Type: text/plain\r\n\r\nFirst\r\n\
-              --inner\r\nContent-Type: text/html\r\n\r\n<p>First</p>\r\n\
-              --inner--\r\n\
-              --outer\r\nContent-Type: text/plain\r\n\r\nSecond\r\n\
-              --outer\r\nContent-Type: application/vnd.openxmlformats-officedocument.wordprocessingml.document\r\n\
-              Content-Disposition: attachment; filename=\"spec.docx\"\r\n\r\ndocx\r\n\
-              --outer--",
-        );
-        assert_eq!(content.text, "First\r\n\n\nSecond\r\n");
-        assert_eq!(content.html.trim_end(), "<p>First</p>");
-        assert_eq!(
-            summary(&content),
-            vec![(
-                "spec.docx",
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                false
-            )]
-        );
-    }
-
-    #[test]
-    fn walk_mime_finds_grandchildren() {
-        let content = walk(
-            b"Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n\
-              --outer\r\nContent-Type: text/plain\r\n\r\nBody\r\n\
-              --outer\r\nContent-Type: multipart/related; boundary=\"inner\"\r\n\r\n\
-              --inner\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:x\">\r\n\
-              --inner\r\nContent-Type: image/gif; name=\"x.gif\"\r\n\r\ngif\r\n\
-              --inner--\r\n\
-              --outer--",
-        );
-        assert_eq!(summary(&content), vec![("x.gif", "image/gif", true)]);
-    }
-
-    #[test]
-    fn walk_mime_single_part_attachment_is_the_root() {
-        let content = walk(
-            b"Content-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"only.pdf\"\r\n\r\npdf",
-        );
-        assert_eq!(
-            summary(&content),
-            vec![("only.pdf", "application/pdf", false)]
-        );
-    }
-
-    #[test]
-    fn walk_mime_multipart_with_attachment_disposition_stays_one_part() {
-        let content = walk(
-            b"Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n\
-              --outer\r\nContent-Type: multipart/mixed; boundary=\"inner\"\r\n\
-              Content-Disposition: attachment; filename=\"bundle\"\r\n\r\n\
-              --inner\r\nContent-Type: text/plain\r\n\r\nhidden\r\n\
-              --inner--\r\n\
-              --outer--",
-        );
-        assert!(content.text.is_empty());
-        assert_eq!(
-            summary(&content),
-            vec![("bundle", "multipart/mixed", false)]
-        );
-    }
-
-    #[test]
-    fn walk_mime_lists_empty_attachments_but_not_empty_inline_parts() {
-        let content = walk(
-            b"Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
-              --b\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=\"empty.txt\"\r\n\r\n\
-              --b\r\nContent-Type: image/png\r\n\r\n\
-              --b--",
-        );
-        assert_eq!(summary(&content), vec![("empty.txt", "text/plain", false)]);
-        assert!(content.parts[0].data.is_empty());
-    }
-
-    #[test]
-    fn walk_mime_decodes_base64_parts_to_original_bytes() {
-        let content = walk(
-            b"Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
-              --b\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\
-              Content-Disposition: attachment; filename=\"blob.bin\"\r\n\r\nAAEC/w==\r\n\
-              --b--",
-        );
-        assert_eq!(content.parts[0].data, vec![0x00, 0x01, 0x02, 0xff]);
-    }
-
-    #[test]
-    fn walk_mime_filename_sources_and_fallback() {
-        let filename = |headers: &str| {
-            let raw = format!("{headers}\r\n\r\ndata");
-            walk(raw.as_bytes()).parts.remove(0).filename
-        };
-        assert_eq!(
-            filename("Content-Type: application/pdf; name=\"ct.pdf\"\r\nContent-Disposition: attachment; filename=\"disp.pdf\""),
-            "disp.pdf",
-            "disposition filename wins"
-        );
-        assert_eq!(
-            filename(
-                "Content-Type: application/pdf; name=\"ct.pdf\"\r\nContent-Disposition: attachment"
-            ),
-            "ct.pdf"
-        );
-        assert_eq!(
-            filename("Content-Type: application/pdf\r\nContent-Disposition: attachment"),
-            "unnamed"
-        );
-        assert_eq!(
-            filename("Content-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"Q1; final.pdf\"; size=4"),
-            "Q1; final.pdf",
-            "quoted ';' survives"
-        );
-        assert_eq!(
-            filename("Content-Type: application/pdf; name=\"a \\\"b\\\"; c.pdf\"\r\nContent-Disposition: attachment"),
-            "a \"b\"; c.pdf",
-            "escaped quotes survive"
-        );
-        assert_eq!(
-            filename("Content-Type: application/pdf\r\nContent-Disposition: attachment; filename*=UTF-8''%E2%82%AC%20rates.pdf"),
-            "€ rates.pdf",
-            "RFC 2231"
-        );
-        assert_eq!(
-            filename("Content-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"=?UTF-8?B?w6l0w6kucGRm?=\""),
-            "été.pdf",
-            "RFC 2047"
-        );
-    }
-
     #[test]
     fn quoted_param_matches_whole_keys_only() {
         assert_eq!(
@@ -4145,23 +3843,6 @@ mod tests {
         assert!(EmailSearchTool::new(Arc::clone(&connector)).reads_outside_content());
         assert!(EmailReadTool::new(Arc::clone(&connector)).reads_outside_content());
         assert!(!EmailFoldersTool::new(connector).reads_outside_content());
-    }
-
-    #[test]
-    fn forward_reattaches_attachment_parts_only() {
-        let raw = b"Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
-              --b\r\nContent-Type: text/plain\r\n\r\nBody\r\n\
-              --b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"doc.pdf\"\r\n\r\npdf\r\n\
-              --b\r\nContent-Type: image/png; name=\"logo.png\"\r\n\r\npng\r\n\
-              --b--";
-        let names = |include| {
-            forwardable_attachments(walk(raw).parts, include)
-                .into_iter()
-                .map(|p| p.filename)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(names(true), vec!["doc.pdf"]);
-        assert!(names(false).is_empty());
     }
 
     #[test]
