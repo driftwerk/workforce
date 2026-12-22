@@ -216,8 +216,8 @@ const REPOST_AFTER: chrono::Duration = chrono::Duration::minutes(2);
 
 /// Post again, at `now`, each card left unposted (its posting failed, or
 /// the hub stopped between claiming it and posting it) that a pending
-/// request is still on: each taken by one replica only, and its message the
-/// same whoever posts it.
+/// request is still on, for its oldest pending one: each taken by one
+/// replica only, and its message the same whoever posts it.
 pub(crate) async fn repost(
     registry: &Arc<AgentRegistry>,
     store: &Arc<dyn PendingApprovalStore>,
@@ -231,11 +231,13 @@ pub(crate) async fn repost(
         }
     };
     for (batch, card) in due {
-        let opener = match store.get(&card.opener) {
-            Ok(Some(row)) => row,
-            Ok(None) => continue,
+        let opener = match store.batch(&batch, &card.owner, card.since, &card.message_id) {
+            Ok(rows) => match rows.into_iter().find(PendingApproval::is_pending) {
+                Some(row) => row,
+                None => continue,
+            },
             Err(e) => {
-                tracing::warn!(error = %e, %batch, "reading an unposted card's request failed");
+                tracing::warn!(error = %e, %batch, "reading an unposted card's requests failed");
                 continue;
             }
         };
@@ -479,6 +481,9 @@ mod tests {
             card,
             "a request joins the card left unposted"
         );
+        assert!(store
+            .claim("r7", super::super::store::ApprovalOutcome::Approved, "p1")
+            .unwrap());
         assert_eq!(cards().len(), 3, "the hub stopped before posting it");
         repost(&registry, &store, Utc::now()).await;
         assert_eq!(cards().len(), 3, "its posting is left time to finish");
@@ -494,6 +499,14 @@ mod tests {
                 since: card.since,
                 card: card.message_id.clone(),
             })
+        );
+        assert_eq!(
+            posted[3]
+                .desk
+                .as_ref()
+                .and_then(|d| d.request_id.as_deref()),
+            Some("r8"),
+            "it is posted for the oldest request still pending on it"
         );
         repost(&registry, &store, later + REPOST_AFTER * 2).await;
         assert_eq!(cards().len(), 4, "a posted card is never posted again");

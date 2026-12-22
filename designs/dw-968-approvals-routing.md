@@ -91,7 +91,7 @@ CREATE INDEX IF NOT EXISTS pending_approvals_batch ON pending_approvals (batch, 
    - Record the person as a target only if they are not one already. `add_target` upserts `slack_user_id`, so writing `""` over a Slack approver would take away their buttons.
    - Then call `approvers_changed`.
 2. **Claim or join the batch's card, first-wins in the shared store.**
-   - A table `approval_cards (batch TEXT PRIMARY KEY, card TEXT NOT NULL, since TIMESTAMPTZ NOT NULL)` is added in `V007`, plus a SQLite equivalent.
+   - A table `approval_cards (batch TEXT PRIMARY KEY, card TEXT NOT NULL, since TIMESTAMPTZ NOT NULL, posted BOOLEAN NOT NULL DEFAULT FALSE, tried TIMESTAMPTZ NOT NULL)` is added in `V007`, plus a SQLite equivalent.
    - `PendingApprovalStore::claim_card(batch, card, since) -> Card` inserts the row.
    - The insert also replaces a row whose batch has no pending request left. That card has folded, so a new epoch starts.
    - Either way it returns the card that now stands, in one statement: `INSERT … ON CONFLICT (batch) DO UPDATE … WHERE NOT EXISTS (pending in batch) RETURNING`, and the same done in one SQLite transaction.
@@ -103,10 +103,13 @@ CREATE INDEX IF NOT EXISTS pending_approvals_batch ON pending_approvals (batch, 
      - `DeliveryKind::Approval`, with `request_id` so older Desks still show a card;
      - `DeskMark.batch: Option<DeskBatch { id, since }>`, a new optional field;
      - plain text such as "Kat wants to explain a bank transaction in FreeAgent.", plus where it came from (`source`).
-   - Then store the card on the row.
+   - Then store the card on the row, and mark the card `posted`.
    - `save_on_head` keeps a message once by id, so a repeat delivery is a no-op.
+5. **Post again.** A card left unposted (its post failed, or the hub stopped between the claim and the post) would leave the requests that joined it on the Floor alone.
+   - The approvals sweeper, on every replica, takes each card still unposted two minutes after it was last `tried` that a pending request is on: `UPDATE … SET tried = now WHERE NOT posted AND tried < stale RETURNING`, so one replica takes each.
+   - It posts the card under the same message id, for its oldest pending request.
 
-There is no buffer, timer or in-process map. Two replicas raising the first two requests of a batch at once get one card, because the loser of the claim joins the winner. A burst becomes one card however it arrives: one run, many runs of a monitor, or both delivery paths.
+There is no buffer or in-process map, and no timer beyond the sweeper's post again. Two replicas raising the first two requests of a batch at once get one card, because the loser of the claim joins the winner. A burst becomes one card however it arrives: one run, many runs of a monitor, or both delivery paths.
 
 ## 4. Reading and deciding a batch
 
@@ -155,7 +158,7 @@ There is no buffer, timer or in-process map. Two replicas raising the first two 
   - The answer is `DecideRef::Batch { batch, request_ids }`.
 - Rows with no batch (older ones) stay single needs.
 - The Floor's decide route handles `Batch` by deciding each request.
-- There is no approve-everything control anywhere.
+- There is no control that approves across batches: each card and each Floor row approves only its own batch.
 
 **Deciding anywhere updates everywhere.** Every decision and every join runs `approvers_changed`, which signals every replica's links. Open cards and the Floor read again, and a card resolved elsewhere folds.
 
