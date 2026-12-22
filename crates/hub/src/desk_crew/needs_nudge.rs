@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, Utc};
-use workforce_common::oversight::Cadence;
+use workforce_common::oversight::{Cadence, Oversight, Runtime};
 use workforce_core::desk::Importance;
 use workforce_desk::needs_you::{loudness_of, nudge_step, planned, SourceSetting};
 use workforce_desk::open_item::OpenItem;
@@ -26,17 +26,20 @@ const NUDGES_AT_ONCE: i64 = 20;
 pub(super) type Cadences = HashMap<String, Option<Cadence>>;
 
 impl CrewHub {
-    /// The cadence `boss`'s updates follow with the person now: their own
-    /// settings over its config's, for one that runs as a conversation.
-    pub(super) async fn person_cadence(&self, boss: &str) -> Option<Cadence> {
-        let (_, o) = self.overseer_named(boss)?;
+    /// The cadence the updates of `boss`, overseeing as `o`, follow with
+    /// the person now: their own settings over its config's, for one that
+    /// runs as a conversation.
+    pub(super) async fn person_cadence(&self, boss: &str, o: &Oversight) -> Cadence {
         let base = o.updates.cadence;
+        if o.runtime != Runtime::Conversation {
+            return base;
+        }
         let (Some(bosses), Ok(Some((_, c)))) =
             (self.state.boss.as_ref(), self.conversing_boss(boss).await)
         else {
-            return Some(base);
+            return base;
         };
-        Some(crate::boss::updates::of(bosses.store.as_ref(), &c, base).await)
+        crate::boss::updates::of(bosses.store.as_ref(), &c, base).await
     }
 
     /// [`Self::person_cadence`], read once into `seen` a look.
@@ -44,7 +47,10 @@ impl CrewHub {
         if let Some(c) = seen.get(boss) {
             return *c;
         }
-        let c = self.person_cadence(boss).await;
+        let c = match self.overseer_named(boss) {
+            Some((_, o)) => Some(self.person_cadence(boss, &o).await),
+            None => None,
+        };
         seen.insert(boss.to_string(), c);
         c
     }

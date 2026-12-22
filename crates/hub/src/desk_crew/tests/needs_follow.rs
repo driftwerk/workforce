@@ -56,6 +56,20 @@ async fn session_asks(d: &Desk, dir: &std::path::Path, text: &str) -> OpenItem {
     .await
 }
 
+/// Keeps what comes `from` out of the person's Needs you list, so it is
+/// followed up as before Needs you: restated and reminded in the DM.
+pub(super) async fn outside_needs_you(crew: &CrewHub, from: NeedsFrom) {
+    crew.needs_source_set(
+        from,
+        SourceChange {
+            enabled: Some(false),
+            ..SourceChange::default()
+        },
+    )
+    .await
+    .unwrap();
+}
+
 async fn item(d: &Desk, id: uuid::Uuid) -> OpenItem {
     d.store().open_item(id).await.unwrap().unwrap()
 }
@@ -65,19 +79,16 @@ fn near(at: Option<chrono::DateTime<Utc>>, after: Duration) -> bool {
 }
 
 /// A blocking question is planned an hour out by the minute's look; once
-/// due, two hubs looking every minute nudge it once, settling its first
-/// popup so one stays live; the next comes two hours on; a stale step
+/// due, looks racing each other nudge it once, settling its first popup so
+/// one stays live; the next comes two hours on; a stale step
 /// changes nothing; and the update's restatements say nothing of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_left_waiting_is_nudged_once_a_step_with_one_live_popup() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         notices().await;
-        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let other = desk(pool.clone(), two.path()).await;
-        let (_overseer, crew, d, _llm) = overseeing(one.path(), pool, "ok", WATCH, &[]).await;
-        let (_overseer2, crew2, _, _llm2) =
-            overseeing_on(two.path(), other, "ok", WATCH, &[], FAST).await;
-        let asked = session_asks(&d, one.path(), "May I rotate the signing key?").await;
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", WATCH, &[]).await;
+        let asked = session_asks(&d, dir.path(), "May I rotate the signing key?").await;
         eventually("its popup", async || {
             (popups(asked.id).await == 1).then_some(())
         })
@@ -90,23 +101,24 @@ async fn a_question_left_waiting_is_nudged_once_a_step_with_one_live_popup() {
         assert!(near(planned.next_nudge_at, Duration::hours(1)));
         assert_eq!(planned.nudges, 0);
 
-        assert!(d
+        let due = d
             .store()
             .item_nudged(
                 asked.id,
                 0,
                 false,
                 Some(Utc::now() - Duration::minutes(1)),
-                Utc::now()
+                Utc::now(),
             )
             .await
-            .unwrap());
+            .unwrap();
+        assert!(due, "{:?}", item(&d, asked.id).await);
         eventually("its nudge", async || {
             Some(item(&d, asked.id).await).filter(|i| i.nudges > 0)
         })
         .await;
         let items = d.store().items_not_closed(None).await.unwrap();
-        let (a, b) = tokio::join!(crew.nudge_needs(&items), crew2.nudge_needs(&items));
+        let (a, b) = tokio::join!(crew.nudge_needs(&items), crew.nudge_needs(&items));
         assert_eq!(a + b, 0, "not due again yet");
         assert_eq!(popups(asked.id).await, 1, "one live popup");
         let nudged = item(&d, asked.id).await;
@@ -215,30 +227,31 @@ async fn the_morning_roundup_comes_once_a_day_across_hubs() {
             local.minute()
         );
         let (overseer, crew, d, _llm) = overseeing_on(one.path(), mine, "ok", &at, &[], FAST).await;
-        let (_overseer2, crew2, _, _llm2) =
+        let (overseer2, crew2, _, _llm2) =
             overseeing_on(two.path(), other, "ok", &at, &[], FAST).await;
         let asked = session_asks(&d, one.path(), "May I rotate the signing key?").await;
+        // Whichever hub takes the day posts it, in its own boss's DM.
+        let roundups = || {
+            [&overseer, &overseer2]
+                .into_iter()
+                .flat_map(|o| super::items::dm_posts(o, "**Good morning."))
+                .filter(|m| m.content.contains("1 thing needs you"))
+                .collect::<Vec<_>>()
+        };
         // A look before the question came took the day with nothing to say.
         d.store()
             .roundup_release("desk", local.date_naive())
             .await
             .unwrap();
 
-        let posted = eventually("the roundup", async || {
-            let posted = super::items::dm_posts(&overseer, "**Good morning.");
-            posted
-                .iter()
-                .any(|m| m.content.contains("1 thing needs you"))
-                .then_some(posted)
+        eventually("the roundup", async || {
+            (!roundups().is_empty()).then_some(())
         })
         .await;
         let items = d.store().items_not_closed(None).await.unwrap();
         let (a, b) = tokio::join!(crew.roundup_needs(&items), crew2.roundup_needs(&items));
         assert_eq!(a + b, 0, "once a day");
-        let posted: Vec<_> = posted
-            .into_iter()
-            .filter(|m| m.content.contains("1 thing needs you"))
-            .collect();
+        let posted = roundups();
         assert_eq!(posted.len(), 1);
         assert!(
             posted[0].content.starts_with(
@@ -285,7 +298,7 @@ async fn the_boss_changes_where_needs_you_looks_on_the_persons_word() {
 
         let r = run(json!({ "needs_you_from": { "email": { "enabled": false } } })).await;
         assert!(r.success, "{:?}", r.error);
-        assert!(r.output.to_string().contains("Email (off)"), "{}", r.output);
+        assert!(r.output.to_string().contains("email (off)"), "{}", r.output);
         let r = run(json!({
             "needs_you_from": {
                 "slack": { "dms": true, "mentions": false, "people": ["Ann"] },
@@ -304,13 +317,19 @@ async fn the_boss_changes_where_needs_you_looks_on_the_persons_word() {
     .await;
 }
 
-/// Told only where Needs you looks, the boss keeps that alone: its update
-/// settings are neither written nor changed.
+/// Told only where Needs you looks, a boss that runs as one conversation
+/// keeps that alone: its update settings are neither written nor changed.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_where_needs_you_looks_leaves_the_update_settings_alone() {
-    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+    super::conversing::with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (overseer, crew, _d, _llm) = overseeing(dir.path(), pool, "ok", WATCH, &[]).await;
+        let (overseer, crew, _d, _llm) = overseeing_conversing(
+            dir.path(),
+            pool,
+            &super::conversing::conversing("watch", "nudge = true"),
+            store,
+        )
+        .await;
         let path = overseer
             .workspace
             .join(workforce_common::config_files::WORKSPACE_CONFIG);

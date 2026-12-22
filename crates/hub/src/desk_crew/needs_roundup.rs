@@ -50,13 +50,10 @@ impl CrewHub {
         let now = Utc::now();
         let tz = self.desk.timezone();
         let mut due = Vec::new();
-        for (service, _) in self.overseers() {
+        for (service, o) in self.overseers() {
             let boss = service.agent_id.as_str().to_string();
-            let slot = self
-                .person_cadence(&boss)
-                .await
-                .and_then(|c| roundup_due(c.needs_you_roundup, &tz, now));
-            if let Some((day, _)) = slot {
+            let c = self.person_cadence(&boss, &o).await;
+            if let Some((day, _)) = roundup_due(c.needs_you_roundup, &tz, now) {
                 due.push((boss, day));
             }
         }
