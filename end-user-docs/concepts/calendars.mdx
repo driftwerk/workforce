@@ -1,0 +1,70 @@
+---
+title: Calendars
+description: Every calendar a person keeps, from Desk, Google accounts and calendar links, seen together in Desk, with free time found across them and events made by agents.
+---
+
+# Calendars
+
+Each person has their **calendars** on every hub they use. Desk shows them
+together beside Boards and the Library, in day, week, month and agenda views.
+
+A calendar comes from one of these places:
+
+- **Desk**: a calendar kept on the hub. Its events can repeat, and agents and
+  Desk change them straight away.
+- **A Google account**: any calendar of any Google account the person
+  connected. Desk reads it from Google whenever it's shown, so it's always
+  current. Connect several accounts to see them side by side.
+- **A calendar link** (`webcal://` or `https://`, an `.ics` file): read only.
+  The hub checks it every 15 minutes, hour or day, and keeps what it gave in
+  Postgres. Only one replica checks a link at a time. A link that fails keeps
+  showing what it last gave, says why, and waits longer before each new try,
+  up to a day.
+
+Calendars on the Mac and iCloud come in later releases of this feature.
+
+Each calendar has a name, one of eight colours, and can be hidden without
+being removed. A **view** is a named set of calendars shown together, such as
+Work or Family.
+
+## Free time
+
+Free time is found across every shown calendar, or a view: the gaps between
+busy events within working hours (09:00 to 17:00 unless asked otherwise),
+on weekdays unless weekends are asked for, long enough for what's wanted.
+Events marked free, and invitations the person declined, don't count.
+Agents can add teammates by email: their Google free/busy counts too, and a
+slot is given only when everyone is free.
+
+## Repeating events
+
+A repeating Desk event can be changed or removed for one occurrence, that
+occurrence and those after it, or every occurrence. Times keep to the event's
+time zone, so a weekly 09:00 meeting stays at 09:00 across a clock change.
+
+## Asking first
+
+Changes to a Desk calendar happen at once. A change an agent makes to a
+Google calendar, which other people may see, waits for the person's go-ahead
+on an approval card first. So does removing a calendar from Desk.
+
+## Privacy
+
+A person's calendars are theirs alone. Nobody else on the hub sees them, and
+a Library feed that reads them can't be shared.
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `calendar.list` | Lists the person's calendars and views; with `google: true`, the Google calendars they could add. |
+| `calendar.events` | Reads what the calendars show between two times. |
+| `calendar.free_time` | Finds free time, with teammates' Google free/busy. |
+| `calendar.connect` | Adds a Desk calendar, a Google calendar or a calendar link. |
+| `calendar.change` | Renames, recolours, shows, hides or removes a calendar. |
+| `calendar.save_view` | Keeps, changes or removes a view. |
+| `calendar.create_event` | Puts an event on a calendar, inviting people on Google. |
+| `calendar.update_event` | Changes an event, or some occurrences of a repeating one. |
+| `calendar.delete_event` | Removes an event, or some occurrences of a repeating one. |
+
+Every call belongs to the person whose conversation it's in.

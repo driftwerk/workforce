@@ -3489,6 +3489,7 @@ async fn spawn_and_wire_agent(
     workforce_hub::desk_themes::register(&service);
     workforce_hub::desk_voice::register(&service);
     workforce_hub::library::tools::register(&service);
+    workforce_hub::calendars::tools::register(&service);
     workforce_hub::agent_registry::AgentRegistry::wire_coding_session_tools_for(
         &service,
         Arc::clone(&ctx.project_store),
@@ -5283,6 +5284,13 @@ rules:
                     background_cancel.clone(),
                 );
             }
+            if let Some(calendars) = workforce_hub::calendars::install(&wf_config).await {
+                workforce_hub::calendars::refresh::start(
+                    calendars,
+                    Arc::clone(&registry),
+                    background_cancel.clone(),
+                );
+            }
             let boss = workforce_hub::boss::store::open(&wf_config)
                 .await
                 .inspect_err(|e| {
@@ -5845,6 +5853,7 @@ rules:
                     workforce_hub::desk_themes::register(&agent_svc);
                     workforce_hub::desk_voice::register(&agent_svc);
                     workforce_hub::library::tools::register(&agent_svc);
+                    workforce_hub::calendars::tools::register(&agent_svc);
                 }
 
                 // Build the hub-wide knowledge maintenance runner first so

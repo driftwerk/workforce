@@ -1,0 +1,908 @@
+//! What the tools and Desk's routes both do with a person's calendars:
+//! list, add, change and remove them, keep views, read them together, find
+//! free time, and change the events of Desk calendars. Whatever changes
+//! tells the person's Desks.
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use super::combined::{self, Combined};
+use super::free::{self, Slot, Wanted};
+use super::recur::{self, Occurrence};
+use super::sources::{self, Tools};
+use super::when::{When, Window};
+use super::{
+    changed, refresh, Calendar, CalendarStore, Change, Kept, NewCalendar, Refused, SavedView,
+    Source, Write, COLOURS, MAX_NAME,
+};
+
+pub const MAX_TITLE: usize = 200;
+pub const MAX_NOTES: usize = 5000;
+pub const MAX_LOCATION: usize = 300;
+
+/// Where calendars are kept and read: this hub's, or a test's.
+#[derive(Clone)]
+pub struct Parts {
+    pub store: Arc<dyn CalendarStore>,
+    pub tools: Arc<dyn Tools>,
+}
+
+impl Parts {
+    pub fn of_hub() -> Option<Self> {
+        Some(Self {
+            store: super::installed()?,
+            tools: sources::tools()?,
+        })
+    }
+}
+
+/// Why something can't be done, in words, and what kind of refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    Missing(String),
+    Invalid(String),
+    Changed(String),
+    Broken(String),
+}
+
+impl Refusal {
+    pub fn said(self) -> String {
+        match self {
+            Self::Missing(s) | Self::Invalid(s) | Self::Changed(s) | Self::Broken(s) => s,
+        }
+    }
+}
+
+impl From<Refused> for Refusal {
+    fn from(refused: Refused) -> Self {
+        let said = refused.said();
+        match refused {
+            Refused::Missing => Self::Missing(said),
+            Refused::Changed => Self::Changed(said),
+            Refused::Already(_) | Refused::NameTaken(_) => Self::Invalid(said),
+        }
+    }
+}
+
+fn broken(e: &eyre::Report) -> Refusal {
+    Refusal::Broken(sources::unread(e))
+}
+
+type Done<T> = Result<T, Refusal>;
+
+fn named(name: &str) -> Done<String> {
+    let name = name.trim();
+    match name.chars().count() {
+        0 => Err(Refusal::Invalid("Give it a name.".into())),
+        n if n > MAX_NAME => Err(Refusal::Invalid(format!(
+            "Keep the name to {MAX_NAME} characters."
+        ))),
+        _ => Ok(name.to_string()),
+    }
+}
+
+fn coloured(colour: i16) -> Done<i16> {
+    COLOURS
+        .contains(&colour)
+        .then_some(colour)
+        .ok_or_else(|| Refusal::Invalid("Pick a colour from 1 to 8.".into()))
+}
+
+/// How tools name a calendar: its kind and id, so a call can be judged by
+/// its arguments alone.
+pub fn reference(calendar: &Calendar) -> String {
+    format!("{}:{}", calendar.source.kind(), calendar.id)
+}
+
+/// A calendar as Desk and agents see it.
+pub fn shown(calendar: &Calendar, problem: Option<&str>) -> Value {
+    let mut v = json!({
+        "id": calendar.id,
+        "name": calendar.name,
+        "colour": calendar.colour,
+        "shown": calendar.shown,
+        "writable": calendar.writable,
+        "position": calendar.position,
+        "source": calendar.source,
+        "where": calendar.source.place(),
+        "group": calendar.source.group(),
+        "ref": reference(calendar),
+    });
+    if let Some(problem) = problem {
+        v["problem"] = json!(problem);
+    }
+    v
+}
+
+/// The person's calendars, their views, and the sources this hub offers.
+pub async fn listing(store: &dyn CalendarStore, owner: &str) -> Done<Value> {
+    let calendars = store.calendars(owner).await.map_err(|e| broken(&e))?;
+    let links: Vec<Uuid> = calendars
+        .iter()
+        .filter(|c| matches!(c.source, Source::Ics { .. }))
+        .map(|c| c.id)
+        .collect();
+    let snapshots = store.snapshots(&links).await.map_err(|e| broken(&e))?;
+    let problem = |c: &Calendar| {
+        snapshots
+            .iter()
+            .find(|s| s.calendar == c.id)
+            .and_then(|s| s.error.clone())
+    };
+    let views = store.views(owner).await.map_err(|e| broken(&e))?;
+    Ok(json!({
+        "calendars": calendars.iter().map(|c| shown(c, problem(c).as_deref())).collect::<Vec<_>>(),
+        "views": views,
+        "sources": { "mac": false, "caldav": false },
+    }))
+}
+
+/// A calendar to add.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Adding {
+    Desk {
+        name: String,
+        #[serde(default = "first_colour")]
+        colour: i16,
+    },
+    Google {
+        account: String,
+        calendar: String,
+        name: Option<String>,
+        colour: Option<i16>,
+    },
+    Ics {
+        url: String,
+        name: String,
+        #[serde(default = "default_every")]
+        every_secs: i32,
+    },
+}
+
+const fn first_colour() -> i16 {
+    1
+}
+
+const fn default_every() -> i32 {
+    refresh::DEFAULT_EVERY_SECS
+}
+
+/// One Google account the person connected, and its calendars.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Account {
+    pub account: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    pub calendars: Vec<GoogleCalendar>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GoogleCalendar {
+    pub id: String,
+    pub name: String,
+    pub colour: i16,
+    pub writable: bool,
+    pub primary: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added: Option<Uuid>,
+}
+
+/// The colour slot nearest Google's `#rrggbb`: by hue, six slots round
+/// the wheel and the two greys.
+pub fn nearest_colour(hex: &str) -> i16 {
+    let rgb = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0);
+    let [r, g, b] =
+        [(rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff].map(|c| f64::from(c) / 255.0);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    if max - min < 0.12 {
+        return 8;
+    }
+    let hue = match max {
+        m if (m - r).abs() < f64::EPSILON => 60.0 * (((g - b) / (max - min)).rem_euclid(6.0)),
+        m if (m - g).abs() < f64::EPSILON => 60.0 * ((b - r) / (max - min) + 2.0),
+        _ => 60.0 * ((r - g) / (max - min) + 4.0),
+    };
+    const SLOTS: [(f64, i16); 7] = [
+        (0.0, 2),
+        (40.0, 4),
+        (120.0, 3),
+        (180.0, 6),
+        (220.0, 1),
+        (275.0, 7),
+        (330.0, 5),
+    ];
+    SLOTS
+        .iter()
+        .min_by(|a, b| {
+            let d = |h: f64| (hue - h).abs().min(360.0 - (hue - h).abs());
+            d(a.0).total_cmp(&d(b.0))
+        })
+        .map_or(1, |(_, slot)| *slot)
+}
+
+fn google_calendars(answer: &Value, added: &[Calendar], account: &str) -> Vec<GoogleCalendar> {
+    answer
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let id = item.get("id")?.as_str()?.to_string();
+            let role = item
+                .get("accessRole")
+                .and_then(Value::as_str)
+                .unwrap_or("reader");
+            Some(GoogleCalendar {
+                name: item
+                    .get("summaryOverride")
+                    .or_else(|| item.get("summary"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&id)
+                    .to_string(),
+                colour: item
+                    .get("backgroundColor")
+                    .and_then(Value::as_str)
+                    .map_or(1, nearest_colour),
+                writable: matches!(role, "owner" | "writer"),
+                primary: item.get("primary") == Some(&Value::Bool(true)),
+                added: added
+                    .iter()
+                    .find(|c| {
+                        c.source
+                            == Source::Google {
+                                account: account.to_string(),
+                                calendar: id.clone(),
+                            }
+                    })
+                    .map(|c| c.id),
+                id,
+            })
+        })
+        .collect()
+}
+
+/// The Google accounts the person connected for `agent`, each with its
+/// calendars.
+pub async fn google_accounts(parts: &Parts, owner: &str, agent: &str) -> Done<Vec<Account>> {
+    let added = parts.store.calendars(owner).await.map_err(|e| broken(&e))?;
+    let listed = parts
+        .tools
+        .read(agent, owner, "google.workspaces", json!({}))
+        .await
+        .map_err(|e| Refusal::Invalid(format!("Your Google accounts couldn't be listed: {e}")))?;
+    let accounts: Vec<String> = listed
+        .get("workspaces")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.as_str().map(str::to_string))
+        .collect();
+    let added = &added;
+    Ok(
+        futures::future::join_all(accounts.into_iter().map(|account| async move {
+            match parts
+                .tools
+                .read(
+                    agent,
+                    owner,
+                    "google.calendar.calendars",
+                    json!({ "workspace": account }),
+                )
+                .await
+            {
+                Ok(answer) => Account {
+                    calendars: google_calendars(&answer, added, &account),
+                    account,
+                    problem: None,
+                },
+                Err(e) => Account {
+                    account,
+                    problem: Some(format!("Google said: {e}")),
+                    calendars: Vec::new(),
+                },
+            }
+        }))
+        .await,
+    )
+}
+
+/// Adds a calendar for `owner`, read with `agent`.
+pub async fn add(parts: &Parts, owner: &str, agent: &str, adding: Adding) -> Done<Calendar> {
+    let new = match adding {
+        Adding::Desk { name, colour } => NewCalendar {
+            owner: owner.into(),
+            source: Source::Desk,
+            name: named(&name)?,
+            colour: coloured(colour)?,
+            writable: true,
+            agent: agent.into(),
+        },
+        Adding::Ics {
+            url,
+            name,
+            every_secs,
+        } => {
+            let link = super::ics::link(&url).map_err(Refusal::Invalid)?;
+            if !refresh::EVERY.contains(&every_secs) {
+                return Err(Refusal::Invalid(
+                    "Check a link every 15 minutes, every hour or every day.".into(),
+                ));
+            }
+            NewCalendar {
+                owner: owner.into(),
+                source: Source::Ics {
+                    url: link.to_string(),
+                    every_secs,
+                },
+                name: named(&name)?,
+                colour: 4,
+                writable: false,
+                agent: agent.into(),
+            }
+        }
+        Adding::Google {
+            account,
+            calendar,
+            name,
+            colour,
+        } => {
+            let answer = parts
+                .tools
+                .read(
+                    agent,
+                    owner,
+                    "google.calendar.calendars",
+                    json!({ "workspace": account }),
+                )
+                .await
+                .map_err(|e| Refusal::Invalid(format!("Google said: {e}")))?;
+            let found = google_calendars(&answer, &[], &account)
+                .into_iter()
+                .find(|c| c.id == calendar || c.name.eq_ignore_ascii_case(&calendar))
+                .ok_or_else(|| {
+                    Refusal::Missing(format!(
+                        "Your {account} Google account has no calendar called \"{calendar}\"."
+                    ))
+                })?;
+            NewCalendar {
+                owner: owner.into(),
+                source: Source::Google {
+                    account,
+                    calendar: found.id,
+                },
+                name: named(name.as_deref().unwrap_or(&found.name))?,
+                colour: coloured(colour.unwrap_or(found.colour))?,
+                writable: found.writable,
+                agent: agent.into(),
+            }
+        }
+    };
+    let added = parts
+        .store
+        .add(&new, Utc::now())
+        .await
+        .map_err(|e| broken(&e))??;
+    changed(owner).await;
+    Ok(added)
+}
+
+pub async fn change(
+    store: &dyn CalendarStore,
+    owner: &str,
+    id: Uuid,
+    change: Change,
+) -> Done<Calendar> {
+    let change = Change {
+        name: change.name.as_deref().map(named).transpose()?,
+        colour: change.colour.map(coloured).transpose()?,
+        shown: change.shown,
+    };
+    let calendar = store
+        .change(owner, id, &change, Utc::now())
+        .await
+        .map_err(|e| broken(&e))?
+        .ok_or_else(|| Refusal::from(Refused::Missing))?;
+    changed(owner).await;
+    Ok(calendar)
+}
+
+pub async fn remove(store: &dyn CalendarStore, owner: &str, id: Uuid) -> Done<()> {
+    match store.remove(owner, id).await.map_err(|e| broken(&e))? {
+        true => {
+            changed(owner).await;
+            Ok(())
+        }
+        false => Err(Refused::Missing.into()),
+    }
+}
+
+pub async fn save_view(
+    store: &dyn CalendarStore,
+    owner: &str,
+    id: Option<Uuid>,
+    name: &str,
+    calendars: &[Uuid],
+) -> Done<SavedView> {
+    let view = store
+        .save_view(owner, id, &named(name)?, calendars, Utc::now())
+        .await
+        .map_err(|e| broken(&e))??;
+    changed(owner).await;
+    Ok(view)
+}
+
+pub async fn remove_view(store: &dyn CalendarStore, owner: &str, id: Uuid) -> Done<()> {
+    match store.remove_view(owner, id).await.map_err(|e| broken(&e))? {
+        true => {
+            changed(owner).await;
+            Ok(())
+        }
+        false => Err(Refused::Missing.into()),
+    }
+}
+
+/// The calendars a read covers: those `ids` names, else those of the view
+/// `view`, else every one; of them, only those shown unless named.
+pub async fn chosen(
+    store: &dyn CalendarStore,
+    owner: &str,
+    view: Option<Uuid>,
+    ids: Option<&[Uuid]>,
+) -> Done<Vec<Calendar>> {
+    let all = store.calendars(owner).await.map_err(|e| broken(&e))?;
+    match (ids, view) {
+        (Some(ids), _) => Ok(all.into_iter().filter(|c| ids.contains(&c.id)).collect()),
+        (None, Some(view)) => {
+            let view = store
+                .views(owner)
+                .await
+                .map_err(|e| broken(&e))?
+                .into_iter()
+                .find(|v| v.id == view)
+                .ok_or_else(|| Refusal::Missing("There's no such view of yours.".into()))?;
+            Ok(all
+                .into_iter()
+                .filter(|c| c.shown && view.calendars.contains(&c.id))
+                .collect())
+        }
+        (None, None) => Ok(all.into_iter().filter(|c| c.shown).collect()),
+    }
+}
+
+pub async fn events(parts: &Parts, window: &Window, calendars: &[Calendar]) -> Combined {
+    combined::read(
+        parts.store.as_ref(),
+        parts.tools.as_ref(),
+        calendars,
+        window,
+    )
+    .await
+}
+
+/// Teammates whose busy times free time keeps clear of, read through
+/// Google's free/busy on `account` (the default when none).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Teammates {
+    pub people: Vec<String>,
+    pub account: Option<String>,
+}
+
+/// Free slots in `window` across `calendars` and `teammates`, whose busy
+/// times are read with `agent`; and what the calendars showed.
+pub async fn free(
+    parts: &Parts,
+    owner: &str,
+    agent: &str,
+    window: &Window,
+    wanted: Wanted,
+    calendars: &[Calendar],
+    teammates: &Teammates,
+) -> Done<(Vec<Slot>, Combined)> {
+    let wanted = wanted.checked().map_err(Refusal::Invalid)?;
+    let read = events(parts, window, calendars).await;
+    let mut busy = combined::busy(&read, window);
+    if !teammates.people.is_empty() {
+        let mut args = json!({
+            "time_min": window.from.to_rfc3339(),
+            "time_max": window.to.to_rfc3339(),
+            "calendar_ids": teammates.people,
+        });
+        if let Some(account) = &teammates.account {
+            args["workspace"] = json!(account);
+        }
+        let answer = parts
+            .tools
+            .read(agent, owner, "google.calendar.freebusy", args)
+            .await
+            .map_err(|e| Refusal::Invalid(format!("Google couldn't say when they're busy: {e}")))?;
+        busy.extend(teammates_busy(&answer));
+    }
+    Ok((free::find(busy, window, wanted), read))
+}
+
+fn teammates_busy(answer: &Value) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let at = |v: &Value, k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&Utc))
+    };
+    answer
+        .get("calendars")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|cals| cals.values())
+        .flat_map(|c| {
+            c.get("busy")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter_map(|b| Some((at(&b, "start")?, at(&b, "end")?)))
+        .collect()
+}
+
+/// What an event is given, each left out to keep it as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Fields {
+    pub title: Option<String>,
+    pub when: Option<When>,
+    pub notes: Option<String>,
+    pub location: Option<String>,
+    pub busy: Option<bool>,
+    /// A repeat rule; an empty one stops it repeating.
+    pub rrule: Option<String>,
+}
+
+/// Which occurrences of a series a change is for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    This,
+    Following,
+    #[default]
+    All,
+}
+
+fn bounded(text: &str, max: usize, what: &str) -> Done<String> {
+    let text = text.trim();
+    (text.chars().count() <= max)
+        .then(|| text.to_string())
+        .ok_or_else(|| Refusal::Invalid(format!("Keep the {what} to {max} characters.")))
+}
+
+/// `kept` with `fields` given it; a rule is checked against its time.
+fn given(kept: Kept, fields: &Fields) -> Done<Kept> {
+    let when = fields
+        .when
+        .unwrap_or(kept.when)
+        .checked()
+        .map_err(Refusal::Invalid)?;
+    let title = match &fields.title {
+        Some(t) => bounded(t, MAX_TITLE, "title").and_then(|t| {
+            (!t.is_empty())
+                .then_some(t)
+                .ok_or_else(|| Refusal::Invalid("Give the event a title.".into()))
+        })?,
+        None => kept.title.clone(),
+    };
+    let rrule = match &fields.rrule {
+        Some(r) if r.trim().is_empty() => None,
+        Some(r) => Some(recur::checked_line(when, r).map_err(Refusal::Invalid)?),
+        None => kept.rrule.clone(),
+    };
+    Ok(Kept {
+        title,
+        when,
+        notes: fields
+            .notes
+            .as_deref()
+            .map(|n| bounded(n, MAX_NOTES, "notes"))
+            .transpose()?
+            .unwrap_or(kept.notes),
+        location: fields
+            .location
+            .as_deref()
+            .map(|l| bounded(l, MAX_LOCATION, "place"))
+            .transpose()?
+            .unwrap_or(kept.location),
+        busy: fields.busy.unwrap_or(kept.busy),
+        rrule,
+        ..kept
+    })
+}
+
+/// The occurrence `key` (or the first) of a kept series, as a view shows it.
+fn occurrence_of(
+    calendar: Uuid,
+    series: Vec<Kept>,
+    key: Option<DateTime<Utc>>,
+) -> Done<Occurrence> {
+    let event = sources::desk_events(series)
+        .into_iter()
+        .next()
+        .ok_or_else(|| Refusal::from(Refused::Missing))?;
+    let repeats = event.rule.is_some();
+    let key = key.or(repeats.then(|| event.when.key()));
+    let shown = match key {
+        Some(k) => event
+            .changed
+            .iter()
+            .find(|c| c.key == k)
+            .and_then(|c| c.event.as_deref().cloned())
+            .unwrap_or_else(|| recur::Event {
+                when: event.when.moved_to(k),
+                ..event.clone()
+            }),
+        None => event,
+    };
+    Ok(Occurrence::of(
+        calendar,
+        &shown,
+        key.filter(|_| repeats),
+        None,
+        true,
+    ))
+}
+
+pub async fn create_event(
+    store: &dyn CalendarStore,
+    owner: &str,
+    calendar: Uuid,
+    fields: &Fields,
+) -> Done<Occurrence> {
+    let when = fields
+        .when
+        .ok_or_else(|| Refusal::Invalid("Say when the event is.".into()))?;
+    let blank = Kept {
+        id: Uuid::new_v4(),
+        calendar,
+        series: None,
+        occurrence: None,
+        title: String::new(),
+        notes: String::new(),
+        location: String::new(),
+        when,
+        busy: true,
+        rrule: None,
+        skipped: Vec::new(),
+        revision: 1,
+    };
+    let fields = Fields {
+        title: Some(fields.title.clone().unwrap_or_default()),
+        ..fields.clone()
+    };
+    let new = given(blank, &fields)?;
+    let kept = store
+        .apply(owner, calendar, &[Write::Insert(new)], Utc::now())
+        .await
+        .map_err(|e| broken(&e))??;
+    changed(owner).await;
+    occurrence_of(calendar, kept, None)
+}
+
+/// The writes that make `fields` true of `scope` of the series `series`
+/// (its first is the series itself), at occurrence `key`.
+fn edits(
+    series: &[Kept],
+    fields: &Fields,
+    scope: Scope,
+    key: Option<DateTime<Utc>>,
+) -> Done<Vec<Write>> {
+    let master = series
+        .iter()
+        .find(|k| k.series.is_none())
+        .cloned()
+        .ok_or_else(|| Refusal::from(Refused::Missing))?;
+    let first = master.when.key();
+    let scope = match (master.rrule.is_some(), key) {
+        (false, _) | (true, None) => Scope::All,
+        (true, Some(k)) if k == first && scope == Scope::Following => Scope::All,
+        (true, Some(_)) => scope,
+    };
+    let key = key.unwrap_or(first);
+    let occurrence_when = series
+        .iter()
+        .find(|k| k.occurrence == Some(key))
+        .map_or_else(|| master.when.moved_to(key), |k| k.when);
+    Ok(match scope {
+        Scope::All => {
+            let when = fields
+                .when
+                .map(|w| w.moved_to(first + (w.key() - occurrence_when.key())));
+            let updated = given(
+                master.clone(),
+                &Fields {
+                    when,
+                    ..fields.clone()
+                },
+            )?;
+            let retimed = updated.when != master.when || updated.rrule != master.rrule;
+            series
+                .iter()
+                .filter(|k| retimed && k.series.is_some())
+                .map(|k| Write::Delete(k.id))
+                .chain(std::iter::once(Write::Update(Kept {
+                    skipped: if retimed {
+                        Vec::new()
+                    } else {
+                        updated.skipped.clone()
+                    },
+                    ..updated
+                })))
+                .collect()
+        }
+        Scope::This => {
+            let own = Fields {
+                rrule: None,
+                ..fields.clone()
+            };
+            let change = match series.iter().find(|k| k.occurrence == Some(key)) {
+                Some(was) => Write::Update(given(was.clone(), &own)?),
+                None => Write::Insert(given(
+                    Kept {
+                        id: Uuid::new_v4(),
+                        series: Some(master.id),
+                        occurrence: Some(key),
+                        when: occurrence_when,
+                        rrule: None,
+                        skipped: Vec::new(),
+                        ..master.clone()
+                    },
+                    &own,
+                )?),
+            };
+            vec![Write::Update(master), change]
+        }
+        Scope::Following => {
+            let rule = master.rrule.clone().unwrap_or_default();
+            let (ended, rest) = recur::split(master.when, &rule, key).map_err(Refusal::Invalid)?;
+            let later: Vec<Write> = series
+                .iter()
+                .filter(|k| k.occurrence.is_some_and(|o| o >= key))
+                .map(|k| Write::Delete(k.id))
+                .collect();
+            let next = rest
+                .map(|rest| {
+                    given(
+                        Kept {
+                            id: Uuid::new_v4(),
+                            when: occurrence_when,
+                            rrule: Some(rest),
+                            skipped: master
+                                .skipped
+                                .iter()
+                                .copied()
+                                .filter(|s| *s > key)
+                                .collect(),
+                            ..master.clone()
+                        },
+                        fields,
+                    )
+                })
+                .transpose()?;
+            later
+                .into_iter()
+                .chain(std::iter::once(Write::Update(Kept {
+                    rrule: Some(ended),
+                    ..master
+                })))
+                .chain(next.map(Write::Insert))
+                .collect()
+        }
+    })
+}
+
+/// The series `id` of the owner's Desk calendar `calendar`, checked to be
+/// at `revision`.
+async fn series_at(
+    store: &dyn CalendarStore,
+    owner: &str,
+    calendar: Uuid,
+    id: Uuid,
+    revision: Option<i32>,
+) -> Done<Vec<Kept>> {
+    let mine = store
+        .calendars(owner)
+        .await
+        .map_err(|e| broken(&e))?
+        .into_iter()
+        .any(|c| c.id == calendar && c.source == Source::Desk);
+    let series = match mine {
+        true => store.series(calendar, id).await.map_err(|e| broken(&e))?,
+        false => Vec::new(),
+    };
+    match series.iter().find(|k| k.id == id && k.series.is_none()) {
+        None => Err(Refused::Missing.into()),
+        Some(m) if revision.is_some_and(|r| r != m.revision) => Err(Refused::Changed.into()),
+        Some(_) => Ok(series),
+    }
+}
+
+/// A change to an event: what it's given, for which of its occurrences,
+/// made only while it is still at `revision` when one is given.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Edit {
+    #[serde(flatten)]
+    pub fields: Fields,
+    #[serde(default)]
+    pub scope: Scope,
+    pub occurrence: Option<DateTime<Utc>>,
+    pub revision: Option<i32>,
+}
+
+pub async fn edit_event(
+    store: &dyn CalendarStore,
+    owner: &str,
+    calendar: Uuid,
+    id: Uuid,
+    edit: &Edit,
+) -> Done<Occurrence> {
+    let (scope, key) = (edit.scope, edit.occurrence);
+    let series = series_at(store, owner, calendar, id, edit.revision).await?;
+    let writes = edits(&series, &edit.fields, scope, key)?;
+    let kept = store
+        .apply(owner, calendar, &writes, Utc::now())
+        .await
+        .map_err(|e| broken(&e))??;
+    changed(owner).await;
+    let shown_id = kept
+        .iter()
+        .find(|k| k.series.is_none() && k.id != id)
+        .map_or(id, |k| k.id);
+    let series = store
+        .series(calendar, shown_id)
+        .await
+        .map_err(|e| broken(&e))?;
+    occurrence_of(
+        calendar,
+        series,
+        match scope {
+            Scope::This => key,
+            Scope::Following | Scope::All => None,
+        },
+    )
+}
+
+pub async fn delete_event(
+    store: &dyn CalendarStore,
+    owner: &str,
+    calendar: Uuid,
+    id: Uuid,
+    scope: Scope,
+    key: Option<DateTime<Utc>>,
+) -> Done<()> {
+    let series = series_at(store, owner, calendar, id, None).await?;
+    let master = series
+        .iter()
+        .find(|k| k.series.is_none())
+        .cloned()
+        .ok_or_else(|| Refusal::from(Refused::Missing))?;
+    let writes = match (master.rrule.as_deref(), key, scope) {
+        (Some(_), Some(k), Scope::This) => vec![Write::Skip { series: id, key: k }],
+        (Some(rule), Some(k), Scope::Following) if k > master.when.key() => {
+            let (ended, _) = recur::split(master.when, rule, k).map_err(Refusal::Invalid)?;
+            series
+                .iter()
+                .filter(|s| s.occurrence.is_some_and(|o| o >= k))
+                .map(|s| Write::Delete(s.id))
+                .chain(std::iter::once(Write::Update(Kept {
+                    rrule: Some(ended),
+                    ..master
+                })))
+                .collect()
+        }
+        _ => vec![Write::Delete(id)],
+    };
+    store
+        .apply(owner, calendar, &writes, Utc::now())
+        .await
+        .map_err(|e| broken(&e))??;
+    changed(owner).await;
+    Ok(())
+}

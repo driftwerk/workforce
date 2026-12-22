@@ -93,9 +93,10 @@ An **occurrence** is what a view shows: an event, or one instance of a recurring
 - An unparseable rule shows the first instance only and the calendar's problem line says which event's rule couldn't be read.
 - Google is asked with `single_events=true`, so Google expands its own and returns instance ids that edit "this one".
 - **Editing recurring Desk events** (agents in phase 1, the UI in phase 4) takes `scope: "this" | "following" | "all"`:
-  - `this` writes an override row (`series`, `occurrence`) or, for a delete, adds the occurrence to `exdates`;
-  - `following` ends the series before the occurrence (`UNTIL`) and starts a new series from it with the change;
-  - `all` changes the series; overrides keep their own changed fields.
+  - `this` writes an override row (`series`, `occurrence`) or, for a delete, adds the occurrence to `skipped`;
+  - `following` ends the series before the occurrence (`UNTIL`) and starts a new series from it with the change, carrying what is left of a `COUNT`; following from the first occurrence is `all`;
+  - `all` changes the series; when its time or rule changes, its overrides and skips go (their keys no longer name occurrences), otherwise they stay.
+- Every change to a series moves the series' `revision`; occurrences carry it, so a stale edit of any occurrence is refused (409) and Desk re-reads.
 
 ### The combined calendar
 
@@ -114,7 +115,7 @@ A source that fails never fails the read: its calendar gets a **problem** in pla
 - busy intervals are the shown calendars' busy occurrences, all-day busy events included as whole days, plus teammates' busy times (from `google.calendar.freebusy`);
 - it merges them, inverts them within each day's working hours (default 09:00–17:00 in `zone`, weekdays) and keeps the gaps at least `minutes` long;
 - it rounds starts up to the next quarter hour;
-- each slot says who is free (`everyone`, or the names left out when `minimum` allows some to be busy).
+- a slot is given only when the person and every teammate asked about are free.
 
 The UI's "Find a free time" draws the same slots on the grid. The chat card (phase 5) draws them as the day strip.
 
@@ -135,6 +136,12 @@ Calendar contents are personal, the same as mail.
 - **The Google tools' own card.** `google.calendar.create`, `update` and `delete` get `ViewSpec`s in `tool_helpers::VIEWS`, so an agent calling them directly also gets a plain-words card.
 - **The person in the UI** (phase 4): moving, resizing or quick-creating on a connected calendar posts to `POST /api/desk/calendars/act`. The hub runs the matching `calendar.*` call as the person through the full tool path in the boss's agent. The person's click is the go-ahead for exactly that call (DW-970); a call that still needs asking (an agent acting on its own, a stale version) lands as a batch and Desk shows that `BatchCard` inside the popover. A successful act keeps its inverse in `calendars.undo` for 10 minutes for the toast's Undo.
 
+### Calendar refs
+
+Tools name a calendar by its `ref`, `<kind>:<id>` (`desk:…`, `google:…`, `ics:…`), as `calendar.list` gives it. `Tool::approval_requirement_for` is sync and reads only the call's input, so the ref's kind decides whether a write waits: a `desk:` ref saves at once, any other ref (or a bare id) waits for the person. The tool then checks the claimed kind against the stored calendar and refuses a mismatch, so a `desk:` ref on a Google calendar can never skip the card.
+
+Google accounts are listed with the existing `google.workspaces` read (no new Google tool), and each account's calendars with `google.calendar.calendars`; `accessRole` owner or writer makes a calendar writable, and its colour maps to the nearest of the eight slots by hue.
+
 ### Agent-first setup
 
 - `calendar.connect` adds a Google calendar of a connected account, an ics link, a new Desk calendar, or (phase 2) a Mac calendar, all without the person typing an id.
@@ -148,42 +155,82 @@ Calendar contents are personal, the same as mail.
 ```sql
 -- V001__calendars.sql (phase 1)
 CREATE TABLE calendars (
-  id uuid PRIMARY KEY, owner text NOT NULL,
-  kind text NOT NULL CHECK (kind IN ('desk','google','ics','mac','caldav')),
-  account text NOT NULL DEFAULT '', remote text NOT NULL DEFAULT '',
-  name text NOT NULL, colour smallint NOT NULL CHECK (colour BETWEEN 1 AND 8),
-  shown boolean NOT NULL DEFAULT true, writable boolean NOT NULL,
-  agent text NOT NULL, every_secs integer, position integer NOT NULL,
-  created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
+    id uuid PRIMARY KEY,
+    owner text NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('desk', 'google', 'ics', 'mac', 'caldav')),
+    account text NOT NULL DEFAULT '',
+    remote text NOT NULL DEFAULT '',
+    name text NOT NULL,
+    colour smallint NOT NULL CHECK (colour BETWEEN 1 AND 8),
+    shown boolean NOT NULL DEFAULT true,
+    writable boolean NOT NULL,
+    agent text NOT NULL,
+    every_secs integer,
+    position integer NOT NULL,
+    created_at timestamptz NOT NULL,
+    updated_at timestamptz NOT NULL
+);
+
 CREATE UNIQUE INDEX calendars_source ON calendars (owner, kind, account, remote) WHERE kind <> 'desk';
 CREATE INDEX calendars_owner ON calendars (owner, position);
 
 CREATE TABLE events (
-  id uuid PRIMARY KEY, calendar uuid NOT NULL REFERENCES calendars ON DELETE CASCADE,
-  series uuid REFERENCES events ON DELETE CASCADE, occurrence timestamptz,
-  title text NOT NULL, notes text NOT NULL DEFAULT '', location text NOT NULL DEFAULT '',
-  starts_at timestamptz, ends_at timestamptz, start_date date, end_date date, zone text,
-  busy boolean NOT NULL DEFAULT true, rrule text, exdates timestamptz[] NOT NULL DEFAULT '{}',
-  revision integer NOT NULL DEFAULT 1, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL,
-  CHECK ((starts_at IS NOT NULL AND ends_at > starts_at AND start_date IS NULL)
-      OR (start_date IS NOT NULL AND end_date > start_date AND starts_at IS NULL)));
-CREATE INDEX events_calendar ON events (calendar, starts_at, start_date);
-CREATE UNIQUE INDEX events_override ON events (series, occurrence) WHERE series IS NOT NULL;
+    id uuid PRIMARY KEY,
+    calendar uuid NOT NULL REFERENCES calendars (id) ON DELETE CASCADE,
+    series uuid REFERENCES events (id) ON DELETE CASCADE,
+    occurrence timestamptz,
+    title text NOT NULL,
+    notes text NOT NULL DEFAULT '',
+    location text NOT NULL DEFAULT '',
+    starts_at timestamptz,
+    ends_at timestamptz,
+    start_date date,
+    end_date date,
+    zone text,
+    busy boolean NOT NULL DEFAULT true,
+    rrule text,
+    skipped timestamptz[] NOT NULL DEFAULT '{}',
+    revision integer NOT NULL DEFAULT 1,
+    created_at timestamptz NOT NULL,
+    updated_at timestamptz NOT NULL,
+    CHECK ((starts_at IS NOT NULL AND ends_at > starts_at AND start_date IS NULL AND end_date IS NULL)
+        OR (start_date IS NOT NULL AND end_date > start_date AND starts_at IS NULL AND ends_at IS NULL)),
+    CHECK ((series IS NULL) = (occurrence IS NULL))
+);
+
+CREATE INDEX events_calendar ON events (calendar, starts_at, start_date) WHERE series IS NULL;
+CREATE UNIQUE INDEX events_changed ON events (series, occurrence) WHERE series IS NOT NULL;
 
 CREATE TABLE ics_snapshots (
-  calendar uuid PRIMARY KEY REFERENCES calendars ON DELETE CASCADE,
-  events jsonb, fingerprint text, error text, failures integer NOT NULL DEFAULT 0,
-  fetched_at timestamptz, next_at timestamptz NOT NULL, lease_until timestamptz);
+    calendar uuid PRIMARY KEY REFERENCES calendars (id) ON DELETE CASCADE,
+    events jsonb,
+    fingerprint text,
+    error text,
+    failures integer NOT NULL DEFAULT 0,
+    etag text,
+    modified text,
+    fetched_at timestamptz,
+    next_at timestamptz NOT NULL,
+    lease_until timestamptz
+);
+
 CREATE INDEX ics_snapshots_due ON ics_snapshots (next_at);
 
 CREATE TABLE views (
-  id uuid PRIMARY KEY, owner text NOT NULL, name text NOT NULL,
-  calendars uuid[] NOT NULL, position integer NOT NULL,
-  created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
+    id uuid PRIMARY KEY,
+    owner text NOT NULL,
+    name text NOT NULL,
+    calendars uuid[] NOT NULL,
+    position integer NOT NULL,
+    created_at timestamptz NOT NULL,
+    updated_at timestamptz NOT NULL
+);
+
 CREATE UNIQUE INDEX views_name ON views (owner, lower(name));
 ```
 
 - Only `calendars.owner` and `views.owner` name people; both are claimed by a new `Calendars` identity category in `schema_guard`.
+- The Library's and the calendars' stores share one `identity_lifecycle::OwnedRows` supertrait (`people`, `held`, `reassign`, `forget`), and one `records::ByOwner` holding serves both categories, so the merge and delete code isn't copied.
 - **Phase 2:** `V002__mirrored.sql` adds `mirrored (calendar, uid, occurrence_key, event jsonb, starts_at, ends_at, PRIMARY KEY (calendar, occurrence_key))` and `mirror_state (calendar, synced_from, synced_to, synced_at)`.
 - **Phase 4:** `V003__undo.sql` adds `undo (id, owner, call jsonb, inverse jsonb, done_at, undone_at)`.
 - **Identity merge and delete:** `reassign(from, into)` moves calendars and views (renaming a clashing view "Name (2)"); `forget(owner)` deletes them (events and snapshots cascade); suspend changes no rows, and reads as a suspended person stop because the runner asks `held` first.
@@ -336,7 +383,7 @@ The Google reads use `library::refresh::Runner`'s production `HubRunner` path, g
 ## Tests
 
 **Phase 1, hub:**
-- **Store contract** against `MemoryCalendars` and, in CI, `PostgresCalendars`: add, list in order, change, remove (with cascade); the unique source; Desk events create, update with revision, delete; overrides and exdates; views create, rename, unique names; ics `take_due` gives a snapshot to one taker, the lease lapses, `settle` backs off and keeps the last good events; `reassign` and `forget`; owner-only reads.
+- **Store contract** against `MemoryCalendars` and, in CI, `PostgresCalendars`: add, list in order, change, remove (with cascade); the unique source; Desk events create, update with revision, delete; overrides and skips; views create, rename, unique names; ics `take_due` gives a snapshot to one taker, the lease lapses, `settle` backs off and keeps the last good events; `reassign` and `forget`; owner-only reads.
 - **When:** all-day overlap in different zones, timed overlap, midnight spans, the JSON shape both ways.
 - **Recurrence:** weekly across a daylight-saving change in London stays 09:00 local; `EXDATE`, `RDATE`, overrides, `UNTIL` and `COUNT`; the 1000 bound with `cut`; a broken rule yields the first instance and a problem.
 - **ics:** parse a fixture with `TZID`, `VALUE=DATE`, floating times, `DURATION`, `RECURRENCE-ID`, `STATUS:CANCELLED`, `TRANSP`; `webcal` mapping; the URL guard refuses private addresses and redirects to them; size and type refusals; 304 keeps the snapshot.
