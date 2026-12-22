@@ -13,7 +13,7 @@ use workforce_common::subscription::{CredentialTier, LoginOwner, SubscriptionKin
 use workforce_common::usage::{
     account_key, claude_mod_usage, codex_usage, LoginRef, PlanKind, Reading, Window,
 };
-use workforce_desk::usage::{LocalAccount, LocalPlan, PlanSink};
+use workforce_desk::usage::{LimitWindow, LocalAccount, LocalPlan, PlanSink};
 
 use super::postgres::PgFloorStore;
 use super::signal::Signals;
@@ -183,6 +183,30 @@ fn per_user(login: &Login) -> Option<String> {
     }
 }
 
+/// Which of the hub's logins `login`'s readings are kept as. A login is its
+/// credential in its slot: one credential two people keep, a shared Team
+/// account's say, is two plans' readings.
+pub fn login_ref(login: &Login) -> Option<LoginRef> {
+    let owner = per_user(login);
+    let key = account_key(
+        plan_kind(login.kind),
+        &[
+            login.key.fingerprint.clone(),
+            owner.clone().unwrap_or_default(),
+        ],
+    )?;
+    Some(LoginRef::Hub { login: key, owner })
+}
+
+/// A plan's window as the desk says it.
+pub fn limit_window(w: Window) -> LimitWindow {
+    LimitWindow {
+        used_percent: w.used_percent,
+        resets_at: w.resets_at,
+        minutes: w.minutes,
+    }
+}
+
 impl PlanUsage for Plans {
     fn observe(&self, login: &Login, plan: Option<&str>, windows: Vec<Window>) {
         let kind = plan_kind(login.kind);
@@ -196,21 +220,12 @@ impl PlanUsage for Plans {
                 .and_then(|pool| pool.plan_key(id)),
             Credential::Token(_) => None,
         };
-        // A login is its credential in its slot: one credential two people
-        // keep, a shared Team account's say, is two plans' readings.
-        let owner = per_user(login);
-        let Some(key) = account_key(
-            kind,
-            &[
-                login.key.fingerprint.clone(),
-                owner.clone().unwrap_or_default(),
-            ],
-        ) else {
+        let Some(login) = login_ref(login) else {
             return;
         };
         self.keep(Reading {
             kind,
-            login: LoginRef::Hub { login: key, owner },
+            login,
             account,
             plan: plan.map(str::to_string),
             windows,
@@ -220,19 +235,12 @@ impl PlanUsage for Plans {
 }
 
 impl PlanSink for Plans {
-    fn windows(&self, plan: LocalPlan, payload: &Value) -> Vec<workforce_desk::usage::LimitWindow> {
+    fn windows(&self, plan: LocalPlan, payload: &Value) -> Vec<LimitWindow> {
         let windows = match plan {
             LocalPlan::Claude => claude_mod_usage(payload),
             LocalPlan::Codex => codex_usage(payload),
         };
-        windows
-            .into_iter()
-            .map(|w| workforce_desk::usage::LimitWindow {
-                used_percent: w.used_percent,
-                resets_at: w.resets_at,
-                minutes: w.minutes,
-            })
-            .collect()
+        windows.into_iter().map(limit_window).collect()
     }
 
     fn account_key(&self, plan: LocalPlan, ids: &[String]) -> Option<String> {

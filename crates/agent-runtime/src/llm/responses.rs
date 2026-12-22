@@ -470,7 +470,6 @@ impl LimitSnapshot {
                 w["reset_at"].as_i64(),
             )
         };
-        let credits = &event["credits"];
         Self {
             plan: event["plan_type"].as_str().map(str::to_string),
             active_limit: event["metered_limit_name"]
@@ -479,15 +478,46 @@ impl LimitSnapshot {
                 .map(str::to_string),
             primary: window(&event["rate_limits"]["primary"]),
             secondary: window(&event["rate_limits"]["secondary"]),
-            credits: credits["has_credits"]
-                .as_bool()
-                .zip(credits["unlimited"].as_bool())
-                .map(|(has_credits, unlimited)| Credits {
-                    has_credits,
-                    unlimited,
-                    balance: credits["balance"].as_str().map(str::to_string),
-                }),
+            credits: Credits::of(&event["credits"]),
         }
+    }
+
+    /// The snapshot the backend's usage endpoint answers:
+    /// `rate_limit.primary_window` and `.secondary_window`, each
+    /// `{used_percent, limit_window_seconds, reset_after_seconds, reset_at}`.
+    /// A reset said only as seconds from now is dated from `now`.
+    fn from_usage(body: &Value, now: DateTime<Utc>) -> Self {
+        let window = |w: &Value| {
+            LimitWindow::new(
+                w["used_percent"].as_f64()?,
+                w["limit_window_seconds"].as_i64().map(|s| s / 60),
+                w["reset_at"].as_i64().or_else(|| {
+                    w["reset_after_seconds"]
+                        .as_i64()
+                        .map(|s| now.timestamp() + s)
+                }),
+            )
+        };
+        Self {
+            plan: body["plan_type"].as_str().map(str::to_string),
+            active_limit: None,
+            primary: window(&body["rate_limit"]["primary_window"]),
+            secondary: window(&body["rate_limit"]["secondary_window"]),
+            credits: Credits::of(&body["credits"]),
+        }
+    }
+}
+
+impl Credits {
+    fn of(credits: &Value) -> Option<Self> {
+        credits["has_credits"]
+            .as_bool()
+            .zip(credits["unlimited"].as_bool())
+            .map(|(has_credits, unlimited)| Self {
+                has_credits,
+                unlimited,
+                balance: credits["balance"].as_str().map(str::to_string),
+            })
     }
 }
 
@@ -523,16 +553,27 @@ impl ResponsesClient {
     }
 
     fn post(&self, path: &str, access: &ChatGptAccess<'_>) -> reqwest::RequestBuilder {
-        self.request(reqwest::Method::POST, path, access)
+        self.request(reqwest::Method::POST, self.at(path), access)
+    }
+
+    /// `path` under the Codex API.
+    fn at(&self, path: &str) -> String {
+        format!("{}/{path}", self.base.as_str().trim_end_matches('/'))
+    }
+
+    /// The backend's root, past the Codex API: where Codex reads a plan's
+    /// usage.
+    fn backend(&self) -> &str {
+        let base = self.base.as_str().trim_end_matches('/');
+        base.strip_suffix("/codex").unwrap_or(base)
     }
 
     fn request(
         &self,
         method: reqwest::Method,
-        path: &str,
+        url: String,
         access: &ChatGptAccess<'_>,
     ) -> reqwest::RequestBuilder {
-        let url = format!("{}/{path}", self.base.as_str().trim_end_matches('/'));
         self.http
             .request(method, url)
             .bearer_auth(access.access_token)
@@ -549,7 +590,7 @@ impl ResponsesClient {
         access: &ChatGptAccess<'_>,
     ) -> Result<Vec<CatalogModel>, ResponsesError> {
         let response = self
-            .request(reqwest::Method::GET, "models", access)
+            .request(reqwest::Method::GET, self.at("models"), access)
             .query(&[("client_version", CATALOG_CLIENT_VERSION)])
             .header(ACCEPT, "application/json")
             .timeout(Duration::from_secs(15))
@@ -562,6 +603,28 @@ impl ResponsesClient {
             .await
             .map_err(|e| ResponsesError::Stream(format!("catalogue unreadable: {e}")))?;
         Ok(parse_catalog(&body))
+    }
+
+    /// How full the login's plan is, as Codex's status line reads it
+    /// (`GET wham/usage` at the backend's root).
+    pub async fn usage(&self, access: &ChatGptAccess<'_>) -> Result<LimitSnapshot, ResponsesError> {
+        let response = self
+            .request(
+                reqwest::Method::GET,
+                format!("{}/wham/usage", self.backend()),
+                access,
+            )
+            .header(ACCEPT, "application/json")
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| ResponsesError::Stream(format!("usage request failed: {e}")))?;
+        let response = error_for_status(response).await?;
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|e| ResponsesError::Stream(format!("usage unreadable: {e}")))?;
+        Ok(LimitSnapshot::from_usage(&body, Utc::now()))
     }
 
     /// Stream one response into `tx`. `limits` sees every plan-usage
@@ -1767,6 +1830,95 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ResponsesError::Unauthorized(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_plans_usage_is_read_beside_the_codex_api_with_the_login() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/backend-api/wham/usage"))
+            .and(header("authorization", "Bearer at-123"))
+            .and(header("chatgpt-account-id", "acct-9"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"plan_type":"plus","rate_limit":{"allowed":true,"limit_reached":false,
+                    "primary_window":{"used_percent":12,"limit_window_seconds":18000,"reset_after_seconds":3600,"reset_at":1790956800},
+                    "secondary_window":{"used_percent":40.5,"limit_window_seconds":604800,"reset_after_seconds":86400,"reset_at":1791043200}},
+                    "credits":{"has_credits":false,"unlimited":false,"balance":"0"}}"#,
+                "application/json",
+            ))
+            .mount(&server)
+            .await;
+        let base = Url::parse(&format!("{}/backend-api/codex/", server.uri())).expect("url");
+        let access = ChatGptAccess {
+            access_token: "at-123",
+            account_id: "acct-9",
+        };
+        let usage = ResponsesClient::new(reqwest::Client::new(), base)
+            .usage(&access)
+            .await
+            .expect("read");
+        assert_eq!(usage.plan.as_deref(), Some("plus"));
+        assert_eq!(
+            usage.primary,
+            Some(LimitWindow {
+                used_percent: 12.0,
+                window_minutes: Some(300),
+                resets_at: DateTime::from_timestamp(1_790_956_800, 0),
+            })
+        );
+        assert_eq!(
+            usage.secondary,
+            Some(LimitWindow {
+                used_percent: 40.5,
+                window_minutes: Some(10_080),
+                resets_at: DateTime::from_timestamp(1_791_043_200, 0),
+            })
+        );
+
+        let broken = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/wham/usage"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>nope</html>"))
+            .mount(&broken)
+            .await;
+        let err = ResponsesClient::new(reqwest::Client::new(), Url::parse(&broken.uri()).unwrap())
+            .usage(&access)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, ResponsesError::Stream(e) if e.starts_with("usage unreadable")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_usage_answer_missing_a_window_has_the_other_and_a_reset_from_now() {
+        let now = DateTime::from_timestamp(1_790_000_000, 0).unwrap();
+        let usage = LimitSnapshot::from_usage(
+            &json!({"rate_limit": {
+                "primary_window": {"used_percent": 100, "limit_window_seconds": 18000, "reset_after_seconds": 600},
+                "secondary_window": null
+            }}),
+            now,
+        );
+        assert_eq!(usage.plan, None);
+        assert_eq!(usage.secondary, None);
+        assert_eq!(
+            usage.primary,
+            Some(LimitWindow {
+                used_percent: 100.0,
+                window_minutes: Some(300),
+                resets_at: DateTime::from_timestamp(1_790_000_600, 0),
+            })
+        );
+        assert_eq!(
+            LimitSnapshot::from_usage(&json!({"detail": "nothing"}), now),
+            LimitSnapshot::default(),
+            "an answer without windows has none"
+        );
     }
 
     #[test]

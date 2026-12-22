@@ -2,7 +2,7 @@
 //! log, live or not by who still runs them, named as they are now; the
 //! needs they make; their plans' readings; and the routes that read and
 //! answer them (`GET /api/desk/floor`, `POST /api/desk/needs/decide`,
-//! `GET /api/desk/usage`).
+//! `GET /api/desk/usage`, `POST /api/desk/usage/check`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -15,6 +15,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeskPlace, DeskSpeaker, DeskTurnContext};
 use workforce_common::channels::{is_platform, DESK_CHANNEL};
@@ -33,10 +34,12 @@ use workforce_identity::store::IdentityStore;
 use crate::approvals::resume::APPROVAL_DIRECTIVE;
 use crate::approvals::{PendingApproval, PendingApprovalStore};
 use crate::desk_crew::CHECK_IN;
+use crate::floor::plan_reads::{PlanReads, Readings};
 use crate::floor::Installed;
 use crate::gateway::{
     owns_session, resolve_caller_context, AuthFailure, CallerContext, GatewayState,
 };
+use crate::hub_core::logins::resolve::held;
 use crate::slack_manager::RESUME_PROMPT;
 
 /// What an agent's turn came in as.
@@ -177,16 +180,30 @@ impl FloorCaller {
     }
 }
 
-/// What the floor reads from: the hub's store, and its Desk when it runs one.
+/// What the floor reads from: the hub's store, its Desk when it runs one,
+/// and what reads its ChatGPT logins' plans when it serves agents.
 #[derive(Clone)]
 pub struct Sources {
     floor: Installed,
     desk: Arc<dyn Fn() -> Option<Desk> + Send + Sync>,
+    reads: Option<Arc<PlanReads>>,
 }
 
 impl Sources {
     pub fn new(floor: Installed, desk: Arc<dyn Fn() -> Option<Desk> + Send + Sync>) -> Self {
-        Self { floor, desk }
+        Self {
+            floor,
+            desk,
+            reads: None,
+        }
+    }
+
+    /// The same, reading the hub's ChatGPT logins' plans with `reads`.
+    pub fn with_reads(self, reads: Arc<PlanReads>) -> Self {
+        Self {
+            reads: Some(reads),
+            ..self
+        }
     }
 
     /// The hub's own, once its store is open.
@@ -197,6 +214,32 @@ impl Sources {
                 Arc::new(|| crate::desk_driver::desk().cloned()),
             )
         })
+    }
+
+    /// The same, reading `state`'s ChatGPT logins' plans on its leader until
+    /// `cancel`, when it serves agents.
+    pub fn reading_plans(self, state: &Arc<GatewayState>, cancel: CancellationToken) -> Self {
+        let Some(host) = state.registry.host() else {
+            return self;
+        };
+        let logins = {
+            let state = Arc::clone(state);
+            Arc::new(move || {
+                held(
+                    SubscriptionKind::ChatGpt,
+                    &crate::gateway::login_vaults(&state),
+                    state.vault.as_ref(),
+                )
+            })
+        };
+        let reads = PlanReads::new(
+            host.subscriptions().chatgpt().clone(),
+            Arc::clone(&host.leader_gate),
+            Arc::clone(&self.floor.store) as Arc<dyn Readings>,
+            logins,
+        );
+        tokio::spawn(Arc::clone(&reads).run(cancel));
+        self.with_reads(reads)
     }
 }
 
@@ -693,6 +736,7 @@ pub fn router(state: Arc<GatewayState>, sources: Option<Sources>) -> Router {
         .route("/api/desk/floor", get(floor_view))
         .route("/api/desk/needs/decide", post(decide))
         .route("/api/desk/usage", get(usage))
+        .route("/api/desk/usage/check", post(check_usage))
         .route("/api/desk/usage/work", get(work_usage))
         .with_state(Arc::new(Routes { state, sources }))
 }
@@ -1269,6 +1313,20 @@ async fn usage(State(r): S, headers: HeaderMap, Query(q): Query<TokenQuery>) -> 
         Utc::now(),
     ))
     .into_response()
+}
+
+/// `POST /api/desk/usage/check`: every plan login of the caller's read now,
+/// each said in plain words.
+async fn check_usage(State(r): S, headers: HeaderMap, Query(q): Query<TokenQuery>) -> Response {
+    let (caller, sources) = match reader(&r, &headers, q.token.as_deref()).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+    let mut checks = Vec::new();
+    if let Some(reads) = &sources.reads {
+        checks.extend(reads.check_now(|login| plan_scope(login, &caller)).await);
+    }
+    Json(json!({ "checks": checks })).into_response()
 }
 
 /// What one unit of background work used over a day and a week.

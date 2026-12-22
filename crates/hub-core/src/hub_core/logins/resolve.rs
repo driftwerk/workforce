@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use workforce_common::settings::{LoginPolicy, SecretStore};
 use workforce_common::subscription::{
-    AgentOwner, CredentialTier, LoginOwner, Payer, Served, SharedServes, SubscriptionKind,
-    SubscriptionRoute,
+    split_per_user_key, AgentOwner, CredentialTier, LoginOwner, Payer, Served, SharedServes,
+    SubscriptionKind, SubscriptionRoute,
 };
 
 use super::chatgpt_auth::{unstored, AuthJson, API_KEY_FILE};
@@ -538,7 +538,7 @@ fn pooled(
             unreadable = Some(unreadable.map_or(until, |u| u.min(until)));
             continue;
         }
-        if let Some((until, at)) = cooldowns.cooling_at(key, now) {
+        if let Some((until, at)) = cooling(&login, cooldowns, now) {
             if account.full_until.is_none_or(|f| f < until) {
                 pool.cooling(&account.id, until, at);
             }
@@ -668,10 +668,67 @@ pub fn login_state(
         Some(None) => return Err(Miss::Invalid),
         None => {}
     }
-    match cooldowns.until(&login.key, now) {
-        Some(until) => Err(Miss::Cooling { until }),
+    match cooling(&login, cooldowns, now) {
+        Some((until, _)) => Err(Miss::Cooling { until }),
         None => Ok(login),
     }
+}
+
+/// When `login` stops cooling at `now`, and when the refusal that cooled it
+/// was heard. A reading of its plan with room, taken since by any instance
+/// or Desk, ends it.
+fn cooling(
+    login: &Login,
+    cooldowns: &CooldownStore,
+    now: DateTime<Utc>,
+) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let (until, noted) = cooldowns.cooling_at(&login.key, now)?;
+    if crate::hub_core::plan_guard::PlanGuard::global().room_since(login, noted) {
+        cooldowns.clear_since(&login.key, noted);
+        return None;
+    }
+    Some((until, noted))
+}
+
+/// Every `kind` login `vaults` hold: each one's shared login and every
+/// person's own, `global`'s as the install's.
+pub fn held(
+    kind: SubscriptionKind,
+    vaults: &[Arc<Vault>],
+    global: Option<&Arc<Vault>>,
+) -> Vec<Login> {
+    vaults
+        .iter()
+        .flat_map(|vault| {
+            let install = global.is_some_and(|g| g.location() == vault.location());
+            vault
+                .list(None)
+                .into_iter()
+                .filter(|key| SubscriptionKind::of_vault_key(key) == Some(kind))
+                .filter_map(move |key| {
+                    let (tier, owner) = match split_per_user_key(&key) {
+                        Some((person, _)) => (
+                            if install {
+                                CredentialTier::GlobalUser
+                            } else {
+                                CredentialTier::AgentUser
+                            },
+                            LoginOwner::Person(Uuid::parse_str(person).ok()?),
+                        ),
+                        None if install => (CredentialTier::SystemShared, LoginOwner::Install),
+                        None => (
+                            CredentialTier::AgentShared,
+                            LoginOwner::Agent(AgentOwner::Unowned),
+                        ),
+                    };
+                    let slot = VaultSlot {
+                        vault: Arc::clone(vault),
+                        key,
+                    };
+                    read(kind, tier, slot, owner).ok()
+                })
+        })
+        .collect()
 }
 
 /// The first login of `policy`'s tiers that may serve `payer` and that
@@ -757,7 +814,8 @@ pub fn slot_for(
     Ok((slot, whose))
 }
 
-fn read(
+/// The `kind` login `slot` holds, as `tier` serves it for `owner`.
+pub fn read(
     kind: SubscriptionKind,
     tier: CredentialTier,
     slot: VaultSlot,
@@ -1340,6 +1398,173 @@ mod tests {
         assert_eq!(
             state(CredentialTier::SystemShared, &dead).unwrap_err(),
             Miss::Invalid
+        );
+    }
+
+    #[test]
+    fn a_reading_with_room_taken_since_a_refusal_ends_its_cooling() {
+        use workforce_common::usage::Window;
+        let fx = Fixture::new();
+        let account = format!("acct-{}", Uuid::new_v4());
+        fx.global
+            .set(CHATGPT, &chatgpt_login(&account, "a", "rt-0"))
+            .unwrap();
+        let cooldowns = CooldownStore::default();
+        let now = Utc::now();
+        let state = || {
+            login_state(
+                SubscriptionKind::ChatGpt,
+                CredentialTier::SystemShared,
+                &fx.vaults(),
+                None,
+                &AgentOwner::Unowned,
+                &cooldowns,
+                now,
+            )
+        };
+        let login = state().unwrap();
+        let reset = now + chrono::TimeDelta::hours(3);
+        let noted = now - chrono::TimeDelta::minutes(10);
+        cooldowns.note(
+            &login.key,
+            &LimitSignal {
+                status: LimitStatus::Rejected,
+                resets_at: Some(reset),
+                window: None,
+            },
+            noted,
+        );
+        let week = |used| Window {
+            used_percent: used,
+            resets_at: Some(reset),
+            minutes: 10_080,
+        };
+        let guard = crate::hub_core::plan_guard::PlanGuard::global();
+        guard.observe(&login, &[week(20.0)], noted - chrono::TimeDelta::minutes(1));
+        assert_eq!(
+            state().unwrap_err(),
+            Miss::Cooling { until: reset },
+            "read before it was refused"
+        );
+        guard.observe(
+            &login,
+            &[week(100.0)],
+            noted + chrono::TimeDelta::minutes(1),
+        );
+        assert_eq!(
+            state().unwrap_err(),
+            Miss::Cooling { until: reset },
+            "still full"
+        );
+        guard.observe(&login, &[week(20.0)], noted + chrono::TimeDelta::minutes(2));
+        assert_eq!(state().unwrap().key, login.key, "room since");
+        assert_eq!(
+            cooldowns.until(&login.key, now),
+            None,
+            "the cooldown is gone"
+        );
+    }
+
+    #[test]
+    fn a_workspace_members_room_never_ends_another_members_cooling() {
+        use workforce_common::usage::Window;
+        let fx = Fixture::new();
+        let account = format!("acct-{}", Uuid::new_v4());
+        fx.global
+            .set(
+                &per_user_key(ALICE, CHATGPT),
+                &member_login(&account, "alice", "a", "rt-a"),
+            )
+            .unwrap();
+        fx.global
+            .set(
+                &per_user_key(BOB, CHATGPT),
+                &member_login(&account, "bob", "b", "rt-b"),
+            )
+            .unwrap();
+        let cooldowns = CooldownStore::default();
+        let now = Utc::now();
+        let state = |person: &str| {
+            login_state(
+                SubscriptionKind::ChatGpt,
+                CredentialTier::GlobalUser,
+                &fx.vaults(),
+                Uuid::parse_str(person).ok(),
+                &AgentOwner::Unowned,
+                &cooldowns,
+                now,
+            )
+        };
+        let (alice, bob) = (state(ALICE).unwrap(), state(BOB).unwrap());
+        let reset = now + chrono::TimeDelta::hours(3);
+        let noted = now - chrono::TimeDelta::minutes(10);
+        cooldowns.note(
+            &bob.key,
+            &LimitSignal {
+                status: LimitStatus::Rejected,
+                resets_at: Some(reset),
+                window: None,
+            },
+            noted,
+        );
+        let room = [Window {
+            used_percent: 20.0,
+            resets_at: Some(reset),
+            minutes: 10_080,
+        }];
+        let guard = crate::hub_core::plan_guard::PlanGuard::global();
+        guard.observe(&alice, &room, noted + chrono::TimeDelta::minutes(1));
+        assert_eq!(state(BOB).unwrap_err(), Miss::Cooling { until: reset });
+        guard.observe(&bob, &room, noted + chrono::TimeDelta::minutes(2));
+        assert_eq!(state(BOB).unwrap().key, bob.key);
+    }
+
+    #[test]
+    fn every_login_of_a_kind_the_vaults_hold_is_listed_as_whose_it_is() {
+        let fx = Fixture::new();
+        fx.global
+            .set(CHATGPT, &chatgpt_login("acct-h1", "a", "rt-0"))
+            .unwrap();
+        fx.global
+            .set(
+                &per_user_key(ALICE, CHATGPT),
+                &chatgpt_login("acct-h2", "b", "rt-0"),
+            )
+            .unwrap();
+        fx.agent
+            .set(CHATGPT, &chatgpt_login("acct-h3", "c", "rt-0"))
+            .unwrap();
+        fx.agent
+            .set(&per_user_key(BOB, CHATGPT), "{not json")
+            .unwrap();
+        fx.agent.set(CLAUDE, "claude-token").unwrap();
+        let vaults = [Arc::clone(&fx.global), Arc::clone(&fx.agent)];
+        let mut held: Vec<(CredentialTier, LoginOwner, String)> =
+            held(SubscriptionKind::ChatGpt, &vaults, Some(&fx.global))
+                .into_iter()
+                .map(|l| (l.tier, l.owner, l.key.fingerprint))
+                .collect();
+        held.sort_by(|a, b| a.2.cmp(&b.2));
+        assert_eq!(
+            held,
+            vec![
+                (
+                    CredentialTier::SystemShared,
+                    LoginOwner::Install,
+                    "acct-h1:user-1".to_string()
+                ),
+                (
+                    CredentialTier::GlobalUser,
+                    LoginOwner::Person(Uuid::parse_str(ALICE).unwrap()),
+                    "acct-h2:user-1".to_string()
+                ),
+                (
+                    CredentialTier::AgentShared,
+                    LoginOwner::Agent(AgentOwner::Unowned),
+                    "acct-h3:user-1".to_string()
+                ),
+            ],
+            "a broken sign-in and another kind's are not listed"
         );
     }
 

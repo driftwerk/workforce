@@ -567,6 +567,98 @@ async fn a_persons_plans_are_their_own_logins_and_any_replica_serves_the_newest(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn check_now_reads_the_callers_own_chatgpt_logins_and_refuses_anyone_unknown() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use workforce_common::subscription::SubscriptionKind;
+    use workforce_hub::floor::plan_reads::{PlanReads, Readings};
+    use workforce_hub::subscription::resolve::held;
+    use workforce_hub::subscription::ChatGptBackend;
+    use workforce_hub::user_config::per_user_key;
+    use workforce_hub::vault::Vault;
+    use workforce_hub_core::hub_core::logins::test_support::login;
+
+    with_test_pool(PgFloorStore::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::new(vec![("scout", agent_service(dir.path()).await)], None);
+        let alice = gateway.admin.id.to_string();
+        let server = MockServer::start().await;
+        let vault = Arc::new(Vault::open(&dir.path().join("logins.enc"), "test-key").unwrap());
+        let key = SubscriptionKind::ChatGpt.vault_key();
+        let (hers, shared, bobs) = (
+            format!("acct-{}", Uuid::new_v4()),
+            format!("acct-{}", Uuid::new_v4()),
+            format!("acct-{}", Uuid::new_v4()),
+        );
+        vault.set(key, &login(&shared, "s0", "rt-s")).unwrap();
+        vault
+            .set(&per_user_key(&alice, key), &login(&hers, "a0", "rt-a"))
+            .unwrap();
+        vault
+            .set(
+                &per_user_key(&Uuid::new_v4().to_string(), key),
+                &login(&bobs, "b0", "rt-b"),
+            )
+            .unwrap();
+        Mock::given(method("GET"))
+            .and(path("/wham/usage"))
+            .and(header("chatgpt-account-id", hers.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"rate_limit":{"primary_window":{"used_percent":12,"limit_window_seconds":18000,"reset_at":4102444800},
+                    "secondary_window":{"used_percent":40,"limit_window_seconds":604800,"reset_at":4103049600}}}"#,
+                "application/json",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let installed = Installed::open(PgFloorStore::with_pool(pool).await.unwrap());
+        let reads = PlanReads::new(
+            ChatGptBackend::at(&server.uri(), format!("{}/oauth/token", server.uri()), true),
+            Arc::new(workforce_hub::leader_gate::LeaderGate::default()),
+            Arc::clone(&installed.store) as Arc<dyn Readings>,
+            Arc::new(move || held(SubscriptionKind::ChatGpt, std::slice::from_ref(&vault), Some(&vault))),
+        );
+        let addr = serve_floor(
+            Arc::clone(&gateway.state),
+            Some(Sources::new(installed, Arc::new(|| None)).with_reads(reads)),
+        )
+        .await;
+        let check = |bearer: Option<String>| async move {
+            let request = reqwest::Client::new().post(format!("http://{addr}/api/desk/usage/check"));
+            let response = match bearer {
+                Some(b) => request.bearer_auth(b),
+                None => request,
+            }
+            .send()
+            .await
+            .unwrap();
+            let status = response.status().as_u16();
+            (status, response.json::<Value>().await.unwrap_or(Value::Null))
+        };
+        let (status, body) = check(Some(token_for(&gateway.admin))).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body["checks"],
+            json!([{
+                "kind": "chatgpt",
+                "name": "ChatGPT plan · a person's own",
+                "state": "room",
+                "said": "ChatGPT plan · a person's own has room: five-hour 12%, weekly 40%",
+                "windows": [
+                    {"usedPercent": 12.0, "resetsAt": "2100-01-01T00:00:00Z", "minutes": 300},
+                    {"usedPercent": 40.0, "resetsAt": "2100-01-08T00:00:00Z", "minutes": 10080}
+                ],
+                "until": null
+            }]),
+            "only the caller's own login, on a hub that isn't theirs"
+        );
+        assert_eq!(check(None).await.0, 401);
+        assert_eq!(check(Some("not-a-token".into())).await.0, 401);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_person_sees_and_revokes_their_own_always_allows_alone() {
     use workforce_agent::tools::dispatch::SurfaceAllows;
     use workforce_agent::tools::Destination;
