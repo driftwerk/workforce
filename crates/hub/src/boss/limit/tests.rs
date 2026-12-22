@@ -419,7 +419,9 @@ async fn a_spent_plan_pauses_until_its_reset_and_is_back_once(store: Arc<dyn Bos
     let said = install.told.said();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(
-        said[0].starts_with("I've hit your plan's limit. Paused until "),
+        said[0].starts_with(
+            "I've hit your plan's limit, and no other login of yours could take my turns. Paused until "
+        ),
         "{}",
         said[0]
     );
@@ -442,7 +444,7 @@ async fn a_spent_plan_pauses_until_its_reset_and_is_back_once(store: Arc<dyn Bos
     );
     assert_eq!(
         said[1],
-        "Back: your plan reset. I'm picking up what came in while I was paused."
+        "Back: a login can take my turns again. I'm picking up what came in while I was paused."
     );
     assert!(install.now(c.id).await.pause.is_none());
 }
@@ -558,6 +560,81 @@ async fn a_runaway_the_sweep_finds_keeps_its_go_on_card() {
         0,
         "the card it was just asked on stays open, under the limit or not"
     );
+}
+
+#[tokio::test]
+async fn a_spent_plan_lifts_as_soon_as_any_route_serves_long_before_its_reset() {
+    let install = Install::new(memory(), Some((95.0, None)));
+    let (a, limits) = install.replica();
+    let c = install.conversation().await;
+    *a.spent.lock() = Some(Utc::now() + chrono::Duration::days(3));
+    assert_eq!(limits.before_round(&c).await.unwrap(), Round::Held);
+    let pause = install.now(c.id).await.pause.expect("paused");
+    assert!(pause
+        .until
+        .is_some_and(|u| u > Utc::now() + chrono::Duration::days(2)));
+    assert!(install.told.said()[0]
+        .contains("I'm back by myself as soon as any login or provider can serve me"));
+    assert!(limits.sweep().await.is_empty(), "every route still spent");
+
+    *a.spent.lock() = None;
+    assert_eq!(
+        limits.sweep().await,
+        vec![c.id],
+        "another login with room, a sign-in or a switch of provider lifts it now"
+    );
+    assert!(install.now(c.id).await.pause.is_none());
+    assert_eq!(
+        install.told.said().last().map(String::as_str),
+        Some("Back: a login can take my turns again. I'm picking up what came in while I was paused.")
+    );
+}
+
+#[tokio::test]
+async fn writing_to_a_boss_paused_on_a_spent_plan_answers_plainly_or_brings_it_back() {
+    let install = Install::new(memory(), Some((95.0, None)));
+    let (a, limits) = install.replica();
+    let c = install.conversation().await;
+    let key = BossKey::main("desk", &install.person);
+    *a.spent.lock() = Some(Utc::now() + chrono::Duration::days(3));
+    assert_eq!(limits.before_round(&c).await.unwrap(), Round::Held);
+
+    assert_eq!(
+        limits.person_wrote(&key, "are you there?").await.unwrap(),
+        None,
+        "still spent: no turn runs"
+    );
+    let told = install.told.said();
+    let answer = told.last().unwrap();
+    assert!(
+        answer.starts_with("I'm paused: every login I can run on is at its limit until "),
+        "{answer}"
+    );
+    assert!(
+        answer.ends_with("Switch me to another provider, or sign in another account with room, and I'll carry on by myself."),
+        "{answer}"
+    );
+    assert_eq!(
+        install.now(c.id).await.pause.map(|p| p.why),
+        Some(PauseWhy::Plan)
+    );
+
+    *a.spent.lock() = None;
+    assert_eq!(
+        limits
+            .person_wrote(&key, "I switched you to ChatGPT")
+            .await
+            .unwrap(),
+        Some(c.id),
+        "a route serves now: back at once, and woken for what they wrote"
+    );
+    assert!(install.now(c.id).await.pause.is_none());
+    assert!(install
+        .told
+        .said()
+        .last()
+        .is_some_and(|s| s.starts_with("Back: a login can take my turns again.")));
+    assert_eq!(limits.person_wrote(&key, "thanks").await.unwrap(), None);
 }
 
 #[tokio::test]
