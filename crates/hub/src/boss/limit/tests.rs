@@ -78,8 +78,16 @@ impl Replica {
 
 #[async_trait]
 impl Hub for Replica {
+    /// The person's main conversations and their children, as Desk's own
+    /// limits read them.
     async fn conversations(&self) -> Vec<Conversation> {
-        self.store.of_person(&self.person).await.unwrap()
+        let mut found = Vec::new();
+        for main in self.store.of_person(&self.person).await.unwrap() {
+            let children = self.store.children(main.id, false).await.unwrap();
+            found.push(main);
+            found.extend(children);
+        }
+        found
     }
 
     async fn reading(&self, c: &Conversation) -> Option<Reading> {
