@@ -75,8 +75,9 @@ impl RanOnItsOwn for AuditLog {
         let session = workforce_agent::runner::CURRENT_SESSION_KEY
             .try_with(Clone::clone)
             .unwrap_or_default();
-        let detail =
-            serde_json::json!({ "signal": signal, "read": read, "session": session }).to_string();
+        let detail = scrubbed(
+            &serde_json::json!({ "signal": signal, "read": read, "session": session }).to_string(),
+        );
         let (telemetry, agent, tool) = (
             Arc::clone(&self.telemetry),
             self.agent.clone(),

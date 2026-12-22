@@ -2754,16 +2754,20 @@ impl ClaudeChatService {
     }
 }
 
-/// Build an `OutboundMessage` carrying Block Kit blocks and a notification fallback.
+/// Build an `OutboundMessage` carrying Block Kit blocks and a notification
+/// fallback, bank and financial details masked in both.
 fn outbound(
     channel: &str,
     thread_id: Option<String>,
     summary: String,
-    blocks: Vec<serde_json::Value>,
+    mut blocks: Vec<serde_json::Value>,
 ) -> OutboundMessage {
+    blocks.iter_mut().for_each(|block| {
+        workforce_common::financial::mask_json(block);
+    });
     OutboundMessage {
         channel: channel.to_string(),
-        text: summary,
+        text: workforce_common::financial::masked_text(&summary),
         thread_id,
         username: None,
         icon_url: None,
@@ -2864,7 +2868,7 @@ async fn deliver_answer(
 fn text_outbound(channel: String, text: String, thread_id: Option<String>) -> OutboundMessage {
     OutboundMessage {
         channel,
-        text,
+        text: workforce_common::financial::masked_text(&text),
         thread_id,
         username: None,
         icon_url: None,
@@ -3491,6 +3495,20 @@ fn clone_hint(repo_arg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slack_posts_mask_bank_details() {
+        let card = super::outbound(
+            "C1",
+            None,
+            "paid GB82 WEST 1234 5698 7654 32".into(),
+            vec![serde_json::json!({ "text": { "text": "card 4111 1111 1111 1111" } })],
+        );
+        assert_eq!(card.text, "paid •••• 5432");
+        assert_eq!(card.blocks.unwrap()[0]["text"]["text"], "card •••• 1111");
+        let reply = super::text_outbound("C1".into(), "sort code 12-34-56".into(), None);
+        assert_eq!(reply.text, "sort code ••-••-••");
+    }
+
     use super::*;
     use crate::serve::Compose as _;
 

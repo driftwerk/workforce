@@ -38,6 +38,14 @@ fn sha256(bytes: &[u8]) -> Vec<u8> {
     Sha256::digest(bytes).to_vec()
 }
 
+/// A transcript as it is kept: its bank and financial identifiers masked.
+fn masked(bytes: Vec<u8>) -> Vec<u8> {
+    match String::from_utf8(bytes) {
+        Ok(text) => workforce_common::financial::masked_text(&text).into_bytes(),
+        Err(raw) => raw.into_bytes(),
+    }
+}
+
 fn compress(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(zstd::encode_all(bytes, 0)?)
 }
@@ -107,10 +115,11 @@ impl TranscriptKeeper for KeptTranscripts {
             Some(size) if size > MOST as u64 => return Ok(Kept::Outgrown),
             Some(_) => {}
         }
-        let bytes = file
-            .read(MOST)
-            .await?
-            .ok_or_else(|| eyre!("the transcript at {} went", file.shown()))?;
+        let bytes = masked(
+            file.read(MOST)
+                .await?
+                .ok_or_else(|| eyre!("the transcript at {} went", file.shown()))?,
+        );
         let conversation = conversation_of(session)?;
         let sha256 = sha256(&bytes);
         let same = self

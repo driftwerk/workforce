@@ -1,21 +1,27 @@
 //! The backfill for bank and financial details older paths kept in plain
 //! text. What is stored now is masked or sealed as it is written; this
-//! finds what was written before and moves it to sealed memory or masks
-//! it, then reports what it changed.
+//! finds what was written before and moves it into the person's sealed
+//! memory, then reports what it changed and what it had to leave.
+//!
+//! Nothing a person kept is ever lost: a memory or a notes file is changed
+//! only after what it holds is sealed to the person it belongs to. One that
+//! belongs to no one (an agent's own notes, a memory kept for no person),
+//! or that can't be sealed here, is left as it is and counted. The floor's
+//! and Desk's shared places' rows are copies shown to others, masked in
+//! place.
 //!
 //! It runs once a boot on the leader (one instance of a fleet at a time),
 //! per agent for its memories and notes, and once for the floor and
 //! Desk's shared places; on demand, an administrator runs it on the leader
 //! too. One run at a time in the process: runs queue. Every step is
-//! idempotent: masked text matches no detector, a masked copy's id is
-//! named by the memory it replaces, and what is sealed already is not
-//! sealed again, so a run cut short by a change of leader is finished by
-//! the next. Sessions are swept by the scheduled scrub
+//! idempotent: masked text matches no detector and what is sealed already
+//! is not sealed again, so a run cut short by a change of leader is
+//! finished by the next. Sessions are swept by the scheduled scrub
 //! ([`crate::session_redaction`]), which starts again from the first
 //! session for this.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use eyre::Result;
@@ -23,7 +29,7 @@ use serde::Serialize;
 use workforce_common::financial;
 use workforce_core::types::AgentId;
 use workforce_memory::store::MemoryStore;
-use workforce_memory::types::{Memory, MemoryFilter, MemoryId};
+use workforce_memory::types::MemoryFilter;
 
 use crate::hub_core::leader_gate::LeaderGate;
 use crate::sealed::{Owner, SealedMemory};
@@ -31,18 +37,23 @@ use crate::sealed::{Owner, SealedMemory};
 /// Held by the run under way: runs in one process queue.
 static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Memories one agent's backfill looks through at most.
+/// A person's memories one backfill looks through at most.
 const MEMORIES_MOST: usize = 10_000;
 
-/// What a backfill changed.
+/// What a backfill changed, and what it had to leave.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct BackfillReport {
-    /// Memories moved to sealed memory, their plain copy purged.
+    /// Memories moved to their person's sealed memory, their plain copy
+    /// purged, or their tags masked once sealed.
     pub memories_sealed: usize,
-    /// Memories kept again masked, their plain copy purged.
-    pub memories_masked: usize,
-    /// Notes files rewritten masked.
-    pub notes_masked: usize,
+    /// A person's memories left as they are: nothing is kept sealed here,
+    /// or the person keeps as much sealed as one may.
+    pub memories_left: usize,
+    /// Notes files rewritten masked once what they held was sealed.
+    pub notes_sealed: usize,
+    /// Notes files left as they are: they belong to no one, or what they
+    /// hold couldn't be sealed.
+    pub notes_left: usize,
     /// Floor rows (turns, gists, paragraphs) rewritten masked.
     pub floor_rows_masked: usize,
     /// Desk's shared places' rows rewritten masked.
@@ -53,8 +64,9 @@ impl BackfillReport {
     pub fn merged(self, other: Self) -> Self {
         Self {
             memories_sealed: self.memories_sealed + other.memories_sealed,
-            memories_masked: self.memories_masked + other.memories_masked,
-            notes_masked: self.notes_masked + other.notes_masked,
+            memories_left: self.memories_left + other.memories_left,
+            notes_sealed: self.notes_sealed + other.notes_sealed,
+            notes_left: self.notes_left + other.notes_left,
             floor_rows_masked: self.floor_rows_masked + other.floor_rows_masked,
             desk_rows_masked: self.desk_rows_masked + other.desk_rows_masked,
         }
@@ -102,8 +114,9 @@ fn logged(agent: &AgentId, report: BackfillReport) {
             target: "sentinel.audit",
             agent = %agent,
             memories_sealed = report.memories_sealed,
-            memories_masked = report.memories_masked,
-            notes_masked = report.notes_masked,
+            memories_left = report.memories_left,
+            notes_sealed = report.notes_sealed,
+            notes_left = report.notes_left,
             floor_rows_masked = report.floor_rows_masked,
             desk_rows_masked = report.desk_rows_masked,
             "bank details kept in plain text were sealed or masked"
@@ -111,7 +124,7 @@ fn logged(agent: &AgentId, report: BackfillReport) {
     }
 }
 
-/// `agent`'s backfill: its memories and its notes files.
+/// `agent`'s backfill: its people's memories and notes files.
 pub async fn run(
     memory: &dyn MemoryStore,
     sealed: Option<&SealedMemory>,
@@ -119,13 +132,18 @@ pub async fn run(
     workspace: &Path,
 ) -> Result<BackfillReport> {
     let _running = RUNNING.lock().await;
-    let (memories_sealed, memories_masked) = memories(memory, sealed, agent).await?;
-    let notes = workspace.to_path_buf();
-    let notes_masked = tokio::task::spawn_blocking(move || notes_files(&notes)).await??;
+    let mut sealer = Sealer {
+        sealed,
+        agent,
+        kept: HashMap::new(),
+    };
+    let (memories_sealed, memories_left) = memories(memory, &mut sealer).await?;
+    let (notes_sealed, notes_left) = notes(workspace, &mut sealer).await?;
     Ok(BackfillReport {
         memories_sealed,
-        memories_masked,
-        notes_masked,
+        memories_left,
+        notes_sealed,
+        notes_left,
         ..BackfillReport::default()
     })
 }
@@ -158,145 +176,209 @@ fn not_open(store: &str) -> usize {
     0
 }
 
-/// How a plain memory holding an identifier is put right.
-enum Fix {
-    Sealed,
-    Masked,
+/// Seals to a person what an agent kept of theirs, each content once: what
+/// they keep sealed already is read once a person, and not kept again.
+struct Sealer<'a> {
+    sealed: Option<&'a SealedMemory>,
+    agent: &'a AgentId,
+    kept: HashMap<String, HashSet<String>>,
 }
 
-/// Moves `agent`'s memories that hold an identifier: a person's to their
-/// sealed memory, sealed private; any other (or where nothing is kept
-/// sealed) kept again masked. The plain copy is purged only after its
-/// replacement is kept, so a crash in between leaves it twice, never lost.
-async fn memories(
-    memory: &dyn MemoryStore,
-    sealed: Option<&SealedMemory>,
-    agent: &AgentId,
-) -> Result<(usize, usize)> {
-    let found: Vec<Memory> = memory
-        .list(MemoryFilter {
-            owner: Some(agent.clone()),
-            system_unscoped: true,
-            include_polluted: true,
-            limit: Some(MEMORIES_MOST),
-            ..MemoryFilter::default()
-        })
-        .await?
-        .into_iter()
-        .filter(|m| {
-            financial::contains(&m.content) || m.tags.iter().any(|t| financial::contains(t))
-        })
-        .collect();
-    let mut kept: HashMap<Owner, HashSet<String>> = HashMap::new();
+impl Sealer<'_> {
+    /// Keeps `content` sealed private to `identity`, unless it is kept so
+    /// already: whether it is now sealed (not when nothing is kept sealed
+    /// here, or they keep all they may).
+    async fn seal(&mut self, identity: &str, content: &str) -> Result<bool> {
+        let Some(sealed) = self.sealed else {
+            return Ok(false);
+        };
+        let owner = Owner {
+            identity: identity.to_string(),
+            agent: self.agent.as_str().to_string(),
+        };
+        if !self.kept.contains_key(identity) {
+            let contents = sealed
+                .items(&owner)
+                .await?
+                .into_iter()
+                .map(|item| item.content)
+                .collect();
+            self.kept.insert(identity.to_string(), contents);
+        }
+        let contents = self.kept.entry(identity.to_string()).or_default();
+        if contents.contains(content) {
+            return Ok(true);
+        }
+        let private = [workforce_common::seal::PRIVATE.to_string()].into();
+        let kept = sealed.keep(&owner, &private, content).await?.is_some();
+        if kept {
+            contents.insert(content.to_string());
+        }
+        Ok(kept)
+    }
+
+    /// Seals every one of `contents` to `identity`: whether all are sealed.
+    async fn seal_all(&mut self, identity: &str, contents: &[String]) -> Result<bool> {
+        for content in contents {
+            if !self.seal(identity, content).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Moves each person's memories that hold an identifier into their sealed
+/// memory: one whose content holds it is sealed and its plain copy purged;
+/// one whose tags alone hold it has those tags sealed, then masked. Nothing
+/// is changed before it is sealed, so a crash in between leaves it twice,
+/// never lost. Memories kept for no person are left: they are no one's to
+/// seal. How many it sealed, and how many it left.
+async fn memories(memory: &dyn MemoryStore, sealer: &mut Sealer<'_>) -> Result<(usize, usize)> {
+    let agent = sealer.agent.clone();
     let mut counts = (0, 0);
-    for plain in found {
-        let fix = match (sealed, plain.identity_id.as_deref()) {
-            (Some(sealed), Some(identity)) => {
-                let owner = Owner {
-                    identity: identity.to_string(),
-                    agent: agent.as_str().to_string(),
-                };
-                seal(sealed, owner, &plain.content, &mut kept).await?
-            }
-            _ => None,
-        };
-        let fix = match fix {
-            Some(fix) => fix,
-            None => {
-                let copy = masked(&plain);
-                if memory.get(&copy.id).await?.is_none() {
-                    memory.remember(copy).await?;
-                }
-                Fix::Masked
-            }
-        };
-        memory
-            .purge_memories(std::slice::from_ref(&plain.id))
+    for identity in memory.identities(&agent).await? {
+        let listed = memory
+            .list(MemoryFilter {
+                owner: Some(agent.clone()),
+                identity_id: Some(identity.clone()),
+                include_polluted: true,
+                limit: Some(MEMORIES_MOST),
+                ..MemoryFilter::default()
+            })
             .await?;
-        match fix {
-            Fix::Sealed => counts.0 += 1,
-            Fix::Masked => counts.1 += 1,
+        if listed.len() >= MEMORIES_MOST {
+            tracing::warn!(
+                target: "sentinel.audit",
+                agent = %agent,
+                looked_through = listed.len(),
+                "bank detail backfill looked through as many of a person's memories as one list holds; those past them were not"
+            );
+        }
+        for plain in listed {
+            let tags: Vec<String> = plain
+                .tags
+                .iter()
+                .filter(|t| financial::contains(t))
+                .cloned()
+                .collect();
+            let sealed = match financial::contains(&plain.content) {
+                true => {
+                    sealer.seal(&identity, &plain.content).await?
+                        && memory
+                            .purge_memories(std::slice::from_ref(&plain.id))
+                            .await
+                            .map(|_| true)?
+                }
+                false if !tags.is_empty() => {
+                    sealer.seal_all(&identity, &tags).await?
+                        && memory
+                            .update_tags(
+                                &plain.id,
+                                plain
+                                    .tags
+                                    .iter()
+                                    .map(|t| financial::masked_text(t))
+                                    .collect(),
+                            )
+                            .await
+                            .map(|()| true)?
+                }
+                false => continue,
+            };
+            match sealed {
+                true => counts.0 += 1,
+                false => counts.1 += 1,
+            }
         }
     }
     Ok(counts)
 }
 
-/// Keeps `content` sealed private for `owner`, unless it is kept sealed
-/// already (a run cut short after sealing): `None` when they keep all they
-/// may.
-async fn seal(
-    sealed: &SealedMemory,
-    owner: Owner,
-    content: &str,
-    kept: &mut HashMap<Owner, HashSet<String>>,
-) -> Result<Option<Fix>> {
-    if !kept.contains_key(&owner) {
-        let contents = sealed
-            .items(&owner)
-            .await?
-            .into_iter()
-            .map(|item| item.content)
+/// Seals what the notes files under `workspace` hold, each line with an
+/// identifier to the person the file is theirs (`memory/users/<id>/…`,
+/// `users/<id>.md`), then rewrites the file masked. A file that is no
+/// one's (`MEMORY.md`, the agent's shared `memory/`), or whose lines
+/// couldn't be sealed, is left. How many it sealed, and how many it left.
+async fn notes(workspace: &Path, sealer: &mut Sealer<'_>) -> Result<(usize, usize)> {
+    let root = workspace.to_path_buf();
+    let files = tokio::task::spawn_blocking(move || held(&root)).await?;
+    let mut counts = (0, 0);
+    for (path, text) in files {
+        let lines: Vec<String> = text
+            .lines()
+            .filter(|line| financial::contains(line))
+            .map(str::to_string)
             .collect();
-        kept.insert(owner.clone(), contents);
+        let sealed = match owner_of(workspace, &path) {
+            Some(identity) => {
+                sealer.seal_all(&identity, &lines).await? && {
+                    let masked = financial::masked_text(&text);
+                    tokio::task::spawn_blocking(move || rewritten(&path, &text, &masked)).await??
+                }
+            }
+            None => false,
+        };
+        match sealed {
+            true => counts.0 += 1,
+            false => counts.1 += 1,
+        }
     }
-    let contents = kept.entry(owner.clone()).or_default();
-    if contents.contains(content) {
-        return Ok(Some(Fix::Sealed));
-    }
-    let private = [workforce_common::seal::PRIVATE.to_string()].into();
-    Ok(sealed.keep(&owner, &private, content).await?.map(|_| {
-        contents.insert(content.to_string());
-        Fix::Sealed
-    }))
+    Ok(counts)
 }
 
-/// `plain` as a new memory, its identifiers masked, its id named by
-/// `plain`'s so every run makes the same one.
-fn masked(plain: &Memory) -> Memory {
-    Memory {
-        id: MemoryId(
-            uuid::Uuid::new_v5(
-                &uuid::Uuid::NAMESPACE_OID,
-                format!("masked:{}", plain.id.0).as_bytes(),
-            )
-            .to_string(),
-        ),
-        content: financial::masked_text(&plain.content),
-        tags: plain
-            .tags
-            .iter()
-            .map(|t| financial::masked_text(t))
-            .collect(),
-        ..plain.clone()
-    }
-}
-
-/// Rewrites masked the notes files under `workspace` that hold an
-/// identifier (its `MEMORY.md`, and everything under `memory/` and
-/// `users/`): how many it rewrote.
-fn notes_files(workspace: &Path) -> Result<usize> {
-    let files = std::iter::once(workspace.join("MEMORY.md"))
+/// The notes files under `workspace` that hold an identifier, with what
+/// they say.
+fn held(workspace: &Path) -> Vec<(PathBuf, String)> {
+    std::iter::once(workspace.join("MEMORY.md"))
         .chain(walk(&workspace.join("memory")))
         .chain(walk(&workspace.join("users")))
-        .filter(|path| path.extension().is_some_and(|e| e == "md"));
-    files.into_iter().try_fold(0, |rewritten, path| {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Ok(rewritten);
-        };
-        match financial::mask(&text) {
-            std::borrow::Cow::Owned(masked) => {
-                let temp = path.with_extension("md.masking");
-                std::fs::write(&temp, masked)?;
-                std::fs::rename(&temp, &path)?;
-                Ok(rewritten + 1)
-            }
-            std::borrow::Cow::Borrowed(_) => Ok(rewritten),
+        .filter(|path| path.extension().is_some_and(|e| e == "md"))
+        .filter_map(|path| {
+            let text = std::fs::read_to_string(&path).ok()?;
+            financial::contains(&text).then_some((path, text))
+        })
+        .collect()
+}
+
+/// The person a notes file under `workspace` is theirs: `memory/users/<id>/…`
+/// or `users/<id>.md`.
+fn owner_of(workspace: &Path, path: &Path) -> Option<String> {
+    let parts: Vec<&str> = path
+        .strip_prefix(workspace)
+        .ok()?
+        .components()
+        .map(|c| match c {
+            Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    match parts.as_slice() {
+        ["memory", "users", identity, _, ..] => Some(identity.to_string()),
+        ["users", file] => file.strip_suffix(".md").map(str::to_string),
+        _ => None,
+    }
+}
+
+/// Writes `masked` over `path` if it still says `read`: a line a turn
+/// added since is never lost, and the next run seals it. Whether it wrote.
+fn rewritten(path: &Path, read: &str, masked: &str) -> Result<bool> {
+    let temp = path.with_extension("md.masking");
+    std::fs::write(&temp, masked)?;
+    match std::fs::read_to_string(path)? == read {
+        true => {
+            std::fs::rename(&temp, path)?;
+            Ok(true)
         }
-    })
+        false => {
+            std::fs::remove_file(&temp)?;
+            Ok(false)
+        }
+    }
 }
 
 /// Every file under `dir`, however deep.
-fn walk(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn walk(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir)
         .map(|entries| {
             entries
@@ -314,9 +396,16 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 mod tests {
     use super::*;
     use workforce_memory::in_memory::InMemoryStore;
-    use workforce_memory::types::MemoryLayer;
+    use workforce_memory::types::{Memory, MemoryLayer};
 
     const IBAN: &str = "GB82 WEST 1234 5698 7654 32";
+
+    fn sam() -> Owner {
+        Owner {
+            identity: "sam".into(),
+            agent: "kat".into(),
+        }
+    }
 
     async fn kept(store: &InMemoryStore, content: String, identity: Option<&str>) {
         let mut memory = Memory::new(content, MemoryLayer::Episodic, AgentId::new("kat"));
@@ -325,7 +414,7 @@ mod tests {
     }
 
     async fn contents(store: &InMemoryStore) -> Vec<String> {
-        store
+        let mut found: Vec<String> = store
             .list(MemoryFilter {
                 owner: Some(AgentId::new("kat")),
                 system_unscoped: true,
@@ -335,7 +424,17 @@ mod tests {
             .unwrap()
             .into_iter()
             .map(|m| m.content)
-            .collect()
+            .collect();
+        found.sort();
+        found
+    }
+
+    async fn backfilled(
+        store: &InMemoryStore,
+        sealed: Option<&SealedMemory>,
+        dir: &Path,
+    ) -> BackfillReport {
+        run(store, sealed, &AgentId::new("kat"), dir).await.unwrap()
     }
 
     #[tokio::test]
@@ -345,93 +444,120 @@ mod tests {
         kept(&store, format!("pay rent to {IBAN}"), Some("sam")).await;
         kept(&store, "rent is due on the 1st".into(), Some("sam")).await;
         let dir = tempfile::tempdir().unwrap();
-        let report = run(&store, Some(&sealed), &AgentId::new("kat"), dir.path())
-            .await
-            .unwrap();
-        assert_eq!((report.memories_sealed, report.memories_masked), (1, 0));
+        let report = backfilled(&store, Some(&sealed), dir.path()).await;
+        assert_eq!((report.memories_sealed, report.memories_left), (1, 0));
         assert_eq!(contents(&store).await, ["rent is due on the 1st"]);
-        let owner = Owner {
-            identity: "sam".into(),
-            agent: "kat".into(),
-        };
-        let items = sealed.items(&owner).await.unwrap();
+        let items = sealed.items(&sam()).await.unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].content, format!("pay rent to {IBAN}"));
         assert!(items[0].scopes.contains(workforce_common::seal::PRIVATE));
-        let again = run(&store, Some(&sealed), &AgentId::new("kat"), dir.path())
-            .await
-            .unwrap();
+        let again = backfilled(&store, Some(&sealed), dir.path()).await;
         assert_eq!(again, BackfillReport::default());
     }
 
     #[tokio::test]
-    async fn a_memory_that_can_t_be_sealed_is_kept_masked() {
+    async fn what_can_t_be_sealed_is_left_whole() {
+        let store = InMemoryStore::new();
+        kept(&store, format!("supplier account {IBAN}"), None).await;
+        kept(&store, format!("pay rent to {IBAN}"), Some("sam")).await;
+        let dir = tempfile::tempdir().unwrap();
+        let report = backfilled(&store, None, dir.path()).await;
+        assert_eq!((report.memories_sealed, report.memories_left), (0, 1));
+        assert_eq!(
+            contents(&store).await,
+            [
+                format!("pay rent to {IBAN}"),
+                format!("supplier account {IBAN}")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_memory_with_an_identifier_only_in_its_tags_has_them_sealed_then_masked() {
         let store = InMemoryStore::new();
         let (sealed, _) = crate::sealed::memory_rows::sealed();
-        kept(&store, format!("supplier account {IBAN}"), None).await;
+        let mut memory = Memory::new("rent is due", MemoryLayer::Episodic, AgentId::new("kat"));
+        memory.identity_id = Some("sam".into());
+        memory.tags = vec![format!("to {IBAN}")];
+        store.remember(memory).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let report = run(&store, Some(&sealed), &AgentId::new("kat"), dir.path())
+        let report = backfilled(&store, Some(&sealed), dir.path()).await;
+        assert_eq!((report.memories_sealed, report.memories_left), (1, 0));
+        let kept = store
+            .list(MemoryFilter::system_unscoped())
             .await
-            .unwrap();
-        assert_eq!((report.memories_sealed, report.memories_masked), (0, 1));
-        assert_eq!(contents(&store).await, ["supplier account •••• 5432"]);
+            .unwrap()
+            .remove(0);
+        assert_eq!(kept.content, "rent is due");
+        assert_eq!(kept.tags, ["to •••• 5432"]);
+        assert_eq!(
+            sealed.items(&sam()).await.unwrap()[0].content,
+            format!("to {IBAN}")
+        );
     }
 
     #[tokio::test]
     async fn an_item_sealed_before_a_crash_is_not_sealed_twice() {
         let store = InMemoryStore::new();
         let (sealed, _) = crate::sealed::memory_rows::sealed();
-        let owner = Owner {
-            identity: "sam".into(),
-            agent: "kat".into(),
-        };
         let content = format!("pay rent to {IBAN}");
         let private = [workforce_common::seal::PRIVATE.to_string()].into();
-        sealed.keep(&owner, &private, &content).await.unwrap();
+        sealed.keep(&sam(), &private, &content).await.unwrap();
         kept(&store, content, Some("sam")).await;
         let dir = tempfile::tempdir().unwrap();
-        let report = run(&store, Some(&sealed), &AgentId::new("kat"), dir.path())
-            .await
-            .unwrap();
+        let report = backfilled(&store, Some(&sealed), dir.path()).await;
         assert_eq!(report.memories_sealed, 1);
-        assert_eq!(sealed.items(&owner).await.unwrap().len(), 1);
+        assert_eq!(sealed.items(&sam()).await.unwrap().len(), 1);
         assert!(contents(&store).await.is_empty());
     }
 
     #[tokio::test]
-    async fn a_masked_copy_kept_before_a_crash_is_not_kept_twice() {
+    async fn a_person_s_notes_are_sealed_then_masked_and_no_one_s_are_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = dir.path().join("memory/users/sam/2026-12-01.md");
+        std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+        std::fs::write(&theirs, format!("Paid {IBAN}\nNothing else\n")).unwrap();
+        let profile = dir.path().join("users/sam.md");
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        std::fs::write(&profile, format!("Rent from {IBAN}\n")).unwrap();
+        let shared = dir.path().join("MEMORY.md");
+        std::fs::write(&shared, format!("Supplier {IBAN}\n")).unwrap();
         let store = InMemoryStore::new();
-        kept(&store, format!("supplier account {IBAN}"), None).await;
-        let plain = store
-            .list(MemoryFilter::system_unscoped())
+        let (sealed, _) = crate::sealed::memory_rows::sealed();
+        let report = backfilled(&store, Some(&sealed), dir.path()).await;
+        assert_eq!((report.notes_sealed, report.notes_left), (2, 1));
+        assert_eq!(
+            std::fs::read_to_string(&theirs).unwrap(),
+            "Paid •••• 5432\nNothing else\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&profile).unwrap(),
+            "Rent from •••• 5432\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&shared).unwrap(),
+            format!("Supplier {IBAN}\n")
+        );
+        let mut items: Vec<String> = sealed
+            .items(&sam())
             .await
             .unwrap()
-            .remove(0);
-        store.remember(masked(&plain)).await.unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let report = run(&store, None, &AgentId::new("kat"), dir.path())
-            .await
-            .unwrap();
-        assert_eq!(report.memories_masked, 1);
-        assert_eq!(contents(&store).await, ["supplier account •••• 5432"]);
+            .into_iter()
+            .map(|i| i.content)
+            .collect();
+        items.sort();
+        assert_eq!(items, [format!("Paid {IBAN}"), format!("Rent from {IBAN}")]);
+        let again = backfilled(&store, Some(&sealed), dir.path()).await;
+        assert_eq!((again.notes_sealed, again.notes_left), (0, 1));
     }
 
-    #[tokio::test]
-    async fn notes_files_are_rewritten_masked_once() {
+    #[test]
+    fn a_file_changed_since_it_was_read_is_not_overwritten() {
         let dir = tempfile::tempdir().unwrap();
-        let daily = dir.path().join("memory").join("2026-12-01.md");
-        std::fs::create_dir_all(daily.parent().unwrap()).unwrap();
-        std::fs::write(&daily, format!("Paid {IBAN}\n")).unwrap();
-        std::fs::write(dir.path().join("MEMORY.md"), "Nothing private\n").unwrap();
-        let store = InMemoryStore::new();
-        let report = run(&store, None, &AgentId::new("kat"), dir.path())
-            .await
-            .unwrap();
-        assert_eq!(report.notes_masked, 1);
-        assert_eq!(std::fs::read_to_string(&daily).unwrap(), "Paid •••• 5432\n");
-        let again = run(&store, None, &AgentId::new("kat"), dir.path())
-            .await
-            .unwrap();
-        assert_eq!(again.notes_masked, 0);
+        let path = dir.path().join("note.md");
+        std::fs::write(&path, "added since").unwrap();
+        assert!(!rewritten(&path, "as read", "masked").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "added since");
+        assert!(!path.with_extension("md.masking").exists());
     }
 }

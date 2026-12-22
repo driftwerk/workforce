@@ -52,6 +52,17 @@ pub(super) fn sentry(mut options: sentry::ClientOptions) -> sentry::ClientOption
         event.extra.values_mut().for_each(|v| {
             financial::mask_json(v);
         });
+        event
+            .tags
+            .values_mut()
+            .for_each(|t| *t = financial::masked_text(t));
+        event.contexts.values_mut().for_each(|context| {
+            if let sentry::protocol::Context::Other(fields) = context {
+                fields.values_mut().for_each(|v| {
+                    financial::mask_json(v);
+                });
+            }
+        });
         Some(event)
     }));
     options.before_breadcrumb = Some(Arc::new(|mut crumb: Breadcrumb| {
@@ -64,17 +75,70 @@ pub(super) fn sentry(mut options: sentry::ClientOptions) -> sentry::ClientOption
     options
 }
 
-/// OTLP logs, every body and attribute masked as the tracing bridge sets it.
+/// OTLP logs, every body and attribute masked as the tracing bridge sets it,
+/// and OTLP spans, every attribute and event (a log line inside a span)
+/// masked as they are exported.
 #[cfg(feature = "otel")]
 pub(super) mod otel {
     use std::borrow::Cow;
-    use std::time::SystemTime;
+    use std::time::{Duration, SystemTime};
 
     use opentelemetry::logs::{AnyValue, LogRecord, Logger, LoggerProvider, Severity};
-    use opentelemetry::{InstrumentationScope, Key, SpanId, TraceFlags, TraceId};
+    use opentelemetry::{Array, InstrumentationScope, Key, SpanId, TraceFlags, TraceId, Value};
+    use opentelemetry_sdk::error::OTelSdkResult;
     use opentelemetry_sdk::logs::SdkLoggerProvider;
+    use opentelemetry_sdk::trace::{SpanData, SpanExporter};
+    use opentelemetry_sdk::Resource;
 
     use crate::financial;
+
+    #[derive(Debug)]
+    pub(in crate::logging) struct Spans<E>(pub E);
+
+    impl<E: SpanExporter> SpanExporter for Spans<E> {
+        fn export(
+            &self,
+            batch: Vec<SpanData>,
+        ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
+            self.0.export(batch.into_iter().map(masked_span).collect())
+        }
+
+        fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+            self.0.shutdown_with_timeout(timeout)
+        }
+
+        fn force_flush(&self) -> OTelSdkResult {
+            self.0.force_flush()
+        }
+
+        fn set_resource(&mut self, resource: &Resource) {
+            self.0.set_resource(resource)
+        }
+    }
+
+    pub(in crate::logging) fn masked_span(mut span: SpanData) -> SpanData {
+        span.attributes
+            .iter_mut()
+            .for_each(|kv| mask_value(&mut kv.value));
+        span.events.events.iter_mut().for_each(|event| {
+            event.name = financial::masked_text(&event.name).into();
+            event
+                .attributes
+                .iter_mut()
+                .for_each(|kv| mask_value(&mut kv.value));
+        });
+        span
+    }
+
+    fn mask_value(value: &mut Value) {
+        match value {
+            Value::String(s) => *s = financial::masked_text(s.as_str()).into(),
+            Value::Array(Array::String(items)) => items
+                .iter_mut()
+                .for_each(|s| *s = financial::masked_text(s.as_str()).into()),
+            _ => {}
+        }
+    }
 
     pub(in crate::logging) struct Provider(pub SdkLoggerProvider);
 
@@ -204,6 +268,43 @@ mod tests {
         assert_eq!(otel::masked(AnyValue::Int(4)), AnyValue::Int(4));
     }
 
+    #[cfg(feature = "otel")]
+    #[test]
+    fn exported_spans_are_masked() {
+        use opentelemetry::trace::{Event, SpanContext, SpanKind, Status};
+        use opentelemetry::{InstrumentationScope, KeyValue, SpanId};
+        use opentelemetry_sdk::trace::{SpanData, SpanEvents, SpanLinks};
+        let mut events = SpanEvents::default();
+        events.events.push(Event::new(
+            "paid GB82 WEST 1234 5698 7654 32",
+            std::time::SystemTime::now(),
+            vec![KeyValue::new("card", "4111 1111 1111 1111")],
+            0,
+        ));
+        let span = SpanData {
+            span_context: SpanContext::empty_context(),
+            parent_span_id: SpanId::INVALID,
+            parent_span_is_remote: false,
+            span_kind: SpanKind::Internal,
+            name: "turn".into(),
+            start_time: std::time::SystemTime::now(),
+            end_time: std::time::SystemTime::now(),
+            attributes: vec![KeyValue::new("task", "sort code 12-34-56")],
+            dropped_attributes_count: 0,
+            events,
+            links: SpanLinks::default(),
+            status: Status::Unset,
+            instrumentation_scope: InstrumentationScope::builder("test").build(),
+        };
+        let masked = otel::masked_span(span);
+        assert_eq!(masked.attributes[0].value.as_str(), "sort code ••-••-••");
+        assert_eq!(masked.events.events[0].name, "paid •••• 5432");
+        assert_eq!(
+            masked.events.events[0].attributes[0].value.as_str(),
+            "card •••• 1111"
+        );
+    }
+
     #[cfg(feature = "sentry")]
     #[test]
     fn sentry_events_are_masked() {
@@ -212,7 +313,18 @@ mod tests {
             message: Some("sort code 12-34-56".into()),
             ..Default::default()
         };
+        let mut event = event;
+        event.contexts.insert(
+            "Rust Tracing Fields".into(),
+            sentry::protocol::Context::Other(
+                [("iban".to_string(), "GB82WEST12345698765432".into())].into(),
+            ),
+        );
         let sent = (options.before_send.unwrap())(event).unwrap();
         assert_eq!(sent.message.as_deref(), Some("sort code ••-••-••"));
+        assert!(matches!(
+            &sent.contexts["Rust Tracing Fields"],
+            sentry::protocol::Context::Other(fields) if fields["iban"] == "•••• 5432"
+        ));
     }
 }

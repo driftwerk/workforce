@@ -530,27 +530,27 @@ impl Bind {
     }
 }
 
-/// `progress` with its turn recorded: its tools mark the agent busy, and
-/// its end is recorded once the turn's own task ends; the files it
-/// delivered are put on its answer.
 /// Whether the turn that gave `result` in session `session_id` read
 /// something private: a call that brought it in, or the session read before.
 fn read_private(
-    result: &workforce_agent::runner::RunResult,
+    result: Option<&workforce_agent::runner::RunResult>,
     sessions: &dyn workforce_common::session::SessionStore,
     session_id: &str,
 ) -> bool {
-    result
-        .tool_invocations
-        .iter()
-        .any(|i| workforce_common::seal::answer_read(&i.tool_name, &i.output))
-        || sessions
-            .get(session_id)
-            .ok()
-            .flatten()
-            .is_some_and(|s| s.read_personal())
+    result.is_some_and(|r| {
+        r.tool_invocations
+            .iter()
+            .any(|i| workforce_common::seal::answer_read(&i.tool_name, &i.output))
+    }) || sessions
+        .get(session_id)
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.read_personal())
 }
 
+/// `progress` with its turn recorded: its tools mark the agent busy, and
+/// its end is recorded once the turn's own task ends; the files it
+/// delivered are put on its answer.
 fn observed(
     progress: MessageProgress,
     watch: Watch,
@@ -596,12 +596,10 @@ fn observed(
         drop(guard);
         match joined {
             Ok(result) => {
-                let (outcome, read) = match &result {
-                    Ok(r) => (
-                        Ok(r.response.as_str()),
-                        read_private(r, sessions.as_ref(), &ran_in),
-                    ),
-                    Err(e) => (Err(format!("{e:#}")), false),
+                let read = read_private(result.as_ref().ok(), sessions.as_ref(), &ran_in);
+                let outcome = match &result {
+                    Ok(r) => Ok(r.response.as_str()),
+                    Err(e) => Err(format!("{e:#}")),
                 };
                 watch.finish(outcome, read).await;
                 if let Some(bind) = bind {

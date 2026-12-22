@@ -431,7 +431,7 @@ fn init_otel() -> Result<Option<OtelProviders>> {
         .map_err(|e| eyre::eyre!("OTLP span exporter build failed: {e}"))?;
 
     let trace_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-        .with_batch_exporter(trace_exporter)
+        .with_batch_exporter(masked::otel::Spans(trace_exporter))
         .with_sampler(sampler)
         .with_resource(resource.clone())
         .build();

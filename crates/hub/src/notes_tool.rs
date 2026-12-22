@@ -374,260 +374,14 @@ impl NotesTool {
         .await
     }
 
-    /// Apply the agent's effective `agent_recall_scope` so `read_daily`
-    /// honours the same Shared/Isolated narrowing as the recall surfaces.
-    /// For long-lived services prefer [`Self::with_live_config`], which
-    /// tracks hot-reloads.
-    pub fn with_recall_scope(mut self, scope: AgentRecallScope) -> Self {
-        self.recall_scope = scope;
-        self
-    }
-
-    /// Track the live resolved config so a hot-reloaded `agent_recall_scope`
-    /// takes effect on the next `read_daily` call, matching the per-turn
-    /// injection paths.
-    pub fn with_live_config(mut self, resolved: crate::resolved_config::ConfigCell) -> Self {
-        self.resolved = Some(resolved);
-        self
-    }
-
-    fn effective_recall_scope(&self) -> AgentRecallScope {
-        self.resolved
-            .as_ref()
-            .map(|cell| cell.snapshot().memory.agent_recall_scope)
-            .unwrap_or(self.recall_scope)
-    }
-
-    /// Inject the agent's session store so ownership checks honour the
-    /// configured (JSONL or Postgres) backend instead of constructing their own.
-    pub fn with_sessions(
-        mut self,
-        sessions: Arc<dyn workforce_common::session::SessionStore>,
-    ) -> Self {
-        self.sessions = Some(sessions);
-        self
-    }
-
-    /// Resolve the session ID: prefer explicit input, fall back to task-local.
-    fn resolve_session_id(&self, explicit: Option<&str>) -> Option<String> {
-        if let Some(sid) = explicit {
-            if !sid.is_empty() {
-                return Some(sid.to_string());
-            }
-        }
-        workforce_agent::runner::CURRENT_SESSION_ID
-            .try_with(|s| s.clone())
-            .ok()
-    }
-
-    /// True if the requesting principal is allowed to inspect the named
-    /// session via this tool. The current task-local session is always
-    /// allowed (the agent runner already validated the principal at dispatch).
-    /// For any other session_id the requester must match the on-disk owner.
-    /// Sessions that don't exist on disk return `true` because notes-only
-    /// sessions live in `MemoryManager`, not `JsonlSessionStore`. Used by
-    /// DW-522 to gate `list_tasks` against arbitrary session ids.
-    fn caller_owns_session(&self, session_id: &str) -> Result<bool> {
-        use workforce_common::session::{JsonlSessionStore, SessionStore};
-
-        let current_session = workforce_agent::runner::CURRENT_SESSION_ID
-            .try_with(|s| s.clone())
-            .ok();
-        if current_session.as_deref() == Some(session_id) {
-            return Ok(true);
-        }
-
-        let Some(uid) = crate::user_config::current_identity_id() else {
-            return Ok(false);
-        };
-        // Honour the injected (configured-backend) store; fall back to a JSONL
-        // store on the workspace for the storeless `new` (local/test) path.
-        let session = match self.sessions.as_ref() {
-            Some(sessions) => sessions.get(session_id)?,
-            None => JsonlSessionStore::new(&self.workspace)?.get(session_id)?,
-        };
-        match session {
-            Some(s) => Ok(s.owner == uid),
-            None => Ok(true),
-        }
-    }
-
-    async fn store_memory(&self, content: &str, layer: MemoryLayer, source: MemorySource) -> bool {
-        let Some(ref store) = self.store else {
-            return false;
-        };
-
-        let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
-        let tags = [
-            format!("source:{}", source.as_str()),
-            format!("date:{date}"),
-        ]
-        .into_iter()
-        .chain(workforce_agent::security::monitor::provenance_tag())
-        .collect();
-
-        let mut memory = Memory::new(content, layer, self.agent_id.clone())
-            .with_tags(tags)
-            .with_source(source);
-
-        if let Ok(uid) = workforce_agent::runner::CURRENT_USER_ID.try_with(|u| u.clone()) {
-            if !uid.is_empty() {
-                memory = memory.with_identity_id(uid);
-            }
-        }
-
-        match store.remember(memory).await {
-            Ok(id) => {
-                tracing::debug!(memory_id = %id, "Memory stored in vector store");
-                true
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "Vector store write failed — falling back to file");
-                false
-            }
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct NotesInput {
-    action: String,
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    date: Option<String>,
-    #[serde(default)]
-    session_id: Option<String>,
-    #[serde(default)]
-    task_id: Option<String>,
-    #[serde(default)]
-    target_session_id: Option<String>,
-    /// Opt-in flag for `list_tasks` / `list_all_tasks`. Without it, completed
-    /// and cancelled tasks are filtered out — listings answer "what's still
-    /// open?" instead of "what ever existed?".
-    #[serde(default)]
-    include_completed: Option<bool>,
-}
-
-fn task_json(t: &&SessionTask) -> serde_json::Value {
-    serde_json::json!({
-        "id": t.id,
-        "description": t.description,
-        "status": t.status.to_string(),
-    })
-}
-
-fn filter_visible(
-    tasks: &[SessionTask],
-    include_completed: bool,
-) -> impl Iterator<Item = &SessionTask> {
-    tasks
-        .iter()
-        .filter(move |t| include_completed || matches!(t.status, SessionTaskStatus::Active))
-}
-
-#[async_trait]
-impl Tool for NotesTool {
-    fn name(&self) -> &str {
-        "notes"
-    }
-
-    fn description(&self) -> &str {
-        "Manage notes/tasks: write, read, list, delete, search, archive"
-    }
-
-    fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": [
-                        "write_human", "write_technical",
-                        "write_daily", "read_daily",
-                        "set_task", "get_task", "clear_task",
-                        "add_task", "complete_task", "list_tasks", "list_all_tasks", "move_task",
-                        "append_memory",
-                        "write_profile"
-                    ],
-                    "description": "Action to perform. `write_profile` replaces the current user's 'Learned Preferences' profile with a distilled narrative (called from the per-user consolidation job)."
-                },
-                "content": {
-                    "type": "string",
-                    "description": "Content to write (for write_daily"
-                },
-                "date": {
-                    "type": "string",
-                    "description": "Date in YYYY-MM-DD format (for read_daily"
-                },
-                "session_id": {
-                    "type": "string",
-                    "description": "Session ID — auto-resolved from context if omitted"
-                },
-                "task_id": {
-                    "type": "string",
-                    "description": "Task ID (for complete_task, move_task)"
-                },
-                "target_session_id": {
-                    "type": "string",
-                    "description": "Target session ID (for move_task)"
-                },
-                "include_completed": {
-                    "type": "boolean",
-                    "description": "For list_tasks / list_all_tasks: include completed and cancelled tasks. Defaults to false — listings answer 'what's still open?'"
-                }
-            },
-            "required": ["action"]
-        })
-    }
-
-    async fn execute(&self, input: serde_json::Value) -> Result<ToolResult> {
-        let start = Instant::now();
-        let input: NotesInput =
-            serde_json::from_value(input).map_err(|e| eyre::eyre!("Invalid notes input: {}", e))?;
-
-        let mgr = match workforce_agent::runner::CURRENT_USER_ID.try_with(|u| u.clone()) {
-            Ok(uid) if !uid.is_empty() => MemoryManager::for_user(&self.workspace, &uid),
-            _ => MemoryManager::new(&self.workspace),
-        };
-
-        let keeps = KEEPS.contains(&input.action.as_str());
-        if keeps && workforce_agent::personal::read() {
-            return self.keep_sealed(input.content, start).await;
-        }
-        let mut input = input;
-        let mut masked = None;
-        if keeps
-            && input
-                .content
-                .as_deref()
-                .is_some_and(workforce_common::financial::contains)
-        {
-            let elapsed = || start.elapsed().as_millis() as u64;
-            match keep_financial(
-                self.sealed.clone().or_else(crate::sealed::installed),
-                self.agent_id.as_str(),
-                input.content.as_deref().unwrap_or_default(),
-            )
-            .await?
-            {
-                FinancialKeep::Sealed(output) => return Ok(ToolResult::success(output, elapsed())),
-                FinancialKeep::Full => {
-                    return Ok(ToolResult::failure(
-                        crate::sealed::turn::SEALED_FULL,
-                        elapsed(),
-                    ))
-                }
-                FinancialKeep::Masked { content, note } => {
-                    input.content = Some(content);
-                    masked = Some(note);
-                }
-            }
-        }
-        input.content = input
-            .content
-            .map(|c| workforce_common::financial::masked_text(&c));
-        let result: Result<ToolResult> = async { match input.action.as_str() {
+    /// Carries out `input`'s action, its content already kept as it may be.
+    async fn act(
+        &self,
+        input: NotesInput,
+        mgr: MemoryManager,
+        start: Instant,
+    ) -> Result<ToolResult> {
+        match input.action.as_str() {
             "write_daily" => {
                 let content = match input.content {
                     Some(c) if !c.is_empty() => c,
@@ -1084,9 +838,263 @@ impl Tool for NotesTool {
                 ),
                 start.elapsed().as_millis() as u64,
             )),
-        } }
-        .await;
-        let mut result = result?;
+        }
+    }
+
+    /// Apply the agent's effective `agent_recall_scope` so `read_daily`
+    /// honours the same Shared/Isolated narrowing as the recall surfaces.
+    /// For long-lived services prefer [`Self::with_live_config`], which
+    /// tracks hot-reloads.
+    pub fn with_recall_scope(mut self, scope: AgentRecallScope) -> Self {
+        self.recall_scope = scope;
+        self
+    }
+
+    /// Track the live resolved config so a hot-reloaded `agent_recall_scope`
+    /// takes effect on the next `read_daily` call, matching the per-turn
+    /// injection paths.
+    pub fn with_live_config(mut self, resolved: crate::resolved_config::ConfigCell) -> Self {
+        self.resolved = Some(resolved);
+        self
+    }
+
+    fn effective_recall_scope(&self) -> AgentRecallScope {
+        self.resolved
+            .as_ref()
+            .map(|cell| cell.snapshot().memory.agent_recall_scope)
+            .unwrap_or(self.recall_scope)
+    }
+
+    /// Inject the agent's session store so ownership checks honour the
+    /// configured (JSONL or Postgres) backend instead of constructing their own.
+    pub fn with_sessions(
+        mut self,
+        sessions: Arc<dyn workforce_common::session::SessionStore>,
+    ) -> Self {
+        self.sessions = Some(sessions);
+        self
+    }
+
+    /// Resolve the session ID: prefer explicit input, fall back to task-local.
+    fn resolve_session_id(&self, explicit: Option<&str>) -> Option<String> {
+        if let Some(sid) = explicit {
+            if !sid.is_empty() {
+                return Some(sid.to_string());
+            }
+        }
+        workforce_agent::runner::CURRENT_SESSION_ID
+            .try_with(|s| s.clone())
+            .ok()
+    }
+
+    /// True if the requesting principal is allowed to inspect the named
+    /// session via this tool. The current task-local session is always
+    /// allowed (the agent runner already validated the principal at dispatch).
+    /// For any other session_id the requester must match the on-disk owner.
+    /// Sessions that don't exist on disk return `true` because notes-only
+    /// sessions live in `MemoryManager`, not `JsonlSessionStore`. Used by
+    /// DW-522 to gate `list_tasks` against arbitrary session ids.
+    fn caller_owns_session(&self, session_id: &str) -> Result<bool> {
+        use workforce_common::session::{JsonlSessionStore, SessionStore};
+
+        let current_session = workforce_agent::runner::CURRENT_SESSION_ID
+            .try_with(|s| s.clone())
+            .ok();
+        if current_session.as_deref() == Some(session_id) {
+            return Ok(true);
+        }
+
+        let Some(uid) = crate::user_config::current_identity_id() else {
+            return Ok(false);
+        };
+        // Honour the injected (configured-backend) store; fall back to a JSONL
+        // store on the workspace for the storeless `new` (local/test) path.
+        let session = match self.sessions.as_ref() {
+            Some(sessions) => sessions.get(session_id)?,
+            None => JsonlSessionStore::new(&self.workspace)?.get(session_id)?,
+        };
+        match session {
+            Some(s) => Ok(s.owner == uid),
+            None => Ok(true),
+        }
+    }
+
+    async fn store_memory(&self, content: &str, layer: MemoryLayer, source: MemorySource) -> bool {
+        let Some(ref store) = self.store else {
+            return false;
+        };
+
+        let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let tags = [
+            format!("source:{}", source.as_str()),
+            format!("date:{date}"),
+        ]
+        .into_iter()
+        .chain(workforce_agent::security::monitor::provenance_tag())
+        .collect();
+
+        let mut memory = Memory::new(content, layer, self.agent_id.clone())
+            .with_tags(tags)
+            .with_source(source);
+
+        if let Ok(uid) = workforce_agent::runner::CURRENT_USER_ID.try_with(|u| u.clone()) {
+            if !uid.is_empty() {
+                memory = memory.with_identity_id(uid);
+            }
+        }
+
+        match store.remember(memory).await {
+            Ok(id) => {
+                tracing::debug!(memory_id = %id, "Memory stored in vector store");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Vector store write failed — falling back to file");
+                false
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct NotesInput {
+    action: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    date: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    target_session_id: Option<String>,
+    /// Opt-in flag for `list_tasks` / `list_all_tasks`. Without it, completed
+    /// and cancelled tasks are filtered out — listings answer "what's still
+    /// open?" instead of "what ever existed?".
+    #[serde(default)]
+    include_completed: Option<bool>,
+}
+
+fn task_json(t: &&SessionTask) -> serde_json::Value {
+    serde_json::json!({
+        "id": t.id,
+        "description": t.description,
+        "status": t.status.to_string(),
+    })
+}
+
+fn filter_visible(
+    tasks: &[SessionTask],
+    include_completed: bool,
+) -> impl Iterator<Item = &SessionTask> {
+    tasks
+        .iter()
+        .filter(move |t| include_completed || matches!(t.status, SessionTaskStatus::Active))
+}
+
+#[async_trait]
+impl Tool for NotesTool {
+    fn name(&self) -> &str {
+        "notes"
+    }
+
+    fn description(&self) -> &str {
+        "Manage notes/tasks: write, read, list, delete, search, archive"
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "write_human", "write_technical",
+                        "write_daily", "read_daily",
+                        "set_task", "get_task", "clear_task",
+                        "add_task", "complete_task", "list_tasks", "list_all_tasks", "move_task",
+                        "append_memory",
+                        "write_profile"
+                    ],
+                    "description": "Action to perform. `write_profile` replaces the current user's 'Learned Preferences' profile with a distilled narrative (called from the per-user consolidation job)."
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Content to write (for write_daily"
+                },
+                "date": {
+                    "type": "string",
+                    "description": "Date in YYYY-MM-DD format (for read_daily"
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "Session ID — auto-resolved from context if omitted"
+                },
+                "task_id": {
+                    "type": "string",
+                    "description": "Task ID (for complete_task, move_task)"
+                },
+                "target_session_id": {
+                    "type": "string",
+                    "description": "Target session ID (for move_task)"
+                },
+                "include_completed": {
+                    "type": "boolean",
+                    "description": "For list_tasks / list_all_tasks: include completed and cancelled tasks. Defaults to false — listings answer 'what's still open?'"
+                }
+            },
+            "required": ["action"]
+        })
+    }
+
+    async fn execute(&self, input: serde_json::Value) -> Result<ToolResult> {
+        let start = Instant::now();
+        let input: NotesInput =
+            serde_json::from_value(input).map_err(|e| eyre::eyre!("Invalid notes input: {}", e))?;
+
+        let mgr = match workforce_agent::runner::CURRENT_USER_ID.try_with(|u| u.clone()) {
+            Ok(uid) if !uid.is_empty() => MemoryManager::for_user(&self.workspace, &uid),
+            _ => MemoryManager::new(&self.workspace),
+        };
+
+        let keeps = KEEPS.contains(&input.action.as_str());
+        if keeps && workforce_agent::personal::read() {
+            return self.keep_sealed(input.content, start).await;
+        }
+        let mut input = input;
+        let mut masked = None;
+        if keeps
+            && input
+                .content
+                .as_deref()
+                .is_some_and(workforce_common::financial::contains)
+        {
+            let elapsed = || start.elapsed().as_millis() as u64;
+            match keep_financial(
+                self.sealed.clone().or_else(crate::sealed::installed),
+                self.agent_id.as_str(),
+                input.content.as_deref().unwrap_or_default(),
+            )
+            .await?
+            {
+                FinancialKeep::Sealed(output) => return Ok(ToolResult::success(output, elapsed())),
+                FinancialKeep::Full => {
+                    return Ok(ToolResult::failure(
+                        crate::sealed::turn::SEALED_FULL,
+                        elapsed(),
+                    ))
+                }
+                FinancialKeep::Masked { content, note } => {
+                    input.content = Some(content);
+                    masked = Some(note);
+                }
+            }
+        }
+        input.content = input
+            .content
+            .map(|c| workforce_common::financial::masked_text(&c));
+        let mut result = self.act(input, mgr, start).await?;
         if let Some(note) = masked.filter(|_| result.success) {
             result.output["masked"] = serde_json::json!(note);
         }

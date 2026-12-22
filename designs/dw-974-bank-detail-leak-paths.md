@@ -133,19 +133,23 @@ The agent keeps what it needs through sealed memory. `memory remember` with cont
 | P10 | Floor gists and paragraph | `PgFloorStore::put_gist` (`Gist::masked`) and `put_summary` | Gists are written only from the turns stored under P9, so nothing private reaches the model. The written text is masked before it is put | `ops_are_kept_with_identifiers_masked` |
 | P11 | Notices and popups, and their Slack copies | `notices::send::admitted` | Title and body masked. A notice sent from a read run is kept as "Something private from the agent" with the body "Open your conversation with them to read it", so neither the ledger nor the Slack copy holds it | `a_notice_from_a_read_run_says_nothing_private` |
 | P12 | Needs-you items and approval cards | `runner::approval_detail` (every approval card, Slack and Desk), `sentinel_asks`, boss ask cards (`boss_links::asks`), Desk updates | The shown detail is built from a masked copy of the input, and the shown texts are scrubbed. The pending call's own input is kept verbatim, because it is the call that will run, and it is deleted when decided | `approval_detail_prefers_tool_summary_then_falls_back_to_shape` |
-| P13 | Slack posts the hub makes itself | `slack_manager::sanitize_outbound` (and through it `boss_links`, `boss`), plus the callers that bypass it: `boss_links/slack.rs` `post`, `scheduler::slack_dm`, `desk_issues`, `slack_onboarding` | All of them go through `sanitize_outbound`, which also masks identifiers | `hub_posts_to_slack_are_masked` |
+| P13 | Slack posts the hub makes itself | `slack_manager::sanitize_outbound` (and through it `boss_links`, `boss`), plus the callers that bypass it: `boss_links/slack.rs` `post`, `scheduler::slack_dm`, and Claude Code chat's `outbound` and `text_outbound` (every card, edit and answer) | Text masked, and blocks through `mask_json` | `slack_posts_mask_bank_details` |
 | P14 | Email relays | None: the hub sends no email of its own. `email_journal` keeps message ids and folders, never bodies | Nothing to change | review |
 | P15 | Logs, formatted | `logging::setup_logging`'s fmt writer, the `BufferLayer` | A `MaskingWriter` masks each formatted event, and the buffer masks each message | `logged_lines_are_masked` |
-| P16 | Logs exported to Sentry and OTLP | `sentry::init`'s `before_send` and `before_breadcrumb`, and a masking `LoggerProvider` wrapper the tracing bridge logs through (a `LogProcessor` can't change attributes) | Messages, bodies and attributes masked | `sentry_events_are_masked`, `exported_logs_are_masked` |
+| P16 | Logs exported to Sentry and OTLP | `sentry::init`'s `before_send` (message, exception, extra, tags and the tracing fields `sentry-tracing` puts in `contexts`) and `before_breadcrumb`; a masking `LoggerProvider` wrapper the tracing bridge logs through (a `LogProcessor` can't change attributes); a masking `SpanExporter` for spans, whose events are the log lines inside them | Messages, bodies, attributes and span events masked | `sentry_events_are_masked`, `exported_logs_are_masked`, `exported_spans_are_masked` |
 | P17 | Log lines carrying a turn's text | `turn_event::emit_line` (task, response), `advisor_loop` previews, vLLM's text-delta line | Through `personal::shown`, and a bank tool's preview through `tool_output_kept` | `a_read_turn_logs_nothing_it_read` |
 | P18 | Execution traces | `runner::redacted_tool_result_trace`, and the rounds written at `write_round` | Rounds are masked too. Read runs are already skipped (`trace_writer`) | `trace_rounds_are_masked` |
 | P19 | Artifact index | `artifact_index::indexed_text` | Masked before it is embedded or indexed | `the_artifact_index_holds_no_identifier` |
+| P19b | Training chunks (ingested source documents) | `training::pipeline::chunk_body`, and the chunk's tags | Masked before they are hashed and kept, whatever memory store the hub or the CLI opened. The original upload stays where it was stashed, as the person's own file (P23) | `chunk_body_masks_bank_details` |
 | P20 | Desk Memory, handoff, knows, sight | `HubRedactor::stored` (`desk_memory.rs`) | Its spans include `financial::findings` | `desk_memory_masks_identifiers` |
-| P21 | Desk rooms, line, boss outbox, ticket comments (hub-side Desk crate) | `rooms.rs`, `line_store.rs`, `boss_outbox.rs` and `ticket_comments.rs` inserts | Body masked at insert. These are shared places, where the bank is never read | `desk_shared_places_mask_identifiers` |
+| P21 | Desk rooms, line (and its edits), boss outbox, ticket comments, Needs-you items, boss decisions, handed requests and their words owed, said-done, the boss inbox (hub-side Desk crate) | `rooms.rs`, `line_store.rs`, `boss_outbox.rs`, `ticket_comments.rs`, `open_item_store::item_open` (`NewItem::masked`, its key too), `decision_store`, `handed_store`, `said_done_store`, `boss/store/postgres::record_in` | Text masked at write | `desk_shared_places_mask_identifiers` |
+| P21b | Boss conversations' CLI transcripts | `boss::transcript::KeptTranscripts::keep` | Masked before they are hashed, compressed and kept, so a conversation put back on another replica holds no identifier | review |
+| P21c | Cost rows, the sentinel audit log | `CostTracker::record` (`description`), `sentinel_asks::AuditLog::ran` (`detail`) | Masked at write | review |
 | P22 | Session and agent exports | `gateway::session_export`, `transfer::export` | The session export through `mask_json`; a bundle's transcripts through `scrub_jsonl` (the sweep's step), and its memories masked | covered by `scrub_message` tests |
 | P23 | Attachments | `desk_attachments` | The person's own files in their own conversation, served only to them, for the retention period. They are not text the hub wrote. A file the agent makes in a read run is a tool call the person asked for in their private place (DW-719). Nothing to change | review |
 | P24 | Digest, consolidation, extraction, experiential learning, `tool_session`, `sessions` read-back | Existing `personal_read` gates | Unchanged. P3 and P8 mask identifiers in unmarked sessions | existing |
 | P25 | Desk app (`workforce-desk`) | None: it keeps no conversation text (only choices and digests in localStorage) | Nothing to change | review |
+| P26 | Desk tickets and plans, workflow run state, decision records | None, by choice | Tickets and plans sync both ways with Linear and Jira, so a masked body would be written back over the tracker's. A workflow's variables are what its later steps run on. Decision records are kept only where an install turns them on, as evaluation data | review |
 
 ## The scrub: one sweep for secrets and identifiers
 
@@ -171,8 +175,8 @@ The job is idempotent and reports what it changed. It runs:
 | Store | What it does | Reported as |
 |---|---|---|
 | Sessions | Not this job: the scheduled scrub's cursor is renamed for the scrub that masks, so every agent's sweep starts again from the first session and drains its backlog in batches. The admin route's manual sweep does all at once | `messages_masked` in the sweep's report |
-| Memories | Lists each agent's memories. One that `financial::contains` and has an identity is kept sealed (`SealedMemory::keep` under `{private}`, its owner and agent), then removed with `purge_memories`, which reaches Weaviate, pgvector and the vellev mirror. One with no identity, or where the hub keeps nothing sealed, is remembered again masked, and the original purged | `memories_sealed`, `memories_masked` |
-| Notes files | The agent's `MEMORY.md`, daily notes, profile and human notes, rewritten masked | `notes_masked` |
+| Memories | Lists each person's memories with the agent (`identities`, then a list per identity). One whose content holds an identifier is kept sealed (`SealedMemory::keep` under `{private}`, its owner and agent), then removed with `purge_memories`, which reaches Weaviate, pgvector and the vellev mirror. One whose tags alone hold it has those tags sealed, then masked. Where the hub keeps nothing sealed, or the person keeps all they may, it is left whole. Memories kept for no person are no one's to seal, and are left | `memories_sealed`, `memories_left` |
+| Notes files | A person's notes (`memory/users/<id>/…`, `users/<id>.md`): each line holding an identifier is sealed to them, then the file is rewritten masked, only if it still says what was read. Notes that are no one's (`MEMORY.md`, the agent's shared `memory/`) are left | `notes_sealed`, `notes_left` |
 | Floor | Turns (task, doing, answer, question), gists and paragraphs, rewritten masked in place by `PgFloorStore::mask_stored` | `floor_rows_masked` |
 | Desk shared places | Rooms, line, outbox and comments, rewritten masked in place | `desk_rows_masked` |
 
@@ -181,7 +185,7 @@ Seal-then-purge order means a crash in between leaves the item twice: sealed, an
 With two replicas:
 - the leader gate means only one runs the job, at boot and on demand (the route refuses elsewhere);
 - in that process, runs queue on one lock, so a boot run and an asked-for run never overlap;
-- every step is idempotent, so a run interrupted by a leader change is finished by the next leader. Masked text matches no detector. A masked copy's id is a v5 UUID of the memory it replaces, kept only if it isn't there yet. A sealed keep is skipped when the same content is sealed already;
+- every step is idempotent, so a run interrupted by a leader change is finished by the next leader. Masked text matches no detector. A sealed keep is skipped when the same content is sealed already;
 - floor and Desk rows are rewritten only if they still say what was read (compare and set), so a concurrent write is never lost;
 - the per-agent scheduled sweep stays on every replica, as it is today, because its in-place step is idempotent under each store's row lock.
 
@@ -193,7 +197,7 @@ With two replicas:
 - **Very long text.** Detectors are linear (`regex`). The validation work is bounded by the number of candidate runs.
 - **JSON numbers.** Under an identifier key, a number is replaced by the masked string. Elsewhere numbers are left as they are, because amounts are Layer 2.
 - **Idempotence.** Every masked form matches no detector, and a replaced bank answer is skipped by name.
-- **No sealed store, or no identity.** P1 and P2 fall back to masked plain memory, and the backfill to masked memory. Nothing is ever lost.
+- **No sealed store, or no identity.** P1 and P2 fall back to masked plain memory. The backfill never destroys what it can't seal first: it leaves it whole and counts it.
 - **The person's live message.** It is never masked while the turn may still need it (Transcripts 3).
 
 ## False positives the tests pin

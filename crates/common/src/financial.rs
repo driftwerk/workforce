@@ -169,25 +169,25 @@ const IDENTIFIER_KEYS: &[&str] = &[
 ];
 
 static IBAN_HEAD: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)\b[a-z]{2}\d{2}").expect("iban regex"));
+    Lazy::new(|| Regex::new(r"\b[A-Za-z]{2}[0-9]{2}").expect("iban regex"));
 
 static DIGIT_RUN: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\b\d+(?:[ -]\d+)*\b").expect("digit-run regex"));
+    Lazy::new(|| Regex::new(r"\b[0-9]+(?:[ -][0-9]+)*\b").expect("digit-run regex"));
 
 static SORT_CODE_WORDS: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)\bsort[ -]?code\b[^\d\n]{0,24}?\b(\d{2}[- ]?\d{2}[- ]?\d{2})\b")
+    Regex::new(r"(?i)\bsort[ -]?code\b[^0-9\n]{0,24}?\b([0-9]{2}[- ]?[0-9]{2}[- ]?[0-9]{2})\b")
         .expect("sort-code regex")
 });
 
 static ACCOUNT_WORDS: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)\b(?:account\s*(?:number|no\.?|num|#)|acc(?:t|ount)?\s*no\.?|acct|a/c|routing\s*(?:number|no\.?)|aba)(?:\b|\s|:)[^\d\n]{0,24}?\b(\d(?:[ -]?\d){5,16})\b",
+        r"(?i)\b(?:account\s*(?:number|no\.?|num|#)|acc(?:t|ount)?\s*no\.?|acct|a/c|routing\s*(?:number|no\.?)|aba)(?:\b|\s|:)[^0-9\n]{0,24}?\b([0-9](?:[ -]?[0-9]){5,16})\b",
     )
     .expect("account regex")
 });
 
 static SORT_CODE_WITH_ACCOUNT: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"\b(\d{2}(?:-\d{2}-| \d{2} )\d{2})[ \t,;:/|]{1,4}(\d{8})\b")
+    Regex::new(r"\b([0-9]{2}(?:-[0-9]{2}-| [0-9]{2} )[0-9]{2})[ \t,;:/|]{1,4}([0-9]{8})\b")
         .expect("sort-code-with-account regex")
 });
 
@@ -208,7 +208,8 @@ pub fn findings(text: &str) -> Vec<Finding> {
         ))
         .chain(captured(&SORT_CODE_WORDS, text, 1, Kind::SortCode))
         .chain(
-            captured(&ACCOUNT_WORDS, text, 1, Kind::BankAccount).filter(|f| !not_a_bank(text, f)),
+            captured(&ACCOUNT_WORDS, text, 1, Kind::BankAccount)
+                .filter(|f| !not_a_bank(text, f) && !DATE.is_match(&text[f.start..f.end])),
         )
         .collect()
 }
@@ -261,7 +262,7 @@ fn mask_json_at(value: &mut Value, depth: u8) -> bool {
     match value {
         Value::Object(map) if depth > 0 => map.iter_mut().fold(false, |acc, (key, v)| {
             let changed = match identifier_key(key) {
-                Some(kind) => mask_whole(kind, v),
+                Some(kind) => mask_whole(kind, v, depth - 1),
                 None => mask_json_at(v, depth - 1),
             };
             changed || acc
@@ -290,11 +291,22 @@ fn identifier_key(key: &str) -> Option<Kind> {
 }
 
 /// Masks `value`, held under a key naming `kind`, whole; a value already
-/// masked, or with too few digits to be one, is left.
-fn mask_whole(kind: Kind, value: &mut Value) -> bool {
+/// masked, or with too few digits to be one, is left. A list or object
+/// there is masked through, each of its values whole.
+fn mask_whole(kind: Kind, value: &mut Value, depth: u8) -> bool {
     let raw = match value {
         Value::String(s) => s.clone(),
         Value::Number(n) => n.to_string(),
+        Value::Array(items) if depth > 0 => {
+            return items
+                .iter_mut()
+                .fold(false, |acc, v| mask_whole(kind, v, depth - 1) || acc)
+        }
+        Value::Object(map) if depth > 0 => {
+            return map
+                .values_mut()
+                .fold(false, |acc, v| mask_whole(kind, v, depth - 1) || acc)
+        }
         _ => return false,
     };
     let digits = raw.chars().filter(char::is_ascii_digit).count();
@@ -341,6 +353,13 @@ fn not_a_bank(text: &str, found: &Finding) -> bool {
     NOT_A_BANK.is_match(&head[..keyword])
 }
 
+/// A date written with hyphens or spaces, which an account number after its
+/// word never is ("acct opened 2026-12-22").
+static DATE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^(?:[0-9]{4}[- ][0-9]{2}[- ][0-9]{2}|[0-9]{2}[- ][0-9]{2}[- ][0-9]{4})$")
+        .expect("date regex")
+});
+
 static ACCOUNT_KEYWORD: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\b(?:account|acc|acct|a/c|routing|aba)\b").expect("keyword regex")
 });
@@ -367,8 +386,9 @@ fn ibans(text: &str) -> impl Iterator<Item = Finding> + '_ {
 }
 
 /// The IBAN starting at `start`, when the country's length of characters
-/// there (single spaces allowed between them) ends on a boundary and passes
-/// the mod-97 check.
+/// there (single spaces allowed between them) ends on a boundary, is mostly
+/// digits after its check digits (as every country's account part is, and
+/// no run of words), and passes the mod-97 check.
 fn iban_at(text: &str, start: usize) -> Option<Finding> {
     let country = text[start..start + 2].to_ascii_uppercase();
     let length = IBAN_LENGTHS
@@ -396,11 +416,14 @@ fn iban_at(text: &str, start: usize) -> Option<Finding> {
         .chars()
         .next()
         .is_some_and(|c| c.is_ascii_alphanumeric());
-    (compact.len() == length && bounded && mod97(&compact)).then_some(Finding {
-        start,
-        end,
-        kind: Kind::Iban,
-    })
+    let mostly_digits =
+        |bban: &str| bban.bytes().filter(u8::is_ascii_digit).count() * 2 >= bban.len();
+    (compact.len() == length && bounded && mostly_digits(&compact[4..]) && mod97(&compact))
+        .then_some(Finding {
+            start,
+            end,
+            kind: Kind::Iban,
+        })
 }
 
 fn mod97(iban: &str) -> bool {
@@ -422,7 +445,9 @@ fn cards(text: &str) -> impl Iterator<Item = Finding> + '_ {
 }
 
 /// The card numbers in one run of digit groups starting at `offset`: the
-/// longest stretch of whole groups that is one, then the rest of the run.
+/// longest stretch of whole groups that is one, then the rest of the run. A
+/// stretch of more than one group is a card only when every group is
+/// printed as cards are (3 to 6 digits), so a row of figures is never one.
 fn card_in(run: &str, offset: usize) -> Vec<Finding> {
     let groups: Vec<(usize, usize)> = run
         .split([' ', '-'])
@@ -432,22 +457,33 @@ fn card_in(run: &str, offset: usize) -> Vec<Finding> {
             Some(span)
         })
         .collect();
-    let digits_between =
-        |from: usize, to: usize| groups[from..=to].iter().map(|(s, e)| e - s).sum::<usize>();
-    let mut found = Vec::new();
-    let mut from = 0;
-    while from < groups.len() {
-        let best = (from..groups.len())
+    let card_at = |from: usize| {
+        let stretches = groups[from..]
+            .iter()
+            .scan(0usize, |digits, (s, e)| {
+                *digits += e - s;
+                (*digits <= 19).then_some(*digits)
+            })
+            .enumerate()
+            .map(|(n, digits)| (from + n, digits))
+            .collect::<Vec<_>>();
+        stretches
+            .into_iter()
             .rev()
-            .filter(|&to| (13..=19).contains(&digits_between(from, to)))
+            .filter(|&(to, digits)| (13..=19).contains(&digits) && printed(&groups[from..=to]))
+            .map(|(to, _)| to)
             .find(|&to| {
                 let digits: String = run[groups[from].0..groups[to].1]
                     .chars()
                     .filter(char::is_ascii_digit)
                     .collect();
                 is_card(&digits)
-            });
-        match best {
+            })
+    };
+    let mut found = Vec::new();
+    let mut from = 0;
+    while from < groups.len() {
+        match card_at(from) {
             Some(to) => {
                 found.push(Finding {
                     start: offset + groups[from].0,
@@ -460,6 +496,12 @@ fn card_in(run: &str, offset: usize) -> Vec<Finding> {
         }
     }
     found
+}
+
+/// Whether `groups` are printed as a card number is: one run, or groups of
+/// 3 to 6 digits.
+fn printed(groups: &[(usize, usize)]) -> bool {
+    groups.len() == 1 || groups.iter().all(|(s, e)| (3..=6).contains(&(e - s)))
 }
 
 fn is_card(digits: &str) -> bool {
@@ -535,6 +577,12 @@ mod tests {
             "pay GB82WEST12345698765432.".to_string(),
             "iban: gb82 west 1234 5698 7654 32 and more".to_string(),
             "DE89 3704 0044 0532 0130 00".to_string(),
+            "MT84 MALT 0110 0001 2345 MTLC AST0 01S".to_string(),
+            "QA58DOHB00001234567890ABCDEFG".to_string(),
+            "SC18 SSCB 1101 0000 0000 0000 1497 USD".to_string(),
+            "MU17BOMM0101101030300200000MUR".to_string(),
+            "LC55HEMM000100010012001200023015".to_string(),
+            "BR1800360305000010009795493C1".to_string(),
         ] {
             assert_eq!(kinds(&text), vec![Kind::Iban], "{text}");
         }
@@ -609,9 +657,31 @@ mod tests {
             "AWS account no. 123456789012, arn:aws:iam::123456789012:role/deploy",
             "call +44 7911 123456",
             "order 4111111111111112 shipped",
+            "scores 4 12 30 2025 1100 7 82 today",
+            "no92 out cat for to who the",
+            "acct opened 2026-12-22 and closed 22-12-2026",
         ] {
             assert!(findings(text).is_empty(), "{text}");
         }
+    }
+
+    #[test]
+    fn digits_and_letters_beyond_ascii_are_never_read_as_identifiers() {
+        for text in [
+            "\u{212A}A12 3456 7890 1234 5678 90",
+            "\u{0664}\u{0661}\u{0661}\u{0661}\u{0661}\u{0661}\u{0661}\u{0661}",
+            "card \u{FF14}\u{FF11}\u{FF11}\u{FF11} 1111 1111 1111",
+        ] {
+            assert!(findings(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_long_run_of_figures_is_read_in_linear_time() {
+        let figures = "12 ".repeat(200_000);
+        let started = std::time::Instant::now();
+        assert!(findings(&figures).is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
@@ -629,6 +699,7 @@ mod tests {
             "account_number": 12345678,
             "sortCode": "12-34-56",
             "nested": [{ "iban": "GB82WEST12345698765432" }],
+            "routing_number": ["021000021", { "primary": 87654321 }],
             "number": "•••• 1234",
             "amount": 1234.56,
         });
@@ -640,6 +711,7 @@ mod tests {
                 "account_number": "•••• 5678",
                 "sortCode": "••-••-••",
                 "nested": [{ "iban": "•••• 5432" }],
+                "routing_number": ["•••• 0021", { "primary": "•••• 4321" }],
                 "number": "•••• 1234",
                 "amount": 1234.56,
             })

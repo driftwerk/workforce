@@ -285,10 +285,12 @@ impl Tool for MemoryTool {
 
         // What a conversation that read something private keeps is sealed
         // to all it read, never plain memory.
-        if input.action == "remember" && (input.sealed || workforce_agent::personal::read()) {
+        let keeps =
+            input.action == "remember" || (input.action == "pin" && input.memory_id.is_none());
+        if keeps && (input.sealed || workforce_agent::personal::read()) {
             return self.handle_remember_sealed(input, start).await;
         }
-        if input.action == "remember"
+        if keeps
             && input
                 .content
                 .as_deref()
@@ -366,7 +368,10 @@ impl MemoryTool {
             FinancialKeep::Full => Ok(ToolResult::failure(SEALED_FULL, elapsed())),
             FinancialKeep::Masked { content, note } => {
                 input.content = Some(content);
-                let mut result = self.handle_remember(input, start).await?;
+                let mut result = match input.action.as_str() {
+                    "pin" => self.handle_pin(input, start).await?,
+                    _ => self.handle_remember(input, start).await?,
+                };
                 if result.success {
                     result.output["masked"] = serde_json::json!(note);
                 }

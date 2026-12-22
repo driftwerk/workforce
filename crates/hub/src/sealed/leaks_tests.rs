@@ -605,20 +605,7 @@ const IBAN: &str = "GB82 WEST 1234 5698 7654 32";
 
 /// Every file the notes tool wrote under `dir`, read whole.
 fn notes_written(dir: &std::path::Path) -> String {
-    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-        std::fs::read_dir(dir)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .flat_map(|e| match e.path().is_dir() {
-                        true => walk(&e.path()),
-                        false => vec![e.path()],
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-    walk(dir)
+    crate::financial_backfill::walk(dir)
         .iter()
         .filter_map(|p| std::fs::read_to_string(p).ok())
         .collect()
@@ -729,4 +716,31 @@ async fn a_read_run_writes_no_note_in_plain_text() {
     assert!(ok);
     assert_eq!(out["status"], "sealed");
     assert!(!notes_written(kat.dir.path()).contains("£212"));
+}
+
+#[tokio::test]
+async fn pinning_an_iban_keeps_it_sealed_and_a_read_run_s_pin_too() {
+    let kat = Kat::new();
+    let (ok, out, _) = as_person(
+        "ann",
+        in_desk_dm(conversation(kat.memory(json!({
+            "action": "pin",
+            "content": format!("rent goes to {IBAN}"),
+        })))),
+    )
+    .await;
+    assert!(ok);
+    assert_eq!(out["status"], "sealed");
+    let (ok, out, _) = as_person(
+        "ann",
+        in_desk_dm(conversation(async {
+            workforce_agent::personal::calling("bank.balances");
+            kat.memory(json!({ "action": "pin", "content": "balance is £212" }))
+                .await
+        })),
+    )
+    .await;
+    assert!(ok);
+    assert_eq!(out["status"], "sealed");
+    assert_eq!(kat.plain_memories().await, 0, "nothing plain was kept");
 }

@@ -23,6 +23,11 @@ pub struct Column {
 /// Rows read at once.
 const BATCH: i64 = 500;
 
+/// What every identifier holds somewhere (a sort code's three pairs, or six
+/// digits a card, an account or an IBAN has in a row or in groups): rows
+/// without it are never read.
+const DIGITS: &str = "[0-9]{2}[ -]?[0-9]{2}[ -]?[0-9]{2}";
+
 /// Desk's shared places: what rooms, the line, the outbox and ticket
 /// comments say.
 const DESK_COLUMNS: [Column; 4] = [
@@ -66,7 +71,7 @@ pub async fn mask_column(db: &(impl GenericClient + Sync), column: Column) -> Re
     } = column;
     let select = format!(
         "SELECT ({key})::text, ({name})::text FROM {table} \
-         WHERE ({key})::text > $1 AND ({name})::text ~ '[0-9]{{4}}' \
+         WHERE ({key})::text > $1 AND ({name})::text ~ '{DIGITS}' \
          ORDER BY 1 LIMIT {BATCH}"
     );
     let value = if json { "($2::text)::jsonb" } else { "$2" };
@@ -136,6 +141,10 @@ mod tests {
         );
         assert_eq!(masked("order 12345678 shipped", false), None);
         assert_eq!(
+            masked("sort code 12-34-56", false).as_deref(),
+            Some("sort code ••-••-••")
+        );
+        assert_eq!(
             masked(r#"{"text":"card 4111 1111 1111 1111"}"#, true).as_deref(),
             Some(r#"{"text":"card •••• 1111"}"#)
         );
@@ -157,12 +166,13 @@ mod tests {
                 .unwrap()
                 .execute(
                     "INSERT INTO room_messages (id, room_id, author, content, hop, created_at) \
-                     VALUES ($1, $2, 'you', 'pay GB82 WEST 1234 5698 7654 32', 0, $3)",
-                    &[&id, &room.id, &now_micros()],
+                     VALUES ($1, $2, 'you', 'pay GB82 WEST 1234 5698 7654 32', 0, $3), \
+                     ($4, $2, 'you', 'sort code 12-34-56', 0, $3)",
+                    &[&id, &room.id, &now_micros(), &uuid::Uuid::new_v4()],
                 )
                 .await
                 .unwrap();
-            assert_eq!(store.mask_stored().await.unwrap(), 1);
+            assert_eq!(store.mask_stored().await.unwrap(), 2);
             assert_eq!(store.mask_stored().await.unwrap(), 0);
             let content: String = store
                 .pool()

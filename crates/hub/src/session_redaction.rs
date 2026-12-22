@@ -119,10 +119,19 @@ fn read_cursor(workspace: &Path) -> DateTime<Utc> {
         .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
 }
 
+/// The cursor of the sweep that scrubbed secrets alone, which nothing reads
+/// once [`cursor_path`]'s is written.
+const SECRETS_ONLY_CURSOR: &str = ".sessions-redaction-cursor";
+
 fn write_cursor(workspace: &Path, at: DateTime<Utc>) {
     let path = cursor_path(workspace);
-    if let Err(e) = std::fs::write(&path, at.to_rfc3339()) {
-        tracing::warn!(error = %e, path = %path.display(), "failed to persist redaction cursor");
+    match std::fs::write(&path, at.to_rfc3339()) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(workspace.join(SECRETS_ONLY_CURSOR));
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, path = %path.display(), "failed to persist redaction cursor")
+        }
     }
 }
 

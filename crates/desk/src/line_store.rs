@@ -980,7 +980,7 @@ impl DeskStore {
                              WHERE id = $1 AND sender ->> 'kind' = 'you' \
                              AND delivery IN ('queued', 'held') RETURNING {COLUMNS}"
                         ),
-                        &[&id, &text],
+                        &[&id, &workforce_common::financial::masked_text(text)],
                     )
                     .await?
             }
