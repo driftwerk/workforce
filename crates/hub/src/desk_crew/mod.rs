@@ -31,6 +31,7 @@ use crate::serve::AgentService;
 
 mod actions;
 mod answer;
+pub(crate) mod asks_in_tool;
 mod assignments;
 mod away;
 mod backoff;

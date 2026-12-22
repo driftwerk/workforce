@@ -27,7 +27,7 @@ use super::{apart, CrewHub};
 
 /// Every `crew.*` tool: the ones it has at every level first (its reads,
 /// and what it asks of the person, which is never gated).
-pub const READ: [&str; 29] = [
+pub const READ: [&str; 30] = [
     "crew.overview",
     LOGINS,
     "crew.activity",
@@ -49,6 +49,7 @@ pub const READ: [&str; 29] = [
     super::preferences::PREFERENCES,
     super::directives::NAME,
     super::cadence_tool::NAME,
+    super::asks_in_tool::NAME,
     super::github::PR,
     super::github::BRANCH,
     super::github::CI,
@@ -60,7 +61,7 @@ pub const READ: [&str; 29] = [
 ];
 /// The tools of [`READ`] that can change something (what the boss owes,
 /// what it was told, how it is run): every other one only looks.
-const KEEPS: [&str; 10] = [
+const KEEPS: [&str; 11] = [
     super::items::ASK,
     super::items::CLOSE,
     super::items::PROMISE,
@@ -69,6 +70,7 @@ const KEEPS: [&str; 10] = [
     super::preferences::PREFERENCES,
     super::directives::NAME,
     super::cadence_tool::NAME,
+    super::asks_in_tool::NAME,
     super::watches::WATCH,
     super::watches::WATCHES,
 ];
@@ -85,6 +87,7 @@ fn only_reads(keeps: &str, input: &Value) -> bool {
         super::cadence_tool::NAME => {
             super::cadence_tool::changes(input).is_ok_and(|c| c.is_empty())
         }
+        super::asks_in_tool::NAME => super::asks_in_tool::only_reads(input),
         super::watches::WATCHES => input["end"].is_null(),
         _ => false,
     }
@@ -586,6 +589,7 @@ impl CrewTool {
             }
             super::directives::NAME => Box::pin(crew.directives_tool(b, input)).await,
             super::cadence_tool::NAME => crew.cadence_tool(b, input).await,
+            super::asks_in_tool::NAME => crew.asks_in_tool(b, input).await,
             // The person's GitHub, as them: no scope of Desk's to keep to.
             super::github::PR => crew.pr_tool(&b.service, input).await,
             super::github::BRANCH | super::github::CI => super::github::read(
@@ -1361,6 +1365,7 @@ pub(crate) fn describe(name: &str) -> &'static str {
             super::preferences::PREFERENCES => super::preferences::PREFERENCES_DESCRIPTION,
             super::directives::NAME => super::directives::DESCRIPTION,
             super::cadence_tool::NAME => super::cadence_tool::DESCRIPTION,
+            super::asks_in_tool::NAME => super::asks_in_tool::DESCRIPTION,
             super::board::NAME => super::board::DESCRIPTION,
             super::find::NAME => super::find::DESCRIPTION,
             super::notifications::NAME => super::notifications::DESCRIPTION,
@@ -1442,6 +1447,7 @@ pub(crate) fn schema(name: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
         }
         super::directives::NAME => super::directives::schema(),
         super::cadence_tool::NAME => super::cadence_tool::schema(),
+        super::asks_in_tool::NAME => super::asks_in_tool::schema(),
         super::board::NAME => super::board::schema(),
         super::find::NAME => super::find::schema(),
         super::notifications::NAME => super::notifications::schema(),
