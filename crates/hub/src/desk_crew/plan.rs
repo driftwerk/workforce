@@ -31,7 +31,7 @@ use workforce_common::oversight::{Level, Oversight};
 use workforce_core::budget::Status;
 use workforce_desk::board::TicketState;
 use workforce_desk::crew::{
-    self, By, Crew as _, Extras, Kind, MachineSession, MentionedPlan, Party, PartyKind,
+    self, By, Extras, Kind, MachineSession, MentionedPlan, Party, PartyKind,
 };
 use workforce_desk::model::{DeskEvent, Engine, Exited, SessionState};
 use workforce_desk::open_item::{NewItem, OpenItem, OpenKind};
