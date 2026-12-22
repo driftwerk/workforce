@@ -237,7 +237,7 @@ pub trait PendingApprovalStore: Send + Sync {
     fn claim_reminder(&self, request_id: &str, had: u32, to: u32) -> Result<bool>;
 
     /// Record that `request_id` was delivered in `batch`, with no Desk card
-    /// (the Floor alone groups it).
+    /// (the Floor alone groups it), unless it is on a card already.
     fn set_batch(&self, request_id: &str, batch: &str) -> Result<()>;
 
     /// First-wins, across replicas: the card `batch` is asked on now, which
@@ -251,6 +251,20 @@ pub trait PendingApprovalStore: Send + Sync {
         batch: &str,
         proposed: &ApprovalCard,
     ) -> Result<ApprovalCard>;
+
+    /// Record that the message of `batch`'s card standing since `since` was
+    /// posted.
+    fn card_posted(&self, batch: &str, since: DateTime<Utc>) -> Result<()>;
+
+    /// First-wins, across replicas: the cards left unposted whose posting
+    /// was last tried before `stale`, each with its batch, that a pending
+    /// request is still on; each is marked tried at `now`, so only the
+    /// caller that took it posts it.
+    fn unposted_cards(
+        &self,
+        stale: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(String, ApprovalCard)>>;
 
     /// What the card `card` (its message id) of `batch` lists for
     /// `approver`: the batch's requests that name them among their

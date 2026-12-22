@@ -196,6 +196,32 @@ pub(crate) fn batches_contract(store: &dyn PendingApprovalStore) {
         "a folded card keeps listing its own, not the next card's"
     );
 
+    let later = Utc::now() + chrono::Duration::hours(1);
+    assert_eq!(
+        store.unposted_cards(later, later).unwrap(),
+        [("b1".to_string(), reopened.clone())],
+        "a card claimed and never posted is taken to be posted again"
+    );
+    assert!(
+        store.unposted_cards(later, later).unwrap().is_empty(),
+        "once taken, no one else takes it"
+    );
+    store.card_posted("b1", reopened.since).unwrap();
+    let much_later = later + chrono::Duration::hours(1);
+    assert!(
+        store
+            .unposted_cards(much_later, much_later)
+            .unwrap()
+            .is_empty(),
+        "a posted card is never posted again"
+    );
+    store.set_batch(&third, "b9").unwrap();
+    assert_eq!(
+        store.get(&third).unwrap().unwrap().batch.as_deref(),
+        Some("b1"),
+        "a request on a card stays on it"
+    );
+
     let floor = asked();
     store.set_batch(&floor, "b2").unwrap();
     let row = store.get(&floor).unwrap().unwrap();
@@ -353,11 +379,11 @@ fn sum_holders(
         })
 }
 
-/// One row per request raised and per approver slot, by who it names.
 /// Forgets the cards of batches none of whose requests are kept any more.
 const UNHELD_CARDS: &str = "DELETE FROM approval_cards WHERE NOT EXISTS \
      (SELECT 1 FROM pending_approvals p WHERE p.batch = approval_cards.batch)";
 
+/// One row per request raised and per approver slot, by who it names.
 const HOLDER_ROWS: &str =
     "SELECT requester_id, COUNT(*) FROM pending_approvals GROUP BY requester_id \
      UNION ALL SELECT approver_id, COUNT(*) FROM pending_approval_targets GROUP BY approver_id";
