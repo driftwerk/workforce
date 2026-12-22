@@ -14,6 +14,133 @@ use crate::adapters::utils::{coerce_to_u64, instance_choices, LiveInstances};
 use super::app_auth::AppError;
 use super::client::GithubClient;
 
+use workforce_agent::tools::view::{ApprovalView, FieldKind, FieldSpec, Undo, ViewSpec};
+
+const ISSUE_CREATE_VIEW: ViewSpec = ViewSpec {
+    one: "open an issue",
+    many: "open {n} issues",
+    service: "GitHub",
+    connection: &["/repo"],
+    fields: &[
+        FieldSpec::new("Title", FieldKind::Text, &["/title"]),
+        FieldSpec::new("Labels", FieldKind::Tag, &["/labels"]),
+        FieldSpec::new("Description", FieldKind::Text, &["/body"]),
+    ],
+    undo: Undo::Undoable,
+};
+
+const ISSUE_UPDATE_VIEW: ViewSpec = ViewSpec {
+    one: "update an issue",
+    many: "update {n} issues",
+    fields: &[
+        FieldSpec::new("Issue", FieldKind::Mono, &["/number"]),
+        FieldSpec::new("State", FieldKind::Tag, &["/state"]),
+        FieldSpec::new("Title", FieldKind::Text, &["/title"]),
+        FieldSpec::new("Labels", FieldKind::Tag, &["/labels"]),
+    ],
+    ..ISSUE_CREATE_VIEW
+};
+
+const ISSUE_COMMENT_VIEW: ViewSpec = ViewSpec {
+    one: "comment on an issue",
+    many: "comment on {n} issues",
+    fields: &[
+        FieldSpec::new("Issue", FieldKind::Mono, &["/number"]),
+        FieldSpec::new("Comment", FieldKind::Text, &["/body"]),
+    ],
+    undo: Undo::Irreversible,
+    ..ISSUE_CREATE_VIEW
+};
+
+const PR_CREATE_VIEW: ViewSpec = ViewSpec {
+    one: "open a pull request",
+    many: "open {n} pull requests",
+    fields: &[
+        FieldSpec::new("Title", FieldKind::Text, &["/title"]),
+        FieldSpec::new("From", FieldKind::Mono, &["/head"]),
+        FieldSpec::new("Into", FieldKind::Mono, &["/base"]),
+        FieldSpec::new("Draft", FieldKind::Tag, &["/draft"]),
+    ],
+    ..ISSUE_CREATE_VIEW
+};
+
+const PR_UPDATE_VIEW: ViewSpec = ViewSpec {
+    one: "update a pull request",
+    many: "update {n} pull requests",
+    fields: &[
+        FieldSpec::new("Pull request", FieldKind::Mono, &["/number"]),
+        FieldSpec::new("Title", FieldKind::Text, &["/title"]),
+        FieldSpec::new("State", FieldKind::Tag, &["/state"]),
+        FieldSpec::new("Into", FieldKind::Mono, &["/base"]),
+    ],
+    ..ISSUE_CREATE_VIEW
+};
+
+const PR_REVIEW_VIEW: ViewSpec = ViewSpec {
+    one: "review a pull request",
+    many: "review {n} pull requests",
+    fields: &[
+        FieldSpec::new("Pull request", FieldKind::Mono, &["/number"]),
+        FieldSpec::new("Verdict", FieldKind::Tag, &["/event"]),
+        FieldSpec::new("Comment", FieldKind::Text, &["/body"]),
+    ],
+    undo: Undo::Irreversible,
+    ..ISSUE_CREATE_VIEW
+};
+
+const PR_COMMENT_VIEW: ViewSpec = ViewSpec {
+    one: "comment on a pull request",
+    many: "comment on {n} pull requests",
+    fields: &[
+        FieldSpec::new("Pull request", FieldKind::Mono, &["/number"]),
+        FieldSpec::new("Comment", FieldKind::Text, &["/body"]),
+    ],
+    undo: Undo::Irreversible,
+    ..ISSUE_CREATE_VIEW
+};
+
+const PR_MERGE_VIEW: ViewSpec = ViewSpec {
+    one: "merge a pull request",
+    many: "merge {n} pull requests",
+    fields: &[
+        FieldSpec::new("Pull request", FieldKind::Mono, &["/number"]),
+        FieldSpec::new("How", FieldKind::Tag, &["/merge_method"]),
+        FieldSpec::new("Commit title", FieldKind::Text, &["/commit_title"]),
+        FieldSpec::new("Delete branch", FieldKind::Tag, &["/delete_branch"]),
+    ],
+    undo: Undo::Irreversible,
+    ..ISSUE_CREATE_VIEW
+};
+
+const BRANCH_CREATE_VIEW: ViewSpec = ViewSpec {
+    one: "create a branch",
+    many: "create {n} branches",
+    fields: &[
+        FieldSpec::new("Branch", FieldKind::Mono, &["/branch"]),
+        FieldSpec::new("From", FieldKind::Mono, &["/from"]),
+    ],
+    ..ISSUE_CREATE_VIEW
+};
+
+const BRANCH_DELETE_VIEW: ViewSpec = ViewSpec {
+    one: "delete a branch",
+    many: "delete {n} branches",
+    fields: &[FieldSpec::new("Branch", FieldKind::Mono, &["/branch"])],
+    undo: Undo::Delete,
+    ..ISSUE_CREATE_VIEW
+};
+
+const WORKFLOW_RERUN_VIEW: ViewSpec = ViewSpec {
+    one: "re-run a workflow",
+    many: "re-run {n} workflows",
+    fields: &[
+        FieldSpec::new("Run", FieldKind::Mono, &["/run_id"]),
+        FieldSpec::new("Every job", FieldKind::Tag, &["/all_jobs"]),
+    ],
+    undo: Undo::Irreversible,
+    ..ISSUE_CREATE_VIEW
+};
+
 /// Wrap a JSON string field with security boundary markers if it contains content.
 pub(super) fn wrap_field(value: &serde_json::Value, source: &str) -> serde_json::Value {
     match value.as_str() {
@@ -721,6 +848,10 @@ impl Tool for GithubCreateIssueTool {
         "github.create_issue"
     }
 
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(ISSUE_CREATE_VIEW.render(input))
+    }
+
     fn description(&self) -> &str {
         "Create a new issue in a GitHub repository."
     }
@@ -1384,6 +1515,10 @@ impl Tool for GithubPrCreateTool {
         "github.pr_create"
     }
 
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(PR_CREATE_VIEW.render(input))
+    }
+
     fn description(&self) -> &str {
         "Create a new pull request in a GitHub repository."
     }
@@ -1704,6 +1839,10 @@ impl Tool for GithubPrReviewTool {
         "github.pr_review"
     }
 
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(PR_REVIEW_VIEW.render(input))
+    }
+
     fn description(&self) -> &str {
         "Submit a review on a pull request. APPROVE and REQUEST_CHANGES are submitted as the GitHub App identity when one is configured (the token cannot review its own pull requests); without an App, or when the App is not installed on the repository, the body is posted as a plain comment and the result says so (submitted: false, fallback: comment). COMMENT is always posted as the token."
     }
@@ -1944,6 +2083,10 @@ impl Tool for GithubPrCommentTool {
         "github.pr_comment"
     }
 
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(PR_COMMENT_VIEW.render(input))
+    }
+
     fn description(&self) -> &str {
         "Add a comment to a pull request."
     }
@@ -2072,6 +2215,10 @@ impl GithubPrMergeTool {
 impl Tool for GithubPrMergeTool {
     fn name(&self) -> &str {
         "github.pr_merge"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(PR_MERGE_VIEW.render(input))
     }
 
     fn description(&self) -> &str {
@@ -2316,6 +2463,10 @@ impl Tool for GithubIssueCommentTool {
         "github.issue_comment"
     }
 
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(ISSUE_COMMENT_VIEW.render(input))
+    }
+
     fn description(&self) -> &str {
         "Add a comment to a GitHub issue or pull request."
     }
@@ -2426,6 +2577,10 @@ impl GithubIssueUpdateTool {
 impl Tool for GithubIssueUpdateTool {
     fn name(&self) -> &str {
         "github.issue_update"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(ISSUE_UPDATE_VIEW.render(input))
     }
 
     fn description(&self) -> &str {
@@ -3248,6 +3403,10 @@ impl Tool for GithubBranchCreateTool {
         "github.branch_create"
     }
 
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(BRANCH_CREATE_VIEW.render(input))
+    }
+
     fn description(&self) -> &str {
         "Create a new branch from a specific ref (branch name or commit SHA)."
     }
@@ -3385,6 +3544,10 @@ impl GithubBranchDeleteTool {
 impl Tool for GithubBranchDeleteTool {
     fn name(&self) -> &str {
         "github.branch_delete"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(BRANCH_DELETE_VIEW.render(input))
     }
 
     fn description(&self) -> &str {
@@ -4074,6 +4237,10 @@ impl Tool for GithubWorkflowRerunTool {
         "github.workflow_rerun"
     }
 
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(WORKFLOW_RERUN_VIEW.render(input))
+    }
+
     fn description(&self) -> &str {
         "Re-run a GitHub Actions workflow run. By default re-runs only failed jobs."
     }
@@ -4179,6 +4346,10 @@ impl GithubPrUpdateTool {
 impl Tool for GithubPrUpdateTool {
     fn name(&self) -> &str {
         "github.pr_update"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(PR_UPDATE_VIEW.render(input))
     }
 
     fn description(&self) -> &str {
@@ -6431,6 +6602,33 @@ mod tests {
                 .contains("commit statuses couldn't be read"),
             "{:?}",
             merge.error
+        );
+    }
+
+    #[test]
+    fn a_pull_request_write_is_shown_by_its_repository_and_branches() {
+        use workforce_agent::tools::view::Undo;
+        let opened = PR_CREATE_VIEW.render(&serde_json::json!({
+            "owner": "acme",
+            "repo": "site",
+            "title": "Faster builds",
+            "head": "fast-builds",
+            "base": "main"
+        }));
+        assert_eq!(opened.action.sentence(1), "open a pull request in GitHub");
+        assert_eq!(opened.connection.as_deref(), Some("site"));
+        assert_eq!(
+            opened.summary(),
+            "Title: Faster builds · From: fast-builds · Into: main"
+        );
+        let merged = PR_MERGE_VIEW.render(&serde_json::json!({ "repo": "site", "number": 7 }));
+        assert_eq!(merged.summary(), "Pull request: 7");
+        assert_eq!(merged.undo, Undo::Irreversible);
+        assert_eq!(
+            BRANCH_DELETE_VIEW
+                .render(&serde_json::json!({ "branch": "old" }))
+                .undo,
+            Undo::Delete
         );
     }
 }

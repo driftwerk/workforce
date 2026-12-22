@@ -532,8 +532,10 @@ impl Desk {
     /// overseer, the Floor's gists), in the order a switch takes them (the
     /// default first), when each is known to be full, and since when a
     /// refusal heard of it is over (its last sign-in or success). Never
-    /// their tokens ([`Desk::pool_token`]); one whose sign-in can't be used
-    /// is left out.
+    /// their tokens ([`Desk::pool_token`]); one whose sign-in is gone is
+    /// left out, and one that couldn't be read just now is offered still:
+    /// the hub passes it over only briefly, so a passing keychain failure
+    /// never shuts out the one account with room.
     #[allow(clippy::type_complexity)]
     pub fn pool_accounts(
         &self,
@@ -552,7 +554,10 @@ impl Desk {
             .filter(|a| {
                 a.engine == Engine::Claude
                     && st.signed_in_accounts.contains(&a.id)
-                    && !st.sign_in_problems.contains_key(&a.id)
+                    && st
+                        .sign_in_problems
+                        .get(&a.id)
+                        .is_none_or(|p| *p == accounts::SignInProblem::Unreadable)
             })
             .collect();
         accounts.sort_by_key(|a| !a.is_default);
@@ -581,7 +586,9 @@ impl Desk {
 
     /// Account `id`'s token, read from the store now for the one call of
     /// the hub's own it serves; never kept. The store may block, so never
-    /// under the state lock.
+    /// under the state lock. What the read found is kept as its sign-in's
+    /// standing, as a session's start keeps it, so Settings says when it
+    /// couldn't be read.
     pub fn pool_token(&self, id: Uuid) -> Option<AccountToken> {
         let is_claude = self
             .0
@@ -595,9 +602,17 @@ impl Desk {
         }
         let keys = Arc::clone(self.keys().ok()?);
         match keys.get(id) {
-            Ok(token) => token,
+            Ok(Some(token)) => {
+                self.sign_in_read(id, None);
+                Some(token)
+            }
+            Ok(None) => {
+                self.sign_in_read(id, Some(accounts::SignInProblem::Gone));
+                None
+            }
             Err(e) => {
-                tracing::warn!(account = %id, error = %format!("{e:#}"), "couldn't read an account's sign-in for the hub's own call");
+                tracing::warn!(account = %id, error = %format!("{e:#}"), "couldn't read an account's sign-in for the hub's own call; the hub's next account serves meanwhile");
+                self.sign_in_read(id, Some(accounts::SignInProblem::Unreadable));
                 None
             }
         }
@@ -914,13 +929,7 @@ impl Desk {
             .map_err(|e| DeskError::Internal(e.into()));
         let problem = match read {
             Ok(Ok(Some(token))) => {
-                let changed = {
-                    let mut st = self.0.state.lock();
-                    st.sign_in_problems.remove(&id).is_some() | st.signed_in_accounts.insert(id)
-                };
-                if changed {
-                    self.announce_accounts();
-                }
+                self.sign_in_read(id, None);
                 return Ok(token);
             }
             Ok(Ok(None)) => accounts::SignInProblem::Gone,
@@ -930,14 +939,7 @@ impl Desk {
             }
             Err(e) => return Err(e),
         };
-        {
-            let mut st = self.0.state.lock();
-            st.sign_in_problems.insert(id, problem);
-            if problem == accounts::SignInProblem::Gone {
-                st.signed_in_accounts.remove(&id);
-            }
-        }
-        self.announce_accounts();
+        self.sign_in_read(id, Some(problem));
         Err(DeskError::Conflict(match problem {
             accounts::SignInProblem::Gone => format!(
                 "{}'s sign-in is no longer in {store}: sign it in again in Settings → Engines",
@@ -948,6 +950,28 @@ impl Desk {
                 a.name
             ),
         }))
+    }
+
+    /// Account `id`'s sign-in was just read from the store: well (`None`),
+    /// or with `problem`, which Settings shows until a read goes well. One
+    /// no longer there is signed out. Every Desk is told of a change.
+    fn sign_in_read(&self, id: Uuid, problem: Option<accounts::SignInProblem>) {
+        let changed = {
+            let mut st = self.0.state.lock();
+            match problem {
+                None => {
+                    st.sign_in_problems.remove(&id).is_some() | st.signed_in_accounts.insert(id)
+                }
+                Some(problem) => {
+                    let gone = problem == accounts::SignInProblem::Gone
+                        && st.signed_in_accounts.remove(&id);
+                    (st.sign_in_problems.insert(id, problem) != Some(problem)) | gone
+                }
+            }
+        };
+        if changed {
+            self.announce_accounts();
+        }
     }
 
     /// Whether Claude Code, run as a session on `token` is (the session's
@@ -1656,8 +1680,8 @@ impl Desk {
         }
     }
 
-    /// What an account is called, for the ledger.
-    pub(super) fn account_name(&self, account: Option<Uuid>) -> Option<String> {
+    /// What an account is called, for the ledger and the plan its calls run on.
+    pub fn account_name(&self, account: Option<Uuid>) -> Option<String> {
         let id = account?;
         let st = self.0.state.lock();
         st.accounts

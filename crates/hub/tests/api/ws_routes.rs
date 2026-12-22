@@ -357,6 +357,7 @@ async fn a_desk_connection_sends_turns_the_agent_reads_in_their_place() {
         "desk.speech",
         "desk.progress",
         "desk.acts_on_its_own",
+        "desk.approval_batches",
     ];
     offered.extend(link);
     assert_eq!(

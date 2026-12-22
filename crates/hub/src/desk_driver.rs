@@ -23,14 +23,14 @@ use workforce_common::secret::KeySlot;
 use workforce_common::settings::{
     is_claude_oat, DeskLineReach, DeskRestore, LlmSpeechConfig, VaultActor, WorkforceConfig,
 };
-use workforce_common::subscription::SubscriptionKind;
+use workforce_common::subscription::{AgentOwner, CredentialTier, SubscriptionKind};
 use workforce_desk::engine::Engine;
 use workforce_desk::local::{self, Server};
 use workforce_desk::providers::Group;
 use workforce_desk::{
     AccountError, Accounts, Audio, Authorize, Desk, DeskStore, Fields, HolderOptions, HubInternal,
-    KeySource, Options, Provider, Realtime, RestorePolicy, Signed, Speak, SpeakError, Spec, Speech,
-    SpeechProvider, Standing, VoiceKey,
+    KeySource, Options, Provider, Realtime, RestorePolicy, Serving, Signed, Speak, SpeakError,
+    Spec, Speech, SpeechProvider, Standing, VoiceKey,
 };
 
 use crate::agent_llm::vault_provider_name;
@@ -38,10 +38,12 @@ use crate::credentials::{how_to_add, Caller, Legacy};
 use crate::desk_key_check::{refusal, Live, TestCall, Tried};
 use crate::desk_tools::DeskTool;
 use crate::gateway::{resolve_caller_context, GatewayState};
+use crate::hub_core::logins::install_pool;
 use crate::hub_core::logins::store as login_store;
 use crate::projects::layout::WorkRoots;
 use crate::serve::AgentService;
 use crate::skill_loader::CredScope;
+use crate::subscription::{login_state, CooldownStore, Credential, Miss, Vaults};
 use crate::vault::Vault;
 
 /// What a voice with `markup` is given of `text`, a sentence Desk has already
@@ -424,6 +426,46 @@ impl PlanSource {
         }?;
         Some(listed(&models))
     }
+
+    /// Which login a `kind` call of the hub's own for its person runs on
+    /// now: the plan's own sign-in in `vault`, else one of the person's
+    /// accounts, by name; when the own sign-in is at its limit, until when;
+    /// when none can serve, until when one can again.
+    fn serving(&self, kind: SubscriptionKind, vault: &Arc<Vault>) -> Serving {
+        let now = chrono::Utc::now();
+        let own_full_until = match login_state(
+            kind,
+            CredentialTier::SystemShared,
+            &Vaults {
+                agent: None,
+                global: Some(vault),
+            },
+            None,
+            &AgentOwner::Unowned,
+            CooldownStore::global(),
+            now,
+        ) {
+            Err(Miss::Cooling { until }) => Some(until),
+            _ => None,
+        };
+        match install_pool::hub_own_work_now(|| self.scope.probe(kind)) {
+            Ok(login) => Serving {
+                on: match &login.credential {
+                    Credential::Pooled(id) => install_pool::of(&login.slot.vault)
+                        .and_then(|pool| pool.name(id))
+                        .or_else(|| login.who()),
+                    Credential::Token(_) | Credential::ChatGpt(_) => None,
+                },
+                own_full_until,
+                none_until: None,
+            },
+            Err(no_login) => Serving {
+                on: None,
+                own_full_until,
+                none_until: no_login.serves_again_at(),
+            },
+        }
+    }
 }
 
 /// `models` as Desk words a model its provider lists.
@@ -783,21 +825,28 @@ impl HubAccounts {
 #[async_trait]
 impl Accounts for HubAccounts {
     async fn standing(&self, spec: &Spec) -> Standing {
-        let Some(vault) = self.vault.as_deref() else {
+        let Some(vault) = self.vault.as_ref() else {
             return Standing::default();
         };
         if let Some(kind) = plan(spec) {
             let connected = vault
                 .get(kind.vault_key())
                 .is_some_and(|v| !v.trim().is_empty());
-            let listed = match (&self.plans, connected) {
-                (Some(plans), true) => plans.listed(kind).await,
-                _ => None,
+            let (listed, serving) = match &self.plans {
+                Some(plans) => (
+                    match connected {
+                        true => plans.listed(kind).await,
+                        false => None,
+                    },
+                    Some(plans.serving(kind, vault)),
+                ),
+                None => (None, None),
             };
             return Standing {
                 connected,
-                installed: Vec::new(),
                 listed,
+                serving,
+                ..Standing::default()
             };
         }
         let Ok((kind, name)) = metered(spec) else {
@@ -807,8 +856,7 @@ impl Accounts for HubAccounts {
             // A key's account, or one on the person's Google login.
             return Standing {
                 connected: vault.find_account(name).is_some(),
-                installed: Vec::new(),
-                listed: None,
+                ..Standing::default()
             };
         }
         if spec.group != Group::Local {
@@ -843,8 +891,8 @@ impl Accounts for HubAccounts {
             };
             return Standing {
                 connected: key.is_some(),
-                installed: Vec::new(),
                 listed,
+                ..Standing::default()
             };
         }
         let (Some(server), Some((url, token))) = (Server::of(spec.id), self.endpoint(kind)) else {
@@ -856,7 +904,7 @@ impl Accounts for HubAccounts {
             // Ollama is connected when it answers; vLLM when it has an address.
             connected: installed.is_some() || server == Server::Vllm,
             installed: installed.unwrap_or_default(),
-            listed: None,
+            ..Standing::default()
         }
     }
 

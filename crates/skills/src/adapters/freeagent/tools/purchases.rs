@@ -1,6 +1,43 @@
 //! Buying: bills from suppliers and expenses people claim.
 
-use super::spec::{create, delete, get, list, update, Param, Resource, ToolSpec};
+use super::spec::{create, delete, get, list, update, Param, Resource, ToolSpec, CONNECTION};
+use workforce_agent::tools::view::{FieldKind, FieldSpec, Undo, ViewSpec};
+
+const BILL_CREATE_VIEW: ViewSpec = ViewSpec {
+    one: "record a supplier's bill",
+    many: "record {n} supplier bills",
+    service: "FreeAgent",
+    connection: CONNECTION,
+    fields: &[
+        FieldSpec::new("Supplier", FieldKind::Ref, &["/bill/contact"]),
+        FieldSpec::new("Date", FieldKind::Date, &["/bill/dated_on"]),
+        FieldSpec::new("Due", FieldKind::Date, &["/bill/due_on"]),
+        FieldSpec::new("Reference", FieldKind::Mono, &["/bill/reference"]),
+        FieldSpec::new("Comments", FieldKind::Text, &["/bill/comments"]),
+    ],
+    undo: Undo::Undoable,
+};
+
+const BILL_UPDATE_VIEW: ViewSpec = ViewSpec {
+    one: "change a bill",
+    many: "change {n} bills",
+    fields: &[
+        FieldSpec::new("Bill", FieldKind::Ref, &["/id"]),
+        FieldSpec::new("Supplier", FieldKind::Ref, &["/bill/contact"]),
+        FieldSpec::new("Date", FieldKind::Date, &["/bill/dated_on"]),
+        FieldSpec::new("Due", FieldKind::Date, &["/bill/due_on"]),
+        FieldSpec::new("Reference", FieldKind::Mono, &["/bill/reference"]),
+    ],
+    ..BILL_CREATE_VIEW
+};
+
+const BILL_DELETE_VIEW: ViewSpec = ViewSpec {
+    one: "delete a bill",
+    many: "delete {n} bills",
+    fields: &[FieldSpec::new("Bill", FieldKind::Ref, &["/id"])],
+    undo: Undo::Delete,
+    ..BILL_CREATE_VIEW
+};
 
 const BILL: Resource = Resource::new("bills", "bill");
 const EXPENSE: Resource = Resource::new("expenses", "expense");
@@ -63,15 +100,17 @@ pub(super) fn specs() -> Vec<ToolSpec> {
             BILL,
             BILL_FIELDS,
             vec![],
-        ),
+        )
+        .viewed(BILL_CREATE_VIEW),
         update(
             "freeagent.bill_update",
             "Change a bill (only the fields given change). In bill_items, a line with its `url` \
              changes that line, `{url, _destroy: 1}` removes it, and one without `url` is added.",
             BILL,
             "the fields to change, as on freeagent.bill_create",
-        ),
-        delete("freeagent.bill_delete", "Delete a bill.", BILL),
+        )
+        .viewed(BILL_UPDATE_VIEW),
+        delete("freeagent.bill_delete", "Delete a bill.", BILL).viewed(BILL_DELETE_VIEW),
         list(
             "freeagent.expenses_list",
             "List expenses people have claimed, paged.",

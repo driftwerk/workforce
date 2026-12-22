@@ -304,6 +304,7 @@ async fn a_routed_approval_needs_its_approver_alone_and_is_decided_once_and_a_ne
                         chat: false,
                         origin: None,
                         content_scope: None,
+                        source: None,
                     },
                     None,
                     None,
@@ -364,6 +365,110 @@ async fn a_routed_approval_needs_its_approver_alone_and_is_decided_once_and_a_ne
             .await,
             (404, json!({"error": "unknown"}))
         );
+
+        // A batch is one need; deciding it on the card and on the Floor at
+        // once resolves each of its requests once.
+        let batched: Vec<String> = (0..3)
+            .map(|_| {
+                let request = ask("Posts outside Desk");
+                store.set_batch(&request, "b-ops").unwrap();
+                request
+            })
+            .collect();
+        store
+            .claim(&held, workforce_hub::approvals::ApprovalOutcome::Denied, "alice")
+            .unwrap();
+        let (_, floor) = get(addr, &path, Some(&token_for(&alice))).await;
+        let needs = floor["needs"].as_array().unwrap();
+        assert_eq!(needs.len(), 1, "{floor}");
+        assert_eq!(needs[0]["id"], json!("batch:b-ops"));
+        assert!(needs[0]["ask"].as_str().unwrap().contains('3'), "{floor}");
+        let at = json!({"kind": "batch", "batch": "b-ops", "requestIds": batched});
+        assert_eq!(needs[0]["answer"], json!({"kind": "decide", "at": at}));
+        let since = store.get(&batched[0]).unwrap().unwrap().created_at;
+        let read = |token: String| async move {
+            let response = reqwest::Client::new()
+                .get(format!("http://{addr}/api/approvals/batches/b-ops"))
+                .query(&[("since", since.to_rfc3339())])
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap();
+            (response.status().as_u16(), response.json::<Value>().await.unwrap_or(Value::Null))
+        };
+        let (status, card) = read(token_for(&alice)).await;
+        assert_eq!(status, 200, "{card}");
+        assert_eq!(card["agent"]["id"], json!("scout"));
+        assert_eq!(card["pending"], json!(3));
+        assert_eq!(
+            card["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["request_id"].clone())
+                .collect::<Vec<_>>(),
+            batched.iter().map(|id| json!(id)).collect::<Vec<_>>()
+        );
+        assert_eq!(read(token_for(&bob)).await.0, 404, "nobody else's to read");
+        let decisions = |requests: &[&String]| {
+            let body = json!({
+                "decisions": requests
+                    .iter()
+                    .map(|id| json!({"request_id": id, "choice": "deny_once"}))
+                    .collect::<Vec<_>>(),
+            });
+            let token = token_for(&alice);
+            async move {
+                reqwest::Client::new()
+                    .post(format!("http://{addr}/api/approvals/decisions"))
+                    .bearer_auth(token)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+        let alices = token_for(&alice);
+        let (card_decided, floor_decided) = tokio::join!(
+            decisions(&[&batched[0]]),
+            decide(addr, &alices, &at, "deny")
+        );
+        let card_won = card_decided["results"][0]["status"] == json!("denied");
+        assert!(
+            card_won || card_decided["results"][0]["status"] == json!("already_resolved"),
+            "{card_decided}"
+        );
+        assert_eq!(floor_decided.0, 204, "the Floor resolved the rest at least");
+        let (_, card) = read(token_for(&alice)).await;
+        assert_eq!(card["pending"], json!(0));
+        assert_eq!(
+            decide(addr, &token_for(&alice), &at, "deny").await,
+            (409, json!({"error": "already_answered"}))
+        );
+        let again = decisions(&[&batched[1], &batched[2]]).await;
+        assert_eq!(
+            again["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["status"].clone())
+                .collect::<Vec<_>>(),
+            [json!("already_resolved"), json!("already_resolved")]
+        );
+        let one = reqwest::Client::new()
+            .get(format!("http://{addr}/api/approvals/{}", batched[2]))
+            .bearer_auth(token_for(&alice))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(one["status"], json!("denied"));
+        assert_eq!(one["batch"], json!("b-ops"));
     })
     .await;
 }

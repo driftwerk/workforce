@@ -29,6 +29,7 @@ pub mod speech_gen;
 pub mod time;
 pub mod video_compose;
 pub mod video_gen;
+pub mod view;
 pub mod web;
 
 use async_trait::async_trait;
@@ -257,6 +258,16 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// How an approval card shows THIS call ([`view::ApprovalView`]): the
+    /// action in words, what it acts on, its key arguments and whether it
+    /// can be undone, usually rendered from a [`view::ViewSpec`] the tool
+    /// declares. Cheap, like [`Tool::approval_summary`]. `None`, the
+    /// default, describes the call from the tool's name and schema
+    /// ([`view::ApprovalView::from_schema`]).
+    fn approval_view(&self, _input: &serde_json::Value) -> Option<view::ApprovalView> {
+        None
+    }
+
     /// When a tool holds itself behind a human decision whatever the hub's
     /// policy says, the reason an approval prompt carries. The dispatch gate
     /// composes this **last** — after policy, the capability gate and the
@@ -399,7 +410,7 @@ pub enum Requirement {
 /// The methods a tool wrapping another answers as the tool it wraps,
 /// saying what a call does: where it writes, whether what it returns is
 /// outside content, whether the person's standing choice decides it, where
-/// it reaches and what it does to this computer. Every wrapper says them
+/// it reaches, what it does to this computer and how its card shows it. Every wrapper says them
 /// through this, so one added here is never silently dropped by a wrapper
 /// that forgot it.
 /// `$inner` is the wrapped tool's field.
@@ -444,6 +455,13 @@ macro_rules! delegate_call_facts_but_where {
 
         fn own_folders(&self) -> Vec<std::path::PathBuf> {
             self.$($inner)+.own_folders()
+        }
+
+        fn approval_view(
+            &self,
+            input: &serde_json::Value,
+        ) -> Option<$crate::tools::view::ApprovalView> {
+            self.$($inner)+.approval_view(input)
         }
     };
 }

@@ -3817,7 +3817,7 @@ rules:
                 // identity in scope), so the constitutional gate is unwired.
                 capability_gate: None,
                 approval_router: None,
-                preexecute: None,
+                preexecute: Vec::new(),
                 journal: None,
                 collect: Vec::new(),
                 seeds: None,

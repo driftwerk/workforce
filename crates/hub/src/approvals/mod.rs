@@ -4,13 +4,13 @@
 //! `RequireApproval`, [`router::HubApprovalRouter`] decides *who* is
 //! asked and *how*. Routed approvals are persisted in
 //! [`store::PendingApprovalStore`], delivered as Slack DMs ([`slack`]) or
-//! in the Desk conversation a run was made in ([`desk`]), resolved
-//! first-wins ([`decide`]), and the approved action is re-executed
-//! deterministically by a fresh turn ([`resume`]). A background
+//! on a card in the Desk conversation a run was made in, one card a batch
+//! ([`card`]), resolved first-wins ([`decide`]), and the approved actions
+//! are re-executed deterministically by a fresh turn ([`resume`]). A background
 //! [`sweeper`] expires lapsed requests.
 
+pub(crate) mod card;
 pub mod decide;
-pub(crate) mod desk;
 pub(crate) mod remind;
 pub mod resume;
 pub mod router;

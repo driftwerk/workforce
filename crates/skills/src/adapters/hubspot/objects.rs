@@ -17,6 +17,9 @@ use super::tools::{
 };
 use crate::adapters::utils::coerce_to_u64;
 
+use super::views;
+use workforce_agent::tools::view::ApprovalView;
+
 /// The CRM records HubSpot names in `/crm/v3/objects/{type}`.
 const RECORDS: &[&str] = &["contacts", "companies", "deals", "tickets"];
 
@@ -300,6 +303,10 @@ impl Tool for ObjectCreateTool {
     fn name(&self) -> &str {
         "hubspot.object_create"
     }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(views::OBJECT_CREATE.render(input))
+    }
     fn description(&self) -> &str {
         "MUTATING: create a CRM record of any object type, optionally associated to existing records (HubSpot's default association type is used). Engagements — tasks (hs_task_subject, hs_task_body, hs_task_status), calls (hs_call_title, hs_call_body), emails (hs_email_subject, hs_email_text), meetings (hs_meeting_title) — get hs_timestamp = now unless you set it. The record is created before it is associated: an association that fails is reported under association_errors, never by failing the call, so do not create the record again. Notes have hubspot.note_create."
     }
@@ -385,6 +392,10 @@ impl Tool for ObjectUpdateTool {
     fn name(&self) -> &str {
         "hubspot.object_update"
     }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(views::OBJECT_UPDATE.render(input))
+    }
     fn description(&self) -> &str {
         "MUTATING: update a CRM record of any object type. Include only the properties to change."
     }
@@ -430,6 +441,10 @@ hubspot_tool!(ObjectDeleteTool);
 impl Tool for ObjectDeleteTool {
     fn name(&self) -> &str {
         "hubspot.object_delete"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(views::OBJECT_DELETE.render(input))
     }
     fn description(&self) -> &str {
         "MUTATING: archive (delete) a CRM record of any object type — a contact, company, deal, ticket, task, call, email, meeting, or custom object. HubSpot keeps archived records in its recycle bin for 90 days. Notes have hubspot.note_delete."

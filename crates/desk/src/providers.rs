@@ -640,6 +640,24 @@ pub struct Standing {
     /// what Desk offers in place of (or beside) its own table, so a model
     /// released since Desk was shows up.
     pub listed: Option<Vec<Listed>>,
+    /// For a plan: which login the agents' calls on it run on now.
+    pub serving: Option<Serving>,
+}
+
+/// Which login a plan's calls for the agents run on now, as Settings says
+/// it: the plan's own sign-in, else the next of the person's accounts in
+/// Engines with room, in the order a switch takes them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Serving {
+    /// Whose account of theirs serves now ("kim@example.com, Acme"), when
+    /// it is one of the person's accounts rather than the plan's own
+    /// sign-in.
+    pub on: Option<String>,
+    /// The plan's own sign-in is at its limit until then.
+    pub own_full_until: Option<chrono::DateTime<chrono::Utc>>,
+    /// No login of the plan can serve until then.
+    pub none_until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// A model a plan lists, as its service words it.
@@ -716,6 +734,8 @@ pub(crate) struct Entry {
     models: Vec<Model>,
     efforts: Vec<&'static str>,
     default_effort: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    serving: Option<Serving>,
 }
 
 impl Entry {
@@ -751,6 +771,7 @@ impl Entry {
             models,
             efforts,
             default_effort,
+            serving: standing.serving,
         }
     }
 }
@@ -995,7 +1016,7 @@ mod tests {
                     "ollama" => vec!["llama4:8b".into(), "qwen3.8:27b".into()],
                     _ => Vec::new(),
                 },
-                listed: None,
+                ..Standing::default()
             }
         }
 
@@ -1307,8 +1328,8 @@ mod tests {
             };
             Standing {
                 connected: true,
-                installed: Vec::new(),
                 listed,
+                ..Standing::default()
             }
         }
 
@@ -1425,13 +1446,13 @@ mod tests {
             let all = ["low", "medium", "high"];
             Standing {
                 connected: true,
-                installed: Vec::new(),
                 listed: Some(vec![
                     listed("gpt-6.1-sol", "GPT-6.1-Sol", &all, None),
                     listed("gpt-6.1-terra", "GPT-6.1 Terra", &all, None),
                     listed("gpt-5.6-terra", "GPT-5.6-Terra", &all, None),
                 ])
                 .filter(|_| spec.id == "chatgpt"),
+                ..Standing::default()
             }
         }
 
@@ -1531,6 +1552,51 @@ mod tests {
             "anthropic.claude-opus-5-6"
         ));
         assert!(!same_model("deepseek.v3.2", "deepseek.v3"));
+    }
+
+    /// A plan whose own sign-in is full, its calls on one of the person's
+    /// accounts.
+    struct OnAccount;
+
+    #[async_trait]
+    impl Accounts for OnAccount {
+        async fn standing(&self, _: &Spec) -> Standing {
+            Standing {
+                connected: true,
+                serving: Some(Serving {
+                    on: Some("Work".into()),
+                    own_full_until: "2026-12-25T16:00:00Z".parse().ok(),
+                    none_until: None,
+                }),
+                ..Standing::default()
+            }
+        }
+
+        fn efforts(&self, provider: &str) -> Vec<&'static str> {
+            Held::default().efforts(provider)
+        }
+
+        async fn connect(&self, _: &Spec, _: &Fields) -> Result<(), AccountError> {
+            Ok(())
+        }
+
+        async fn disconnect(&self, _: &Spec) -> Result<(), AccountError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plan_says_which_login_its_calls_run_on_and_none_says_nothing() {
+        let on = serde_json::to_value(Entry::of(spec("claude-code").unwrap(), &OnAccount).await)
+            .unwrap();
+        assert_eq!(
+            on["serving"],
+            json!({"on": "Work", "ownFullUntil": "2026-12-25T16:00:00Z", "noneUntil": null})
+        );
+        let none =
+            serde_json::to_value(Entry::of(spec("claude-code").unwrap(), &Held::default()).await)
+                .unwrap();
+        assert!(none.get("serving").is_none());
     }
 
     #[tokio::test]

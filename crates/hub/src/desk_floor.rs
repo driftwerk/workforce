@@ -16,13 +16,12 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
-use workforce_agent::runner::approval_detail;
 use workforce_common::channels::desk::{DeskPlace, DeskSpeaker, DeskTurnContext};
 use workforce_common::channels::{is_platform, DESK_CHANNEL};
 use workforce_common::subscription::{is_automated_source, split_per_user_key, SubscriptionKind};
 use workforce_common::usage::{LoginRef, PlanKind, Reading, Window};
 use workforce_core::policy::PermissionChoice;
-use workforce_desk::crew::{self, By, PartyKind};
+use workforce_desk::crew::{By, PartyKind};
 use workforce_desk::engine::{Engine, SignIns};
 use workforce_desk::floor::{
     self, Answer, DecideRef, Need, NeedKind, Place, Scope, Subject, Turn, Who,
@@ -314,19 +313,52 @@ pub(crate) async fn turns(
     }))
 }
 
-/// A routed approval waiting on its approver, as a need: the call it asks
-/// about (`detail`, as the approver's card shows it), why it asks when
-/// that needs saying (`why`), where the run that asked was made, and the
-/// agent that asked (`name`).
+/// Routed approvals waiting on their approver, as one need: a request
+/// alone, or the requests of one batch (`rows`, never empty, oldest
+/// first) as the action in words with how many. It is asked where its
+/// card is, else where the run that asked was made (the DM, when neither
+/// is known), by the agent that asked, by its display name.
 fn routed_need(
-    row: &PendingApproval,
-    detail: &str,
-    why: Option<String>,
-    place: Place,
-    name: String,
+    state: &GatewayState,
+    store: &dyn PendingApprovalStore,
+    rows: &[PendingApproval],
 ) -> Need {
+    let row = &rows[0];
+    let (name, view) = crate::approvals::card::shown(&state.registry, row);
+    let place = row
+        .card
+        .as_ref()
+        .map(|card| place_in_desk(&card.place))
+        .or_else(|| {
+            crate::approvals::resume::resume_service(&state.registry, row)
+                .and_then(|s| s.sessions.find(&row.session_key, &row.requester_id).ok())
+                .flatten()
+                .and_then(|session| session.desk_origin())
+                .map(|target| place_in_desk(&target.place))
+        })
+        .unwrap_or(Place::Dm);
+    let (id, ask, at) = match (rows, &row.batch) {
+        (rows, Some(batch)) if rows.len() > 1 => (
+            format!("batch:{batch}"),
+            view.action.sentence(rows.len()),
+            DecideRef::Batch {
+                batch: batch.clone(),
+                request_ids: rows.iter().map(|r| r.request_id.clone()).collect(),
+            },
+        ),
+        _ => (
+            format!("routed:{}", row.request_id),
+            match view.summary().as_str() {
+                "" => view.action.sentence(1),
+                summary => format!("{}: {summary}", view.action.sentence(1)),
+            },
+            DecideRef::Routed {
+                request_id: row.request_id.clone(),
+            },
+        ),
+    };
     Need {
-        id: format!("routed:{}", row.request_id),
+        id,
         kind: NeedKind::Approval,
         who: Who {
             kind: PartyKind::Agent,
@@ -334,24 +366,19 @@ fn routed_need(
             name,
             engine: None,
         },
-        ask: crew::approval_summary(&row.tool_name, detail),
-        why,
+        ask,
+        why: on_its_own_why(store, row),
         options: None,
         chose: None,
         since: row.created_at,
         place,
-        answer: Answer::Decide {
-            at: DecideRef::Routed {
-                request_id: row.request_id.clone(),
-            },
-        },
+        answer: Answer::Decide { at },
         group: None,
         boss: None,
     }
 }
 
-/// The routed approvals waiting on `caller` now, each where its run was
-/// made (the DM, when that is not known).
+/// The routed approvals waiting on `caller` now, one need a batch.
 fn routed_needs(
     state: &GatewayState,
     caller: &FloorCaller,
@@ -364,37 +391,38 @@ fn routed_needs(
     else {
         return Ok(Vec::new());
     };
-    Ok(store
-        .pending_for(&caller.id, now)?
+    let batches = store.pending_for(&caller.id, now)?.into_iter().fold(
+        Vec::<Vec<PendingApproval>>::new(),
+        |mut batches, row| {
+            match batches
+                .iter_mut()
+                .find(|batch| row.batch.is_some() && batch[0].batch == row.batch)
+            {
+                Some(batch) => batch.push(row),
+                None => batches.push(vec![row]),
+            }
+            batches
+        },
+    );
+    Ok(batches
         .iter()
-        .map(|row| {
-            let service = crate::approvals::resume::resume_service(&state.registry, row);
-            let detail = service
-                .as_ref()
-                .map(|s| approval_detail(&s.tools, &row.tool_name, &row.tool_input))
-                .unwrap_or_default();
-            let place = service
-                .as_ref()
-                .and_then(|s| s.sessions.find(&row.session_key, &row.requester_id).ok())
-                .flatten()
-                .and_then(|session| session.desk_origin())
-                .map_or(Place::Dm, |target| place_in_desk(&target.place));
-            let name = service
-                .as_ref()
-                .filter(|s| s.agent_id.as_str() == row.agent_id)
-                .map_or_else(
-                    || workforce_desk::crew::shown_name(&row.agent_id, None, false),
-                    |s| crate::desk_crew::name_of(s),
-                );
-            routed_need(
-                row,
-                &detail,
-                on_its_own_why(store.as_ref(), row),
-                place,
-                name,
-            )
-        })
+        .map(|rows| routed_need(state, store.as_ref(), rows))
         .collect())
+}
+
+/// How a decision of a routed request came out, as the Floor answers it.
+fn routed_answered(
+    decided: Result<crate::approvals::decide::Decided, crate::approvals::decide::DecideError>,
+) -> eyre::Result<Result<(), Unanswered>> {
+    use crate::approvals::decide::{DecideError, Decided};
+    match decided {
+        Ok(Decided::Resolved(_)) => Ok(Ok(())),
+        Ok(Decided::AlreadyResolved(_)) => Ok(Err(Unanswered::AlreadyAnswered)),
+        Err(DecideError::NotAnApprover) => Ok(Err(Unanswered::NotYours)),
+        Err(DecideError::NotOffered(_)) => Ok(Err(Unanswered::NotOffered)),
+        Err(DecideError::Unknown) => Ok(Err(Unanswered::Unknown)),
+        Err(DecideError::Failed(e)) => Err(e),
+    }
 }
 
 /// Why an agent that acts on its own still asks this: the reason of a
@@ -861,26 +889,45 @@ pub(crate) async fn answer(
             }))
         }
         DecideRef::Routed { request_id } => {
-            use crate::approvals::decide::{decide, DecideError, Decided, Decider};
+            use crate::approvals::decide::{decide, Decider};
             let Some(permission) = choice.permission() else {
                 return Ok(Err(Unanswered::NotOffered));
             };
-            match decide(
+            let decided = decide(
                 &state.registry,
                 request_id,
                 Decider::Person(&caller.id),
                 permission,
             )
-            .await
-            {
-                Ok(Decided::Resolved(_)) => Ok(Ok(())),
-                Ok(Decided::AlreadyResolved(_)) => Ok(Err(Unanswered::AlreadyAnswered)),
-                Err(DecideError::NotAnApprover) => Ok(Err(Unanswered::NotYours)),
-                Err(DecideError::NotOffered(_)) => Ok(Err(Unanswered::NotOffered)),
-                Err(DecideError::Unknown) => Ok(Err(Unanswered::Unknown)),
-                Err(DecideError::Failed(e)) => Err(e),
+            .await;
+            routed_answered(decided)
+        }
+        DecideRef::Batch { request_ids, .. } => {
+            use crate::approvals::decide::{decide_many, Decider};
+            let Some(permission) = choice.permission() else {
+                return Ok(Err(Unanswered::NotOffered));
+            };
+            let decisions: Vec<_> = request_ids
+                .iter()
+                .map(|request_id| (request_id.clone(), permission))
+                .collect();
+            let decided =
+                match decide_many(&state.registry, &decisions, Decider::Person(&caller.id)).await {
+                    Ok(decided) => decided,
+                    Err(_) => return Ok(Err(Unanswered::Unknown)),
+                };
+            // Answered when any of it was this answer's to resolve; else as
+            // the first of it was.
+            let answered: Vec<_> = decided.into_iter().map(routed_answered).collect();
+            match answered.iter().any(|a| matches!(a, Ok(Ok(())))) {
+                true => Ok(Ok(())),
+                false => answered
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Ok(Err(Unanswered::Unknown))),
             }
         }
+        DecideRef::Other => Ok(Err(Unanswered::Unknown)),
         DecideRef::Session {
             session_id,
             approval_id,

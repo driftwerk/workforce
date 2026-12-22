@@ -2,11 +2,12 @@
 
 use eyre::{eyre, Result};
 use serde_json::{json, Map, Value};
+use workforce_agent::tools::view::{FieldKind, FieldSpec, Undo, ViewSpec};
 
 use super::spec::{
     batch_update, by_id, create, done, filter, handler, ids_prop, list, list_or_empty, object,
     optional_str, prop, string_list, update, Access, Call, Field, Kind, Op, Ref, ToolSpec,
-    BATCH_ARGS,
+    BATCH_ARGS, VIEW,
 };
 
 macro_rules! label {
@@ -80,6 +81,26 @@ const DELETE_REASON: &str =
 const BULK_REASON: &str =
     "Changing labels on many Linear tickets at once is hard to undo, so a person approves it first.";
 
+const DELETE_VIEW: ViewSpec = ViewSpec {
+    one: "delete a label",
+    many: "delete {n} labels",
+    fields: &[FieldSpec::new("Label", FieldKind::Mono, &["/id"])],
+    undo: Undo::Delete,
+    ..VIEW
+};
+
+const BULK_VIEW: ViewSpec = ViewSpec {
+    one: "change the labels of several issues",
+    many: "change the labels of several issues, {n} times",
+    fields: &[
+        FieldSpec::new("Issues", FieldKind::Mono, &["/identifiers"]),
+        FieldSpec::new("Add", FieldKind::Mono, &["/add"]),
+        FieldSpec::new("Remove", FieldKind::Mono, &["/remove"]),
+        FieldSpec::new("Set", FieldKind::Mono, &["/set"]),
+    ],
+    ..VIEW
+};
+
 pub(super) fn specs() -> Vec<ToolSpec> {
     vec![
         list(
@@ -152,7 +173,8 @@ pub(super) fn specs() -> Vec<ToolSpec> {
             Op::new("issueLabelDelete", &[("id", "String!")], "entityId"),
             Ref::Id("label"),
             "deleted",
-        ),
+        )
+        .viewed(DELETE_VIEW),
         ToolSpec::new(
             "linear.issue_labels_update",
             "Change one ticket's labels: add some, remove some, or set exactly these (replacing the rest). Label ids come from linear.labels_list. For many tickets, use linear.issue_labels_bulk_update.",
@@ -187,7 +209,8 @@ pub(super) fn specs() -> Vec<ToolSpec> {
                 let input = label_change(&call.input)?;
                 batch_update(&call, ISSUE_BATCH_UPDATE, input).await
             }),
-        ),
+        )
+        .viewed(BULK_VIEW),
     ]
 }
 
