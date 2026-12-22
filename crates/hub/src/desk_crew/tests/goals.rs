@@ -623,8 +623,8 @@ async fn a_measured_goal_is_met_by_its_reading_in_the_plans_turn() {
 
 /// Adding a ticket to an agreed plan waits for the person (DW-985): their
 /// own words agreeing it apply it, with the change or alone for the one
-/// waiting, while titles apply at once and the goal's own ticket's words
-/// are never the plan's to change.
+/// waiting, while titles and briefs apply at once and the goal's own
+/// ticket's words are never the plan's to change.
 #[tokio::test(flavor = "multi_thread")]
 async fn adding_tickets_to_an_agreed_plan_waits_unless_the_persons_words_agree() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -694,6 +694,10 @@ async fn adding_tickets_to_an_agreed_plan_waits_unless_the_persons_words_agree()
         .await;
         assert!(r.success, "{r:?}");
         assert_eq!(r.output["applied"], true, "a title: {r:?}");
+        let r = update(json!({ "plan_id": id.to_string(), "why": "Clearer.",
+            "tickets_edit": [{ "key": lint, "body": "Make the lint step pass on CI." }] }))
+        .await;
+        assert_eq!(r.output["applied"], true, "a brief: {r:?}");
         let r = update(json!({ "plan_id": id.to_string(), "why": "Links first.",
             "tickets": [{ "key": key, "folder": folder }, { "key": links, "folder": folder },
                         { "key": lint, "folder": folder }] }))

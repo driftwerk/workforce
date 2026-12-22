@@ -287,7 +287,32 @@ pub struct Starting {
     pub at: DateTime<Utc>,
 }
 
+/// How long a hub waits for another hub's plan write before giving up.
+const PLAN_WRITES_WAIT: &str = "30s";
+
+/// Plan writes held across every hub on the database: a session advisory
+/// lock on a connection taken out of the pool, released when this drops
+/// and closes it, or when its process dies.
+pub struct PlanWrites {
+    _held: deadpool_postgres::ClientWrapper,
+}
+
 impl DeskStore {
+    /// Waits until no other hub writes a plan, and holds plan writes until
+    /// the [`PlanWrites`] returned drops: a plan is written whole from one
+    /// read, so two hubs writing one at once would undo one another.
+    pub async fn hold_plan_writes(&self) -> Result<PlanWrites> {
+        let client = deadpool_postgres::Object::take(self.pool().get().await?);
+        client
+            .batch_execute(&format!(
+                "SET lock_timeout = '{PLAN_WRITES_WAIT}'; \
+                 SELECT pg_advisory_lock(hashtext('desk_plan_writes'))"
+            ))
+            .await
+            .context("holding plan writes")?;
+        Ok(PlanWrites { _held: client })
+    }
+
     /// Writes `p` whole, new or changed.
     pub async fn put_plan(&self, p: &Plan) -> Result<()> {
         let client = self.pool().get().await?;

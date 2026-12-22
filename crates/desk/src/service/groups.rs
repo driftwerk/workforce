@@ -706,7 +706,7 @@ impl Desk {
                 break (one, before, after);
             }
             drop(one);
-            plans = Some(self.0.plan_write.lock().await);
+            plans = Some(self.plan_write().await?);
         };
         if after == before {
             return Ok(after);

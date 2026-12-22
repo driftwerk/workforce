@@ -252,12 +252,12 @@ is one it has (leave both out to add one, or give adopt: a key from crew.find_ti
 ticket on as it is), with needs by place in the list; one it has that leaves out its title or body \
 keeps them. Not both. Leaving out one it took on lets it go where it is, never dropped. Read its \
 tickets and briefs first with crew.board (plan_id, briefs). machine and model here are for new \
-tickets only. A ticket that has started can't change where it runs. Reordering, needs and titles \
-apply at once, and so does where a ticket not started runs, on a machine and in a folder the \
-approved plan already uses, a lower limit or budget, and, once the person agreed its goal, what a \
-ticket other than the goal's own says. Adding or dropping a ticket, always, changing the goal or \
-what a ticket says, a higher limit or budget, or moving one to a machine or folder the approved \
-plan doesn't use waits for the person to approve, while the plan runs on as approved. When the \
+tickets only. A ticket that has started can't change where it runs. Reordering, needs, titles \
+and what a ticket other than the goal's own says apply at once, and so does where a ticket not \
+started runs, on a machine and in a folder the approved plan already uses, and a lower limit or \
+budget. Adding or dropping a ticket, always, changing the goal or what the goal's own ticket says, \
+a higher limit or budget, or moving one to a machine or folder the approved plan doesn't use waits \
+for the person to approve, while the plan runs on as approved. When the \
 person's own words in your DM ask for or agree to a change of its tickets, pass them with it as \
 agreed_change ({person_said}) and it applies at once; given alone, agreed_change applies the \
 ticket change waiting on them. A draft the person hasn't approved stays \
@@ -1782,11 +1782,14 @@ impl CrewHub {
             .iter()
             .any(|k| input.get(*k).is_some_and(|v| !v.is_null()));
         if let (Some(words), false) = (&agreed_change, ticket_change) {
-            let revision = input
+            let revision = detail.summary.plan.revision;
+            if input
                 .get("revision")
                 .and_then(Value::as_i64)
-                .and_then(|r| i32::try_from(r).ok())
-                .unwrap_or(detail.summary.plan.revision);
+                .is_some_and(|r| r != i64::from(revision))
+            {
+                return Err(format!("The plan is at revision {revision}, not the one you read: read it again (crew.board with plan_id) before applying its change on the person's words."));
+            }
             let now = self.approve_change(b, id, revision, words).await?;
             let p = &now.summary.plan;
             let text = format!(
@@ -3801,11 +3804,17 @@ impl CrewHub {
         let ids: HashSet<Uuid> = plans.map(|p| p.board).collect();
         let mut out = HashMap::new();
         for id in ids {
-            if let Ok(Some(board)) = self.desk.store().board(id).await {
-                out.insert(
-                    id,
-                    std::iter::once(board.name).chain(board.prefix).collect(),
-                );
+            match self.desk.store().board(id).await {
+                Ok(Some(board)) => {
+                    out.insert(
+                        id,
+                        std::iter::once(board.name).chain(board.prefix).collect(),
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(board = %id, error = %e, "a plan's board wasn't read for its name")
+                }
             }
         }
         out

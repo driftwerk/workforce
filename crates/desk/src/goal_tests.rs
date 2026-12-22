@@ -1509,11 +1509,18 @@ fn a_plan_is_paused_or_resumed_only_on_words_asking_that_now() {
     ));
     assert!(asks_to("Resume the vellev plan", PlanAsk::Resume, of));
     assert!(asks_to("continue the Vellev plan", PlanAsk::Resume, of));
+    assert!(asks_to(
+        "carry on with the vellev plan",
+        PlanAsk::Resume,
+        of
+    ));
     assert!(!asks_to("Pause the Vellev plan", PlanAsk::End, of));
     assert!(!asks_to("Pause the Vellev plan", PlanAsk::Resume, of));
     assert!(!asks_to("End the Vellev plan", PlanAsk::Pause, of));
 
     let theirs: Vec<(DateTime<Utc>, String)> = [
+        "Could you pause the vellev plan?",
+        "Should we pause the vellev plan?",
         "don't pause the vellev plan",
         "pause the vellev plan later",
         "Pause the Vellev plan for now",
@@ -1525,7 +1532,17 @@ fn a_plan_is_paused_or_resumed_only_on_words_asking_that_now() {
     let asking = |quote| asked_by(&theirs, quote, at(-60), PlanAsk::Pause, of);
     assert_eq!(asking("don't pause the vellev plan"), Err(NotSaid::Refuses));
     assert!(asking("pause the vellev plan later").is_err(), "put off");
-    assert_eq!(asking("Pause the Vellev plan"), Ok(at(2)));
+    assert_eq!(asking("Pause the Vellev plan"), Ok(at(4)));
+    assert_eq!(
+        asking("Could you pause the vellev plan?"),
+        Ok(at(0)),
+        "a request of the boss"
+    );
+    assert_eq!(
+        asking("Should we pause the vellev plan?"),
+        Err(NotSaid::Unclear),
+        "asked back"
+    );
 }
 
 #[test]
@@ -1536,11 +1553,18 @@ fn the_persons_words_agree_a_ticket_change_only_when_they_ask_for_it_now() {
         "Yes, add those tickets to the plan",
         "Add the 17 vellev tickets to the plan",
         "Sounds good, drop the docs ticket",
+        "yes add them",
+        "add the rest of the Vellev tickets",
+        "Can you pull in the rest of the vellev tickets?",
+        "Adding the lint ticket is fine by me",
+        "take the docs ticket off the plan",
+        "go ahead and make that change",
     ] {
         assert_eq!(agrees_to_change(text), Consent::Yes, "{text}");
     }
     for text in [
         "Add them, but not the docs one",
+        "add them without the docs one",
         "don't add them",
         "add them to the plan later",
         "Should we add the vellev tickets?",

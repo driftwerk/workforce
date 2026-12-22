@@ -14,8 +14,8 @@
 //! A ticket of a plan that is still open takes its words and where it runs
 //! from the plan: `crew.edit_ticket` changes them through the plan
 //! ([`super::plan`]'s `tickets_edit`), under the plan's own rules (a new
-//! brief waits for the person, a move the approved plan already allows
-//! applies at once). A ticket in no plan keeps no machine, folder, engine
+//! brief for the goal's own ticket waits for the person, any other brief
+//! and a move the approved plan already allows apply at once). A ticket in no plan keeps no machine, folder, engine
 //! or model of its own: they are said as it is handed out.
 
 use serde_json::{json, Value};
@@ -48,7 +48,8 @@ its title, its brief in full (body), or words added to the end of its brief (app
 what it says). Only what you give changes. For a ticket of a plan that hasn't started, machine, \
 folder, engine and model say where its session runs: that, and its words, change through the plan, \
 under its rules (before the person approves the plan a change applies at once; after, a new brief \
-waits for their yes, and a ticket that has started can't move). \
+applies at once but the goal's own ticket's, which waits for their yes, and a ticket that has \
+started can't move). \
 A ticket in no plan says where it runs as it is handed out (crew.assign_ticket). To record \
 something on a ticket (an approval, a decision, a finding), comment on it instead: \
 crew.comment_ticket.";

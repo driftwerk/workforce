@@ -1165,8 +1165,19 @@ const ENDING: [&str; 13] = [
     "end", "ends", "ending", "stop", "drop", "remove", "finish", "finished", "close", "cancel",
     "delete", "scrap", "wrap",
 ];
-const PAUSING: [&str; 4] = ["pause", "suspend", "halt", "freeze"];
-const RESUMING: [&str; 4] = ["resume", "continue", "unpause", "unfreeze"];
+const PAUSING: [&str; 6] = ["pause", "pausing", "suspend", "halt", "freeze", "freezing"];
+const RESUMING: [&str; 6] = [
+    "resume", "resuming", "continue", "unpause", "unfreeze", "carry",
+];
+
+/// Words that make a question a request of the boss ("could you end the
+/// plan?"), not one asked back.
+const REQUESTING: &[&[&str]] = &[
+    &["can", "you"],
+    &["could", "you"],
+    &["would", "you"],
+    &["will", "you"],
+];
 
 /// Words that put an ending off ("wrap up the plan later", "end it once
 /// CI is green"): not asking for it now.
@@ -1450,16 +1461,17 @@ fn clauses(text: &str, count: usize) -> Vec<usize> {
 }
 
 /// What the person's message `text` says of what it asks for with one of
-/// `verbs`: yes only when it asks for it now; no with a refusing word
-/// ("don't", any "n't", "not", "wait"), the asking words aside; unclear
-/// when it asks back ("Should we end the plan?") or puts it off ("later",
-/// "once CI is green", "next week").
+/// `verbs`: yes only when it asks for it now, a request of the boss ("could
+/// you end the plan?") too; no with a refusing word ("don't", any "n't",
+/// "not", "wait"), the asking words aside; unclear when it asks back
+/// ("Should we end the plan?") or puts it off ("later", "once CI is
+/// green", "next week").
 fn asks_now(text: &str, verbs: &[&str]) -> Consent {
     let words = plain_words(text);
     let others = || words.iter().filter(|w| !verbs.contains(&w.as_str()));
     if others().any(|w| refusing(w)) {
         Consent::No
-    } else if text.trim_end().ends_with('?')
+    } else if (text.trim_end().ends_with('?') && !REQUESTING.iter().any(|p| holds(&words, p)))
         || others().any(|w| DEFERRING.contains(&w.as_str()))
         || DEFERRING_PHRASES.iter().any(|p| holds(&words, p))
     {
@@ -1493,23 +1505,66 @@ pub fn asked_by(
 
 /// The words that ask for a change to a plan's tickets: said in the
 /// person's words agreeing one, they refuse nothing.
-const CHANGE_VERBS: [&str; 7] = [
-    "add", "drop", "remove", "include", "replace", "swap", "skip",
+const CHANGE_VERBS: &[&str] = &[
+    "add",
+    "adds",
+    "adding",
+    "added",
+    "include",
+    "includes",
+    "including",
+    "included",
+    "drop",
+    "drops",
+    "dropping",
+    "dropped",
+    "remove",
+    "removes",
+    "removing",
+    "removed",
+    "delete",
+    "deleting",
+    "cut",
+    "replace",
+    "replacing",
+    "swap",
+    "swapping",
+    "skip",
+    "skipping",
+    "change",
+    "changes",
+];
+/// A verb and the word after it that ask for a change to a plan's tickets,
+/// as [`CHANGE_VERBS`] do, a few words apart at most ("take the docs
+/// ticket off").
+const CHANGE_PHRASES: &[(&str, &str)] = &[
+    ("pull", "in"),
+    ("bring", "in"),
+    ("throw", "in"),
+    ("take", "out"),
+    ("take", "off"),
+    ("get", "rid"),
 ];
 
 /// What the person's message `text` says agreeing a change to a plan's
-/// tickets: a short one [`plainly`]; a longer one only when it agrees or
-/// asks for a change ([`CHANGE_VERBS`]), read then as [`asks_now`] reads
-/// an ask, so "Yes, add those tickets" agrees and "Add them, but not the
-/// docs one", "don't add them" or "add them later" don't.
+/// tickets: yes only when it agrees ("ok go ahead") or asks for a change
+/// ([`CHANGE_VERBS`], [`CHANGE_PHRASES`]), read as [`asks_now`] reads an
+/// ask, so "Yes, add those tickets", "yes add them" and "can you pull in
+/// the rest?" agree, and "Add them, but not the docs one", "add them
+/// without the docs one", "don't add them" or "add them later" don't.
 pub fn agrees_to_change(text: &str) -> Consent {
-    if !stands_alone(text) {
-        return plainly(text);
-    }
     let words = plain_words(text);
-    match agrees(text, &words) || words.iter().any(|w| CHANGE_VERBS.contains(&w.as_str())) {
-        true => asks_now(text, &CHANGE_VERBS),
-        false => Consent::Unclear,
+    let asks = agrees(text, &words)
+        || words.iter().any(|w| CHANGE_VERBS.contains(&w.as_str()))
+        || CHANGE_PHRASES.iter().any(|&(verb, then)| {
+            words.iter().enumerate().any(|(i, w)| {
+                w == verb && words.iter().skip(i + 1).take(GOVERNS).any(|t| t == then)
+            })
+        });
+    match asks_now(text, CHANGE_VERBS) {
+        _ if words.iter().any(|w| w == "without") => Consent::No,
+        Consent::Yes if !asks => Consent::Unclear,
+        c => c,
     }
 }
 

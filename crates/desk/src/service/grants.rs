@@ -977,7 +977,7 @@ impl Desk {
                 break (one, before, layout);
             }
             drop(one);
-            plans = Some(self.0.plan_write.lock().await);
+            plans = Some(self.plan_write().await?);
         };
         let named: Vec<(Uuid, String)> = grant::membership(writes.iter()).into_iter().collect();
         let all: Vec<(Uuid, String)> = grant::membership(next.values()).into_iter().collect();

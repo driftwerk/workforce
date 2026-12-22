@@ -14,7 +14,7 @@
 - No comments but the ones a reader truly needs; doc comments follow the codebase's plain-words style.
 - No duplicated logic: one resolver names plans for every ask (end, remove, pause, resume), and one reader finds the person's words for every check.
 - Functional style as the code around it: pure functions in `workforce_desk::goal` and `workforce_desk::plan`, effects in the hub.
-- No migration, and no in-memory state: everything is a plan revision, so it holds with two or more hubs as today, and revisions stay checked against the one read.
+- No migration, and no in-memory state: everything is a plan revision. A plan is written whole from one read, so every plan write holds a Postgres advisory lock (`DeskStore::hold_plan_writes`, taken by `Desk::plan_write` with the in-process lock), and a stale revision check holds across two or more hubs: no hub writes a plan over another's read.
 
 ## DW-985: adding 17 tickets applied as a "minor" change
 
@@ -26,10 +26,11 @@
 
 ### How a change is classed (the rule, stated plainly)
 
-`plan_change(applied, next, started, covered)` compares the revision the runner follows (`applied`) with the new one (`next`).
+`plan_change(applied, next, started, goal_ticket)` compares the revision the runner follows (`applied`) with the new one (`next`).
 
 **Minor, applying at once.** Inside what was approved:
 - order, needs and titles;
+- what a ticket says (its brief), all but the goal's own ticket's;
 - a not-started ticket moved to an engine, folder, machine, model or repo the approved revision already uses;
 - a lower limit;
 - a budget set or lowered;
@@ -38,23 +39,21 @@
 **Scope, waiting for the person on the plan's card:**
 - the goal or its result;
 - **a ticket added or dropped, always**;
-- what a ticket says (its brief);
+- what the goal's own ticket says;
 - an engine, folder, machine or repo the approved revision doesn't use;
 - a higher limit, or the limit taken off;
 - a budget raised or taken off.
 
-**What an agreed goal still covers.** With the goal agreed and a result, rewording the brief of a ticket other than the goal's own is minor: it is wording toward the result the person agreed. It covers nothing else. `Covered` keeps its shape. Only the `work` term in `plan_change` changes:
+**Briefs, and the goal's own ticket.** Rewording a ticket's brief is wording within the approved work, so it applies at once: Desk never holds work up on it. The goal's own ticket stands for the goal, so its brief stays the person's, as the goal does. That replaces `Covered`: an agreed goal no longer changes how a change is classed, and `plan_change` takes the plan's `goal_ticket`:
 
 ```rust
-let work = !next.added(applied).is_empty()
-    || !dropped.is_empty()
-    || match covered {
-        Some(c) => c.goal_ticket.is_some_and(|g| said.contains(&g)),
-        None => !said.is_empty(),
-    };
+let goal_said = goal_ticket.is_some_and(|g| {
+    matches!((applied.ticket(g), next.ticket(g)), (Some(was), Some(t)) if was.body.trim() != t.body.trim())
+});
+let work = !next.added(applied).is_empty() || !next.dropped(applied).is_empty() || goal_said;
 ```
 
-Dropping the goal's own ticket is a drop, so it is scope with or without `Covered`.
+Dropping the goal's own ticket is a drop, so it is scope.
 
 Who applies a scope change at once is unchanged. The person always does. An unbound boss's change applies as the person's would, because the person set it unbound. Every other boss's scope change waits, and so does every change at Suggest.
 
@@ -82,13 +81,13 @@ Who applies a scope change at once is unchanged. The person always does. An unbo
 - the whole of a message counts, or at least 2 words and 6 characters of one.
 
 Each message is read by the new `goal::agrees_to_change`:
-- a short one with `plainly`;
-- a longer one counts only when it holds a yes word, or one of the change's own verbs (add, drop, remove, include, replace, swap, skip);
-- read then like an ask, it says no when it has a refusing word other than those verbs, and it is unclear when it asks back or puts the change off.
+- it counts only when it holds a yes word, a change's own verb (add, include, drop, remove, delete, cut, replace, swap, skip, change, and their -s, -ing and -ed forms) or phrase (pull in, bring in, throw in, take out, take off, get rid);
+- read then like an ask, it says no when it has a refusing word other than those verbs, or "without"; it is unclear when it asks back or puts the change off;
+- a request of the boss ("can you pull in the rest?", "could you pause the vellev plan?") is not asking back, for every ask read so.
 
 "Take a look at the CI logs and put a note in the channel" agrees to nothing.
 
-So "Yes, add those tickets" agrees, while "Add them, but not the docs one", "don't add them" and "add them later" don't. `goal::change_agreed_by(messages, quote, since)` is `found(…, Said::Agreeing, &agrees_to_change)`. Words the person never wrote are never found.
+So "Yes, add those tickets", "yes add them" and "add the rest of the Vellev tickets" agree, while "Add them, but not the docs one", "don't add them" and "add them later" don't. `goal::change_agreed_by(messages, quote, since)` is `found(…, Said::Agreeing, &agrees_to_change)`. Words the person never wrote are never found.
 
 **On the desk side**, `approve` takes the words as a `Words` value in place of today's `Option<(&str, DateTime)>`:
 
@@ -167,8 +166,8 @@ pub struct PlanOf<'a> { pub plan: Named<'a>, pub others: &'a [Named<'a>] }
 
 `goal::PlanAsk { End, Pause, Resume }` carries each ask's verbs:
 - **End:** today's `ENDING` (remove uses End's verbs, as now);
-- **Pause:** pause, suspend, halt, freeze;
-- **Resume:** resume, continue, unpause, unfreeze.
+- **Pause:** pause, pausing, suspend, halt, freeze, freezing;
+- **Resume:** resume, resuming, continue, unpause, unfreeze, carry ("carry on with the vellev plan").
 
 "stop" stays an end word. "hold" and "restart" are left out: "hold" refuses, and "restart" is unclear.
 
@@ -189,9 +188,9 @@ The floors stay the same: `Said::Asking`, at least 4 words and 15 characters of 
 
 ### `workforce_desk::plan` (`plan_tests.rs`)
 
-`a_covered_goal_s_own_work_is_minor` is rewritten as `an_agreed_goal_covers_only_its_tickets_wording`:
-- added and dropped tickets are scope under `Covered`;
-- a non-goal brief stays minor;
+`a_covered_goal_s_own_work_is_minor` is rewritten as `the_goal_tickets_words_stay_the_persons`:
+- added and dropped tickets are scope;
+- a brief is minor, with or without a goal ticket;
 - the goal ticket's brief, the goal, the result, a higher limit and a looser budget stay scope;
 - order and titles stay minor.
 
@@ -230,7 +229,7 @@ The ending test's cases are kept and ported to `PlanOf` and `asks_to`. New cases
 - `agreed_change` alone with the person's "Yes, add the lint ticket" applies it;
 - adding another with `agreed_change` quoting words they never wrote is refused, with nothing written;
 - adding with their words applies at once;
-- a title change and a reorder apply at once;
+- a title change, a brief change and a reorder apply at once;
 - `agreed_change` alongside `goal` is refused;
 - `agreed_change` with a ticket change while another waits is refused;
 - the goal ticket's brief is still refused.

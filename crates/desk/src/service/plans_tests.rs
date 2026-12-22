@@ -2721,7 +2721,6 @@ async fn a_goal_ends_only_once_it_is_met_and_desk_closes_its_ticket() {
             ran.summary.plan.agreed.as_deref(),
             Some("yes, make CI fast")
         );
-        assert!(ran.summary.plan.covered());
         let refused = d.finish_plan(id, &by_sarah()).await.unwrap_err();
         assert!(refused.to_string().contains("aren't done yet"), "{refused}");
 

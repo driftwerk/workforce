@@ -326,7 +326,25 @@ fn branch_for(key: &str) -> String {
     crate::worktree::slug(key)
 }
 
+/// Plan writes held in this hub and across every hub
+/// ([`crate::plan_store::DeskStore::hold_plan_writes`]).
+pub(crate) struct PlanWrite<'a> {
+    _here: tokio::sync::MutexGuard<'a, ()>,
+    _hubs: crate::plan_store::PlanWrites,
+}
+
 impl Desk {
+    /// Waits for any plan write here or on another hub, and holds plan
+    /// writes until the [`PlanWrite`] returned drops.
+    pub(crate) async fn plan_write(&self) -> Result<PlanWrite<'_>, DeskError> {
+        let here = self.0.plan_write.lock().await;
+        let hubs = self.0.store.hold_plan_writes().await.map_err(internal)?;
+        Ok(PlanWrite {
+            _here: here,
+            _hubs: hubs,
+        })
+    }
+
     // ── Reading ─────────────────────────────────────────────────────────
 
     async fn plan_of(&self, id: Uuid) -> Result<Plan, DeskError> {
@@ -841,7 +859,7 @@ impl Desk {
         boss: &Party,
         by: &By,
     ) -> Result<PlanDetail, DeskError> {
-        let _write = self.0.plan_write.lock().await;
+        let _write = self.plan_write().await?;
         self.named_group(new.group.as_deref())?;
         let mut draft = new.draft;
         let goal = draft.goal.clone();
@@ -1564,7 +1582,7 @@ impl Desk {
     /// own, in a group the plan's boss runs; nothing moves while a ticket
     /// of it is starting.
     pub async fn move_plan(&self, id: Uuid, board: Uuid, by: &By) -> Result<PlanDetail, DeskError> {
-        let _write = self.0.plan_write.lock().await;
+        let _write = self.plan_write().await?;
         let mut p = self.plan_of(id).await?;
         if p.board == board {
             return self.plan_detail(p).await;
@@ -1661,7 +1679,7 @@ impl Desk {
         group: Option<String>,
         by: &By,
     ) -> Result<Regrouped, DeskError> {
-        let _write = self.0.plan_write.lock().await;
+        let _write = self.plan_write().await?;
         let _one = self.0.plan_starting.lock().await;
         let mut p = self.plan_of(id).await?;
         let name = self.named_group(group.as_deref())?;
@@ -2186,7 +2204,7 @@ impl Desk {
         asks: bool,
         by: &By,
     ) -> Result<Changed, DeskError> {
-        let _write = self.0.plan_write.lock().await;
+        let _write = self.plan_write().await?;
         let mut p = self.plan_of(id).await?;
         if matches!(p.state, PlanState::Done | PlanState::Dropped) {
             return Err(DeskError::Conflict(format!(
@@ -2314,12 +2332,7 @@ impl Desk {
             next.result = Some(r);
         }
         plan::validate(&next, &self.engines(), &self.folder_fits()).map_err(problems)?;
-        // The person's agreement covers how the boss words the work toward
-        // its result, past a Suggest level, where every change asks.
-        let covered = (p.covered() && !asks).then_some(plan::Covered {
-            goal_ticket: p.goal_ticket,
-        });
-        let change = plan::plan_change(&applied, &next, &started, covered.as_ref())
+        let change = plan::plan_change(&applied, &next, &started, p.goal_ticket)
             .map_err(|e| DeskError::Conflict(e.to_string()))?;
         if change.is_none() && next == newest {
             let detail = self.plan_detail(p).await?;
@@ -2454,7 +2467,7 @@ impl Desk {
         words: Option<Words<'_>>,
         by: &By,
     ) -> Result<PlanDetail, DeskError> {
-        let _write = self.0.plan_write.lock().await;
+        let _write = self.plan_write().await?;
         // An unbound boss approves its own plans: the person let it. The
         // hub asks this for one only on the person's own words asking for
         // the work to start (`crew.plan`'s `start_now`); a plan it only
@@ -2683,7 +2696,7 @@ impl Desk {
         until: Option<DateTime<Utc>>,
         by: &By,
     ) -> Result<(PlanDetail, bool), DeskError> {
-        let _write = self.0.plan_write.lock().await;
+        let _write = self.plan_write().await?;
         let mut p = self.plan_of(id).await?;
         if !matches!(p.state, PlanState::Running | PlanState::Paused) {
             return Err(DeskError::Conflict(
@@ -2723,7 +2736,7 @@ impl Desk {
     /// A running plan pauses until the person has read its handover note,
     /// so nothing runs unsupervised meanwhile.
     pub async fn pass_plan(&self, id: Uuid, to: &Party, by: &By) -> Result<PlanDetail, DeskError> {
-        let _write = self.0.plan_write.lock().await;
+        let _write = self.plan_write().await?;
         let mut p = self.plan_of(id).await?;
         p.boss = to.id.clone();
         if p.state == PlanState::Running {
@@ -2747,7 +2760,7 @@ impl Desk {
         why: &[Paused],
         by: &By,
     ) -> Result<PlanDetail, DeskError> {
-        let _write = self.0.plan_write.lock().await;
+        let _write = self.plan_write().await?;
         let p = self.plan_of(id).await?;
         self.resume_read(p, why, by).await
     }
@@ -2755,7 +2768,7 @@ impl Desk {
     /// Resumes plan `id` while the person's plan limit pauses it, as Desk:
     /// whether it did.
     pub async fn resume_plan_limit(&self, id: Uuid) -> Result<bool, DeskError> {
-        let _write = self.0.plan_write.lock().await;
+        let _write = self.plan_write().await?;
         let p = self.plan_of(id).await?;
         if p.paused != Some(Paused::PlanLimit) {
             return Ok(false);
@@ -2775,7 +2788,7 @@ impl Desk {
         id: Uuid,
         by: &By,
     ) -> Result<Option<PlanDetail>, DeskError> {
-        let _write = self.0.plan_write.lock().await;
+        let _write = self.plan_write().await?;
         let p = self.plan_of(id).await?;
         let lifted = match p.paused {
             Some(Paused::BossHeld) => self.agent_held(&p.boss).is_none(),
@@ -2837,7 +2850,7 @@ impl Desk {
         revision: i32,
         by: &By,
     ) -> Result<PlanDetail, DeskError> {
-        let _write = self.0.plan_write.lock().await;
+        let _write = self.plan_write().await?;
         if by.party.kind != PartyKind::You {
             return Err(DeskError::Invalid(
                 "Only the person turns down a plan's change.".into(),
@@ -2943,7 +2956,7 @@ impl Desk {
     }
 
     async fn stop_plan(&self, id: Uuid, how: Stopping, by: &By) -> Result<PlanDetail, DeskError> {
-        let _write = self.0.plan_write.lock().await;
+        let _write = self.plan_write().await?;
         // No start is under way while it stops: one begun finished first.
         let _one = self.0.plan_starting.lock().await;
         let mut p = self.plan_of(id).await?;
@@ -3039,7 +3052,7 @@ impl Desk {
     /// Plan `id` is done: nothing is left of it to do ([`plan::closing`]).
     /// The plan as this call made it Done; none when it was Done already.
     pub async fn finish_plan(&self, id: Uuid, by: &By) -> Result<Option<PlanDetail>, DeskError> {
-        let _write = self.0.plan_write.lock().await;
+        let _write = self.plan_write().await?;
         let mut p = self.plan_of(id).await?;
         if p.state == PlanState::Done {
             return Ok(None);
@@ -3104,7 +3117,7 @@ impl Desk {
     /// Removes finished or ended plan `id`: its tickets stay where they
     /// are, as no plan's, without the needs it added between them.
     pub async fn remove_plan(&self, id: Uuid, by: &By) -> Result<(), DeskError> {
-        let _write = self.0.plan_write.lock().await;
+        let _write = self.plan_write().await?;
         let p = self.plan_of(id).await?;
         if !matches!(p.state, PlanState::Done | PlanState::Dropped) {
             return Err(DeskError::Conflict(

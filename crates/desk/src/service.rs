@@ -1436,7 +1436,8 @@ struct Inner {
     /// The plans waiting on the person.
     boss_plans: Mutex<plans::Plans>,
     /// Held from reading a plan to writing it back: a plan is written
-    /// whole, so two changes at once would undo one another.
+    /// whole, so two changes at once would undo one another. Other hubs
+    /// are held off too ([`Desk::plan_write`]).
     plan_write: tokio::sync::Mutex<()>,
     /// Held from finding no review open at a head to linking the one
     /// started there, so one head has one open review.

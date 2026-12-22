@@ -254,12 +254,6 @@ impl Plan {
         self.result.is_none() || self.met.is_some()
     }
 
-    /// Whether the person's agreement covers how the boss words the work
-    /// toward its result: an agreed goal with a result.
-    pub fn covered(&self) -> bool {
-        self.agreed.is_some() && self.result.is_some()
-    }
-
     /// Whether a revision waits on the person: the first one, or a change of
     /// scope since.
     pub fn awaiting(&self) -> bool {
@@ -1609,24 +1603,20 @@ pub fn closing(p: &Plan, tickets: &[PlanTicket]) -> Option<Closing> {
 /// What changing the plan from `applied`, the revision the runner follows,
 /// to `next` is: nothing (`None`), a minor change, or a change of scope.
 ///
-/// Minor, within what was approved: the order, needs and titles, a ticket
-/// not started moved to an engine and a folder the approved revision
-/// already uses, a lower limit, and a budget set or lowered. Scope, which
-/// the person approves: the goal, a ticket added or dropped, always, what a
-/// ticket says (its session's first prompt), an engine or a folder the
-/// approved revision doesn't use, a higher limit, and a budget raised or
-/// taken off. Where a ticket that has `started` runs can't change.
-///
-/// A goal the person agreed `covered` only the wording toward its result:
-/// what a ticket says is then minor, all but the goal's own ticket. It
-/// never covers a ticket added or dropped, nor its goal or result
-/// changing; where a result reads from, its measures and bounds the same,
-/// is minor.
+/// Minor, within what was approved: the order, needs, titles and what a
+/// ticket says (its session's first prompt), but the goal's own ticket
+/// (`goal_ticket`), a ticket not started moved to an engine and a folder
+/// the approved revision already uses, a lower limit, a budget set or
+/// lowered, and where a result reads from, its measures and bounds the
+/// same. Scope, which the person approves: the goal or its result, a ticket
+/// added or dropped, what the goal's own ticket says, an engine or a folder
+/// the approved revision doesn't use, a higher limit, and a budget raised
+/// or taken off. Where a ticket that has `started` runs can't change.
 pub fn plan_change(
     applied: &Snapshot,
     next: &Snapshot,
     started: &HashSet<Uuid>,
-    covered: Option<&Covered>,
+    goal_ticket: Option<Uuid>,
 ) -> Result<Option<Change>, Problem> {
     for t in &next.tickets {
         let Some(was) = applied.ticket(t.id) else {
@@ -1662,23 +1652,10 @@ pub fn plan_change(
                 || !machines.contains(&t.machine.as_deref())
                 || !repos.contains(&t.repo.as_deref()))
     });
-    let said: Vec<Uuid> = next
-        .tickets
-        .iter()
-        .filter(|t| {
-            applied
-                .ticket(t.id)
-                .is_some_and(|was| was.body.trim() != t.body.trim())
-        })
-        .map(|t| t.id)
-        .collect();
-    let dropped = next.dropped(applied);
-    let work = !next.added(applied).is_empty()
-        || !dropped.is_empty()
-        || match covered {
-            Some(c) => c.goal_ticket.is_some_and(|g| said.contains(&g)),
-            None => !said.is_empty(),
-        };
+    let goal_said = goal_ticket.is_some_and(|g| {
+        matches!((applied.ticket(g), next.ticket(g)), (Some(was), Some(t)) if was.body.trim() != t.body.trim())
+    });
+    let work = !next.added(applied).is_empty() || !next.dropped(applied).is_empty() || goal_said;
     let measured_otherwise = match (&applied.result, &next.result) {
         (Some(a), Some(b)) => !a.same_but_address(b),
         (a, b) => a != b,
@@ -1696,14 +1673,6 @@ pub fn plan_change(
         true => Change::Scope,
         false => Change::Minor,
     }))
-}
-
-/// What the person's agreement of a goal covers of a change to its plan:
-/// the words of every ticket toward its result but `goal_ticket`, the one
-/// standing for the goal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Covered {
-    pub goal_ticket: Option<Uuid>,
 }
 
 /// Whether a plan's limit going from `was` to `now` lets it run more at
