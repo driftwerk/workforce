@@ -678,13 +678,13 @@ impl GatedExecutor {
                 reason,
                 allow_save_allow,
                 holds,
-                policy_only,
+                trustable,
             } => {
                 self.route(
                     tools,
                     name,
                     input,
-                    policy_only,
+                    trustable,
                     Asked {
                         reason,
                         allow_save_allow,
@@ -699,19 +699,19 @@ impl GatedExecutor {
 
     /// Route a call that needs approval the way the runner would: to
     /// designated approvers when a rule says so, else to the person asking,
-    /// unless they trusted it for the day and only the permissions ask
-    /// (`policy_only`).
+    /// unless they trusted it for the day and nothing their trust can't
+    /// answer asks (`trustable`).
     async fn route(
         &self,
         tools: &ToolRegistry,
         name: &str,
         input: &serde_json::Value,
-        policy_only: bool,
+        trustable: bool,
         asked: Asked,
     ) -> Gated {
         let router = self.router.as_deref();
         let agent_id = &self.site.audit.agent_id;
-        let trust = policy_only.then_some(tools);
+        let trust = trustable.then_some(tools);
         let trusted = || async {
             let site = &self.site;
             Gated::Settled(Held::ran(

@@ -5086,9 +5086,7 @@ impl AgentRunner {
                         });
                     }
                     GateOutcome::RequireApproval {
-                        reason,
-                        policy_only,
-                        ..
+                        reason, trustable, ..
                     } => {
                         let decided = crate::tools::computer::asking(decided);
                         let tn = tool_name.clone();
@@ -5100,7 +5098,7 @@ impl AgentRunner {
                             &r,
                             &input,
                             Some(&content_guard),
-                            policy_only.then_some(self.tools.as_ref()),
+                            trustable.then_some(self.tools.as_ref()),
                         ) {
                             RouteResolution::Trusted => {
                                 let ctx =
@@ -6523,7 +6521,7 @@ impl AgentRunner {
                         reason,
                         allow_save_allow,
                         holds,
-                        policy_only,
+                        trustable,
                     } => {
                         let decided = crate::tools::computer::asking(decided);
                         let (prompt_options, keeper) = match &decided {
@@ -6570,7 +6568,7 @@ impl AgentRunner {
                             &reason,
                             &input,
                             Some(&content_guard),
-                            policy_only.then_some(self.tools.as_ref()),
+                            trustable.then_some(self.tools.as_ref()),
                         ) {
                             RouteResolution::Trusted => {
                                 let ctx = SessionContext::capture()

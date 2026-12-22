@@ -142,7 +142,7 @@ There is no buffer, timer or in-process map. Two replicas raising the first two 
 - `HubApprovalRouter::route` checks it after the rules. While a trust for (person, agent, tool, connection) is live, and only when the route would ask the person alone, the call runs without asking.
   - This goes through a new `ApprovalDecision::Trusted`, which the runner and the CLI gate treat as allowed and audit (`approvals.trusted_call`).
   - The undo class and the never list are checked again at call time.
-  - It stands in only for an ask the permissions alone raise (`GateOutcome::RequireApproval { policy_only }`), never one the computer gate, a credential in the call or the content guard holds, and only where no routing rule names anyone for the tool.
+  - It stands in only for an ask the permissions, or this computer's gate about a write to a connected service, raise (`GateOutcome::RequireApproval { trustable }`). Never for one the computer gate raises about what a call does here or on a browser's site, nor for a credential in the call, the content guard or a post off Desk. And only where no routing rule names anyone for the tool.
   - The connection comes from the call's view, so `ApprovalRouteCtx` gains the call's input. `cargo check --workspace` covers every match.
 
 **The Floor groups the same way.**

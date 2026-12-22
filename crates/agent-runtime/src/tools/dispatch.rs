@@ -99,10 +99,11 @@ pub enum GateOutcome {
         /// The destination of a write the surface gate holds: "Always
         /// allow" keeps it on the person's allow list, not as a rule.
         holds: Option<Destination>,
-        /// Only the permissions ask: no other gate (the computer, a
-        /// credential in the call, the content guard) holds it, so the
-        /// person's trust for the day may stand in for their say.
-        policy_only: bool,
+        /// Only the permissions, or this computer's ask about a write to a
+        /// connected service, ask: nothing else (the computer about what it
+        /// does here, a credential in the call, the content guard) holds it,
+        /// so the person's trust for the day may stand in for their say.
+        trustable: bool,
     },
 }
 
@@ -174,6 +175,25 @@ enum Gating {
     Check,
 }
 
+fn asks(response: &PolicyResponse) -> bool {
+    matches!(response.decision, PolicyDecision::RequireApproval { .. })
+}
+
+/// Whether this computer's `decision` about a call of `tool_name` lets it
+/// run, or only asks about a write to a connected service off the browser:
+/// the asks a trust for the day may answer.
+fn connector_ask(tool_name: &str, decision: &Decision) -> bool {
+    use workforce_core::computer::{Effect, Verdict};
+    match decision.verdict {
+        Verdict::Run { .. } => true,
+        Verdict::Ask { .. } => {
+            matches!(decision.effect, Effect::Connector { .. })
+                && !tool_name.starts_with("browser.")
+        }
+        Verdict::Review | Verdict::Refuse { .. } => false,
+    }
+}
+
 fn gate_with(
     gates: &ToolGates,
     policy: &PolicyEngine,
@@ -198,7 +218,7 @@ fn gate_with(
     let response = apply_capability_gate(gates, response, tool_name, input);
     let response = apply_cascade_gate(gates, response, tool_name);
     let response = apply_tool_requirement(gates, tools, response, tool_name, input);
-    let policy_asks = matches!(response.decision, PolicyDecision::RequireApproval { .. });
+    let policy_asks = asks(&response);
     let effect = surface_effect_of(tools, tool_name, input);
     let to = effect.as_ref().and_then(SurfaceEffect::destination);
     let mut held = None;
@@ -232,16 +252,16 @@ fn gate_with(
         desk.as_ref(),
         acts_fully_in(gates, desk.as_ref()) || gates.on_its_own,
     );
+    let posting_asks = asks(&response) && !policy_asks;
     let response = computer::apply(response, decision);
     let credential = credential_ask(gates, tool_name, input);
     let response = match &credential {
         Some(ask) if !response.decision.is_denied() => held_for_approval(response, ask.clone()),
         _ => response,
     };
-    let policy_only = policy_asks
+    let trustable = !posting_asks
         && credential.is_none()
-        && decision
-            .is_none_or(|d| matches!(d.verdict, workforce_core::computer::Verdict::Run { .. }));
+        && decision.is_none_or(|d| connector_ask(tool_name, d));
     // A held computer call offers no "always": the surface's own allow list
     // is not where its answer is kept.
     let holds = to.filter(|_| held == Some(Kept::NotYet) && decision.is_none());
@@ -281,7 +301,7 @@ fn gate_with(
             .get(tool_name)
             .and_then(|tool| missing_required_fields(&tool.input_schema(), input))
     };
-    let policy_only = policy_only && guarded.is_none();
+    let trustable = trustable && guarded.is_none();
     // The guard's hold offers no "always": surface allows are not what it
     // reads.
     let (response, holds) = match guarded {
@@ -315,7 +335,7 @@ fn gate_with(
                 reason: with_notice(tools, tool_name, reason),
                 allow_save_allow,
                 holds,
-                policy_only,
+                trustable,
             },
             Some(missing) => incomplete_call(tool_name, &missing),
         },
@@ -1568,7 +1588,7 @@ mod tests {
             GateOutcome::RequireApproval {
                 reason,
                 allow_save_allow,
-                policy_only,
+                trustable,
                 ..
             } => {
                 assert_eq!(
@@ -1578,7 +1598,7 @@ mod tests {
                 );
                 assert!(!allow_save_allow);
                 assert!(
-                    !policy_only,
+                    !trustable,
                     "a credential in the call is no trust's to waive"
                 );
             }
@@ -2097,12 +2117,12 @@ mod tests {
             GateOutcome::RequireApproval {
                 reason,
                 allow_save_allow,
-                policy_only,
+                trustable,
                 ..
             } => {
                 assert_eq!(reason, "Required by permission cascade");
                 assert!(!allow_save_allow);
-                assert!(policy_only, "only the permissions ask");
+                assert!(trustable, "only the permissions ask");
             }
             other => panic!("expected RequireApproval, got {other:?}"),
         }
@@ -3308,9 +3328,9 @@ mod tests {
                     reason,
                     allow_save_allow,
                     holds,
-                    policy_only,
+                    trustable,
                 } => {
-                    assert!(!policy_only, "the guard's hold is no trust's to waive");
+                    assert!(!trustable, "the guard's hold is no trust's to waive");
                     assert!(reason.contains("slack c1"), "{reason}");
                     assert!(reason.contains("outside content"), "{reason}");
                     assert!(!allow_save_allow);
@@ -3774,5 +3794,43 @@ mod tests {
                 GateOutcome::Blocked { ref message, .. } if message.starts_with("Policy denied")
             ));
         }
+    }
+
+    /// A trust for the day may answer this computer's ask about a write to
+    /// a connected service, never one about what a call does here or on a
+    /// browser's site.
+    #[test]
+    fn only_a_connector_write_is_the_computers_ask_a_trust_may_answer() {
+        use workforce_core::computer::{By, Effect, Verdict, Why};
+        let decided = |effect: Effect, verdict: Verdict| Decision {
+            effect,
+            verdict,
+            reach: None,
+        };
+        let ask = || Verdict::Ask {
+            choices: Vec::new(),
+            why: Why::ConnectorWrite,
+        };
+        let books = || Effect::Connector {
+            connector: "freeagent".into(),
+            write: true,
+        };
+        let write = || Effect::Write {
+            paths: vec!["/home/kat/notes.md".into()],
+        };
+        assert!(connector_ask(
+            "freeagent.bank_transaction_explanation_create",
+            &decided(books(), ask())
+        ));
+        assert!(connector_ask(
+            "filesystem.write",
+            &decided(write(), Verdict::Run { by: By::Rule })
+        ));
+        assert!(!connector_ask("browser.click", &decided(books(), ask())));
+        assert!(!connector_ask("filesystem.write", &decided(write(), ask())));
+        assert!(!connector_ask(
+            "freeagent.bank_transaction_explanation_create",
+            &decided(books(), Verdict::Review)
+        ));
     }
 }
