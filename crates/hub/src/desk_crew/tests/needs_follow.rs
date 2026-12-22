@@ -248,8 +248,7 @@ async fn the_morning_roundup_comes_once_a_day_across_hubs() {
             (!roundups().is_empty()).then_some(())
         })
         .await;
-        let items = d.store().items_not_closed(None).await.unwrap();
-        let (a, b) = tokio::join!(crew.roundup_needs(&items), crew2.roundup_needs(&items));
+        let (a, b) = tokio::join!(crew.roundup_needs(), crew2.roundup_needs());
         assert_eq!(a + b, 0, "once a day");
         let posted = roundups();
         assert_eq!(posted.len(), 1);

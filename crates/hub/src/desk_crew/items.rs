@@ -2516,7 +2516,7 @@ impl CrewHub {
         self.look_for_silent_waits().await;
         self.look_at_plans().await;
         self.nudge_needs(&items).await;
-        self.roundup_needs(&items).await;
+        self.roundup_needs().await;
         self.settle_alerts().await;
     }
 }

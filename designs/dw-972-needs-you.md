@@ -268,6 +268,8 @@ All colours come from tokens (`--surface`, `--raised`, `--card-fill`, `--border`
 
 PR 2 makes the list follow up by itself, and lets the person say where it looks. Three parts share one rule: **Needs you owns the follow-up of every item in it.** The older reminders (`resurface`, the composer's `due_again`, and `remind_waiting`) skip any item with `needs` set. So an item is never both restated in the DM and nudged. The nightly sweep and parking are unchanged.
 
+What changes for the person: a session's or agent's ask now lands in Needs you by default (both sources are on, with popups). So its DM restatements, parking after the third one, and the waiting reminders no longer come; the nudges below take their place. With a source switched off (§4.5), its asks go back to the DM's restatements and reminders exactly as before. The existing tests of those reminders switch their source off to keep covering that path.
+
 The same build rules apply as in PR 1:
 - no TODOs or partial implementations;
 - idiomatic, functional Rust and TypeScript in the existing patterns;
@@ -372,7 +374,7 @@ Every minute's look (`look_at_items`) runs `CrewHub::nudge_needs()` after `close
 `roundup_due(at, tz, now) -> Option<(NaiveDate, DateTime<Utc>)>` is pure. Today's local slot is due from its time until `ROUNDUP_GRACE` (3h) after it. A hub that was down through the window skips that day, rather than saying "Good morning" in the afternoon.
 
 **Once across replicas.** Every minute's look runs `CrewHub::roundup_needs()`. For each overseer whose effective cadence has a due slot, it takes `needs_you_roundups (boss, day)`. Only the taker goes on:
-1. It reads the boss's open items with `needs` set, not snoozed, whose source loudness isn't `ask` (list only), in `listed` order. It also reads what settled without the person since the boss's last roundup (`roundup_before`), else in the last 24 hours. That is `needs_closed_since` (counted as above), plus, for a boss that runs as one conversation, its `work_items` done since then.
+1. Once it holds the day, it reads the boss's open items fresh from the store (`items_not_closed`), not the minute's earlier snapshot, so an item that arrived during the look still counts. It keeps those with `needs` set, not snoozed, whose source loudness isn't `ask` (list only), in `listed` order. It also reads what settled without the person since the boss's last roundup (`roundup_before`), else in the last 24 hours. That is `needs_closed_since` (counted as above), plus, for a boss that runs as one conversation, its `work_items` done since then.
 2. `roundup_words(open, done) -> Option<Roundup>` is pure:
    - The headline is "Good morning. 4 things need you today, 2 of them are holding up work." With nothing blocking: "Good morning. 2 things need you today." With nothing open but something done: "Good morning. Nothing needs you today."
    - Then one line per open item, its title only. The ids go in `Extras.needs_list`, which Desk draws as rows that open the item (§4.6). Older Desks and the Slack copy read the plain lines.
@@ -383,7 +385,7 @@ Every minute's look (`look_at_items`) runs `CrewHub::nudge_needs()` after `close
    - the title is the headline's count ("4 things need you today");
    - `open` is none, so opening it goes to the boss DM at the roundup row.
 
-   If saving fails, `roundup_release` lets the next look try again within the window.
+   If reading what waits or saving fails, `roundup_release` lets the next look try again within the window.
 
 ### 4.5 Where Needs you looks: source settings
 

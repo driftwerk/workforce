@@ -46,7 +46,7 @@ fn roundup_open(
 impl CrewHub {
     /// Posts each boss's morning roundup that is due, once a day across
     /// replicas: how many were posted.
-    pub(crate) async fn roundup_needs(&self, items: &[OpenItem]) -> usize {
+    pub(crate) async fn roundup_needs(&self) -> usize {
         let now = Utc::now();
         let tz = self.desk.timezone();
         let mut due = Vec::new();
@@ -63,18 +63,17 @@ impl CrewHub {
         let sources = self.needs_sources_now().await;
         let mut posted = 0;
         for (boss, day) in due {
-            posted += usize::from(self.roundup_of(&boss, day, items, &sources, now).await);
+            posted += usize::from(self.roundup_of(&boss, day, &sources, now).await);
         }
         posted
     }
 
-    /// Takes `boss`'s roundup of `day` and posts it: whether it was posted
-    /// by this replica.
+    /// Takes `boss`'s roundup of `day` and posts it, from what is open once
+    /// it is taken: whether it was posted by this replica.
     async fn roundup_of(
         &self,
         boss: &str,
         day: NaiveDate,
-        items: &[OpenItem],
         sources: &[SourceSetting],
         now: DateTime<Utc>,
     ) -> bool {
@@ -94,18 +93,30 @@ impl CrewHub {
                 now - DONE_SINCE
             }
         };
-        let open = roundup_open(self, items, boss, sources, now);
+        let open = match store.items_not_closed(Some(boss)).await {
+            Ok(items) => roundup_open(self, &items, boss, sources, now),
+            Err(e) => {
+                tracing::warn!(boss, error = %format!("{e:#}"), "what waits for the morning roundup couldn't be read: the next look tries");
+                self.roundup_let_go(boss, day).await;
+                return false;
+            }
+        };
         let done = self.done_since(boss, since, now).await;
         let Some(roundup) = roundup_words(&open, done) else {
             return false;
         };
         let posted = self.post_roundup(boss, day, &roundup, now).await;
         if !posted {
-            if let Err(e) = store.roundup_release(boss, day).await {
-                tracing::warn!(boss, error = %format!("{e:#}"), "an unposted morning roundup couldn't be let go: today's is skipped");
-            }
+            self.roundup_let_go(boss, day).await;
         }
         posted
+    }
+
+    /// Lets `boss`'s taken roundup of `day` go, for the next look to post.
+    async fn roundup_let_go(&self, boss: &str, day: NaiveDate) {
+        if let Err(e) = self.desk.store().roundup_release(boss, day).await {
+            tracing::warn!(boss, error = %format!("{e:#}"), "an unposted morning roundup couldn't be let go: today's is skipped");
+        }
     }
 
     /// What `boss` saw done without the person since `since`: its items of
