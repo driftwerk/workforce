@@ -1118,6 +1118,50 @@ async fn a_link_stays_with_exactly_its_agent() {
     );
 }
 
+/// An ask with no conversation behind it opens in the conversation of the
+/// person's boss on this hub, reached through their live link once it
+/// opened it: never another person's, never the boss's own asks, and no
+/// more once the link is revoked.
+#[tokio::test]
+async fn an_ask_with_no_conversation_opens_in_the_persons_hub_boss_conversation() {
+    use super::conversation::{boss_channel, boss_chat, ensure_for};
+    let hub = hub(on()).await;
+    let (sam, device, _) = hub.sam();
+    let person = sam.id.to_string();
+    let minted = links::mint(
+        hub.state(),
+        sam.id,
+        &device.id,
+        &request(&key(), "acme", "devbox"),
+    )
+    .unwrap();
+    let now = chrono::Utc::now();
+    assert!(
+        boss_chat(hub.state(), "bea", &person, now).is_none(),
+        "not until its link opened the conversation"
+    );
+    ensure_for(hub.state(), sam.id, &minted.link, false)
+        .await
+        .unwrap();
+    let chat = boss_chat(hub.state(), "bea", &person, now).expect("the boss's conversation");
+    assert_eq!(chat.target.channel, boss_channel(&minted.link.group_key));
+    assert!(Arc::ptr_eq(
+        &chat.boss,
+        &hub.fx.state.registry.get("allan").unwrap()
+    ));
+    assert_eq!(chat.stamp.said, Some("needs_you"));
+    assert!(
+        boss_chat(hub.state(), "allan", &person, now).is_none(),
+        "a boss's own asks open in its own chat"
+    );
+    assert!(boss_chat(hub.state(), "bea", &Uuid::new_v4().to_string(), now).is_none());
+    assert!(links::revoke(hub.state(), sam.id, &device.id, minted.record.id).unwrap());
+    assert!(
+        boss_chat(hub.state(), "bea", &person, now).is_none(),
+        "a revoked link reaches no boss"
+    );
+}
+
 /// Two people, or two Desks, naming the same group key get different keys
 /// here.
 #[tokio::test]

@@ -11,6 +11,7 @@
 
 pub(crate) mod card;
 pub mod decide;
+pub(crate) mod place;
 pub(crate) mod remind;
 pub mod resume;
 pub mod router;
