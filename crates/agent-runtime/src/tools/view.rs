@@ -783,7 +783,7 @@ mod tests {
 
     #[test]
     fn what_a_call_does_to_this_computer_is_its_view() {
-        let command = format!("rm -rf build && {}", "echo done; ".repeat(30));
+        let command = format!("rm -rf build && {}", "echo done; ".repeat(30).trim_end());
         let run = ApprovalView::of_effect(
             "exec.run",
             &Effect::Exec {
@@ -833,7 +833,7 @@ mod tests {
         tools.register(std::sync::Arc::new(super::super::exec::ExecCommand::new(
             30,
         )));
-        let command = format!("cargo build && {}", "echo ok; ".repeat(40));
+        let command = format!("cargo build && {}", "echo ok; ".repeat(40).trim_end());
         let view = approval_view(&tools, "exec.run", &json!({ "command": command }));
         assert_eq!(view.action.sentence(1), "run a command on your computer");
         assert_eq!(view.fields[0].value, command);
