@@ -1588,10 +1588,20 @@ mod tests {
             "ct.pdf"
         );
         assert_eq!(name("attachment", pdf).await, "unnamed");
-        assert_eq!(
-            name("attachment; filename=\"Q1; final.pdf\"; size=4", pdf).await,
-            "Q1; final.pdf"
-        );
+        let given = |filename: &str| Node {
+            section: "2".into(),
+            mime_type: "application/pdf".into(),
+            params: Vec::new(),
+            disposition: Some((
+                "attachment".into(),
+                vec![("filename".into(), filename.into())],
+            )),
+            encoding: "base64".into(),
+            octets: 0,
+            children: Vec::new(),
+        };
+        assert_eq!(given("Q1; final.pdf").filename(), "Q1; final.pdf");
+        assert_eq!(given("a \"b\"; c.pdf").filename(), "a \"b\"; c.pdf");
         assert_eq!(
             name("attachment; filename*=UTF-8''%E2%82%AC%20rates.pdf", pdf).await,
             "€ rates.pdf"

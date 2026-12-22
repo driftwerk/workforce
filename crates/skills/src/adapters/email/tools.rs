@@ -33,7 +33,6 @@ use tracing::{debug, info, warn};
 use workforce_agent::security::external_content::wrap_external_content;
 use workforce_agent::tools::image_view::{stage_for_view, view_pending_note, VIEWED_IMAGES_KEY};
 use workforce_agent::tools::{Tool, ToolResult};
-use workforce_common::text::format_size;
 
 use super::client::ImapSession;
 use super::connector::ImapConnector;
