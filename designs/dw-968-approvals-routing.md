@@ -131,7 +131,9 @@ There is no buffer, timer or in-process map. Two replicas raising the first two 
   - `decide` is split into `claim_decision` (pure claim plus rewrite) and `launch_resume`, so the batch route and the single route share it.
 - The single-request route stays as it is.
 
-**"Don't ask again today when Kat explains bank transactions in FreeAgent".**
+**"Don't ask again today when Kat wants to explain bank transactions in FreeAgent".**
+- The box reads the card's own action words after "wants to", so it needs no third-person form of `ActionWords` (a deliberate change from the mockup's "explains").
+- It is offered only when the person is the batch's only approver.
 - A new store table `approval_trust (person, agent, tool, connection, until, created_at)` holds it: in `V008` for Postgres, and as the SQLite equivalent.
 - **Who can trust:** only tools whose view is **explicitly declared** `Undoable`, through an adapter declaration or a hand-written view.
   - The schema fallback is never trustable, so MCP and plugin tools are never trustable.
