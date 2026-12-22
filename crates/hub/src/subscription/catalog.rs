@@ -368,7 +368,9 @@ pub async fn claude_models(
 /// own list can't be read.
 const SEEN_FOR: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
-/// The models each plan was seen serving here, and when last.
+/// The models each plan was seen serving here, and when last. Kept by each
+/// hub for itself, as the plans' own lists are: a hub that has served none
+/// yet offers its built-in list, as before.
 static SEEN: LazyLock<parking_lot::Mutex<HashMap<(&'static str, String), Instant>>> =
     LazyLock::new(Default::default);
 
