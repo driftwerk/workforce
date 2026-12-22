@@ -13,12 +13,18 @@ use workforce_common::text::format_size;
 
 use super::error::EmailError;
 use super::session::MessageParts;
-use super::tools::{
-    child_path, cow_to_string, format_address_list, join_bodies, part_filename, truncate_body,
-};
+use super::tools::{cow_to_string, format_address_list, join_bodies, part_filename, truncate_body};
 
 /// The id of the message itself, as a part.
 const ROOT: &str = "0";
+
+/// The IMAP part number of `parent`'s `index`th part, counted from 1.
+fn child_path(parent: &str, index: usize) -> String {
+    match parent {
+        ROOT => index.to_string(),
+        _ => format!("{parent}.{index}"),
+    }
+}
 
 /// How much of a message one call fetches, and in what steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

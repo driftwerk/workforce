@@ -1163,11 +1163,8 @@ fn fenced_body(body: &str, from: &str) -> String {
 }
 
 /// A file carried by a message: an attachment-disposition node, or an inline
-/// non-text leaf. `part` is its walker path — the root is `"0"`, the root's
-/// children `"1"`, `"2"`, grandchildren `"2.1"` — the message's IMAP part
-/// numbers, as `email.read` lists them.
+/// non-text leaf.
 struct MimePart {
-    part: String,
     filename: String,
     mime_type: String,
     inline: bool,
@@ -1200,14 +1197,9 @@ pub(super) fn join_bodies(first: String, second: String) -> String {
     }
 }
 
-fn walk_mime(mail: &mailparse::ParsedMail) -> MimeContent {
-    walk_mime_node(mail, "0")
-}
-
-fn walk_mime_node(node: &mailparse::ParsedMail, path: &str) -> MimeContent {
+fn walk_mime(node: &mailparse::ParsedMail) -> MimeContent {
     let disposition = node.get_content_disposition();
     let file = |inline| MimePart {
-        part: path.to_string(),
         filename: part_filename(node, &disposition),
         mime_type: node.ctype.mimetype.clone(),
         inline,
@@ -1223,8 +1215,7 @@ fn walk_mime_node(node: &mailparse::ParsedMail, path: &str) -> MimeContent {
         return node
             .subparts
             .iter()
-            .enumerate()
-            .map(|(i, sub)| walk_mime_node(sub, &child_path(path, i + 1)))
+            .map(walk_mime)
             .fold(MimeContent::default(), MimeContent::merge);
     }
     match node.ctype.mimetype.as_str() {
@@ -1243,13 +1234,6 @@ fn walk_mime_node(node: &mailparse::ParsedMail, path: &str) -> MimeContent {
                 .collect(),
             ..MimeContent::default()
         },
-    }
-}
-
-pub(super) fn child_path(parent: &str, index: usize) -> String {
-    match parent {
-        "0" => index.to_string(),
-        _ => format!("{parent}.{index}"),
     }
 }
 
@@ -3860,18 +3844,11 @@ mod tests {
         walk_mime(&mailparse::parse_mail(raw).unwrap())
     }
 
-    fn summary(content: &MimeContent) -> Vec<(&str, &str, &str, bool)> {
+    fn summary(content: &MimeContent) -> Vec<(&str, &str, bool)> {
         content
             .parts
             .iter()
-            .map(|p| {
-                (
-                    p.part.as_str(),
-                    p.filename.as_str(),
-                    p.mime_type.as_str(),
-                    p.inline,
-                )
-            })
+            .map(|p| (p.filename.as_str(), p.mime_type.as_str(), p.inline))
             .collect()
     }
 
@@ -3892,7 +3869,7 @@ mod tests {
     }
 
     #[test]
-    fn walk_mime_flat_multipart_paths_and_classification() {
+    fn walk_mime_flat_multipart_classification() {
         let content = walk(
             b"Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
               --b\r\nContent-Type: text/plain\r\n\r\nBody text\r\n\
@@ -3904,14 +3881,14 @@ mod tests {
         assert_eq!(
             summary(&content),
             vec![
-                ("2", "doc.pdf", "application/pdf", false),
-                ("3", "logo.png", "image/png", true),
+                ("doc.pdf", "application/pdf", false),
+                ("logo.png", "image/png", true),
             ]
         );
     }
 
     #[test]
-    fn walk_mime_nested_multipart_paths_and_body_concatenation() {
+    fn walk_mime_nested_multipart_body_concatenation() {
         let content = walk(
             b"Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n\
               --outer\r\nContent-Type: multipart/alternative; boundary=\"inner\"\r\n\r\n\
@@ -3928,7 +3905,6 @@ mod tests {
         assert_eq!(
             summary(&content),
             vec![(
-                "3",
                 "spec.docx",
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 false
@@ -3937,7 +3913,7 @@ mod tests {
     }
 
     #[test]
-    fn walk_mime_addresses_grandchildren_with_dotted_paths() {
+    fn walk_mime_finds_grandchildren() {
         let content = walk(
             b"Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n\
               --outer\r\nContent-Type: text/plain\r\n\r\nBody\r\n\
@@ -3947,7 +3923,7 @@ mod tests {
               --inner--\r\n\
               --outer--",
         );
-        assert_eq!(summary(&content), vec![("2.2", "x.gif", "image/gif", true)]);
+        assert_eq!(summary(&content), vec![("x.gif", "image/gif", true)]);
     }
 
     #[test]
@@ -3957,7 +3933,7 @@ mod tests {
         );
         assert_eq!(
             summary(&content),
-            vec![("0", "only.pdf", "application/pdf", false)]
+            vec![("only.pdf", "application/pdf", false)]
         );
     }
 
@@ -3974,7 +3950,7 @@ mod tests {
         assert!(content.text.is_empty());
         assert_eq!(
             summary(&content),
-            vec![("1", "bundle", "multipart/mixed", false)]
+            vec![("bundle", "multipart/mixed", false)]
         );
     }
 
@@ -3986,10 +3962,7 @@ mod tests {
               --b\r\nContent-Type: image/png\r\n\r\n\
               --b--",
         );
-        assert_eq!(
-            summary(&content),
-            vec![("1", "empty.txt", "text/plain", false)]
-        );
+        assert_eq!(summary(&content), vec![("empty.txt", "text/plain", false)]);
         assert!(content.parts[0].data.is_empty());
     }
 
