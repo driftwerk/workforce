@@ -301,7 +301,7 @@ mod tests {
         assert_eq!(masked.events.events[0].name, "paid •••• 5432");
         assert_eq!(
             masked.events.events[0].attributes[0].value.as_str(),
-            "card •••• 1111"
+            "•••• 1111"
         );
     }
 
