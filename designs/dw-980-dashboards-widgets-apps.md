@@ -104,23 +104,24 @@ The refusal names the tool and says why: "A feed only reads, and datadog.monitor
 |---|---|---|
 | `live` | Refreshed every `every_secs` while someone watches it. | Default and minimum 15 s. |
 | `every` | Refreshed every `every_secs` while it's watched or placed on a dashboard. | Default 1 h, minimum 60 s. |
-| `on_open` | Refreshed when read and older than `max_age_secs`. | Default 5 min, minimum 60 s. |
+| `on_open` | Refreshed when someone opens it and it's older than `max_age_secs`. | Default 5 min, minimum 60 s. |
 
 - A feed nobody watches or has placed never refreshes by itself.
+- A feed whose input has no data yet looks again in 15 s, saying "Its input 'x' has no data yet; it's waiting for it."
 - A failure backs off: the next try is at `min(every × 2^failures, 1 h)`. The last good frame stays, with the error beside it in plain words, such as "Datadog said the API key is wrong (at 14:02). Showing what it had at 13:47."
 
 **Personal data.**
 - A refresh runs inside `workforce_agent::personal::scoped_with(∅, …)`, and the snapshot keeps the run's `scopes()` (DW-965) as `sealed_scopes`.
 - A feed whose snapshot carries sealed scopes, such as a bank feed:
   - is readable only by its owner;
-  - can't be set to `team`;
-  - can't be an input to a `team` feed;
+  - can't be shared (`shared: true`);
+  - hands its sealed scopes on to any feed that takes it as an input;
   - is never served to a caller other than its owner.
 - The bank-detail redaction paths (DW-974) apply to the tool's output before the frame is taken, because the runner goes through the same tool execution.
 
 ### Snapshot cache, across replicas
 
-`library.feed_snapshots` holds one row per feed:
+`library.feed_snapshots` holds one row per feed (it's created with the feed, due at once):
 - `frame`, `fingerprint` (a sha256 of the canonical frame), `fetched_at`, `error`, `failures`, `sealed_scopes`, `next_at` and `lease_until`;
 - `version`, the feed version it was made from. A new published or draft version makes the row stale at once.
 
@@ -133,7 +134,7 @@ Nothing is cached in process.
   - `FOR UPDATE SKIP LOCKED`, limit 8, lease 2 minutes.
 
   Exactly one replica fetches a feed at a time, so Datadog is never asked twice. After the run, `settle` writes the frame or the error, clears the lease and sets `next_at`.
-- **On open.** Reading an `on_open` feed that's stale takes the same lease for that one feed (`take_one`). A reader that finds the lease held gets the current frame with `refreshing: true`, and the push tells it when the new one lands.
+- **On open.** A read is a watch, so a stale feed someone opens is taken by the next pass (within 5 s) under the same lease. The read returns the current frame with `refreshing: true`, and the push tells Desk when the new one lands.
 - **Push.** When `settle` changes the fingerprint, the hub signals `DeskSignal::Library` to each person watching the feed. The signal travels through `session_push` over NATS to every replica's `/ws/desk` links. Desk then reads again, asking only for the feeds it watches and sending the fingerprints it has, and gets back only the frames that changed.
 - **Watch.** A read is a watch: `POST /api/desk/library/feeds/read` upserts `(feed, person, until = now + 2 min)`. Desk reads every 60 s while a feed is on screen, so a closed screen stops the refreshing within 2 minutes.
 
@@ -226,7 +227,7 @@ The Library lists widgets, apps and feeds, filtered by kind, by status (All, Pub
 
 ### Versions and drafts
 
-- `library.items` holds one row per item, with `head` (the latest version) and `published` (a version, or null).
+- `library.entries` holds one row per item, with `head` (the latest version) and `published` (a version, or null).
 - `library.versions` is append-only: `(item, version, spec, note, agent, made_at)`.
 - **Status.** An item is **Draft** while `published` is null, and **Published** otherwise. A published item whose head is newer shows "Published, with draft changes".
 - **Saving** always appends a version. **Publishing** points `published` at a version. **Back to draft** clears it.
@@ -257,7 +258,7 @@ The Library lists widgets, apps and feeds, filtered by kind, by status (All, Pub
 
 ### Agent tools
 
-`library.*` covers the Library and `dashboard.*` covers placing. Both are registered like `theme.*`, are added to `OWN_NAMESPACES` and to the remote MCP `DEFAULT_TOOLS_ALLOW` and `FAMILY_TOPICS`, and have an end-user docs page.
+`library.*` covers the Library and `dashboard.*` covers placing. Both are registered like `theme.*` on every agent, are added to the remote MCP `DEFAULT_TOOLS_ALLOW` and `FAMILY_TOPICS` (so Claude Code and other remote MCP clients get them too), and have an end-user docs page (`concepts/library`).
 
 | Tool | Does | Effect | Phase |
 |---|---|---|---|
@@ -277,7 +278,7 @@ The Library lists widgets, apps and feeds, filtered by kind, by status (All, Pub
 
 - Every call is the turn's person's (`desk_jobs::current_person()`), and only their items are visible.
 - `effect()` is `Effect::None` and `reach()` is `Reads` for list, get and preview, tested as `desk_themes` does. They only touch the Library, so nothing asks.
-- `library.publish` with `scope: "team"` is refused for a feed that carries sealed scopes.
+- `library.define_feed` with `shared: true` is refused for a feed that carries sealed scopes, and a sealed feed's data is never served to anyone but its owner even if it was shared before it read sealed data.
 
 ### REST, for Desk
 
@@ -302,24 +303,25 @@ The hub declares the `desk.library` feature on its link. Desk shows the Library 
 
 ```sql
 -- V001__library.sql (phase 1)
-CREATE TABLE items (id uuid PRIMARY KEY, owner text NOT NULL, kind text NOT NULL CHECK (kind IN ('feed','widget','app')),
-  name text NOT NULL, description text NOT NULL DEFAULT '', scope text NOT NULL DEFAULT 'personal' CHECK (scope IN ('personal','team')),
-  agent text NOT NULL, head integer NOT NULL, published integer, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL,
-  deleted_at timestamptz);
-CREATE UNIQUE INDEX items_name ON items (owner, kind, lower(name)) WHERE deleted_at IS NULL;
-CREATE TABLE versions (item uuid NOT NULL REFERENCES items ON DELETE CASCADE, version integer NOT NULL, spec jsonb NOT NULL,
-  note text NOT NULL DEFAULT '', agent text NOT NULL, made_at timestamptz NOT NULL, PRIMARY KEY (item, version));
-CREATE TABLE feed_snapshots (feed uuid PRIMARY KEY REFERENCES items ON DELETE CASCADE, version integer NOT NULL, frame jsonb,
+CREATE TABLE entries (id uuid PRIMARY KEY, owner text NOT NULL, kind text NOT NULL CHECK (kind IN ('feed','widget','app')),
+  name text NOT NULL, description text NOT NULL DEFAULT '', shared boolean NOT NULL DEFAULT false, agent text NOT NULL,
+  head integer NOT NULL, published integer, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL, deleted_at timestamptz);
+CREATE UNIQUE INDEX entries_name ON entries (owner, kind, lower(name)) WHERE deleted_at IS NULL;
+CREATE TABLE versions (entry uuid NOT NULL REFERENCES entries ON DELETE CASCADE, version integer NOT NULL, spec jsonb NOT NULL,
+  note text NOT NULL DEFAULT '', agent text NOT NULL, made_at timestamptz NOT NULL, PRIMARY KEY (entry, version));
+CREATE TABLE feed_snapshots (feed uuid PRIMARY KEY REFERENCES entries ON DELETE CASCADE, version integer NOT NULL, frame jsonb,
   fingerprint text, error text, failures integer NOT NULL DEFAULT 0, sealed_scopes text[] NOT NULL DEFAULT '{}',
   fetched_at timestamptz, next_at timestamptz NOT NULL, lease_until timestamptz);
-CREATE TABLE feed_watches (feed uuid NOT NULL REFERENCES items ON DELETE CASCADE, person text NOT NULL, until timestamptz NOT NULL,
+CREATE TABLE feed_watches (feed uuid NOT NULL REFERENCES entries ON DELETE CASCADE, person text NOT NULL, until timestamptz NOT NULL,
   PRIMARY KEY (feed, person));
 ```
+
+`shared` (rather than a `scope` column) keeps the identity schema guard's naming rule: only `entries.owner` and `feed_watches.person` name people, and both are claimed by a new `Library` identity category.
 
 - **Phase 3:** `V002__dashboards.sql` adds `dashboards(id, owner, name, layout jsonb, theme, revision, …)` and `placements(dashboard, area, hub, item, follow)`. The refresh loop's "or placed" clause then joins placements made on this hub.
 - **Phase 4:** `V003__actions.sql` adds `action_log(id, owner, app, version, action, call jsonb, undo jsonb, done_at, undone_at)`.
 
-**Identity merge and delete.** `reassign(from, into)` and `forget(owner)` are wired into the same identity lifecycle that `notices` uses.
+**Identity merge and delete.** A new `Library` category in the identity lifecycle (merge: move, renaming a clashing name to "Name (2)"; delete: erase; suspend: unaffected, since a suspended person's Desk can't watch and their feeds stop within 2 minutes) calls `reassign(from, into)` and `forget(owner)`. `schema_guard` claims both personal columns.
 
 **Pruning.** Watches older than a day, and action log rows older than a day, are pruned hourly on every replica. Pruning deletes by age, so running it twice is harmless.
 
@@ -329,10 +331,11 @@ CREATE TABLE feed_watches (feed uuid NOT NULL REFERENCES items ON DELETE CASCADE
 crates/hub/src/library/
   mod.rs        types (Item, Kind, Status, Version, Scope), the LibraryStore trait, install(), changed()
   memory.rs     MemoryLibrary
-  postgres.rs   PostgresLibrary (schema library, take_due / take_one / settle)
-  frame.rs      Frame, Column, select (JSON pointer extraction), limits, fingerprint
+  postgres.rs   PostgresLibrary (schema library, take_due / settle)
+  frame.rs      Frame, Column, Select (JSON pointer extraction), limits, fingerprint
   feed.rs       FeedSpec, Source, Refresh, validate, reads_only, the runner
   refresh.rs    the refresh loop on every replica
+  ops.rs        what tools and routes both do: list, view, read feeds, publish, delete
   tools.rs      library.* tools
   routes.rs     /api/desk/library…
   tests.rs      store contract (memory; Postgres in CI), runner, tools, routes
@@ -346,7 +349,7 @@ Phase 2 adds `widget.rs`, phase 3 `dashboard.rs`, and phase 4 `app.rs` and `act.
 3. the computer `unattended_refusal`;
 4. `tool.execute` under `CURRENT_USER_ID = owner` and `CURRENT_AGENT_ID = agent`, inside `personal::scoped_with`.
 
-This is the same sequence as `dispatch_tool_step`, so that sequence moves into one shared function, `workforce_agent::tools::dispatch::unattended_call`, which both use. The runner then applies `select`, and returns the frame and the run's scopes.
+This is the same sequence as `dispatch_tool_step`, so that sequence moves into one shared function, `workforce_agent::tools::dispatch::unattended_call`, which both use. The runner then applies `select`, and returns the frame and the run's scopes. The refresh loop and the preview tool reach it through one `Runner` trait (`HubRunner` over the hub's `AgentRegistry`), which tests replace with a direct one.
 
 Input feeds are read (and refreshed if stale) first. Their frames are merged into `args.inputs`.
 
@@ -383,7 +386,7 @@ Input feeds are read (and refreshed if stale) first. Their frames are merged int
 | Hub restart mid-refresh. | The lease lapses after 2 minutes, and any replica takes the feed again. |
 | A replica on the previous build gets `Relayed::Signal{library}`. | It fails to parse the unknown variant and drops the frame, with a debug log, as untagged relays already do. Tested. |
 | A person with no Postgres (a memory hub). | The memory backend behaves the same within the process, and the contract tests run against both. |
-| Sealed bank data. | Owner only, never team, never an input to a team feed. Tested. |
+| Sealed bank data. | Owner only, never shared, and its scopes pass to any feed that reads it. Tested. |
 | Remote hub offline. | Last frame, greyed, "Can't reach …". Actions are disabled with the same words. |
 
 ## Tests
@@ -404,7 +407,7 @@ Input feeds are read (and refreshed if stale) first. Their frames are merged int
 - **Runner:**
   - it runs with the owner and agent in scope, and the gates refuse what they refuse;
   - input frames reach the args;
-  - sealed scopes are kept, and a sealed feed refuses `team` and refuses to be read by someone else.
+  - sealed scopes are kept and passed on through inputs, and a sealed feed refuses `shared` and refuses to be read by someone else.
 - **Tools:**
   - each tool's success and refusal in plain words;
   - preview saves nothing;

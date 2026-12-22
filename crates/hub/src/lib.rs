@@ -206,6 +206,7 @@ pub(crate) mod coding_testing;
 pub use hub_core::leader_gate;
 pub mod lessons_backfill;
 pub mod lessons_cleanup;
+pub mod library;
 pub(crate) mod live_turns;
 pub mod llm_tool;
 pub use hub_core::local_agent_registry;

@@ -1313,6 +1313,9 @@ fn desk_routes(state: Arc<GatewayState>) -> Router {
             // What each agent keeps sealed to the person: theirs to list
             // and forget.
             .merge(crate::sealed::routes::router(Arc::clone(&state)))
+            // The person's Library of feeds, widgets and apps, and the data
+            // of the feeds on their screen.
+            .merge(crate::library::routes::router(Arc::clone(&state)))
             .merge(
                 Router::new()
                     .route("/ws/desk", get(crate::desk_surface::link::handler))
@@ -1850,6 +1853,10 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
                 .then_some(workforce_desk::needs_you::FEATURE),
         )
         .chain((deliveries && crate::sealed::installed().is_some()).then_some(crate::sealed::FEATURE))
+        .chain(
+            (deliveries && crate::library::installed().is_some())
+                .then(|| workforce_common::channels::desk::DeskSignal::Library.feature()),
+        )
         .chain(signals)
         .chain(reads)
         .chain(in_postgres.then_some(DESK_CLIENT_IDS))

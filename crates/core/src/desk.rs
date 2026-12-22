@@ -1165,6 +1165,9 @@ pub enum DeskSignal {
     /// One of a boss's work channels or threads began a turn the person
     /// didn't start there; its frame names the conversation.
     Channels,
+    /// The data of a Library feed the person watches changed: their Desks
+    /// read the feeds they watch again.
+    Library,
 }
 
 impl DeskSignal {
@@ -1176,6 +1179,7 @@ impl DeskSignal {
             Self::Read => "read_changed",
             Self::Notices => "notices_changed",
             Self::Channels => "channels_changed",
+            Self::Library => "library_changed",
         }
     }
 
@@ -1187,13 +1191,17 @@ impl DeskSignal {
             Self::Read => "desk.reads",
             Self::Notices => "desk.notices",
             Self::Channels => "desk.channels",
+            Self::Library => "desk.library",
         }
     }
 
     /// Whether it is about one person's own things, so only their links
     /// hear it.
     pub fn personal(self) -> bool {
-        matches!(self, Self::Read | Self::Notices | Self::Channels)
+        matches!(
+            self,
+            Self::Read | Self::Notices | Self::Channels | Self::Library
+        )
     }
 
     /// The signal a frame is, if it is one.
@@ -1204,6 +1212,7 @@ impl DeskSignal {
             Self::Read,
             Self::Notices,
             Self::Channels,
+            Self::Library,
         ]
         .into_iter()
         .find(|s| s.frame() == frame)

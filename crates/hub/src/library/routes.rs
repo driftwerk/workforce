@@ -1,0 +1,169 @@
+//! Desk's routes for the person's Library on this hub: what it holds, one
+//! item, the data of the feeds on their screen (which they so watch), and
+//! publishing or removing their own items.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::json;
+use uuid::Uuid;
+use workforce_desk::conversations::ConversationError;
+
+use super::ops::{self, Ask};
+use super::{Filter, Kind, LibraryStore, Status};
+use crate::desk_conversations::HubConversations;
+use crate::gateway::GatewayState;
+
+pub fn router(state: Arc<GatewayState>) -> Router {
+    Router::new()
+        .route("/api/desk/library", get(list))
+        .route("/api/desk/library/feeds/read", post(read))
+        .route("/api/desk/library/{id}", get(one).delete(remove))
+        .route("/api/desk/library/{id}/publish", post(publish))
+        .with_state(state)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TokenQuery {
+    token: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ListQuery {
+    token: Option<String>,
+    kind: Option<Kind>,
+    status: Option<Status>,
+    q: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReadBody {
+    feeds: Vec<Ask>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PublishBody {
+    version: Option<i32>,
+    #[serde(default)]
+    draft: bool,
+}
+
+async fn caller(
+    state: &Arc<GatewayState>,
+    headers: &HeaderMap,
+    token: Option<&str>,
+) -> Result<(String, Arc<dyn LibraryStore>), ConversationError> {
+    let person = HubConversations(Arc::clone(state))
+        .person(headers, token)
+        .await?;
+    let store = super::installed()
+        .ok_or_else(|| ConversationError::Unavailable("this hub keeps no Library".into()))?;
+    Ok((person, store))
+}
+
+fn refused(said: String) -> ConversationError {
+    match said.as_str() {
+        ops::MISSING | ops::NOT_YOURS => ConversationError::NotFound(said),
+        _ => ConversationError::Invalid(said),
+    }
+}
+
+async fn list(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<ListQuery>,
+) -> Response {
+    async {
+        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let filter = Filter {
+            kind: q.kind,
+            status: q.status,
+            search: q.q.filter(|s| !s.trim().is_empty()),
+        };
+        let found = ops::list(store.as_ref(), &person, &filter)
+            .await
+            .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(
+            json!({ "items": found.iter().map(ops::summary).collect::<Vec<_>>() }),
+        ))
+    }
+    .await
+    .into_response()
+}
+
+async fn one(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    async {
+        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let view = ops::view(store.as_ref(), &person, id)
+            .await
+            .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(view))
+    }
+    .await
+    .into_response()
+}
+
+async fn read(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<ReadBody>,
+) -> Response {
+    async {
+        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let read = ops::read_feeds(store.as_ref(), &person, &body.feeds, Utc::now())
+            .await
+            .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(read))
+    }
+    .await
+    .into_response()
+}
+
+async fn publish(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<PublishBody>,
+) -> Response {
+    async {
+        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let entry = ops::publish(store.as_ref(), &person, id, body.version, body.draft)
+            .await
+            .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(
+            json!({ "item": ops::summary(&entry), "said": ops::published_said(&entry) }),
+        ))
+    }
+    .await
+    .into_response()
+}
+
+async fn remove(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    async {
+        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        ops::delete(store.as_ref(), &person, id)
+            .await
+            .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(json!({ "removed": true })))
+    }
+    .await
+    .into_response()
+}

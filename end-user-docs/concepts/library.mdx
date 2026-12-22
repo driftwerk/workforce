@@ -1,0 +1,63 @@
+---
+title: Library
+description: Feeds of live data, and the widgets and apps that show them, made by agents for a person and kept as drafts until published.
+---
+
+# Library
+
+Each person has a **Library** on every hub they use. Agents fill it for them,
+and Desk shows it beside Boards and Grids.
+
+- A **feed** is a named source of live data. It reads with one of the agent's
+  tools that only reads: a connector's read (Datadog metrics, Grafana queries,
+  FreeAgent bank transactions, GitHub runs) or a wasm skill's tool. A skill
+  can also shape other feeds: their data is handed to it as its inputs.
+- A **widget** shows feeds. An **app** is a widget with actions. Both come
+  in later releases of this feature.
+
+## Feeds
+
+A feed has:
+
+- **a source**: the tool, its arguments, and optionally other feeds as inputs;
+- **a select**: where the rows are in the tool's answer (a JSON pointer such
+  as `/data/items`), and which columns to take from each row, each typed
+  `text`, `number`, `date` or `bool`. A tool that already answers
+  `{columns, rows}` needs no select;
+- **a refresh**:
+  - `live`: every 15 seconds or more, while someone watches it;
+  - `every`: every minute or more;
+  - `on_open`: when opened and older than a minute or more.
+
+The hub fetches a feed once and keeps its data in Postgres. Every replica
+shares that data, and only one replica fetches a feed at a time. Desk is told
+when the data changes. A feed nobody has open isn't fetched. A failing feed
+keeps its last good data, shows why it failed, and waits longer before each
+new try, up to an hour.
+
+A feed's tool never changes anything. The hub refuses a feed whose tool isn't
+a known read. A wasm skill's tool counts as a read only when the skill
+reaches no outside host and calls only reads.
+
+A feed that reads the person's own data, such as their bank or mail, stays
+theirs alone. It's never shared, and nobody else is shown its data.
+
+## Drafts and versions
+
+Every save keeps a new version. An item is a **draft** until it's published.
+Publishing points at one version; changes saved after that stay a draft until
+the item is published again.
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `library.list` | Finds items by kind, status and search. |
+| `library.get` | Shows one item, and a feed's data as it's kept now. |
+| `library.define_feed` | Makes a feed, or a new version of one. |
+| `library.preview_feed` | Runs a feed's definition once without saving it. |
+| `library.publish` | Publishes a version, or takes an item back to a draft. |
+| `library.delete` | Removes an item. |
+
+Every call belongs to the person whose conversation it's in. Agents can see
+only that person's items and the items shared with everyone on the hub.

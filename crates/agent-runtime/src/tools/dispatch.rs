@@ -1082,6 +1082,37 @@ pub fn unattended_refusal(tools: &ToolRegistry, tool_name: &str) -> Option<Strin
     })
 }
 
+/// One tool call made with no person there to ask, as `agent`: refused
+/// when [`unattended_refusal`], its arguments' gate, or the computer gate's
+/// unattended refusal would refuse it, else run.
+pub async fn unattended_call(
+    tools: &ToolRegistry,
+    agent: &str,
+    tool_name: &str,
+    input: Value,
+    validation: ArgumentValidation,
+    computer: Option<&dyn ComputerGate>,
+) -> Result<crate::tools::ToolResult, String> {
+    if let Some(refusal) = unattended_refusal(tools, tool_name) {
+        return Err(refusal);
+    }
+    let Some(tool) = tools.get(tool_name) else {
+        return Err(format!("tool '{tool_name}' is not registered"));
+    };
+    if let Some(GateOutcome::Blocked { reason, .. }) =
+        argument_gate(validation, agent, tools, tool_name, &input)
+    {
+        return Err(format!("'{tool_name}' did not run: {reason}"));
+    }
+    if let Some(refusal) = computer::unattended_refusal(computer, tools, tool_name, &input) {
+        return Err(refusal);
+    }
+    crate::runner::CURRENT_AGENT_ID
+        .scope(agent.to_string(), tool.execute(input))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 fn current_user_id() -> Option<String> {
     CURRENT_USER_ID
         .try_with(|u| u.clone())
