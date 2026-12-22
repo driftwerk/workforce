@@ -39,23 +39,31 @@ pub(crate) enum Refused {
 
 /// The trust `person` may give for `rows`, the requests of one batch: its
 /// agent's calls of its tool on its connection, when every one is the
-/// person's own ask and trustable on the agent's own tools.
+/// person's own ask, asked of them alone, and trustable on the agent's own
+/// tools.
 pub(crate) fn offered(
     registry: &AgentRegistry,
+    store: &dyn PendingApprovalStore,
     person: &str,
     rows: &[PendingApproval],
 ) -> Option<Trust> {
     let first = rows.first()?;
     let service = registry.get(&first.agent_id)?;
+    let theirs_alone = |row: &PendingApproval| {
+        store.targets(&row.request_id).is_ok_and(|targets| {
+            !targets.is_empty() && targets.iter().all(|t| t.approver_id == person)
+        })
+    };
     let connections = rows
         .iter()
         .map(|row| {
             (row.requester_id == person
                 && row.agent_id == first.agent_id
-                && row.tool_name == first.tool_name)
-                .then(|| trustable_view(&service.tools, &row.tool_name, &row.tool_input))
-                .flatten()
-                .map(|view| view.connection)
+                && row.tool_name == first.tool_name
+                && theirs_alone(row))
+            .then(|| trustable_view(&service.tools, &row.tool_name, &row.tool_input))
+            .flatten()
+            .map(|view| view.connection)
         })
         .collect::<Option<Vec<_>>>()?;
     let connection = connections.first()?.clone();
@@ -82,7 +90,7 @@ pub(crate) fn offer(
     if rows.is_empty() {
         return Err(Refused::NotAnApprover);
     }
-    offered(registry, person, &rows)
+    offered(registry, store, person, &rows)
         .map(|trust| (trust, zone))
         .ok_or(Refused::NotOffered)
 }
@@ -295,6 +303,11 @@ mod tests {
         asked("remove", "books.explanation_remove", "p1");
         asked("unexplain", "books.explanation_unexplain", "p1");
         asked("theirs", EXPLAIN, "p9");
+        asked("shared", EXPLAIN, "p1");
+        let shared = store.in_batch("shared", "p1").unwrap();
+        store
+            .add_target(&shared[0].request_id, "approver-2", "U2")
+            .unwrap();
         let london: Tz = "Europe/London".parse().unwrap();
         let (trust, zone) = offer(&registry, &store, "p1", "books", "Europe/London").unwrap();
         assert_eq!(
@@ -311,7 +324,7 @@ mod tests {
             offer(&registry, &store, "p2", "books", "Europe/London"),
             Err(Refused::NotAnApprover)
         ));
-        for batch in ["notes", "remove", "unexplain", "theirs"] {
+        for batch in ["notes", "remove", "unexplain", "theirs", "shared"] {
             assert!(
                 matches!(
                     offer(&registry, &store, "p1", batch, "Europe/London"),

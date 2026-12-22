@@ -532,7 +532,7 @@ fn batch_json(
     since: DateTime<Utc>,
     rows: &[PendingApproval],
 ) -> serde_json::Value {
-    let trust = super::trust::offered(registry, person, rows);
+    let trust = super::trust::offered(registry, store, person, rows);
     let trusted_until = trust.as_ref().and_then(|trust| {
         store
             .trusted_until(trust, Utc::now())
