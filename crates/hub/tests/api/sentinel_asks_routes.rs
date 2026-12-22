@@ -144,6 +144,50 @@ async fn its_owner_and_an_admin_flip_it_and_no_one_else_does() {
     assert!(status.is_client_error(), "{status}");
 }
 
+/// Where an ask from its jobs and monitors opens is shown beside what it
+/// asks, set on its own by its owner, and refused to anyone else; a body
+/// that changes nothing is refused.
+#[tokio::test]
+async fn its_owner_sets_where_its_asks_open_and_what_it_asks_is_kept() {
+    let fx = fixture().await;
+    let owner = token_for(&fx.owner);
+
+    let (_, shown) = fx.call(Method::GET, &owner, None).await;
+    assert_eq!(shown["asks_in"], "boss");
+
+    let (status, _) = fx
+        .call(
+            Method::PUT,
+            &token_for(&fx.outsider),
+            Some(json!({"asks_in": "agent"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = fx
+        .call(Method::PUT, &owner, Some(json!({"asks": "risky"})))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = fx
+        .call(Method::PUT, &owner, Some(json!({"asks_in": "agent"})))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, shown) = fx.call(Method::GET, &owner, None).await;
+    assert_eq!(
+        (&shown["asks"], &shown["asks_in"]),
+        (&json!("risky"), &json!("agent"))
+    );
+
+    let (status, said) = fx.call(Method::PUT, &owner, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+    let (status, _) = fx
+        .call(Method::PUT, &owner, Some(json!({"asks_in": "slack"})))
+        .await;
+    assert!(status.is_client_error(), "{status}");
+    let (_, shown) = fx.call(Method::GET, &owner, None).await;
+    assert_eq!(shown["asks_in"], "agent");
+}
+
 #[tokio::test]
 async fn its_owner_and_an_admin_read_what_it_did_on_its_own_and_no_one_else_does() {
     let fx = fixture().await;
