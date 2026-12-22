@@ -363,12 +363,12 @@ impl JsonlTraceWriter {
 
     /// One line, as written: its bank and financial identifiers masked.
     fn line<T: Serialize>(type_name: &str, data: &T) -> Result<String> {
-        let mut line = serde_json::to_value(TraceEnvelope {
+        let mut data = serde_json::to_value(data)?;
+        workforce_common::financial::mask_json(&mut data);
+        Ok(serde_json::to_string(&TraceEnvelope {
             r#type: type_name,
-            data,
-        })?;
-        workforce_common::financial::mask_json(&mut line);
-        Ok(serde_json::to_string(&line)?)
+            data: &data,
+        })?)
     }
 
     /// Takes a line of the run in hand: held until it ends, dropped with

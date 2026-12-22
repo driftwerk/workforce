@@ -5,9 +5,12 @@
 //!
 //! It runs once a boot on the leader (one instance of a fleet at a time),
 //! per agent for its memories and notes, and once for the floor and
-//! Desk's shared places. Every step is idempotent: masked text matches no
-//! detector, so a run cut short by a change of leader is finished by the
-//! next. Sessions are swept by the scheduled scrub
+//! Desk's shared places; on demand, an administrator runs it on the leader
+//! too. One run at a time in the process: runs queue. Every step is
+//! idempotent: masked text matches no detector, a masked copy's id is
+//! named by the memory it replaces, and what is sealed already is not
+//! sealed again, so a run cut short by a change of leader is finished by
+//! the next. Sessions are swept by the scheduled scrub
 //! ([`crate::session_redaction`]), which starts again from the first
 //! session for this.
 
@@ -24,6 +27,9 @@ use workforce_memory::types::{Memory, MemoryFilter, MemoryId};
 
 use crate::hub_core::leader_gate::LeaderGate;
 use crate::sealed::{Owner, SealedMemory};
+
+/// Held by the run under way: runs in one process queue.
+static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Memories one agent's backfill looks through at most.
 const MEMORIES_MOST: usize = 10_000;
@@ -112,6 +118,7 @@ pub async fn run(
     agent: &AgentId,
     workspace: &Path,
 ) -> Result<BackfillReport> {
+    let _running = RUNNING.lock().await;
     let (memories_sealed, memories_masked) = memories(memory, sealed, agent).await?;
     let notes = workspace.to_path_buf();
     let notes_masked = tokio::task::spawn_blocking(move || notes_files(&notes)).await??;
@@ -125,19 +132,30 @@ pub async fn run(
 
 /// The floor's and Desk's shared places' backfill, where they are open.
 pub async fn shared() -> Result<BackfillReport> {
+    let _running = RUNNING.lock().await;
     let floor_rows_masked = match crate::floor::installed() {
         Some(floor) => floor.store.mask_stored().await?,
-        None => 0,
+        None => not_open("floor"),
     };
     let desk_rows_masked = match crate::desk_driver::desk() {
         Some(desk) => desk.store().mask_stored().await?,
-        None => 0,
+        None => not_open("desk"),
     };
     Ok(BackfillReport {
         floor_rows_masked,
         desk_rows_masked,
         ..BackfillReport::default()
     })
+}
+
+/// Says `store` isn't open, so the next run backfills it: none masked.
+fn not_open(store: &str) -> usize {
+    tracing::info!(
+        target: "sentinel.audit",
+        store,
+        "bank detail backfill passed over a store that isn't open on this instance"
+    );
+    0
 }
 
 /// How a plain memory holding an identifier is put right.
@@ -185,7 +203,10 @@ async fn memories(
         let fix = match fix {
             Some(fix) => fix,
             None => {
-                memory.remember(masked(&plain)).await?;
+                let copy = masked(&plain);
+                if memory.get(&copy.id).await?.is_none() {
+                    memory.remember(copy).await?;
+                }
                 Fix::Masked
             }
         };
@@ -229,10 +250,17 @@ async fn seal(
     }))
 }
 
-/// `plain` as a new memory, its identifiers masked.
+/// `plain` as a new memory, its identifiers masked, its id named by
+/// `plain`'s so every run makes the same one.
 fn masked(plain: &Memory) -> Memory {
     Memory {
-        id: MemoryId::new(),
+        id: MemoryId(
+            uuid::Uuid::new_v5(
+                &uuid::Uuid::NAMESPACE_OID,
+                format!("masked:{}", plain.id.0).as_bytes(),
+            )
+            .to_string(),
+        ),
         content: financial::masked_text(&plain.content),
         tags: plain
             .tags
@@ -368,6 +396,24 @@ mod tests {
         assert_eq!(report.memories_sealed, 1);
         assert_eq!(sealed.items(&owner).await.unwrap().len(), 1);
         assert!(contents(&store).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_masked_copy_kept_before_a_crash_is_not_kept_twice() {
+        let store = InMemoryStore::new();
+        kept(&store, format!("supplier account {IBAN}"), None).await;
+        let plain = store
+            .list(MemoryFilter::system_unscoped())
+            .await
+            .unwrap()
+            .remove(0);
+        store.remember(masked(&plain)).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let report = run(&store, None, &AgentId::new("kat"), dir.path())
+            .await
+            .unwrap();
+        assert_eq!(report.memories_masked, 1);
+        assert_eq!(contents(&store).await, ["supplier account •••• 5432"]);
     }
 
     #[tokio::test]

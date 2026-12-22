@@ -166,7 +166,7 @@ It is the same function P5 and P6 use at write time, so stored rows and swept ro
 
 The job is idempotent and reports what it changed. It runs:
 - once at startup, under the `LeaderGate`, so one replica runs it at a time;
-- on demand, through the manual sweep's admin route (`api.rs` `run_manual_sweep`), which returns the report.
+- on demand, through the manual sweep's admin route (`POST /api/sessions/redact`), which returns the report. The route refuses on an instance that isn't the leader.
 
 | Store | What it does | Reported as |
 |---|---|---|
@@ -179,8 +179,10 @@ The job is idempotent and reports what it changed. It runs:
 Seal-then-purge order means a crash in between leaves the item twice: sealed, and plain once more until the next run. It never leaves it lost. The next run finds the plain copy, seals it again and purges it. An item is sealed once per run. Sealed ids are random, so a second keep of the same content is a duplicate the person can forget. To avoid that, the job first recalls the owner's sealed items and skips a keep whose exact content is already sealed.
 
 With two replicas:
-- the leader gate means only one runs the job;
-- every step is idempotent, because masked text matches no detector, so a run interrupted by a leader change is finished by the next leader;
+- the leader gate means only one runs the job, at boot and on demand (the route refuses elsewhere);
+- in that process, runs queue on one lock, so a boot run and an asked-for run never overlap;
+- every step is idempotent, so a run interrupted by a leader change is finished by the next leader. Masked text matches no detector. A masked copy's id is a v5 UUID of the memory it replaces, kept only if it isn't there yet. A sealed keep is skipped when the same content is sealed already;
+- floor and Desk rows are rewritten only if they still say what was read (compare and set), so a concurrent write is never lost;
 - the per-agent scheduled sweep stays on every replica, as it is today, because its in-place step is idempotent under each store's row lock.
 
 ## Edge cases

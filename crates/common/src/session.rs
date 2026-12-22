@@ -2956,7 +2956,20 @@ pub(crate) fn scrub_message(msg: &mut SessionMessage) -> Scrubbed {
     let (tool_secrets, tool_financial) = msg.tool_data.as_mut().map_or((false, false), |td| {
         let secrets = crate::redact::redact_json_strings(td, 32);
         let replaced = crate::seal::keep_tool_data(td);
-        (secrets, crate::financial::mask_json(td) || replaced)
+        let private = crate::seal::answer_read(
+            td.get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+            td.get("output").unwrap_or(&serde_json::Value::Null),
+        );
+        let stash_dropped = private
+            && td
+                .as_object_mut()
+                .is_some_and(|d| d.remove("output_full").is_some());
+        (
+            secrets,
+            crate::financial::mask_json(td) || replaced || stash_dropped,
+        )
     });
     Scrubbed {
         secrets: content_secrets || tool_secrets,

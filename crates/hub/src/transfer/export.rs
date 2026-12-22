@@ -227,3 +227,32 @@ pub async fn export_bundle<W: Write + Seek>(
     };
     Ok((bundle.finish(manifest)?, counts))
 }
+
+#[cfg(test)]
+mod masking_tests {
+    use super::*;
+    use workforce_common::session::SessionMessage;
+    use workforce_memory::types::MemoryLayer;
+
+    #[test]
+    fn exports_hold_no_identifier() {
+        let line = serde_json::to_string(&SessionMessage::user(
+            "my IBAN is GB82 WEST 1234 5698 7654 32",
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        let transcript =
+            String::from_utf8(exported("s.jsonl", format!("{line}\n").into_bytes())).unwrap();
+        assert!(transcript.contains("my IBAN is •••• 5432"), "{transcript}");
+        assert_eq!(exported("s.meta.json", b"{}".to_vec()), b"{}");
+
+        let memory = Memory::new(
+            "card 4111 1111 1111 1111",
+            MemoryLayer::Episodic,
+            AgentId::new("kat"),
+        );
+        assert_eq!(exported_memory(memory).content, "card •••• 1111");
+    }
+}

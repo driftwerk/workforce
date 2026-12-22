@@ -401,6 +401,14 @@ mod tests {
     }
 
     #[test]
+    fn text_preview_masks_identifiers() {
+        assert_eq!(
+            text_preview("card\n4111 1111 1111 1111 declined"),
+            "card •••• 1111 declined"
+        );
+    }
+
+    #[test]
     fn content_preview_joins_text_and_marks_non_text() {
         let blocks = vec![
             ContentBlock::Text {

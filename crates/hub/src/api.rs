@@ -2650,9 +2650,13 @@ async fn redact_sessions(
     }))
 }
 
-/// The bank detail backfill over `services` and the hub's shared places:
-/// what it changed, or why it stopped.
+/// The bank detail backfill over `services` and the hub's shared places,
+/// on the leader only (one instance of a fleet backfills): what it
+/// changed, or why it stopped.
 async fn financial_backfill(services: &[Arc<crate::serve::AgentService>]) -> serde_json::Value {
+    if !services.iter().all(|s| s.leader_gate.is_leader()) {
+        return serde_json::json!({ "error": "the backfill runs on the leader: ask it again there" });
+    }
     let sealed = crate::sealed::installed();
     let mut report = match crate::financial_backfill::shared().await {
         Ok(report) => report,

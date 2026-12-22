@@ -146,10 +146,7 @@ pub fn keep_tool_data(data: &mut Value) -> bool {
     if error_changed {
         data["error"] = json!(PRIVATE_TEXT);
     }
-    let stash_dropped = data
-        .as_object_mut()
-        .is_some_and(|d| d.remove("output_full").is_some());
-    output_changed || error_changed || stash_dropped
+    output_changed || error_changed
 }
 
 #[cfg(test)]

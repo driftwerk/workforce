@@ -207,7 +207,9 @@ pub fn findings(text: &str) -> Vec<Finding> {
             Kind::BankAccount,
         ))
         .chain(captured(&SORT_CODE_WORDS, text, 1, Kind::SortCode))
-        .chain(captured(&ACCOUNT_WORDS, text, 1, Kind::BankAccount))
+        .chain(
+            captured(&ACCOUNT_WORDS, text, 1, Kind::BankAccount).filter(|f| !not_a_bank(text, f)),
+        )
         .collect()
 }
 
@@ -321,6 +323,27 @@ fn enough_digits(text: &str) -> bool {
         .nth(FEWEST_DIGITS - 1)
         .is_some()
 }
+
+/// Providers whose account numbers are no bank's: an account number after
+/// one of their names ("AWS account no. 123456789012") is left.
+static NOT_A_BANK: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\b(?:aws|amazon|gcp|google|azure|cloud|stripe)\W+(?:\w+\W+)?$")
+        .expect("provider regex")
+});
+
+/// Whether `found`, an account number, follows a provider's name.
+fn not_a_bank(text: &str, found: &Finding) -> bool {
+    let head = &text[..found.start];
+    let keyword = ACCOUNT_KEYWORD
+        .find_iter(head)
+        .last()
+        .map_or(0, |k| k.start());
+    NOT_A_BANK.is_match(&head[..keyword])
+}
+
+static ACCOUNT_KEYWORD: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\b(?:account|acc|acct|a/c|routing|aba)\b").expect("keyword regex")
+});
 
 fn captured<'a>(
     regex: &'a Regex,
@@ -561,6 +584,11 @@ mod tests {
         assert_eq!(mask("routing number 021000021"), "routing number •••• 0021");
         assert!(!contains("met on 12-05-24 at 10:30"));
         assert!(!contains("the account was 123 days old"));
+        assert_eq!(
+            mask("customer account number 55512345"),
+            "customer account number •••• 2345",
+            "only a cloud provider's account is passed over"
+        );
     }
 
     #[test]
@@ -577,6 +605,10 @@ mod tests {
             "total £1,234.56 due",
             "the account •••• 1234 and ••-••-••",
             "1234567890123456",
+            "AWS account 123456789012 and account ID 123456789012",
+            "AWS account no. 123456789012, arn:aws:iam::123456789012:role/deploy",
+            "call +44 7911 123456",
+            "order 4111111111111112 shipped",
         ] {
             assert!(findings(text).is_empty(), "{text}");
         }

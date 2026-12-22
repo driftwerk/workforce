@@ -9615,6 +9615,16 @@ mod progress_indicator_tests {
     }
 
     #[test]
+    fn slack_posts_mask_bank_details() {
+        let text = "Paid from GB82 WEST 1234 5698 7654 32, sort code 12-34-56.";
+        assert_eq!(
+            sanitize_outbound(text),
+            "Paid from •••• 5432, sort code ••-••-••."
+        );
+        assert_eq!(sanitize_outbound_logged(text), sanitize_outbound(text));
+    }
+
+    #[test]
     fn unfenced_tool_results_and_json_are_still_stripped() {
         let text = "Answer first.\n[Tool Result: read]\n{\"a\": 1}\nThen:\n{\n\"k1\": 1,\n\"k2\": 2,\n\"k3\": 3,\n\"k4\": 4,\n\"k5\": 5\n}\nThe end.";
         let out = sanitize_outbound(text);
