@@ -1,8 +1,10 @@
-//! Linear skill — agent-callable tools for interacting with the Linear API.
+//! Linear skill — agent-callable tools for the Linear GraphQL API: tickets,
+//! comments, labels, projects, milestones, project updates, initiatives,
+//! documents, cycles, teams, workflow states and members.
 //!
-//! Provides tools for managing issues, comments, workflow states, teams, and documents.
 //! Authentication is via API key stored in the secrets vault or environment variables.
-//! Supports both single-workspace and multi-workspace configurations.
+//! Supports both single-workspace and multi-workspace configurations. Deletes
+//! and bulk label changes hold themselves for a person's approval.
 
 pub mod client;
 pub mod config;
@@ -25,41 +27,15 @@ use crate::definition::{
 pub use config::LinearSkillConfig;
 
 /// Read-only Linear tools — the worker-safe read surface fed to
-/// [`crate::adapters::read_only_adapter_tools`]. Classification only: Linear's
-/// `default_policies` intentionally keep every tool at `allow`, so this list
-/// does not alter approval behaviour.
-pub const READ_TOOLS: &[&str] = &[
-    "linear.issue_list",
-    "linear.issue_get",
-    "linear.issue_search",
-    "linear.issue_children",
-    "linear.issue_history",
-    "linear.comment_list",
-    "linear.states_list",
-    "linear.teams_list",
-    "linear.workspaces",
-    "linear.project_list",
-    "linear.project_get",
-    "linear.labels_list",
-    "linear.members_list",
-    "linear.viewer",
-    "linear.view_ordering",
-    "linear.upload_read",
-    "linear.document_get",
-    "linear.document_list",
-    "linear.document_search",
-];
+/// [`crate::adapters::read_only_adapter_tools`] and the outside reads.
+pub fn read_tools() -> Vec<&'static str> {
+    tools::tools_that_read(true)
+}
 
-pub const WRITE_TOOLS: &[&str] = &[
-    "linear.issue_create",
-    "linear.issue_update",
-    "linear.issue_bulk_update",
-    "linear.issue_link",
-    "linear.comment_add",
-    "linear.document_create",
-    "linear.document_update",
-    "linear.document_delete",
-];
+/// The Linear tools that change something.
+pub fn write_tools() -> Vec<&'static str> {
+    tools::tools_that_read(false)
+}
 
 /// The Linear skill — provides tools for interacting with the Linear GraphQL API.
 pub struct LinearSkill {
@@ -189,672 +165,54 @@ impl LinearSkill {
 
     /// Return all agent-callable tools.
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        let pm = &self.prefix_map;
-        vec![
-            Arc::new(tools::LinearIssueListTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                self.default_team_id.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearIssueGetTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearIssueSearchTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearIssueCreateTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                self.default_team_id.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearIssueUpdateTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearIssueBulkUpdateTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearIssueLinkTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearIssueChildrenTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearIssueHistoryTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearCommentListTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearCommentAddTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearStatesListTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                self.default_team_id.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearTeamsListTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(crate::adapters::utils::WorkspacesTool::new(
-                "linear.workspaces",
-                "The Linear workspaces you can use, by name, as {workspaces, default}: default is the one a call without `workspace` goes to, or null when you must pass one. Takes no arguments.",
-                Arc::clone(&self.clients),
-                Some(self.default_workspace.clone()),
-            )),
-            Arc::new(tools::LinearProjectListTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearProjectGetTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearLabelsListTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearMembersListTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearViewerTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearViewOrderingTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearUploadReadTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearDocumentGetTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearDocumentListTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearDocumentCreateTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearDocumentUpdateTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearDocumentDeleteTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-            Arc::new(tools::LinearDocumentSearchTool::new(
-                Arc::clone(&self.clients),
-                self.default_workspace.clone(),
-                Arc::clone(pm),
-            )),
-        ]
+        tools::all(&tools::Ctx {
+            clients: Arc::clone(&self.clients),
+            default_workspace: self.default_workspace.clone(),
+            default_team_id: self.default_team_id.clone(),
+            prefix_map: Arc::clone(&self.prefix_map),
+        })
     }
 
     /// Tool names provided by this skill, in registration order.
     pub fn tool_names() -> Vec<&'static str> {
-        vec![
-            "linear.issue_list",
-            "linear.issue_get",
-            "linear.issue_search",
-            "linear.issue_create",
-            "linear.issue_update",
-            "linear.issue_bulk_update",
-            "linear.issue_link",
-            "linear.issue_children",
-            "linear.issue_history",
-            "linear.comment_list",
-            "linear.comment_add",
-            "linear.states_list",
-            "linear.teams_list",
-            "linear.workspaces",
-            "linear.project_list",
-            "linear.project_get",
-            "linear.labels_list",
-            "linear.members_list",
-            "linear.viewer",
-            "linear.view_ordering",
-            "linear.upload_read",
-            "linear.document_get",
-            "linear.document_list",
-            "linear.document_create",
-            "linear.document_update",
-            "linear.document_delete",
-            "linear.document_search",
-        ]
+        tools::tool_names()
     }
 
-    /// Skill definition for the Linear integration.
+    /// Skill definition for the Linear integration: each tool as it
+    /// describes itself, asking for approval exactly when it holds itself
+    /// for one.
     pub fn definition() -> SkillDefinition {
+        let (tools, default_policies) = tools::all(&tools::Ctx::unbound())
+            .iter()
+            .map(|tool| {
+                (
+                    SkillTool {
+                        name: tool.name().to_string(),
+                        description: tool.description().to_string(),
+                        input_schema: tool.input_schema(),
+                    },
+                    SkillPolicy {
+                        tool: tool.name().to_string(),
+                        action: match tool.approval_requirement() {
+                            Some(_) => "require_approval",
+                            None => "allow",
+                        }
+                        .to_string(),
+                    },
+                )
+            })
+            .unzip();
         SkillDefinition {
             name: "linear-integration".to_string(),
             version: "1.0.0".to_string(),
-            description: "Interact with Linear issues, comments, workflow states, teams, projects, labels, members, and documents"
+            description: "Work in Linear: tickets (create, update, cancel, archive, trash and restore, relations, subscribers, cycles, links, comments), labels and label groups, projects with milestones, updates and dependencies, initiatives, documents, teams, workflow states and members"
                 .to_string(),
             author: "workforce".to_string(),
             license: "MIT".to_string(),
-
-            tools: vec![
-                SkillTool {
-                    name: "linear.issue_list".to_string(),
-                    description:
-                        "List issues with optional filters (state, priority, team, assignee, project, parent)"
-                            .to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "team_id": { "type": "string" },
-                            "state": { "type": "string" },
-                            "priority": { "type": "integer" },
-                            "assignee_id": { "type": "string" },
-                            "project_id": { "type": "string" },
-                            "parent_id": { "type": "string" },
-                            "limit": { "type": "integer" },
-                            "after": { "type": "string" },
-                            "updated_since": { "type": "string" },
-                            "open_only": { "type": "boolean" },
-                            "completed_since": { "type": "string" },
-                            "workspace": { "type": "string" }
-                        }
-                    }),
-                },
-                SkillTool {
-                    name: "linear.issue_get".to_string(),
-                    description: "Get a specific issue by its identifier".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "identifier": { "type": "string" },
-                            "workspace": { "type": "string" }
-                        },
-                        "required": ["identifier"]
-                    }),
-                },
-                SkillTool {
-                    name: "linear.issue_search".to_string(),
-                    description: "Full-text search for issues".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "query": { "type": "string" },
-                            "limit": { "type": "integer" },
-                            "workspace": { "type": "string" }
-                        },
-                        "required": ["query"]
-                    }),
-                },
-                SkillTool {
-                    name: "linear.issue_create".to_string(),
-                    description: "Create a new issue".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "title": { "type": "string" },
-                            "description": { "type": "string" },
-                            "team_id": { "type": "string" },
-                            "state_id": { "type": "string" },
-                            "priority": { "type": "integer" },
-                            "assignee_id": { "type": "string" },
-                            "workspace": { "type": "string" }
-                        },
-                        "required": ["title"]
-                    }),
-                },
-                SkillTool {
-                    name: "linear.issue_update".to_string(),
-                    description: "Update an existing issue".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "identifier": { "type": "string" },
-                            "title": { "type": "string" },
-                            "description": { "type": "string" },
-                            "state_id": { "type": "string" },
-                            "priority": { "type": "integer" },
-                            "assignee_id": { "type": "string" },
-                            "sort_order": { "type": "number" },
-                            "workspace": { "type": "string" }
-                        },
-                        "required": ["identifier"]
-                    }),
-                },
-                SkillTool {
-                    name: "linear.issue_bulk_update".to_string(),
-                    description: "Bulk update multiple issues at once (state, priority, assignee, labels)".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "identifiers": { "type": "array", "items": { "type": "string" } },
-                            "state_id": { "type": "string" },
-                            "priority": { "type": "integer" },
-                            "assignee_id": { "type": "string" },
-                            "label_ids": { "type": "array", "items": { "type": "string" } },
-                            "workspace": { "type": "string" }
-                        },
-                        "required": ["identifiers"]
-                    }),
-                },
-                SkillTool {
-                    name: "linear.issue_link".to_string(),
-                    description: "Create a relation between two issues (blocks, blocked_by, related, duplicate)".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "identifier": { "type": "string" },
-                            "related_identifier": { "type": "string" },
-                            "type": { "type": "string" },
-                            "workspace": { "type": "string" }
-                        },
-                        "required": ["identifier", "related_identifier", "type"]
-                    }),
-                },
-                SkillTool {
-                    name: "linear.issue_children".to_string(),
-                    description: "List child (sub) issues of a parent issue".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "identifier": { "type": "string" },
-                            "limit": { "type": "integer" },
-                            "workspace": { "type": "string" }
-                        },
-                        "required": ["identifier"]
-                    }),
-                },
-                SkillTool {
-                    name: "linear.issue_history".to_string(),
-                    description: "What happened to an issue: changes of state, assignee, priority, estimate, cycle, parent, labels and links".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "identifier": { "type": "string" },
-                            "limit": { "type": "integer" },
-                            "workspace": { "type": "string" }
-                        },
-                        "required": ["identifier"]
-                    }),
-                },
-                SkillTool {
-                    name: "linear.comment_list".to_string(),
-                    description: "List comments on an issue".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "identifier": { "type": "string" },
-                            "limit": { "type": "integer" },
-                            "workspace": { "type": "string" }
-                        },
-                        "required": ["identifier"]
-                    }),
-                },
-                SkillTool {
-                    name: "linear.comment_add".to_string(),
-                    description: "Add a comment to an issue".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "identifier": { "type": "string" },
-                            "body": { "type": "string" },
-                            "workspace": { "type": "string" }
-                        },
-                        "required": ["identifier", "body"]
-                    }),
-                },
-                SkillTool {
-                    name: "linear.states_list".to_string(),
-                    description: "List workflow states for a team".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "team_id": { "type": "string" },
-                            "workspace": { "type": "string" }
-                        }
-                    }),
-                },
-                SkillTool {
-                    name: "linear.teams_list".to_string(),
-                    description: "List all teams in the workspace".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "workspace": { "type": "string" }
-                        }
-                    }),
-                },
-                SkillTool {
-                    name: "linear.workspaces".to_string(),
-                    description: "The Linear workspaces you can use, by name, and the one a call naming none goes to".to_string(),
-                    input_schema: serde_json::json!({ "type": "object", "properties": {} }),
-                },
-                SkillTool {
-                    name: "linear.project_list".to_string(),
-                    description: "List all projects in the workspace".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "limit": { "type": "integer" },
-                            "include_archived": { "type": "boolean" },
-                            "workspace": { "type": "string" }
-                        }
-                    }),
-                },
-                SkillTool {
-                    name: "linear.project_get".to_string(),
-                    description: "Get a specific project by its ID".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "id": { "type": "string" },
-                            "workspace": { "type": "string" }
-                        },
-                        "required": ["id"]
-                    }),
-                },
-                SkillTool {
-                    name: "linear.labels_list".to_string(),
-                    description: "List all issue labels in the workspace".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "limit": { "type": "integer" },
-                            "workspace": { "type": "string" }
-                        }
-                    }),
-                },
-                SkillTool {
-                    name: "linear.members_list".to_string(),
-                    description: "List all members in the workspace".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "limit": { "type": "integer" },
-                            "email": { "type": "string" },
-                            "workspace": { "type": "string" }
-                        }
-                    }),
-                },
-                SkillTool {
-                    name: "linear.viewer".to_string(),
-                    description: "Who you are on Linear: your user's id, name and email"
-                        .to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "workspace": { "type": "string" }
-                        }
-                    }),
-                },
-                SkillTool {
-                    name: "linear.view_ordering".to_string(),
-                    description: "How a Linear view orders its issues: a custom view's, or your own setting for a kind of team view. Read-only"
-                        .to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "custom_view_id": { "type": "string" },
-                            "view_type": { "type": "string" },
-                            "workspace": { "type": "string" }
-                        }
-                    }),
-                },
-                SkillTool {
-                    name: "linear.upload_read".to_string(),
-                    description:
-                        "Desk's board sync reads a file uploaded to Linear, a base64 chunk at a time"
-                            .to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "url": { "type": "string" },
-                            "identifier": { "type": "string" },
-                            "offset": { "type": "integer" },
-                            "length": { "type": "integer" },
-                            "workspace": { "type": "string" }
-                        },
-                        "required": ["identifier", "url"]
-                    }),
-                },
-                SkillTool {
-                    name: "linear.document_get".to_string(),
-                    description: "Get a specific Linear document by its UUID or URL".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "id": { "type": "string" },
-                            "workspace": { "type": "string" }
-                        },
-                        "required": ["id"]
-                    }),
-                },
-                SkillTool {
-                    name: "linear.document_list".to_string(),
-                    description: "List documents, optionally filtered by project".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "project_id": { "type": "string" },
-                            "limit": { "type": "integer" },
-                            "workspace": { "type": "string" }
-                        }
-                    }),
-                },
-                SkillTool {
-                    name: "linear.document_create".to_string(),
-                    description: "Create a new Linear document".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "title": { "type": "string" },
-                            "content": { "type": "string" },
-                            "project_id": { "type": "string" },
-                            "icon": { "type": "string" },
-                            "color": { "type": "string" },
-                            "workspace": { "type": "string" }
-                        },
-                        "required": ["title"]
-                    }),
-                },
-                SkillTool {
-                    name: "linear.document_update".to_string(),
-                    description: "Update an existing Linear document".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "id": { "type": "string" },
-                            "title": { "type": "string" },
-                            "content": { "type": "string" },
-                            "icon": { "type": "string" },
-                            "color": { "type": "string" },
-                            "workspace": { "type": "string" }
-                        },
-                        "required": ["id"]
-                    }),
-                },
-                SkillTool {
-                    name: "linear.document_delete".to_string(),
-                    description: "Delete a Linear document by its UUID".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "id": { "type": "string" },
-                            "workspace": { "type": "string" }
-                        },
-                        "required": ["id"]
-                    }),
-                },
-                SkillTool {
-                    name: "linear.document_search".to_string(),
-                    description: "Search Linear documents by title".to_string(),
-                    input_schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "query": { "type": "string" },
-                            "project_id": { "type": "string" },
-                            "limit": { "type": "integer" },
-                            "workspace": { "type": "string" }
-                        },
-                        "required": ["query"]
-                    }),
-                },
-            ],
-
-            event_sources: Vec::new(), // Linear skill is tool-only, no event sources (webhooks could be added later)
-
-            default_policies: vec![
-                SkillPolicy {
-                    tool: "linear.issue_list".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.issue_get".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.issue_search".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.issue_create".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.issue_update".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.issue_bulk_update".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.issue_link".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.issue_children".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.issue_history".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.comment_list".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.comment_add".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.states_list".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.teams_list".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.workspaces".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.project_list".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.project_get".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.labels_list".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.members_list".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.viewer".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.view_ordering".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.upload_read".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.document_get".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.document_list".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.document_create".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.document_update".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.document_delete".to_string(),
-                    action: "allow".to_string(),
-                },
-                SkillPolicy {
-                    tool: "linear.document_search".to_string(),
-                    action: "allow".to_string(),
-                },
-            ],
-
+            tools,
+            event_sources: Vec::new(),
+            default_policies,
             memory_schemas: Vec::new(),
-
             requirements: SkillRequirements {
                 credentials: vec![CredentialRequirement {
                     name: "linear_api_key".to_string(),
@@ -863,7 +221,6 @@ impl LinearSkill {
                 }],
                 config: Vec::new(),
             },
-
             dependencies: Vec::new(),
         }
     }
@@ -967,11 +324,36 @@ mod tests {
     }
 
     #[test]
+    fn definition_lists_every_tool_and_asks_only_before_the_destructive_ones() {
+        let def = LinearSkill::definition();
+        let names: Vec<&str> = def.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, LinearSkill::tool_names());
+        assert_eq!(def.default_policies.len(), def.tools.len());
+        let asking: Vec<&str> = def
+            .default_policies
+            .iter()
+            .filter(|p| p.action == "require_approval")
+            .map(|p| p.tool.as_str())
+            .collect();
+        assert_eq!(
+            asking,
+            [
+                "linear.label_delete",
+                "linear.issue_labels_bulk_update",
+                "linear.issue_delete",
+                "linear.project_delete",
+                "linear.initiative_delete",
+                "linear.document_delete",
+            ]
+        );
+    }
+
+    #[test]
     fn read_and_write_tool_lists_cover_all_tools() {
         crate::adapters::test_support::assert_read_write_partition(
             LinearSkill::tool_names(),
-            READ_TOOLS,
-            WRITE_TOOLS,
+            &read_tools(),
+            &write_tools(),
         );
     }
 }
