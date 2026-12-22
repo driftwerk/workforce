@@ -6389,12 +6389,14 @@ impl WorkflowRuntime {
     }
 
     /// The unattended work a run's turns are part of, as what they ask says
-    /// it: the workflow, by its name, or the webhook's that started it.
+    /// it: the workflow, by its name, as the webhook or monitor that started
+    /// it, else as itself.
     async fn run_source(&self, instance_id: &str) -> Option<workforce_agent::runner::RunSource> {
         use workforce_agent::runner::{RunKind, RunSource};
         let instance = self.load_instance(instance_id).ok()?;
         let kind = match self.run_origin(instance_id) {
             "webhook" => RunKind::Webhook,
+            workforce_common::subscription::MONITOR => RunKind::Monitor,
             _ => RunKind::Workflow,
         };
         let name = self

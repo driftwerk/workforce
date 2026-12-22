@@ -14,7 +14,7 @@ use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget, DESK_CH
 use workforce_common::sentinel_asks::AsksIn;
 use workforce_common::settings::OwnerType;
 
-use super::store::PendingApproval;
+use super::store::{ApprovalCard, PendingApproval};
 use crate::desk_surface::Stamp;
 use crate::serve::AgentService;
 
@@ -161,6 +161,21 @@ pub(crate) async fn placed(
         agent: Arc::clone(svc),
         own,
     })
+}
+
+/// How `card`, a boss chat's for an ask of `asker`'s agent, notifies at
+/// `now`: as that boss's cadence weighs what needs the person, when its
+/// chat is still where the ask would open.
+pub(crate) fn restamp(
+    asker: &AgentService,
+    card: &ApprovalCard,
+    now: DateTime<Utc>,
+) -> Option<Stamp> {
+    boss_chat(asker, &card.owner, now)
+        .filter(|chat| {
+            chat.boss.agent_id.as_str() == card.agent && chat.target.channel == card.channel
+        })
+        .map(|chat| chat.stamp)
 }
 
 /// The chat of `person`'s boss on this hub for `svc`'s agent: the crew's

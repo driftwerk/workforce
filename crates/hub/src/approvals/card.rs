@@ -12,12 +12,12 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use workforce_agent::tools::view::{approval_view, ApprovalView};
-use workforce_common::channels::desk::{DeliveryKind, DeskBatch};
+use workforce_common::channels::desk::{DeliveryKind, DeskBatch, DeskTarget};
 
 use super::place::Place;
 use super::store::{ApprovalCard, PendingApproval, PendingApprovalStore};
 use crate::agent_registry::AgentRegistry;
-use crate::desk_surface::Delivery;
+use crate::desk_surface::{Delivery, Stamp};
 use crate::serve::AgentService;
 
 /// What separates the parts of a batch's and a card's ids.
@@ -152,35 +152,60 @@ pub(crate) async fn ask(
         return true;
     }
     let boss_name = boss.as_ref().map(|_| crate::desk_crew::name_of(&outbox));
+    let text = asking(
+        &crate::desk_crew::name_of(svc),
+        &view,
+        row,
+        boss_name.as_deref(),
+    );
+    post(&outbox, store, &batch, &standing, row, text, boss).await
+}
+
+/// Post the message of `batch`'s card `card`, opened by `row`, saying
+/// `text`, in its conversation, weighed as `stamp` says, and record it
+/// posted: whether it was. One left unposted is posted again by [`repost`].
+async fn post(
+    outbox: &Arc<AgentService>,
+    store: &Arc<dyn PendingApprovalStore>,
+    batch: &str,
+    card: &ApprovalCard,
+    row: &PendingApproval,
+    text: String,
+    stamp: Option<Stamp>,
+) -> bool {
     let delivery = Delivery {
         request_id: Some(row.request_id.clone()),
         batch: Some(DeskBatch {
-            id: batch.clone(),
-            since: standing.since,
-            card: standing.message_id.clone(),
+            id: batch.to_string(),
+            since: card.since,
+            card: card.message_id.clone(),
         }),
-        stamp: boss,
-        ..Delivery::text(
-            DeliveryKind::Approval,
-            asking(
-                &crate::desk_crew::name_of(svc),
-                &view,
-                row,
-                boss_name.as_deref(),
-            ),
-        )
+        stamp,
+        ..Delivery::text(DeliveryKind::Approval, text)
     };
-    match crate::desk_surface::deliver_as(&outbox, person, &target, delivery, standing.message_id)
-        .await
-    {
-        Ok(_) => true,
-        Err(e) => {
-            tracing::warn!(error = %e, request = %row.request_id, "failed to ask for approval on Desk");
-            // No card was posted: the batch is left with none standing, so
-            // the next request opens one.
-            if let Err(e) = store.set_batch(&row.request_id, &batch) {
-                tracing::warn!(error = %e, request = %row.request_id, "failed to release an unposted card");
+    let target = DeskTarget {
+        place: card.place.clone(),
+        channel: card.channel.clone(),
+        device: None,
+        spoken: false,
+    };
+    let posted = crate::desk_surface::deliver_as(
+        outbox,
+        &card.owner,
+        &target,
+        delivery,
+        card.message_id.clone(),
+    )
+    .await;
+    match posted {
+        Ok(_) => {
+            if let Err(e) = store.card_posted(batch, card.since) {
+                tracing::warn!(error = %e, %batch, "failed to record a routed approval's card posted");
             }
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, request = %row.request_id, "failed to ask for approval on Desk; its card is posted again later");
             false
         }
     }
@@ -192,6 +217,67 @@ fn floored(store: &Arc<dyn PendingApprovalStore>, row: &PendingApproval, batch: 
         tracing::warn!(error = %e, request = %row.request_id, "failed to batch a routed approval");
     }
     false
+}
+
+/// How long a card's posting is left to finish before it is tried again.
+const REPOST_AFTER: chrono::Duration = chrono::Duration::minutes(2);
+
+/// Post again, at `now`, each card left unposted (its posting failed, or
+/// the hub stopped between claiming it and posting it) that a pending
+/// request is still on: each taken by one replica only, and its message the
+/// same whoever posts it.
+pub(crate) async fn repost(
+    registry: &Arc<AgentRegistry>,
+    store: &Arc<dyn PendingApprovalStore>,
+    now: DateTime<Utc>,
+) {
+    let due = match store.unposted_cards(now - REPOST_AFTER, now) {
+        Ok(due) => due,
+        Err(e) => {
+            tracing::warn!(error = %e, "reading the routed approvals' unposted cards failed");
+            return;
+        }
+    };
+    for (batch, card) in due {
+        let opener = match store.get(&card.opener) {
+            Ok(Some(row)) => row,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(error = %e, %batch, "reading an unposted card's request failed");
+                continue;
+            }
+        };
+        let Some(outbox) = registry.get(&card.agent) else {
+            tracing::warn!(%batch, agent = %card.agent, "an unposted card's agent is gone");
+            continue;
+        };
+        let (name, view) = shown(registry, &opener);
+        let boss = (card.agent != opener.agent_id).then(|| {
+            let stamp = super::resume::resume_service(registry, &opener)
+                .and_then(|asker| super::place::restamp(&asker, &card, now))
+                .unwrap_or(Stamp {
+                    notify: false,
+                    said: None,
+                });
+            (crate::desk_crew::name_of(&outbox), stamp)
+        });
+        let text = asking(
+            &name,
+            &view,
+            &opener,
+            boss.as_ref().map(|(n, _)| n.as_str()),
+        );
+        post(
+            &outbox,
+            store,
+            &batch,
+            &card,
+            &opener,
+            text,
+            boss.map(|(_, stamp)| stamp),
+        )
+        .await;
+    }
 }
 
 #[cfg(test)]
@@ -417,5 +503,44 @@ mod tests {
         assert_eq!(cards().len(), 3, "with no one to ask, no card");
         assert!(store.targets("r7").unwrap().is_empty());
         assert!(store.get("r7").unwrap().unwrap().batch.is_some());
+
+        let registry = Arc::new(AgentRegistry::single(Arc::clone(&service)));
+        let stopped = asked("r17", "ledger.entry_create");
+        let card = ApprovalCard {
+            agent: service.agent_id.to_string(),
+            owner: "p1".into(),
+            channel: "desk:dm-1".into(),
+            place: DeskPlace::Dm { thread: None },
+            message_id: message_id("b7", stopped.created_at),
+            opener: "r17".into(),
+            since: stopped.created_at,
+        };
+        store.add_target("r17", "p1", "").unwrap();
+        assert_eq!(store.claim_card("r17", "b7", &card).unwrap(), card);
+        asked("r18", "ledger.entry_create");
+        store.add_target("r18", "p1", "").unwrap();
+        assert_eq!(
+            store.claim_card("r18", "b7", &card).unwrap(),
+            card,
+            "a request joins the card left unposted"
+        );
+        assert_eq!(cards().len(), 3, "the hub stopped before posting it");
+        repost(&registry, &store, Utc::now()).await;
+        assert_eq!(cards().len(), 3, "its posting is left time to finish");
+        let later = Utc::now() + REPOST_AFTER + chrono::Duration::seconds(1);
+        repost(&registry, &store, later).await;
+        let posted = cards();
+        assert_eq!(posted.len(), 4, "posted again once it was left");
+        assert_eq!(posted[3].id, card.message_id);
+        assert_eq!(
+            posted[3].desk.as_ref().and_then(|d| d.batch.clone()),
+            Some(DeskBatch {
+                id: "b7".into(),
+                since: card.since,
+                card: card.message_id.clone(),
+            })
+        );
+        repost(&registry, &store, later + REPOST_AFTER * 2).await;
+        assert_eq!(cards().len(), 4, "a posted card is never posted again");
     }
 }
