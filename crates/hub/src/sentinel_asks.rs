@@ -1,5 +1,6 @@
-//! What an agent asks the person about first (`[sentinel] asks`), read
-//! where no one but its owner, an admin or the person can change it.
+//! What an agent asks the person about first (`[sentinel] asks`), and where
+//! an ask from its unattended work opens (`[sentinel] asks_in`), read where
+//! no one but its owner, an admin or the person can change them.
 //!
 //! On a hub that keeps config.toml's history in Postgres, the answer is the
 //! latest revision `agent_config_write` recorded: every save through the
@@ -22,30 +23,42 @@ use workforce_agent::runner::{OnItsOwn, RanOnItsOwn};
 use workforce_common::admin::{AuditEntry, AuditOutcome};
 use workforce_common::config_files::{self, WORKSPACE_CONFIG};
 use workforce_common::redact::redact_secrets;
-use workforce_common::sentinel_asks::{of_config, Asks};
+use workforce_common::sentinel_asks::{of_config, Asks, Sentinel};
 use workforce_common::telemetry::TelemetryStore;
 use workforce_orchestrator::workflow_store::{WorkflowStore, KIND_AGENT_CONFIG};
 
 use crate::serve::AgentService;
 
 /// Each agent's answer, with the revision it was read from.
-static READ: LazyLock<Mutex<HashMap<String, (String, Asks)>>> = LazyLock::new(Default::default);
+static READ: LazyLock<Mutex<HashMap<String, (String, Sentinel)>>> = LazyLock::new(Default::default);
+
+/// `service`'s agent's `[sentinel]`, as its latest saved settings say on
+/// this hub.
+pub async fn sentinel(service: &AgentService) -> Sentinel {
+    let store = crate::serve::shared_workflow_store(&service.config).await;
+    sentinel_in(service, store.as_deref()).await
+}
 
 /// What `service`'s agent asks about first, as its latest saved settings
 /// say on this hub.
 pub async fn asks(service: &AgentService) -> Asks {
-    let store = crate::serve::shared_workflow_store(&service.config).await;
-    asks_in(service, store.as_deref()).await
+    sentinel(service).await.asks
+}
+
+/// `service`'s agent's `[sentinel]`, as `store`'s history says, or its
+/// file on a hub that keeps none.
+pub(crate) async fn sentinel_in(service: &AgentService, store: Option<&WorkflowStore>) -> Sentinel {
+    let hub = service.config.sentinel.sentinel();
+    match store {
+        Some(store) => saved(store, service.agent_id.as_str(), hub).await,
+        None => on_this_hub(service, hub),
+    }
 }
 
 /// What `service`'s agent asks about first, as `store`'s history says, or
 /// its file on a hub that keeps none.
 pub(crate) async fn asks_in(service: &AgentService, store: Option<&WorkflowStore>) -> Asks {
-    let hub = service.config.sentinel.asks;
-    match store {
-        Some(store) => saved(store, service.agent_id.as_str(), hub).await,
-        None => on_this_hub(service, hub),
-    }
+    sentinel_in(service, store).await.asks
 }
 
 /// Whether `service`'s agent acts on its own, keeping each call it makes
@@ -156,14 +169,14 @@ fn ran((id, entry): (i64, AuditEntry)) -> Ran {
     }
 }
 
-/// What agent `id` asks about first as its latest recorded config.toml
-/// says, on a hub whose default is `hub`. History that can't be read keeps
-/// the answer last read, or asks first.
-pub(crate) async fn saved(store: &WorkflowStore, id: &str, hub: Asks) -> Asks {
+/// Agent `id`'s `[sentinel]` as its latest recorded config.toml says, on a
+/// hub whose default is `hub`. History that can't be read keeps the answer
+/// last read, or asks first in the boss's chat.
+pub(crate) async fn saved(store: &WorkflowStore, id: &str, hub: Sentinel) -> Sentinel {
     let unread = |e: eyre::Report| {
-        let last = READ.lock().get(id).map(|(_, asks)| *asks);
+        let last = READ.lock().get(id).map(|(_, read)| *read);
         tracing::warn!(agent_id = id, error = %format!("{e:#}"), kept = ?last, "Could not read config.toml's history; the agent keeps what it last read, or asks first");
-        last.unwrap_or(Asks::Risky)
+        last.unwrap_or(Sentinel::UNREAD)
     };
     let hash = match store
         .latest_revision_hash(KIND_AGENT_CONFIG, id, None)
@@ -173,44 +186,43 @@ pub(crate) async fn saved(store: &WorkflowStore, id: &str, hub: Asks) -> Asks {
         Ok(None) => return hub,
         Err(e) => return unread(e),
     };
-    let key = format!("{hash}:{}", hub.as_str());
-    if let Some(asks) = READ
+    let key = format!("{hash}:{}:{}", hub.asks.as_str(), hub.asks_in.as_str());
+    if let Some(read) = READ
         .lock()
         .get(id)
         .filter(|(read, _)| *read == key)
-        .map(|(_, asks)| *asks)
+        .map(|(_, read)| *read)
     {
-        return asks;
+        return read;
     }
-    let asks = match store.revision_content(KIND_AGENT_CONFIG, &hash).await {
+    let read = match store.revision_content(KIND_AGENT_CONFIG, &hash).await {
         Ok(Some(body)) => of_config(&body, hub),
         Ok(None) => hub,
         Err(e) => return unread(e),
     };
-    READ.lock().insert(id.to_string(), (key, asks));
-    asks
+    READ.lock().insert(id.to_string(), (key, read));
+    read
 }
 
 /// Whether saving `body` as `service`'s config.toml, kept in `store`,
-/// would change what its agent asks about first: what only a person's save
-/// does.
+/// would change any of its `[sentinel]`: what only a person's save does.
 pub(crate) async fn changed_by(
     service: &AgentService,
     store: Option<&WorkflowStore>,
     body: &str,
 ) -> bool {
-    of_config(body, service.config.sentinel.asks) != asks_in(service, store).await
+    of_config(body, service.config.sentinel.sentinel()) != sentinel_in(service, store).await
 }
 
-/// What `service`'s agent asks about first as its config.toml reads on a
-/// hub that keeps no shared history.
-fn on_this_hub(service: &AgentService, hub: Asks) -> Asks {
+/// `service`'s agent's `[sentinel]` as its config.toml reads on a hub that
+/// keeps no shared history.
+fn on_this_hub(service: &AgentService, hub: Sentinel) -> Sentinel {
     match config_files::read(&service.workspace.join(WORKSPACE_CONFIG)) {
         Ok(Some(body)) => of_config(&body, hub),
         Ok(None) => hub,
         Err(e) => {
             tracing::warn!(agent_id = %service.agent_id, error = %e, "Could not read config.toml; the agent asks first");
-            Asks::Risky
+            Sentinel::UNREAD
         }
     }
 }
@@ -247,12 +259,21 @@ mod tests {
         .unwrap_or_else(|refused| panic!("saved: {refused}"));
     }
 
+    fn hub(asks: Asks) -> Sentinel {
+        Sentinel {
+            asks,
+            ..Sentinel::default()
+        }
+    }
+
     /// Two replicas share one Postgres: what the owner saves on one is what
-    /// the other's next turn reads, and a write to the file that isn't a
-    /// save (by hand, or the agent's own) changes nothing, nor does the
-    /// agent's own save of a file carrying it.
+    /// the other's next turn reads, where its asks open as well as what it
+    /// asks, and a write to the file that isn't a save (by hand, or the
+    /// agent's own) changes nothing, nor does the agent's own save of a
+    /// file carrying it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_flip_on_one_replica_is_read_on_the_other_and_only_a_save_flips_it() {
+        use workforce_common::sentinel_asks::AsksIn;
         workforce_postgres::test_support::with_test_pool(
             WorkflowStore::build_pool,
             |pool| async move {
@@ -262,15 +283,27 @@ mod tests {
                 let one = WorkflowStore::new(pool.clone()).await.expect("store");
                 let other = WorkflowStore::new(pool).await.expect("store");
 
-                assert_eq!(saved(&other, &id, Asks::Dangerous).await, Asks::Dangerous);
                 assert_eq!(
-                    saved(&other, &id, Asks::Risky).await,
-                    Asks::Risky,
+                    saved(&other, &id, hub(Asks::Dangerous)).await,
+                    hub(Asks::Dangerous)
+                );
+                assert_eq!(
+                    saved(&other, &id, hub(Asks::Risky)).await,
+                    hub(Asks::Risky),
                     "the hub's default"
                 );
 
-                save(&service, &one, "[sentinel]\nasks = \"risky\"\n").await;
-                assert_eq!(saved(&other, &id, Asks::Dangerous).await, Asks::Risky);
+                save(
+                    &service,
+                    &one,
+                    "[sentinel]\nasks = \"risky\"\nasks_in = \"agent\"\n",
+                )
+                .await;
+                let flipped = Sentinel {
+                    asks: Asks::Risky,
+                    asks_in: AsksIn::Agent,
+                };
+                assert_eq!(saved(&other, &id, hub(Asks::Dangerous)).await, flipped);
 
                 std::fs::write(
                     service.workspace.join(WORKSPACE_CONFIG),
@@ -278,8 +311,8 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(
-                    saved(&other, &id, Asks::Dangerous).await,
-                    Asks::Risky,
+                    saved(&other, &id, hub(Asks::Dangerous)).await,
+                    flipped,
                     "a write that isn't a save changes nothing"
                 );
                 let one = std::sync::Arc::new(one);
@@ -300,18 +333,39 @@ mod tests {
                     "{set:?}"
                 );
                 assert_eq!(
-                    saved(&other, &id, Asks::Dangerous).await,
-                    Asks::Risky,
+                    saved(&other, &id, hub(Asks::Dangerous)).await,
+                    flipped,
                     "the agent's own save doesn't carry the write in"
                 );
+                std::fs::write(
+                    service.workspace.join(WORKSPACE_CONFIG),
+                    "[sentinel]\nasks = \"risky\"\n",
+                )
+                .unwrap();
+                let set = workforce_agent::tools::Tool::execute(
+                    &tool,
+                    serde_json::json!({ "action": "set", "key": "llm.max_rounds", "value": 9 }),
+                )
+                .await
+                .unwrap();
+                assert!(
+                    set.error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("sentinel is human-only")),
+                    "where its asks open is the person's too: {set:?}"
+                );
+                assert_eq!(saved(&other, &id, hub(Asks::Dangerous)).await, flipped);
 
                 save(&service, &one, "[llm]\nmax_rounds = 9\n").await;
                 assert_eq!(
-                    saved(&other, &id, Asks::Risky).await,
-                    Asks::Risky,
+                    saved(&other, &id, hub(Asks::Risky)).await,
+                    hub(Asks::Risky),
                     "a save that says nothing of it falls back to the hub"
                 );
-                assert_eq!(saved(&other, &id, Asks::Dangerous).await, Asks::Dangerous);
+                assert_eq!(
+                    saved(&other, &id, hub(Asks::Dangerous)).await,
+                    hub(Asks::Dangerous)
+                );
             },
         )
         .await;

@@ -17,6 +17,10 @@ pub struct SentinelConfig {
     /// `[sentinel]` says ([`crate::sentinel_asks`]).
     #[serde(default)]
     pub asks: crate::sentinel_asks::Asks,
+    /// Where an ask from an agent's unattended work opens, unless its own
+    /// `[sentinel]` says ([`crate::sentinel_asks`]).
+    #[serde(default)]
+    pub asks_in: crate::sentinel_asks::AsksIn,
     /// How long an ask of an agent that acts on its own waits for the
     /// person before it is declined.
     #[serde(default = "default_ask_ttl_minutes")]
@@ -29,6 +33,16 @@ fn default_ask_ttl_minutes() -> u64 {
     240
 }
 
+impl SentinelConfig {
+    /// The hub's default `[sentinel]`, as an agent that says nothing runs.
+    pub fn sentinel(&self) -> crate::sentinel_asks::Sentinel {
+        crate::sentinel_asks::Sentinel {
+            asks: self.asks,
+            asks_in: self.asks_in,
+        }
+    }
+}
+
 impl Default for SentinelConfig {
     fn default() -> Self {
         Self {
@@ -36,6 +50,7 @@ impl Default for SentinelConfig {
             owner_device_ids: Vec::new(),
             external_users: ExternalUsersConfig::default(),
             asks: crate::sentinel_asks::Asks::default(),
+            asks_in: crate::sentinel_asks::AsksIn::default(),
             ask_ttl_minutes: default_ask_ttl_minutes(),
         }
     }

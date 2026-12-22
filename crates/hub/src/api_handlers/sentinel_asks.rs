@@ -1,9 +1,10 @@
 //! `GET`/`PUT /api/agents/{id}/sentinel-asks`: whether an agent acts on its
-//! own or asks first ([`crate::sentinel_switch`]). Everyone the agent is
-//! listed to sees it; whoever may flip it ([`may_flip`]) also sees the rules
-//! that make it ask, flips it, and reads what it did on its own, and anyone
-//! else it is listed to gets 403. Anyone it isn't listed to gets 404, as for
-//! no such agent.
+//! own or asks first, and where an ask from its jobs and monitors opens
+//! ([`crate::sentinel_switch`]). Everyone the agent is listed to sees them;
+//! whoever may flip them ([`may_flip`]) also sees the rules that make it ask,
+//! flips them, and reads what it did on its own, and anyone else it is
+//! listed to gets 403. Anyone it isn't listed to gets 404, as for no such
+//! agent.
 
 use std::sync::Arc;
 
@@ -11,20 +12,13 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::Deserialize;
-use workforce_common::sentinel_asks::Asks;
 
 use crate::api_handlers::desk_boss_links::{err, Rejection};
 use crate::gateway::{authorise_agent_viewer, CallerContext, GatewayState, WsQuery};
 use crate::sentinel_asks::RanPage;
-use crate::sentinel_switch::{self, may_flip, By, Shown, Unflipped};
+use crate::sentinel_switch::{self, may_flip, By, Change, Shown, Unflipped};
 
-/// What a `PUT` sets.
-#[derive(Debug, Deserialize)]
-pub struct Flip {
-    pub asks: Asks,
-}
-
-/// `GET /api/agents/{id}/sentinel-asks`: `{asks, can_change, never,
+/// `GET /api/agents/{id}/sentinel-asks`: `{asks, asks_in, can_change, never,
 /// still_asked_by}`, for everyone the agent is listed to.
 pub async fn get_sentinel_asks(
     State(state): State<Arc<GatewayState>>,
@@ -40,21 +34,22 @@ pub async fn get_sentinel_asks(
     ))
 }
 
-/// `PUT /api/agents/{id}/sentinel-asks` with `{asks}`: 204 for its owner or
-/// an admin (the hub's own token too), 403 for a caller who can see it but
-/// may not change it.
+/// `PUT /api/agents/{id}/sentinel-asks` with `{asks?, asks_in?}`, the keys
+/// it changes: 204 for its owner or an admin (the hub's own token too), 400
+/// for a body that changes nothing, 403 for a caller who can see it but may
+/// not change it.
 pub async fn put_sentinel_asks(
     State(state): State<Arc<GatewayState>>,
     Path(id): Path<String>,
     Query(query): Query<WsQuery>,
     headers: HeaderMap,
-    Json(flip): Json<Flip>,
+    Json(change): Json<Change>,
 ) -> Result<StatusCode, Rejection> {
     let (service, caller) =
         authorise_agent_viewer(&state, &headers, query.token.as_deref(), &id).await?;
-    match sentinel_switch::flip(&service, state.def_store.as_deref(), flip.asks, by(&caller)).await
-    {
+    match sentinel_switch::flip(&service, state.def_store.as_deref(), change, by(&caller)).await {
         Ok(_) => Ok(StatusCode::NO_CONTENT),
+        Err(e @ Unflipped::Nothing) => Err(err(StatusCode::BAD_REQUEST, &e.to_string())),
         Err(Unflipped::NotYours) => {
             Err(err(StatusCode::FORBIDDEN, &Unflipped::NotYours.to_string()))
         }
