@@ -47,6 +47,23 @@ impl Conducted {
     }
 }
 
+/// What the next turn is told of one that was stopped: why, and what it
+/// had got through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Handover {
+    pub(crate) directive: &'static str,
+    pub(crate) notes: Vec<String>,
+}
+
+impl Default for Handover {
+    fn default() -> Self {
+        Self {
+            directive: crate::slack_manager::INTERRUPTED_DIRECTIVE,
+            notes: Vec::new(),
+        }
+    }
+}
+
 /// Run a started turn to its end and settle it: its progress goes to
 /// `forward` until a stop silences it, a stop before the answer aborts
 /// the run, and the claim is released before this returns. The caller
@@ -57,6 +74,21 @@ pub(crate) async fn conduct<Fut>(
     svc: &AgentService,
     progress: MessageProgress,
     forward: impl FnOnce(mpsc::Receiver<ProgressEvent>) -> Fut,
+) -> Conducted
+where
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    conduct_handing_over(turn, svc, progress, forward, Handover::default).await
+}
+
+/// [`conduct`], a stopped turn handed over to the next as `handover` says
+/// once it has stopped.
+pub(crate) async fn conduct_handing_over<Fut>(
+    turn: &mut LiveTurn,
+    svc: &AgentService,
+    progress: MessageProgress,
+    forward: impl FnOnce(mpsc::Receiver<ProgressEvent>) -> Fut,
+    handover: impl FnOnce() -> Handover,
 ) -> Conducted
 where
     Fut: Future<Output = ()> + Send + 'static,
@@ -86,14 +118,9 @@ where
     }
     relay.abort();
     if matches!(ending, Ending::Stopped) {
-        crate::slack_manager::annotate_stopped_session(
-            svc,
-            &session_id,
-            Some(&turn_token),
-            crate::slack_manager::INTERRUPTED_DIRECTIVE,
-            &crate::serve::TurnSteps::default(),
-        )
-        .await;
+        let Handover { directive, notes } = handover();
+        crate::slack_manager::hand_over(svc, &session_id, Some(&turn_token), directive, notes)
+            .await;
     }
     // Follow-ups a stopped turn leaves are saved before its claim goes, so
     // no next turn's question lands ahead of them.

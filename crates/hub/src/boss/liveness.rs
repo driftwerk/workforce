@@ -43,6 +43,8 @@ pub(crate) struct Liveness {
     tools: Vec<(String, DateTime<Utc>)>,
     /// Since when the person's words, given mid-run, have waited on it.
     waiting: Option<DateTime<Utc>>,
+    /// It compacts its transcript, which says nothing until it is done.
+    compacting: bool,
 }
 
 fn at_least(span: chrono::TimeDelta, least: Duration) -> bool {
@@ -58,6 +60,7 @@ impl Liveness {
             busy: now,
             tools: Vec::new(),
             waiting: None,
+            compacting: false,
         }
     }
 
@@ -71,14 +74,21 @@ impl Liveness {
     }
 
     /// Hears `event` of the turn at `now`. A model call follows its tools'
-    /// results, so it ends every tool a round left running.
+    /// results and any compaction, so it ends every tool a round left
+    /// running, and the compaction.
     pub(crate) fn hear(&mut self, event: &ProgressEvent, now: DateTime<Utc>) {
         self.heard = self.heard.max(now);
         match event {
             ProgressEvent::LlmCall { .. } => {
                 self.tools.clear();
+                self.compacting = false;
                 self.busy = now;
             }
+            ProgressEvent::CompactStart => {
+                self.compacting = true;
+                self.busy = now;
+            }
+            ProgressEvent::CompactEnd => self.compacting = false,
             ProgressEvent::ToolStart { name, .. } => self.tools.push((name.clone(), now)),
             ProgressEvent::ToolEnd { name, .. } => {
                 if let Some(at) = self.tools.iter().position(|(n, _)| n == name) {
@@ -103,9 +113,9 @@ impl Liveness {
     }
 
     /// Why the turn is cut at `now`, if it is: never while a tool of its
-    /// runs, which answers to its own timeout.
+    /// runs, which answers to its own timeout, or while it compacts.
     pub(crate) fn cut(&self, now: DateTime<Utc>) -> Option<Cut> {
-        if !self.tools.is_empty() {
+        if !self.tools.is_empty() || self.compacting {
             return None;
         }
         let quiet = now - self.heard;
@@ -127,7 +137,7 @@ impl Liveness {
                 tool: tool.clone(),
                 since: *since,
             },
-            None if !at_least(now - self.heard, THINKING) => Doing::Thinking {
+            None if self.compacting || !at_least(now - self.heard, THINKING) => Doing::Thinking {
                 since: self.busy.max(self.said),
             },
             None => Doing::Quiet { since: self.heard },
@@ -208,6 +218,20 @@ mod tests {
             Some(Cut::ToAnswer),
             "a round's abandoned tool never keeps it alive"
         );
+    }
+
+    #[test]
+    fn a_turn_compacting_its_transcript_is_never_cut_and_reads_as_at_work() {
+        let mut l = Liveness::new(at(0));
+        l.given(at(0));
+        l.hear(&ProgressEvent::CompactStart, at(1));
+        assert_eq!(l.cut(at(10 * secs(STALL))), None);
+        assert_eq!(
+            l.doing(at(10 * secs(STALL))),
+            Some(Doing::Thinking { since: at(1) })
+        );
+        l.hear(&ProgressEvent::CompactEnd, at(400));
+        assert_eq!(l.cut(at(400 + secs(ANSWER_QUIET))), Some(Cut::ToAnswer));
     }
 
     #[test]

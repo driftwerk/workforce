@@ -3363,6 +3363,8 @@ struct TurnStream {
     streamed: Option<String>,
     /// A text block is streaming.
     writing: bool,
+    /// The CLI's own tools running, by the id of the call that started each.
+    tools: std::collections::HashMap<String, String>,
 }
 
 impl TurnStream {
@@ -3374,6 +3376,7 @@ impl TurnStream {
                 .map(|partial| self.partial(partial, round))
                 .unwrap_or_default(),
             Some("assistant") if !reports_api_error(event) => self.whole(event, round),
+            Some("user") => self.answered(event),
             Some("system")
                 if event.get("subtype").and_then(|s| s.as_str()) == Some("api_retry") =>
             {
@@ -3437,28 +3440,81 @@ impl TurnStream {
         })
     }
 
-    /// An assistant event: its call, and its text unless that streamed.
+    /// An assistant event: its call, its text unless that streamed, and the
+    /// CLI's own tools it starts.
     fn whole(&mut self, event: &serde_json::Value, round: &mut u32) -> Vec<ProgressEvent> {
         let call = event
             .pointer("/message/id")
             .and_then(|id| id.as_str())
             .map(str::to_string);
         let streamed = call.is_some() && call == self.streamed;
-        let texts = event
+        let blocks = event
+            .pointer("/message/content")
+            .and_then(|c| c.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let texts: Vec<ProgressEvent> = blocks
+            .iter()
+            .filter(|_| !streamed)
+            .filter(|block| block.get("type").and_then(|t| t.as_str()) == Some("text"))
+            .filter_map(|block| block.get("text").and_then(|t| t.as_str()))
+            .filter(|text| !text.is_empty())
+            .flat_map(segment)
+            .collect();
+        let called = self.called(call, round);
+        let started: Vec<ProgressEvent> = blocks
+            .iter()
+            .filter_map(|block| self.started(block, *round))
+            .collect();
+        called.into_iter().chain(texts).chain(started).collect()
+    }
+
+    /// The start of one of the CLI's own tools `block` calls in `round`,
+    /// when it does: a tool of the hub's MCP server is the hub's to report.
+    fn started(&mut self, block: &serde_json::Value, round: u32) -> Option<ProgressEvent> {
+        let field = |key: &str| block.get(key).and_then(|v| v.as_str());
+        let (Some("tool_use"), Some(id), Some(name)) = (field("type"), field("id"), field("name"))
+        else {
+            return None;
+        };
+        if name.starts_with(MCP_TOOL_PREFIX) {
+            return None;
+        }
+        self.tools.insert(id.to_string(), name.to_string());
+        Some(ProgressEvent::ToolStart {
+            name: name.to_string(),
+            round,
+            detail: summarize_tool_input(name, block.get("input")),
+        })
+    }
+
+    /// The ends of the CLI's own tools a user event's results answer.
+    fn answered(&mut self, event: &serde_json::Value) -> Vec<ProgressEvent> {
+        event
             .pointer("/message/content")
             .and_then(|c| c.as_array())
             .into_iter()
             .flatten()
-            .filter(|_| !streamed)
-            .filter(|block| block.get("type").and_then(|t| t.as_str()) == Some("text"))
-            .filter_map(|block| block.get("text").and_then(|t| t.as_str()))
-            .filter(|text| !text.is_empty());
-        self.called(call, round)
-            .into_iter()
-            .chain(texts.flat_map(segment))
+            .filter(|block| block.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
+            .filter_map(|block| {
+                let id = block.get("tool_use_id").and_then(|v| v.as_str())?;
+                let name = self.tools.remove(id)?;
+                Some(ProgressEvent::ToolEnd {
+                    name,
+                    success: !block
+                        .get("is_error")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    duration_ms: 0,
+                    round: 0,
+                })
+            })
             .collect()
     }
 }
+
+/// How the CLI names a tool an MCP server serves.
+const MCP_TOOL_PREFIX: &str = "mcp__";
 
 /// The CLI's word that it tries a model call again (`api_retry`): how long it
 /// waits first, and which try it is, each 0 where it doesn't say.
@@ -6459,6 +6515,57 @@ mod turn_stream_tests {
             ),
             "{events:?}"
         );
+    }
+
+    /// A long run of one of the CLI's own tools, a build in Bash, holds a
+    /// boss turn's watchdog off however long it runs, and its result lets
+    /// it cut again; a tool of the hub's is reported by the hub alone.
+    #[test]
+    fn the_cli_s_own_tool_runs_from_its_call_to_its_result() {
+        use crate::boss::liveness::{Cut, Liveness, STALL};
+        let start = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+        let at = |secs: i64| start + chrono::TimeDelta::seconds(secs);
+        let called = turn_of(&[
+            json!({ "type": "assistant", "message": { "id": "msg_1", "content": [
+                { "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": "cargo build" } },
+                { "type": "tool_use", "id": "t2", "name": "mcp__workforce__crew_wait", "input": {} },
+            ]}}),
+        ]);
+        assert!(
+            matches!(
+                called.as_slice(),
+                [ProgressEvent::LlmCall { .. }, ProgressEvent::ToolStart { name, .. }] if name == "Bash"
+            ),
+            "{called:?}"
+        );
+        let mut capture = StreamCapture {
+            shape: ProgressShape::Turn,
+            ..StreamCapture::default()
+        };
+        let mut liveness = Liveness::new(at(0));
+        let call = json!({ "type": "assistant", "message": { "id": "msg_1", "content": [
+            { "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": "cargo build" } },
+        ]}});
+        capture
+            .record(&call)
+            .iter()
+            .for_each(|e| liveness.hear(e, at(0)));
+        let five_minutes = 5 * 60;
+        assert_eq!(
+            liveness.cut(at(five_minutes)),
+            None,
+            "five minutes of a build is no silence"
+        );
+        let result = json!({ "type": "user", "message": { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "t1", "is_error": false, "content": "ok" },
+        ]}});
+        capture
+            .record(&result)
+            .iter()
+            .for_each(|e| liveness.hear(e, at(five_minutes)));
+        let stall = i64::try_from(STALL.as_secs()).unwrap();
+        assert_eq!(liveness.cut(at(five_minutes + stall - 1)), None);
+        assert_eq!(liveness.cut(at(five_minutes + stall)), Some(Cut::Stalled));
     }
 
     #[test]

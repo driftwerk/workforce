@@ -865,7 +865,11 @@ async fn attempt(
     });
     let watching = watch(c.id, Arc::clone(turn), live.cancel_token());
     let forward = shown.forward(&session_id);
-    let conducted = crate::live_turns::conduct(&mut live, service, progress, forward).await;
+    let conducted =
+        crate::live_turns::conduct_handing_over(&mut live, service, progress, forward, || {
+            turn.handover()
+        })
+        .await;
     drop(watching);
     alive.abort();
     let _ = alive.await;
