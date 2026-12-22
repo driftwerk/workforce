@@ -579,31 +579,31 @@ mod tests {
 
     /// On a hub without Desk a skill can't ask, so its connector write is
     /// refused with the hub's reason, and its read runs.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_skills_connector_write_on_a_team_hub_is_refused_with_the_hubs_reason() {
         let registry = Arc::new(ToolRegistry::new());
         registry.register(Arc::new(Named("linear.issue_create")));
         registry.register(Arc::new(Named("linear.issue_get")));
         let mut config = workforce_common::settings::WorkforceConfig::default();
         config.hub.policy_path = None;
-        let invoker = invoker_under(
-            Arc::clone(&registry),
+        let invoker = Arc::new(invoker_under(
+            registry,
             crate::serve::load_policy(&config).unwrap(),
-        );
-        let refused = invoker
-            .run(&ctx(), "linear.issue_create", serde_json::json!({}))
-            .await;
-        assert_eq!(refused["success"], serde_json::json!(false), "{refused}");
+        ));
+        let (write, read) = tokio::task::spawn_blocking(move || {
+            let args = serde_json::json!({});
+            let call = |tool: &str| invoker.invoke(&ctx(), &permission(tool, &[]), &args);
+            (call("linear.issue_create"), call("linear.issue_get"))
+        })
+        .await
+        .unwrap();
+        let refused = write.unwrap_err();
         assert!(
-            refused
-                .to_string()
-                .contains(workforce_policy::engine::DEFAULT_ASK),
+            refused.contains(workforce_policy::engine::DEFAULT_ASK)
+                && refused.contains("which a skill cannot"),
             "{refused}"
         );
-        let read = invoker
-            .run(&ctx(), "linear.issue_get", serde_json::json!({}))
-            .await;
-        assert_eq!(read["success"], serde_json::json!(true), "{read}");
+        assert_eq!(read.unwrap()["success"], serde_json::json!(true));
     }
 
     struct Named(&'static str);
