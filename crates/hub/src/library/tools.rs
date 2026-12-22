@@ -230,14 +230,15 @@ fn the_spec(input: &Value) -> Value {
 }
 
 /// Whether a feed `spec` (saved as `id`) reads the person's own data: its
-/// tool is one of their private connectors', or it or anything it reads
-/// through was sealed when last fetched.
+/// tool is one of their private connectors' or their mail's, or it or
+/// anything it reads through was sealed when last fetched.
 async fn reads_the_persons_own(
     store: &dyn LibraryStore,
     id: Option<Uuid>,
     spec: &FeedSpec,
 ) -> Result<bool, String> {
-    if workforce_common::connector_binding::is_personal(&spec.source.tool) {
+    let tool = &spec.source.tool;
+    if workforce_common::connector_binding::is_personal(tool) || tool.starts_with("email.") {
         return Ok(true);
     }
     let roots: Vec<Uuid> = id
@@ -248,7 +249,7 @@ async fn reads_the_persons_own(
     Ok(store
         .snapshots(&read)
         .await
-        .map_err(|e| format!("The Library couldn't be read: {e:#}"))?
+        .map_err(|e| feed::library_unread(&e))?
         .iter()
         .any(|s| !s.sealed_scopes.is_empty()))
 }
@@ -322,7 +323,7 @@ impl LibraryTool {
                 store
                     .entry(id)
                     .await
-                    .map_err(|e| format!("The Library couldn't be read: {e:#}"))?
+                    .map_err(|e| feed::library_unread(&e))?
                     .filter(|e| e.owner == person && e.kind == Kind::Feed)
                     .ok_or_else(|| Refused::Missing.said(Kind::Feed))?,
             ),
@@ -436,6 +437,11 @@ impl Tool for LibraryTool {
 
     fn reach(&self, _input: &Value) -> Option<Reach> {
         self.op.reads().then_some(Reach::Reads)
+    }
+
+    /// A feed's rows are what a connector held: others wrote them.
+    fn reads_outside_content(&self) -> bool {
+        matches!(self.op, Op::Get | Op::PreviewFeed)
     }
 
     fn effect(&self, _input: &Value) -> workforce_core::computer::Effect {

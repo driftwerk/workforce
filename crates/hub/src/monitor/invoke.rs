@@ -186,13 +186,11 @@ impl GovernedInvoker {
         Self { origin, ..self }
     }
 
-    /// [`ToolInvoke::invoke`] for a caller that keeps its own list of the
-    /// tools it never calls in place of a monitor's: every other part of
-    /// the gauntlet, as `call.owner`.
-    pub async fn invoke_fenced_by_caller(&self, call: ToolCall<'_>) -> Result<Value, InvokeError> {
-        self.resolve_for(call.tool, call.owner, call.actor)
-            .await
-            .map_err(InvokeError::Unavailable)?;
+    /// Puts a call to a tool [`Self::resolve_for`] found through the rest
+    /// of the gauntlet and runs it, as `call.owner`: for a caller that
+    /// keeps its own list of the tools it never calls in place of a
+    /// monitor's.
+    pub async fn run_resolved(&self, call: ToolCall<'_>) -> Result<Value, InvokeError> {
         let principal = TurnPrincipal {
             run_as: call.owner.map(str::to_string),
             bill_to: None,
@@ -478,7 +476,10 @@ impl ToolInvoke for GovernedInvoker {
             );
             return Err(InvokeError::Denied(reason));
         }
-        self.invoke_fenced_by_caller(call).await
+        self.resolve_for(call.tool, call.owner, call.actor)
+            .await
+            .map_err(InvokeError::Unavailable)?;
+        self.run_resolved(call).await
     }
 }
 

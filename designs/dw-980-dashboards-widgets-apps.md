@@ -285,7 +285,9 @@ The Library lists widgets, apps and feeds, filtered by kind, by status (All, Pub
 
 - Every call is the turn's person's (`desk_jobs::current_person()`), and only their items are visible.
 - `effect()` is `Effect::None` and `reach()` is `Reads` for list, get and preview, tested as `desk_themes` does. They only touch the Library, so nothing asks.
-- `library.define_feed` with `shared: true` is refused when the tool is a private connector's (`bank`), or when the feed, or anything it reads through, carries sealed scopes. A sealed feed's data is never served to anyone but its owner, even if it was shared before it read sealed data.
+- `library.get` and `library.preview_feed` return rows a connector held, so they say they read outside content, and the content guard weighs them as it does the connector's own reads.
+- A refresh runs only while the agent's access policy still admits the owner, as a workflow step does.
+- `library.define_feed` with `shared: true` is refused when the tool is a private connector's (`bank`) or the person's mail (`email.`), or when the feed, or anything it reads through, carries sealed scopes. A sealed feed's data is never served to anyone but its owner, even if it was shared before it read sealed data.
 - A new version keeps the description and sharing the feed had, unless the call changes them.
 
 ### REST, for Desk

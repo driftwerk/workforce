@@ -39,7 +39,7 @@ impl From<Refusal> for String {
 }
 
 fn unreadable(e: &eyre::Report) -> Refusal {
-    Refusal::Broken(format!("The Library couldn't be read: {e:#}"))
+    Refusal::Broken(feed::library_unread(e))
 }
 
 pub fn summary(entry: &Entry) -> Value {

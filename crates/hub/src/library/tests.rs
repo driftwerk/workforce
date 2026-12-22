@@ -725,6 +725,7 @@ fn fixture_with(gate: Option<OnlyFor>, held: Option<&str>) -> Fixture {
             true,
             json!({ "columns": [{ "key": "gbp", "label": "GBP", "type": "number" }], "rows": [[24310]] }),
         ),
+        ("email.inbox", true, json!({ "messages": [] })),
     ] {
         tools.register(Arc::new(Fixed {
             name,
@@ -1101,6 +1102,12 @@ async fn the_tools_need_a_person_and_change_nothing_on_this_computer() {
             "{}",
             tool.name()
         );
+        assert_eq!(
+            tool.reads_outside_content(),
+            matches!(tool.name(), "library.get" | "library.preview_feed"),
+            "{}",
+            tool.name()
+        );
     }
 }
 
@@ -1263,6 +1270,14 @@ async fn a_new_version_keeps_what_it_wasn_t_told_to_change() {
         )
         .await;
     assert!(personal.error.unwrap().contains("can't be shared"));
+    let mail = fx
+        .call(
+            ANN,
+            "library.define_feed",
+            json!({ "name": "Mail", "shared": true, "source": { "tool": "email.inbox" }, "select": { "rows": "/messages", "columns": [{ "key": "subject", "type": "text", "at": "/subject" }] } }),
+        )
+        .await;
+    assert!(mail.error.unwrap().contains("can't be shared"));
 }
 
 #[tokio::test]

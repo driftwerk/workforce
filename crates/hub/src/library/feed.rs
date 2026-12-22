@@ -253,7 +253,7 @@ pub async fn checked(
     inputs_ok(store, owner, id, &spec.source.inputs).await
 }
 
-fn library_unread(e: &eyre::Report) -> String {
+pub(super) fn library_unread(e: &eyre::Report) -> String {
     format!("The Library couldn't be read: {e:#}")
 }
 
@@ -334,7 +334,7 @@ pub async fn run(
     unreadable(invoker.tools(), skill, tool, &args)?;
     let call = async {
         let answer = invoker
-            .invoke_fenced_by_caller(ToolCall {
+            .run_resolved(ToolCall {
                 owner: Some(owner),
                 actor: ACTOR,
                 tool,

@@ -71,6 +71,23 @@ impl Runner for HubRunner {
         inputs_sealed: Vec<String>,
     ) -> Result<Ran, String> {
         let service = self.0.get(agent).ok_or_else(|| gone(agent))?;
+        let admitted = service.access_gate.read().as_ref().is_none_or(|gate| {
+            matches!(
+                gate.check(crate::access_gate::AccessRequest {
+                    agent_id: agent,
+                    identity_id: Some(owner),
+                    surface_ids: &[],
+                    is_external: false,
+                }),
+                workforce_common::settings::AccessDecision::Allow
+            )
+        });
+        if !admitted {
+            return Err(format!(
+                "Its owner may no longer use the agent it runs as ({agent}). Ask an agent they can \
+                 use to take the feed over."
+            ));
+        }
         let invoker = GovernedInvoker::for_service(service).from_origin(feed::ACTOR);
         feed::run(
             &invoker,
