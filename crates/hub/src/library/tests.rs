@@ -723,6 +723,17 @@ async fn a_feed_that_could_change_things_is_refused() {
         )
         .await;
     assert!(missing.error.unwrap().contains("no tool called nope.read"));
+    let itself = fx
+        .call(
+            ANN,
+            "library.preview_feed",
+            json!({ "source": { "tool": "library.list" } }),
+        )
+        .await;
+    assert!(itself
+        .error
+        .unwrap()
+        .contains("not from the Library itself"));
 }
 
 #[tokio::test]

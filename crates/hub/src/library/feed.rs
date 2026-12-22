@@ -205,6 +205,13 @@ pub async fn checked(
     spec: &FeedSpec,
 ) -> Result<(), String> {
     let tool = &spec.source.tool;
+    if tool.starts_with("library.") {
+        return Err(
+            "A feed reads from a connector or a skill, not from the Library itself; name the \
+             feed it would read as an input instead."
+                .into(),
+        );
+    }
     if tools.get(tool).is_none() {
         return Err(format!(
             "This agent has no tool called {tool}, so a feed can't read with it. Connect it first, \
