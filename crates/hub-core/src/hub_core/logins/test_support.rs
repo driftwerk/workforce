@@ -150,3 +150,33 @@ impl wiremock::Respond for BlocksTheVault {
         }))
     }
 }
+
+/// The person's Claude accounts as Desk keeps them, each by its id with its
+/// token (`None`: it can't be read), serving `person`'s own calls.
+pub struct DeskAccounts {
+    pub person: Option<uuid::Uuid>,
+    pub accounts: Vec<(String, Option<String>)>,
+}
+
+impl super::install_pool::InstallPool for DeskAccounts {
+    fn claude_accounts(&self) -> Vec<super::install_pool::PoolAccount> {
+        self.accounts
+            .iter()
+            .map(|(id, _)| super::install_pool::PoolAccount {
+                id: id.clone(),
+                full_until: None,
+                cleared_at: None,
+            })
+            .collect()
+    }
+
+    fn token(&self, id: &str) -> Option<String> {
+        self.accounts.iter().find(|(i, _)| i == id)?.1.clone()
+    }
+
+    fn serves(&self, person: uuid::Uuid) -> bool {
+        self.person == Some(person)
+    }
+
+    fn cooling(&self, _: &str, _: chrono::DateTime<Utc>, _: chrono::DateTime<Utc>) {}
+}

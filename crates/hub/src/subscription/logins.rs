@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use workforce_agent::runner::{CURRENT_SESSION_ID, CURRENT_SESSION_KEY};
 use workforce_common::settings::OwnerType;
-use workforce_common::subscription::{AgentOwner, Payer, SubscriptionKind};
+use workforce_common::subscription::{AgentOwner, CredentialTier, Payer, SubscriptionKind};
 
 use super::cooldown::CooldownStore;
 use super::resolve::{holding, resolve, Login, NoLogin, Vaults};
@@ -37,9 +37,10 @@ fn is_unowned_by_design() -> bool {
     UNOWNED_BY_DESIGN.try_with(|_| ()).is_ok()
 }
 
-/// Run `work` on the person's own logins only (their personal tiers),
-/// never a login an agent or the hub shares, whatever the agent's
-/// `[llm.logins]` allows.
+/// Run `work` on the person's own logins only (their personal tiers, and
+/// on their own hub its install login and their accounts in Desk), never a
+/// login an agent or the hub shares, whatever the agent's `[llm.logins]`
+/// allows.
 pub(crate) async fn personal_logins_only<F: std::future::Future>(work: F) -> F::Output {
     PERSONAL_ONLY.scope((), work).await
 }
@@ -211,7 +212,7 @@ impl AgentLogins {
             &self.vaults(),
             payer,
             &self.owner(),
-            &self.policy(),
+            &self.policy(payer),
             CooldownStore::global(),
             chrono::Utc::now(),
         )
@@ -262,24 +263,42 @@ impl AgentLogins {
         kind: SubscriptionKind,
         accepts: impl Fn(&Login) -> bool,
     ) -> Option<Login> {
+        let payer = crate::user_config::current_payer();
         holding(
             kind,
             &self.vaults(),
-            &crate::user_config::current_payer(),
+            &payer,
             &self.owner(),
-            &self.policy(),
+            &self.policy(&payer),
             accepts,
         )
     }
 
-    /// The agent's `[llm.logins]` as it stands for a call made now: only
-    /// the person's own tiers inside [`personal_logins_only`].
-    fn policy(&self) -> workforce_common::settings::LoginPolicy {
+    /// The agent's `[llm.logins]` as it stands for a call made now for
+    /// `payer`: only the person's own tiers inside [`personal_logins_only`],
+    /// with the install's on the hub that is theirs.
+    fn policy(&self, payer: &Payer) -> workforce_common::settings::LoginPolicy {
         let mut policy = self.config.snapshot().logins.clone();
         if is_personal_only() {
-            policy.tiers.retain(|tier| !tier.is_shared());
+            let theirs = self.install_is_theirs(payer);
+            policy.tiers.retain(|tier| {
+                !tier.is_shared() || (theirs && *tier == CredentialTier::SystemShared)
+            });
         }
         policy
+    }
+
+    /// Whether this hub's install login is `payer`'s own: the hub is the
+    /// person's, and its install pool holds their accounts in Desk.
+    fn install_is_theirs(&self, payer: &Payer) -> bool {
+        payer
+            .person()
+            .zip(
+                self.global_vault
+                    .as_ref()
+                    .and_then(crate::hub_core::logins::install_pool::of),
+            )
+            .is_some_and(|(person, pool)| pool.serves(person))
     }
 }
 
@@ -334,9 +353,17 @@ mod tests {
     const BOB: &str = "0b7f3d52-8f0a-4c2f-9d44-3c1e6a1f4e22";
 
     fn logins(owner: Option<&str>, owner_override: OwnerOverride) -> AgentLogins {
+        logins_on(Vaults::default(), owner, owner_override)
+    }
+
+    fn logins_on(
+        vaults: Vaults<'_>,
+        owner: Option<&str>,
+        owner_override: OwnerOverride,
+    ) -> AgentLogins {
         AgentLogins::new(
             "allan",
-            Vaults::default(),
+            vaults,
             (owner.map(str::to_string), OwnerType::User),
             owner_override,
             Arc::new(parking_lot::RwLock::new(None)),
@@ -384,5 +411,65 @@ mod tests {
             first,
             "looked up once, so warned once"
         );
+    }
+
+    /// Work on the person's own logins alone, for `person`, on `logins`.
+    async fn own_login(logins: &AgentLogins, person: &str) -> Result<Login, NoLogin> {
+        personal_logins_only(
+            workforce_agent::runner::CURRENT_USER_ID.scope(person.to_string(), async {
+                logins.probe(SubscriptionKind::Claude)
+            }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn on_the_persons_own_hub_their_own_logins_are_its_install_login_and_their_accounts() {
+        use crate::hub_core::logins::install_pool;
+        use crate::subscription::test_support::DeskAccounts;
+        let dir = tempfile::tempdir().unwrap();
+        let global = Arc::new(Vault::open(&dir.path().join("global.enc"), "test-key").unwrap());
+        let install = format!("install-{}", uuid::Uuid::new_v4());
+        global
+            .set(SubscriptionKind::Claude.vault_key(), &install)
+            .unwrap();
+        let logins = logins_on(
+            Vaults {
+                agent: None,
+                global: Some(&global),
+            },
+            None,
+            Arc::new(parking_lot::RwLock::new(None)),
+        );
+        assert!(
+            own_login(&logins, ALICE).await.is_err(),
+            "a hub that isn't theirs: its install login is never their own"
+        );
+
+        let account = format!("work-{}", uuid::Uuid::new_v4());
+        install_pool::set(
+            &global,
+            Some(Arc::new(DeskAccounts {
+                person: uuid::Uuid::parse_str(ALICE).ok(),
+                accounts: vec![(account.clone(), Some("sk-ant-oat01-work".into()))],
+            })),
+        );
+        let theirs = own_login(&logins, ALICE).await.unwrap();
+        assert_eq!(theirs.tier, CredentialTier::SystemShared);
+        assert!(
+            matches!(&theirs.credential, super::super::resolve::Credential::Token(t) if *t == install)
+        );
+        assert!(
+            own_login(&logins, BOB).await.is_err(),
+            "never someone else's on the hub"
+        );
+
+        global.delete(SubscriptionKind::Claude.vault_key()).unwrap();
+        let next = own_login(&logins, ALICE).await.unwrap();
+        assert!(
+            matches!(&next.credential, super::super::resolve::Credential::Pooled(id) if *id == account),
+            "the install login gone, their next account in Desk serves"
+        );
+        install_pool::set(&global, None);
     }
 }
