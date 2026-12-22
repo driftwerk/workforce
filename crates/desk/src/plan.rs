@@ -254,8 +254,8 @@ impl Plan {
         self.result.is_none() || self.met.is_some()
     }
 
-    /// Whether the person's agreement covers what the boss adds toward its
-    /// result: an agreed goal with a result.
+    /// Whether the person's agreement covers how the boss words the work
+    /// toward its result: an agreed goal with a result.
     pub fn covered(&self) -> bool {
         self.agreed.is_some() && self.result.is_some()
     }
@@ -1588,7 +1588,9 @@ pub enum Closing {
 
 /// How plan `p`, with `tickets`, closes, when nothing is left of it to
 /// do: running, or paused by Desk (never under the person's own pause),
-/// and its goal met or every ticket settled.
+/// and its goal met or every ticket settled. One whose goal isn't met
+/// stays open while a change of it waits on the person: the work its boss
+/// added for the goal is theirs to approve first.
 pub fn closing(p: &Plan, tickets: &[PlanTicket]) -> Option<Closing> {
     let open = match p.state {
         PlanState::Running => true,
@@ -1598,6 +1600,7 @@ pub fn closing(p: &Plan, tickets: &[PlanTicket]) -> Option<Closing> {
     match (open, p.met.is_some(), settled(tickets)) {
         (false, _, _) | (true, false, false) => None,
         (true, true, _) => Some(Closing::Now),
+        (true, false, true) if p.goal_open() && p.awaiting() => None,
         (true, false, true) if p.goal_open() => Some(Closing::AfterTurn),
         (true, false, true) => Some(Closing::Now),
     }
@@ -1609,15 +1612,16 @@ pub fn closing(p: &Plan, tickets: &[PlanTicket]) -> Option<Closing> {
 /// Minor, within what was approved: the order, needs and titles, a ticket
 /// not started moved to an engine and a folder the approved revision
 /// already uses, a lower limit, and a budget set or lowered. Scope, which
-/// the person approves: the goal, a ticket added or dropped, what a ticket
-/// says (its session's first prompt), an engine or a folder the approved
-/// revision doesn't use, a higher limit, and a budget raised or taken off.
-/// Where a ticket that has `started` runs can't change.
+/// the person approves: the goal, a ticket added or dropped, always, what a
+/// ticket says (its session's first prompt), an engine or a folder the
+/// approved revision doesn't use, a higher limit, and a budget raised or
+/// taken off. Where a ticket that has `started` runs can't change.
 ///
-/// A goal the person agreed `covered` the work toward its result: then a
-/// ticket added or dropped, or what one says, is minor, all but the goal's
-/// own ticket. Its goal or result changing is never covered; where a
-/// result reads from, its measures and bounds the same, is minor.
+/// A goal the person agreed `covered` only the wording toward its result:
+/// what a ticket says is then minor, all but the goal's own ticket. It
+/// never covers a ticket added or dropped, nor its goal or result
+/// changing; where a result reads from, its measures and bounds the same,
+/// is minor.
 pub fn plan_change(
     applied: &Snapshot,
     next: &Snapshot,
@@ -1669,12 +1673,12 @@ pub fn plan_change(
         .map(|t| t.id)
         .collect();
     let dropped = next.dropped(applied);
-    let work = match covered {
-        Some(c) => c
-            .goal_ticket
-            .is_some_and(|g| dropped.contains(&g) || said.contains(&g)),
-        None => !next.added(applied).is_empty() || !dropped.is_empty() || !said.is_empty(),
-    };
+    let work = !next.added(applied).is_empty()
+        || !dropped.is_empty()
+        || match covered {
+            Some(c) => c.goal_ticket.is_some_and(|g| said.contains(&g)),
+            None => !said.is_empty(),
+        };
     let measured_otherwise = match (&applied.result, &next.result) {
         (Some(a), Some(b)) => !a.same_but_address(b),
         (a, b) => a != b,
@@ -1695,8 +1699,8 @@ pub fn plan_change(
 }
 
 /// What the person's agreement of a goal covers of a change to its plan:
-/// every ticket toward its result but `goal_ticket`, the one standing for
-/// the goal.
+/// the words of every ticket toward its result but `goal_ticket`, the one
+/// standing for the goal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Covered {
     pub goal_ticket: Option<Uuid>,

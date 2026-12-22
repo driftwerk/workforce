@@ -930,12 +930,12 @@ fn plan_change_classifies_each_kind_of_edit() {
     }
 }
 
-/// An agreed goal covers the work toward its result: tickets added or
-/// dropped and what they say need no approval, all but its own ticket's;
-/// the goal, the result, where it runs and what it may spend stay the
-/// person's.
+/// An agreed goal covers only how the work toward its result is worded:
+/// what a ticket says needs no approval, all but its own ticket's; a
+/// ticket added or dropped (DW-985), the goal, the result, where it runs
+/// and what it may spend stay the person's.
 #[test]
-fn a_covered_goal_s_own_work_is_minor() {
+fn an_agreed_goal_covers_only_its_tickets_wording() {
     let none = HashSet::new();
     let a = base();
     let goal = Covered {
@@ -947,16 +947,20 @@ fn a_covered_goal_s_own_work_is_minor() {
         plan_change(&a, &b, &none, Some(&goal))
     };
     let minors: [Edit; 3] = [
-        ("added", &|s| s.tickets.push(planned(4, "Refunds", &[]))),
-        ("dropped", &|s| {
-            s.tickets.pop();
-        }),
         ("body", &|s| s.tickets[2].body = "Retry it".into()),
+        ("order", &|s| s.tickets.swap(1, 2)),
+        ("title", &|s| {
+            s.tickets[2].title = "Retry the flaky test".into()
+        }),
     ];
     for (what, f) in minors {
         assert_eq!(covered(f), Ok(Some(Change::Minor)), "{what}");
     }
-    let scopes: [Edit; 7] = [
+    let scopes: [Edit; 9] = [
+        ("added", &|s| s.tickets.push(planned(4, "Refunds", &[]))),
+        ("dropped", &|s| {
+            s.tickets.pop();
+        }),
         ("goal", &|s| s.goal = "Ship checkout and refunds".into()),
         ("result", &|s| {
             s.result = Some(crate::goal::GoalResult {
@@ -1020,6 +1024,12 @@ fn a_covered_goal_s_own_work_is_minor() {
     dropped.tickets.remove(0);
     assert_eq!(
         plan_change(&a, &dropped, &none, Some(&no_goal_ticket)),
+        Ok(Some(Change::Scope))
+    );
+    let mut reworded = base();
+    reworded.tickets[0].body = "Use the v2 schema".into();
+    assert_eq!(
+        plan_change(&a, &reworded, &none, Some(&no_goal_ticket)),
         Ok(Some(Change::Minor))
     );
     let mut b = base();

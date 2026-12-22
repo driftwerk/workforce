@@ -188,6 +188,16 @@ pub struct PlanEdit {
     pub why: Option<String>,
 }
 
+/// The person's words a boss approves a plan on.
+#[derive(Debug, Clone, Copy)]
+enum Words<'a> {
+    /// Agreeing its goal, written then: kept as what agreed it, unless
+    /// other words did first.
+    Goal(&'a str, DateTime<Utc>),
+    /// Agreeing the change waiting on them.
+    Change,
+}
+
 /// What a change came to.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2304,8 +2314,8 @@ impl Desk {
             next.result = Some(r);
         }
         plan::validate(&next, &self.engines(), &self.folder_fits()).map_err(problems)?;
-        // The person's agreement covers the boss's work toward its result,
-        // past a Suggest level, where every change asks.
+        // The person's agreement covers how the boss words the work toward
+        // its result, past a Suggest level, where every change asks.
         let covered = (p.covered() && !asks).then_some(plan::Covered {
             goal_ticket: p.goal_ticket,
         });
@@ -2419,7 +2429,21 @@ impl Desk {
         at: DateTime<Utc>,
         by: &By,
     ) -> Result<PlanDetail, DeskError> {
-        self.approve(id, revision, None, Some((said, at)), by).await
+        self.approve(id, revision, None, Some(Words::Goal(said, at)), by)
+            .await
+    }
+
+    /// Plan `id`'s boss approves the change waiting on the person as of
+    /// `revision`, its newest, on their own words agreeing it, which the
+    /// hub found in their messages: never kept as what agreed its goal.
+    pub async fn approve_said(
+        &self,
+        id: Uuid,
+        revision: i32,
+        by: &By,
+    ) -> Result<PlanDetail, DeskError> {
+        self.approve(id, revision, None, Some(Words::Change), by)
+            .await
     }
 
     async fn approve(
@@ -2427,7 +2451,7 @@ impl Desk {
         id: Uuid,
         revision: i32,
         budget: Option<Option<PlanBudget>>,
-        agreed: Option<(&str, DateTime<Utc>)>,
+        words: Option<Words<'_>>,
         by: &By,
     ) -> Result<PlanDetail, DeskError> {
         let _write = self.0.plan_write.lock().await;
@@ -2439,14 +2463,18 @@ impl Desk {
         let unbound = by.party.kind == PartyKind::Manager
             && !crate::grant::is_served(&by.party.id)
             && self.full_of(&by.party.id).unbound;
-        if by.party.kind != PartyKind::You && !unbound && agreed.is_none() {
+        if by.party.kind != PartyKind::You && !unbound && words.is_none() {
             return Err(DeskError::Invalid(
                 "Only the person approves a plan.".into(),
             ));
         }
         let mut p = self.plan_of(id).await?;
-        let agrees = p.agreed.is_none() && agreed.is_some();
-        if let (true, Some((said, at))) = (agrees, agreed) {
+        let agreed = match words {
+            Some(Words::Goal(said, at)) if p.agreed.is_none() => Some((said, at)),
+            _ => None,
+        };
+        let agrees = agreed.is_some();
+        if let Some((said, at)) = agreed {
             p.agreed = Some(crew::clip(said.trim(), 300));
             p.agreed_at = Some(at);
         }

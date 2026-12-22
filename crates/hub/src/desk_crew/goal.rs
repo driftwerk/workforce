@@ -84,10 +84,10 @@ fn not_yes(q: &str, says: Consent) -> String {
 pub(super) fn not_said(quote: &str, why: NotSaid, said: Said) -> String {
     let q = crew::one_line(quote, 120);
     let ask = " Or ask them (crew.ask_person with plan_id and proposal) and pass their reply, which counts however short.";
-    let ask_ending = "or ask them with crew.ask_person (plan_id, proposal.ending), whose answer on Desk's buttons does it.";
+    let ask_ending = "or, to end or remove it, ask them with crew.ask_person (plan_id, proposal.ending), whose answer on Desk's buttons does it.";
     match (why, said) {
         (NotSaid::TooShort { words, chars }, Said::Asking) => format!(
-            "“{q}” is too little of what the person wrote to end or remove a plan on its own: quote at least {words} words and {chars} characters of their message asking for it, exactly; {ask_ending}"
+            "“{q}” is too little of what the person wrote to end, remove, pause or resume a plan on its own: quote at least {words} words and {chars} characters of their message asking for it, exactly; {ask_ending}"
         ),
         (NotSaid::TooShort { words, chars }, Said::Changing) => format!(
             "“{q}” is too little of what the person wrote to change their goal on its own: quote at least {words} words and {chars} characters of their message, exactly.{ask}"
@@ -117,10 +117,10 @@ pub(super) fn not_said(quote: &str, why: NotSaid, said: Said) -> String {
             "Desk looked for “{q}” in {WHERE_LOOKED} over the last 24 hours and didn't find it word for word. Quote one message of theirs exactly as they wrote it: not your own words, and not spread over two messages."
         ),
         (NotSaid::Refuses, Said::Asking) => format!(
-            "The person's “{q}” doesn't ask for the plan to end or go: it says no, or asks for something else. Leave the plan as it is, and answer what they said."
+            "The person's “{q}” doesn't ask that of the plan: it says no, names another plan too, or asks for something else. Leave the plan as it is, and answer what they said."
         ),
         (NotSaid::Unclear, Said::Asking) => format!(
-            "Desk couldn't read the person's “{q}” as asking for the plan to end or go now, so it does nothing: {ask_ending}"
+            "Desk couldn't read the person's “{q}” as asking that of the plan now, so it does nothing: ask them in your DM, {ask_ending}"
         ),
         (NotSaid::Refuses, _) => not_yes(&q, Consent::No),
         (NotSaid::Unclear, _) => not_yes(&q, Consent::Unclear),
@@ -128,11 +128,11 @@ pub(super) fn not_said(quote: &str, why: NotSaid, said: Said) -> String {
             "Desk looked for “{q}” in {WHERE_LOOKED} over the last 24 hours and didn't find it word for word. Quote one message of theirs exactly as they wrote it.{ask}"
         ),
         (NotSaid::TooOld(at), Said::Asking) => format!(
-            "The person wrote “{q}” at {}, more than 24 hours ago, so it no longer ends or removes the plan: to see whether they still want it, {ask_ending}",
+            "The person wrote “{q}” at {}, more than 24 hours ago, so it no longer counts: to see whether they still want it, ask them in your DM, {ask_ending}",
             at.format("%Y-%m-%d %H:%M UTC")
         ),
         (NotSaid::NotFound, Said::Asking) => format!(
-            "Desk looked for “{q}” in {WHERE_LOOKED} over the last 24 hours and didn't find it word for word. Only they end or remove a plan: quote their message asking for it exactly as they wrote it, {ask_ending}"
+            "Desk looked for “{q}” in {WHERE_LOOKED} over the last 24 hours and didn't find it word for word. Only they end, remove, pause or resume a plan: quote their message asking for it exactly as they wrote it, {ask_ending}"
         ),
     }
 }
@@ -468,20 +468,26 @@ impl GoalEdit {
             .map(|(words, item, at)| (words.as_str(), *item, *at))
     }
 
-    /// What the boss is told when a change to `now`, a goal the person
-    /// agreed, waits on them and no answer of theirs came with it.
+    /// What the boss is told when a change to `now`, a running plan, waits
+    /// on the person and no answer of theirs came with it.
     pub fn asking(&self, now: &PlanDetail) -> Option<&'static str> {
         let p = &now.summary.plan;
-        (self.answered.is_none() && p.covered() && p.approved_revision.is_some() && p.awaiting())
-            .then_some(ASK_TO_APPLY)
+        (self.answered.is_none() && p.approved_revision.is_some() && p.awaiting()).then(|| {
+            match super::plan::goal_waits(now) {
+                true => ASK_TO_APPLY,
+                false => ASK_TO_APPLY_TICKETS,
+            }
+        })
     }
 }
 
 /// Refused when the answer given was applied already.
 pub(super) const APPLIED: &str = "That answer of the person's was applied already: ask them about this change (crew.ask_person with plan_id and proposal) and pass their new reply.";
 
-/// Said when a change to an agreed goal waits on the person.
+/// Said when a change to a plan's goal waits on the person.
 const ASK_TO_APPLY: &str = "Put it to the person (crew.ask_person with plan_id, and proposal when it changes the goal or how it's measured), then pass their words (person_said) to apply it.";
+/// Said when a change to a plan's tickets waits on the person.
+const ASK_TO_APPLY_TICKETS: &str = "Tell the person what it changes in your DM; when they agree, pass their words as agreed_change ({person_said}), alone, and it applies. Or they approve it on the plan's card.";
 
 impl CrewHub {
     /// What `input` does to the goal of `detail`, plan of the boss `b`'s:
@@ -668,17 +674,43 @@ impl CrewHub {
             .collect()
     }
 
-    /// When the person agreed in `quote`, word for word in one of their
-    /// messages of the last day.
-    ///
-    /// A short message ("ok", "yes go ahead") agrees only to what the boss
-    /// said last: one written before the boss's newest DM message answers
-    /// something earlier, and counts for nothing now.
+    /// When the person agreed in `quote` to work `goal`, word for word in
+    /// one of their messages of the last day ([`Self::words_at`]).
     pub(super) fn agreed_at(
         &self,
         service: &AgentService,
         quote: &str,
         goal: &str,
+    ) -> Result<DateTime<Utc>, String> {
+        self.words_at(service, quote, "the goal", &|messages, since| {
+            goal::agreed_by(messages, quote, since, goal)
+        })
+    }
+
+    /// When the person agreed in `quote` to a change of a plan's tickets
+    /// ([`goal::change_agreed_by`], [`Self::words_at`]).
+    pub(super) fn change_agreed_at(
+        &self,
+        service: &AgentService,
+        quote: &str,
+    ) -> Result<DateTime<Utc>, String> {
+        self.words_at(service, quote, "the change", &|messages, since| {
+            goal::change_agreed_by(messages, quote, since)
+        })
+    }
+
+    /// When the person agreed in `quote` to `what`, word for word in one of
+    /// their messages of the last day, as `finds` reads them.
+    ///
+    /// A short message ("ok", "yes go ahead") agrees only to what the boss
+    /// said last: one written before the boss's newest DM message answers
+    /// something earlier, and counts for nothing now.
+    fn words_at(
+        &self,
+        service: &AgentService,
+        quote: &str,
+        what: &str,
+        finds: &dyn Fn(&[(DateTime<Utc>, String)], DateTime<Utc>) -> Result<DateTime<Utc>, NotSaid>,
     ) -> Result<DateTime<Utc>, String> {
         let now = crew::now();
         let since = now - AGREED_WITHIN;
@@ -692,38 +724,43 @@ impl CrewHub {
             .person_words(service, now - WORDS_LOOKED)
             .into_iter()
             .partition(|(at, text)| goal::stands_alone(text) || last.is_none_or(|l| *at > l));
-        goal::agreed_by(&now_words, quote, since, goal).map_err(|e| {
-            match goal::agreed_by(&earlier, quote, since, goal) {
-                Ok(_) => format!(
-                    "The person's “{}” came before your last message in your DM, so it answered something earlier, not this. Ask them in your DM whether they agree to the goal, then quote their reply.",
-                    crew::one_line(quote, 120)
-                ),
-                Err(_) => not_said(quote, e, Said::Agreeing),
-            }
+        finds(&now_words, since).map_err(|e| match finds(&earlier, since) {
+            Ok(_) => format!(
+                "The person's “{}” came before your last message in your DM, so it answered something earlier, not this. Ask them in your DM whether they agree to {what}, then quote their reply.",
+                crew::one_line(quote, 120)
+            ),
+            Err(_) => not_said(quote, e, Said::Agreeing),
         })
     }
 
-    /// When the person asked, in `quote`, for the boss `service`'s plan
-    /// `of` to be ended or removed, within a day: their own words saying so
-    /// ([`Said::Asking`]). A shorter answer counts for nothing here: Desk's
-    /// own question (`crew.ask_person` with `proposal.ending`) takes it.
+    /// When the person asked, in `quote`, `ask` of the boss `service`'s plan
+    /// `of`, within a day: their own words saying so ([`Said::Asking`]). A
+    /// shorter answer counts for nothing here: for an end, Desk's own
+    /// question (`crew.ask_person` with `proposal.ending`) takes it.
     pub(super) fn asked_at(
         &self,
         service: &AgentService,
-        of: goal::EndingOf<'_>,
+        ask: goal::PlanAsk,
+        of: goal::PlanOf<'_>,
         quote: &str,
     ) -> Result<DateTime<Utc>, String> {
         let now = crew::now();
-        if !goal::asks_to_end(quote, of) {
+        if !goal::asks_to(quote, ask, of) {
             let q = crew::one_line(quote, 120);
+            let verbs = match ask {
+                goal::PlanAsk::End => "end, stop, drop, remove, finish or close",
+                goal::PlanAsk::Pause => "pause, suspend, halt or freeze",
+                goal::PlanAsk::Resume => "resume, continue or unpause",
+            };
             return Err(format!(
-                "“{q}” doesn't ask for this plan to end or go now: quote the person's own words where an ending verb (end, stop, drop, remove, finish, close) governs the plan, named by its goal (with the word plan when the goal is under 3 words; the word plan alone only while it is your one open plan), or an “it” after it in the same clause, at least 4 words and 15 characters of one message that doesn't say no, ask back or put it off. Or ask them with crew.ask_person (plan_id, proposal: {{\"ending\": \"end\"}} or remove): their answer on Desk's buttons does it."
+                "“{q}” doesn't ask that of this plan now: quote the person's own words where {verbs} governs the plan, or an “it” after it in the same clause, at least 4 words and 15 characters of one message that doesn't say no, ask back or put it off. The plan is named by its goal (with the word plan when the goal is under 3 words), by a short name of its goal's or board's words next to the word plan (“the Vellev plan”, “the plan for vellev”) that fits it and no other open plan of yours, or by the word plan alone while it is your one open plan. Or ask them in your DM, and to end or remove it, with crew.ask_person (plan_id, proposal: {{\"ending\": \"end\"}} or remove): their answer on Desk's buttons does it."
             ));
         }
         goal::asked_by(
             &self.person_words(service, now - WORDS_LOOKED),
             quote,
             now - AGREED_WITHIN,
+            ask,
             of,
         )
         .map_err(|e| not_said(quote, e, Said::Asking))
