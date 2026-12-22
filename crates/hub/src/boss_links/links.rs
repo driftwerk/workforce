@@ -381,13 +381,20 @@ pub fn group_links(
     agent_id: &str,
     group_key: &str,
 ) -> Result<Vec<DeskLink>, LinkError> {
+    Ok(person_links(state, person)?
+        .into_iter()
+        .filter(|l| l.agent_id == agent_id && l.group_key == group_key)
+        .collect())
+}
+
+/// Every live boss link of `person`'s, of any device, once each by its id.
+pub(crate) fn person_links(state: &GatewayState, person: Uuid) -> Result<Vec<DeskLink>, LinkError> {
     let now = Utc::now();
     let mut links: Vec<DeskLink> = store(state)?
         .list_tokens_for_identity(person)?
         .into_iter()
         .filter(|t| t.is_live(now) && t.scope() == Some(TokenScope::DeskBoss))
         .filter_map(|t| t.desk_link)
-        .filter(|l| l.agent_id == agent_id && l.group_key == group_key)
         .collect();
     links.sort_by(|a, b| a.link_id.cmp(&b.link_id));
     links.dedup_by(|a, b| a.link_id == b.link_id);

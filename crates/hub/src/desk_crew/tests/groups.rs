@@ -619,6 +619,18 @@ fn pointed_at(name: &str, mine: Option<&str>, other: &Client, dir: &Path) -> Vec
         super::super::review::RECORD => vec![(json!({ "session_id": s }), true)],
         // Its own waits alone, kept by boss and person.
         super::super::watches::WATCHES => vec![(json!({}), false)],
+        // Where an agent's asks open, read or changed, only for an agent of
+        // its own scope, never another scope's or its boss.
+        super::super::asks_in_tool::NAME => [other.agent, other.boss]
+            .into_iter()
+            .flat_map(|agent| {
+                [
+                    json!({ "agent": agent }),
+                    json!({ "agent": agent, "asks_in": "agent" }),
+                ]
+            })
+            .map(|input| (input, true))
+            .collect(),
         // Always the person's yes, and even then never another scope's.
         super::super::tickets::DELETE => {
             vec![(json!({ "ticket": other.ticket, "reason": r }), true)]

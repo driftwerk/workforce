@@ -10,12 +10,11 @@ use std::sync::{Arc, Weak};
 
 use tokio::sync::mpsc;
 use uuid::Uuid;
-use workforce_agent::runner::ToolInvocation;
+use workforce_agent::runner::{ProgressEvent, ToolInvocation};
 use workforce_common::channels::desk::DeskScope;
 use workforce_common::channels::{ChannelSurface, OutboundMessage};
 use workforce_core::policy::{PermissionChoice, PermissionPromptOptions};
 
-use super::card::Place;
 use crate::hosts::{RegistryView, RoutedApproval};
 use crate::hub_core::approvals::{ApprovalOutcome, PendingApproval, PendingApprovalStore, Target};
 use crate::serve::AgentService;
@@ -236,6 +235,69 @@ pub fn hand_off(routed: &mpsc::Sender<RoutedApproval>, approval: RoutedApproval)
     }
 }
 
+/// The routed ask `event` raises, as delivery takes it, its run answering
+/// to Slack's `channel` and `thread` and to `desk`: none for any other
+/// event.
+pub(crate) fn routed_ask(
+    event: &ProgressEvent,
+    channel: Option<&str>,
+    thread: Option<&str>,
+    desk: Option<&DeskScope>,
+) -> Option<RoutedApproval> {
+    let ProgressEvent::ApprovalRequired {
+        request_id,
+        agent_id,
+        tool_name,
+        detail,
+        reason,
+        options,
+        routing: Some(routing),
+        ..
+    } = event
+    else {
+        return None;
+    };
+    Some(RoutedApproval {
+        agent_id: agent_id.clone(),
+        request_id: request_id.clone(),
+        tool_name: tool_name.clone(),
+        detail: detail.clone(),
+        reason: reason.clone(),
+        options: options.clone(),
+        approver_user_ids: routing.approver_user_ids.clone(),
+        requester_user_id: routing.requester_user_id.clone(),
+        channel: channel.map(str::to_string),
+        thread: thread.map(str::to_string),
+        desk: desk.cloned(),
+    })
+}
+
+/// `progress`, with each routed ask it carries handed to `routed` as it
+/// comes ([`routed_ask`]), its run answering to `channel`, `thread` and
+/// `desk`; every other event passes on, in order.
+pub(crate) fn routed_off(
+    mut progress: mpsc::Receiver<ProgressEvent>,
+    routed: mpsc::Sender<RoutedApproval>,
+    channel: Option<String>,
+    thread: Option<String>,
+    desk: Option<DeskScope>,
+) -> mpsc::Receiver<ProgressEvent> {
+    let (tx, rx) = mpsc::channel(progress.max_capacity());
+    tokio::spawn(async move {
+        while let Some(event) = progress.recv().await {
+            match routed_ask(&event, channel.as_deref(), thread.as_deref(), desk.as_ref()) {
+                Some(asked) => hand_off(&routed, asked),
+                None => {
+                    // The consumer gone, what is left is still drained for
+                    // its asks.
+                    let _ = tx.send(event).await;
+                }
+            }
+        }
+    });
+    rx
+}
+
 async fn deliver(registry: &dyn RegistryView, routed: RoutedApproval) {
     let Some(svc) = registry.get(&routed.agent_id) else {
         tracing::warn!(agent = %routed.agent_id, request = %routed.request_id, "routed approval names an unknown agent");
@@ -303,10 +365,11 @@ fn pending_row(store: &Arc<dyn PendingApprovalStore>, request_id: &str) -> Optio
     }
 }
 
-/// Ask `row`'s requester on a card in `desk`, the Desk conversation the run
-/// answers to, when they are one of `approvers`; batch it for the Floor
-/// otherwise. The approvers left for Slack: the requester too when Desk
-/// couldn't take the ask.
+/// Ask `row` of the person on Desk who approves it ([`super::place::asked`])
+/// where [`super::place::placed`] says, the run answering to `desk`; batch
+/// it for the Floor alone when no person approves it. The approvers left
+/// for Slack: all of them, but for the person when the run was had in a
+/// Desk conversation of theirs and their ask is on a card.
 async fn ask_on_desk(
     svc: &Arc<AgentService>,
     store: &Arc<dyn PendingApprovalStore>,
@@ -314,15 +377,17 @@ async fn ask_on_desk(
     approvers: &[String],
     desk: Option<&DeskScope>,
 ) -> Vec<String> {
-    let place = desk
-        .filter(|_| approvers.contains(&row.requester_id))
-        .map_or(Place::Floor, |scope| {
-            Place::Conversation(scope.target.clone())
-        });
-    let asked = super::card::ask(svc, store, row, place).await;
+    let owner = super::place::owner_of(svc);
+    let person = super::place::asked(row, approvers, owner.as_deref());
+    let place = match &person {
+        Some(person) => super::place::placed(svc, row, person, desk).await,
+        None => super::place::Place::Floor,
+    };
+    let on_card = super::card::ask(svc, store, row, person.as_deref(), place).await;
+    let on_desk = person.filter(|person| on_card && desk.is_some() && *person == row.requester_id);
     approvers
         .iter()
-        .filter(|approver| !asked || **approver != row.requester_id)
+        .filter(|approver| on_desk.as_ref() != Some(*approver))
         .cloned()
         .collect()
 }
@@ -392,9 +457,10 @@ pub async fn deliver_routed_for_invocations(
         tracing::warn!("routed approvals raised but no pending-approval store is configured");
         return;
     };
-    // The person a run made in Desk acts for is asked there; designated
-    // approvers in Slack, as ever.
-    let desk = workforce_agent::runner::current_desk().filter(|scope| !scope.attended);
+    // The person a run made in Desk acts for is asked there, one nobody
+    // attends asks where its agent's setting says; designated approvers in
+    // Slack, as ever.
+    let desk = workforce_agent::runner::current_desk();
     // A Desk group's boss woken with nobody there asks its person on Desk
     // as well as in Slack: they are recorded as its approver, so Desk lists
     // it for them to answer.
@@ -620,6 +686,7 @@ async fn resolution_surface(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use workforce_common::channels::DESK_CHANNEL;
 
     fn invocation(policy_decision: &str, output: serde_json::Value) -> ToolInvocation {
         ToolInvocation {
@@ -800,7 +867,14 @@ mod tests {
             spoken: false,
         };
         assert!(
-            super::super::card::ask(&service, &store, &row, Place::Conversation(in_desk)).await
+            super::super::card::ask(
+                &service,
+                &store,
+                &row,
+                Some(&person),
+                super::super::place::Place::Conversation(in_desk)
+            )
+            .await
         );
         assert_eq!(
             store.targets("r1").unwrap()[0].slack_user_id,
@@ -992,6 +1066,258 @@ mod tests {
             store.get("r2").unwrap().unwrap().batch.is_some(),
             "asked outside Desk, it is still batched for the Floor"
         );
+    }
+
+    /// A hub with Desk on, its agent owned by `owner`, keeping routed
+    /// approvals in a store of its own.
+    async fn on_desk(
+        dir: &std::path::Path,
+        owner: &str,
+    ) -> (Arc<AgentService>, Arc<dyn PendingApprovalStore>) {
+        let mut config = workforce_common::settings::WorkforceConfig::default();
+        config.hub.data_dir = dir.to_string_lossy().to_string();
+        config.memory.db_path = dir.join("memory.db").to_string_lossy().into_owned();
+        config.llm.api_key = Some("test-key".into());
+        config.desk.enabled = true;
+        let service = <AgentService as crate::serve::Compose>::from_config(config, None)
+            .await
+            .unwrap();
+        *service.owner_override.write() = Some((
+            Some(owner.to_string()),
+            workforce_common::settings::OwnerType::User,
+        ));
+        let store: Arc<dyn PendingApprovalStore> =
+            Arc::new(super::super::store::SqlitePendingApprovalStore::in_memory().unwrap());
+        service.set_pending_approval_store(Arc::clone(&store));
+        (service, store)
+    }
+
+    /// A job's ask of `service`'s agent, made as `requester`.
+    fn job_ask(
+        service: &AgentService,
+        store: &Arc<dyn PendingApprovalStore>,
+        request_id: &str,
+        requester: &str,
+        approvers: &[String],
+    ) -> PendingApproval {
+        let core = workforce_agent::runner::PendingApprovalCore {
+            request_id: request_id.into(),
+            agent_id: service.agent_id.to_string(),
+            session_key: "scheduler:j1".into(),
+            channel_id: String::new(),
+            requester_user_id: requester.into(),
+            tool_name: format!("ledger.entry_{request_id}"),
+            tool_input: serde_json::json!({}),
+            reason: "Changes your books".into(),
+            allow_self_approval: true,
+            approver_user_ids: approvers.to_vec(),
+            ttl: std::time::Duration::from_secs(3600),
+            chat: false,
+            origin: None,
+            content_scope: None,
+            source: None,
+        };
+        store
+            .insert_core(
+                &core,
+                None,
+                None,
+                chrono::Utc::now() + chrono::Duration::hours(1),
+            )
+            .unwrap();
+        store.get(request_id).unwrap().unwrap()
+    }
+
+    /// The approval cards in `service`'s conversation `channel` with
+    /// `person`.
+    fn cards_in(service: &AgentService, channel: &str, person: &str) -> usize {
+        service
+            .sessions
+            .find(channel, person)
+            .ok()
+            .flatten()
+            .map_or(0, |s| {
+                s.messages
+                    .iter()
+                    .filter(|m| {
+                        m.desk.as_ref().and_then(|d| d.delivery)
+                            == Some(workforce_common::channels::desk::DeliveryKind::Approval)
+                    })
+                    .count()
+            })
+    }
+
+    /// With no boss, a job's ask opens in its agent's own chat, and the
+    /// person keeps their Slack card, as does a designated approver; a run
+    /// as no one asks the agent's owner; a run set up in a conversation of
+    /// the person's asks there once its agent says so, and the person is
+    /// left out of Slack; a hub with no Desk asks on the Floor alone.
+    #[tokio::test]
+    async fn a_jobs_ask_falls_back_to_its_agents_chat_its_owner_and_the_floor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let person = Uuid::new_v4().to_string();
+        let (service, store) = on_desk(tmp.path(), &person).await;
+        let approvers = [person.clone(), "approver-2".to_string()];
+
+        let row = job_ask(&service, &store, "a", &person, &approvers);
+        assert_eq!(
+            ask_on_desk(&service, &store, &row, &approvers, None).await,
+            approvers,
+            "with no conversation, Slack is as it was"
+        );
+        assert_eq!(
+            cards_in(&service, DESK_CHANNEL, &person),
+            1,
+            "in its own chat"
+        );
+
+        let row = job_ask(
+            &service,
+            &store,
+            "b",
+            "scheduler",
+            std::slice::from_ref(&person),
+        );
+        assert_eq!(
+            ask_on_desk(&service, &store, &row, std::slice::from_ref(&person), None).await,
+            std::slice::from_ref(&person)
+        );
+        assert_eq!(
+            cards_in(&service, DESK_CHANNEL, &person),
+            2,
+            "its owner is asked"
+        );
+        assert_eq!(store.get("b").unwrap().unwrap().card.unwrap().owner, person);
+
+        crate::sentinel_switch::flip(
+            &service,
+            None,
+            crate::sentinel_switch::Change {
+                asks: None,
+                asks_in: Some(workforce_common::sentinel_asks::AsksIn::Agent),
+            },
+            crate::sentinel_switch::By {
+                person: None,
+                admin: true,
+                via: "web",
+            },
+        )
+        .await
+        .unwrap();
+        let scope = DeskScope {
+            target: workforce_common::channels::desk::DeskTarget {
+                place: workforce_common::channels::desk::DeskPlace::Dm { thread: None },
+                channel: "desk:dm-7".into(),
+                device: None,
+                spoken: false,
+            },
+            owner: person.clone(),
+            attended: false,
+            relayed: false,
+            relayed_by: None,
+        };
+        let row = job_ask(&service, &store, "c", &person, &approvers);
+        assert_eq!(
+            ask_on_desk(&service, &store, &row, &approvers, Some(&scope)).await,
+            ["approver-2"]
+        );
+        assert_eq!(
+            cards_in(&service, "desk:dm-7", &person),
+            1,
+            "where the job reports"
+        );
+
+        let bare = tempfile::tempdir().unwrap();
+        let dark = crate::serve::testing::plain_service(bare.path()).await;
+        dark.set_pending_approval_store(Arc::clone(&store));
+        let row = job_ask(&dark, &store, "d", &person, &approvers);
+        assert_eq!(
+            ask_on_desk(&dark, &store, &row, &approvers, None).await,
+            approvers
+        );
+        assert_eq!(
+            cards_in(&dark, DESK_CHANNEL, &person),
+            0,
+            "no Desk, no card"
+        );
+        let floored = store.get("d").unwrap().unwrap();
+        assert!(floored.batch.is_some() && floored.card.is_none());
+        assert_eq!(
+            store
+                .targets("d")
+                .unwrap()
+                .into_iter()
+                .map(|t| t.approver_id)
+                .collect::<Vec<_>>(),
+            std::slice::from_ref(&person),
+            "it waits on their Floor"
+        );
+    }
+
+    /// A workflow step's routed asks are handed to delivery as they come,
+    /// said where the run answers to, and the rest of its progress passes
+    /// on in order.
+    #[tokio::test]
+    async fn a_steps_routed_asks_are_handed_off_and_the_rest_pass_on() {
+        let (tx, rx) = mpsc::channel(8);
+        let (routed, mut delivered) = mpsc::channel(8);
+        let scope = DeskScope {
+            target: workforce_common::channels::desk::DeskTarget {
+                place: workforce_common::channels::desk::DeskPlace::Dm { thread: None },
+                channel: "desk:dm-7".into(),
+                device: None,
+                spoken: false,
+            },
+            owner: "p1".into(),
+            attended: false,
+            relayed: false,
+            relayed_by: None,
+        };
+        let mut rest = routed_off(
+            rx,
+            routed,
+            Some("C1".into()),
+            Some("T1".into()),
+            Some(scope.clone()),
+        );
+        let ask = |routing| ProgressEvent::ApprovalRequired {
+            request_id: "r1".into(),
+            agent_id: "kat".into(),
+            tool_name: "ledger.entry_update".into(),
+            detail: "entry".into(),
+            reason: "Changes your books".into(),
+            round: 1,
+            options: PermissionPromptOptions::ask(false),
+            routing,
+        };
+        tx.send(ProgressEvent::LlmCall { round: 1 }).await.unwrap();
+        tx.send(ask(Some(workforce_agent::runner::ApprovalRouting {
+            approver_user_ids: vec!["p1".into()],
+            requester_user_id: "p1".into(),
+        })))
+        .await
+        .unwrap();
+        tx.send(ask(None)).await.unwrap();
+        drop(tx);
+
+        let handed = delivered.recv().await.unwrap();
+        assert_eq!(handed.request_id, "r1");
+        assert_eq!(handed.approver_user_ids, ["p1"]);
+        assert_eq!(
+            (handed.channel.as_deref(), handed.thread.as_deref()),
+            (Some("C1"), Some("T1"))
+        );
+        assert_eq!(handed.desk, Some(scope));
+        assert!(matches!(
+            rest.recv().await,
+            Some(ProgressEvent::LlmCall { round: 1 })
+        ));
+        assert!(matches!(
+            rest.recv().await,
+            Some(ProgressEvent::ApprovalRequired { routing: None, .. })
+        ));
+        assert!(rest.recv().await.is_none());
+        assert!(delivered.recv().await.is_none());
     }
 
     #[test]

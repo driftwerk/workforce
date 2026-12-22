@@ -27,10 +27,11 @@ use crate::boss::{newer_word, BossKey};
 use crate::boss_links::conversation::BossConversation;
 use crate::boss_links::route::{LinkCall, Unreached};
 use crate::boss_links::{links, merge, tools as classic};
-use crate::desk_crew::cadence_tool;
 use crate::desk_crew::conversing::{plainly, route, schema, Call};
 use crate::desk_crew::served::{SERVED_ACT, SERVED_READ};
+use crate::desk_crew::{asks_in_tool, cadence_tool};
 use crate::gateway::GatewayState;
+use crate::sentinel_switch::{may_flip, By};
 
 /// The tools a boss of a Desk elsewhere has: those of a local one whose
 /// crew calls an engine serves, and its own bookkeeping and words.
@@ -161,7 +162,8 @@ impl RemoteTool {
                 Call::Own(cadence_tool::NAME, input) | Call::Act(cadence_tool::NAME, input) => {
                     self.updates(state, input).await
                 }
-                _ => Err("Nothing was done: a boss of a Desk elsewhere keeps only how and when it updates the person, of: updates.".into()),
+                Call::Own(asks_in_tool::NAME, input) => self.asks_in(state, input).await,
+                _ => Err("Nothing was done: a boss of a Desk elsewhere keeps only how and when it updates the person (of: updates) and where an agent's approval requests open (of: approvals).".into()),
             };
         }
         if !served(&call) {
@@ -376,6 +378,37 @@ impl RemoteTool {
             .map_err(String::from)
     }
 
+    /// `crew.preferences of: approvals` in the person's conversation: where
+    /// an agent's asks from its jobs and monitors open, for an agent the
+    /// person may change, or changed on their own word this turn.
+    async fn asks_in(&self, state: &Arc<GatewayState>, input: &Value) -> Result<Value, String> {
+        let c = self.conversation().await?;
+        let agent = asks_in_tool::agent_of(input)?;
+        let by = By {
+            person: Some(&self.key.person),
+            admin: false,
+            via: "boss",
+        };
+        let service = state
+            .registry
+            .get(agent)
+            .filter(|service| may_flip(service, &by))
+            .ok_or_else(|| {
+                format!(
+                    "Nothing was done: {agent} isn't an agent on this hub the person can change."
+                )
+            })?;
+        let theirs = updates::heard(self.store.as_ref(), &c).await;
+        asks_in_tool::answer(
+            &service,
+            state.def_store.as_deref(),
+            input,
+            Some(&self.key.person),
+            theirs,
+        )
+        .await
+    }
+
     /// The conversation whose turn this is, when it is this boss's over
     /// this group.
     async fn conversation(&self) -> Result<Conversation, String> {
@@ -456,7 +489,11 @@ fn input_schema(name: &str, engines: &[String]) -> Value {
     }
     if name == "crew.preferences" {
         let mut s = cadence_tool::schema();
-        s["properties"]["of"] = json!({ "type": "string", "enum": ["updates"], "description": "How and when you update the person" });
+        s["properties"]["of"] = json!({ "type": "string", "enum": ["updates", "approvals"], "description": "How and when you update the person, or where an agent's approval requests from its jobs and monitors open" });
+        let asks_in = asks_in_tool::schema();
+        for key in ["agent", "asks_in"] {
+            s["properties"][key] = asks_in["properties"][key].clone();
+        }
         s["required"] = json!(["of"]);
         return s;
     }
@@ -516,7 +553,7 @@ fn describe(name: &str) -> &'static str {
         "crew.watch" => "Your background waits: start one on a time (minutes from now, with note: why, and what you'll do), list them, or end one (watch_id). Its end comes back to you as a notice.",
         "crew.ask_person" => "Give a question a session asked you to the person (on: the engine it is on; message_id: the question's): say why in reason, offer answers in options, and draft one in draft if you can. For what only they can decide.",
         "crew.tell_person" => "Tell the person something in your conversation with them, in your own words (text): your answer to what they wrote, what finished, what you decided, what waits on them. It reaches them the moment you call it, and it is the only way your words do: anything you write outside it, between your calls or ending your turn, is a working note they may never see.",
-        "crew.preferences" => "How and when you update the person (of: updates): with nothing else, their settings, the next roundup and what waits for it; roundup_now: true sends their roundup now. Change them only when they say so in their own message to you: a preset (as_it_happens, balanced, roundups_only, very_quiet), or any of needs_you, problems, finished, progress, routine and stopped (right_away, roundup, ask; needs_you ask is Off), roundup (30m, 1h, 2h, meals, never), quiet_hours (\"22:00-07:00\", or \"\" for none), quiet_needs_you, decisions (important, important_right_away, all, ask), also_to (desk, slack, iphone) and working_notes (off, important, all). They are the person's own, kept over the group's boss's; then tell them in one line what you changed.",
+        "crew.preferences" => "How and when you update the person (of: updates): with nothing else, their settings, the next roundup and what waits for it; roundup_now: true sends their roundup now. Change them only when they say so in their own message to you: a preset (as_it_happens, balanced, roundups_only, very_quiet), or any of needs_you, problems, finished, progress, routine and stopped (right_away, roundup, ask; needs_you ask is Off), roundup (30m, 1h, 2h, meals, never), quiet_hours (\"22:00-07:00\", or \"\" for none), quiet_needs_you, decisions (important, important_right_away, all, ask), also_to (desk, slack, iphone) and working_notes (off, important, all). They are the person's own, kept over the group's boss's; then tell them in one line what you changed. Where an agent's approval requests from its jobs and monitors open (of: approvals, agent: its id, asks_in: boss or agent) reads with no asks_in, and changes only when they say so in their own message to you.",
         _ => "",
     }
 }

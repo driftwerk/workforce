@@ -4,13 +4,18 @@
 use std::fmt;
 use std::time::Duration;
 
-use async_imap::imap_proto::types::{NameAttribute, Response, ResponseCode, Status, UidSetMember};
+use async_imap::imap_proto::types::{
+    MessageSection, NameAttribute, Response, ResponseCode, SectionPath, Status, UidSetMember,
+};
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::client::ImapClient;
+use super::config::EmailAccountConfig;
+use super::connector::ImapConnector;
 use super::error::{from_imap_error, EmailError};
+use super::message::{outline_of, Outline};
 use super::uids::UidSet;
 
 /// One folder as LIST reports it.
@@ -403,11 +408,34 @@ impl<'a> Timed<'a> {
     }
 }
 
+/// Runs `work` on `account`'s live session, with its settings. The
+/// account's client is lent out of the connector meanwhile, so the work
+/// holds up no other account.
+pub async fn on_session<T>(
+    connector: &tokio::sync::Mutex<ImapConnector>,
+    account: &str,
+    work: impl AsyncFnOnce(&mut Timed<'_>, &EmailAccountConfig) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut lent = ImapConnector::lend(connector, account)
+        .await
+        .map_err(|e| e.to_string())?;
+    let config = lent.config.clone();
+    let done = match lent.client().await {
+        Ok(client) => work(&mut Timed::new(client), &config).await,
+        Err(e) => Err(e.fenced()),
+    };
+    connector.lock().await.restore(lent);
+    done
+}
+
 macro_rules! timed {
-    ($self:ident, $what:literal, $method:ident($($arg:expr),*)) => {{
+    ($self:ident, $what:literal, $method:ident($($arg:expr),*)) => {
+        timed!($self, $what, session => MailSession::$method(session, $($arg),*))
+    };
+    ($self:ident, $what:literal, $session:ident => $call:expr) => {{
         let limit = $self.limit;
-        let session = $self.client.current()?;
-        match tokio::time::timeout(limit, MailSession::$method(session, $($arg),*)).await {
+        let $session = $self.client.current()?;
+        match tokio::time::timeout(limit, $call).await {
             Ok(Err(e)) if e.is_transient() => {
                 $self.client.forget();
                 Err(e)
@@ -491,9 +519,150 @@ impl MailSession for Timed<'_> {
     }
 }
 
+/// The commands that read one message a part at a time, so no command ever
+/// carries more than one chunk of it.
+#[async_trait]
+pub trait MessageParts: Send {
+    /// `EXAMINE folder`: open it read-only.
+    async fn open(&mut self, folder: &str) -> Result<(), EmailError>;
+    /// The message's flags, envelope and BODYSTRUCTURE; none when no message
+    /// has `uid`.
+    async fn outline(&mut self, uid: u32) -> Result<Option<Outline>, EmailError>;
+    /// `len` bytes of `section` (an IMAP section spec such as `1.2` or
+    /// `TEXT`) from `offset`, still transfer-encoded; fewer at its end.
+    async fn chunk(
+        &mut self,
+        uid: u32,
+        section: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, EmailError>;
+    /// A fresh connection, after the last one dropped.
+    async fn reconnect(&mut self) -> Result<(), EmailError>;
+}
+
+async fn uid_fetch<T>(
+    session: &mut async_imap::Session<T>,
+    uid: u32,
+    query: &str,
+) -> Result<Option<async_imap::types::Fetch>, EmailError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + fmt::Debug + Send,
+{
+    let fetches: Vec<_> = session
+        .uid_fetch(uid.to_string(), query)
+        .await
+        .map_err(imap("FETCH"))?
+        .try_collect()
+        .await
+        .map_err(imap("FETCH"))?;
+    Ok(fetches.into_iter().find(|f| f.uid == Some(uid)))
+}
+
+async fn fetch_outline<T>(
+    session: &mut async_imap::Session<T>,
+    uid: u32,
+) -> Result<Option<Outline>, EmailError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + fmt::Debug + Send,
+{
+    Ok(
+        uid_fetch(session, uid, "(UID FLAGS ENVELOPE BODYSTRUCTURE)")
+            .await?
+            .as_ref()
+            .and_then(outline_of),
+    )
+}
+
+async fn fetch_chunk<T>(
+    session: &mut async_imap::Session<T>,
+    uid: u32,
+    section: &str,
+    offset: u64,
+    len: u64,
+) -> Result<Vec<u8>, EmailError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + fmt::Debug + Send,
+{
+    let path = section_path(section)?;
+    let query = format!("(UID BODY.PEEK[{section}]<{offset}.{len}>)");
+    let fetch = uid_fetch(session, uid, &query).await?;
+    answered(section, fetch.as_ref().and_then(|f| f.section(&path)))
+}
+
+/// The bytes a partial fetch of `section` answered. A server answers one at
+/// any offset, empty past the part's end, so an answer without it is the
+/// connection ending early, never the part.
+fn answered(section: &str, data: Option<&[u8]>) -> Result<Vec<u8>, EmailError> {
+    data.map(<[u8]>::to_vec)
+        .ok_or_else(|| EmailError::Disconnected {
+            operation: format!("FETCH {section}"),
+            detail: "the answer ended without the part".to_string(),
+        })
+}
+
+/// The path a FETCH answer names `section` by.
+fn section_path(section: &str) -> Result<SectionPath, EmailError> {
+    match section {
+        "TEXT" => Ok(SectionPath::Full(MessageSection::Text)),
+        _ => section
+            .split('.')
+            .map(str::parse)
+            .collect::<Result<Vec<u32>, _>>()
+            .map(|parts| SectionPath::Part(parts, None))
+            .map_err(|_| EmailError::Imap(format!("'{section}' is not a part of a message"))),
+    }
+}
+
+#[async_trait]
+impl MessageParts for Timed<'_> {
+    async fn open(&mut self, folder: &str) -> Result<(), EmailError> {
+        MailSession::examine(self, folder).await.map(|_| ())
+    }
+
+    async fn outline(&mut self, uid: u32) -> Result<Option<Outline>, EmailError> {
+        timed!(self, "FETCH BODYSTRUCTURE", session => fetch_outline(session, uid))
+    }
+
+    async fn chunk(
+        &mut self,
+        uid: u32,
+        section: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, EmailError> {
+        timed!(self, "FETCH", session => fetch_chunk(session, uid, section, offset, len))
+    }
+
+    async fn reconnect(&mut self) -> Result<(), EmailError> {
+        self.client.ensure_connected().await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_section_is_named_as_its_fetch_answer_names_it() {
+        assert_eq!(
+            section_path("TEXT").unwrap(),
+            SectionPath::Full(MessageSection::Text)
+        );
+        assert_eq!(
+            section_path("1.2").unwrap(),
+            SectionPath::Part(vec![1, 2], None)
+        );
+        assert!(section_path("1.x").is_err());
+    }
+
+    #[test]
+    fn a_partial_fetch_without_its_part_is_a_dropped_connection() {
+        assert_eq!(answered("1.1", Some(b"abc")).unwrap(), b"abc");
+        assert!(answered("1.1", Some(b"")).unwrap().is_empty());
+        let missing = answered("1.1", None).unwrap_err();
+        assert!(missing.is_transient(), "{missing}");
+    }
 
     #[test]
     fn copyuid_members_keep_their_order() {

@@ -1651,6 +1651,28 @@ impl WorkflowRuntime {
         let _ = self.agent_registry.set(registry);
     }
 
+    /// `progress`, a step's, with each routed ask it raises handed to the
+    /// hub's delivery, its run answering to Slack's `channel` and `thread`
+    /// and to the Desk conversation it reports to: a step's own consumer
+    /// shows its progress alone.
+    fn step_asks_off(
+        &self,
+        progress: tokio::sync::mpsc::Receiver<ProgressEvent>,
+        channel: Option<String>,
+        thread: Option<String>,
+    ) -> tokio::sync::mpsc::Receiver<ProgressEvent> {
+        match self.agent_registry.get() {
+            Some(registry) => crate::approvals::slack::routed_off(
+                progress,
+                Arc::clone(registry).routed_delivery(),
+                channel,
+                thread,
+                workforce_agent::runner::current_desk(),
+            ),
+            None => progress,
+        }
+    }
+
     /// Inject per-agent Slack surfaces so workflow messages use the correct bot token.
     /// `agent_bindings` maps workspace_id → agent_id (from Slack config).
     /// `workspace_surfaces` maps workspace_id → surface (from Slack skill start).
@@ -5052,6 +5074,8 @@ impl WorkflowRuntime {
                 );
 
                 let (progress_tx, progress_rx) = tokio::sync::mpsc::channel(64);
+                let progress_rx =
+                    self.step_asks_off(progress_rx, channel_id.clone(), thread_id.clone());
                 let progress_surface = self
                     .get_surface_for_agent(Some(step_agent_id.as_str()), fallback)
                     .await;
@@ -5270,6 +5294,8 @@ impl WorkflowRuntime {
                 );
 
                 let (progress_tx, progress_rx) = tokio::sync::mpsc::channel(64);
+                let progress_rx =
+                    self.step_asks_off(progress_rx, channel_id.clone(), thread_id.clone());
                 let progress_surface = self
                     .get_surface_for_agent(Some(step_agent_id.as_str()), fallback)
                     .await;
@@ -5526,6 +5552,8 @@ impl WorkflowRuntime {
                         .await
                         .insert(instance_id.to_string(), cancel_token);
 
+                    let progress_rx =
+                        self.step_asks_off(progress_rx, channel_id.clone(), thread_id.clone());
                     let progress_surface = self
                         .get_surface_for_agent(Some(step_agent_id.as_str()), fallback)
                         .await;

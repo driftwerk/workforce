@@ -4,6 +4,7 @@
 //! Desk message, claimed first-wins across replicas); the rest join it, and
 //! the card reads them live, so nothing is posted or edited for them. A
 //! request asked nowhere on Desk is still batched, for the Floor to group.
+//! Where a request is asked is [`super::place`]'s to say.
 
 use std::sync::Arc;
 
@@ -13,30 +14,11 @@ use uuid::Uuid;
 use workforce_agent::tools::view::{approval_view, ApprovalView};
 use workforce_common::channels::desk::{DeliveryKind, DeskBatch, DeskTarget};
 
+use super::place::Place;
 use super::store::{ApprovalCard, PendingApproval, PendingApprovalStore};
 use crate::agent_registry::AgentRegistry;
-use crate::desk_surface::Delivery;
+use crate::desk_surface::{Delivery, Stamp};
 use crate::serve::AgentService;
-
-/// Where a request is asked.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Place {
-    /// On a card in a Desk conversation of the person's with the agent.
-    Conversation(DeskTarget),
-    /// Nowhere on Desk but its Floor.
-    Floor,
-}
-
-impl Place {
-    /// The place as a batch's id says it: the agent's conversation, or the
-    /// Floor.
-    fn key(&self, agent: &str) -> String {
-        match self {
-            Self::Conversation(target) => format!("{agent}:{}", target.channel),
-            Self::Floor => "floor".to_string(),
-        }
-    }
-}
 
 /// What separates the parts of a batch's and a card's ids.
 const SEPARATOR: char = '\u{241f}';
@@ -91,8 +73,9 @@ pub(crate) fn shown(
 }
 
 /// How a request's card names the agent that asks and what it wants to
-/// do, where it came from and why it asks.
-fn asking(agent: &str, view: &ApprovalView, row: &PendingApproval) -> String {
+/// do, where it came from and why it asks; in a boss's chat, that only the
+/// person decides it.
+fn asking(agent: &str, view: &ApprovalView, row: &PendingApproval, boss: Option<&str>) -> String {
     let from = row
         .source
         .as_ref()
@@ -101,6 +84,7 @@ fn asking(agent: &str, view: &ApprovalView, row: &PendingApproval) -> String {
         Some(format!("{agent} wants to {}.", view.action.sentence(1))),
         from,
         Some(row.reason.trim().to_string()).filter(|reason| !reason.is_empty()),
+        boss.map(|boss| format!("Only you can decide this; {boss} won't decide it for you.")),
     ]
     .into_iter()
     .flatten()
@@ -108,39 +92,47 @@ fn asking(agent: &str, view: &ApprovalView, row: &PendingApproval) -> String {
     .join("\n")
 }
 
-/// Ask `row` of its requester at `place`, recording them as its approver
-/// when that is on Desk. Whether it is asked on a Desk card: it opened one,
-/// joined the one standing, or was on it already.
+/// Ask `row` of `person` at `place`, recording them as its approver: else,
+/// with no one to ask, batch it for the Floor alone. Whether it is asked on
+/// a Desk card: it opened one, joined the one standing, or was on it
+/// already.
 pub(crate) async fn ask(
     svc: &Arc<AgentService>,
     store: &Arc<dyn PendingApprovalStore>,
     row: &PendingApproval,
+    person: Option<&str>,
     place: Place,
 ) -> bool {
     let view = approval_view(&svc.tools, &row.tool_name, &row.tool_input);
     let batch = batch_id(
-        &row.requester_id,
+        person.unwrap_or(&row.requester_id),
         &row.agent_id,
         &row.tool_name,
         view.connection.as_deref(),
         &place.key(&row.agent_id),
     );
-    let target = match place {
-        Place::Floor => {
-            if let Err(e) = store.set_batch(&row.request_id, &batch) {
-                tracing::warn!(error = %e, request = %row.request_id, "failed to batch a routed approval");
-            }
-            return false;
-        }
-        Place::Conversation(target) => target,
+    let Some(person) = person else {
+        return floored(store, row, &batch);
     };
-    if let Err(e) = store.add_target(&row.request_id, &row.requester_id, "") {
+    if let Err(e) = store.add_target(&row.request_id, person, "") {
         tracing::warn!(error = %e, request = %row.request_id, "failed to record the Desk approver");
         return false;
     }
+    let (outbox, target, boss) = match place {
+        Place::Floor => {
+            super::approvers_changed([person]);
+            return floored(store, row, &batch);
+        }
+        Place::Conversation(target) => (Arc::clone(svc), target, None),
+        Place::Chat {
+            outbox,
+            target,
+            boss,
+        } => (outbox, target, boss),
+    };
     let proposed = ApprovalCard {
-        agent: row.agent_id.clone(),
-        owner: row.requester_id.clone(),
+        agent: outbox.agent_id.to_string(),
+        owner: person.to_string(),
         channel: target.channel.clone(),
         place: target.place.clone(),
         message_id: message_id(&batch, row.created_at),
@@ -148,7 +140,7 @@ pub(crate) async fn ask(
         since: row.created_at,
     };
     let standing = store.claim_card(&row.request_id, &batch, &proposed);
-    super::approvers_changed([row.requester_id.as_str()]);
+    super::approvers_changed([person]);
     let standing = match standing {
         Ok(standing) => standing,
         Err(e) => {
@@ -159,13 +151,19 @@ pub(crate) async fn ask(
     if standing.opener != row.request_id || row.card.as_ref() == Some(&standing) {
         return true;
     }
-    let text = asking(&crate::desk_crew::name_of(svc), &view, row);
-    post(svc, store, &batch, &standing, row, text).await
+    let boss_name = boss.as_ref().map(|_| crate::desk_crew::name_of(&outbox));
+    let text = asking(
+        &crate::desk_crew::name_of(svc),
+        &view,
+        row,
+        boss_name.as_deref(),
+    );
+    post(&outbox, store, &batch, &standing, row, text, boss).await
 }
 
 /// Post the message of `batch`'s card `card`, opened by `row`, saying
-/// `text`, in its conversation, and record it posted: whether it was. One
-/// left unposted is posted again by [`repost`].
+/// `text`, in its conversation, weighed as `stamp` says, and record it
+/// posted: whether it was. One left unposted is posted again by [`repost`].
 async fn post(
     outbox: &Arc<AgentService>,
     store: &Arc<dyn PendingApprovalStore>,
@@ -173,6 +171,7 @@ async fn post(
     card: &ApprovalCard,
     row: &PendingApproval,
     text: String,
+    stamp: Option<Stamp>,
 ) -> bool {
     let delivery = Delivery {
         request_id: Some(row.request_id.clone()),
@@ -181,6 +180,7 @@ async fn post(
             since: card.since,
             card: card.message_id.clone(),
         }),
+        stamp,
         ..Delivery::text(DeliveryKind::Approval, text)
     };
     let target = DeskTarget {
@@ -209,6 +209,14 @@ async fn post(
             false
         }
     }
+}
+
+/// `row`, asked on no Desk card, kept in `batch` for the Floor to group.
+fn floored(store: &Arc<dyn PendingApprovalStore>, row: &PendingApproval, batch: &str) -> bool {
+    if let Err(e) = store.set_batch(&row.request_id, batch) {
+        tracing::warn!(error = %e, request = %row.request_id, "failed to batch a routed approval");
+    }
+    false
 }
 
 /// How long a card's posting is left to finish before it is tried again.
@@ -246,13 +254,29 @@ pub(crate) async fn repost(
             continue;
         };
         let (name, view) = shown(registry, &opener);
+        let boss = (card.agent != opener.agent_id).then(|| {
+            let stamp = super::resume::resume_service(registry, &opener)
+                .and_then(|asker| super::place::restamp(&asker, &card, now))
+                .unwrap_or(Stamp {
+                    notify: false,
+                    said: None,
+                });
+            (crate::desk_crew::name_of(&outbox), stamp)
+        });
+        let text = asking(
+            &name,
+            &view,
+            &opener,
+            boss.as_ref().map(|(n, _)| n.as_str()),
+        );
         post(
             &outbox,
             store,
             &batch,
             &card,
             &opener,
-            asking(&name, &view, &opener),
+            text,
+            boss.map(|(_, stamp)| stamp),
         )
         .await;
     }
@@ -262,7 +286,7 @@ pub(crate) async fn repost(
 mod tests {
     use super::*;
     use workforce_agent::runner::{RunKind, RunSource};
-    use workforce_common::channels::desk::DeskPlace;
+    use workforce_common::channels::desk::{DeskPlace, DeskTarget};
 
     fn target(channel: &str) -> DeskTarget {
         DeskTarget {
@@ -339,9 +363,15 @@ mod tests {
             ..super::super::store::pending_fixture("r1")
         };
         assert_eq!(
-            asking("Kat", &view, &row),
+            asking("Kat", &view, &row, None),
             "Kat wants to create a bank transaction explanation in FreeAgent.\n\
              From the scheduled job “Daily books”.\nWrites to your books"
+        );
+        assert_eq!(
+            asking("Kat", &view, &row, Some("Atlas")),
+            "Kat wants to create a bank transaction explanation in FreeAgent.\n\
+             From the scheduled job “Daily books”.\nWrites to your books\n\
+             Only you can decide this; Atlas won't decide it for you."
         );
     }
 
@@ -396,7 +426,7 @@ mod tests {
         };
         for request_id in ["r1", "r2", "r3"] {
             let row = asked(request_id, "ledger.entry_update");
-            assert!(ask(&service, &store, &row, place()).await);
+            assert!(ask(&service, &store, &row, Some("p1"), place()).await);
         }
         let posted = cards();
         assert_eq!(posted.len(), 1, "one card for the run's asks: {posted:?}");
@@ -419,7 +449,7 @@ mod tests {
             ["r1", "r2", "r3"]
         );
         let first = store.get("r1").unwrap().unwrap();
-        assert!(ask(&service, &store, &first, place()).await);
+        assert!(ask(&service, &store, &first, Some("p1"), place()).await);
         assert_eq!(cards().len(), 1, "a repeat delivery posts nothing");
 
         for request_id in ["r1", "r2", "r3"] {
@@ -432,7 +462,7 @@ mod tests {
                 .unwrap());
         }
         let later = asked("r4", "ledger.entry_update");
-        assert!(ask(&service, &store, &later, place()).await);
+        assert!(ask(&service, &store, &later, Some("p1"), place()).await);
         let posted = cards();
         assert_eq!(
             posted.len(),
@@ -452,37 +482,52 @@ mod tests {
         );
 
         let other = asked("r5", "ledger.entry_delete");
-        assert!(ask(&service, &store, &other, place()).await);
+        assert!(ask(&service, &store, &other, Some("p1"), place()).await);
         assert_eq!(cards().len(), 3, "another action is another batch");
         let elsewhere = asked("r6", "ledger.entry_update");
-        assert!(!ask(&service, &store, &elsewhere, Place::Floor).await);
+        assert!(!ask(&service, &store, &elsewhere, Some("p1"), Place::Floor).await);
         assert_eq!(cards().len(), 3, "the Floor alone posts nothing");
         let floored = store.get("r6").unwrap().unwrap();
         assert!(floored.batch.is_some_and(|b| b != batch.id));
         assert_eq!(floored.card, None);
+        assert_eq!(
+            store
+                .targets("r6")
+                .unwrap()
+                .into_iter()
+                .map(|t| t.approver_id)
+                .collect::<Vec<_>>(),
+            ["p1"],
+            "asked on the Floor alone, it is still theirs to answer"
+        );
+        let unasked = asked("r7", "ledger.entry_update");
+        assert!(!ask(&service, &store, &unasked, None, place()).await);
+        assert_eq!(cards().len(), 3, "with no one to ask, no card");
+        assert!(store.targets("r7").unwrap().is_empty());
+        assert!(store.get("r7").unwrap().unwrap().batch.is_some());
 
         let registry = Arc::new(AgentRegistry::single(Arc::clone(&service)));
-        let stopped = asked("r7", "ledger.entry_create");
+        let stopped = asked("r17", "ledger.entry_create");
         let card = ApprovalCard {
             agent: service.agent_id.to_string(),
             owner: "p1".into(),
             channel: "desk:dm-1".into(),
             place: DeskPlace::Dm { thread: None },
             message_id: message_id("b7", stopped.created_at),
-            opener: "r7".into(),
+            opener: "r17".into(),
             since: stopped.created_at,
         };
-        store.add_target("r7", "p1", "").unwrap();
-        assert_eq!(store.claim_card("r7", "b7", &card).unwrap(), card);
-        asked("r8", "ledger.entry_create");
-        store.add_target("r8", "p1", "").unwrap();
+        store.add_target("r17", "p1", "").unwrap();
+        assert_eq!(store.claim_card("r17", "b7", &card).unwrap(), card);
+        asked("r18", "ledger.entry_create");
+        store.add_target("r18", "p1", "").unwrap();
         assert_eq!(
-            store.claim_card("r8", "b7", &card).unwrap(),
+            store.claim_card("r18", "b7", &card).unwrap(),
             card,
             "a request joins the card left unposted"
         );
         assert!(store
-            .claim("r7", super::super::store::ApprovalOutcome::Approved, "p1")
+            .claim("r17", super::super::store::ApprovalOutcome::Approved, "p1")
             .unwrap());
         assert_eq!(cards().len(), 3, "the hub stopped before posting it");
         repost(&registry, &store, Utc::now()).await;
@@ -505,7 +550,7 @@ mod tests {
                 .desk
                 .as_ref()
                 .and_then(|d| d.request_id.as_deref()),
-            Some("r8"),
+            Some("r18"),
             "it is posted for the oldest request still pending on it"
         );
         repost(&registry, &store, later + REPOST_AFTER * 2).await;

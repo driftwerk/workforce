@@ -117,6 +117,18 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
         ),
         Ok(Call::Act(super::super::super::cadence_tool::NAME, _))
     ));
+    for input in [
+        json!({ "of": "approvals", "agent": "kat" }),
+        json!({ "of": "approvals", "agent": "kat", "asks_in": "agent" }),
+    ] {
+        assert!(
+            matches!(
+                route("crew.preferences", &input),
+                Ok(Call::Own(super::super::super::asks_in_tool::NAME, _))
+            ),
+            "the tool keeps a change to the person's own word: {input}"
+        );
+    }
     assert_eq!(
         route("crew.sessions", &json!({ "logins": true })),
         Ok(Call::Sessions { logins: true })
