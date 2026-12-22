@@ -2,6 +2,7 @@
 //! a fresh one rather than resume, shared by `/cc` threads and agent turns.
 
 use chrono::{DateTime, Utc};
+use workforce_common::session::EngineSlot;
 
 /// Default: start a fresh CLI transcript after this many completed turns.
 /// Long resumed transcripts charge their full prefix on every reply;
@@ -66,13 +67,22 @@ impl CrewCap {
     }
 }
 
-/// The window Claude Code runs `model` in, as the turn names it: a million
-/// tokens only when it asks for one (`opus[1m]`), else 200 000, whatever
-/// the model itself could take.
+/// The window Claude Code runs `model` in before it has said
+/// ([`transcript_window`]), as the turn names it: a million tokens when it
+/// asks for one (`opus[1m]`), else 200 000.
 pub(crate) fn cli_window(model: &str) -> u32 {
     match model.trim().to_ascii_lowercase().ends_with("[1m]") {
         true => 1_000_000,
         false => 200_000,
+    }
+}
+
+/// The window transcript `slot` runs in on `model`: the one the CLI last
+/// said, else [`cli_window`].
+pub(crate) fn transcript_window(slot: &EngineSlot, model: &str) -> u32 {
+    match slot.window {
+        0 => cli_window(model),
+        said => said,
     }
 }
 
@@ -278,6 +288,24 @@ mod tests {
             ..cap
         };
         assert_eq!(wild.limit(100_000), Some(100_000), "kept within 100%");
+    }
+
+    #[test]
+    fn a_transcript_runs_in_the_window_its_cli_said() {
+        let said = EngineSlot {
+            window: 1_000_000,
+            ..EngineSlot::fresh()
+        };
+        assert_eq!(transcript_window(&said, "claude-opus-5-6"), 1_000_000);
+        assert_eq!(
+            transcript_window(&EngineSlot::fresh(), "claude-opus-5-6"),
+            200_000,
+            "unsaid: the one the turn asked for"
+        );
+        assert_eq!(
+            transcript_window(&EngineSlot::fresh(), "opus[1m]"),
+            1_000_000
+        );
     }
 
     #[test]

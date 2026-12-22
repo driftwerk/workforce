@@ -523,6 +523,11 @@ pub struct ClaudeCodeResult {
     /// transcript had grown. 0 when the CLI reported no call. Codex reports
     /// neither this nor `compacted`.
     pub context_tokens: u64,
+    /// What the round's first model call read; 0 when it reported none.
+    pub opened_tokens: u64,
+    /// The context window the CLI said it ran the round's model in; 0 when
+    /// it didn't say.
+    pub context_window: u32,
     /// The CLI compacted its transcript during the round.
     pub compacted: bool,
     pub cost_usd: f64,
@@ -1086,16 +1091,37 @@ impl StreamCapture {
 
     /// What the last model call the CLI reported read: its whole context.
     fn context_tokens(&self) -> u64 {
-        self.calls.last().map_or(0, |(_, usage)| {
-            [
-                usage.input_tokens,
-                usage.cache_read_input_tokens,
-                usage.cache_creation_input_tokens,
-            ]
-            .into_iter()
-            .map(u64::from)
-            .sum()
-        })
+        self.calls.last().map_or(0, |(_, usage)| read_by(usage))
+    }
+
+    /// What the first model call the CLI reported read.
+    fn opened_tokens(&self) -> u64 {
+        self.calls.first().map_or(0, |(_, usage)| read_by(usage))
+    }
+
+    /// The context window the result says the served model ran in, else the
+    /// largest it names; 0 when it names none.
+    fn context_window(&self) -> u32 {
+        let usage = self
+            .result
+            .as_ref()
+            .and_then(|result| result.get("modelUsage"))
+            .and_then(|usage| usage.as_object());
+        let window = |entry: &serde_json::Value| {
+            entry
+                .get("contextWindow")
+                .and_then(|w| w.as_u64())
+                .and_then(|w| u32::try_from(w).ok())
+        };
+        usage
+            .and_then(|models| {
+                self.served_model
+                    .as_deref()
+                    .and_then(|served| models.get(served))
+                    .and_then(window)
+                    .or_else(|| models.values().filter_map(window).max())
+            })
+            .unwrap_or(0)
     }
 
     /// Nothing was captured — the process produced no parseable output at all.
@@ -1109,6 +1135,18 @@ impl StreamCapture {
             std::array::from_fn(|i| sum[i].saturating_add(turn.usage[i]))
         })
     }
+}
+
+/// What a model call of `usage` read, cached or not.
+fn read_by(usage: &TokenUsage) -> u64 {
+    [
+        usage.input_tokens,
+        usage.cache_read_input_tokens,
+        usage.cache_creation_input_tokens,
+    ]
+    .into_iter()
+    .map(u64::from)
+    .sum()
 }
 
 /// Cut `text` to its last `keep` bytes, at a char boundary, once it has grown
@@ -2140,6 +2178,8 @@ fn assemble_result(
         cache_creation_tokens,
         cache_read_tokens,
         context_tokens: run.capture.context_tokens(),
+        opened_tokens: run.capture.opened_tokens(),
+        context_window: run.capture.context_window(),
         compacted: run.capture.compacted,
         cost_usd: run
             .capture
@@ -4333,8 +4373,49 @@ pub(crate) mod tests {
             42_912,
             "the second call, not their sum"
         );
+        assert_eq!(capture.opened_tokens(), 42_010, "the first call's");
+        let none = capture_of(&[result_event("success", 1)]);
+        assert_eq!((none.context_tokens(), none.opened_tokens()), (0, 0));
+    }
+
+    #[test]
+    fn a_round_s_window_is_the_one_the_cli_said_its_model_ran_in() {
+        let served = |model: &str| {
+            serde_json::json!({
+                "type": "assistant",
+                "message": { "model": model, "content": [{ "type": "text", "text": "…" }] },
+            })
+        };
+        let result = |usage: serde_json::Value| {
+            serde_json::json!({
+                "type": "result",
+                "subtype": "success",
+                "num_turns": 1,
+                "result": "ok",
+                "modelUsage": usage,
+            })
+        };
+        let both = serde_json::json!({
+            "claude-opus-5-6": { "contextWindow": 1_000_000 },
+            "claude-haiku-5-5": { "contextWindow": 200_000 },
+        });
         assert_eq!(
-            capture_of(&[result_event("success", 1)]).context_tokens(),
+            capture_of(&[served("claude-haiku-5-5"), result(both.clone())]).context_window(),
+            200_000,
+            "the served model's"
+        );
+        assert_eq!(
+            capture_of(&[assistant("…"), result(both)]).context_window(),
+            1_000_000,
+            "no model named: the largest"
+        );
+        assert_eq!(
+            capture_of(&[served("claude-opus-5-6"), result(serde_json::json!({}))])
+                .context_window(),
+            0
+        );
+        assert_eq!(
+            capture_of(&[result_event("success", 1)]).context_window(),
             0
         );
     }

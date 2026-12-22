@@ -33,6 +33,12 @@ pub struct EngineSlot {
     /// How many times the CLI has compacted it.
     #[serde(default)]
     pub compactions: u64,
+    /// What its first model call read: the floor it opened at.
+    #[serde(default)]
+    pub opened_tokens: u64,
+    /// The context window the CLI last said it runs it in; 0 when unsaid.
+    #[serde(default)]
+    pub window: u32,
 }
 
 impl EngineSlot {
@@ -47,6 +53,8 @@ impl EngineSlot {
             context_tokens: 0,
             holds: BTreeSet::new(),
             compactions: 0,
+            opened_tokens: 0,
+            window: 0,
         }
     }
 }

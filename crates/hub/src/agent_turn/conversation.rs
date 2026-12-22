@@ -67,7 +67,7 @@ impl Transcript {
                 kept.turns,
                 kept.last_reply_at,
                 kept.context_tokens,
-                crate::cli_session::cli_window(model),
+                crate::cli_session::transcript_window(kept, model),
                 Utc::now(),
             ),
             false => rotation.rotation(kept.turns, kept.last_reply_at, Utc::now()),
@@ -125,26 +125,53 @@ pub(super) fn opening(
         .collect()
 }
 
-/// `slot` once a turn of `task` was answered in it on `channel`, its last
-/// call reading `context_tokens`, the CLI having `compacted` the transcript
-/// itself during it or not, counted with a fall in its size. A boss's own
-/// conversation keeps the passages it was given, to be left out of the next
-/// turn's; none once the CLI compacted, or when the size is unknown or fell
-/// (a compaction it didn't say).
+/// What a turn's CLI said of the transcript it answered in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Reading {
+    /// What its last model call read.
+    pub(super) context_tokens: u64,
+    /// What its first model call read.
+    pub(super) opened_tokens: u64,
+    /// The window it ran in; 0 when unsaid.
+    pub(super) window: u32,
+    /// The CLI compacted it during the turn.
+    pub(super) compacted: bool,
+}
+
+/// Whether `session`'s transcript keeps the passages a turn gave it, to be
+/// left out of the next turn's: a boss's own conversation's and a crew
+/// channel's.
+pub(super) fn keeps_passages(session: &Session) -> bool {
+    session.is_boss_conversation() || is_crew_channel(&session.channel)
+}
+
+/// `slot` once a turn of `task` was answered in it as `read` says, counted
+/// as a compaction with a fall in its size, opened at its first turn's
+/// first call, in the last window its CLI said. One that `keeps` passages
+/// holds those it was given, to be left out of the next turn's; none once
+/// the CLI compacted, or when the size is unknown or fell (a compaction it
+/// didn't say).
 pub(super) fn answered(
     slot: EngineSlot,
-    channel: Option<&str>,
+    keeps: bool,
     task: &[ContentBlock],
-    context_tokens: u64,
-    compacted: bool,
+    read: Reading,
 ) -> EngineSlot {
-    let fell = context_tokens > 0 && context_tokens < slot.context_tokens;
-    let kept = channel.is_some_and(is_crew_channel) && !compacted && context_tokens > 0 && !fell;
+    let fell = read.context_tokens > 0 && read.context_tokens < slot.context_tokens;
+    let kept = keeps && !read.compacted && read.context_tokens > 0 && !fell;
     EngineSlot {
         turns: slot.turns + 1,
-        compactions: slot.compactions + u64::from(compacted || fell),
+        compactions: slot.compactions + u64::from(read.compacted || fell),
         last_reply_at: Some(Utc::now()),
-        context_tokens,
+        context_tokens: read.context_tokens,
+        opened_tokens: match slot.turns {
+            0 => read.opened_tokens,
+            _ => slot.opened_tokens,
+        },
+        window: match read.window {
+            0 => slot.window,
+            said => said,
+        },
         holds: match kept {
             true => task
                 .iter()
@@ -321,6 +348,14 @@ mod tests {
         vec![text(&parts.join("\n\n"))]
     }
 
+    fn read(context_tokens: u64, compacted: bool) -> Reading {
+        Reading {
+            context_tokens,
+            compacted,
+            ..Reading::default()
+        }
+    }
+
     fn resumed(slot: EngineSlot) -> Transcript {
         Transcript {
             slot: Some(slot),
@@ -343,7 +378,7 @@ mod tests {
     fn a_resumed_crew_transcript_is_given_only_the_passages_it_lacks() {
         let (directives, picture) = (long("directives"), long("picture"));
         let first = task(&["## Heading", &directives, &picture, "wake one"]);
-        let slot = answered(EngineSlot::fresh(), Some(CREW), &first, 30_000, false);
+        let slot = answered(EngineSlot::fresh(), true, &first, read(30_000, false));
 
         let next = task(&["## Heading", &directives, &long("changed"), "wake two"]);
         let opened = said(&opening(&next, &resumed(slot.clone()), None));
@@ -372,11 +407,11 @@ mod tests {
     #[test]
     fn what_a_transcript_holds_is_kept_only_while_the_cli_never_compacted_it() {
         let first = task(&[&long("standing"), "wake"]);
-        let grown = answered(EngineSlot::fresh(), Some(CREW), &first, 30_000, false);
+        let grown = answered(EngineSlot::fresh(), true, &first, read(30_000, false));
         assert_eq!(grown.holds.len(), 1, "only the long passage");
         assert_eq!((grown.turns, grown.context_tokens), (1, 30_000));
 
-        let fell = answered(grown.clone(), Some(CREW), &first, 12_000, false);
+        let fell = answered(grown.clone(), true, &first, read(12_000, false));
         assert!(
             fell.holds.is_empty(),
             "its size fell: the CLI compacted it unsaid"
@@ -388,34 +423,71 @@ mod tests {
             "a fall in its size is counted as the compaction it was"
         );
 
-        let regrown = answered(grown.clone(), Some(CREW), &first, 155_000, true);
+        let regrown = answered(grown.clone(), true, &first, read(155_000, true));
         assert!(
             regrown.holds.is_empty(),
             "compacted during the turn and grown past where it was: still dropped"
         );
         assert_eq!(regrown.compactions, 1, "and counted");
         assert!(
-            !answered(grown.clone(), Some(CREW), &first, 155_000, false)
+            !answered(grown.clone(), true, &first, read(155_000, false))
                 .holds
                 .is_empty(),
             "grown with no compaction: kept"
         );
 
         assert!(
-            answered(grown.clone(), Some(CREW), &first, 0, false)
+            answered(grown.clone(), true, &first, read(0, false))
                 .holds
                 .is_empty(),
             "size unknown"
         );
         assert!(
-            answered(grown.clone(), Some("web"), &first, 40_000, false)
+            answered(grown, false, &first, read(40_000, false))
                 .holds
                 .is_empty(),
-            "the person's own"
+            "one that keeps none"
         );
-        assert!(answered(grown, None, &first, 40_000, false)
-            .holds
-            .is_empty());
+    }
+
+    #[test]
+    fn a_boss_s_own_conversation_and_a_crew_channel_keep_their_passages() {
+        let mut dm = Session::new(workforce_common::channels::DESK_CHANNEL, "person", "boss");
+        assert!(!keeps_passages(&dm), "the person's own DM");
+        dm.metadata_object_mut().insert(
+            workforce_common::session::BOSS_KEY.into(),
+            serde_json::json!({}),
+        );
+        assert!(
+            keeps_passages(&dm),
+            "the boss's one conversation, on its DM"
+        );
+        assert!(keeps_passages(&Session::new(CREW, "person", "boss")));
+        assert!(!keeps_passages(&Session::new("web", "person", "boss")));
+    }
+
+    #[test]
+    fn a_transcript_keeps_the_floor_it_opened_at_and_the_last_window_said() {
+        let said = |context_tokens, opened_tokens, window| Reading {
+            context_tokens,
+            opened_tokens,
+            window,
+            compacted: false,
+        };
+        let first = task(&["wake"]);
+        let opened = answered(
+            EngineSlot::fresh(),
+            true,
+            &first,
+            said(90_000, 74_000, 1_000_000),
+        );
+        assert_eq!((opened.opened_tokens, opened.window), (74_000, 1_000_000));
+        let next = answered(opened, true, &first, said(120_000, 95_000, 0));
+        assert_eq!(
+            (next.opened_tokens, next.window),
+            (74_000, 1_000_000),
+            "a later turn's first call isn't where it opened, and an unsaid window keeps the last"
+        );
     }
 
     /// A session whose transcript saw "old question" and "old answer", then

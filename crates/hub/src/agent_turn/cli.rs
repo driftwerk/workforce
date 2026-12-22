@@ -22,7 +22,7 @@ use workforce_agent::turn_journal::TurnJournal;
 use workforce_common::session::{EngineSlot, Session};
 use workforce_common::subscription::Served;
 
-use super::conversation::{answered, opening, Conversation, Transcript};
+use super::conversation::{answered, keeps_passages, opening, Conversation, Reading, Transcript};
 use super::kept::{transcript_file, Kept, TranscriptKeeper};
 use super::pulse::{Pulse, Tap};
 use super::round::{continued, drain, Round, RoundEnd, RoundInput};
@@ -262,10 +262,9 @@ struct Tally {
     usage: TokenUsage,
     rounds: u32,
     injected: Vec<InjectedUserMessage>,
-    /// What the last round's last model call read.
-    context_tokens: u64,
-    /// The CLI compacted the transcript during one of its rounds.
-    compacted: bool,
+    /// What its CLI said of the transcript: its first round's first call,
+    /// its last round's last call and window, and whether any compacted it.
+    read: Reading,
 }
 
 impl Tally {
@@ -276,8 +275,18 @@ impl Tally {
     fn add(&mut self, result: &ClaudeCodeResult) {
         self.spend(result.usage());
         self.rounds += result.num_turns;
-        self.context_tokens = result.context_tokens;
-        self.compacted |= result.compacted;
+        self.read = Reading {
+            context_tokens: result.context_tokens,
+            opened_tokens: match self.read.opened_tokens {
+                0 => result.opened_tokens,
+                opened => opened,
+            },
+            window: match result.context_window {
+                0 => self.read.window,
+                said => said,
+            },
+            compacted: self.read.compacted || result.compacted,
+        };
     }
 }
 
@@ -707,6 +716,7 @@ impl AgentTurnRig {
             &self.rotation,
             sandbox.fresh() && !restored,
         );
+        let resumed = transcript.resume;
         let mut tally = Tally::default();
         let mut pending = Vec::new();
         let (follow_ups, mut stopping) = drain(inbox.as_mut(), &mut pending);
@@ -755,7 +765,7 @@ impl AgentTurnRig {
             let result = match end {
                 RoundEnd::Stopped { spent, compacted } => {
                     tally.spend(spent);
-                    tally.compacted |= compacted;
+                    tally.read.compacted |= compacted;
                     produced = true;
                     transcript.resume |= transcript.keeps();
                     input = RoundInput::of(
@@ -818,10 +828,9 @@ impl AgentTurnRig {
         let mut slot = transcript.slot.map(|slot| {
             answered(
                 slot,
-                conversation.map(|c| c.session.channel.as_str()),
+                conversation.is_some_and(|c| keeps_passages(c.session)),
                 &turn.task,
-                tally.context_tokens,
-                tally.compacted,
+                tally.read,
             )
         });
         let outgrown = match (kept, &slot) {
@@ -858,6 +867,18 @@ impl AgentTurnRig {
             slot,
             served: served.clone(),
         };
+        tracing::info!(
+            agent = %service.agent_id,
+            route = %route,
+            resumed,
+            rounds = served_turn.rounds,
+            calls = served_turn.invocations.len(),
+            opened_tokens = tally.read.opened_tokens,
+            context_tokens = tally.read.context_tokens,
+            window = tally.read.window,
+            duration_ms = served_turn.duration.as_millis() as u64,
+            "a CLI turn was served"
+        );
         note_served(served);
         Ok(CliAttempt::Served(Box::new(served_turn)))
     }
