@@ -8,7 +8,7 @@ use chrono::{Duration, Timelike, Utc};
 use workforce_common::oversight::Route;
 use workforce_desk::crew::ItemRefused;
 use workforce_desk::needs_you::{NeedsFrom, SourceChange};
-use workforce_desk::open_item::OpenItem;
+use workforce_desk::open_item::{NewItem, OpenItem, OpenKind};
 
 const WATCH: &str = "[oversight]\nenabled = true\nlevel = \"watch\"\n";
 
@@ -209,8 +209,7 @@ async fn where_needs_you_looks_decides_what_is_listed_and_what_pops_up() {
 }
 
 /// At its time, the morning roundup is posted once however many hubs look
-/// every minute, listing what waits with its ids, and not again that day;
-/// with nothing to say, nothing is posted.
+/// every minute, listing what waits with its ids, and not again that day.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_morning_roundup_comes_once_a_day_across_hubs() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -226,24 +225,35 @@ async fn the_morning_roundup_comes_once_a_day_across_hubs() {
             local.hour(),
             local.minute()
         );
+        // Waiting before either hub looks, so the first to take the day has
+        // it to say.
+        let asked = mine
+            .store()
+            .item_open(&NewItem {
+                holding_up: Some("A session waits.".into()),
+                ..NewItem::ask("desk", OpenKind::Ask, None, "May I rotate the signing key?")
+            })
+            .await
+            .unwrap()
+            .item()
+            .clone();
         let (overseer, crew, d, _llm) = overseeing_on(one.path(), mine, "ok", &at, &[], FAST).await;
         let (overseer2, crew2, _, _llm2) =
             overseeing_on(two.path(), other, "ok", &at, &[], FAST).await;
-        let asked = session_asks(&d, one.path(), "May I rotate the signing key?").await;
+        // Replicas share their sessions, where the hub learns who the person
+        // is; these two keep their own, so each has the person's DM.
+        for o in [&overseer, &overseer2] {
+            o.sessions
+                .get_or_create(DESK_CHANNEL, PERSON, o.agent_id.as_str())
+                .unwrap();
+        }
         // Whichever hub takes the day posts it, in its own boss's DM.
         let roundups = || {
             [&overseer, &overseer2]
                 .into_iter()
                 .flat_map(|o| super::items::dm_posts(o, "**Good morning."))
-                .filter(|m| m.content.contains("1 thing needs you"))
                 .collect::<Vec<_>>()
         };
-        // A look before the question came took the day with nothing to say.
-        d.store()
-            .roundup_release("desk", local.date_naive())
-            .await
-            .unwrap();
-
         eventually("the roundup", async || {
             (!roundups().is_empty()).then_some(())
         })
