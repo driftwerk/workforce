@@ -1,0 +1,264 @@
+//! The person's Needs you list (DW-972): what waits on them is one item,
+//! one card in its boss's DM (its channel's anchor) and one popup, however
+//! often it is asked; and every way it is settled, from its form or
+//! anywhere else, settles its popup.
+
+use super::*;
+use workforce_desk::crew::{ItemRefused, NeedsAct};
+use workforce_desk::needs_you::{NeedsKind, NeedsState, Snooze};
+use workforce_desk::open_item::OpenItem;
+
+fn tool(crew: &Arc<CrewHub>, name: &str) -> super::super::tools::CrewTool {
+    super::super::tools::CrewTool::for_level(crew, "desk", &Default::default(), false)
+        .into_iter()
+        .find(|t| workforce_agent::tools::Tool::name(t) == name)
+        .unwrap()
+}
+
+async fn notices() -> Arc<dyn crate::notices::NoticeStore> {
+    crate::notices::install(&Default::default()).await.unwrap()
+}
+
+/// The popups of item `id` nobody has acted on.
+async fn popups(id: uuid::Uuid) -> usize {
+    notices()
+        .await
+        .open_items(PERSON)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|(_, item)| *item == id)
+        .count()
+}
+
+/// Item `id` once its card is in its boss's DM.
+async fn anchored(d: &Desk, id: uuid::Uuid) -> OpenItem {
+    eventually("its card in the DM", async || {
+        d.store()
+            .open_item(id)
+            .await
+            .unwrap()
+            .filter(|i| i.anchor.is_some())
+    })
+    .await
+}
+
+/// Asks the person `text` as the boss, offering `options`, suggesting
+/// `recommendation`: the item.
+async fn asked(
+    crew: &Arc<CrewHub>,
+    d: &Desk,
+    text: &str,
+    options: &[&str],
+    recommendation: &str,
+) -> OpenItem {
+    notices().await;
+    let r = workforce_agent::tools::Tool::execute(
+        &tool(crew, super::super::items::ASK),
+        json!({
+            "text": text,
+            "options": options,
+            "recommendation": recommendation,
+            "option_notes": { options[0]: format!("Desk does {}.", options[0]) },
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(r.success, "{:?}", r.error);
+    let item = d
+        .store()
+        .items_not_closed(Some("desk"))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|i| i.text.contains(text))
+        .expect("its item");
+    anchored(d, item.id).await
+}
+
+/// A session's question the boss couldn't answer is one item of kind
+/// decision, from the session, holding it up: its first card is its
+/// channel's anchor and pops up once, given again it is neither posted nor
+/// popped again, and answering it from its form settles the popup.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sessions_question_is_one_item_one_card_and_one_popup() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        notices().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, d, _llm) = overseeing(
+            dir.path(),
+            pool,
+            "ok",
+            "[oversight]\nenabled = true\nlevel = \"watch\"\n",
+            &[],
+        )
+        .await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        let asked = d
+            .line_call(
+                s.id,
+                "ask",
+                &json!({"to": "desk", "text": "May I erase the staging records?", "wait_seconds": 60}),
+                Some(std::time::Duration::from_millis(10)),
+            )
+            .await
+            .unwrap();
+        let ask: uuid::Uuid = serde_json::from_value(asked["id"].clone()).unwrap();
+        let item = eventually("its item", async || d.store().item_of_line(ask).await.unwrap()).await;
+        let item = anchored(&d, item.id).await;
+        assert_eq!(item.needs, Some(NeedsKind::Decision));
+        assert_eq!(item.source.as_deref(), Some("acme-web"));
+        let card = super::items::dm_posts(&overseer, "acme-web asks:");
+        assert_eq!(card.len(), 1);
+        assert_eq!(item.anchor.as_deref(), Some(card[0].id.as_str()));
+        eventually("its popup", async || (popups(item.id).await == 1).then_some(())).await;
+
+        let q = d.store().line_message(ask).await.unwrap().unwrap();
+        crew.post_question(&q).await;
+        assert_eq!(super::items::dm_posts(&overseer, "acme-web asks:").len(), 1);
+        assert_eq!(popups(item.id).await, 1, "one popup");
+
+        let listed = crew.needs_listed().await.unwrap();
+        let shown = listed.iter().find(|n| n.id == item.id).expect("listed");
+        assert!(shown.blocking);
+        assert_eq!(shown.state, NeedsState::Open);
+        assert_eq!(shown.anchor, item.anchor);
+
+        let after = crew
+            .needs_act(item.id, NeedsAct::Answer("Not yet".into()))
+            .await
+            .unwrap();
+        assert_eq!(after.state, NeedsState::Answered);
+        assert_eq!(after.result.as_deref(), Some("You answered: Not yet"));
+        assert!(!after.undo, "the session has the answer");
+        assert_eq!(popups(item.id).await, 0, "its popup settled");
+        let q = d.store().line_message(ask).await.unwrap().unwrap();
+        assert_eq!(q.asked, Some(workforce_desk::line::Asked::Answered));
+        assert_eq!(
+            crew.needs_act(item.id, NeedsAct::Answer("Yes".into())).await,
+            Err(ItemRefused::Closed)
+        );
+    })
+    .await;
+}
+
+/// A snooze settles the popup and hides the item until it wakes; Wake
+/// brings it back. Not needed any more is taken back by Undo, its boss told
+/// each time; and the boss closing it settles its popup at the next look.
+#[tokio::test(flavor = "multi_thread")]
+async fn snoozing_dismissing_and_undoing_settle_and_keep_the_popup_right() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, crew, d, _llm) = overseeing(
+            dir.path(),
+            pool,
+            "ok",
+            "[oversight]\nenabled = true\nlevel = \"suggest\"\n",
+            &[],
+        )
+        .await;
+        let item = asked(
+            &crew,
+            &d,
+            "Rename the billing service?",
+            &["Rename it", "Keep it"],
+            "Keep it",
+        )
+        .await;
+        eventually("its popup", async || {
+            (popups(item.id).await == 1).then_some(())
+        })
+        .await;
+        let shown = crew.needs_listed().await.unwrap();
+        let shown = shown.iter().find(|n| n.id == item.id).unwrap();
+        assert_eq!(
+            shown.choices[0].then.as_deref(),
+            Some("Desk does Rename it.")
+        );
+        assert!(shown.choices[1].suggested);
+
+        let snoozed = crew
+            .needs_act(item.id, NeedsAct::Snooze(Snooze::Hour))
+            .await
+            .unwrap();
+        assert_eq!(snoozed.state, NeedsState::Snoozed);
+        assert!(snoozed.snoozed_until.is_some());
+        assert_eq!(popups(item.id).await, 0, "a snooze settles its popup");
+        let woken = crew.needs_act(item.id, NeedsAct::Wake).await.unwrap();
+        assert_eq!(woken.state, NeedsState::Open);
+
+        let dropped = crew.needs_act(item.id, NeedsAct::Dismiss).await.unwrap();
+        assert_eq!(dropped.state, NeedsState::Dismissed);
+        assert!(dropped.undo);
+        let back = crew.needs_act(item.id, NeedsAct::Undo).await.unwrap();
+        assert_eq!(back.state, NeedsState::Open);
+
+        let other = asked(
+            &crew,
+            &d,
+            "Move the nightly job to 2am?",
+            &["Move it", "Leave it"],
+            "Move it",
+        )
+        .await;
+        eventually("its popup", async || {
+            (popups(other.id).await == 1).then_some(())
+        })
+        .await;
+        d.store()
+            .item_close(
+                other.id,
+                workforce_desk::open_item::ClosedBy::Boss,
+                "The job was moved by its owner.",
+            )
+            .await
+            .unwrap();
+        assert_eq!(crew.settle_alerts().await, 1);
+        assert_eq!(popups(other.id).await, 0);
+        let listed = crew.needs_listed().await.unwrap();
+        let settled = listed
+            .iter()
+            .find(|n| n.id == other.id)
+            .expect("kept a day");
+        assert_eq!(settled.state, NeedsState::Resolved);
+        assert_eq!(
+            settled.result.as_deref(),
+            Some("The job was moved by its owner.")
+        );
+    })
+    .await;
+}
+
+/// "You decide, Desk" with a suggestion is the person's answer with it,
+/// said as left to Desk; with none it goes to the boss to decide.
+#[tokio::test(flavor = "multi_thread")]
+async fn you_decide_desk_goes_with_the_suggestion_or_hands_it_to_the_boss() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, crew, d, _llm) = overseeing(
+            dir.path(),
+            pool,
+            "ok",
+            "[oversight]\nenabled = true\nlevel = \"suggest\"\n",
+            &[],
+        )
+        .await;
+        let item = asked(
+            &crew,
+            &d,
+            "Which region for the replica?",
+            &["London", "Dublin"],
+            "Dublin",
+        )
+        .await;
+        let left = crew.needs_act(item.id, NeedsAct::Delegate).await.unwrap();
+        assert_eq!(left.state, NeedsState::Delegated);
+        assert_eq!(
+            left.result.as_deref(),
+            Some("You left it to Desk: it went with “Dublin”.")
+        );
+        assert!(left.undo);
+        assert_eq!(popups(item.id).await, 0);
+    })
+    .await;
+}

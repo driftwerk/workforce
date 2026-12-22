@@ -6,12 +6,15 @@
 //! card. Each closes saying who closed it and why; an ask restated three
 //! times unanswered is parked, with a Drop.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::crew::{Party, PartyKind};
 use crate::model::text_enum;
+use crate::needs_you::NeedsKind;
 
 text_enum!(OpenKind {
     Ask => "ask",
@@ -60,6 +63,10 @@ pub fn settled_by(i: &OpenItem) -> Option<crate::update::SettledBy> {
 
 /// Why a "for you" item closed when the person said they did it.
 pub const DONE_WHY: &str = "You did it.";
+/// Why an item closed when the person dropped it unanswered.
+pub const DROPPED_WHY: &str = "You dropped it.";
+/// How an item the person left to Desk to decide closed begins.
+pub const DELEGATED_WHY: &str = "You left it to Desk";
 
 /// How an ask closed with the person's answer begins, then the answer:
 /// "You answered: …" from Desk, "They answered: …" from their boss.
@@ -81,6 +88,7 @@ pub fn answered_by(party: &Party) -> (ClosedBy, String) {
 pub fn settled_why(why: &str) -> bool {
     ANSWERED_WHY.iter().any(|p| why.starts_with(p))
         || why.starts_with("You answered")
+        || why.starts_with(DELEGATED_WHY)
         || matches!(why, SETTLED_WHY | DONE_WHY)
 }
 
@@ -188,6 +196,21 @@ pub struct OpenItem {
     /// When the person's answer on its buttons reached its boss.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_at: Option<DateTime<Utc>>,
+    /// What it is in the person's Needs you list; not there when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<NeedsKind>,
+    /// Who it is from, in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// What happens if each option is picked, by the option.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub option_notes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<DateTime<Utc>>,
+    /// The row of its boss's DM its card was first posted as: its channel
+    /// is the thread on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
 }
 
 /// An item to open (or, when one with its key is open, to update).
@@ -213,6 +236,10 @@ pub struct NewItem {
     pub cant_decide: Option<String>,
     /// A promise's: when it is chased if still owed.
     pub due_at: Option<DateTime<Utc>>,
+    /// Its kind in Needs you, when it isn't the one [`NeedsKind::of`] gives.
+    pub needs: Option<NeedsKind>,
+    pub source: Option<String>,
+    pub option_notes: BTreeMap<String, String>,
 }
 
 impl NewItem {
@@ -235,6 +262,9 @@ impl NewItem {
             layout: AskLayout::default(),
             cant_decide: None,
             due_at: None,
+            needs: None,
+            source: None,
+            option_notes: BTreeMap::new(),
         }
     }
 
@@ -258,6 +288,9 @@ impl NewItem {
             layout: AskLayout::default(),
             cant_decide: None,
             due_at: None,
+            needs: None,
+            source: None,
+            option_notes: BTreeMap::new(),
         }
     }
 
@@ -900,6 +933,11 @@ mod tests {
             due_at: None,
             chased_at: None,
             delivered_at: None,
+            needs: None,
+            source: None,
+            option_notes: BTreeMap::new(),
+            snoozed_until: None,
+            anchor: None,
         }
     }
 

@@ -94,212 +94,120 @@ Desk migration **`crates/desk/migrations/V111__needs_you.sql`** is additive: new
 
 | Column | Type | Meaning |
 |---|---|---|
-| `needs` | `TEXT` NULL | The Needs-you kind: `decision`, `approval`, `follow_up`, `promise`, `stalled` or `email`. NULL means the item does not wait on the person (the boss's own promises and orders, the watcher's raised marks). |
-| `source` | `TEXT` NULL | Who it is from, in words: "the erasure session · Claude Code", "your chat at 06:40", "your inbox". |
+| `needs` | `TEXT` NULL | The Needs-you kind: `decision`, `approval`, `followup`, `promise`, `stalled` or `email`. NULL means the item does not wait on the person (the boss's own promises and orders, the watcher's raised marks, an offer to move words to a channel). |
+| `source` | `TEXT` NULL | Who it is from, in words: the asking session's name. |
 | `option_notes` | `JSONB NOT NULL DEFAULT '{}'` | What happens if each option is picked, keyed by the option's label. It sits beside `options` so every existing reader is unchanged. |
-| `snoozed_until` | `TIMESTAMPTZ` NULL | Snoozed until then. It is hub state, so every Mac and every nudge honours it. |
-| `outcome` | `TEXT` NULL | Set as the item closes: `answered`, `dismissed`, `delegated` or `resolved`. |
-| `result` | `TEXT` NULL | The one-line result the folded card shows: "You chose “Erase straight away”. Desk passed it on." |
+| `snoozed_until` | `TIMESTAMPTZ` NULL | Snoozed until then. It is hub state, so every computer honours it. |
+| `anchor` | `TEXT` NULL | The row of the boss's DM its card was first posted as. The item's channel is the thread on that row. |
 
 Index: `boss_open_items_needs ON boss_open_items (needs, state) WHERE needs IS NOT NULL`.
 
-The item's state as Needs you reads it is a pure function `needs_state(item, now)`:
+There are no outcome columns. How an item was settled is read from `closed_by` and `closed_why`, which every close path already writes:
 
 | Row | State |
 |---|---|
-| open or parked, `snoozed_until > now` | `snoozed` |
-| open or parked | `open` |
-| closed, `outcome` set | that outcome |
-| closed by session, boss, superseded or lapsed, no outcome | `resolved`: it resolved by itself |
-| closed by the person, no outcome | `answered` |
+| closed by the person, why `DROPPED_WHY` | `dismissed` |
+| closed by the person, why `DONE_WHY` | `done` |
+| closed by the person, why starting `DELEGATED_WHY` | `delegated` |
+| closed by the person, any other why | `answered` |
+| closed by anyone else | `resolved`: it settled without the person |
+| not closed, `snoozed_until > now` | `snoozed` |
+| not closed | `open` |
 
 ### 1.1 The model (`workforce_desk::needs_you`)
 
-A new module beside `open_item`. It contains only pure functions over `OpenItem`; there are no new store types.
+A module beside `open_item`, of pure functions over `OpenItem`:
 
-```rust
-text_enum!(NeedsKind { Decision => "decision", Approval => "approval", FollowUp => "follow_up",
-                       Promise => "promise", Stalled => "stalled", Email => "email" });
-text_enum!(Outcome { Answered => "answered", Dismissed => "dismissed",
-                     Delegated => "delegated", Resolved => "resolved" });
-text_enum!(NeedsState { Open => "open", Snoozed => "snoozed", Answered => "answered",
-                        Dismissed => "dismissed", Delegated => "delegated", Resolved => "resolved" });
+- `NeedsKind`, `NeedsState`, `Snooze { Hour, Tomorrow, Week }` (`text_enum`s), `Choice { label, then, suggested }` and `NeedsItem`, the item as the list and the card read it (camelCase on the wire, with `undo`, `anchor` and `channel`).
+- `NeedsKind::of(&NewItem)`: an explicit `needs` wins; not said, or a move card, is none; `Promise` and `Order` are none; `Todo` is `followup`; an `approval:` key is `approval`; anything else is `decision`. `item_open` stores it, so every existing path files its items with no change at the call site.
+- `needs_item(item, full, now)`:
+  - `title` is the item's headline, `what` its text, `why` its `cant_decide`;
+  - `blocking` is `holding_up` set, or a session's decision or approval;
+  - `choices` are its options with their notes. The suggestion is the boss's recommendation (never at Act fully, as `offer` says), else the option it marked recommended; a recommendation that is none of the options comes first;
+  - `undo` is true for dismissed and done, and for answered or delegated unless a session already has the answer;
+  - `channel` is `needs-you-<slug>`, at most 48 characters.
+- `listed`: open blocking items first, then follow-ups, longest waiting first; then the snoozed, soonest due first; then those settled in the last 24 hours, newest first, so the folded result and Undo survive a reload.
+- `snoozed_till`: an hour from now; tomorrow at 08:30 local (today at 08:30 when asked before it); next Monday at 08:30.
 
-pub struct Choice { pub label: String, pub then: Option<String>, pub suggested: bool }
-
-pub struct Need {                     // what the list and the card read, camelCase on the wire
-    pub id: Uuid, pub boss: String, pub kind: NeedsKind, pub state: NeedsState,
-    pub blocking: bool, pub title: String, pub what: String, pub why: Option<String>,
-    pub holding_up: Option<String>, pub source: Option<String>, pub since: DateTime<Utc>,
-    pub choices: Vec<Choice>, pub snoozed_until: Option<DateTime<Utc>>,
-    pub result: Option<String>, pub anchor: Uuid, pub channel: String,
-}
-
-pub fn need_of(item: &OpenItem, full: bool, now: DateTime<Utc>) -> Option<Need>;
-pub fn listed(items: Vec<Need>) -> Vec<Need>;          // ordered by cost
-pub fn anchor_of(item: Uuid) -> Uuid;                  // Uuid::new_v5(&item, b"needs-you")
-pub fn channel_of(title: &str) -> String;              // "needs-you-" + slug, at most 48 chars
-pub fn snoozed_till(choice: Snooze, now: DateTime<Utc>, tz: &Tz) -> DateTime<Utc>;
-pub fn kind_of(new: &NewItem) -> Option<NeedsKind>;    // the default kind of a new item
-```
-
-- `need_of` is `None` when `needs` is NULL.
-- **Fields**:
-  - `title` is `layout.question`, else the first line of `text` up to `QUESTION_CHARS`.
-  - `what` is `text`.
-  - `why` is `cant_decide`.
-  - `blocking` is `holding_up.is_some()`.
-- **Choices**:
-  - `choices` come from `options` with `option_notes`, and the suggested choice is the one equal to `recommendation`.
-  - At Act fully (`full`) nothing is marked suggested and `recommendation` is never offered. This matches `mention_at`: the boss recommends nothing at Act fully.
-- **Order** (`listed`):
-  1. open blocking items, longest waiting first;
-  2. open follow-ups (everything not blocking), longest waiting first;
-  3. snoozed items, soonest due first;
-  4. items closed in the last 24 hours, newest first, so the folded result and Undo survive a reload.
-- **Snooze** is `Snooze { Hour, Tomorrow, NextWeek }`:
-  - `Hour` is now plus one hour;
-  - `Tomorrow` is 08:30 local on the next day;
-  - `NextWeek` is 08:30 local on next Monday.
-  - "Tomorrow" asked between 00:00 and 08:30 means today at 08:30.
-- **`kind_of`**:
-
-  | New item | Kind |
-  |---|---|
-  | `line:` key, `waiting` key, or a `crew.ask_person` ask or confirm | `decision` |
-  | `approval:` key | `approval` |
-  | `Todo` | `follow_up` |
-  | `Promise` or `Order` (owed by the boss), or not said (`said == false`) | `None` |
-
-  `NewItem` gains `needs: Option<NeedsKind>`, `source: Option<String>` and `option_notes: BTreeMap<String, String>`. Its constructors set `needs` through `kind_of`, so every existing path files its items with no change at the call site. Sources that know better override it: `post_question` sets `source` to the asking session's name and engine, and `holding_up` to "<session> is idle until you answer".
+`post_question` sets `source` to the asking session's name, and `holding_up` to "<session> waits on your answer.". `crew.ask_person` gains `option_notes`.
 
 ### 1.2 Store functions (`open_item_store.rs`)
 
-The new column list is added to `COLUMNS` and to `item()`. `item_open` writes `needs`, `source` and `option_notes`. On `Opened::Again` they are updated only when the new value is set, as `options` is today.
-
-New functions:
-
-| Function | SQL shape |
-|---|---|
-| `needs_listed(since: DateTime<Utc>) -> Vec<OpenItem>` | `WHERE needs IS NOT NULL AND (state <> 'closed' OR closed_at >= $1)` |
-| `item_snooze(id, until) -> Option<OpenItem>` | `UPDATE … SET snoozed_until=$2, changed_at=now WHERE id=$1 AND state <> 'closed' RETURNING` |
-| `item_settle(id, by, why, outcome, result) -> Option<OpenItem>` | `item_close` with `outcome` and `result` set in the same statement. `item_close` becomes `item_settle(id, by, why, None, None)`, so there is one close statement |
-| `item_reopen(id)` | Also clears `outcome`, `result` and `snoozed_until` |
+- `item_open` writes `needs`, `source` and `option_notes`. On `Opened::Again` they are updated only when the new value is set.
+- `needs_listed(since)`: `WHERE needs IS NOT NULL AND (state <> 'closed' OR closed_at >= $1)`.
+- `item_snooze(id, until)`: sets or clears `snoozed_until` on an item not closed.
+- `item_anchor(id, message)`: `SET anchor = $2 WHERE id = $1 AND anchor IS NULL RETURNING …`. Only the first card is the anchor, and only one caller wins it.
+- `item_reopen` also clears `snoozed_until`.
 
 ## 2. The hub flow (PR 1)
 
-### 2.1 One entry: `CrewHub::needs_you(boss, &OpenItem)`
+### 2.1 One entry: the card going out
 
-The interception point is the one place every source already ends: `CrewHub::card(boss, item_id, text, extras)` (`desk_crew/away.rs`) and `post_item`. When three things hold, they call `needs_you` instead of posting a full card:
-- `item_id` names an item whose `needs` is set;
-- the boss runs the conversation runtime (`!runs_classic`);
-- the hub has a boss store (`bosses()`).
+Every card about an item, from every source and both runtimes, goes out through `CrewHub::deliver_card` (`desk_crew/away.rs`): at once, after a typing pause, held for quiet hours and posted by the roundup, or restated. The popup rides the card itself, so the DM has one row for the item, never a card and a notification beside it:
 
-A classic boss, or an item that failed to be kept, takes the existing path unchanged.
-
-`needs_you` does three things, each idempotent:
-
-1. **The anchor row.**
-   - It keeps the item's row in the boss's main DM, with message id `anchor_of(item.id)`, through `deliver_with_extras_as`.
-   - The row is a short line, "Needs you: <title>". Its `Extras.item` is the existing `MentionedItem` (so an older Desk still shows the buttons it knows) plus `needs: true`.
-   - The row is silent: `DeskMark.notify = false`. The popup is the alert, so the DM never alerts a second time.
-   - `deliver_as` keeps a message once by id, so a repeat writes nothing.
-   - This row is the parent the item's thread hangs on. `person.rs::beside` accepts a thread whose parent is a row of the DM, so the channel is open from the first moment, whatever the cadence holds.
-2. **The popup.** `notices::send` from the boss agent to the person:
+1. Before the card is saved, `pops_up` reads the item. While it is open in the Needs you list and has no anchor yet, it takes a notification into the ledger (`notices::send::ride`):
 
    | Field | Value |
    |---|---|
-   | `key` | `needs:<item>` |
+   | `key` | `needs:<item>`: one popup per item, however many replicas post it |
    | `title` | the title |
-   | `body` | `holding_up`, else `why`, else empty |
+   | `body` | `holding_up`, else `why`, else the source |
    | `importance` | `important` when blocking |
    | `exempt` | `true`. The hourly limit never drops what waits on the person; mute and quiet hours still apply, and a held popup stays in History. |
-   | `needs` | `Some(item.id)`. A new field on `Sending` and `NewNotice`, kept in the new `item` column (§2.3). |
+   | `item` | the item. A new field on `Sending`, `NewNotice` and `Notice`, kept in the new `item` column (§2.3). |
 
-3. **The signal.** `notices::changed(owner)` raises `DeskSignal::Notices`. `send` already raises it.
+2. The card is saved with that notification as its `DeskMark.notification`, so every Desk of the person's pops it up as it drains the DM.
+3. `rode` notes the message it rode (or takes it back from the ledger when the card couldn't be saved), and sends the Slack copy when the person asked for copies.
+4. `item_anchor` keeps the card's row as the item's anchor. A restated card or a second replica finds it already kept.
+
+So the popup comes when the card is in the DM and the channel can open, never before, and quiet hours that hold the card hold the popup too.
 
 ### 2.2 One exit: `CrewHub::settle_alerts()`
 
-Every way an item closes must update every alert of it. There are many ways:
-- answered, dismissed, delegated, done;
-- answered by the session, settled in the session;
-- superseded, lapsed, or swept at night;
-- the boss closing it.
+Every way an item closes must update every alert of it, and items close through many statements (answered anywhere, dropped, done, settled in the session, superseded, lapsed, swept, closed by the boss). So the rule is enforced by reconciling:
 
-Closes happen in the store through several statements. So the rule is enforced by reconciling, not by remembering to call something at each close site:
-
-```rust
-pub(crate) async fn settle_alerts(&self) -> usize
-```
-
-1. It reads the person's notices of kind `needs_you` that are not yet acted on: `NoticeStore::open_items(owner) -> Vec<(notice_id, item_id)>`.
+1. It reads the person's notices with an item that nobody has acted on: `NoticeStore::open_items(owner)`.
 2. It reads those items with `open_items_of(ids)`.
-3. For each notice whose item is closed, missing, or snoozed into the future, it acts on the notice with `Action::Dismissed` and `acted_on = "Desk"`.
-4. If anything changed, it raises `DeskSignal::Notices` once.
+3. Each notice whose item is closed, or snoozed into the future, is acted on as `Dismissed`, on "Desk".
+4. If anything moved, it raises `DeskSignal::Notices` once.
 
-`act` is first-wins, so two replicas settling at once change it once. `settle_alerts` runs:
-- after every Needs-you route action (§2.4), so an answer closes every popup at once;
-- after the line event that closes a question's item (`items_loop`), so the session answering closes the popup at once;
-- at every minute's `look_at_items`, which catches every remaining path within a minute.
+`act` is first-wins, so two replicas settling at once settle each once. It runs after every Needs-you action (§2.4), after the line event that closes a question's item, and at every minute's look at the items.
 
 ### 2.3 Notices migration
 
-Notices migration **`crates/hub/migrations_notices/V004__needs_you.sql`**:
+**`crates/hub/migrations_notices/V004__needs_you.sql`** adds `notices.item UUID` and the partial index `notices_open_items (owner, item) WHERE item IS NOT NULL AND state IN ('unseen', 'seen')`.
 
-```sql
-ALTER TABLE notices ADD COLUMN IF NOT EXISTS item UUID;
-CREATE INDEX IF NOT EXISTS notices_open_items ON notices (owner, item)
-    WHERE item IS NOT NULL AND state IN ('unseen', 'seen');
-```
-
-- `Kind` gains `NeedsYou => "needs_you"`. A notice with an `item` is of that kind, and `Notice` gains `item: Option<Uuid>`. The history routes return `item`, and Desk tags those rows **Needs you**.
-- `DeskNotification` (`crates/core/src/desk.rs`) gains `#[serde(default, skip_serializing_if = "Option::is_none")] needs: Option<Uuid>`.
-  - An older Desk ignores the field, so it keeps working.
-  - The edit is one field, far from the lines DW-970 changes in that file.
-- `workforce_build_support::track_dir("migrations_notices")` is added to `crates/hub/build.rs`. Without it, a new file there doesn't rebuild the embed.
+- `Kind` gains `NeedsYou => "needs_you"`: a notice with an item is of that kind. The history routes return `item`.
+- `DeskNotification` (`crates/core/src/desk.rs`) gains `needs: Option<Uuid>`, skipped when none, so an older Desk shows a plain notification.
+- `crates/hub/build.rs` tracks `migrations_notices`.
 
 ### 2.4 Routes (`crates/desk/src/crew_api.rs`)
 
-The item routes live beside `/api/desk/items/…`, behind the same `guard`. The `Crew` trait the router calls gains the matching methods, implemented by `CrewHub`.
+- `GET /api/desk/needs-you`: `{ items: [NeedsItem] }`, ordered by `listed`.
+- `POST /api/desk/needs-you/{id}/{act}`, body `{ answer?, until? }`, act one of `answer`, `snooze`, `wake`, `dismiss`, `delegate`, `done`, `undo`. It returns `{ item }`, the item as it stands after; a settled one is `409`, a missing one `404`.
 
-| Route | Body | Does |
-|---|---|---|
-| `GET /api/desk/needs-you` | none | `{ items: [Need] }`, ordered by `listed` |
-| `POST /api/desk/needs-you/{id}/answer` | `{ choice?: string, text?: string }` | `answer_item` with the choice's label, else the text. Exactly one must be given; an empty body is refused. Sets outcome `answered` and the result line |
-| `POST /api/desk/needs-you/{id}/snooze` | `{ until: "hour" \| "tomorrow" \| "week" }` | `item_snooze`, then `settle_alerts` |
-| `POST /api/desk/needs-you/{id}/dismiss` | none | `drop_item`, outcome `dismissed`, result "Marked as not needed. Desk stopped tracking it." |
-| `POST /api/desk/needs-you/{id}/delegate` | none | See "You decide, Desk" below |
-| `POST /api/desk/needs-you/{id}/undo` | none | See Undo below |
+`Crew::needs_listed` and `Crew::needs_act` are implemented by `CrewHub`. After every act it settles the popups and tells every Desk of the person's (`notices_changed`), so every computer reads the list again.
 
-Every action returns the item's new `Need`, so Desk folds the card from the answer itself. A closed item returns `409`, which Desk reads as "settled elsewhere" (`settledAlready`).
-
-**"You decide, Desk"** is the person handing the decision over. The boss never takes it.
-- With a suggestion (a `recommendation`, which is never present at Act fully, §1.1): it is the person's answer with that choice. Outcome `delegated`; result "Desk went with its suggestion: “…”".
-- With no suggestion: the item closes as the person's, outcome `delegated`. The boss's conversation gets a `person_elsewhere` notice: "The person left this to you to decide: <title>. Decide it and tell them what you chose."
-  - For a session's question: the line ask is set back from `escalated` to `open` (`Desk::line_reopen`, a new one-statement transition that only an escalated ask passes). The boss can then answer it with `crew.send reply_to`.
-
-Either way it is recorded as the person's decision (`ClosedBy::Person`), never as the boss's.
-
-**Undo** reopens a closed item (`item_reopen`), then says it where the answer went:
-- A session's question that was answered: the session gets a line `tell` from the person: "I take back my answer “…”; wait for my new one." The line has no way to withdraw a delivered answer, and this tell is how the person says it.
-- An answer that went to the boss, or a delegation: a `person_elsewhere` notice to the boss conversation: "The person took back “…”."
-- Dismiss and snooze: nothing more.
-
-Undo is offered for 24 hours, which is how long closed items stay in the list.
+- **Answer** goes through `answer_item`, as the DM card's buttons do, and its result is reworded "You answered: …".
+- **Snooze / Wake** set or clear `snoozed_until`.
+- **Not needed any more** is `drop_item`; **Done** is `done_item`.
+- **You decide, Desk** is the person handing the decision over; the boss never takes it.
+  - With a suggestion, it is the person's answer with it, its result "You left it to Desk: it went with “…”".
+  - With none, on a boss that runs as one conversation, the item closes as the person's ("You left it to Desk: Desk decides it.") and the boss's conversation is told to decide it, carry it out and tell them (for a session's question, with `crew.send reply_to`). A classic boss can't be told, so there it is refused in words.
+- **Undo** reopens a dismissed, done, answered or delegated item, first telling a conversing boss not to act on the earlier answer. A session's question whose answer the session already has can't be taken back here: the person is told to say so in its chat.
 
 ### 2.5 The item's channel and the boss
 
-- The thread's first turn is briefed with its parent row. That row's text is short, so `needs_you` also records a `handed` notice once, in the thread conversation, as soon as it exists. It holds the full item: title, What it is, Why it needs you, the options with what each does, and where the answer goes. `channels::thread` gains an `opening: Option<String>` that `begun` adds to the brief.
-- When the person types their answer in the channel instead of using the form, the boss passes it on (`crew.send reply_to` for a session's question, which closes the item through the line). For anything else it settles the item with the new boss tool action `crew.work {needs: "<item>", answered: "<what they said>"}`. That action goes through `item_settle` with `ClosedBy::Person`, outcome `answered`, because the words are the person's. The boss can't close an item the person didn't answer: the action requires a person notice in this conversation after the item opened (`newer_word` already reads these).
+- The channel is the DM thread on the anchor row. `boss/channels.rs::thread` briefs a new thread with the row it is on, word for word (the card says the question, why and the options), and that when the person answers there the boss carries it out and settles it with the existing `crew.ask_person action:"settle"`.
+- When the person types their answer in the channel instead of using the form, the boss passes it on and settles the item. The line close and the minute's look settle the popup.
 
 ### 2.6 Act fully
 
 Nothing in this design gives the boss a new way to decide:
 - Items are made only by the paths that already give the person what the boss couldn't decide.
-- The boss's settle action requires the person's own words.
-- Delegation is a button only the person presses.
+- At Act fully no suggestion is offered from the boss's recommendation, so "You decide, Desk" only appears where the boss marked an option.
+- Delegation is a button only the person presses, recorded as the person's (`ClosedBy::Person`).
 
-A test pins it: at Act fully, an item with `cant_decide` closes only through a person action.
 
 ## 3. Desk (PR 1)
 
@@ -307,23 +215,23 @@ All colours come from tokens (`--surface`, `--raised`, `--card-fill`, `--border`
 
 ### 3.1 Data (`src/needs/`)
 
-- **`api.ts`**: `NEEDS_FEATURE = "desk.needs_you"`, the `Need` and `Choice` types, and `needsOf(hub)`, which returns `{ list, answer, snooze, dismiss, delegate, undo }` over `hubCall`.
+- **`api.ts`**: `NEEDS_FEATURE = "desk.needs_you"`, the `Need` and `Choice` types, and `needsOf(hub)`, which returns `{ list, act }` over `hubCall`.
 - **`store.ts`**: `useNeedsYou` (zustand), holding `items: Record<hubId, Need[]>`.
   - `needsMoved(hub)` re-reads one hub.
   - `allNeeds()` merges the hubs, tagged with `hubId`, and keeps the hub's own order within each group.
-  - `act(hubId, id, action)` applies the returned `Need` in place, or on a 409 re-reads the hub.
+  - `actOnNeed(hubId, id, act)` applies the returned `Need` in place, or on a 404 or 409 re-reads the hub.
   - It reads on the `hello` of a hub that has the feature, on every `notices_changed` frame (the hub raises it on every item change, §2), on window focus, and once a minute.
 
 ### 3.2 Sidebar
 
 - **`NeedsSection`** goes in `side-scroll`, before Grids. It uses `SideSection id="needs"` (`SectionId` gains `"needs"`), labelled "Needs you", with a `Badge tone="needs"` count of open items.
-  - The count shows even while the section is open, because it is in the `label`.
+  - The count shows on the header while the section is closed; open, the rows say it.
   - The section is hidden when no hub has the feature, or when no items exist.
 - Its groups:
   - **Blocking work** and **Follow-ups** each show a `.sec-label` and their rows.
   - A row shows the title and a meta line: source · "a session waits" or "Follow-up" · how long it has waited (`durationOf`).
   - **Snoozed** is a fold at the bottom, with "until 08:30" style meta.
-- Picking a row opens the item: `useDesk.setView("needs")` with `useUi.needsOpen = {hubId, id}`. The view `"needs"` is added to `View`, to the `restore/ui.ts` whitelist and to the `App.tsx` switch.
+- Picking a row opens the item: `useDesk.setView("needs")` with the store's `picked = {hubId, id}`. The view `"needs"` is added to `View`, to the `restore/ui.ts` whitelist and to the `App.tsx` switch.
 
 ### 3.3 The item view (`NeedsView.tsx`)
 
@@ -350,9 +258,9 @@ All colours come from tokens (`--surface`, `--raised`, `--card-fill`, `--border`
 - `Ringing` notices already carry `RingingNotice`. That gains `needs?: string`, read from `mark.notification.needs`.
 - `NotificationCard` with `needs`:
   - the head reads "<boss> · Needs you", with the kind pill;
-  - the buttons are **Answer** (`btn-blocked` when important, else `btn-signal`) and **Snooze 1h**.
+  - the buttons are **Answer** (`btn-blocked` when important, else `btn-signal`), **Snooze 1 hr** and **Dismiss** (the popup only; the item stays in the list).
   - Answer opens the item view.
-- `AlarmAction.act` gains `"snooze_item"`. `asked()` handles it by calling `needsOf(hub).snooze(id, "hour")`, then `answer(id, "dismissed")`.
+- `AlarmAction.act` gains `"snooze_item"`. `asked()` handles it by dismissing the popup and snoozing the item for an hour.
 - Open goes through `openNotice`, which with `needs` opens the item view instead of the agent DM.
 - History: a row of kind `needs_you` shows a **Needs you** chip, and Open goes to the item.
 

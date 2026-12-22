@@ -11,6 +11,7 @@ use tokio_postgres::Row;
 use uuid::Uuid;
 
 use crate::goal::{GoalAsk, Proposal};
+use crate::needs_you::NeedsKind;
 use crate::open_item::{AskLayout, ClosedBy, NewItem, OpenItem, OpenKind, OpenState};
 use crate::store::DeskStore;
 
@@ -18,7 +19,7 @@ const COLUMNS: &str = "id, boss, owner, kind, session, line_message, text, holdi
      recommendation, options, generalizes, done_when, dedupe_key, opened_at, last_said_at, \
      said_count, changed_at, state, closed_at, closed_by, closed_why, raised_at, sessions, \
      prefer_scope, question, points, recommended, not_blocking, cant_decide, due_at, chased_at, \
-     delivered_at";
+     delivered_at, needs, source, option_notes, snoozed_until, anchor";
 
 fn item(r: &Row) -> Result<OpenItem> {
     Ok(OpenItem {
@@ -59,6 +60,14 @@ fn item(r: &Row) -> Result<OpenItem> {
         due_at: r.try_get(29)?,
         chased_at: r.try_get(30)?,
         delivered_at: r.try_get(31)?,
+        needs: r
+            .try_get::<_, Option<&str>>(32)?
+            .map(NeedsKind::parse)
+            .transpose()?,
+        source: r.try_get(33)?,
+        option_notes: serde_json::from_value(r.try_get(34)?).unwrap_or_default(),
+        snoozed_until: r.try_get(35)?,
+        anchor: r.try_get(36)?,
     })
 }
 
@@ -214,6 +223,8 @@ impl DeskStore {
         let now = crate::crew::now();
         let options = serde_json::to_value(&new.options)?;
         let points = serde_json::to_value(&new.layout.points)?;
+        let needs = NeedsKind::of(new).map(NeedsKind::as_str);
+        let notes = serde_json::to_value(&new.option_notes)?;
         let select = format!(
             "SELECT {COLUMNS} FROM boss_open_items \
              WHERE boss = $1 AND dedupe_key = $2 AND state <> 'closed' FOR UPDATE"
@@ -234,9 +245,9 @@ impl DeskStore {
                          text, holding_up, recommendation, options, generalizes, done_when, \
                          dedupe_key, opened_at, last_said_at, said_count, changed_at, state, \
                          sessions, question, points, recommended, not_blocking, cant_decide, \
-                         due_at) \
+                         due_at, needs, source, option_notes) \
                          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-                         $16, $14, 'open', $17, $18, $19, $20, $21, $22, $23) \
+                         $16, $14, 'open', $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) \
                          ON CONFLICT (boss, dedupe_key) WHERE state <> 'closed' DO NOTHING \
                          RETURNING {COLUMNS}"
                     ),
@@ -264,6 +275,9 @@ impl DeskStore {
                         &new.layout.not_blocking,
                         &new.cant_decide,
                         &new.due_at,
+                        &needs,
+                        &new.source,
+                        &notes,
                     ],
                 )
                 .await?;
@@ -320,7 +334,10 @@ impl DeskStore {
             || (new.layout.not_blocking.is_some()
                 && new.layout.not_blocking != was.layout.not_blocking)
             || (new.cant_decide.is_some() && new.cant_decide != was.cant_decide)
-            || (new.due_at.is_some() && new.due_at != was.due_at);
+            || (new.due_at.is_some() && new.due_at != was.due_at)
+            || (needs.is_some() && needs != was.needs.map(NeedsKind::as_str))
+            || (new.source.is_some() && new.source != was.source)
+            || (!new.option_notes.is_empty() && new.option_notes != was.option_notes);
         let first_said = new.said && !was.said();
         let r = tx
             .query_one(
@@ -345,7 +362,10 @@ impl DeskStore {
                      cant_decide = COALESCE($18, cant_decide), \
                      done_when = COALESCE(done_when, $19), \
                      due_at = COALESCE($20, due_at), \
-                     chased_at = CASE WHEN $20::timestamptz IS NULL THEN chased_at END \
+                     chased_at = CASE WHEN $20::timestamptz IS NULL THEN chased_at END, \
+                     needs = COALESCE($21, needs), \
+                     source = COALESCE($22, source), \
+                     option_notes = CASE WHEN $23 = '{{}}'::jsonb THEN option_notes ELSE $23 END \
                      WHERE id = $1 RETURNING {COLUMNS}"
                 ),
                 &[
@@ -369,6 +389,9 @@ impl DeskStore {
                     &new.cant_decide,
                     &new.done_when,
                     &new.due_at,
+                    &needs,
+                    &new.source,
+                    &notes,
                 ],
             )
             .await?;
@@ -818,7 +841,7 @@ impl DeskStore {
         let n = client
             .execute(
                 "UPDATE boss_open_items SET state = 'open', closed_at = NULL, closed_by = NULL, \
-                 closed_why = NULL, delivered_at = NULL, changed_at = now() \
+                 closed_why = NULL, delivered_at = NULL, snoozed_until = NULL, changed_at = now() \
                  WHERE id = $1 AND state = 'closed' \
                  AND NOT EXISTS (SELECT 1 FROM boss_open_items o WHERE o.boss = boss_open_items.boss \
                  AND o.dedupe_key = boss_open_items.dedupe_key AND o.state <> 'closed')",
@@ -826,6 +849,65 @@ impl DeskStore {
             )
             .await?;
         Ok(n == 1)
+    }
+
+    /// The items of the person's Needs you list: those not closed, and
+    /// those closed since `since`, oldest first.
+    pub async fn needs_listed(&self, since: DateTime<Utc>) -> Result<Vec<OpenItem>> {
+        let client = self.pool().get().await?;
+        client
+            .query(
+                &format!(
+                    "SELECT {COLUMNS} FROM boss_open_items WHERE needs IS NOT NULL \
+                     AND (state <> 'closed' OR closed_at >= $1) ORDER BY opened_at"
+                ),
+                &[&since],
+            )
+            .await?
+            .iter()
+            .map(item)
+            .collect()
+    }
+
+    /// Snoozes item `id` until `until`, or wakes it with `None`: the item
+    /// as it is now, or `None` when it is closed or gone.
+    pub async fn item_snooze(
+        &self,
+        id: Uuid,
+        until: Option<DateTime<Utc>>,
+    ) -> Result<Option<OpenItem>> {
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                &format!(
+                    "UPDATE boss_open_items SET snoozed_until = $2, changed_at = now() \
+                     WHERE id = $1 AND state <> 'closed' RETURNING {COLUMNS}"
+                ),
+                &[&id, &until],
+            )
+            .await?
+            .as_ref()
+            .map(item)
+            .transpose()
+    }
+
+    /// Item `id`'s card was posted as the row `message` of its boss's DM:
+    /// kept as its channel's anchor when it is its first. The item, when
+    /// this made `message` its anchor.
+    pub async fn item_anchor(&self, id: Uuid, message: &str) -> Result<Option<OpenItem>> {
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                &format!(
+                    "UPDATE boss_open_items SET anchor = $2 WHERE id = $1 AND anchor IS NULL \
+                     RETURNING {COLUMNS}"
+                ),
+                &[&id, &message],
+            )
+            .await?
+            .as_ref()
+            .map(item)
+            .transpose()
     }
 
     /// Item `id` was put in a message at `at`: counted, and parked when
@@ -879,5 +961,126 @@ impl DeskStore {
             out.insert(r.try_get(0)?, r.try_get(1)?);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use chrono::Duration;
+    use workforce_postgres::test_support::with_test_pool;
+
+    use super::*;
+    use crate::store::build_pool;
+
+    fn asked(key: &str) -> NewItem {
+        NewItem {
+            dedupe_key: key.into(),
+            ..NewItem::ask("desk", OpenKind::Ask, None, "Which fix should it build?")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_needs_you_item_keeps_its_kind_source_and_notes_through_a_second_opening() {
+        with_test_pool(build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let mut new = asked("line:1");
+            new.source = Some("the test-queue session".into());
+            new.option_notes = BTreeMap::from([("Warm runner".into(), "Costs more.".into())]);
+            let Opened::New(i) = store.item_open(&new).await.unwrap() else {
+                panic!("a new item");
+            };
+            assert_eq!(i.needs, Some(NeedsKind::Decision));
+            assert_eq!(i.source.as_deref(), Some("the test-queue session"));
+            assert_eq!(i.option_notes["Warm runner"], "Costs more.");
+            let again = store.item_open(&asked("line:1")).await.unwrap();
+            let Opened::Again(again) = again else {
+                panic!("the same item");
+            };
+            assert_eq!(
+                (again.id, again.needs, again.source.as_deref()),
+                (
+                    i.id,
+                    Some(NeedsKind::Decision),
+                    Some("the test-queue session")
+                )
+            );
+            assert_eq!(again.option_notes, i.option_notes);
+            let mark = store
+                .item_open(&NewItem::raised("desk", "waiting:x", None, "a mark"))
+                .await
+                .unwrap();
+            assert_eq!(mark.item().needs, None, "the watcher's mark isn't listed");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn snoozing_settling_and_reopening_keep_the_list_true() {
+        with_test_pool(build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let i = store
+                .item_open(&asked("ask:a"))
+                .await
+                .unwrap()
+                .item()
+                .clone();
+            let old = store
+                .item_open(&asked("ask:b"))
+                .await
+                .unwrap()
+                .item()
+                .clone();
+            store
+                .item_open(&NewItem::promise(
+                    "desk",
+                    Uuid::new_v4(),
+                    "Merge it",
+                    "merged",
+                ))
+                .await
+                .unwrap();
+            let later = Utc::now() + Duration::hours(1);
+            let snoozed = store.item_snooze(i.id, Some(later)).await.unwrap().unwrap();
+            assert_eq!(
+                snoozed.snoozed_until.map(|t| t.timestamp()),
+                Some(later.timestamp())
+            );
+            let listed = store
+                .needs_listed(Utc::now() - Duration::hours(24))
+                .await
+                .unwrap();
+            assert_eq!(listed.len(), 2, "the boss's own promise isn't listed");
+            store
+                .item_close(old.id, ClosedBy::Person, crate::open_item::DROPPED_WHY)
+                .await
+                .unwrap();
+            let since_now = store
+                .needs_listed(Utc::now() + Duration::seconds(1))
+                .await
+                .unwrap();
+            assert_eq!(
+                since_now.iter().map(|i| i.id).collect::<Vec<_>>(),
+                vec![i.id],
+                "settled before `since` drops out"
+            );
+            assert!(store.item_snooze(old.id, None).await.unwrap().is_none());
+            store
+                .item_close(i.id, ClosedBy::Person, "You answered: Warm runner")
+                .await
+                .unwrap();
+            let anchored = store.item_anchor(i.id, "row-1").await.unwrap().unwrap();
+            assert_eq!(anchored.anchor.as_deref(), Some("row-1"));
+            assert!(
+                store.item_anchor(i.id, "row-2").await.unwrap().is_none(),
+                "the first card's row stays its anchor"
+            );
+            assert!(store.item_reopen(i.id).await.unwrap());
+            let back = store.open_item(i.id).await.unwrap().unwrap();
+            assert_eq!((back.state, back.snoozed_until), (OpenState::Open, None));
+            assert_eq!(back.anchor.as_deref(), Some("row-1"));
+        })
+        .await;
     }
 }

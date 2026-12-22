@@ -833,6 +833,9 @@ pub struct DeskNotification {
     pub open: Option<NoticeOpen>,
     #[serde(default)]
     pub importance: Importance,
+    /// The item of the person's Needs you list it pops up: Answer opens it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<Uuid>,
 }
 
 /// Where a notification's Open goes.
@@ -1523,6 +1526,7 @@ mod tests {
                     "https://github.com/acme/web/pull/412".into(),
                 )),
                 importance: Importance::Important,
+                needs: None,
             }),
             ..DeskMark::default()
         };
