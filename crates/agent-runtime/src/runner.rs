@@ -25,6 +25,9 @@ use crate::llm::streaming::StreamEvent;
 use crate::llm::types::{
     ContentBlock, LlmMessage, LlmResponse, LlmToolDef, Loaded, Role, StopReason, TokenUsage,
 };
+pub use crate::run_source::{
+    current_run_source, with_run_source, RunKind, RunSource, CURRENT_RUN_SOURCE,
+};
 use crate::tools::access::{self, ToolAccess, ToolAccessSnapshot};
 use crate::tools::approval::{Decision, GatedCall, OpenPrompt, Refusal, TurnApprovals};
 pub use crate::tools::dispatch::{apply_capability_gate, apply_cascade_gate, ToolGates};
@@ -67,10 +70,11 @@ const CLOSEST_TOOL_PREFIX: usize = 4;
 // Propagated through JoinSet::spawn so that tools can resolve the current
 // session without changing the `Tool::execute` trait signature.
 tokio::task_local! {
-    /// Set only on an approval-resume turn: the exact tool+args a human just
-    /// approved. The hub's resume launcher scopes this around `process_message`
-    /// so the runner pre-executes it before the first LLM round.
-    pub static CURRENT_PREEXECUTE: PreExecutedTool;
+    /// Set only on an approval-resume turn: the exact calls a human just
+    /// approved, in the order they were asked. The hub's resume launcher
+    /// scopes this around `process_message` so the runner pre-executes each
+    /// once before the first LLM round.
+    pub static CURRENT_PREEXECUTE: Vec<PreExecutedTool>;
     /// Current session key (e.g. "slack:workspace:C123:thread_ts").
     pub static CURRENT_SESSION_KEY: String;
     /// Current session ID (UUID).
@@ -965,6 +969,10 @@ pub struct SessionContext {
     pub personal: Option<Arc<crate::personal::RunPersonal>>,
     /// [`ON_ITS_OWN`], carried so what a turn starts is gated as the turn is.
     pub on_its_own: OnItsOwn,
+    /// [`CURRENT_RUN_SOURCE`], carried so an approval routed from the
+    /// spawned tool task (or the gated MCP a CLI engine calls) says the
+    /// unattended work it came from.
+    pub run_source: Option<RunSource>,
 }
 
 /// [`CURRENT_CHAT_ORIGIN`], false where unset.
@@ -1025,6 +1033,7 @@ impl SessionContext {
             content_guard: caller_content_guard(),
             personal: crate::personal::current(),
             on_its_own: on_its_own(),
+            run_source: current_run_source(),
         }
     }
 
@@ -1134,6 +1143,7 @@ impl SessionContext {
             }
         };
         let inner = with_on_its_own(self.on_its_own, with_content_guard(content_guard, inner));
+        let inner = with_run_source(self.run_source, inner);
         CURRENT_CHAT_ORIGIN.scope(self.chat, inner).await
     }
 }
@@ -1357,9 +1367,10 @@ pub struct RunnerConfig {
     /// and persists a durable pending row. `None` ⇒ every approval is the
     /// existing in-channel self-serve prompt.
     pub approval_router: Option<Arc<dyn ApprovalRouter>>,
-    /// Set only on an approval-resume turn: the exact tool+args a human just
-    /// approved, executed deterministically before the first LLM round.
-    pub preexecute: Option<PreExecutedTool>,
+    /// Set only on an approval-resume turn: the exact calls a human just
+    /// approved, executed deterministically, in order, before the first LLM
+    /// round.
+    pub preexecute: Vec<PreExecutedTool>,
     /// Where the turn records each tool call as it returns, and where a tool
     /// records work it leaves running; `None` keeps no journal.
     pub journal: Option<Arc<dyn crate::turn_journal::TurnJournal>>,
@@ -1424,7 +1435,7 @@ impl Default for RunnerConfig {
             programs: None,
             capability_gate: None,
             approval_router: None,
-            preexecute: None,
+            preexecute: Vec::new(),
             journal: None,
             collect: Vec::new(),
             seeds: None,
@@ -1838,6 +1849,9 @@ pub struct PendingApprovalCore {
     /// ([`ContentScope`](crate::security::monitor::ContentScope)): the turn
     /// resumed on the decision runs under it.
     pub content_scope: Option<serde_json::Value>,
+    /// The unattended work the asking turn was part of
+    /// ([`CURRENT_RUN_SOURCE`]).
+    pub source: Option<RunSource>,
 }
 
 /// One tool the resume turn executes deterministically before the first LLM
@@ -2338,6 +2352,7 @@ pub fn route_approval(
                 content_scope: guard
                     .and_then(|guard| guard.armed_scope())
                     .and_then(|scope| serde_json::to_value(scope).ok()),
+                source: current_run_source(),
             };
             match router.defer(&core) {
                 Ok(()) => RouteResolution::Routed {
@@ -9213,6 +9228,8 @@ mod tests {
             personal: Some(Arc::default()),
             // What the turn starts is gated as the turn is.
             on_its_own: Some(Arc::new(KeptInMemory::default())),
+            // What it asks says the unattended work it is part of.
+            run_source: Some(RunSource::new(RunKind::Job, "j1", "Daily books")),
         };
         let captured = Arc::new(std::sync::Mutex::new(SessionContext::default()));
         let c = Arc::clone(&captured);
@@ -9256,6 +9273,7 @@ mod tests {
         assert_eq!(after.billing_identity, original.billing_identity);
         assert_eq!(after.desk, original.desk);
         assert_eq!(after.work, original.work);
+        assert_eq!(after.run_source, original.run_source);
         assert!(after
             .content_guard
             .as_ref()
@@ -9597,7 +9615,7 @@ mod tests {
             programs: None,
             capability_gate: None,
             approval_router: None,
-            preexecute: None,
+            preexecute: Vec::new(),
             journal: None,
             collect: Vec::new(),
             seeds: None,
@@ -9647,7 +9665,7 @@ mod tests {
             programs: None,
             capability_gate: None,
             approval_router: None,
-            preexecute: None,
+            preexecute: Vec::new(),
             journal: None,
             collect: Vec::new(),
             seeds: None,
@@ -16247,7 +16265,7 @@ issue?"#;
             programs: None,
             capability_gate: None,
             approval_router: None,
-            preexecute: None,
+            preexecute: Vec::new(),
             journal: None,
             collect: Vec::new(),
             seeds: None,

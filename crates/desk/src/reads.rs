@@ -684,6 +684,7 @@ mod tests {
             source: None,
             delivery: None,
             request_id: None,
+            batch: None,
             in_reply_to: None,
             steps: Vec::new(),
             copy_of: None,

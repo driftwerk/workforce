@@ -16,6 +16,20 @@ use crate::adapters::utils::{coerce_to_u64, decode_upload_content};
 
 use super::surface::{SlackChannelSummary, SlackSurface, SlackUserSummary};
 
+use workforce_agent::tools::view::{ApprovalView, FieldKind, FieldSpec, Undo, ViewSpec};
+
+const SEND_VIEW: ViewSpec = ViewSpec {
+    one: "send a message",
+    many: "send {n} messages",
+    service: "Slack",
+    connection: &[],
+    fields: &[
+        FieldSpec::new("To", FieldKind::Mono, &["/channel"]),
+        FieldSpec::new("Message", FieldKind::Text, &["/text"]),
+    ],
+    undo: Undo::Irreversible,
+};
+
 /// Tool that lets agents send messages to Slack channels.
 pub struct SlackSendTool {
     surface: Arc<dyn ChannelSurface>,
@@ -31,6 +45,10 @@ impl SlackSendTool {
 impl Tool for SlackSendTool {
     fn name(&self) -> &str {
         "slack.send"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(SEND_VIEW.render(input))
     }
 
     fn description(&self) -> &str {
@@ -3473,5 +3491,14 @@ mod tests {
     #[test]
     fn new_slack_tool_names_match_registration_count() {
         assert_eq!(super::super::NEW_SLACK_TOOL_NAMES.len(), 22);
+    }
+
+    #[test]
+    fn a_slack_send_is_shown_by_where_it_goes_and_what_it_says() {
+        let view =
+            SEND_VIEW.render(&serde_json::json!({ "channel": "#ops", "text": "Deploy done" }));
+        assert_eq!(view.action.sentence(2), "send 2 messages in Slack");
+        assert_eq!(view.summary(), "To: #ops · Message: Deploy done");
+        assert_eq!(view.undo, workforce_agent::tools::view::Undo::Irreversible);
     }
 }

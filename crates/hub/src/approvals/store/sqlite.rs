@@ -12,7 +12,8 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use tracing::info;
 
 use super::{
-    kept_as, ApprovalOutcome, Kept, PendingApproval, PendingApprovalStore, Target, PRUNABLE,
+    kept_as, ApprovalCard, ApprovalOutcome, Kept, PendingApproval, PendingApprovalStore, Target,
+    PRUNABLE,
 };
 use workforce_agent::runner::PendingApprovalCore;
 use workforce_common::telemetry::{prune_in_batches, PRUNE_BATCH};
@@ -87,6 +88,13 @@ impl SqlitePendingApprovalStore {
                 ON pending_approval_targets(request_id, slack_user_id);
             CREATE INDEX IF NOT EXISTS idx_pending_approval_targets_approver
                 ON pending_approval_targets(approver_id);
+            CREATE TABLE IF NOT EXISTS approval_cards (
+                batch   TEXT PRIMARY KEY,
+                card    TEXT NOT NULL,
+                since   TEXT NOT NULL,
+                posted  INTEGER NOT NULL DEFAULT 0,
+                tried   TEXT NOT NULL
+            );
             ",
         )
         .wrap_err("Failed to initialise pending-approval schema")?;
@@ -104,6 +112,18 @@ impl SqlitePendingApprovalStore {
                 "content_scope",
                 "ALTER TABLE pending_approvals ADD COLUMN content_scope TEXT;",
             ),
+            (
+                "source",
+                "ALTER TABLE pending_approvals ADD COLUMN source TEXT;",
+            ),
+            (
+                "batch",
+                "ALTER TABLE pending_approvals ADD COLUMN batch TEXT;",
+            ),
+            (
+                "card",
+                "ALTER TABLE pending_approvals ADD COLUMN card TEXT;",
+            ),
         ] {
             let has = conn
                 .prepare("SELECT 1 FROM pragma_table_info('pending_approvals') WHERE name = ?1")?
@@ -119,6 +139,11 @@ impl SqlitePendingApprovalStore {
                 }
             }
         }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_pending_approvals_batch
+                 ON pending_approvals(batch, status);",
+        )
+        .wrap_err("Failed to index pending_approvals.batch")?;
         Ok(())
     }
 
@@ -142,6 +167,9 @@ fn parse_approval(row: &Row<'_>) -> rusqlite::Result<PendingApproval> {
     let expires_at: String = row.get("expires_at")?;
     let chat: i64 = row.get("chat")?;
     let content_scope: Option<String> = row.get("content_scope")?;
+    let source: Option<String> = row.get("source")?;
+    let card: Option<String> = row.get("card")?;
+    let resolved_at: Option<String> = row.get("resolved_at")?;
     Ok(PendingApproval {
         request_id: row.get("request_id")?,
         agent_id: row.get("agent_id")?,
@@ -163,6 +191,10 @@ fn parse_approval(row: &Row<'_>) -> rusqlite::Result<PendingApproval> {
         chat: chat != 0,
         origin: row.get("origin")?,
         content_scope: content_scope.and_then(|kept| serde_json::from_str(&kept).ok()),
+        source: source.and_then(|kept| serde_json::from_str(&kept).ok()),
+        batch: row.get("batch")?,
+        card: card.and_then(|kept| serde_json::from_str(&kept).ok()),
+        resolved_at: resolved_at.as_deref().map(parse_ts),
     })
 }
 
@@ -178,7 +210,8 @@ fn parse_target(row: &Row<'_>) -> rusqlite::Result<Target> {
 
 const SELECT_COLS: &str = "request_id, agent_id, session_key, workspace_id, channel_id, thread_ts,
      requester_id, tool_name, tool_input, reason, allow_self_approval, status,
-     resolved_by, channel_notice, channel_notice_ts, created_at, expires_at, chat, origin, content_scope";
+     resolved_by, channel_notice, channel_notice_ts, created_at, expires_at, chat, origin, content_scope,
+     source, batch, card, resolved_at";
 
 impl PendingApprovalStore for SqlitePendingApprovalStore {
     fn insert_core(
@@ -194,8 +227,8 @@ impl PendingApprovalStore for SqlitePendingApprovalStore {
             "INSERT INTO pending_approvals (
                 request_id, agent_id, session_key, workspace_id, channel_id, thread_ts,
                 requester_id, tool_name, tool_input, reason, allow_self_approval, status,
-                created_at, expires_at, chat, origin, content_scope
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', ?12, ?13, ?14, ?15, ?16)
+                created_at, expires_at, chat, origin, content_scope, source
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT (request_id) DO NOTHING",
             params![
                 core.request_id,
@@ -214,6 +247,7 @@ impl PendingApprovalStore for SqlitePendingApprovalStore {
                 core.chat as i64,
                 core.origin,
                 core.content_scope.as_ref().map(|kept| kept.to_string()),
+                core.source.as_ref().map(serde_json::to_string).transpose()?,
             ],
         )
         .wrap_err("insert_core failed")?;
@@ -225,7 +259,8 @@ impl PendingApprovalStore for SqlitePendingApprovalStore {
         conn.execute(
             "INSERT INTO pending_approval_targets (request_id, approver_id, slack_user_id)
              VALUES (?1, ?2, ?3)
-             ON CONFLICT (request_id, approver_id) DO UPDATE SET slack_user_id = excluded.slack_user_id",
+             ON CONFLICT (request_id, approver_id) DO UPDATE SET slack_user_id =
+                 CASE excluded.slack_user_id WHEN '' THEN slack_user_id ELSE excluded.slack_user_id END",
             params![request_id, approver_id, slack_user_id],
         )
         .wrap_err("add_target failed")?;
@@ -441,11 +476,13 @@ impl PendingApprovalStore for SqlitePendingApprovalStore {
                  SELECT request_id FROM pending_approvals WHERE {PRUNABLE}?1 LIMIT ?2)"
         );
         let before = before.to_rfc3339();
-        prune_in_batches(|| {
+        let pruned = prune_in_batches(|| {
             Ok(self
                 .lock()?
                 .execute(&delete, params![before, PRUNE_BATCH as i64])?)
-        })
+        })?;
+        self.lock()?.execute(super::UNHELD_CARDS, [])?;
+        Ok(pruned)
     }
 
     fn identity_holders(&self) -> Result<std::collections::BTreeMap<String, usize>> {
@@ -458,6 +495,126 @@ impl PendingApprovalStore for SqlitePendingApprovalStore {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(super::sum_holders(rows))
     }
+
+    fn set_batch(&self, request_id: &str, batch: &str) -> Result<()> {
+        self.lock()?
+            .execute(
+                "UPDATE pending_approvals SET batch = ?2 WHERE request_id = ?1 AND card IS NULL",
+                params![request_id, batch],
+            )
+            .wrap_err("set_batch failed")?;
+        Ok(())
+    }
+
+    fn claim_card(
+        &self,
+        request_id: &str,
+        batch: &str,
+        proposed: &ApprovalCard,
+    ) -> Result<ApprovalCard> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let held: Option<String> = tx
+            .query_row(
+                "SELECT card FROM approval_cards WHERE batch = ?1
+                   AND EXISTS (SELECT 1 FROM pending_approvals
+                               WHERE batch = ?1 AND status = 'pending' AND card IS NOT NULL)",
+                params![batch],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let standing = match held.and_then(|card| serde_json::from_str(&card).ok()) {
+            Some(standing) => standing,
+            None => {
+                tx.execute(
+                    "INSERT INTO approval_cards (batch, card, since, posted, tried)
+                     VALUES (?1, ?2, ?3, 0, ?4)
+                     ON CONFLICT (batch) DO UPDATE SET card = excluded.card,
+                         since = excluded.since, posted = 0, tried = excluded.tried",
+                    params![
+                        batch,
+                        serde_json::to_string(proposed)?,
+                        proposed.since.to_rfc3339(),
+                        Utc::now().to_rfc3339()
+                    ],
+                )?;
+                proposed.clone()
+            }
+        };
+        tx.execute(
+            "UPDATE pending_approvals SET batch = ?2, card = ?3 WHERE request_id = ?1",
+            params![request_id, batch, serde_json::to_string(&standing)?],
+        )?;
+        tx.commit().wrap_err("claim_card failed")?;
+        Ok(standing)
+    }
+
+    fn card_posted(&self, batch: &str, since: DateTime<Utc>) -> Result<()> {
+        self.lock()?
+            .execute(
+                "UPDATE approval_cards SET posted = 1 WHERE batch = ?1 AND since = ?2",
+                params![batch, since.to_rfc3339()],
+            )
+            .wrap_err("card_posted failed")?;
+        Ok(())
+    }
+
+    fn unposted_cards(
+        &self,
+        stale: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(String, ApprovalCard)>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let due = tx
+            .prepare(
+                "SELECT c.batch, c.card FROM approval_cards c
+                 WHERE c.posted = 0 AND c.tried < ?1
+                   AND EXISTS (SELECT 1 FROM pending_approvals p
+                               WHERE p.batch = c.batch AND p.status = 'pending'
+                                 AND p.card IS NOT NULL)",
+            )?
+            .query_map(params![stale.to_rfc3339()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (batch, _) in &due {
+            tx.execute(
+                "UPDATE approval_cards SET tried = ?2 WHERE batch = ?1",
+                params![batch, now.to_rfc3339()],
+            )?;
+        }
+        tx.commit().wrap_err("unposted_cards failed")?;
+        Ok(due
+            .into_iter()
+            .filter_map(|(batch, card)| serde_json::from_str(&card).ok().map(|card| (batch, card)))
+            .collect())
+    }
+
+    fn batch(
+        &self,
+        batch: &str,
+        approver: &str,
+        since: DateTime<Utc>,
+        card: &str,
+    ) -> Result<Vec<PendingApproval>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SELECT_COLS} FROM pending_approvals
+             WHERE batch = ?1
+               AND request_id IN (SELECT request_id FROM pending_approval_targets
+                                  WHERE approver_id = ?2)
+             ORDER BY created_at"
+        ))?;
+        let rows = stmt
+            .query_map(params![batch, approver], parse_approval)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .wrap_err("batch failed")?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| row.on_card(since, card))
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -467,6 +624,13 @@ mod tests {
     #[test]
     fn what_waits_on_an_approver_is_their_pending_unexpired_requests() {
         crate::approvals::store::pending_for_contract(
+            &SqlitePendingApprovalStore::in_memory().unwrap(),
+        );
+    }
+
+    #[test]
+    fn a_batch_is_asked_on_one_card_at_a_time() {
+        crate::approvals::store::batches_contract(
             &SqlitePendingApprovalStore::in_memory().unwrap(),
         );
     }
@@ -499,6 +663,7 @@ mod tests {
             chat: false,
             origin: None,
             content_scope: None,
+            source: None,
         }
     }
 

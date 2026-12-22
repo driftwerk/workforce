@@ -40,6 +40,11 @@ pub struct LimitSignal {
 /// be put right without a new sign-in, and a refused call costs a second.
 pub const REFUSED_RECHECK: TimeDelta = TimeDelta::hours(1);
 
+/// How long a login whose sign-in couldn't be read is passed over before a
+/// call reads it again: a keychain swapped out under a running update, or
+/// one locked for a moment, reads again shortly.
+pub const UNREADABLE_RETRY: TimeDelta = TimeDelta::minutes(1);
+
 /// A slot refused for good: the value it held then and, for an account the
 /// provider turned away, why and when it is tried again.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +76,8 @@ pub struct CooldownStore {
     /// Each slot and value whose account refusal was news, until the value
     /// serves again: a re-check refused again is not news.
     told: RwLock<HashSet<(String, String)>>,
+    /// Each login whose sign-in couldn't be read, until it is read again.
+    unreadable: RwLock<HashMap<LoginKey, DateTime<Utc>>>,
 }
 
 impl CooldownStore {
@@ -153,6 +160,38 @@ impl CooldownStore {
                 fingerprint = %key.fingerprint,
                 "subscription login has room again: signed in again, or a call succeeded since its limit"
             );
+        }
+    }
+
+    /// `key`'s sign-in couldn't be read at `now`: passed over until
+    /// [`UNREADABLE_RETRY`] has gone by, when a call reads it again.
+    pub fn note_unreadable(&self, key: &LoginKey, now: DateTime<Utc>) -> DateTime<Utc> {
+        let until = now + UNREADABLE_RETRY;
+        self.unreadable.write().insert(key.clone(), until);
+        tracing::warn!(
+            kind = key.kind.label(),
+            fingerprint = %key.fingerprint,
+            %until,
+            "subscription login's sign-in couldn't be read; the next login serves meanwhile"
+        );
+        until
+    }
+
+    /// Until when `key` is passed over at `now` for a sign-in that couldn't
+    /// be read.
+    pub fn unreadable_until(&self, key: &LoginKey, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let until = self.unreadable.read().get(key).copied()?;
+        if until > now {
+            return Some(until);
+        }
+        self.unreadable.write().retain(|_, until| *until > now);
+        None
+    }
+
+    /// `key`'s sign-in was read: it is no longer passed over.
+    pub fn note_readable(&self, key: &LoginKey) {
+        if self.unreadable.read().contains_key(key) {
+            self.unreadable.write().remove(key);
         }
     }
 
@@ -294,6 +333,25 @@ mod tests {
 
     fn slot() -> VaultSlot {
         super::super::test_support::claude_login("sk-ant-oat01-fixture").slot
+    }
+
+    #[test]
+    fn an_unreadable_login_is_passed_over_for_a_while_or_until_it_is_read() {
+        let store = CooldownStore::default();
+        let k = key("unreadable");
+        let now = Utc::now();
+        let until = store.note_unreadable(&k, now);
+        assert_eq!(until, now + UNREADABLE_RETRY);
+        assert_eq!(store.unreadable_until(&k, now), Some(until));
+        assert_eq!(store.until(&k, now), None, "never cooled as at a limit");
+        assert_eq!(
+            store.unreadable_until(&k, until),
+            None,
+            "read again once due"
+        );
+        store.note_unreadable(&k, now);
+        store.note_readable(&k);
+        assert_eq!(store.unreadable_until(&k, now), None);
     }
 
     #[test]

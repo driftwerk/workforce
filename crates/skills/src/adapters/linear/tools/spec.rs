@@ -15,6 +15,7 @@ use futures::FutureExt;
 use serde_json::{json, Map, Value};
 
 use workforce_agent::security::external_content::wrap_external_content;
+use workforce_agent::tools::view::{Undo, ViewSpec};
 
 use super::super::client::LinearClient;
 use super::unescape_newlines;
@@ -78,6 +79,7 @@ pub(super) struct ToolSpec {
     pub schema: Value,
     pub access: Access,
     pub handler: Handler,
+    pub view: Option<ViewSpec>,
 }
 
 impl ToolSpec {
@@ -94,9 +96,29 @@ impl ToolSpec {
             schema,
             access,
             handler,
+            view: None,
+        }
+    }
+
+    /// It, shown on an approval card as `view` declares.
+    pub(super) fn viewed(self, view: ViewSpec) -> Self {
+        Self {
+            view: Some(view),
+            ..self
         }
     }
 }
+
+/// What every Linear approval card shares: the service and the workspace a
+/// call acts in.
+pub(super) const VIEW: ViewSpec = ViewSpec {
+    one: "",
+    many: "",
+    service: "Linear",
+    connection: &["/workspace"],
+    fields: &[],
+    undo: Undo::Undoable,
+};
 
 /// How a [`Field`]'s value is read from the agent and sent to Linear.
 #[derive(Debug, Clone, Copy)]

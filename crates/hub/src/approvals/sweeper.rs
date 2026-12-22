@@ -2,7 +2,8 @@
 //!
 //! Every `interval`, claims each lapsed-and-still-pending row as
 //! `expired` (first-wins, so it never races a live button click),
-//! rewrites its DMs + notice, and launches the expire resume directive.
+//! rewrites its DMs + notice, and launches the expire resume directive;
+//! and posts again each batch's Desk card left unposted.
 //! On boot it additionally rewrites any already-resolved rows whose DMs
 //! may still show buttons (restart reconciliation). Live pending rows
 //! need no action — the button handler is fully DB-backed.
@@ -32,6 +33,7 @@ pub fn spawn(
             tick.tick().await;
             sweep_once(&registry, &store).await;
             super::remind::remind_once(&registry, &store).await;
+            super::card::repost(&registry, &store, chrono::Utc::now()).await;
         }
     });
 }

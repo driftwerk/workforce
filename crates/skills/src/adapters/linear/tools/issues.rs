@@ -4,11 +4,12 @@
 use eyre::{eyre, Result, WrapErr};
 use futures::future::try_join_all;
 use serde_json::{json, Map, Value};
+use workforce_agent::tools::view::{FieldKind, FieldSpec, Undo, ViewSpec};
 
 use super::spec::{
     batch_update, by_id, changes, done, filter, handler, ids_prop, list, object, optional_str,
     prop, props, require_str, update, with, Access, Call, Field, Kind, Op, Ref, ToolSpec,
-    BATCH_ARGS,
+    BATCH_ARGS, VIEW,
 };
 
 macro_rules! issue_brief {
@@ -128,6 +129,24 @@ const RELATION_TYPES: &[&str] = &["blocks", "blocked_by", "related", "duplicate"
 const DELETE_REASON: &str =
     "Deleting a Linear ticket moves it and its sub-issues to the trash, so a person approves it first.";
 
+const DELETE_VIEW: ViewSpec = ViewSpec {
+    one: "delete an issue",
+    many: "delete {n} issues",
+    fields: &[FieldSpec::new("Issue", FieldKind::Mono, &["/identifier"])],
+    undo: Undo::Delete,
+    ..VIEW
+};
+
+const BULK_UPDATE_VIEW: ViewSpec = ViewSpec {
+    one: "update several issues at once",
+    many: "update several issues at once, {n} times",
+    fields: &[
+        FieldSpec::new("Issues", FieldKind::Mono, &["/identifiers"]),
+        FieldSpec::new("Priority", FieldKind::Tag, &["/priority"]),
+    ],
+    ..VIEW
+};
+
 pub(super) fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec::new(
@@ -167,7 +186,8 @@ pub(super) fn specs() -> Vec<ToolSpec> {
             Op::new("issueDelete", &[("id", "String!")], concat!("entity { ", issue_brief!(), " }")),
             Ref::Issue,
             "issue",
-        ),
+        )
+        .viewed(DELETE_VIEW),
         ToolSpec::new(
             "linear.issue_bulk_update",
             "Change up to 50 tickets at once, all or none: state, priority, assignee, project or milestone (add tickets to a project or take them out), cycle, estimate, due date or parent. For labels, use linear.issue_labels_bulk_update.",
@@ -186,7 +206,8 @@ pub(super) fn specs() -> Vec<ToolSpec> {
                 let input = changes(BULK_FIELDS, &call.input)?;
                 batch_update(&call, BATCH_UPDATE, json!(input)).await
             }),
-        ),
+        )
+        .viewed(BULK_UPDATE_VIEW),
         ToolSpec::new(
             "linear.issue_relation_delete",
             "Remove the relation between two tickets (made with linear.issue_link), whichever way round it was made; give type to remove only that kind.",

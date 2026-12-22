@@ -258,6 +258,7 @@ mod tests {
             chat: false,
             origin: None,
             content_scope: None,
+            source: None,
         }
     }
 

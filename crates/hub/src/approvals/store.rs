@@ -42,6 +42,7 @@ pub(crate) fn kept_scope_contract(store: &dyn PendingApprovalStore) {
             chat: false,
             origin: None,
             content_scope,
+            source: None,
         };
         store.insert_core(&core, None, None, expires).unwrap();
         store.get(&core.request_id).unwrap().unwrap().content_scope
@@ -68,7 +69,176 @@ pub(crate) fn asked_on_its_own() -> PendingApprovalCore {
         chat: false,
         origin: None,
         content_scope: None,
+        source: None,
     }
+}
+
+/// A pending request `request_id` of the agent `agent`, asked by `p1` to
+/// run `slack.send`, as a read of the store returns it.
+#[cfg(test)]
+pub(crate) fn pending_fixture(request_id: &str) -> PendingApproval {
+    let now = Utc::now();
+    PendingApproval {
+        request_id: request_id.into(),
+        agent_id: "agent".into(),
+        session_key: "scheduler:j1".into(),
+        workspace_id: None,
+        channel_id: None,
+        thread_ts: None,
+        requester_id: "p1".into(),
+        tool_name: "slack.send".into(),
+        tool_input: serde_json::json!({}),
+        reason: String::new(),
+        allow_self_approval: true,
+        status: "pending".into(),
+        resolved_by: None,
+        channel_notice: None,
+        channel_notice_ts: None,
+        created_at: now,
+        expires_at: now + chrono::Duration::hours(1),
+        chat: false,
+        origin: None,
+        content_scope: None,
+        source: None,
+        batch: None,
+        card: None,
+        resolved_at: None,
+    }
+}
+
+/// A card `opener` would open for `batch`, standing from when it was asked.
+#[cfg(test)]
+pub(crate) fn card_for(store: &dyn PendingApprovalStore, opener: &str) -> ApprovalCard {
+    let since = store.get(opener).unwrap().unwrap().created_at;
+    ApprovalCard {
+        agent: "agent".into(),
+        owner: "alice".into(),
+        channel: "desk:dm-1".into(),
+        place: workforce_common::channels::desk::DeskPlace::Dm { thread: None },
+        message_id: format!("card-{opener}"),
+        opener: opener.into(),
+        since,
+    }
+}
+
+/// A batch's requests are asked on one card, claimed first-wins: the first
+/// opens it, the rest join it, and once none on it is pending the next
+/// opens a new one. What a card lists is its batch's requests from when it
+/// stood, and what was delivered on it; where each came from is kept.
+#[cfg(test)]
+pub(crate) fn batches_contract(store: &dyn PendingApprovalStore) {
+    use workforce_agent::runner::{RunKind, RunSource};
+    let expires = Utc::now() + chrono::Duration::hours(1);
+    let job = RunSource::new(RunKind::Job, "j1", "Daily books");
+    let asked = || {
+        let core = PendingApprovalCore {
+            source: Some(job.clone()),
+            ..asked_on_its_own()
+        };
+        store.insert_core(&core, None, None, expires).unwrap();
+        store.add_target(&core.request_id, "alice", "").unwrap();
+        core.request_id
+    };
+    let (first, second, third) = (asked(), asked(), asked());
+    let opened = card_for(store, &first);
+    assert_eq!(store.claim_card(&first, "b1", &opened).unwrap(), opened);
+    assert_eq!(
+        store
+            .claim_card(&second, "b1", &card_for(store, &second))
+            .unwrap(),
+        opened,
+        "a later request joins the card that stands"
+    );
+    assert_eq!(
+        store.claim_card(&first, "b1", &opened).unwrap(),
+        opened,
+        "delivered again, it is on the same card"
+    );
+    let row = store.get(&second).unwrap().unwrap();
+    assert_eq!(row.batch.as_deref(), Some("b1"));
+    assert_eq!(row.card.as_ref(), Some(&opened));
+    assert_eq!(row.source.as_ref(), Some(&job));
+    let listed = |since, card: &str| {
+        store
+            .batch("b1", "alice", since, card)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.request_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        listed(opened.since, &opened.message_id),
+        [first.clone(), second.clone()]
+    );
+    assert!(store
+        .batch("b1", "bob", opened.since, &opened.message_id)
+        .unwrap()
+        .is_empty());
+    for id in [&first, &second] {
+        assert!(store.claim(id, ApprovalOutcome::Approved, "alice").unwrap());
+    }
+    let reopened = card_for(store, &third);
+    assert_eq!(
+        store.claim_card(&third, "b1", &reopened).unwrap(),
+        reopened,
+        "once none on it waits, the next request opens a new card"
+    );
+    let resolved = store.get(&first).unwrap().unwrap();
+    assert_eq!(resolved.status, "approved");
+    assert!(resolved.resolved_at.is_some());
+    assert_eq!(
+        listed(reopened.since, &reopened.message_id),
+        std::slice::from_ref(&third)
+    );
+    assert_eq!(
+        listed(opened.since, &opened.message_id),
+        [first.clone(), second.clone()],
+        "a folded card keeps listing its own, not the next card's"
+    );
+
+    let later = Utc::now() + chrono::Duration::hours(1);
+    assert_eq!(
+        store.unposted_cards(later, later).unwrap(),
+        [("b1".to_string(), reopened.clone())],
+        "a card claimed and never posted is taken to be posted again"
+    );
+    assert!(
+        store.unposted_cards(later, later).unwrap().is_empty(),
+        "once taken, no one else takes it"
+    );
+    store.card_posted("b1", reopened.since).unwrap();
+    let much_later = later + chrono::Duration::hours(1);
+    assert!(
+        store
+            .unposted_cards(much_later, much_later)
+            .unwrap()
+            .is_empty(),
+        "a posted card is never posted again"
+    );
+    store.set_batch(&third, "b9").unwrap();
+    assert_eq!(
+        store.get(&third).unwrap().unwrap().batch.as_deref(),
+        Some("b1"),
+        "a request on a card stays on it"
+    );
+
+    let floor = asked();
+    store.set_batch(&floor, "b2").unwrap();
+    let row = store.get(&floor).unwrap().unwrap();
+    assert_eq!((row.batch.as_deref(), row.card), (Some("b2"), None));
+
+    store.add_target(&floor, "bob", "U1").unwrap();
+    store.add_target(&floor, "bob", "").unwrap();
+    assert_eq!(
+        store
+            .targets(&floor)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.approver_id == "bob")
+            .map(|t| t.slack_user_id),
+        Some("U1".to_string()),
+        "a Desk target never takes away a Slack approver's id"
+    );
 }
 
 /// An ask kept reminded is counted notice by notice, each once whoever
@@ -151,6 +321,7 @@ pub(crate) fn prune_contract(store: &dyn PendingApprovalStore) {
             chat: false,
             origin: None,
             content_scope: None,
+            source: None,
         };
         store.insert_core(&core, None, None, expires_at).unwrap();
         store.add_target(&core.request_id, "dave", "U1").unwrap();
@@ -208,6 +379,10 @@ fn sum_holders(
         })
 }
 
+/// Forgets the cards of batches none of whose requests are kept any more.
+const UNHELD_CARDS: &str = "DELETE FROM approval_cards WHERE NOT EXISTS \
+     (SELECT 1 FROM pending_approvals p WHERE p.batch = approval_cards.batch)";
+
 /// One row per request raised and per approver slot, by who it names.
 const HOLDER_ROWS: &str =
     "SELECT requester_id, COUNT(*) FROM pending_approvals GROUP BY requester_id \
@@ -233,6 +408,7 @@ pub(crate) fn pending_for_contract(store: &dyn PendingApprovalStore) {
         chat: false,
         origin: None,
         content_scope: None,
+        source: None,
     };
     let now = Utc::now();
     let later = now + chrono::Duration::hours(1);
@@ -305,6 +481,7 @@ pub(crate) fn identity_operations_contract(store: &dyn PendingApprovalStore) {
         chat: false,
         origin: None,
         content_scope: None,
+        source: None,
     };
     let expires = Utc::now() + chrono::Duration::hours(1);
     let pending = core("alice");
@@ -362,7 +539,7 @@ pub mod postgres_migrate;
 pub use sqlite::SqlitePendingApprovalStore;
 
 pub use crate::hub_core::approvals::{
-    ApprovalOutcome, Kept, PendingApproval, PendingApprovalStore, Target,
+    ApprovalCard, ApprovalOutcome, Kept, PendingApproval, PendingApprovalStore, Target,
 };
 
 /// How a request is kept, by its row's `redo`.

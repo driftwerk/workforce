@@ -750,6 +750,7 @@ mod tests {
             chat: false,
             origin: None,
             content_scope: None,
+            source: None,
         };
         f.router.defer(&core).unwrap();
         // Read it back through the same pending store via a fresh handle.
@@ -830,6 +831,7 @@ mod tests {
             chat: false,
             origin: None,
             content_scope: None,
+            source: None,
         };
         let (kept, asked_first) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
         on_its_own(async { router.defer(&core(&kept)).unwrap() }).await;

@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
-use workforce_core::desk::{DeliveryKind, DESK_CHANNEL};
+use workforce_core::desk::{DeliveryKind, DeskBatch, DESK_CHANNEL};
 
 pub use workforce_core::desk::DeskStep as Step;
 pub use workforce_core::desk::{MAX_STEPS, STEP_TOOL_CHARS};
@@ -131,6 +131,10 @@ pub struct RoomMessage {
     /// hub of its agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// The batch of routed approvals an `approval` delivery's card asks, on
+    /// the hub of its agent: as a Desk delivery marks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<DeskBatch>,
     /// The message this one answers: the ask an agent's answer is to, the
     /// form your answer fills in, the post a hand-off answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -390,6 +394,9 @@ pub struct NewMessage {
     /// The routed approval an `approval` delivery asks you to decide.
     #[serde(default)]
     pub request_id: Option<String>,
+    /// The batch of routed approvals an `approval` delivery's card asks.
+    #[serde(default)]
+    pub batch: Option<DeskBatch>,
     /// The message of this room it answers.
     #[serde(default)]
     pub in_reply_to: Option<Uuid>,
@@ -607,6 +614,10 @@ fn message(row: &Row) -> Result<RoomMessage> {
             .map(|kind| serde_json::from_value(serde_json::Value::String(kind)))
             .transpose()?,
         request_id: row.try_get("request_id")?,
+        batch: row
+            .try_get::<_, Option<serde_json::Value>>("batch")?
+            .map(serde_json::from_value)
+            .transpose()?,
         in_reply_to: row.try_get("in_reply_to")?,
         steps: serde_json::from_value(row.try_get("steps")?)?,
         copy_of: row.try_get("copy_of")?,
@@ -651,7 +662,7 @@ pub(crate) const FOR_YOU: &str = "(author = 'desk' OR (author <> 'you' AND copy_
 fn message_columns() -> String {
     format!(
         "id, room_id, thread_id, author, content, hop, created_at, attachments, source, delivery, \
-         request_id, in_reply_to, steps, copy_of, \
+         request_id, batch, in_reply_to, steps, copy_of, \
          (SELECT count(*) FROM room_messages r WHERE r.thread_id = room_messages.id) AS reply_count, \
          (SELECT max(r.created_at) FROM room_messages r WHERE r.thread_id = room_messages.id) \
            AS last_reply_at, \
@@ -755,8 +766,8 @@ impl DeskStore {
                 &format!(
                     "INSERT INTO room_messages \
                      (id, room_id, thread_id, author, content, hop, created_at, attachments, \
-                     source, delivery, request_id, in_reply_to, steps, copy_of) \
-                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) \
+                     source, delivery, request_id, in_reply_to, steps, copy_of, batch) \
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) \
                      ON CONFLICT DO NOTHING RETURNING {cols}"
                 ),
                 &[
@@ -774,6 +785,7 @@ impl DeskStore {
                     &m.in_reply_to,
                     &serde_json::to_value(&m.steps)?,
                     &m.copy_of,
+                    &m.batch.as_ref().map(serde_json::to_value).transpose()?,
                 ],
             )
             .await
@@ -1107,6 +1119,7 @@ pub(crate) mod tests {
             source: None,
             delivery: None,
             request_id: None,
+            batch: None,
             in_reply_to: None,
             steps: Vec::new(),
             copy_of: None,
@@ -1626,6 +1639,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_approval_posted_with_its_batch_says_it_as_its_desk_delivery_does() {
+        let batch = serde_json::json!({
+            "id": "b1",
+            "since": "2026-12-22T06:29:01.123456Z",
+            "card": "card-1",
+        });
+        let new: NewMessage = serde_json::from_value(serde_json::json!({
+            "author": "local/scout",
+            "content": "Scout wants to send a message in Slack.",
+            "delivery": "approval",
+            "requestId": "r1",
+            "batch": batch,
+        }))
+        .unwrap();
+        let kept = new.batch.clone().expect("the batch is read");
+        assert_eq!(serde_json::to_value(&kept).unwrap(), batch);
+        let r = room_fixture("ops");
+        let said = serde_json::to_value(RoomMessage {
+            delivery: new.delivery,
+            request_id: new.request_id,
+            batch: new.batch,
+            ..msg(&r, "local/scout", "x", t0())
+        })
+        .unwrap();
+        assert_eq!(said["batch"], batch, "read back as it was posted");
+    }
+
+    #[test]
     fn a_post_is_activity_only_when_no_turn_records_it() {
         use crate::crew::Kind;
         let r = room_fixture("atlas launch");
@@ -1920,6 +1961,11 @@ pub(crate) mod tests {
             sourced.source = Some(source_key("dw", "allan", "m-9"));
             sourced.delivery = Some(DeliveryKind::Approval);
             sourced.request_id = Some("req-1".into());
+            sourced.batch = Some(DeskBatch {
+                id: "b1".into(),
+                since: t0 + chrono::Duration::microseconds(1_234_567),
+                card: "card-1".into(),
+            });
             let first = store.add_message(&sourced).await.unwrap();
             assert!(first.created);
             let sourced = read(

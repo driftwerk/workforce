@@ -317,17 +317,26 @@ async fn setting_a_sessions_question_aside_dismisses_it_for_good() {
 
 /// Two hubs on one database: a question one has given the person is
 /// neither posted nor popped up again by the other, and both settling its
-/// popup at once settle it once.
+/// popup at once settle it once. The second hub's loops never run, so
+/// only what the test asks of it happens.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_hubs_make_one_item_one_popup_and_settle_it_once() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         notices().await;
         let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let watch = "[oversight]\nenabled = true\nlevel = \"watch\"\n";
-        let other = desk(pool.clone(), two.path()).await;
         let (_overseer, crew, d, _llm) = overseeing(one.path(), pool, "ok", watch, &[]).await;
-        let (overseer2, crew2, _, _llm2) =
-            overseeing_on(two.path(), other, "ok", watch, &[], FAST).await;
+        let (overseer2, _llm2) = agent(two.path(), "desk", "ok").await;
+        write_config(&overseer2, watch);
+        let still = CancellationToken::new();
+        still.cancel();
+        let crew2 = CrewHub::start(
+            hub(std::slice::from_ref(&overseer2)),
+            d.clone(),
+            FAST,
+            still,
+        );
+        crew2.tooled(&overseer2).await;
         let s = new_session(&d, one.path(), "acme-web").await;
         let asked = d
             .line_call(
