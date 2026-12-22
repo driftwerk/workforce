@@ -7,9 +7,12 @@ ALTER TABLE pending_approvals ADD COLUMN IF NOT EXISTS card TEXT;
 CREATE INDEX IF NOT EXISTS pending_approvals_batch ON pending_approvals (batch, status);
 
 -- The card each batch is asked on now: claimed first-wins, and replaced once
--- no pending request is on it.
+-- no pending request is on it. Whether its message was posted, and when its
+-- posting was last tried, so a card left unposted is posted again once.
 CREATE TABLE IF NOT EXISTS approval_cards (
     batch   TEXT PRIMARY KEY,
     card    TEXT NOT NULL,
-    since   TIMESTAMPTZ NOT NULL
+    since   TIMESTAMPTZ NOT NULL,
+    posted  BOOLEAN NOT NULL DEFAULT FALSE,
+    tried   TIMESTAMPTZ NOT NULL
 );

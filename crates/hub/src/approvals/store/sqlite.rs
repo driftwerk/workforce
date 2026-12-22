@@ -91,7 +91,9 @@ impl SqlitePendingApprovalStore {
             CREATE TABLE IF NOT EXISTS approval_cards (
                 batch   TEXT PRIMARY KEY,
                 card    TEXT NOT NULL,
-                since   TEXT NOT NULL
+                since   TEXT NOT NULL,
+                posted  INTEGER NOT NULL DEFAULT 0,
+                tried   TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS approval_trust (
                 person      TEXT NOT NULL,
@@ -523,7 +525,7 @@ impl PendingApprovalStore for SqlitePendingApprovalStore {
     fn set_batch(&self, request_id: &str, batch: &str) -> Result<()> {
         self.lock()?
             .execute(
-                "UPDATE pending_approvals SET batch = ?2, card = NULL WHERE request_id = ?1",
+                "UPDATE pending_approvals SET batch = ?2 WHERE request_id = ?1 AND card IS NULL",
                 params![request_id, batch],
             )
             .wrap_err("set_batch failed")?;
@@ -551,12 +553,15 @@ impl PendingApprovalStore for SqlitePendingApprovalStore {
             Some(standing) => standing,
             None => {
                 tx.execute(
-                    "INSERT INTO approval_cards (batch, card, since) VALUES (?1, ?2, ?3)
-                     ON CONFLICT (batch) DO UPDATE SET card = excluded.card, since = excluded.since",
+                    "INSERT INTO approval_cards (batch, card, since, posted, tried)
+                     VALUES (?1, ?2, ?3, 0, ?4)
+                     ON CONFLICT (batch) DO UPDATE SET card = excluded.card,
+                         since = excluded.since, posted = 0, tried = excluded.tried",
                     params![
                         batch,
                         serde_json::to_string(proposed)?,
-                        proposed.since.to_rfc3339()
+                        proposed.since.to_rfc3339(),
+                        Utc::now().to_rfc3339()
                     ],
                 )?;
                 proposed.clone()
@@ -568,6 +573,48 @@ impl PendingApprovalStore for SqlitePendingApprovalStore {
         )?;
         tx.commit().wrap_err("claim_card failed")?;
         Ok(standing)
+    }
+
+    fn card_posted(&self, batch: &str, since: DateTime<Utc>) -> Result<()> {
+        self.lock()?
+            .execute(
+                "UPDATE approval_cards SET posted = 1 WHERE batch = ?1 AND since = ?2",
+                params![batch, since.to_rfc3339()],
+            )
+            .wrap_err("card_posted failed")?;
+        Ok(())
+    }
+
+    fn unposted_cards(
+        &self,
+        stale: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(String, ApprovalCard)>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let due = tx
+            .prepare(
+                "SELECT c.batch, c.card FROM approval_cards c
+                 WHERE c.posted = 0 AND c.tried < ?1
+                   AND EXISTS (SELECT 1 FROM pending_approvals p
+                               WHERE p.batch = c.batch AND p.status = 'pending'
+                                 AND p.card IS NOT NULL)",
+            )?
+            .query_map(params![stale.to_rfc3339()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (batch, _) in &due {
+            tx.execute(
+                "UPDATE approval_cards SET tried = ?2 WHERE batch = ?1",
+                params![batch, now.to_rfc3339()],
+            )?;
+        }
+        tx.commit().wrap_err("unposted_cards failed")?;
+        Ok(due
+            .into_iter()
+            .filter_map(|(batch, card)| serde_json::from_str(&card).ok().map(|card| (batch, card)))
+            .collect())
     }
 
     fn in_batch(&self, batch: &str, approver: &str) -> Result<Vec<PendingApproval>> {

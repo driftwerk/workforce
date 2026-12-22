@@ -1,7 +1,7 @@
 //! One-shot SQLite → Postgres migration for the pending-approval store.
 //!
 //! Reads the `pending_approvals`, `pending_approval_targets`,
-//! `approval_cards` and `approval_trust` tables from a SQLite approvals DB
+//! `pending_approval_reminders`, `approval_cards` and `approval_trust` tables from a SQLite approvals DB
 //! file and writes them into a Postgres backend (after running the
 //! refinery migrations against the destination).
 //!
@@ -23,13 +23,14 @@ use crate::approvals::store::postgres::PostgresPendingApprovalStore;
 pub struct PendingApprovalMigrationReport {
     pub approvals: usize,
     pub targets: usize,
+    pub reminders: usize,
     pub cards: usize,
     pub trusts: usize,
 }
 
 impl PendingApprovalMigrationReport {
     pub fn total(&self) -> usize {
-        self.approvals + self.targets + self.cards + self.trusts
+        self.approvals + self.targets + self.reminders + self.cards + self.trusts
     }
 }
 
@@ -61,6 +62,7 @@ pub async fn migrate_sqlite_to_postgres_with_pool(
 
     let approvals = read_approvals(&sqlite)?;
     let targets = read_targets(&sqlite)?;
+    let reminders = read_reminders(&sqlite)?;
     let cards = read_cards(&sqlite)?;
     let trusts = read_trusts(&sqlite)?;
     drop(sqlite);
@@ -69,12 +71,14 @@ pub async fn migrate_sqlite_to_postgres_with_pool(
     // references `pending_approvals(request_id)`.
     let approval_count = write_approvals(&pool, approvals).await?;
     let target_count = write_targets(&pool, targets).await?;
+    let reminder_count = write_reminders(&pool, reminders).await?;
     let card_count = write_cards(&pool, cards).await?;
     let trust_count = write_trusts(&pool, trusts).await?;
 
     Ok(PendingApprovalMigrationReport {
         approvals: approval_count,
         targets: target_count,
+        reminders: reminder_count,
         cards: card_count,
         trusts: trust_count,
     })
@@ -105,6 +109,9 @@ struct ApprovalMigRow {
     channel_notice_ts: Option<String>,
     created_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
+    chat: bool,
+    origin: Option<String>,
+    content_scope: Option<String>,
     source: Option<String>,
     batch: Option<String>,
     card: Option<String>,
@@ -115,7 +122,7 @@ fn read_approvals(sqlite: &Connection) -> Result<Vec<ApprovalMigRow>> {
         "SELECT request_id, agent_id, session_key, workspace_id, channel_id, thread_ts,
                 requester_id, tool_name, tool_input, reason, allow_self_approval, status,
                 resolved_by, resolved_at, channel_notice, channel_notice_ts,
-                created_at, expires_at, source, batch, card
+                created_at, expires_at, chat, origin, content_scope, source, batch, card
          FROM pending_approvals",
     )?;
     let rows = stmt
@@ -125,6 +132,7 @@ fn read_approvals(sqlite: &Connection) -> Result<Vec<ApprovalMigRow>> {
             let resolved_at: Option<String> = r.get(13)?;
             let created_at_str: String = r.get(16)?;
             let expires_at_str: String = r.get(17)?;
+            let chat: i64 = r.get(18)?;
             Ok(ApprovalMigRow {
                 request_id: Uuid::parse_str(&id_str).unwrap_or_else(|_| Uuid::new_v4()),
                 agent_id: r.get(1)?,
@@ -144,9 +152,12 @@ fn read_approvals(sqlite: &Connection) -> Result<Vec<ApprovalMigRow>> {
                 channel_notice_ts: r.get(15)?,
                 created_at: parse_ts(&created_at_str),
                 expires_at: parse_ts(&expires_at_str),
-                source: r.get(18)?,
-                batch: r.get(19)?,
-                card: r.get(20)?,
+                chat: chat != 0,
+                origin: r.get(19)?,
+                content_scope: r.get(20)?,
+                source: r.get(21)?,
+                batch: r.get(22)?,
+                card: r.get(23)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -164,9 +175,9 @@ async fn write_approvals(pool: &PostgresPool, rows: Vec<ApprovalMigRow>) -> Resu
                 request_id, agent_id, session_key, workspace_id, channel_id, thread_ts,
                 requester_id, tool_name, tool_input, reason, allow_self_approval, status,
                 resolved_by, resolved_at, channel_notice, channel_notice_ts,
-                created_at, expires_at, source, batch, card
+                created_at, expires_at, chat, origin, content_scope, source, batch, card
              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                       $13, $14, $15, $16, $17, $18, $19, $20, $21)
+                       $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
              ON CONFLICT (request_id) DO NOTHING",
             &[
                 &r.request_id,
@@ -187,6 +198,9 @@ async fn write_approvals(pool: &PostgresPool, rows: Vec<ApprovalMigRow>) -> Resu
                 &r.channel_notice_ts,
                 &r.created_at,
                 &r.expires_at,
+                &r.chat,
+                &r.origin,
+                &r.content_scope,
                 &r.source,
                 &r.batch,
                 &r.card,
@@ -251,21 +265,74 @@ async fn write_targets(pool: &PostgresPool, rows: Vec<TargetMigRow>) -> Result<u
     Ok(rows.len())
 }
 
+struct ReminderMigRow {
+    request_id: Uuid,
+    redo: bool,
+    reminded: i32,
+}
+
+fn read_reminders(sqlite: &Connection) -> Result<Vec<ReminderMigRow>> {
+    let mut stmt =
+        sqlite.prepare("SELECT request_id, redo, reminded FROM pending_approval_reminders")?;
+    let rows = stmt
+        .query_map([], |r| {
+            let id: String = r.get(0)?;
+            let redo: i64 = r.get(1)?;
+            Ok((id, redo != 0, r.get::<_, i32>(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, redo, reminded)| {
+            Uuid::parse_str(&id).ok().map(|request_id| ReminderMigRow {
+                request_id,
+                redo,
+                reminded,
+            })
+        })
+        .collect())
+}
+
+async fn write_reminders(pool: &PostgresPool, rows: Vec<ReminderMigRow>) -> Result<usize> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let conn = pool.get().await?;
+    for r in &rows {
+        conn.execute(
+            "INSERT INTO pending_approval_reminders (request_id, redo, reminded)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (request_id) DO NOTHING",
+            &[&r.request_id, &r.redo, &r.reminded],
+        )
+        .await
+        .context("insert pending_approval_reminders row")?;
+    }
+    Ok(rows.len())
+}
+
 struct CardMigRow {
     batch: String,
     card: String,
     since: DateTime<Utc>,
+    posted: bool,
+    tried: DateTime<Utc>,
 }
 
 fn read_cards(sqlite: &Connection) -> Result<Vec<CardMigRow>> {
-    let mut stmt = sqlite.prepare("SELECT batch, card, since FROM approval_cards")?;
+    let mut stmt =
+        sqlite.prepare("SELECT batch, card, since, posted, tried FROM approval_cards")?;
     let rows = stmt
         .query_map([], |r| {
             let since: String = r.get(2)?;
+            let posted: i64 = r.get(3)?;
+            let tried: String = r.get(4)?;
             Ok(CardMigRow {
                 batch: r.get(0)?,
                 card: r.get(1)?,
                 since: parse_ts(&since),
+                posted: posted != 0,
+                tried: parse_ts(&tried),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -279,9 +346,10 @@ async fn write_cards(pool: &PostgresPool, rows: Vec<CardMigRow>) -> Result<usize
     let conn = pool.get().await?;
     for r in &rows {
         conn.execute(
-            "INSERT INTO approval_cards (batch, card, since) VALUES ($1, $2, $3)
+            "INSERT INTO approval_cards (batch, card, since, posted, tried)
+             VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (batch) DO NOTHING",
-            &[&r.batch, &r.card, &r.since],
+            &[&r.batch, &r.card, &r.since, &r.posted, &r.tried],
         )
         .await
         .context("insert approval_cards row")?;
@@ -394,6 +462,9 @@ mod tests {
                     .insert_core(
                         &PendingApprovalCore {
                             source: Some(source.clone()),
+                            chat: true,
+                            origin: Some("monitor".into()),
+                            content_scope: Some(serde_json::json!({"read": ["web"]})),
                             ..core(&pending_id)
                         },
                         Some("ws"),
@@ -411,6 +482,9 @@ mod tests {
                     connection: Some("Books Ltd".into()),
                 };
                 sqlite.grant_trust(&trust, expires).unwrap();
+                sqlite
+                    .keep(&pending_id, crate::approvals::store::Kept::Reminded)
+                    .unwrap();
                 sqlite.add_target(&pending_id, "bob", "U_BOB").unwrap();
                 sqlite
                     .set_target_message(&pending_id, "bob", "D_BOB", "111.1")
@@ -433,6 +507,7 @@ mod tests {
                     .expect("migration succeeds");
                 assert_eq!(report.approvals, 2);
                 assert_eq!(report.targets, 1);
+                assert_eq!(report.reminders, 1);
                 assert_eq!(report.cards, 1);
                 assert_eq!(report.trusts, 1);
 
@@ -452,6 +527,16 @@ mod tests {
                 assert_eq!(pending.channel_notice.as_deref(), Some("C1"));
                 assert_eq!(pending.channel_notice_ts.as_deref(), Some("999.9"));
                 assert_eq!(pending.source, Some(source));
+                assert!(pending.chat);
+                assert_eq!(pending.origin.as_deref(), Some("monitor"));
+                assert_eq!(
+                    pending.content_scope,
+                    Some(serde_json::json!({"read": ["web"]}))
+                );
+                assert_eq!(
+                    store.kept(&pending_id).unwrap(),
+                    Some(crate::approvals::store::Kept::Reminded)
+                );
                 assert_eq!(pending.batch.as_deref(), Some("b1"));
                 assert_eq!(pending.card.as_ref(), Some(&card));
                 assert_eq!(
