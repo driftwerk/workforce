@@ -5,9 +5,9 @@ use eyre::Result;
 use serde_json::{json, Map, Value};
 
 use super::spec::{
-    by_id, create, done, filter, get, handler, input_of, list, object, optional_str, page,
-    page_props, page_vars, prop, props, update, Access, Call, Entity, Field, Kind, Mode, Op, Ref,
-    ToolSpec,
+    by_id, by_id_of, create, done, filter, get, handler, input_of, list, object, optional_str,
+    page, page_props, page_vars, prop, props, require_str, update, Access, Call, Entity, Field,
+    Kind, Mode, Op, Ref, ToolSpec,
 };
 
 macro_rules! project_brief {
@@ -195,6 +195,13 @@ const RELATION_FIELDS: &[Field] = &[
     ),
 ];
 
+const RELATION_REQUIRED: &[&str] = &[
+    "project_id",
+    "anchor_type",
+    "related_project_id",
+    "related_anchor_type",
+];
+
 const PROJECT_CREATE: Op = Op::new(
     "projectCreate",
     &[("input", "ProjectCreateInput!")],
@@ -270,8 +277,8 @@ pub(super) fn specs() -> Vec<ToolSpec> {
             Access::Writes,
             object(props(PROJECT_FIELDS), &["name"]),
             handler(|call: Call| async move {
+                require_str(&call.input, "name")?;
                 let mut input = input_of(PROJECT_FIELDS, &call.input, Mode::Create)?;
-                super::spec::require_str(&call.input, "name")?;
                 if !input.contains_key("teamIds") {
                     input.insert("teamIds".to_string(), json!([call.team()?]));
                 }
@@ -371,7 +378,7 @@ pub(super) fn specs() -> Vec<ToolSpec> {
             ),
             Map::from_iter([("project_id".to_string(), prop("string", "Only this project's updates"))]),
             (25, 100),
-            |call: &Call| Ok(filter([super::spec::by_id_of(&call.input, "project_id", "project")])),
+            |call: &Call| Ok(filter([by_id_of(&call.input, "project_id", "project")])),
             "updates",
         ),
         create(
@@ -418,14 +425,11 @@ pub(super) fn specs() -> Vec<ToolSpec> {
             "linear.project_relation_create",
             "Make one project depend on another: a dependency from the source project at anchor_type (start, end or a milestone) to the target project at related_anchor_type.",
             Access::Writes,
-            object(
-                props(RELATION_FIELDS),
-                &["project_id", "anchor_type", "related_project_id", "related_anchor_type"],
-            ),
+            object(props(RELATION_FIELDS), RELATION_REQUIRED),
             handler(|call: Call| async move {
-                ["project_id", "anchor_type", "related_project_id", "related_anchor_type"]
+                RELATION_REQUIRED
                     .iter()
-                    .try_for_each(|k| super::spec::require_str(&call.input, k).map(drop))?;
+                    .try_for_each(|k| require_str(&call.input, k).map(drop))?;
                 let mut input = input_of(RELATION_FIELDS, &call.input, Mode::Create)?;
                 input.insert("type".to_string(), json!("dependency"));
                 Ok(done("relation", RELATION_CREATE.mutate(&call.client, json!({ "input": input })).await?))

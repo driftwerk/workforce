@@ -114,8 +114,9 @@ pub(super) enum Kind {
     Priority,
 }
 
-/// Whether a write makes something new (a field left out or emptied is not
-/// sent) or changes something (`null`, or `""` for an id or a date, clears).
+/// Whether a write makes something new (a field left out or `null`, or a
+/// blank id or date, is not sent) or changes something (`null`, or `""`
+/// for an id or a date, clears).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Create,
@@ -389,13 +390,7 @@ impl Op {
 
 /// The fields of a written answer that hold text other people wrote, each
 /// wrapped as outside content wherever it sits.
-const OUTSIDE_TEXT: &[&str] = &[
-    "description",
-    "content",
-    "body",
-    "quotedText",
-    "diffMarkdown",
-];
+const OUTSIDE_TEXT: &[&str] = &["description", "content", "body"];
 
 pub(super) fn fenced(value: Value) -> Value {
     match value {
@@ -654,6 +649,26 @@ pub(super) async fn issue_ids(client: &LinearClient, named: &[String]) -> Result
                 .ok_or_else(|| eyre!("Ticket '{n}' wasn't found"))
         })
         .collect()
+}
+
+/// The arguments of Linear's `issueBatchUpdate`.
+pub(super) const BATCH_ARGS: &[(&str, &str)] =
+    &[("ids", "[UUID!]!"), ("input", "IssueUpdateInput!")];
+
+/// Change every ticket the call's `identifiers` names with `input`, all or
+/// none, through `op` (an `issueBatchUpdate`), answering the tickets as it
+/// selects them.
+pub(super) async fn batch_update(call: &Call, op: Op, input: Value) -> Result<Value> {
+    let named = string_list(&call.input["identifiers"], "identifiers")?;
+    let ids = issue_ids(&call.client, &named).await?;
+    let issues = op
+        .mutate(&call.client, json!({ "ids": ids, "input": input }))
+        .await?;
+    Ok(json!({
+        "success": true,
+        "count": issues.as_array().map_or(0, Vec::len),
+        "issues": issues,
+    }))
 }
 
 /// A tool that runs `op` on the one thing `target` names, answering what

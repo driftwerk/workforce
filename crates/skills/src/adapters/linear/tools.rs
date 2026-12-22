@@ -38,22 +38,22 @@ use spec::{Call, Field, Kind, ToolSpec};
 /// What a ticket is planned as, set on create and changed or cleared on
 /// update.
 const ISSUE_PLAN_FIELDS: &[Field] = &[
-    Field::new("due_date", "dueDate", Kind::Date, "Due date (on an update, null or \"\" clears)"),
-    Field::new("estimate", "estimate", Kind::Int, "Estimate in the team's points (on an update, null clears)"),
-    Field::new("cycle_id", "cycleId", Kind::Id, "Cycle, from linear.cycles_list (on an update, null or \"\" clears)"),
-    Field::new("parent_id", "parentId", Kind::Id, "The parent ticket's UUID (the `id` linear.issue_get returns), making it a sub-issue (on an update, null or \"\" clears)"),
-    Field::new("project_milestone_id", "projectMilestoneId", Kind::Id, "Milestone of its project, from linear.project_get (on an update, null or \"\" clears)"),
-    Field::new("subscriber_ids", "subscriberIds", Kind::Ids, "User ids to subscribe (replaces the subscribers on an update)"),
+    issues::DUE_DATE,
+    issues::ESTIMATE,
+    issues::CYCLE,
+    issues::PARENT,
+    issues::MILESTONE,
+    Field::new(
+        "subscriber_ids",
+        "subscriberIds",
+        Kind::Ids,
+        "User ids to subscribe (replaces the subscribers on an update)",
+    ),
 ];
 
 /// Where an update moves a ticket.
 const ISSUE_MOVE_FIELDS: &[Field] = &[
-    Field::new(
-        "project_id",
-        "projectId",
-        Kind::Id,
-        "New project UUID string (null or \"\" takes it out of its project)",
-    ),
+    issues::PROJECT,
     Field::new("team_id", "teamId", Kind::Id, "Move it to this team"),
 ];
 

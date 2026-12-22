@@ -6,8 +6,9 @@ use futures::future::try_join_all;
 use serde_json::{json, Map, Value};
 
 use super::spec::{
-    by_id, changes, done, filter, handler, ids_prop, issue_ids, list, object, optional_str, prop,
-    props, require_str, string_list, update, with, Access, Call, Field, Kind, Op, Ref, ToolSpec,
+    batch_update, by_id, changes, done, filter, handler, ids_prop, list, object, optional_str,
+    prop, props, require_str, update, with, Access, Call, Field, Kind, Op, Ref, ToolSpec,
+    BATCH_ARGS,
 };
 
 macro_rules! issue_brief {
@@ -21,6 +22,43 @@ macro_rules! comment {
         "id body url resolvedAt resolvingUser { id name } editedAt updatedAt"
     };
 }
+
+pub(super) const DUE_DATE: Field = Field::new(
+    "due_date",
+    "dueDate",
+    Kind::Date,
+    "Due date (on an update, null or \"\" clears)",
+);
+pub(super) const ESTIMATE: Field = Field::new(
+    "estimate",
+    "estimate",
+    Kind::Int,
+    "Estimate in the team's points (on an update, null clears)",
+);
+pub(super) const CYCLE: Field = Field::new(
+    "cycle_id",
+    "cycleId",
+    Kind::Id,
+    "Cycle, from linear.cycles_list (on an update, null or \"\" clears)",
+);
+pub(super) const PARENT: Field = Field::new(
+    "parent_id",
+    "parentId",
+    Kind::Id,
+    "The parent ticket's UUID (the `id` linear.issue_get returns), making it a sub-issue (on an update, null or \"\" makes it top-level)",
+);
+pub(super) const MILESTONE: Field = Field::new(
+    "project_milestone_id",
+    "projectMilestoneId",
+    Kind::Id,
+    "Milestone of its project, from linear.project_get (on an update, null or \"\" clears)",
+);
+pub(super) const PROJECT: Field = Field::new(
+    "project_id",
+    "projectId",
+    Kind::Id,
+    "Project UUID to move it into (null or \"\" takes it out of its project)",
+);
 
 const BULK_FIELDS: &[Field] = &[
     Field::new(
@@ -36,42 +74,12 @@ const BULK_FIELDS: &[Field] = &[
         Kind::Id,
         "Assignee's user id (null or \"\" unassigns)",
     ),
-    Field::new(
-        "project_id",
-        "projectId",
-        Kind::Id,
-        "Project to move them into (null or \"\" takes them out of their project)",
-    ),
-    Field::new(
-        "project_milestone_id",
-        "projectMilestoneId",
-        Kind::Id,
-        "Milestone of their project (null or \"\" clears)",
-    ),
-    Field::new(
-        "cycle_id",
-        "cycleId",
-        Kind::Id,
-        "Cycle (from linear.cycles_list; null or \"\" clears)",
-    ),
-    Field::new(
-        "estimate",
-        "estimate",
-        Kind::Int,
-        "Estimate in the team's points (null clears)",
-    ),
-    Field::new(
-        "due_date",
-        "dueDate",
-        Kind::Date,
-        "Due date (null or \"\" clears)",
-    ),
-    Field::new(
-        "parent_id",
-        "parentId",
-        Kind::Id,
-        "Parent ticket's id (null or \"\" makes them top-level)",
-    ),
+    PROJECT,
+    MILESTONE,
+    CYCLE,
+    ESTIMATE,
+    DUE_DATE,
+    PARENT,
 ];
 
 const COMMENT_FIELDS: &[Field] = &[Field::new(
@@ -83,7 +91,7 @@ const COMMENT_FIELDS: &[Field] = &[Field::new(
 
 const BATCH_UPDATE: Op = Op::new(
     "issueBatchUpdate",
-    &[("ids", "[UUID!]!"), ("input", "IssueUpdateInput!")],
+    BATCH_ARGS,
     "issues { id identifier title state { name } priority project { id name } projectMilestone { id name } cycle { id number } estimate dueDate parent { identifier } }",
 );
 
@@ -176,15 +184,7 @@ pub(super) fn specs() -> Vec<ToolSpec> {
                     return Err(eyre!("Labels change with linear.issue_labels_bulk_update, not here"));
                 }
                 let input = changes(BULK_FIELDS, &call.input)?;
-                let ids = issue_ids(&call.client, &string_list(&call.input["identifiers"], "identifiers")?).await?;
-                let issues = BATCH_UPDATE
-                    .mutate(&call.client, json!({ "ids": ids, "input": input }))
-                    .await?;
-                Ok(json!({
-                    "success": true,
-                    "count": issues.as_array().map_or(0, Vec::len),
-                    "issues": issues,
-                }))
+                batch_update(&call, BATCH_UPDATE, json!(input)).await
             }),
         ),
         ToolSpec::new(

@@ -4,8 +4,9 @@ use eyre::{eyre, Result};
 use serde_json::{json, Map, Value};
 
 use super::spec::{
-    by_id, create, done, filter, handler, ids_prop, issue_ids, list, list_or_empty, object,
+    batch_update, by_id, create, done, filter, handler, ids_prop, list, list_or_empty, object,
     optional_str, prop, string_list, update, Access, Call, Field, Kind, Op, Ref, ToolSpec,
+    BATCH_ARGS,
 };
 
 macro_rules! label {
@@ -70,7 +71,7 @@ const ISSUE_UPDATE: Op = Op::new(
 
 const ISSUE_BATCH_UPDATE: Op = Op::new(
     "issueBatchUpdate",
-    &[("ids", "[UUID!]!"), ("input", "IssueUpdateInput!")],
+    BATCH_ARGS,
     concat!("issues { ", issue_labels!(), " }"),
 );
 
@@ -184,19 +185,7 @@ pub(super) fn specs() -> Vec<ToolSpec> {
             ),
             handler(|call: Call| async move {
                 let input = label_change(&call.input)?;
-                let ids = issue_ids(
-                    &call.client,
-                    &string_list(&call.input["identifiers"], "identifiers")?,
-                )
-                .await?;
-                let issues = ISSUE_BATCH_UPDATE
-                    .mutate(&call.client, json!({ "ids": ids, "input": input }))
-                    .await?;
-                Ok(json!({
-                    "success": true,
-                    "count": issues.as_array().map_or(0, Vec::len),
-                    "issues": issues,
-                }))
+                batch_update(&call, ISSUE_BATCH_UPDATE, input).await
             }),
         ),
     ]
