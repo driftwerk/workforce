@@ -1292,32 +1292,6 @@ mod tests {
         );
     }
 
-    /// The person's accounts as Desk keeps them: each by its id, with its
-    /// token, none when it can't be read.
-    struct DeskAccounts(Vec<(String, Option<String>)>);
-
-    impl crate::hub_core::logins::install_pool::InstallPool for DeskAccounts {
-        fn claude_accounts(&self) -> Vec<crate::hub_core::logins::install_pool::PoolAccount> {
-            self.0
-                .iter()
-                .map(
-                    |(id, _)| crate::hub_core::logins::install_pool::PoolAccount {
-                        id: id.clone(),
-                        full_until: None,
-                        cleared_at: None,
-                    },
-                )
-                .collect()
-        }
-        fn token(&self, id: &str) -> Option<String> {
-            self.0.iter().find(|(i, _)| i == id)?.1.clone()
-        }
-        fn serves(&self, _: uuid::Uuid) -> bool {
-            false
-        }
-        fn cooling(&self, _: &str, _: chrono::DateTime<Utc>, _: chrono::DateTime<Utc>) {}
-    }
-
     /// 01:41 on 12/22: the hub's own login was at its weekly limit, the
     /// person's next account at its limit too, and the one after's sign-in
     /// couldn't be read as Desk was updated under it. The call goes on to
@@ -1331,11 +1305,14 @@ mod tests {
         let (apple_token, gmail_token) = (id("apple-token"), id("gmail-token"));
         crate::hub_core::logins::install_pool::set(
             &hub.vault,
-            Some(Arc::new(DeskAccounts(vec![
-                (apple.clone(), Some(apple_token.clone())),
-                (unreadable.clone(), None),
-                (gmail.clone(), Some(gmail_token.clone())),
-            ]))),
+            Some(Arc::new(crate::subscription::test_support::DeskAccounts {
+                person: None,
+                accounts: vec![
+                    (apple.clone(), Some(apple_token.clone())),
+                    (unreadable.clone(), None),
+                    (gmail.clone(), Some(gmail_token.clone())),
+                ],
+            })),
         );
         hub.claude.reply(Some(1), &rejected());
         hub.claude.reply(Some(2), &rejected());

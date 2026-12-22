@@ -894,7 +894,7 @@ fn task_text(task: &[ContentBlock]) -> String {
 }
 
 /// `wait` as a person reads it: whole minutes once it is a minute or more.
-pub(super) fn spoken_duration(wait: Duration) -> String {
+fn spoken_duration(wait: Duration) -> String {
     match wait.as_secs() {
         secs @ 0..=59 => format!("{secs}s"),
         60..=119 => "a minute".to_string(),

@@ -927,6 +927,7 @@ impl TurnChain {
                     let seat_wait = rig.seat_wait().of(at == last);
                     let mut inbox = inbox;
                     let mut tried = HashSet::new();
+                    let until = tokio::time::Instant::now() + AGENT_TURN_TIMEOUT;
                     loop {
                         let attempt = Box::pin(personal_if(
                             *personal,
@@ -945,7 +946,8 @@ impl TurnChain {
                                     journal: config.journal.clone(),
                                     progress: progress.clone(),
                                     cancel: cancel.clone(),
-                                    timeout: AGENT_TURN_TIMEOUT,
+                                    timeout: until
+                                        .saturating_duration_since(tokio::time::Instant::now()),
                                     seat_wait,
                                 },
                                 Some(&conversation),
@@ -1137,9 +1139,10 @@ fn names_a_login(reason: &str) -> bool {
 }
 
 /// Whether a CLI route on `cli` that missed on `miss` runs again on the
-/// payer's next login of its plan: it missed for its login, which is
-/// skipped from then, and the login a call would use now is one the route
-/// hasn't tried. So it goes through every login the payer has, each once.
+/// payer's next login of its plan: it missed for the login it ran on, which
+/// is skipped from then, and the login a call would use now is one the
+/// route hasn't tried. So it goes through every login the payer has, each
+/// once.
 pub(crate) async fn next_login(
     service: &AgentService,
     cli: CliKind,
@@ -1147,11 +1150,13 @@ pub(crate) async fn next_login(
     miss: &RouteMiss,
     tried: &mut HashSet<LoginKey>,
 ) -> bool {
-    tried.extend(miss.login.clone());
-    names_a_login(&miss.reason)
-        && personal_if(personal, async { service.logins.probe(cli.login()) })
-            .await
-            .is_ok_and(|next| !tried.contains(&next.key))
+    let Some(missed) = miss.login.clone().filter(|_| names_a_login(&miss.reason)) else {
+        return false;
+    };
+    tried.insert(missed);
+    personal_if(personal, async { service.logins.probe(cli.login()) })
+        .await
+        .is_ok_and(|next| tried.insert(next.key))
 }
 
 /// Whether a runner route produced output: always, with no slice to ask.

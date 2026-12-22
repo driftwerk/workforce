@@ -422,6 +422,18 @@ impl NoLogin {
             })
             .min()
     }
+
+    /// The earliest time a login passed over for now serves again: one
+    /// cooling, or one whose sign-in couldn't be read just now.
+    pub fn serves_again_at(&self) -> Option<DateTime<Utc>> {
+        self.misses
+            .iter()
+            .filter_map(|(_, miss)| match miss {
+                Miss::Cooling { until } | Miss::Unreadable { until } => Some(*until),
+                _ => None,
+            })
+            .min()
+    }
 }
 
 impl fmt::Display for NoLogin {
@@ -1845,6 +1857,7 @@ mod tests {
             None,
             "nothing says the plan is spent until the full account's reset"
         );
+        assert_eq!(none.serves_again_at(), Some(until), "it serves again soon");
         assert!(
             none.to_string().contains("couldn't be read just now"),
             "{none}"

@@ -23,7 +23,7 @@ use workforce_common::secret::KeySlot;
 use workforce_common::settings::{
     is_claude_oat, DeskLineReach, DeskRestore, LlmSpeechConfig, VaultActor, WorkforceConfig,
 };
-use workforce_common::subscription::SubscriptionKind;
+use workforce_common::subscription::{AgentOwner, CredentialTier, SubscriptionKind};
 use workforce_desk::engine::Engine;
 use workforce_desk::local::{self, Server};
 use workforce_desk::providers::Group;
@@ -38,10 +38,12 @@ use crate::credentials::{how_to_add, Caller, Legacy};
 use crate::desk_key_check::{refusal, Live, TestCall, Tried};
 use crate::desk_tools::DeskTool;
 use crate::gateway::{resolve_caller_context, GatewayState};
+use crate::hub_core::logins::install_pool;
 use crate::hub_core::logins::store as login_store;
 use crate::projects::layout::WorkRoots;
 use crate::serve::AgentService;
 use crate::skill_loader::CredScope;
+use crate::subscription::{login_state, CooldownStore, Credential, Miss, Vaults};
 use crate::vault::Vault;
 
 /// What a voice with `markup` is given of `text`, a sentence Desk has already
@@ -428,21 +430,19 @@ impl PlanSource {
     /// Which login a `kind` call of the hub's own for its person runs on
     /// now: the plan's own sign-in in `vault`, else one of the person's
     /// accounts, by name; when the own sign-in is at its limit, until when;
-    /// when none can serve, until when.
+    /// when none can serve, until when one can again.
     fn serving(&self, kind: SubscriptionKind, vault: &Arc<Vault>) -> Serving {
-        use crate::hub_core::logins::install_pool;
-        use crate::subscription::{login_state, Credential, Miss, Vaults};
         let now = chrono::Utc::now();
         let own_full_until = match login_state(
             kind,
-            workforce_common::subscription::CredentialTier::SystemShared,
+            CredentialTier::SystemShared,
             &Vaults {
                 agent: None,
                 global: Some(vault),
             },
             None,
-            &workforce_common::subscription::AgentOwner::Unowned,
-            crate::subscription::CooldownStore::global(),
+            &AgentOwner::Unowned,
+            CooldownStore::global(),
             now,
         ) {
             Err(Miss::Cooling { until }) => Some(until),
@@ -462,7 +462,7 @@ impl PlanSource {
             Err(no_login) => Serving {
                 on: None,
                 own_full_until,
-                none_until: no_login.cooling_until(),
+                none_until: no_login.serves_again_at(),
             },
         }
     }

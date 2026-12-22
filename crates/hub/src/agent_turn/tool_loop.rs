@@ -147,12 +147,13 @@ impl TurnChain {
                     // then, so the route runs again on the payer's next login
                     // of the same plan, as a turn's own route does.
                     let mut tried = std::collections::HashSet::new();
+                    let until = request.budget.map_or_else(
+                        || Instant::now() + AGENT_TURN_TIMEOUT,
+                        |budget| budget.research_deadline + budget.write_up_reserve,
+                    );
                     loop {
                         let started = Instant::now();
-                        let timeout = request.budget.map_or(AGENT_TURN_TIMEOUT, |budget| {
-                            (budget.research_deadline + budget.write_up_reserve)
-                                .saturating_duration_since(started)
-                        });
+                        let timeout = until.saturating_duration_since(started);
                         let principal = CURRENT_USER_ID
                             .try_with(String::clone)
                             .unwrap_or_else(|_| format!("agent:{}", service.agent_id.as_str()));

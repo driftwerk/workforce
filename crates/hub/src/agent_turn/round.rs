@@ -150,10 +150,7 @@ impl Round<'_> {
         pending: &mut Vec<InjectedUserMessage>,
     ) -> Result<(RoundEnd, Seen)> {
         if self.deadline.saturating_duration_since(Instant::now()) < LEAST_ROUND {
-            return Ok((
-                RoundEnd::Finished(Box::new(out_of_time(self.turn.timeout))),
-                Seen::default(),
-            ));
+            return Ok((RoundEnd::Finished(Box::new(out_of_time())), Seen::default()));
         }
         let cancel = self.turn.cancel.child_token();
         let (progress, watched) = mpsc::channel(64);
@@ -461,14 +458,10 @@ impl Round<'_> {
 /// be cut as it starts.
 const LEAST_ROUND: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// What a round the turn had no time left for ends with, never started:
-/// the turn ran past its `limit`.
-fn out_of_time(limit: std::time::Duration) -> ClaudeCodeResult {
+/// What a round the turn had no time left for ends with, never started.
+fn out_of_time() -> ClaudeCodeResult {
     ClaudeCodeResult {
-        text: format!(
-            "the turn ran past its {} limit, so it was ended",
-            super::cli::spoken_duration(limit)
-        ),
+        text: "the turn ran out of time, so it was ended".to_string(),
         completion: Completion::Failed,
         exit_code: -1,
         ..ClaudeCodeResult::default()
