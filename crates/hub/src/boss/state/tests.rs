@@ -36,6 +36,35 @@ fn conversation(pause: Option<(PauseWhy, Option<DateTime<Utc>>)>) -> Conversatio
     }
 }
 
+/// DW-979: the banner offers Resume on each pause the person's Resume
+/// lifts, and none on one a setting holds or while nothing is paused.
+#[test]
+fn the_banner_offers_resume_only_where_it_lifts_the_pause() {
+    for (why, resumable) in [
+        (Some(PauseWhy::Runaway), true),
+        (Some(PauseWhy::Limit), true),
+        (Some(PauseWhy::Stop), true),
+        (Some(PauseWhy::Channels), false),
+        (Some(PauseWhy::GlobalStop), false),
+        (None, false),
+    ] {
+        let shown = standing(
+            &conversation(why.map(|w| (w, None))),
+            Tally::default(),
+            now(),
+            LONDON,
+        );
+        assert_eq!(shown.resumable, resumable, "{why:?}");
+    }
+    let runaway = standing(
+        &conversation(Some((PauseWhy::Runaway, None))),
+        Tally::default(),
+        now(),
+        LONDON,
+    );
+    assert!(runaway.said.contains("or resume"), "{}", runaway.said);
+}
+
 #[test]
 fn a_turn_with_notices_in_hand_is_running_and_none_is_waiting_on_what_it_holds() {
     let c = conversation(None);
@@ -133,6 +162,7 @@ fn a_pause_says_why_and_when_it_lifts_in_the_persons_time() {
     );
     let json = serde_json::to_value(&failing).unwrap();
     assert_eq!(json["paused"]["why"], "failing");
+    assert_eq!(json["resumable"], true);
     assert_eq!(json["scope"], "main");
     assert!(json.get("id").is_none(), "no id is said: {json}");
 }

@@ -2107,6 +2107,7 @@ mod tests {
                     "Approval required",
                     &figma,
                     None,
+                    None,
                 )
             })
             .await;

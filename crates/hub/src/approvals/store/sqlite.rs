@@ -13,7 +13,7 @@ use tracing::info;
 
 use super::{
     kept_as, ApprovalCard, ApprovalOutcome, Kept, PendingApproval, PendingApprovalStore, Target,
-    PRUNABLE,
+    Trust, PRUNABLE,
 };
 use workforce_agent::runner::PendingApprovalCore;
 use workforce_common::telemetry::{prune_in_batches, PRUNE_BATCH};
@@ -95,6 +95,16 @@ impl SqlitePendingApprovalStore {
                 posted  INTEGER NOT NULL DEFAULT 0,
                 tried   TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS approval_trust (
+                person      TEXT NOT NULL,
+                agent       TEXT NOT NULL,
+                tool        TEXT NOT NULL,
+                connection  TEXT NOT NULL,
+                until       TEXT NOT NULL,
+                created_at  TEXT NOT NULL,
+                PRIMARY KEY (person, agent, tool, connection)
+            );
+            CREATE INDEX IF NOT EXISTS idx_approval_trust_until ON approval_trust(until);
             ",
         )
         .wrap_err("Failed to initialise pending-approval schema")?;
@@ -152,6 +162,11 @@ impl SqlitePendingApprovalStore {
             .lock()
             .map_err(|e| eyre::eyre!("Failed to lock approvals DB: {}", e))
     }
+}
+
+/// A time as kept: in UTC, to the microsecond, so kept times order as text.
+fn kept_ts(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
 fn parse_ts(s: &str) -> DateTime<Utc> {
@@ -464,10 +479,16 @@ impl PendingApprovalStore for SqlitePendingApprovalStore {
     }
 
     fn drop_approver(&self, approver: &str) -> Result<usize> {
-        Ok(self.lock()?.execute(
+        let conn = self.lock()?;
+        let targets = conn.execute(
             "DELETE FROM pending_approval_targets WHERE approver_id = ?1",
             params![approver],
-        )?)
+        )?;
+        let trusts = conn.execute(
+            "DELETE FROM approval_trust WHERE person = ?1",
+            params![approver],
+        )?;
+        Ok(targets + trusts)
     }
 
     fn prune_resolved(&self, before: DateTime<Utc>) -> Result<usize> {
@@ -481,7 +502,12 @@ impl PendingApprovalStore for SqlitePendingApprovalStore {
                 .lock()?
                 .execute(&delete, params![before, PRUNE_BATCH as i64])?)
         })?;
-        self.lock()?.execute(super::UNHELD_CARDS, [])?;
+        let conn = self.lock()?;
+        conn.execute(super::UNHELD_CARDS, [])?;
+        conn.execute(
+            "DELETE FROM approval_trust WHERE until < ?1",
+            params![kept_ts(Utc::now())],
+        )?;
         Ok(pruned)
     }
 
@@ -591,13 +617,7 @@ impl PendingApprovalStore for SqlitePendingApprovalStore {
             .collect())
     }
 
-    fn batch(
-        &self,
-        batch: &str,
-        approver: &str,
-        since: DateTime<Utc>,
-        card: &str,
-    ) -> Result<Vec<PendingApproval>> {
+    fn in_batch(&self, batch: &str, approver: &str) -> Result<Vec<PendingApproval>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(&format!(
             "SELECT {SELECT_COLS} FROM pending_approvals
@@ -609,11 +629,46 @@ impl PendingApprovalStore for SqlitePendingApprovalStore {
         let rows = stmt
             .query_map(params![batch, approver], parse_approval)?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .wrap_err("batch failed")?;
-        Ok(rows
-            .into_iter()
-            .filter(|row| row.on_card(since, card))
-            .collect())
+            .wrap_err("in_batch failed")?;
+        Ok(rows)
+    }
+
+    fn grant_trust(&self, trust: &Trust, until: DateTime<Utc>) -> Result<()> {
+        self.lock()?
+            .execute(
+                super::GRANT_TRUST,
+                params![
+                    trust.person,
+                    trust.agent,
+                    trust.tool,
+                    trust.kept_connection(),
+                    kept_ts(until),
+                    kept_ts(Utc::now()),
+                ],
+            )
+            .wrap_err("grant_trust failed")?;
+        Ok(())
+    }
+
+    fn trusted_until(&self, trust: &Trust, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
+        let until: Option<String> = self
+            .lock()?
+            .query_row(
+                "SELECT until FROM approval_trust
+                 WHERE person = ?1 AND agent = ?2 AND tool = ?3 AND connection = ?4",
+                params![
+                    trust.person,
+                    trust.agent,
+                    trust.tool,
+                    trust.kept_connection()
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .wrap_err("trusted_until failed")?;
+        Ok(until
+            .map(|until| parse_ts(&until))
+            .filter(|until| *until > now))
     }
 }
 
@@ -633,6 +688,11 @@ mod tests {
         crate::approvals::store::batches_contract(
             &SqlitePendingApprovalStore::in_memory().unwrap(),
         );
+    }
+
+    #[test]
+    fn a_trust_stands_for_its_own_scope_until_it_lapses() {
+        crate::approvals::store::trust_contract(&SqlitePendingApprovalStore::in_memory().unwrap());
     }
 
     #[test]

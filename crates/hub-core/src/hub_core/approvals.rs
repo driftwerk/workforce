@@ -125,6 +125,25 @@ pub struct Target {
     pub message_ts: Option<String>,
 }
 
+/// What a person trusts an agent with for the day: its calls of one tool on
+/// one connection (`None`, the one it uses by default), which then run
+/// without asking them. It never reaches another person, agent, tool or
+/// connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trust {
+    pub person: String,
+    pub agent: String,
+    pub tool: String,
+    pub connection: Option<String>,
+}
+
+impl Trust {
+    /// The connection as it is kept: `""` for the default one.
+    pub fn kept_connection(&self) -> &str {
+        self.connection.as_deref().unwrap_or_default()
+    }
+}
+
 /// How a request of an agent that acts on its own is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kept {
@@ -208,14 +227,16 @@ pub trait PendingApprovalStore: Send + Sync {
     /// carries the tool call's full arguments.
     fn forget_requester(&self, requester: &str) -> Result<usize>;
 
-    /// Take `approver` off every request's approvers. A pending request is
-    /// left to whoever else may approve it, or to expire.
+    /// Take `approver` off every request's approvers, and drop every trust
+    /// they gave. A pending request is left to whoever else may approve it,
+    /// or to expire.
     fn drop_approver(&self, approver: &str) -> Result<usize>;
 
     /// Delete resolved or expired requests whose expiry fell before
     /// `before`, with their targets, one bounded pass at a time
     /// ([`workforce_common::telemetry::prune_in_batches`]); returns how many
-    /// went. A pending request is never deleted.
+    /// went. A pending request is never deleted. Trusts that have lapsed go
+    /// too.
     fn prune_resolved(&self, before: DateTime<Utc>) -> Result<usize>;
 
     /// For everyone who raised a request or is one's approver, how many
@@ -252,6 +273,10 @@ pub trait PendingApprovalStore: Send + Sync {
         proposed: &ApprovalCard,
     ) -> Result<ApprovalCard>;
 
+    /// The requests of `batch` that name `approver` among their approvers,
+    /// pending or resolved, oldest first.
+    fn in_batch(&self, batch: &str, approver: &str) -> Result<Vec<PendingApproval>>;
+
     /// Record that the message of `batch`'s card standing since `since` was
     /// posted.
     fn card_posted(&self, batch: &str, since: DateTime<Utc>) -> Result<()>;
@@ -267,14 +292,26 @@ pub trait PendingApprovalStore: Send + Sync {
     ) -> Result<Vec<(String, ApprovalCard)>>;
 
     /// What the card `card` (its message id) of `batch` lists for
-    /// `approver`: the batch's requests that name them among their
-    /// approvers and were asked at or after `since`, or were delivered on
-    /// it, pending or resolved, oldest first.
+    /// `approver`: those of [`Self::in_batch`] asked at or after `since`, or
+    /// delivered on it.
     fn batch(
         &self,
         batch: &str,
         approver: &str,
         since: DateTime<Utc>,
         card: &str,
-    ) -> Result<Vec<PendingApproval>>;
+    ) -> Result<Vec<PendingApproval>> {
+        Ok(self
+            .in_batch(batch, approver)?
+            .into_iter()
+            .filter(|row| row.on_card(since, card))
+            .collect())
+    }
+
+    /// Keep `trust` until `until`: a later grant extends it, an earlier one
+    /// leaves it as it is.
+    fn grant_trust(&self, trust: &Trust, until: DateTime<Utc>) -> Result<()>;
+
+    /// Until when `trust` stands, if it still does at `now`.
+    fn trusted_until(&self, trust: &Trust, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>>;
 }

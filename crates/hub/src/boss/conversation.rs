@@ -241,10 +241,14 @@ pub(crate) fn set_aside(c: &Conversation) -> bool {
     c.key.scope.contains(SET_ASIDE)
 }
 
-/// The person wrote to the boss of `c`: their Stop is lifted, and `c` is
-/// woken for what waits.
+/// The person wrote to the boss of `c`: their Stop is lifted, and a pause
+/// for failing turns, as writing asks it to try now; and `c` is woken for
+/// what waits.
 pub(crate) async fn person_spoke(bosses: &Bosses, c: &Conversation) -> Result<()> {
-    bosses.store.resume(c.id, &[PauseWhy::Stop]).await?;
+    bosses
+        .store
+        .resume(c.id, &[PauseWhy::Stop, PauseWhy::Failing])
+        .await?;
     bosses.bus.kick(c.id).await;
     Ok(())
 }

@@ -2350,7 +2350,7 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             resumed,
-            json!({ "resumed": [{ "scope": "main", "why": "stop" }] })
+            json!({ "resumed": [{ "scope": "main", "why": "stop" }], "stays": [] })
         );
         let pause = |id: Uuid| {
             let store = Arc::clone(&store);
@@ -2373,7 +2373,13 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
 
         store.stop_person(&anns.key.person, true).await.unwrap();
         let (_, resumed) = ask("POST", resume_path(), Some(ann_jwt.clone())).await;
-        assert_eq!(resumed, json!({ "resumed": [] }));
+        assert_eq!(
+            resumed,
+            json!({ "resumed": [], "stays": [{
+                "scope": "main",
+                "said": "It stays paused: you stopped all of Desk's work. Let it go on again to bring it back.",
+            }] })
+        );
         assert_eq!(pause(anns.id).await, Some(PauseWhy::GlobalStop));
         store.stop_person(&anns.key.person, false).await.unwrap();
         store
@@ -2387,7 +2393,7 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
         let (_, resumed) = ask("POST", resume_path(), Some(ann_desk)).await;
         assert_eq!(
             resumed,
-            json!({ "resumed": [{ "scope": "main", "why": "failing" }] })
+            json!({ "resumed": [{ "scope": "main", "why": "failing" }], "stays": [] })
         );
 
         let (status, read) = ask("GET", state_path(), Some(bob_jwt)).await;
