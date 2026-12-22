@@ -449,6 +449,11 @@ async fn a_write_with_nothing_or_something_wrong_in_it_is_refused_before_any_req
             "Nothing to change",
         ),
         (
+            "linear.issue_bulk_update",
+            json!({ "identifiers": [ISSUE_UUID], "state_id": "s", "label_ids": ["l"] }),
+            "linear.issue_labels_bulk_update",
+        ),
+        (
             "linear.issue_labels_update",
             json!({ "identifier": ISSUE_UUID }),
             "add, remove or set",
@@ -1402,6 +1407,12 @@ async fn issue_list_sends_every_filter_value_as_a_variable() {
         &server,
         "linear.issue_list",
         json!({ "state": state, "priority": 2, "assignee_id": "u1" }),
+    )
+    .await);
+    ok(&call(
+        &server,
+        "linear.issue_list",
+        json!({ "rich": true, "updated_since": "-P1D", "after": "c1", "open_only": true, "completed_since": "-P7D", "project_id": "p", "parent_id": "x" }),
     )
     .await);
     let (query, variables) = sent(&server, "issues").await.remove(0);

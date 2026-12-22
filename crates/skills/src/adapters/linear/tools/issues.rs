@@ -172,6 +172,9 @@ pub(super) fn specs() -> Vec<ToolSpec> {
                 &["identifiers"],
             ),
             handler(|call: Call| async move {
+                if !call.input["label_ids"].is_null() {
+                    return Err(eyre!("Labels change with linear.issue_labels_bulk_update, not here"));
+                }
                 let input = changes(BULK_FIELDS, &call.input)?;
                 let ids = issue_ids(&call.client, &string_list(&call.input["identifiers"], "identifiers")?).await?;
                 let issues = BATCH_UPDATE
