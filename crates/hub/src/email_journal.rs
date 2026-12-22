@@ -329,20 +329,23 @@ mod tests {
     async fn a_job_is_kept_as_it_goes_and_read_back_only_by_its_owner() {
         with_test_pool(PgMailJournal::build_pool, |pool| async move {
             let journal = PgMailJournal::with_pool(pool).await.unwrap();
-            let mut first = job("j1", "kat", "home");
+            let mut first = job("j1", "robin", "home");
             journal.save(&first).await.unwrap();
             first.pending = UidSet::parse("501:300000").unwrap();
             first.state = JobState::Done;
             journal.save(&first).await.unwrap();
-            assert_eq!(journal.get("kat", "j1").await.unwrap(), Some(first.clone()));
+            assert_eq!(
+                journal.get("robin", "j1").await.unwrap(),
+                Some(first.clone())
+            );
             assert_eq!(journal.get("bob", "j1").await.unwrap(), None);
 
-            let mut second = job("j2", "kat", "home");
+            let mut second = job("j2", "robin", "home");
             second.created = first.created + chrono::Duration::seconds(5);
             journal.save(&second).await.unwrap();
-            journal.save(&job("j3", "kat", "work")).await.unwrap();
+            journal.save(&job("j3", "robin", "work")).await.unwrap();
             assert_eq!(
-                journal.latest("kat", "home").await.unwrap().map(|j| j.id),
+                journal.latest("robin", "home").await.unwrap().map(|j| j.id),
                 Some("j2".to_string())
             );
             assert_eq!(journal.latest("bob", "home").await.unwrap(), None);
@@ -361,7 +364,7 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|(p, _)| !p.is_empty()));
-            let kept = journal.get("kat", "j1").await.unwrap().unwrap();
+            let kept = journal.get("robin", "j1").await.unwrap().unwrap();
             assert_eq!(
                 kept.state,
                 JobState::Done,
@@ -376,7 +379,7 @@ mod tests {
     async fn batches_are_kept_one_row_each_and_undo_takes_them_off() {
         with_test_pool(PgMailJournal::build_pool, |pool| async move {
             let journal = PgMailJournal::with_pool(pool).await.unwrap();
-            let mut moving = job("j1", "kat", "home");
+            let mut moving = job("j1", "robin", "home");
             moving.in_flight = Some(batch(1));
             journal.save(&moving).await.unwrap();
             for from in [1, 501, 1001] {
@@ -385,7 +388,7 @@ mod tests {
                 journal.save(&moving).await.unwrap();
             }
             assert_eq!(
-                journal.get("kat", "j1").await.unwrap(),
+                journal.get("robin", "j1").await.unwrap(),
                 Some(moving.clone())
             );
             let rows: i64 = journal
@@ -401,7 +404,7 @@ mod tests {
             moving.state = JobState::Undoing;
             moving.done.pop();
             journal.save(&moving).await.unwrap();
-            assert_eq!(journal.get("kat", "j1").await.unwrap(), Some(moving));
+            assert_eq!(journal.get("robin", "j1").await.unwrap(), Some(moving));
         })
         .await;
     }
@@ -411,22 +414,22 @@ mod tests {
         with_test_pool(PgMailJournal::build_pool, |pool| async move {
             let journal = PgMailJournal::with_pool(pool).await.unwrap();
             let base = Utc::now();
-            let mut mine = job("mine", "kat", "home");
+            let mut mine = job("mine", "robin", "home");
             mine.created = base;
-            let mut sorted = job("sorted", "kat", "home");
+            let mut sorted = job("sorted", "robin", "home");
             sorted.origin = Origin::Automation;
             sorted.created = base + chrono::Duration::seconds(5);
-            let mut undone = job("undone", "kat", "home");
+            let mut undone = job("undone", "robin", "home");
             undone.state = JobState::Undone;
             undone.created = base + chrono::Duration::seconds(10);
-            let mut past = job("past", "kat", "home");
+            let mut past = job("past", "robin", "home");
             past.state = JobState::Irreversible;
             past.created = base + chrono::Duration::seconds(15);
             for j in [&mine, &sorted, &undone, &past] {
                 journal.save(j).await.unwrap();
             }
             assert_eq!(
-                journal.latest("kat", "home").await.unwrap().map(|j| j.id),
+                journal.latest("robin", "home").await.unwrap().map(|j| j.id),
                 Some("mine".to_string())
             );
         })
@@ -496,10 +499,10 @@ mod tests {
     async fn jobs_untouched_for_two_weeks_are_let_go() {
         with_test_pool(PgMailJournal::build_pool, |pool| async move {
             let journal = PgMailJournal::with_pool(pool).await.unwrap();
-            let mut old = job("old", "kat", "home");
+            let mut old = job("old", "robin", "home");
             old.done.push(batch(1));
             journal.save(&old).await.unwrap();
-            journal.save(&job("new", "kat", "home")).await.unwrap();
+            journal.save(&job("new", "robin", "home")).await.unwrap();
             journal
                 .pool
                 .get()
@@ -512,8 +515,8 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(journal.prune().await.unwrap(), 1);
-            assert_eq!(journal.get("kat", "old").await.unwrap(), None);
-            assert!(journal.get("kat", "new").await.unwrap().is_some());
+            assert_eq!(journal.get("robin", "old").await.unwrap(), None);
+            assert!(journal.get("robin", "new").await.unwrap().is_some());
         })
         .await;
     }

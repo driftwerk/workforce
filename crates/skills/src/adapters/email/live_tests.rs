@@ -48,7 +48,7 @@ fn user() -> String {
 
 fn ask(selection: &Selection) -> bulk::Ask<'_> {
     bulk::Ask {
-        owner: "kat",
+        owner: "robin",
         account: "it",
         tool: "email.move",
         origin: Origin::Person,
@@ -188,7 +188,7 @@ async fn live_two_thousand_messages_move_over_several_calls_and_undo() {
         bulk::run(&mut session, &mailbox, &mut job, budget, Some(&journal))
             .await
             .unwrap();
-        job = journal.get("kat", &job.id).await.unwrap().unwrap();
+        job = journal.get("robin", &job.id).await.unwrap().unwrap();
     }
     assert!(
         calls >= 2,

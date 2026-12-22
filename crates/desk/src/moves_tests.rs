@@ -362,7 +362,7 @@ impl Names for N {
         match agent {
             "mia" => "Mia".into(),
             "sarah" => "Sarah".into(),
-            "desk" => "Kat".into(),
+            "desk" => "Robin".into(),
             other => other.into(),
         }
     }
@@ -420,7 +420,7 @@ fn each_effect_reads_in_plain_words() {
             from: Some("desk".into()),
             to: "mia".into()
         }),
-        "Mia receives only the note below from Kat.",
+        "Mia receives only the note below from Robin.",
         "the main boss, renamed, is a boss like any"
     );
     let facts = Effect::Handover {

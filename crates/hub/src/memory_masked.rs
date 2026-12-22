@@ -162,7 +162,7 @@ mod tests {
     fn about(content: &str, tags: Vec<String>) -> Memory {
         Memory {
             tags,
-            ..Memory::new(content, MemoryLayer::Episodic, AgentId::new("kat"))
+            ..Memory::new(content, MemoryLayer::Episodic, AgentId::new("robin"))
         }
     }
 
