@@ -1298,7 +1298,7 @@ mod tests {
         with_test_pool(crate::store::build_pool, |pool| async move {
             let s = DeskStore::with_pool(pool).await.unwrap();
             let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-            let boss = Party::manager("boss-1", "Kat");
+            let boss = Party::manager("boss-1", "Robin");
             let since = crate::crew::now();
             let sent = |to: Uuid, from: &Party| {
                 LineMessage::new(

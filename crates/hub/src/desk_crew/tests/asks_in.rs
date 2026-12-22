@@ -77,13 +77,14 @@ async fn a_jobs_asks_open_in_the_boss_chat_and_only_the_person_decides_them() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
-        let (kat, _) = agent_configured(&base, "kat", "ok", &[], |c| c.desk.enabled = true).await;
+        let (robin, _) =
+            agent_configured(&base, "robin", "ok", &[], |c| c.desk.enabled = true).await;
         let (overseer, crew, _d, llm) = overseeing(
             &base,
             pool,
             "ok",
             super::decides_at_once::THEIRS,
-            std::slice::from_ref(&kat),
+            std::slice::from_ref(&robin),
         )
         .await;
         let person = uuid::Uuid::new_v4().to_string();
@@ -94,21 +95,21 @@ async fn a_jobs_asks_open_in_the_boss_chat_and_only_the_person_decides_them() {
         overseer.sessions.save(&dm).unwrap();
         let store: Arc<dyn PendingApprovalStore> =
             Arc::new(SqlitePendingApprovalStore::in_memory().unwrap());
-        for service in [&kat, &overseer] {
+        for service in [&robin, &overseer] {
             service.set_pending_approval_store(Arc::clone(&store));
         }
         let (_, o) = crew.overseer_service().unwrap();
         assert!(crew.unbound(&o), "the boss acts fully");
 
-        let first = asked_of(&store, &kat, &person, "r1");
-        crate::approvals::slack::deliver_routed_for_invocations(&kat, &[first]).await;
+        let first = asked_of(&store, &robin, &person, "r1");
+        crate::approvals::slack::deliver_routed_for_invocations(&robin, &[first]).await;
         let routed = crate::agent_registry::AgentRegistry::routed_delivery(&crew.state.registry);
         let queued = |request_id: &str| {
-            let asked = asked_of(&store, &kat, &person, request_id);
+            let asked = asked_of(&store, &robin, &person, request_id);
             crate::approvals::slack::hand_off(
                 &routed,
                 crate::hosts::RoutedApproval {
-                    agent_id: kat.agent_id.to_string(),
+                    agent_id: robin.agent_id.to_string(),
                     request_id: request_id.into(),
                     tool_name: asked.tool_name,
                     detail: "entry".into(),
@@ -135,12 +136,12 @@ async fn a_jobs_asks_open_in_the_boss_chat_and_only_the_person_decides_them() {
             "one card in the boss chat for the burst: {posted:?}"
         );
         assert!(
-            cards(&kat, &person).is_empty(),
+            cards(&robin, &person).is_empty(),
             "nothing in the agent's own chat"
         );
         let text = &posted[0].content;
         for said in [
-            "Kat wants to update an entry in Ledger.",
+            "Robin wants to update an entry in Ledger.",
             "From the scheduled job “Daily books”.",
             "Changes your books",
             "Only you can decide this; Desk won't decide it for you.",
@@ -185,7 +186,7 @@ async fn a_jobs_asks_open_in_the_boss_chat_and_only_the_person_decides_them() {
         assert!(!store.get("r1").unwrap().unwrap().is_pending());
 
         crate::sentinel_switch::flip(
-            &kat,
+            &robin,
             None,
             crate::sentinel_switch::Change {
                 asks: None,
@@ -199,9 +200,9 @@ async fn a_jobs_asks_open_in_the_boss_chat_and_only_the_person_decides_them() {
         )
         .await
         .unwrap();
-        let third = asked_of(&store, &kat, &person, "r3");
-        crate::approvals::slack::deliver_routed_for_invocations(&kat, &[third]).await;
-        let own = cards(&kat, &person);
+        let third = asked_of(&store, &robin, &person, "r3");
+        crate::approvals::slack::deliver_routed_for_invocations(&robin, &[third]).await;
+        let own = cards(&robin, &person);
         assert_eq!(own.len(), 1, "asks_in = agent: its own chat");
         assert!(!own[0].content.contains("Only you can decide this"));
         queued("r4");
@@ -209,8 +210,11 @@ async fn a_jobs_asks_open_in_the_boss_chat_and_only_the_person_decides_them() {
             store.get("r4").unwrap().and_then(|row| row.card)
         })
         .await;
-        assert_eq!(store.get("r4").unwrap().unwrap().card.unwrap().agent, "kat");
-        assert_eq!(cards(&kat, &person).len(), 1, "on the same card");
+        assert_eq!(
+            store.get("r4").unwrap().unwrap().card.unwrap().agent,
+            "robin"
+        );
+        assert_eq!(cards(&robin, &person).len(), 1, "on the same card");
         assert_eq!(
             cards(&overseer, &person).len(),
             1,
@@ -228,8 +232,8 @@ async fn the_boss_changes_where_its_agents_asks_open_only_on_the_persons_word() 
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
-        let (kat, _) = agent(&base, "kat", "ok").await;
-        *kat.owner_override.write() = Some((
+        let (robin, _) = agent(&base, "robin", "ok").await;
+        *robin.owner_override.write() = Some((
             Some(PERSON.into()),
             workforce_common::settings::OwnerType::User,
         ));
@@ -238,7 +242,7 @@ async fn the_boss_changes_where_its_agents_asks_open_only_on_the_persons_word() 
             pool,
             "ok",
             "[oversight]\nenabled = true\n",
-            std::slice::from_ref(&kat),
+            std::slice::from_ref(&robin),
         )
         .await;
         let (_, oversight) = crew.overseer_service().unwrap();
@@ -249,18 +253,20 @@ async fn the_boss_changes_where_its_agents_asks_open_only_on_the_persons_word() 
             turn: workforce_desk::crew::Turn::Main,
         };
         let read = crew
-            .asks_in_tool(&b, &json!({ "agent": "kat" }))
+            .asks_in_tool(&b, &json!({ "agent": "robin" }))
             .await
             .unwrap();
         assert!(
             read.as_str().unwrap().contains("your boss's chat"),
             "{read}"
         );
-        let change = json!({ "agent": "kat", "asks_in": "agent" });
+        let change = json!({ "agent": "robin", "asks_in": "agent" });
         let refused = crew.asks_in_tool(&b, &change).await.unwrap_err();
         assert!(refused.contains("Only the person"), "{refused}");
         assert_eq!(
-            crate::sentinel_asks::sentinel_in(&kat, None).await.asks_in,
+            crate::sentinel_asks::sentinel_in(&robin, None)
+                .await
+                .asks_in,
             AsksIn::Boss
         );
         assert!(crew
@@ -274,7 +280,7 @@ async fn the_boss_changes_where_its_agents_asks_open_only_on_the_persons_word() 
             .unwrap();
         crew.person_turns.lock().insert(
             dm.id.clone(),
-            "ask me about kat's jobs in her own chat".into(),
+            "ask me about robin's jobs in her own chat".into(),
         );
         let changed = workforce_agent::runner::CURRENT_SESSION_ID
             .scope(dm.id.clone(), crew.asks_in_tool(&b, &change))
@@ -285,7 +291,9 @@ async fn the_boss_changes_where_its_agents_asks_open_only_on_the_persons_word() 
             "{changed}"
         );
         assert_eq!(
-            crate::sentinel_asks::sentinel_in(&kat, None).await.asks_in,
+            crate::sentinel_asks::sentinel_in(&robin, None)
+                .await
+                .asks_in,
             AsksIn::Agent
         );
         crew.person_turns.lock().remove(&dm.id);

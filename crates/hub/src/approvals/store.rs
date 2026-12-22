@@ -310,7 +310,7 @@ pub(crate) fn trust_contract(store: &dyn PendingApprovalStore) {
     let now = Utc::now().trunc_subsecs(0);
     let trust = Trust {
         person: "alice".into(),
-        agent: "kat".into(),
+        agent: "robin".into(),
         tool: "freeagent.bank_transaction_explanation_create".into(),
         connection: Some("Acme".into()),
     };

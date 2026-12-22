@@ -299,36 +299,60 @@ mod tests {
 
     #[test]
     fn a_batch_is_one_person_agent_action_connection_and_place() {
-        let at = |place: &Place| place.key("kat");
+        let at = |place: &Place| place.key("robin");
         let books = Place::Conversation(target("desk:dm-1"));
-        let one = batch_id("p1", "kat", "freeagent.explain", Some("Acme"), &at(&books));
+        let one = batch_id(
+            "p1",
+            "robin",
+            "freeagent.explain",
+            Some("Acme"),
+            &at(&books),
+        );
         assert_eq!(one.len(), 32);
         assert_eq!(
             one,
-            batch_id("p1", "kat", "freeagent.explain", Some("Acme"), &at(&books))
+            batch_id(
+                "p1",
+                "robin",
+                "freeagent.explain",
+                Some("Acme"),
+                &at(&books)
+            )
         );
         for other in [
-            batch_id("p2", "kat", "freeagent.explain", Some("Acme"), &at(&books)),
+            batch_id(
+                "p2",
+                "robin",
+                "freeagent.explain",
+                Some("Acme"),
+                &at(&books),
+            ),
             batch_id("p1", "sam", "freeagent.explain", Some("Acme"), &at(&books)),
             batch_id(
                 "p1",
-                "kat",
+                "robin",
                 "freeagent.unexplain",
                 Some("Acme"),
                 &at(&books),
             ),
-            batch_id("p1", "kat", "freeagent.explain", Some("Other"), &at(&books)),
-            batch_id("p1", "kat", "freeagent.explain", None, &at(&books)),
             batch_id(
                 "p1",
-                "kat",
+                "robin",
+                "freeagent.explain",
+                Some("Other"),
+                &at(&books),
+            ),
+            batch_id("p1", "robin", "freeagent.explain", None, &at(&books)),
+            batch_id(
+                "p1",
+                "robin",
                 "freeagent.explain",
                 Some("Acme"),
                 &at(&Place::Floor),
             ),
             batch_id(
                 "p1",
-                "kat",
+                "robin",
                 "freeagent.explain",
                 Some("Acme"),
                 &at(&Place::Conversation(target("desk:dm-2"))),
@@ -363,13 +387,13 @@ mod tests {
             ..super::super::store::pending_fixture("r1")
         };
         assert_eq!(
-            asking("Kat", &view, &row, None),
-            "Kat wants to create a bank transaction explanation in FreeAgent.\n\
+            asking("Robin", &view, &row, None),
+            "Robin wants to create a bank transaction explanation in FreeAgent.\n\
              From the scheduled job “Daily books”.\nWrites to your books"
         );
         assert_eq!(
-            asking("Kat", &view, &row, Some("Atlas")),
-            "Kat wants to create a bank transaction explanation in FreeAgent.\n\
+            asking("Robin", &view, &row, Some("Atlas")),
+            "Robin wants to create a bank transaction explanation in FreeAgent.\n\
              From the scheduled job “Daily books”.\nWrites to your books\n\
              Only you can decide this; Atlas won't decide it for you."
         );

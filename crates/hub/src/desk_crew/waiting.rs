@@ -1262,7 +1262,7 @@ mod tests {
         let _ = waits_on_answer("İİİİ until Desk answers; K your call", "Desk");
     }
 
-    /// A boss renamed Kat is waited on by its name.
+    /// A boss renamed Robin is waited on by its name.
     #[test]
     fn a_session_waiting_on_its_boss_by_its_name_waits_on_it() {
         use workforce_desk::crew::Party;
@@ -1275,31 +1275,41 @@ mod tests {
             origin: None,
             turn: None,
         };
-        let kat = Party::manager("desk", "Kat");
+        let robin = Party::manager("desk", "Robin");
         let t0 = Utc::now() - chrono::Duration::minutes(10);
         let at = |m: i64| t0 + chrono::Duration::minutes(m);
         let said = |text: &str, m: i64| {
-            let mut l =
-                LineMessage::new(session.clone(), kat.clone(), LineKind::Tell, text.into(), 1);
+            let mut l = LineMessage::new(
+                session.clone(),
+                robin.clone(),
+                LineKind::Tell,
+                text.into(),
+                1,
+            );
             l.at = at(m);
             l
         };
         let told = |text: &str, m: i64| {
-            let mut l =
-                LineMessage::new(kat.clone(), session.clone(), LineKind::Tell, text.into(), 1);
+            let mut l = LineMessage::new(
+                robin.clone(),
+                session.clone(),
+                LineKind::Tell,
+                text.into(),
+                1,
+            );
             l.at = at(m);
             l.delivery = Delivery::Delivered;
             l.delivered_at = Some(at(m));
             l
         };
         let waiting = said(
-            "Migration staged. I'm changing nothing until Kat answers.",
+            "Migration staged. I'm changing nothing until Robin answers.",
             0,
         );
         assert!(waiting_in(std::slice::from_ref(&waiting), "desk", s).is_some());
         let held = [
             said("Migration staged.", 0),
-            told("Wait for Kat's go-ahead before you run it.", 1),
+            told("Wait for Robin's go-ahead before you run it.", 1),
             said("Understood.", 2),
         ];
         assert!(waiting_in(&held, "desk", s).is_some());
@@ -1313,15 +1323,21 @@ mod tests {
 
     #[test]
     fn a_wait_on_the_boss_by_its_name_waits_on_it() {
-        assert!(waits_on_answer("Holding until Kat answers.", "Kat"));
-        assert!(waits_on_answer("Nothing more from me until Kat.", "Kat"));
+        assert!(waits_on_answer("Holding until Robin answers.", "Robin"));
+        assert!(waits_on_answer(
+            "Nothing more from me until Robin.",
+            "Robin"
+        ));
         assert!(
-            waits_on_answer("Holding until Desk answers.", "Kat"),
+            waits_on_answer("Holding until Desk answers.", "Robin"),
             "the line's address"
         );
-        assert!(!waits_on_answer("Holding until Kat answers.", "Mia"));
-        assert!(!waits_on_answer("Ran it until Katalog finished.", "Kat"));
-        assert!(waits_on_answer("Holding until Kat\u{2019}s answer.", "Kat"));
+        assert!(!waits_on_answer("Holding until Robin answers.", "Mia"));
+        assert!(!waits_on_answer("Ran it until Robinson finished.", "Robin"));
+        assert!(waits_on_answer(
+            "Holding until Robin\u{2019}s answer.",
+            "Robin"
+        ));
         assert!(!waits_on_answer("Ran it until it finished.", "It"));
     }
 
@@ -1347,11 +1363,17 @@ mod tests {
             )
         };
         assert!(waits_for_answer(&to("Desk", "Holding until Desk answers.")));
-        assert!(waits_for_answer(&to("Kat", "Holding until Desk answers.")));
-        assert!(waits_for_answer(&to("Kat", "Holding until Kat answers.")));
+        assert!(waits_for_answer(&to(
+            "Robin",
+            "Holding until Desk answers."
+        )));
+        assert!(waits_for_answer(&to(
+            "Robin",
+            "Holding until Robin answers."
+        )));
         assert!(!waits_for_answer(&to(
             "Desk",
-            "Ran it until Kat's tests passed."
+            "Ran it until Robin's tests passed."
         )));
     }
 

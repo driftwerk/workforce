@@ -24,13 +24,13 @@ use super::SealedMemory;
 use crate::memory_tool::MemoryTool;
 use crate::notes_tool::NotesTool;
 
-struct Kat {
+struct Robin {
     sealed: Arc<SealedMemory>,
     store: Arc<dyn MemoryStore>,
     dir: tempfile::TempDir,
 }
 
-impl Kat {
+impl Robin {
     fn new() -> Self {
         Self {
             sealed: sealed().0,
@@ -49,7 +49,7 @@ impl Kat {
     }
 
     async fn memory(&self, input: Value) -> (bool, Value, Option<String>) {
-        let got = self.memory_as("kat").execute(input).await.unwrap();
+        let got = self.memory_as("robin").execute(input).await.unwrap();
         (got.success, got.output, got.error)
     }
 
@@ -57,7 +57,7 @@ impl Kat {
         let got = NotesTool::with_store(
             self.dir.path().to_path_buf(),
             Arc::clone(&self.store),
-            AgentId::new("kat"),
+            AgentId::new("robin"),
         )
         .with_sealed(Arc::clone(&self.sealed))
         .execute(input)
@@ -137,21 +137,23 @@ async fn in_slack_command<F: Future>(channel: &str, chat: bool, fut: F) -> F::Ou
         .await
 }
 
-/// Ann keeps one item of each kind with Kat in her Desk DM: what her bank
+/// Ann keeps one item of each kind with Robin in her Desk DM: what her bank
 /// said, and what she asked be kept between them.
-async fn ann_keeps(kat: &Kat) {
+async fn ann_keeps(robin: &Robin) {
     as_person(
         "ann",
         in_desk_dm(async {
             conversation(async {
                 workforce_agent::personal::calling("bank.transactions");
-                let (ok, out, _) = kat.remember("rent leaves NatWest on the 3rd", false).await;
+                let (ok, out, _) = robin
+                    .remember("rent leaves NatWest on the 3rd", false)
+                    .await;
                 assert!(ok);
                 assert_eq!(out["scopes"], json!(["bank"]));
             })
             .await;
             conversation(async {
-                let (ok, out, _) = kat
+                let (ok, out, _) = robin
                     .remember("the dentist visit is about an abscess", true)
                     .await;
                 assert!(ok);
@@ -165,14 +167,14 @@ async fn ann_keeps(kat: &Kat) {
 
 #[tokio::test]
 async fn a_bank_read_turn_keeps_sealed_never_in_the_memory_store_and_a_later_dm_recalls_it() {
-    let kat = Kat::new();
+    let robin = Robin::new();
     as_person(
         "ann",
         in_desk_dm(conversation(async {
-            let (ok, _, _) = kat.remember("likes short answers", false).await;
+            let (ok, _, _) = robin.remember("likes short answers", false).await;
             assert!(ok);
             workforce_agent::personal::calling("bank.balances");
-            let (ok, out, _) = kat
+            let (ok, out, _) = robin
                 .memory(json!({
                     "action": "remember",
                     "content": "balance is £212 on the 20th",
@@ -188,7 +190,7 @@ async fn a_bank_read_turn_keeps_sealed_never_in_the_memory_store_and_a_later_dm_
     )
     .await;
     assert_eq!(
-        kat.plain_memories().await,
+        robin.plain_memories().await,
         1,
         "only the plain keep reached memory"
     );
@@ -196,12 +198,12 @@ async fn a_bank_read_turn_keeps_sealed_never_in_the_memory_store_and_a_later_dm_
     let (recalled, read, kept) = as_person(
         "ann",
         in_desk_dm(conversation(async {
-            let recalled = kat.recalled("balance on the 20th").await;
+            let recalled = robin.recalled("balance on the 20th").await;
             let read = (
                 workforce_agent::personal::read(),
                 workforce_agent::personal::scopes(),
             );
-            let (_, kept, _) = kat.remember("wants a cushion of £500", false).await;
+            let (_, kept, _) = robin.remember("wants a cushion of £500", false).await;
             (recalled, read, kept)
         })),
     )
@@ -217,16 +219,16 @@ async fn a_bank_read_turn_keeps_sealed_never_in_the_memory_store_and_a_later_dm_
         "what follows a recall is sealed too"
     );
     assert_eq!(kept["scopes"], json!(["bank"]));
-    assert_eq!(kat.plain_memories().await, 1);
+    assert_eq!(robin.plain_memories().await, 1);
 }
 
 #[tokio::test]
 async fn a_recall_marks_the_session_with_its_scopes() {
     use workforce_common::session::{InMemorySessionStore, Session, SessionStore};
-    let kat = Kat::new();
-    ann_keeps(&kat).await;
+    let robin = Robin::new();
+    ann_keeps(&robin).await;
     let sessions: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
-    let mut session = Session::new("desk", "ann", "kat");
+    let mut session = Session::new("desk", "ann", "robin");
     sessions.save(&session).unwrap();
     as_person(
         "ann",
@@ -234,7 +236,7 @@ async fn a_recall_marks_the_session_with_its_scopes() {
             "D42",
             true,
             conversation(async {
-                assert_eq!(kat.recalled("dentist").await.len(), 1);
+                assert_eq!(robin.recalled("dentist").await.len(), 1);
                 crate::turn_loop::extraction::note_personal_read(&sessions, &mut session, &[]);
             }),
         ),
@@ -247,8 +249,8 @@ async fn a_recall_marks_the_session_with_its_scopes() {
 
 #[tokio::test]
 async fn sealed_items_never_come_back_outside_the_private_place() {
-    let kat = Kat::new();
-    ann_keeps(&kat).await;
+    let robin = Robin::new();
+    ann_keeps(&robin).await;
     let room = DeskPlace::Room {
         room: uuid::Uuid::nil(),
         name: "family".into(),
@@ -258,8 +260,8 @@ async fn sealed_items_never_come_back_outside_the_private_place() {
         "ann",
         with_desk(desk(room, true, false), async {
             (
-                kat.recalled("dentist rent").await,
-                kat.remember("x", true).await.0,
+                robin.recalled("dentist rent").await,
+                robin.remember("x", true).await.0,
             )
         }),
     )
@@ -269,24 +271,28 @@ async fn sealed_items_never_come_back_outside_the_private_place() {
         "ann",
         with_desk(
             desk(DeskPlace::LegacyRoom { slug: "old".into() }, true, false),
-            kat.recalled("dentist"),
+            robin.recalled("dentist"),
         ),
     )
     .await;
     assert!(legacy.is_empty());
 
     for (channel, chat) in [("C123", true), ("G123", true), ("", true), ("D42", false)] {
-        let seen = as_person("ann", in_slack(channel, chat, kat.recalled("dentist rent"))).await;
+        let seen = as_person(
+            "ann",
+            in_slack(channel, chat, robin.recalled("dentist rent")),
+        )
+        .await;
         assert!(seen.is_empty(), "{channel:?} chat={chat}");
     }
-    let unscoped = as_person("ann", kat.recalled("dentist rent")).await;
+    let unscoped = as_person("ann", robin.recalled("dentist rent")).await;
     assert!(
         unscoped.is_empty(),
         "an MCP client, the CLI, a worker: no place at all"
     );
     let command = as_person(
         "ann",
-        in_slack_command("D42", true, kat.recalled("dentist rent")),
+        in_slack_command("D42", true, robin.recalled("dentist rent")),
     )
     .await;
     assert!(
@@ -298,7 +304,7 @@ async fn sealed_items_never_come_back_outside_the_private_place() {
         in_slack(
             "D42",
             true,
-            CURRENT_VOICE_CHANNEL.scope("voice-pe".into(), kat.recalled("dentist")),
+            CURRENT_VOICE_CHANNEL.scope("voice-pe".into(), robin.recalled("dentist")),
         ),
     )
     .await;
@@ -310,24 +316,24 @@ async fn sealed_items_never_come_back_outside_the_private_place() {
             true,
             crate::hub_core::origins::descending_from(
                 Some("monitor".into()),
-                kat.recalled("dentist"),
+                robin.recalled("dentist"),
             ),
         ),
     )
     .await;
     assert!(automated.is_empty());
 
-    let slack_dm = as_person("ann", in_slack("D42", true, kat.recalled("dentist rent"))).await;
+    let slack_dm = as_person("ann", in_slack("D42", true, robin.recalled("dentist rent"))).await;
     assert_eq!(
         slack_dm,
         ["the dentist visit is about an abscess"],
         "the bank never off Desk"
     );
-    let desk_dm = as_person("ann", in_desk_dm(kat.recalled("dentist rent"))).await;
+    let desk_dm = as_person("ann", in_desk_dm(robin.recalled("dentist rent"))).await;
     assert_eq!(desk_dm.len(), 2);
     let call = as_person(
         "ann",
-        with_desk(desk(DeskPlace::Call, true, false), kat.recalled("rent")),
+        with_desk(desk(DeskPlace::Call, true, false), robin.recalled("rent")),
     )
     .await;
     assert_eq!(call, ["rent leaves NatWest on the 3rd"]);
@@ -335,8 +341,8 @@ async fn sealed_items_never_come_back_outside_the_private_place() {
 
 #[tokio::test]
 async fn unwatched_work_recalls_only_naming_the_scope_and_nothing_outward() {
-    let kat = Kat::new();
-    ann_keeps(&kat).await;
+    let robin = Robin::new();
+    ann_keeps(&robin).await;
     let unwatched = |tools: Option<&[&str]>| {
         let whitelist = tools
             .map(|t| ToolWhitelist::for_turn(&t.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
@@ -344,7 +350,7 @@ async fn unwatched_work_recalls_only_naming_the_scope_and_nothing_outward() {
             "ann",
             with_desk(
                 desk(DeskPlace::Dm { thread: None }, false, false),
-                with_tool_whitelist(whitelist, kat.recalled("dentist rent")),
+                with_tool_whitelist(whitelist, robin.recalled("dentist rent")),
             ),
         )
     };
@@ -369,7 +375,7 @@ async fn unwatched_work_recalls_only_naming_the_scope_and_nothing_outward() {
         "ann",
         crate::hub_core::origins::descending_from(
             Some("heartbeat".into()),
-            in_desk_dm(kat.recalled("dentist")),
+            in_desk_dm(robin.recalled("dentist")),
         ),
     )
     .await;
@@ -381,7 +387,7 @@ async fn unwatched_work_recalls_only_naming_the_scope_and_nothing_outward() {
         "ann",
         with_desk(
             desk(DeskPlace::Dm { thread: None }, true, true),
-            kat.recalled("dentist"),
+            robin.recalled("dentist"),
         ),
     )
     .await;
@@ -393,18 +399,18 @@ async fn unwatched_work_recalls_only_naming_the_scope_and_nothing_outward() {
 
 #[tokio::test]
 async fn the_overseer_s_own_conversation_never_keeps_or_recalls_them() {
-    let kat = Kat::new();
-    ann_keeps(&kat).await;
+    let robin = Robin::new();
+    ann_keeps(&robin).await;
     let fence = format!(
-        "kat\t{}family",
+        "robin\t{}family",
         workforce_memory::group_tagged::LINK_BOSS_TAG_PREFIX
     );
     let (seen, kept) = as_person(
         "ann",
         in_desk_dm(CURRENT_MEMORY_FENCE.scope(fence, async {
             (
-                kat.recalled("dentist rent").await,
-                kat.remember("y", true).await,
+                robin.recalled("dentist rent").await,
+                robin.remember("y", true).await,
             )
         })),
     )
@@ -415,12 +421,12 @@ async fn the_overseer_s_own_conversation_never_keeps_or_recalls_them() {
 
 #[tokio::test]
 async fn another_person_or_agent_never_sees_or_forgets_them() {
-    let kat = Kat::new();
-    ann_keeps(&kat).await;
+    let robin = Robin::new();
+    ann_keeps(&robin).await;
     let ann_id = as_person(
         "ann",
         in_desk_dm(async {
-            let (_, out, _) = kat.memory(json!({ "action": "sealed" })).await;
+            let (_, out, _) = robin.memory(json!({ "action": "sealed" })).await;
             out["sealed"][0]["id"].as_str().unwrap().to_string()
         }),
     )
@@ -429,8 +435,9 @@ async fn another_person_or_agent_never_sees_or_forgets_them() {
         "bob",
         in_desk_dm(async {
             (
-                kat.recalled("dentist rent").await,
-                kat.memory(json!({ "action": "forget", "memory_id": ann_id }))
+                robin.recalled("dentist rent").await,
+                robin
+                    .memory(json!({ "action": "forget", "memory_id": ann_id }))
                     .await,
             )
         }),
@@ -441,7 +448,8 @@ async fn another_person_or_agent_never_sees_or_forgets_them() {
     let lex = as_person(
         "ann",
         in_desk_dm(async {
-            kat.memory_as("lex")
+            robin
+                .memory_as("lex")
                 .execute(json!({ "action": "recall", "query": "dentist rent" }))
                 .await
                 .unwrap()
@@ -454,7 +462,7 @@ async fn another_person_or_agent_never_sees_or_forgets_them() {
         "another agent of the same person"
     );
     assert_eq!(
-        as_person("ann", in_desk_dm(kat.recalled("dentist rent")))
+        as_person("ann", in_desk_dm(robin.recalled("dentist rent")))
             .await
             .len(),
         2
@@ -463,24 +471,25 @@ async fn another_person_or_agent_never_sees_or_forgets_them() {
 
 #[tokio::test]
 async fn a_bank_read_run_can_t_seal_below_the_bank() {
-    let kat = Kat::new();
+    let robin = Robin::new();
     let kept = as_person(
         "ann",
         in_desk_dm(conversation(async {
             workforce_agent::personal::calling("bank.transactions");
-            kat.remember("the therapist is paid from the joint account", true)
+            robin
+                .remember("the therapist is paid from the joint account", true)
                 .await
         })),
     )
     .await;
     assert_eq!(kept.1["scopes"], json!(["bank", "private"]));
     assert!(
-        as_person("ann", in_slack("D42", true, kat.recalled("therapist")))
+        as_person("ann", in_slack("D42", true, robin.recalled("therapist")))
             .await
             .is_empty()
     );
     assert_eq!(
-        as_person("ann", in_desk_dm(kat.recalled("therapist")))
+        as_person("ann", in_desk_dm(robin.recalled("therapist")))
             .await
             .len(),
         1
@@ -489,12 +498,12 @@ async fn a_bank_read_run_can_t_seal_below_the_bank() {
 
 #[tokio::test]
 async fn notes_written_after_a_bank_read_are_sealed_and_recalled_later() {
-    let kat = Kat::new();
+    let robin = Robin::new();
     let written = as_person(
         "ann",
         in_desk_dm(conversation(async {
             workforce_agent::personal::calling("bank.accounts");
-            kat.notes(
+            robin.notes(
                 json!({ "action": "append_memory", "content": "the ISA allowance is nearly used" }),
             )
             .await
@@ -503,10 +512,10 @@ async fn notes_written_after_a_bank_read_are_sealed_and_recalled_later() {
     .await;
     assert!(written.0);
     assert_eq!(written.1["status"], "sealed");
-    assert_eq!(kat.plain_memories().await, 0);
+    assert_eq!(robin.plain_memories().await, 0);
     let recalled = as_person(
         "ann",
-        in_desk_dm(conversation(kat.recalled("ISA allowance"))),
+        in_desk_dm(conversation(robin.recalled("ISA allowance"))),
     )
     .await;
     assert_eq!(recalled, ["the ISA allowance is nearly used"]);
@@ -515,12 +524,12 @@ async fn notes_written_after_a_bank_read_are_sealed_and_recalled_later() {
 #[tokio::test]
 async fn forgetting_is_the_person_s_where_the_seal_may_be_read_and_forget_all_reaches_every_scope()
 {
-    let kat = Kat::new();
-    ann_keeps(&kat).await;
+    let robin = Robin::new();
+    ann_keeps(&robin).await;
     let ids = as_person(
         "ann",
         in_desk_dm(async {
-            let (_, out, _) = kat.memory(json!({ "action": "sealed" })).await;
+            let (_, out, _) = robin.memory(json!({ "action": "sealed" })).await;
             out["sealed"]
                 .as_array()
                 .unwrap()
@@ -541,7 +550,7 @@ async fn forgetting_is_the_person_s_where_the_seal_may_be_read_and_forget_all_re
         in_slack(
             "D42",
             true,
-            kat.memory(json!({ "action": "forget", "memory_id": bank_id })),
+            robin.memory(json!({ "action": "forget", "memory_id": bank_id })),
         ),
     )
     .await;
@@ -552,7 +561,11 @@ async fn forgetting_is_the_person_s_where_the_seal_may_be_read_and_forget_all_re
     );
     let in_channel = as_person(
         "ann",
-        in_slack("C1", true, kat.memory(json!({ "action": "forget_sealed" }))),
+        in_slack(
+            "C1",
+            true,
+            robin.memory(json!({ "action": "forget_sealed" })),
+        ),
     )
     .await;
     assert!(!in_channel.0);
@@ -562,7 +575,7 @@ async fn forgetting_is_the_person_s_where_the_seal_may_be_read_and_forget_all_re
             desk(DeskPlace::Dm { thread: None }, false, false),
             with_tool_whitelist(
                 Some(ToolWhitelist::for_turn(&["memory".to_string()])),
-                kat.memory(json!({ "action": "forget_sealed" })),
+                robin.memory(json!({ "action": "forget_sealed" })),
             ),
         ),
     )
@@ -573,25 +586,25 @@ async fn forgetting_is_the_person_s_where_the_seal_may_be_read_and_forget_all_re
         in_slack(
             "D42",
             true,
-            kat.memory(json!({ "action": "forget_sealed" })),
+            robin.memory(json!({ "action": "forget_sealed" })),
         ),
     )
     .await;
     assert_eq!(all.1["forgotten"], 2);
-    assert!(as_person("ann", in_desk_dm(kat.recalled("dentist rent")))
+    assert!(as_person("ann", in_desk_dm(robin.recalled("dentist rent")))
         .await
         .is_empty());
 }
 
 #[tokio::test]
 async fn a_recall_about_something_else_brings_nothing_sealed_and_marks_nothing() {
-    let kat = Kat::new();
-    ann_keeps(&kat).await;
+    let robin = Robin::new();
+    ann_keeps(&robin).await;
     let (seen, read) = as_person(
         "ann",
         in_desk_dm(conversation(async {
             (
-                kat.recalled("what's on the go for us?").await,
+                robin.recalled("what's on the go for us?").await,
                 workforce_agent::personal::read(),
             )
         })),
@@ -613,20 +626,20 @@ fn notes_written(dir: &std::path::Path) -> String {
 
 #[tokio::test]
 async fn remembering_an_iban_keeps_it_sealed_and_a_new_conversation_recalls_it() {
-    let kat = Kat::new();
+    let robin = Robin::new();
     let content = format!("rent goes to {IBAN}");
     let (ok, out, _) = as_person(
         "ann",
-        in_desk_dm(conversation(kat.remember(&content, false))),
+        in_desk_dm(conversation(robin.remember(&content, false))),
     )
     .await;
     assert!(ok);
     assert_eq!(out["status"], "sealed");
     assert_eq!(out["scopes"], json!(["private"]));
-    assert_eq!(kat.plain_memories().await, 0, "nothing plain was kept");
+    assert_eq!(robin.plain_memories().await, 0, "nothing plain was kept");
     let recalled = as_person(
         "ann",
-        in_desk_dm(conversation(kat.recalled("rent goes to"))),
+        in_desk_dm(conversation(robin.recalled("rent goes to"))),
     )
     .await;
     assert_eq!(recalled, [content]);
@@ -634,19 +647,19 @@ async fn remembering_an_iban_keeps_it_sealed_and_a_new_conversation_recalls_it()
 
 #[tokio::test]
 async fn where_it_can_t_be_sealed_it_is_kept_masked() {
-    let kat = Kat::new();
+    let robin = Robin::new();
     let (ok, out, _) = as_person(
         "ann",
         in_slack(
             "C1",
             true,
-            conversation(kat.remember(&format!("supplier account {IBAN}"), false)),
+            conversation(robin.remember(&format!("supplier account {IBAN}"), false)),
         ),
     )
     .await;
     assert!(ok);
     assert!(out["masked"].is_string());
-    let kept: Vec<String> = kat
+    let kept: Vec<String> = robin
         .store
         .list(MemoryFilter::system_unscoped())
         .await
@@ -659,10 +672,10 @@ async fn where_it_can_t_be_sealed_it_is_kept_masked() {
 
 #[tokio::test]
 async fn notes_with_an_iban_are_sealed_in_the_dm_and_masked_elsewhere() {
-    let kat = Kat::new();
+    let robin = Robin::new();
     let (ok, out) = as_person(
         "ann",
-        in_desk_dm(conversation(kat.notes(json!({
+        in_desk_dm(conversation(robin.notes(json!({
             "action": "write_daily",
             "content": format!("paid rent to {IBAN}"),
         })))),
@@ -670,14 +683,14 @@ async fn notes_with_an_iban_are_sealed_in_the_dm_and_masked_elsewhere() {
     .await;
     assert!(ok);
     assert_eq!(out["status"], "sealed");
-    assert!(!notes_written(kat.dir.path()).contains("WEST"));
+    assert!(!notes_written(robin.dir.path()).contains("WEST"));
 
     let (ok, out) = as_person(
         "ann",
         in_slack(
             "C1",
             true,
-            conversation(kat.notes(json!({
+            conversation(robin.notes(json!({
                 "action": "write_daily",
                 "content": format!("supplier paid from {IBAN}"),
             }))),
@@ -686,7 +699,7 @@ async fn notes_with_an_iban_are_sealed_in_the_dm_and_masked_elsewhere() {
     .await;
     assert!(ok);
     assert!(out["masked"].is_string());
-    let kept: Vec<String> = kat
+    let kept: Vec<String> = robin
         .store
         .list(MemoryFilter::system_unscoped())
         .await
@@ -695,35 +708,36 @@ async fn notes_with_an_iban_are_sealed_in_the_dm_and_masked_elsewhere() {
         .map(|m| m.content)
         .collect();
     assert_eq!(kept, ["supplier paid from •••• 5432"]);
-    assert!(!notes_written(kat.dir.path()).contains("WEST"));
+    assert!(!notes_written(robin.dir.path()).contains("WEST"));
 }
 
 #[tokio::test]
 async fn a_read_run_writes_no_note_in_plain_text() {
-    let kat = Kat::new();
+    let robin = Robin::new();
     let (ok, out) = as_person(
         "ann",
         in_desk_dm(conversation(async {
             workforce_agent::personal::calling("bank.balances");
-            kat.notes(json!({
-                "action": "append_memory",
-                "content": "balance is £212",
-            }))
-            .await
+            robin
+                .notes(json!({
+                    "action": "append_memory",
+                    "content": "balance is £212",
+                }))
+                .await
         })),
     )
     .await;
     assert!(ok);
     assert_eq!(out["status"], "sealed");
-    assert!(!notes_written(kat.dir.path()).contains("£212"));
+    assert!(!notes_written(robin.dir.path()).contains("£212"));
 }
 
 #[tokio::test]
 async fn pinning_an_iban_keeps_it_sealed_and_a_read_run_s_pin_too() {
-    let kat = Kat::new();
+    let robin = Robin::new();
     let (ok, out, _) = as_person(
         "ann",
-        in_desk_dm(conversation(kat.memory(json!({
+        in_desk_dm(conversation(robin.memory(json!({
             "action": "pin",
             "content": format!("rent goes to {IBAN}"),
         })))),
@@ -735,12 +749,13 @@ async fn pinning_an_iban_keeps_it_sealed_and_a_read_run_s_pin_too() {
         "ann",
         in_desk_dm(conversation(async {
             workforce_agent::personal::calling("bank.balances");
-            kat.memory(json!({ "action": "pin", "content": "balance is £212" }))
+            robin
+                .memory(json!({ "action": "pin", "content": "balance is £212" }))
                 .await
         })),
     )
     .await;
     assert!(ok);
     assert_eq!(out["status"], "sealed");
-    assert_eq!(kat.plain_memories().await, 0, "nothing plain was kept");
+    assert_eq!(robin.plain_memories().await, 0, "nothing plain was kept");
 }
