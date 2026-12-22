@@ -113,6 +113,10 @@ pub struct BroadcastMessage {
     /// the person in.
     #[serde(skip_serializing)]
     pub thread: Option<String>,
+    /// On a boss's own turn's `turn_alive`, what it is doing once it has
+    /// said nothing for a while.
+    #[serde(skip_serializing)]
+    pub doing: Option<workforce_core::desk::Doing>,
 }
 
 /// The frame that closes a Desk turn's frames.
@@ -173,6 +177,7 @@ impl BroadcastMessage {
             check_in: false,
             since: None,
             thread: None,
+            doing: None,
         }
     }
 
@@ -249,6 +254,7 @@ impl BroadcastMessage {
             check_in: false,
             since: None,
             thread: None,
+            doing: None,
         }
     }
 
@@ -294,10 +300,12 @@ impl BroadcastMessage {
         session_id: impl Into<String>,
         since: chrono::DateTime<chrono::Utc>,
         thread: Option<String>,
+        doing: Option<workforce_core::desk::Doing>,
     ) -> Self {
         Self {
             since: Some(since),
             thread,
+            doing,
             ..Self::silent(session_id, TURN_ALIVE, String::new())
         }
     }

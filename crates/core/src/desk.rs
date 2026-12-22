@@ -1268,6 +1268,26 @@ pub enum TurnPhase {
     Waiting,
 }
 
+/// What a turn that has said nothing for a while is doing, and since when:
+/// what Desk shows on its card in place of a bare "thinking".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Doing {
+    /// Running `tool`.
+    Tool {
+        tool: String,
+        since: chrono::DateTime<chrono::Utc>,
+    },
+    /// The model is at work: it is heard, but says nothing yet.
+    Thinking {
+        since: chrono::DateTime<chrono::Utc>,
+    },
+    /// Nothing is heard of it at all.
+    Quiet {
+        since: chrono::DateTime<chrono::Utc>,
+    },
+}
+
 /// A live turn as it stands: what a Desk that connects mid-turn replaces
 /// its draft with, so the deltas after it carry on from the same text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -7,9 +7,11 @@
 //!   the boss `agent`, each with its standing. A classic boss has none.
 //! - `GET /api/desk/boss/{agent}/work`: what the Floor shows of each of
 //!   them: its work list as a tree, and its open watches.
-//! - `POST /api/desk/boss/{agent}/resume`: lifts the person's Stop, and a
-//!   pause for failing turns, from each of them, and wakes them. While the
-//!   person has stopped all their conversations, only what is beneath that.
+//! - `POST /api/desk/boss/{agent}/resume`: lifts each pause of theirs and
+//!   their channels' the person may lift, by what lifts it (DW-979), and
+//!   wakes them: `{ resumed: [{scope, why}], stays: [{scope, said}] }`,
+//!   what stays paused and why. While the person has stopped all their
+//!   conversations, only what is beneath that.
 //! - `GET /api/desk/boss/{agent}/updates`: the person's update settings for
 //!   their conversation with it, where they are kept, and what waits for
 //!   its roundup; `PUT` changes them (a preset, then any key) as their own
@@ -46,6 +48,7 @@ use workforce_common::oversight::{Cadence, Oversight, Runtime};
 
 use super::hands::HubHands;
 use super::remote::hands::RemoteHands;
+use super::resume::Resumed;
 use super::roundup;
 use super::runner::Hands;
 use super::store::{Conversation, PauseWhy, Tally};
@@ -92,6 +95,8 @@ pub struct Standing {
     pub open_watches: u64,
     /// The banner's words.
     pub said: String,
+    /// Whether the person's Resume lifts its pause, or reads it again now.
+    pub resumable: bool,
 }
 
 /// `c` as its banner shows it at `now`, holding `t`, its times read in `tz`.
@@ -112,6 +117,7 @@ pub fn standing(c: &Conversation, t: Tally, now: DateTime<Utc>, tz: Tz) -> Stand
         said: said(c, t, |at| {
             crate::desk_crew::plan_limit::at_time(at, now, tz)
         }),
+        resumable: c.pause.as_ref().is_some_and(|p| p.why.resumable()),
         paused,
         failures: c.failures,
         pending: t.pending,
@@ -122,12 +128,22 @@ pub fn standing(c: &Conversation, t: Tally, now: DateTime<Utc>, tz: Tz) -> Stand
 
 /// The banner's words for `c`, holding `t`, its times said by `at`.
 fn said(c: &Conversation, t: Tally, at: impl Fn(DateTime<Utc>) -> String) -> String {
-    let Some(pause) = &c.pause else {
-        return match t.given {
+    match &c.pause {
+        Some(pause) => pause_words(pause, c.failures, at),
+        None => match t.given {
             0 => waiting(t),
             _ => "Working.".into(),
-        };
-    };
+        },
+    }
+}
+
+/// Why a conversation is paused for `pause`, its turns failing `failures`
+/// times in a row, and what ends it, in words: its times said by `at`.
+pub(crate) fn pause_words(
+    pause: &super::store::Pause,
+    failures: i32,
+    at: impl Fn(DateTime<Utc>) -> String,
+) -> String {
     let back = |lead: &str| match pause.until {
         Some(until) => format!("{lead} at {}", at(until)),
         None => lead.to_string(),
@@ -152,9 +168,10 @@ fn said(c: &Conversation, t: Tally, at: impl Fn(DateTime<Utc>) -> String) -> Str
         ),
         PauseWhy::Budget => format!("Paused: my budget is spent. {}, or raise it.", back("Back")),
         PauseWhy::Runaway => {
-            "Paused: I ran far more turns than usual. Say \"go on\" to let me continue.".into()
+            "Paused: I ran far more turns than usual. Say \"go on\", or resume, to let me continue."
+                .into()
         }
-        PauseWhy::Failing => format!("{}. {}.", failing(c.failures), back("Trying again")),
+        PauseWhy::Failing => format!("{}. {}.", failing(failures), back("Trying again")),
     }
 }
 
@@ -492,27 +509,51 @@ async fn resume(
         Ok(found) => found,
         Err(refused) => return refused,
     };
+    let limits = limits_of(&r);
     let lifted = async {
-        let mut lifted = Vec::new();
+        let (mut resumed, mut stays) = (Vec::new(), Vec::new());
         for main in theirs(&bosses, &person, &agent, q.scope.as_deref()).await? {
             let children = bosses.store.children(main.id, false).await?;
             for c in std::iter::once(main).chain(children) {
-                if let Some(p) = bosses
-                    .store
-                    .resume(c.id, &[PauseWhy::Stop, PauseWhy::Failing])
-                    .await?
-                {
-                    bosses.bus.kick(c.id).await;
-                    lifted.push(json!({ "scope": c.key.scope, "why": p.why.as_str() }));
+                // A channel paused by a setting stays out of it: main says
+                // so for the family.
+                let asked =
+                    c.child.is_none() || c.pause.as_ref().is_some_and(|p| p.why.resumable());
+                if !asked {
+                    continue;
+                }
+                // Beneath the person's stop of everything, their Stop and a
+                // failing pause go, so neither holds it once that ends.
+                if c.pause.as_ref().map(|p| p.why) == Some(PauseWhy::GlobalStop) {
+                    bosses
+                        .store
+                        .resume(c.id, &[PauseWhy::Stop, PauseWhy::Failing])
+                        .await?;
+                }
+                match super::resume::resume(&bosses, limits.as_deref(), &c).await? {
+                    Resumed::Lifted(why) => {
+                        resumed.push(json!({ "scope": c.key.scope, "why": why.as_str() }))
+                    }
+                    Resumed::Stays(said) => {
+                        stays.push(json!({ "scope": c.key.scope, "said": said }))
+                    }
+                    Resumed::Running => {}
                 }
             }
         }
-        eyre::Ok(lifted)
+        eyre::Ok((resumed, stays))
     };
     match lifted.await {
-        Ok(lifted) => Json(json!({ "resumed": lifted })).into_response(),
+        Ok((resumed, stays)) => Json(json!({ "resumed": resumed, "stays": stays })).into_response(),
         Err(e) => failed(e),
     }
+}
+
+/// The limits this hub weighs its bosses' conversations by, where it does.
+fn limits_of(r: &Routes) -> Option<Arc<super::limit::Limits>> {
+    r.crew
+        .as_ref()
+        .and_then(|crew| crew.conversation_limits().cloned())
 }
 
 /// The hands that run `c` as one conversation now: this hub's Desk's, or

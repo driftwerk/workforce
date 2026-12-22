@@ -260,12 +260,18 @@ async fn a_blocked_item_always_says_who_moves_it() {
 
 /// What only the person can settle is theirs as an item: "Yours: …" in the
 /// update, the item's card answering straight to the session, reminded
-/// until it is; their answer reaches the session and closes it in one line.
+/// (kept outside Needs you) until it is; their answer reaches the session
+/// and closes it in one line.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stall_only_the_person_can_settle_is_their_item_until_answered() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", ACT, &[]).await;
+        super::needs_follow::outside_needs_you(
+            &crew,
+            workforce_desk::needs_you::NeedsFrom::Sessions,
+        )
+        .await;
         crew.set_update_writer(Arc::new(Down));
         crew.look_at_updates().await;
         let s = new_session(&d, dir.path(), "cutover").await;

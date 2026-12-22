@@ -33,6 +33,7 @@ use workforce_common::oversight::{Oversight, Runtime};
 use workforce_desk::crew::{self, PartyKind};
 use workforce_desk::line::{Delivery, LineKind, LineMessage};
 use workforce_desk::model::{SessionState, SessionView};
+use workforce_desk::needs_you::{follows, SourceSetting};
 use workforce_desk::open_item::{ClosedBy, NewItem, OpenItem, OpenKind, WAITING_KEY as KEY};
 use workforce_desk::open_item_store::Opened;
 
@@ -1153,12 +1154,13 @@ impl CrewHub {
     /// Says again each waiting item past its time, on the boss's cadence:
     /// how long its session has waited; never in quiet hours or while the
     /// person is away, and never parked.
-    pub(super) async fn remind_waiting(&self, items: &[OpenItem]) {
+    pub(super) async fn remind_waiting(&self, items: &[OpenItem], sources: &[SourceSetting]) {
         let now = Utc::now();
         let minute = chrono::Duration::from_std(self.timing.minute).unwrap_or_default();
         let tz = self.desk.timezone();
         for i in items.iter().filter(|i| {
             is_waiting(&i.dedupe_key)
+                && !follows(sources, i)
                 && i.state == workforce_desk::open_item::OpenState::Open
                 && i.said()
         }) {

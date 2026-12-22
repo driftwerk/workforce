@@ -235,6 +235,7 @@ fn all_at_once(toml: &str) -> String {
     };
     let own = Cadence::KEYS.iter().any(|k| u.contains_key(k));
     u.entry("quiet_hours").or_insert(toml_edit::value(""));
+    u.entry("needs_you_roundup").or_insert(toml_edit::value(""));
     if own {
         return doc.to_string();
     }
@@ -2438,6 +2439,7 @@ mod items;
 mod learning;
 mod left_alone;
 mod logins;
+mod needs_follow;
 mod needs_you;
 mod one_mind;
 mod one_picture;
