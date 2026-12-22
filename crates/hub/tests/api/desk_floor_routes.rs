@@ -414,7 +414,7 @@ async fn a_routed_approval_needs_its_approver_alone_and_is_decided_once_and_a_ne
             let body = json!({
                 "decisions": requests
                     .iter()
-                    .map(|id| json!({"request_id": id, "choice": "deny"}))
+                    .map(|id| json!({"request_id": id, "choice": "deny_once"}))
                     .collect::<Vec<_>>(),
             });
             let token = token_for(&alice);
