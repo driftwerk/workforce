@@ -78,7 +78,7 @@ impl DeskStore {
             .execute(
                 "UPDATE boss_open_items SET nudges = nudges + $3::INT, next_nudge_at = $4, \
                  nudge_lease = NULL, \
-                 snoozed_until = CASE WHEN snoozed_until <= $5 AND ($3 = 1 OR $4 IS NULL) \
+                 snoozed_until = CASE WHEN snoozed_until <= $5 AND ($3 = 1 OR $4::TIMESTAMPTZ IS NULL) \
                  THEN NULL ELSE snoozed_until END \
                  WHERE id = $1 AND nudges = $2 AND state <> 'closed'",
                 &[&id, &n, &i32::from(counted), &next, &now],
