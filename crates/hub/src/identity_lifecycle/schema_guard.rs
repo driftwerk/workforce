@@ -542,6 +542,8 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     // and counted with their memories.
     ("hub", "data_keys", "identity_id", By(C::Memories)),
     ("hub", "items", "identity_id", By(C::Memories)),
+    ("hub", "entries", "owner", By(C::Library)),
+    ("hub", "feed_watches", "person", By(C::Library)),
     ("hub", "notices", "owner", By(C::Notifications)),
     ("hub", "notice_keys", "owner", By(C::Notifications)),
     ("hub", "notice_prefs", "owner", By(C::Notifications)),

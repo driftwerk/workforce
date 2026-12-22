@@ -1325,6 +1325,9 @@ fn desk_routes(state: Arc<GatewayState>) -> Router {
             // What each agent keeps sealed to the person: theirs to list
             // and forget.
             .merge(crate::sealed::routes::router(Arc::clone(&state)))
+            // The person's Library of feeds, widgets and apps, and the data
+            // of the feeds on their screen.
+            .merge(crate::library::routes::router(Arc::clone(&state)))
             .merge(
                 Router::new()
                     .route("/ws/desk", get(crate::desk_surface::link::handler))
@@ -1868,6 +1871,10 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
                 .then_some(workforce_desk::needs_you::FEATURE),
         )
         .chain((deliveries && crate::sealed::installed().is_some()).then_some(crate::sealed::FEATURE))
+        .chain(
+            (deliveries && crate::library::installed().is_some())
+                .then(|| workforce_common::channels::desk::DeskSignal::Library.feature()),
+        )
         .chain(signals)
         .chain(reads)
         .chain(in_postgres.then_some(DESK_CLIENT_IDS))
@@ -5543,8 +5550,9 @@ async fn session_export(
         authorise_session_read(&state, &headers, query.token.as_deref(), &session_id).await?;
     match service.sessions.export_session(&session_id) {
         Ok(export) => {
-            let value =
+            let mut value =
                 serde_json::to_value(&export).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            workforce_common::financial::mask_json(&mut value);
             Ok(Json(value))
         }
         Err(e) => {

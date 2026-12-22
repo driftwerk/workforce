@@ -260,6 +260,17 @@ static SECRET_PATTERNS: Lazy<Vec<&'static Regex>> =
 /// first names them (`GITHUB_PAT` inside a generic `BEARER_TOKEN`). Each
 /// span's ends must fall on char boundaries, as a regex match's do.
 pub fn redact_spans(text: &str, found: Vec<(usize, usize, &'static str)>) -> String {
+    replace_spans(text, found, |_, label| format!("[REDACTED {label}]"))
+}
+
+/// `text` with each span of `found` (start, end, label) replaced whole by
+/// what `render` makes of the span's text and label, overlapping spans
+/// merged as [`redact_spans`] merges them.
+pub fn replace_spans(
+    text: &str,
+    found: Vec<(usize, usize, &'static str)>,
+    render: impl Fn(&str, &'static str) -> String,
+) -> String {
     if found.is_empty() {
         return text.to_string();
     }
@@ -285,9 +296,7 @@ pub fn redact_spans(text: &str, found: Vec<(usize, usize, &'static str)>) -> Str
     let mut at = 0;
     for (start, end, _, label) in merged {
         out.push_str(&text[at..start]);
-        out.push_str("[REDACTED ");
-        out.push_str(label);
-        out.push(']');
+        out.push_str(&render(&text[start..end], label));
         at = end;
     }
     out.push_str(&text[at..]);
@@ -335,22 +344,31 @@ pub fn contains_secret(input: &str) -> bool {
 /// pathological nesting); deeper leaves are left untouched. Returns
 /// whether any leaf changed. Object keys are not rewritten — only values.
 pub fn redact_json_strings(value: &mut serde_json::Value, max_depth: u8) -> bool {
+    map_json_strings(value, max_depth, &redact_secrets)
+}
+
+/// Rewrites every string leaf of `value` with `f`, in place, to `max_depth`
+/// levels; whether any leaf changed. Object keys are left as they are.
+pub fn map_json_strings(
+    value: &mut serde_json::Value,
+    max_depth: u8,
+    f: &dyn Fn(&str) -> String,
+) -> bool {
     match value {
         serde_json::Value::String(s) => {
-            let redacted = redact_secrets(s);
-            if redacted != *s {
-                *s = redacted;
-                true
-            } else {
-                false
+            let rewritten = f(s);
+            let changed = rewritten != *s;
+            if changed {
+                *s = rewritten;
             }
+            changed
         }
         serde_json::Value::Array(items) if max_depth > 0 => items
             .iter_mut()
-            .fold(false, |acc, v| redact_json_strings(v, max_depth - 1) || acc),
+            .fold(false, |acc, v| map_json_strings(v, max_depth - 1, f) || acc),
         serde_json::Value::Object(map) if max_depth > 0 => map
             .values_mut()
-            .fold(false, |acc, v| redact_json_strings(v, max_depth - 1) || acc),
+            .fold(false, |acc, v| map_json_strings(v, max_depth - 1, f) || acc),
         _ => false,
     }
 }

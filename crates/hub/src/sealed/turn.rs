@@ -109,6 +109,41 @@ where
     })
 }
 
+/// What a keep that couldn't be sealed is told of its bank details.
+pub(crate) const KEPT_MASKED: &str = "Its bank and financial details are kept masked (their last four) because it couldn't be kept sealed here:";
+
+/// How a keep of content holding a bank or financial identifier went.
+pub(crate) enum FinancialKeep {
+    /// Kept sealed to the person: the tool's answer.
+    Sealed(Value),
+    /// Not kept: the person keeps as much sealed as one may.
+    Full,
+    /// To be kept plain, masked: the content to keep, and the note saying why.
+    Masked { content: String, note: String },
+}
+
+/// Keeps `content`, which holds a bank or financial identifier, sealed to
+/// the person in scope with `agent` ([`PRIVATE`] and every scope the turn
+/// read); where it can't be sealed, the content masked to keep plain.
+pub(crate) async fn keep_financial(
+    memory: Option<Arc<SealedMemory>>,
+    agent: &str,
+    content: &str,
+) -> Result<FinancialKeep> {
+    let sealed = match in_turn(memory, agent) {
+        Ok(turn) => turn.keep(content, true).await?,
+        Err(why) => Err(why),
+    };
+    Ok(match sealed {
+        Ok(item) => FinancialKeep::Sealed(kept(&item)),
+        Err(SEALED_FULL) => FinancialKeep::Full,
+        Err(why) => FinancialKeep::Masked {
+            content: workforce_common::financial::masked_text(content),
+            note: format!("{KEPT_MASKED} {why}"),
+        },
+    })
+}
+
 pub(crate) fn scopes_of(items: &[SealedItem]) -> Scopes {
     items
         .iter()

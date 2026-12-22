@@ -207,6 +207,15 @@ pub struct Wait {
     pub options: Option<Vec<String>>,
 }
 
+impl Wait {
+    fn masked(self) -> Self {
+        Self {
+            ask: workforce_common::financial::masked_text(&self.ask),
+            ..self
+        }
+    }
+}
+
 /// Work a turn started that runs on while the turn itself waits for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Background {
@@ -373,6 +382,49 @@ pub enum TurnOp {
 }
 
 impl TurnOp {
+    /// The op as the log keeps it: every text it carries (what the turn was
+    /// asked, is doing, waits on, answered or asked) with its bank and
+    /// financial identifiers masked ([`workforce_common::financial`]).
+    pub fn masked(self) -> Self {
+        let mask = |text: String| workforce_common::financial::masked_text(&text);
+        match self {
+            Self::Begin {
+                mut turn,
+                by_person,
+            } => {
+                turn.task = turn.task.map(mask);
+                turn.doing = turn.doing.map(mask);
+                turn.answer = turn.answer.map(mask);
+                turn.question = turn.question.map(|q| q.masked());
+                turn.waits = turn.waits.into_iter().map(Wait::masked).collect();
+                Self::Begin { turn, by_person }
+            }
+            Self::Progress { turn, doing, at } => Self::Progress {
+                turn,
+                doing: doing.map(mask),
+                at,
+            },
+            Self::Wait { turn, wait } => Self::Wait {
+                turn,
+                wait: wait.masked(),
+            },
+            Self::End {
+                turn,
+                at,
+                outcome,
+                answer,
+                question,
+            } => Self::End {
+                turn,
+                at,
+                outcome,
+                answer: answer.map(mask),
+                question: question.map(|q| q.masked()),
+            },
+            other => other,
+        }
+    }
+
     /// Whether applying it changes what the floor lists.
     pub fn lists(&self) -> bool {
         !matches!(self, Self::Progress { .. })
@@ -2333,6 +2385,39 @@ mod tests {
             "one each, the latest of what ended; two hours ago is gone by; an agent's \
              turn's own session is the agent's"
         );
+    }
+
+    #[test]
+    fn ops_are_kept_with_identifiers_masked() {
+        let at = Utc::now();
+        let op = TurnOp::End {
+            turn: Uuid::new_v4(),
+            at,
+            outcome: Outcome::Finished,
+            answer: Some("Paid GB82 WEST 1234 5698 7654 32".into()),
+            question: Some(crate::crew::ItemQuestion {
+                text: "Use card 4111 1111 1111 1111?".into(),
+                options: None,
+            }),
+        };
+        match op.masked() {
+            TurnOp::End {
+                answer, question, ..
+            } => {
+                assert_eq!(answer.as_deref(), Some("Paid •••• 5432"));
+                assert_eq!(question.unwrap().text, "Use card •••• 1111?");
+            }
+            other => panic!("{other:?}"),
+        }
+        let progress = TurnOp::Progress {
+            turn: Uuid::new_v4(),
+            doing: Some("sort code 12-34-56".into()),
+            at,
+        };
+        assert!(matches!(
+            progress.masked(),
+            TurnOp::Progress { doing: Some(d), .. } if d == "sort code ••-••-••"
+        ));
     }
 
     #[test]

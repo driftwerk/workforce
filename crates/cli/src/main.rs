@@ -3488,6 +3488,7 @@ async fn spawn_and_wire_agent(
     // on every hub.
     workforce_hub::desk_themes::register(&service);
     workforce_hub::desk_voice::register(&service);
+    workforce_hub::library::tools::register(&service);
     workforce_hub::agent_registry::AgentRegistry::wire_coding_session_tools_for(
         &service,
         Arc::clone(&ctx.project_store),
@@ -3660,7 +3661,7 @@ async fn run() -> Result<()> {
     let is_mcp_serve = command.as_deref() == Some("mcp-serve");
     if command.as_deref() == Some("decide") {
         let _ = tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
+            .with_writer(workforce_common::logging::masked_stderr)
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
                     .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
@@ -5276,6 +5277,13 @@ rules:
                 workforce_hub::external_skills::ExternalSkills::shared(&skills_dir);
             let pictures = workforce_hub::pictures::open(&wf_config).await;
             let notices = workforce_hub::notices::install(&wf_config).await;
+            if let Some(library) = workforce_hub::library::install(&wf_config).await {
+                workforce_hub::library::refresh::start(
+                    library,
+                    Arc::clone(&registry),
+                    background_cancel.clone(),
+                );
+            }
             let boss = workforce_hub::boss::store::open(&wf_config)
                 .await
                 .inspect_err(|e| {
@@ -5837,6 +5845,7 @@ rules:
                 for agent_svc in registry_for_slack.all_services() {
                     workforce_hub::desk_themes::register(&agent_svc);
                     workforce_hub::desk_voice::register(&agent_svc);
+                    workforce_hub::library::tools::register(&agent_svc);
                 }
 
                 // Build the hub-wide knowledge maintenance runner first so
@@ -6515,7 +6524,7 @@ rules:
         }
         Commands::ExecRunner { socket, accept_uid } => {
             let _ = tracing_subscriber::fmt()
-                .with_writer(std::io::stderr)
+                .with_writer(workforce_common::logging::masked_stderr)
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
                         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -6537,7 +6546,7 @@ rules:
         }
         Commands::PtyHolder { socket } => {
             let _ = tracing_subscriber::fmt()
-                .with_writer(std::io::stderr)
+                .with_writer(workforce_common::logging::masked_stderr)
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
                         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -6594,7 +6603,7 @@ rules:
             // Route logs to stderr so stdout stays clean for JSON-RPC.
             // try_init() — yield silently if a subscriber is already installed.
             let _ = tracing_subscriber::fmt()
-                .with_writer(std::io::stderr)
+                .with_writer(workforce_common::logging::masked_stderr)
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
                         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -10385,7 +10394,7 @@ rules:
         Commands::Worker { command } => {
             use workforce_worker::{backup, doctor, refresh, serve, WorkerConfig};
             let _ = tracing_subscriber::fmt()
-                .with_writer(std::io::stderr)
+                .with_writer(workforce_common::logging::masked_stderr)
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
                         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),

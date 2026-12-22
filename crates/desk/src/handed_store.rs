@@ -39,7 +39,15 @@ impl DeskStore {
             .execute(
                 "INSERT INTO handed (agent, id, agent_name, place, words, session, asked_at, taken_at) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, now()) ON CONFLICT (agent, id) DO NOTHING",
-                &[&h.agent, &h.id, &h.agent_name, &h.place, &h.words, &h.session, &h.asked_at],
+                &[
+                    &h.agent,
+                    &h.id,
+                    &h.agent_name,
+                    &h.place,
+                    &workforce_common::financial::masked_text(&h.words),
+                    &h.session,
+                    &h.asked_at,
+                ],
             )
             .await
             .context("keeping a handed request")?;
@@ -201,7 +209,11 @@ impl DeskStore {
         client
             .execute(
                 "INSERT INTO handed_says (agent, handed, text, at) VALUES ($1, $2, $3, now())",
-                &[&h.agent, &h.id, &text],
+                &[
+                    &h.agent,
+                    &h.id,
+                    &workforce_common::financial::masked_text(text),
+                ],
             )
             .await
             .context("keeping a word owed for a handed request")?;

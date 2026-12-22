@@ -457,7 +457,7 @@ impl CostTracker {
             task_type: entry.task_type.map(String::from),
             ticket_id: entry.ticket_id.map(String::from),
             identity_id: entry.identity_id.map(String::from),
-            description: entry.description.map(String::from),
+            description: entry.description.map(crate::financial::masked_text),
             origin: Some(entry.origin),
             billing: Billing::of(entry.served.as_ref()),
             payer: entry.served.as_ref().map(|served| served.payer.clone()),

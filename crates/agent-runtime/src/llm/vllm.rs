@@ -527,11 +527,7 @@ impl VllmClient {
 
                             has_content = true;
 
-                            tracing::info!(
-                                content_len = content.len(),
-                                content = content,
-                                "vLLM stream: text delta"
-                            );
+                            tracing::info!(content_len = content.len(), "vLLM stream: text delta");
 
                             if !content_started {
                                 content_started = true;
