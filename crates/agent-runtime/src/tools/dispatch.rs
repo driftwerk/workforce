@@ -179,17 +179,14 @@ fn gate_with(
     decision: Option<&Decision>,
     gating: Gating,
 ) -> GateOutcome {
-    let request = PolicyRequest {
-        agent_id: gates.agent_id.clone(),
-        tool_name: tool_name.to_string(),
-        parameters: input.clone(),
-        context: PolicyContext {
-            node_id: None,
-            team_id: gates.team_id.clone(),
-            task_id: None,
-            role: gates.role.clone(),
-        },
-    };
+    let request = policy_request(
+        gates.agent_id.clone(),
+        gates.team_id.clone(),
+        gates.role.clone(),
+        tools,
+        tool_name,
+        input,
+    );
     let response = policy.evaluate(&request);
     let response = apply_capability_gate(gates, response, tool_name, input);
     let response = apply_cascade_gate(gates, response, tool_name);
@@ -313,6 +310,42 @@ fn gate_with(
             }
             outcome
         }
+    }
+}
+
+/// The policy request for `agent_id`'s call of `tool_name` with `input`,
+/// saying whether the call writes as its live tool says of it.
+pub fn policy_request(
+    agent_id: AgentId,
+    team_id: Option<String>,
+    role: Option<String>,
+    tools: &ToolRegistry,
+    tool_name: &str,
+    input: &Value,
+) -> PolicyRequest {
+    PolicyRequest {
+        agent_id,
+        tool_name: tool_name.to_string(),
+        parameters: input.clone(),
+        context: PolicyContext {
+            team_id,
+            role,
+            writes: said_writes(tools, tool_name, input),
+            ..PolicyContext::empty()
+        },
+    }
+}
+
+/// Whether a connector's call writes, as its tool says: a call it holds
+/// for a person does, else its effect or its reach say.
+fn said_writes(tools: &ToolRegistry, tool_name: &str, input: &Value) -> Option<bool> {
+    let tool = tools
+        .get(tool_name)
+        .filter(|_| workforce_core::connector::reaches_a_service(tool_name))?;
+    match (tool.approval_requirement_for(input), tool.effect(input)) {
+        (Some(_), _) => Some(true),
+        (None, crate::tools::CallEffect::Connector { write, .. }) => Some(write),
+        (None, _) => (tool.reach(input) == Some(crate::tools::Reach::Reads)).then_some(false),
     }
 }
 
@@ -2998,6 +3031,72 @@ mod tests {
                     asks(&acting(true), &tools, tool, &input),
                     on_its_own,
                     "{tool}, on its own"
+                );
+            }
+        }
+
+        struct ByMethod;
+
+        #[async_trait::async_trait]
+        impl Tool for ByMethod {
+            fn name(&self) -> &str {
+                "freeagent.api"
+            }
+            fn description(&self) -> &str {
+                "by method"
+            }
+            fn input_schema(&self) -> Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn effect(&self, input: &Value) -> crate::tools::CallEffect {
+                crate::tools::CallEffect::Connector {
+                    connector: "freeagent".into(),
+                    write: input["method"] != "GET",
+                }
+            }
+            async fn execute(&self, input: Value) -> eyre::Result<ToolResult> {
+                Ok(ToolResult::success(input, 1))
+            }
+        }
+
+        /// On a hub without Desk, the hub's default asks an agent that acts
+        /// on its own before a connector write, and a call its tool says
+        /// only reads runs.
+        #[test]
+        fn a_team_hubs_default_asks_an_agent_on_its_own_before_a_connector_write() {
+            let tools = registry();
+            tools.register(Arc::new(ByMethod));
+            let policy =
+                permissive_policy().with_defaults(vec![workforce_policy::rules::PolicyRule {
+                    name: "connector-writes-ask".into(),
+                    scope: workforce_policy::rules::PolicyScope::Global,
+                    tool: workforce_policy::rules::CONNECTOR_WRITE_PATTERN.into(),
+                    action: workforce_policy::rules::RuleAction::Ask,
+                    conditions: Vec::new(),
+                    priority: 0,
+                    constitutional: false,
+                }]);
+            let outcome = |tool: &str, input: Value| {
+                as_user(|| gate_tool_call(&acting(true), &policy, &tools, tool, &input))
+            };
+            for (tool, input) in [
+                ("linear.issue_create", serde_json::json!({})),
+                ("freeagent.api", serde_json::json!({"method": "POST"})),
+            ] {
+                match outcome(tool, input) {
+                    GateOutcome::RequireApproval { reason, .. } => {
+                        assert_eq!(reason, workforce_policy::engine::DEFAULT_ASK, "{tool}")
+                    }
+                    other => panic!("{tool} should ask: {other:?}"),
+                }
+            }
+            for (tool, input) in [
+                ("linear.issue_get", serde_json::json!({})),
+                ("freeagent.api", serde_json::json!({"method": "GET"})),
+            ] {
+                assert!(
+                    matches!(outcome(tool, input), GateOutcome::Execute { .. }),
+                    "{tool} should run"
                 );
             }
         }

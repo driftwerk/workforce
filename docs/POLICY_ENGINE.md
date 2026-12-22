@@ -61,7 +61,32 @@ Tool names follow a `category.action` convention. Patterns support:
 |---|---|
 | `filesystem.read` | Exactly `filesystem.read` |
 | `filesystem.*` | Any tool starting with `filesystem.` (read, write, edit, list) |
+| `@destructive` | Any tool whose name deletes, removes or destroys |
+| `@connector_write` | Any call that writes to a connected service (Linear, Jira, FreeAgent, HubSpot, GitHub, Slack, email, …): what the call's tool says it does, else what its name reads as. Browsing, reads and the agent's own setup never match |
 | `*` | All tools |
+
+## Hub Defaults
+
+A hub without `[desk]` (a team or server hub) adds defaults beneath the rules above: every `@connector_write` asks first, and each built-in connector's own suggested approvals are held. A default only decides a call that no rule names: when the first rule a call matches is the catch-all `*`, the stricter of that rule and the defaults decides. A default never opens a call that no rule allows. Any rule naming the call, an `allow` included, overrides the defaults. On a Desk hub there are no defaults, because Desk's own gate and each agent's access level decide its connector calls.
+
+The ask reaches the person on the usual routes: the agent's chat, the boss chat for work with no chat behind it, Slack, or the web UI. An agent that acts on its own is asked too. A WASM skill or a workflow tool step can't ask, so its connector writes are refused until an admin allows them.
+
+An admin lets writes go ahead without asking by naming them in the policy file (`hub.policy_path` or `policies/default.yaml`), which every replica reads:
+
+```yaml
+rules:
+  - { name: allow-all, scope: global, tool: "*", action: allow }
+  # One connector
+  - { name: linear-free, scope: global, tool: "linear.*", action: allow }
+  # One tool
+  - { name: comments-free, scope: global, tool: "jira.add_comment", action: allow }
+  # One agent
+  - { name: bot-free, scope: { agent: "bot" }, tool: "@connector_write", action: allow }
+  # The whole hub
+  - { name: hub-free, scope: global, tool: "@connector_write", action: allow }
+```
+
+A rule added through `/api/policy/rules` names the call too, but it holds only on the replica that took it, and only until that replica restarts.
 
 ### Built-in Tools
 

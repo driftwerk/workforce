@@ -187,6 +187,10 @@ pub struct PolicyContext {
     /// The agent's role (e.g. "developer", "reviewer").
     #[serde(default)]
     pub role: Option<String>,
+    /// Whether this call writes, as its tool says of it; `None` when it
+    /// says nothing and its name decides.
+    #[serde(default)]
+    pub writes: Option<bool>,
 }
 
 impl PolicyContext {
@@ -196,6 +200,7 @@ impl PolicyContext {
             team_id: None,
             task_id: None,
             role: None,
+            writes: None,
         }
     }
 }

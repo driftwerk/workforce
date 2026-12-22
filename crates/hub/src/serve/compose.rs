@@ -4893,7 +4893,56 @@ pub fn load_policy(config: &WorkforceConfig) -> Result<PolicyEngine> {
         info!("No policy file found, using built-in allow-all");
         PolicyEngine::from_yaml(BUILTIN_ALLOW_ALL)?
     };
-    Ok(base.with_constitutional_rules(builtin_constitutional_rules(config)))
+    Ok(base
+        .with_constitutional_rules(builtin_constitutional_rules(config))
+        .with_defaults(hub_defaults(config)))
+}
+
+/// The policy defaults of a hub without `[desk]`, where no rule names a
+/// call: what each compiled-in adapter suggests holding, and every
+/// connector write asking first. A Desk hub has none: Desk's own gate and
+/// each agent's access level decide its connector calls.
+pub(super) fn hub_defaults(config: &WorkforceConfig) -> Vec<workforce_policy::rules::PolicyRule> {
+    use workforce_policy::rules::{PolicyRule, PolicyScope, RuleAction, CONNECTOR_WRITE_PATTERN};
+    let rule = |name: String, tool: String, action: RuleAction| PolicyRule {
+        name,
+        scope: PolicyScope::Global,
+        tool,
+        action,
+        conditions: Vec::new(),
+        priority: 0,
+        constitutional: false,
+    };
+    match config.desk.enabled {
+        true => Vec::new(),
+        false => workforce_skills::adapters::definitions()
+            .into_iter()
+            .flat_map(|skill| {
+                let name = skill.name;
+                skill
+                    .default_policies
+                    .into_iter()
+                    .filter_map(move |policy| {
+                        let action = skill_action(&policy.action)?;
+                        (action != RuleAction::Allow).then(|| {
+                            rule(format!("skill:{name}:{}", policy.tool), policy.tool, action)
+                        })
+                    })
+            })
+            .chain(std::iter::once(rule(
+                "connector-writes-ask".to_string(),
+                CONNECTOR_WRITE_PATTERN.to_string(),
+                RuleAction::Ask,
+            )))
+            .collect(),
+    }
+}
+
+/// The action a skill's default policy names, if it names one.
+pub(super) fn skill_action(action: &str) -> Option<workforce_policy::rules::RuleAction> {
+    serde_json::from_value(serde_json::Value::String(action.to_string()))
+        .inspect_err(|e| warn!(action, error = %e, "Skipping a skill default policy whose action is unknown"))
+        .ok()
 }
 
 /// Tool-specific defaults applied on top of any operator-supplied

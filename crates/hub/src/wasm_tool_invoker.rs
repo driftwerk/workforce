@@ -16,7 +16,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use workforce_agent::tools::registry::ToolRegistry;
 use workforce_agent::tools::ToolResult;
-use workforce_core::policy::{PolicyContext, PolicyDecision, PolicyRequest};
+use workforce_core::policy::PolicyDecision;
 use workforce_core::types::AgentId;
 use workforce_identity::store::IdentityStore;
 use workforce_policy::engine::PolicyEngine;
@@ -290,12 +290,15 @@ impl HubSkillToolInvoker {
         let effect =
             workforce_agent::tools::dispatch::surface_effect_of(&self.registry, tool, args);
         let policy_response = workforce_agent::tools::dispatch::apply_surface_gate(
-            self.policy.evaluate(&PolicyRequest {
-                agent_id: AgentId::new(&ctx.agent_id),
-                tool_name: tool.to_string(),
-                parameters: args.clone(),
-                context: PolicyContext::empty(),
-            }),
+            self.policy
+                .evaluate(&workforce_agent::tools::dispatch::policy_request(
+                    AgentId::new(&ctx.agent_id),
+                    None,
+                    None,
+                    &self.registry,
+                    tool,
+                    args,
+                )),
             effect.as_ref(),
             workforce_agent::runner::current_desk().as_ref(),
             args,
@@ -508,17 +511,19 @@ mod tests {
     use async_trait::async_trait;
     use workforce_agent::tools::{Tool, ToolResult};
 
+    const ALLOW_ALL: &str =
+        "rules:\n  - name: allow-all\n    scope: global\n    tool: \"*\"\n    action: allow\n";
+
     fn invoker_with(registry: Arc<ToolRegistry>) -> HubSkillToolInvoker {
+        invoker_under(registry, PolicyEngine::from_yaml(ALLOW_ALL).unwrap())
+    }
+
+    fn invoker_under(registry: Arc<ToolRegistry>, policy: PolicyEngine) -> HubSkillToolInvoker {
         let runtime =
             tokio::runtime::Handle::try_current().expect("tests run under a tokio runtime");
         HubSkillToolInvoker::new(
             registry,
-            Arc::new(
-                PolicyEngine::from_yaml(
-                    "rules:\n  - name: allow-all\n    scope: global\n    tool: \"*\"\n    action: allow\n",
-                )
-                .unwrap(),
-            ),
+            Arc::new(policy),
             Arc::new(parking_lot::RwLock::new(None)),
             Arc::new(parking_lot::RwLock::new(Arc::new(
                 crate::authz::CapabilityMatrix::default(),
@@ -570,6 +575,35 @@ mod tests {
             out.to_string().contains("linear is off for this agent"),
             "{out}"
         );
+    }
+
+    /// On a hub without Desk a skill can't ask, so its connector write is
+    /// refused with the hub's reason, and its read runs.
+    #[tokio::test]
+    async fn a_skills_connector_write_on_a_team_hub_is_refused_with_the_hubs_reason() {
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register(Arc::new(Named("linear.issue_create")));
+        registry.register(Arc::new(Named("linear.issue_get")));
+        let mut config = workforce_common::settings::WorkforceConfig::default();
+        config.hub.policy_path = None;
+        let invoker = invoker_under(
+            Arc::clone(&registry),
+            crate::serve::load_policy(&config).unwrap(),
+        );
+        let refused = invoker
+            .run(&ctx(), "linear.issue_create", serde_json::json!({}))
+            .await;
+        assert_eq!(refused["success"], serde_json::json!(false), "{refused}");
+        assert!(
+            refused
+                .to_string()
+                .contains(workforce_policy::engine::DEFAULT_ASK),
+            "{refused}"
+        );
+        let read = invoker
+            .run(&ctx(), "linear.issue_get", serde_json::json!({}))
+            .await;
+        assert_eq!(read["success"], serde_json::json!(true), "{read}");
     }
 
     struct Named(&'static str);
