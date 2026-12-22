@@ -1170,3 +1170,29 @@ fn every_freeagent_invoice_bill_and_contact_write_declares_its_view() {
     );
     assert_eq!(contact.action.sentence(1), "add a contact in FreeAgent");
 }
+
+#[tokio::test]
+async fn explaining_a_bank_transaction_may_be_trusted_for_the_day_and_deleting_one_never() {
+    use workforce_agent::tools::registry::ToolRegistry;
+    use workforce_agent::tools::view::trustable_view;
+    let server = MockServer::start().await;
+    let ctx = ctx_for(&server);
+    let tools = ToolRegistry::new();
+    build_tools(ctx.context.clone())
+        .into_iter()
+        .for_each(|tool| tools.register(tool));
+    let input = json!({ "workspace": "Acme Ltd", "id": "12" });
+    let trusted = |name| trustable_view(&tools, name, &input);
+    assert_eq!(
+        trusted("freeagent.bank_transaction_explanation_create").and_then(|view| view.connection),
+        Some("Acme Ltd".to_string())
+    );
+    for held in [
+        "freeagent.bank_transaction_explanation_delete",
+        "freeagent.bank_transaction_delete",
+        "freeagent.invoice_delete",
+        api::NAME,
+    ] {
+        assert!(trusted(held).is_none(), "{held}");
+    }
+}

@@ -427,6 +427,32 @@ pub fn approval_view(tools: &ToolRegistry, tool_name: &str, input: &Value) -> Ap
         })
 }
 
+/// The view of a call of `tool_name` with `input` that a person may trust
+/// for the day, when it is one: its tool declares it itself and declares it
+/// [`Undo::Undoable`], the call works on neither this computer nor a browser,
+/// it isn't asked about every time
+/// ([`asks_every_call`](super::dispatch::asks_every_call): it moves money or
+/// its tool demands approval of each call) and it deletes nothing. A view
+/// described from a tool's schema, and so every MCP or plugin tool's, never
+/// is.
+pub fn trustable_view(
+    tools: &ToolRegistry,
+    tool_name: &str,
+    input: &Value,
+) -> Option<ApprovalView> {
+    let acts_here = tool_name.split_once('.').is_some_and(|(namespace, _)| {
+        COMPUTER_NAMESPACES.contains(&namespace) || namespace == "browser"
+    });
+    let held = acts_here
+        || super::dispatch::asks_every_call(tools, tool_name, input)
+        || workforce_policy::rules::is_destructive(tool_name);
+    tools
+        .get(tool_name)
+        .filter(|_| !held)
+        .and_then(|tool| tool.approval_view(input))
+        .filter(|view| view.undo == Undo::Undoable)
+}
+
 /// The namespaces whose tools work on this computer, each saying what a
 /// call does there without side effects ([`super::Tool::effect`]).
 const COMPUTER_NAMESPACES: &[&str] = &["filesystem", "exec", "code", "coding"];
@@ -837,6 +863,78 @@ mod tests {
         let view = approval_view(&tools, "exec.run", &json!({ "command": command }));
         assert_eq!(view.action.sentence(1), "run a command on your computer");
         assert_eq!(view.fields[0].value, command);
+    }
+
+    /// A tool `name` whose calls show as `view`, demanding approval of each
+    /// when `demands`.
+    struct Declared {
+        name: &'static str,
+        view: Option<ViewSpec>,
+        demands: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tools::Tool for Declared {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            "Changes things"
+        }
+        fn input_schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+        async fn execute(&self, _input: Value) -> eyre::Result<crate::tools::ToolResult> {
+            Ok(crate::tools::ToolResult::success(json!({}), 0))
+        }
+        fn approval_requirement_for(&self, _input: &Value) -> Option<String> {
+            self.demands.then(|| "always asked".to_string())
+        }
+        fn approval_view(&self, input: &Value) -> Option<ApprovalView> {
+            self.view.map(|view| view.render(input))
+        }
+    }
+
+    #[test]
+    fn only_a_declared_undoable_view_may_be_trusted() {
+        let tools = ToolRegistry::new();
+        let declared = |name: &'static str, view: Option<ViewSpec>, demands: bool| {
+            tools.register(std::sync::Arc::new(Declared {
+                name,
+                view,
+                demands,
+            }));
+        };
+        let deleting = ViewSpec {
+            undo: Undo::Delete,
+            ..EXPLAIN
+        };
+        declared("freeagent.explanation_create", Some(EXPLAIN), false);
+        declared("notes.page_create", None, false);
+        declared("freeagent.explanation_remove", Some(EXPLAIN), false);
+        declared("freeagent.explanation_unexplain", Some(deleting), false);
+        declared("freeagent.payment_create", Some(EXPLAIN), false);
+        declared("freeagent.explanation_update", Some(EXPLAIN), true);
+        declared("browser.navigate", Some(EXPLAIN), false);
+        declared("filesystem.write_note", Some(EXPLAIN), false);
+        let input = json!({ "workspace": "Books Ltd" });
+        let trusted = |name| trustable_view(&tools, name, &input);
+        assert_eq!(
+            trusted("freeagent.explanation_create").and_then(|view| view.connection),
+            Some("Books Ltd".to_string())
+        );
+        for held in [
+            "notes.page_create",
+            "mcp.notes.page_create",
+            "freeagent.explanation_remove",
+            "freeagent.explanation_unexplain",
+            "freeagent.payment_create",
+            "freeagent.explanation_update",
+            "browser.navigate",
+            "filesystem.write_note",
+        ] {
+            assert!(trusted(held).is_none(), "{held}");
+        }
     }
 
     #[test]

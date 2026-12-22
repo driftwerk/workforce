@@ -7,7 +7,8 @@
 //! on a card in the Desk conversation a run was made in, one card a batch
 //! ([`card`]), resolved first-wins ([`decide`]), and the approved actions
 //! are re-executed deterministically by a fresh turn ([`resume`]). A background
-//! [`sweeper`] expires lapsed requests.
+//! [`sweeper`] expires lapsed requests. A person may trust an agent with an
+//! undoable action for the rest of their day ([`trust`]).
 
 pub(crate) mod card;
 pub mod decide;
@@ -17,6 +18,7 @@ pub mod router;
 pub mod slack;
 pub mod store;
 pub mod sweeper;
+pub mod trust;
 
 pub use router::HubApprovalRouter;
 pub use store::{

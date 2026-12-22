@@ -15,7 +15,8 @@ use workforce_postgres::{
 };
 
 use super::{
-    ApprovalCard, ApprovalOutcome, Kept, PendingApproval, PendingApprovalStore, Target, PRUNABLE,
+    ApprovalCard, ApprovalOutcome, Kept, PendingApproval, PendingApprovalStore, Target, Trust,
+    PRUNABLE,
 };
 use workforce_agent::runner::PendingApprovalCore;
 use workforce_common::telemetry::{prune_in_batches, PRUNE_BATCH};
@@ -453,10 +454,12 @@ impl PendingApprovalStore for PostgresPendingApprovalStore {
     }
 
     fn drop_approver(&self, approver: &str) -> Result<usize> {
-        self.execute(
+        let targets = self.execute(
             "DELETE FROM pending_approval_targets WHERE approver_id = $1",
             &[approver],
-        )
+        )?;
+        let trusts = self.execute("DELETE FROM approval_trust WHERE person = $1", &[approver])?;
+        Ok(targets + trusts)
     }
 
     fn prune_resolved(&self, before: DateTime<Utc>) -> Result<usize> {
@@ -475,6 +478,8 @@ impl PendingApprovalStore for PostgresPendingApprovalStore {
         self.block_on(async {
             let conn = self.pool.get().await?;
             conn.execute(super::UNHELD_CARDS, &[]).await?;
+            conn.execute("DELETE FROM approval_trust WHERE until < now()", &[])
+                .await?;
             Ok(pruned)
         })
     }
@@ -548,13 +553,7 @@ impl PendingApprovalStore for PostgresPendingApprovalStore {
         })
     }
 
-    fn batch(
-        &self,
-        batch: &str,
-        approver: &str,
-        since: DateTime<Utc>,
-        card: &str,
-    ) -> Result<Vec<PendingApproval>> {
+    fn in_batch(&self, batch: &str, approver: &str) -> Result<Vec<PendingApproval>> {
         let batch = batch.to_string();
         let approver = approver.to_string();
         self.block_on(async move {
@@ -566,15 +565,55 @@ impl PendingApprovalStore for PostgresPendingApprovalStore {
                                       WHERE approver_id = $2)
                  ORDER BY created_at"
             );
-            let rows = conn.query(&sql, &[&batch, &approver]).await?;
-            let rows = rows
+            conn.query(&sql, &[&batch, &approver])
+                .await?
                 .iter()
                 .map(row_to_approval)
-                .collect::<Result<Vec<_>>>()?;
-            Ok(rows
-                .into_iter()
-                .filter(|row| row.on_card(since, card))
-                .collect())
+                .collect()
+        })
+    }
+
+    fn grant_trust(&self, trust: &Trust, until: DateTime<Utc>) -> Result<()> {
+        let trust = trust.clone();
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            conn.execute(
+                super::GRANT_TRUST,
+                &[
+                    &trust.person,
+                    &trust.agent,
+                    &trust.tool,
+                    &trust.kept_connection(),
+                    &until,
+                    &Utc::now(),
+                ],
+            )
+            .await
+            .context("grant_trust failed")?;
+            Ok(())
+        })
+    }
+
+    fn trusted_until(&self, trust: &Trust, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
+        let trust = trust.clone();
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let row = conn
+                .query_opt(
+                    "SELECT until FROM approval_trust
+                     WHERE person = $1 AND agent = $2 AND tool = $3 AND connection = $4
+                       AND until > $5",
+                    &[
+                        &trust.person,
+                        &trust.agent,
+                        &trust.tool,
+                        &trust.kept_connection(),
+                        &now,
+                    ],
+                )
+                .await
+                .context("trusted_until failed")?;
+            Ok(row.map(|row| row.try_get("until")).transpose()?)
         })
     }
 }
@@ -671,6 +710,43 @@ mod tests {
                     .map(|(row, _)| row.request_id)
                     .collect();
                 assert_eq!(pending, std::slice::from_ref(&reminded.request_id));
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trust_stands_for_its_own_scope_until_it_lapses() {
+        with_test_pool(
+            PostgresPendingApprovalStore::build_pool,
+            |pool| async move {
+                let store = PostgresPendingApprovalStore::with_pool(pool).await.unwrap();
+                crate::approvals::store::trust_contract(store.as_ref());
+            },
+        )
+        .await;
+    }
+
+    /// A trust given on one replica is read on the other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trust_given_on_one_replica_stands_on_another() {
+        with_test_pool(
+            PostgresPendingApprovalStore::build_pool,
+            |pool| async move {
+                let one = PostgresPendingApprovalStore::with_pool(pool.clone())
+                    .await
+                    .unwrap();
+                let other = PostgresPendingApprovalStore::with_pool(pool).await.unwrap();
+                let trust = Trust {
+                    person: "alice".into(),
+                    agent: "kat".into(),
+                    tool: "freeagent.bank_transaction_explanation_create".into(),
+                    connection: None,
+                };
+                let now = Utc::now();
+                let until = chrono::SubsecRound::trunc_subsecs(now, 0) + chrono::Duration::hours(3);
+                one.grant_trust(&trust, until).unwrap();
+                assert_eq!(other.trusted_until(&trust, now).unwrap(), Some(until));
             },
         )
         .await;

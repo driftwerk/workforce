@@ -132,7 +132,7 @@ There is no buffer, timer or in-process map. Two replicas raising the first two 
 - The single-request route stays as it is.
 
 **"Don't ask again today when Kat explains bank transactions in FreeAgent".**
-- A new store table `approval_trust (person, agent, tool, connection, until, created_at)` holds it: in `V007` for Postgres, and as the SQLite equivalent.
+- A new store table `approval_trust (person, agent, tool, connection, until, created_at)` holds it: in `V008` for Postgres, and as the SQLite equivalent.
 - **Who can trust:** only tools whose view is **explicitly declared** `Undoable`, through an adapter declaration or a hand-written view.
   - The schema fallback is never trustable, so MCP and plugin tools are never trustable.
   - Neither is anything on the never-without-you list (`workforce_core::never`), and so never deletes, payments, sends, commands or irreversible computer actions.
@@ -142,6 +142,7 @@ There is no buffer, timer or in-process map. Two replicas raising the first two 
 - `HubApprovalRouter::route` checks it after the rules. While a trust for (person, agent, tool, connection) is live, and only when the route would ask the person alone, the call runs without asking.
   - This goes through a new `ApprovalDecision::Trusted`, which the runner and the CLI gate treat as allowed and audit (`approvals.trusted_call`).
   - The undo class and the never list are checked again at call time.
+  - It stands in only for an ask the permissions alone raise (`GateOutcome::RequireApproval { policy_only }`), never one the computer gate, a credential in the call or the content guard holds, and only where no routing rule names anyone for the tool.
   - The connection comes from the call's view, so `ApprovalRouteCtx` gains the call's input. `cargo check --workspace` covers every match.
 
 **The Floor groups the same way.**

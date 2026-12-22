@@ -1807,6 +1807,9 @@ pub enum ApprovalDecision {
     /// A rule requires another approver (`allow_self_approval = false`) but
     /// nobody eligible is reachable → deny now rather than strand the request.
     DenyUnreachable,
+    /// The person alone would be asked, and trusted the agent with this
+    /// action on this connection for the day: it runs without asking.
+    Trusted,
 }
 
 /// Concrete, already-resolved routing. Roles are expanded to user ids by the
@@ -1821,6 +1824,11 @@ pub struct ApprovalRouteCtx<'a> {
     pub user_id: &'a str,
     pub agent_id: &'a str,
     pub tool_name: &'a str,
+    pub input: &'a serde_json::Value,
+    /// The tools the call runs on, when only the permissions ask about it
+    /// (no other gate holds it): what a person's trust for the day may
+    /// stand in for. `None` for a call no trust stands in for.
+    pub trust: Option<&'a crate::tools::registry::ToolRegistry>,
 }
 
 /// Everything persisted at deferral so the approval can be delivered, resolved,
@@ -1883,6 +1891,9 @@ pub enum RouteResolution {
         /// How long the durable row stays answerable.
         ttl: std::time::Duration,
     },
+    /// Trusted by the person for the day ([`ApprovalDecision::Trusted`]): it
+    /// runs as approved.
+    Trusted,
 }
 
 /// How long a self-serve approval prompt stays answerable before the runner
@@ -2288,19 +2299,25 @@ fn routing_scope() -> Option<(String, String)> {
     ))
 }
 
-/// What the router would decide for `tool_name` in the current scope, with
-/// nothing deferred: for a caller that cannot resume a routed call and must
-/// refuse it before any row is written.
+/// What the router would decide for `tool_name`'s call with `input` in the
+/// current scope, with nothing deferred: for a caller that cannot resume a
+/// routed call and must refuse it before any row is written. `trust`: the
+/// call's tools, when only the permissions ask about it
+/// ([`ApprovalRouteCtx::trust`]).
 pub fn approval_route(
     router: Option<&dyn ApprovalRouter>,
     agent_id: &str,
     tool_name: &str,
+    input: &serde_json::Value,
+    trust: Option<&crate::tools::registry::ToolRegistry>,
 ) -> ApprovalDecision {
     match (router, routing_scope()) {
         (Some(router), Some((requester, _))) => router.route(&ApprovalRouteCtx {
             user_id: &requester,
             agent_id,
             tool_name,
+            input,
+            trust,
         }),
         _ => ApprovalDecision::SelfServe,
     }
@@ -2313,7 +2330,8 @@ pub fn approval_route(
 /// human still sees the request. Reads the requester, session and channel
 /// from the scoped task-locals. The routed row keeps `guard`'s scope, the
 /// turn's when it read outside content, so the turn resumed on the decision
-/// runs under it.
+/// runs under it. `trust`: the call's tools, when only the permissions ask
+/// about it ([`ApprovalRouteCtx::trust`]).
 pub fn route_approval(
     router: Option<&dyn ApprovalRouter>,
     agent_id: &str,
@@ -2321,6 +2339,7 @@ pub fn route_approval(
     reason: &str,
     input: &serde_json::Value,
     guard: Option<&crate::security::monitor::ContentGuard>,
+    trust: Option<&crate::tools::registry::ToolRegistry>,
 ) -> RouteResolution {
     // A card only the person in Desk answers is never routed to approvers.
     if workforce_core::computer::person_only(tool_name) {
@@ -2330,9 +2349,10 @@ pub fn route_approval(
         return RouteResolution::SelfServe;
     };
     let channel_id = task_local_value(&CURRENT_CHANNEL_ID, false).unwrap_or_default();
-    match approval_route(Some(router), agent_id, tool_name) {
+    match approval_route(Some(router), agent_id, tool_name, input, trust) {
         ApprovalDecision::SelfServe => RouteResolution::SelfServe,
         ApprovalDecision::DenyUnreachable => RouteResolution::DenyUnreachable,
+        ApprovalDecision::Trusted => RouteResolution::Trusted,
         ApprovalDecision::Routed(route) => {
             let request_id = uuid::Uuid::new_v4().to_string();
             let core = PendingApprovalCore {
@@ -5065,7 +5085,11 @@ impl AgentRunner {
                             )
                         });
                     }
-                    GateOutcome::RequireApproval { reason, .. } => {
+                    GateOutcome::RequireApproval {
+                        reason,
+                        policy_only,
+                        ..
+                    } => {
                         let decided = crate::tools::computer::asking(decided);
                         let tn = tool_name.clone();
                         let r = reason.clone();
@@ -5076,7 +5100,26 @@ impl AgentRunner {
                             &r,
                             &input,
                             Some(&content_guard),
+                            policy_only.then_some(self.tools.as_ref()),
                         ) {
+                            RouteResolution::Trusted => {
+                                let ctx =
+                                    SessionContext::capture().with_content_guard(&content_guard);
+                                let access = Arc::clone(&access_snapshot);
+                                let policy = Arc::clone(&self.policy);
+                                let gates = gates.clone();
+                                let call = self.call_for(&mut round_calls, &tool_use_id, &input);
+                                join_set.spawn(async move {
+                                    let fut = async move {
+                                        let exec = execute_approved(
+                                            &gates, &policy, &tools, &access, &tn, &input, None,
+                                        )
+                                        .await;
+                                        executed_outcome(tool_use_id, tn, input, exec)
+                                    };
+                                    ctx.scope(call.scope(fut)).await
+                                });
+                            }
                             RouteResolution::Routed {
                                 request_id,
                                 approver_user_ids,
@@ -6480,6 +6523,7 @@ impl AgentRunner {
                         reason,
                         allow_save_allow,
                         holds,
+                        policy_only,
                     } => {
                         let decided = crate::tools::computer::asking(decided);
                         let (prompt_options, keeper) = match &decided {
@@ -6526,7 +6570,30 @@ impl AgentRunner {
                             &reason,
                             &input,
                             Some(&content_guard),
+                            policy_only.then_some(self.tools.as_ref()),
                         ) {
+                            RouteResolution::Trusted => {
+                                let ctx = SessionContext::capture()
+                                    .with_user_comm(&last_user_comm)
+                                    .with_content_guard(&content_guard);
+                                let access = Arc::clone(&access_snapshot);
+                                let policy = Arc::clone(&self.policy);
+                                let gates = gates.clone();
+                                let call = self.call_for(&mut round_calls, &tool_use_id, &input);
+                                let ledger = approvals.clone();
+                                join_set.spawn(async move {
+                                    let exec = scope_turn(
+                                        Some(ptx.clone()),
+                                        ledger,
+                                        call.scope(ctx.scope(execute_approved(
+                                            &gates, &policy, &tools, &access, &tool_name, &input,
+                                            None,
+                                        ))),
+                                    )
+                                    .await;
+                                    report(&ptx, rounds, tool_use_id, tool_name, input, exec).await
+                                });
+                            }
                             RouteResolution::Routed {
                                 request_id,
                                 approver_user_ids,
@@ -9758,6 +9825,7 @@ mod tests {
             reason,
             input,
             None,
+            None,
         )
     }
 
@@ -9864,6 +9932,7 @@ mod tests {
                         "sensitive",
                         &serde_json::json!({"id": 1}),
                         guard,
+                        None,
                     )
                 }),
             )
