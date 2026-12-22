@@ -1466,6 +1466,60 @@ mod tests {
     }
 
     #[test]
+    fn a_workspace_members_room_never_ends_another_members_cooling() {
+        use workforce_common::usage::Window;
+        let fx = Fixture::new();
+        let account = format!("acct-{}", Uuid::new_v4());
+        fx.global
+            .set(
+                &per_user_key(ALICE, CHATGPT),
+                &member_login(&account, "alice", "a", "rt-a"),
+            )
+            .unwrap();
+        fx.global
+            .set(
+                &per_user_key(BOB, CHATGPT),
+                &member_login(&account, "bob", "b", "rt-b"),
+            )
+            .unwrap();
+        let cooldowns = CooldownStore::default();
+        let now = Utc::now();
+        let state = |person: &str| {
+            login_state(
+                SubscriptionKind::ChatGpt,
+                CredentialTier::GlobalUser,
+                &fx.vaults(),
+                Uuid::parse_str(person).ok(),
+                &AgentOwner::Unowned,
+                &cooldowns,
+                now,
+            )
+        };
+        let (alice, bob) = (state(ALICE).unwrap(), state(BOB).unwrap());
+        let reset = now + chrono::TimeDelta::hours(3);
+        let noted = now - chrono::TimeDelta::minutes(10);
+        cooldowns.note(
+            &bob.key,
+            &LimitSignal {
+                status: LimitStatus::Rejected,
+                resets_at: Some(reset),
+                window: None,
+            },
+            noted,
+        );
+        let room = [Window {
+            used_percent: 20.0,
+            resets_at: Some(reset),
+            minutes: 10_080,
+        }];
+        let guard = crate::hub_core::plan_guard::PlanGuard::global();
+        guard.observe(&alice, &room, noted + chrono::TimeDelta::minutes(1));
+        assert_eq!(state(BOB).unwrap_err(), Miss::Cooling { until: reset });
+        guard.observe(&bob, &room, noted + chrono::TimeDelta::minutes(2));
+        assert_eq!(state(BOB).unwrap().key, bob.key);
+    }
+
+    #[test]
     fn every_login_of_a_kind_the_vaults_hold_is_listed_as_whose_it_is() {
         let fx = Fixture::new();
         fx.global

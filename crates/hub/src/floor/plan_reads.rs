@@ -12,6 +12,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
+use workforce_agent::llm::responses::ResponsesError;
 use workforce_common::subscription::LoginOwner;
 use workforce_common::usage::{LoginRef, PlanKind, Reading, Window, SEVEN_DAY};
 use workforce_desk::usage::{CheckState, UsageCheck};
@@ -19,7 +20,8 @@ use workforce_desk::usage::{CheckState, UsageCheck};
 use super::plans::{limit_window, login_ref};
 use super::postgres::PgFloorStore;
 use crate::hub_core::leader_gate::LeaderGate;
-use crate::hub_core::logins::chatgpt_backend::ChatGptBackend;
+use crate::hub_core::logins::chatgpt_auth::RefreshError;
+use crate::hub_core::logins::chatgpt_backend::{ChatGptBackend, UsageError};
 use crate::hub_core::logins::cooldown::CooldownStore;
 use crate::hub_core::logins::limits::chatgpt_usage;
 use crate::hub_core::logins::resolve::{Login, LoginKey};
@@ -37,6 +39,22 @@ pub const BACKOFF_MOST: TimeDelta = TimeDelta::hours(4);
 const RECENT: TimeDelta = TimeDelta::minutes(1);
 /// How many logins are read at once.
 const AT_ONCE: usize = 8;
+
+/// Why a login wasn't read, in plain words, and how it stands for it.
+type Unread = (CheckState, &'static str);
+
+const REFUSED: Unread = (
+    CheckState::Refused,
+    "ChatGPT no longer accepts its sign-in: sign it in again",
+);
+const SWITCHED_OFF: Unread = (
+    CheckState::Unread,
+    "the hub's direct calls to ChatGPT are turned off",
+);
+const SAID_NOTHING: Unread = (
+    CheckState::Unread,
+    "ChatGPT said nothing of the plan's windows just now",
+);
 
 /// Where the logins' readings are kept, shared by every replica.
 #[async_trait]
@@ -117,14 +135,26 @@ fn windows_said(windows: &[Window]) -> String {
         .join(", ")
 }
 
-/// What reading the login named `name` found, as Check now says it.
-fn check(name: String, read: Result<Vec<Window>, String>) -> UsageCheck {
-    let (state, said, until) = match &read {
-        Err(why) => (
+/// Why a read that failed didn't read the login. A sign-in refused for
+/// good was marked so by the read.
+fn unread(error: &UsageError) -> Unread {
+    match error {
+        UsageError::Refresh(RefreshError::Transient(_)) => (
             CheckState::Unread,
-            format!("{name} couldn't be read just now: {why}"),
-            None,
+            "its sign-in couldn't be refreshed just now",
         ),
+        UsageError::Refresh(_) | UsageError::Backend(ResponsesError::Unauthorized(_)) => REFUSED,
+        UsageError::Backend(_) => (
+            CheckState::Unread,
+            "ChatGPT didn't give a usable answer just now",
+        ),
+    }
+}
+
+/// What reading the login named `name` found, as Check now says it.
+fn check(name: String, read: Result<Vec<Window>, Unread>) -> UsageCheck {
+    let (state, said, until) = match &read {
+        Err((state, why)) => (*state, format!("{name} couldn't be read: {why}"), None),
         Ok(windows) if has_room(windows) => (
             CheckState::Room,
             format!("{name} has room: {}", windows_said(windows)),
@@ -185,6 +215,10 @@ impl PlanReads {
 
     /// Reads the logins due a read every [`TICK`], until `cancel`.
     pub async fn run(self: Arc<Self>, cancel: CancellationToken) {
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            _ = self.gate.wait_boot_singleton() => {}
+        }
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -206,8 +240,9 @@ impl PlanReads {
 
     /// On the leader, reads every login due a read at `now`. A replica that
     /// isn't the leader keeps no waits: it starts afresh when it becomes it.
+    /// Nothing is read while the hub's direct ChatGPT calls are turned off.
     pub async fn round(&self, now: DateTime<Utc>) {
-        if !self.gate.is_leader() {
+        if !self.gate.is_leader() || !self.backend.enabled() {
             self.waits.lock().clear();
             return;
         }
@@ -260,22 +295,13 @@ impl PlanReads {
         let kept = &kept;
         futures::stream::iter(logins)
             .map(|(login, key)| async move {
-                let name = name_of(&login);
-                if !signed_in(&login, now) {
-                    return UsageCheck {
-                        kind: PlanKind::Chatgpt,
-                        said: format!("{name}'s sign-in was refused: sign it in again"),
-                        name,
-                        state: CheckState::Refused,
-                        windows: Vec::new(),
-                        until: None,
-                    };
-                }
                 let read = match kept_for(kept, &key).filter(|r| now - r.observed_at < RECENT) {
+                    _ if !signed_in(&login, now) => Err(REFUSED),
                     Some(recent) => Ok(recent.windows.clone()),
+                    None if !self.backend.enabled() => Err(SWITCHED_OFF),
                     None => self.read(&login, now).await,
                 };
-                check(name, read)
+                check(name_of(&login), read)
             })
             .buffered(AT_ONCE)
             .collect()
@@ -286,7 +312,7 @@ impl PlanReads {
     /// filed. Room in every plan window ends a cooldown heard before the
     /// read began. A read that fails waits longer each time; one that says
     /// nothing waits [`READ_EVERY`].
-    async fn read(&self, login: &Login, now: DateTime<Utc>) -> Result<Vec<Window>, String> {
+    async fn read(&self, login: &Login, now: DateTime<Utc>) -> Result<Vec<Window>, Unread> {
         let began = Utc::now();
         let read = self.backend.usage(login).await.map(|snapshot| {
             let windows = chatgpt_usage(&snapshot);
@@ -309,7 +335,7 @@ impl PlanReads {
                         until: now + READ_EVERY,
                     },
                 );
-                Err("the ChatGPT backend said nothing of the plan's windows".to_string())
+                Err(SAID_NOTHING)
             }
             Err(e) => {
                 let mut waits = self.waits.lock();
@@ -317,7 +343,7 @@ impl PlanReads {
                 let until = now + backoff(failures);
                 waits.insert(login.key.clone(), Wait { failures, until });
                 tracing::warn!(target: "floor", kind = login.kind.label(), error = %e, failures, %until, "a ChatGPT login's plan couldn't be read");
-                Err(e.to_string())
+                Err(unread(&e))
             }
         }
     }
@@ -434,7 +460,7 @@ mod tests {
         "secondary_window":{"used_percent":40,"limit_window_seconds":604800,"reset_at":4103049600}}}"#;
 
     impl Hub {
-        async fn new() -> Self {
+        async fn new(enabled: bool) -> Self {
             let server = MockServer::start().await;
             let dir = tempfile::tempdir().unwrap();
             let vault = Arc::new(Vault::open(&dir.path().join("global.enc"), "test-key").unwrap());
@@ -492,7 +518,11 @@ mod tests {
             };
             let (roomy, broken) = (of(&roomy), of(&broken));
             let reads = PlanReads::new(
-                ChatGptBackend::at(&server.uri(), format!("{}/oauth/token", server.uri()), true),
+                ChatGptBackend::at(
+                    &server.uri(),
+                    format!("{}/oauth/token", server.uri()),
+                    enabled,
+                ),
                 gate,
                 Arc::clone(&kept) as Arc<dyn Readings>,
                 logins,
@@ -534,7 +564,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_leader_reads_and_only_logins_due_filing_them_as_calls_do_and_backing_off() {
-        let hub = Hub::new().await;
+        let hub = Hub::new(true).await;
         let now = Utc::now();
         hub.reads.round(now).await;
         assert_eq!(
@@ -602,7 +632,7 @@ mod tests {
 
     #[tokio::test]
     async fn check_now_reads_every_login_it_may_whatever_its_wait_and_reports_a_recent_reading() {
-        let hub = Hub::new().await;
+        let hub = Hub::new(true).await;
         hub.leader.store(true, Ordering::Relaxed);
         hub.reads.round(Utc::now()).await;
         hub.keep(&hub.roomy, Utc::now());
@@ -614,12 +644,9 @@ mod tests {
         );
         let by = |state| checks.iter().find(|c| c.state == state).unwrap();
         let unread = by(CheckState::Unread);
-        assert!(
-            unread
-                .said
-                .starts_with("ChatGPT plan · a person's own couldn't be read just now:"),
-            "{}",
-            unread.said
+        assert_eq!(
+            unread.said,
+            "ChatGPT plan · a person's own couldn't be read: ChatGPT didn't give a usable answer just now"
         );
         assert_eq!(by(CheckState::Full).name, "ChatGPT plan · the hub");
         assert_eq!(checks.len(), 2);
@@ -638,6 +665,25 @@ mod tests {
         );
         hub.reads.round(Utc::now() + TimeDelta::hours(5)).await;
         assert_eq!(hub.asked(&hub.broken).await, 2, "nor read by the leader");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_read_while_the_hubs_direct_chatgpt_calls_are_off() {
+        let hub = Hub::new(false).await;
+        hub.leader.store(true, Ordering::Relaxed);
+        hub.reads.round(Utc::now()).await;
+        let checks = hub.reads.check_now(|_| true).await;
+        assert_eq!(
+            (hub.asked(&hub.roomy).await, hub.asked(&hub.broken).await),
+            (0, 0)
+        );
+        assert!(
+            checks.iter().all(|c| c.state == CheckState::Unread
+                && c.said.ends_with(
+                    "couldn't be read: the hub's direct calls to ChatGPT are turned off"
+                )),
+            "{checks:?}"
+        );
     }
 
     #[test]

@@ -462,9 +462,15 @@ impl PlanGuard {
 
     /// Whether the freshest reading of `login`'s plan, from any instance,
     /// was taken after `noted` with room in every plan window: what ends a
-    /// cooldown whose refusal was heard at `noted`.
+    /// cooldown whose refusal was heard at `noted`. A ChatGPT workspace's
+    /// members each have limits of their own, so only the login's own
+    /// readings say.
     pub fn room_since(&self, login: &Login, noted: DateTime<Utc>) -> bool {
-        self.freshest(&Self::keys_of(login))
+        let keys = match login.credential {
+            Credential::ChatGpt(_) => vec![login_key(login)],
+            Credential::Token(_) | Credential::Pooled(_) => Self::keys_of(login),
+        };
+        self.freshest(&keys)
             .is_some_and(|book| book.at > noted && has_room(&book.windows))
     }
 
