@@ -876,7 +876,10 @@ impl StreamGrammar for StreamCapture {
     fn record(&mut self, event: &serde_json::Value) -> Vec<ProgressEvent> {
         if is_replay(event) {
             self.replays += 1;
-            return Vec::new();
+            return (self.shape == ProgressShape::Turn && self.replays > 1)
+                .then_some(ProgressEvent::InjectedMessage { count: 1 })
+                .into_iter()
+                .collect();
         }
         log_stream_event(event);
         let anew = self.shape == ProgressShape::Turn
@@ -3371,6 +3374,11 @@ impl TurnStream {
                 .map(|partial| self.partial(partial, round))
                 .unwrap_or_default(),
             Some("assistant") if !reports_api_error(event) => self.whole(event, round),
+            Some("system")
+                if event.get("subtype").and_then(|s| s.as_str()) == Some("api_retry") =>
+            {
+                vec![retrying(event)]
+            }
             _ => Vec::new(),
         }
     }
@@ -3449,6 +3457,16 @@ impl TurnStream {
             .into_iter()
             .chain(texts.flat_map(segment))
             .collect()
+    }
+}
+
+/// The CLI's word that it tries a model call again (`api_retry`): how long it
+/// waits first, and which try it is, each 0 where it doesn't say.
+fn retrying(event: &serde_json::Value) -> ProgressEvent {
+    let field = |name: &str| event.get(name).and_then(|v| v.as_u64()).unwrap_or(0);
+    ProgressEvent::RateLimited {
+        wait_secs: field("retry_delay_ms").div_ceil(1000),
+        attempt: u32::try_from(field("attempt")).unwrap_or(u32::MAX),
     }
 }
 
@@ -6428,6 +6446,44 @@ mod turn_stream_tests {
                 other => format!("{other:?}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn a_follow_up_the_cli_takes_is_said_as_taken_but_the_rounds_opening_input_is_not() {
+        let replay = |text: &str| json!({ "type": "user", "isReplay": true, "message": { "role": "user", "content": text } });
+        let events = turn_of(&[replay("Ticket 1 finished."), replay("are you there?")]);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [ProgressEvent::InjectedMessage { count: 1 }]
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_model_call_the_cli_tries_again_is_heard_with_its_wait() {
+        let events = turn_of(&[
+            json!({ "type": "system", "subtype": "api_retry", "attempt": 2, "retry_delay_ms": 4_500 }),
+            json!({ "type": "system", "subtype": "api_retry" }),
+            json!({ "type": "system", "subtype": "init" }),
+        ]);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    ProgressEvent::RateLimited {
+                        wait_secs: 5,
+                        attempt: 2
+                    },
+                    ProgressEvent::RateLimited {
+                        wait_secs: 0,
+                        attempt: 0
+                    },
+                ]
+            ),
+            "{events:?}"
+        );
     }
 
     /// A call streams its text as written, and beats while it thinks or

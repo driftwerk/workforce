@@ -460,6 +460,10 @@ pub struct ServerMessage {
     /// of the DM it answers the person in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<String>,
+    /// On a Desk connection's `turn_alive` of a boss's own turn: what it is
+    /// doing once it has said nothing for a while.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing: Option<workforce_core::desk::Doing>,
     /// On a `turn_snapshot`: what the turn has streamed of its answer so far.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -610,6 +614,7 @@ impl ServerMessage {
             status: None,
             since: None,
             thread: None,
+            doing: None,
             text: None,
             command: false,
             progress: None,

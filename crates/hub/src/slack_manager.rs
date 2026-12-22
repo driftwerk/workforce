@@ -12231,7 +12231,7 @@ async fn resume_in_session(
     shown
         .say(&session_id, workforce_nats::chat::ChatProgress::Typing)
         .await;
-    let alive = shown.alive(&session_id, || None);
+    let alive = shown.alive(&session_id, crate::live_turns::Beat::default);
     let conducted =
         crate::live_turns::conduct(&mut live, svc, progress, shown.forward(&session_id)).await;
     drop(alive);

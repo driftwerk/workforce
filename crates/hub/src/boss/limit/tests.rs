@@ -147,6 +147,12 @@ impl Install {
     }
 
     pub(crate) fn replica(&self) -> (Arc<Replica>, Arc<Limits>) {
+        self.replica_holding(crate::hub_core::plan_guard::RUNAWAY_HOLD)
+    }
+
+    /// [`Self::replica`], its runaways lifting by themselves `hold` after
+    /// they paused.
+    pub(crate) fn replica_holding(&self, hold: chrono::Duration) -> (Arc<Replica>, Arc<Limits>) {
         let guard = Arc::new(PlanGuard::new());
         guard.keep_in(Arc::clone(&self.usage));
         let governor = crate::cost_governor::CostGovernor::new(
@@ -170,8 +176,12 @@ impl Install {
             store: Arc::clone(&self.store),
             told: Arc::clone(&self.told),
         });
-        let limits = Limits::new(Arc::clone(&self.store), replica.clone());
+        let limits = Limits::holding_runaways(Arc::clone(&self.store), replica.clone(), hold);
         (replica, limits)
+    }
+
+    pub(crate) fn store(&self) -> Arc<dyn BossStore> {
+        Arc::clone(&self.store)
     }
 
     pub(crate) async fn conversation(&self) -> Conversation {
@@ -501,7 +511,7 @@ async fn a_runaway_stops_a_coordinating_boss_until_the_person_says_go_on_on_any_
     );
     assert!(
         other.sweep().await.is_empty(),
-        "only the person lifts a runaway"
+        "a runaway still running away stays, on any replica"
     );
 
     other.go_on(c.id).await.unwrap();
@@ -873,4 +883,120 @@ async fn a_channel_running_alone_past_the_limit_holds_its_family_and_main_says_s
     }
     assert_eq!(install.told.said().len(), 1, "{:?}", install.told.said());
     assert_eq!(install.told.cards.lock().len(), 1, "one card, main's");
+}
+
+/// DW-979: a runaway the governor no longer stops (its hold lapsed, or the
+/// replica that held it is gone) lifts on the sweep, main and its channels
+/// together, said once by main; lifted together they don't trip it again.
+#[tokio::test]
+async fn a_runaway_no_longer_stopped_lifts_on_the_sweep_children_included() {
+    let install = Install::new(memory(), Some((95.0, None)));
+    let (_, held) = install.replica();
+    let (_, limits) = install.replica_holding(chrono::Duration::zero());
+    let main = install.conversation().await;
+    let mut family = vec![main.clone()];
+    for row in ["row-1", "row-2"] {
+        family.push(
+            install
+                .store
+                .ensure_child(Uuid::new_v4(), &main, Some(Uuid::new_v4()), row)
+                .await
+                .unwrap(),
+        );
+    }
+    for c in &family {
+        install
+            .store
+            .pause(c.id, PauseWhy::Runaway, None)
+            .await
+            .unwrap();
+    }
+
+    assert!(
+        held.sweep().await.is_empty(),
+        "within the hour another replica may still hold the stop: it stays"
+    );
+    let mut lifted = limits.sweep().await;
+    lifted.sort();
+    let mut ids: Vec<Uuid> = family.iter().map(|c| c.id).collect();
+    ids.sort();
+    assert_eq!(lifted, ids, "every one of the family, to be woken");
+    assert_eq!(
+        install.told.said(),
+        ["Back: my turns are back to their usual rate. I'm picking up what came in while I was paused."],
+        "main speaks for its family, never as the person's go on"
+    );
+    for c in &family {
+        let c = install.now(c.id).await;
+        assert!(c.pause.is_none(), "{:?}", c.pause);
+        assert!(
+            matches!(limits.before_round(&c).await.unwrap(), Round::Run(_)),
+            "lifting them together trips nothing"
+        );
+    }
+}
+
+/// DW-979: the person's Resume reads a spent plan's pause again now: back
+/// when a route serves, else told why it stays.
+#[tokio::test]
+async fn rechecking_a_spent_plan_lifts_it_or_says_why_it_stays() {
+    let install = Install::new(memory(), Some((95.0, None)));
+    let (replica, limits) = install.replica();
+    let c = install.conversation().await;
+    let reset = Utc::now() + chrono::Duration::days(2);
+    install
+        .store
+        .pause(c.id, PauseWhy::Plan, Some(reset))
+        .await
+        .unwrap();
+    *replica.spent.lock() = Some(reset);
+    let said = limits.recheck(&install.now(c.id).await).await.unwrap();
+    assert!(
+        said.as_deref()
+            .is_some_and(|s| s.starts_with("I'm paused: every login I can run on is at its limit")),
+        "{said:?}"
+    );
+    assert!(install.now(c.id).await.pause.is_some());
+
+    *replica.spent.lock() = None;
+    assert_eq!(
+        limits.recheck(&install.now(c.id).await).await.unwrap(),
+        None
+    );
+    assert!(install.now(c.id).await.pause.is_none());
+}
+
+/// DW-979, 2+ replicas: a runaway tripped on one replica isn't lifted by
+/// another's sweep while the first may still hold its stop, even with the
+/// rate back down, so it never flaps between paused and back.
+#[tokio::test]
+async fn a_runaway_one_replica_holds_is_not_lifted_by_anothers_sweep_within_its_hold() {
+    let mut install = Install::new(memory(), Some((95.0, None)));
+    install.cfg.plan.runaway_turns_per_hour = 2;
+    let (a, tripping) = install.replica();
+    let (_, other) = install.replica();
+    let c = install.conversation().await;
+    read(&a, 50.0);
+    let work = Work::coordination("desk", &install.person, "Desk");
+    for _ in 0..10 {
+        install
+            .usage
+            .record_work_use(&WorkUseRow::turn(
+                &work,
+                Some(install.person.as_str()),
+                Some("claude"),
+                Utc::now() - chrono::Duration::minutes(59),
+            ))
+            .unwrap();
+    }
+    assert_eq!(tripping.before_round(&c).await.unwrap(), Round::Held);
+    assert_eq!(
+        install.now(c.id).await.pause.map(|p| p.why),
+        Some(PauseWhy::Runaway)
+    );
+    assert!(other.sweep().await.is_empty(), "it stays within the hold");
+    assert_eq!(
+        install.now(c.id).await.pause.map(|p| p.why),
+        Some(PauseWhy::Runaway)
+    );
 }

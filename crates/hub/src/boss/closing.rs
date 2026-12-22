@@ -19,9 +19,11 @@ use workforce_agent::security::monitor::keeps_its_own;
 use workforce_common::channels::desk::{DeskMark, Weight};
 use workforce_common::session::{estimate_tokens, MessageRole, Session, SessionMessage};
 
+use super::liveness::{Cut, Liveness};
 use super::store::{BossStore, Conversation, Notice, NoticeKind};
 use super::work::asks;
 use crate::desk_crew::conversing::{route, Call};
+use crate::live_turns::Beat;
 
 /// A turn of a boss's conversation: its id, and the person's words it was
 /// given, at its start or in a follow-up it took.
@@ -45,6 +47,10 @@ pub(crate) struct BossTurn {
     saying: Mutex<String>,
     /// The words it said between its calls, each run of them as it ended.
     said: Mutex<Vec<Said>>,
+    /// How alive it is, from its progress and the words given it mid-run.
+    liveness: Mutex<Liveness>,
+    /// Why it was cut for going silent, once it was.
+    cut: Mutex<Option<Cut>>,
 }
 
 /// The person's words a turn was given, by their notice's key, and the
@@ -143,6 +149,8 @@ impl BossTurn {
             given_important: AtomicBool::default(),
             saying: Mutex::default(),
             said: Mutex::default(),
+            liveness: Mutex::new(Liveness::new(Utc::now())),
+            cut: Mutex::default(),
         }
     }
 
@@ -185,6 +193,35 @@ impl BossTurn {
         self.given(Some(external_id), given);
     }
 
+    /// The turn went live at `now` ([`Liveness::begin`]).
+    pub(crate) fn live(&self, now: DateTime<Utc>) {
+        self.liveness.lock().begin(now);
+    }
+
+    /// Why the turn is cut at `now` for going silent, if it is
+    /// ([`Liveness::cut`]).
+    pub(crate) fn silent(&self, now: DateTime<Utc>) -> Option<Cut> {
+        self.liveness.lock().cut(now)
+    }
+
+    /// Notes that the turn was cut for `why`: the first cut stands.
+    pub(crate) fn cut_for(&self, why: Cut) {
+        self.cut.lock().get_or_insert(why);
+    }
+
+    /// Why the turn was cut for going silent, if it was.
+    pub(crate) fn cut(&self) -> Option<Cut> {
+        *self.cut.lock()
+    }
+
+    /// What each alive beat of the turn says at `now`.
+    pub(crate) fn beat(&self, now: DateTime<Utc>) -> Beat {
+        Beat {
+            thread: self.thread(),
+            doing: self.liveness.lock().doing(now),
+        }
+    }
+
     /// The keys of the person's words given to the turn in the follow-up
     /// known as `external_id`.
     pub(crate) fn given_in(&self, external_id: &str) -> Vec<String> {
@@ -211,6 +248,9 @@ impl BossTurn {
         if let Some(last) = person.last() {
             *self.thread.lock() = super::person::thread_of(&last.notice.dedupe);
             *self.heard_at.lock() = Some(last.notice.at);
+            if follow_up.is_some() {
+                self.liveness.lock().given(Utc::now());
+            }
         }
         if given
             .iter()
@@ -225,6 +265,7 @@ impl BossTurn {
     /// further round taking its place, follows it, or the turn takes in a
     /// follow-up. Words the turn takes back are none.
     fn hear(&self, event: &ProgressEvent) {
+        self.liveness.lock().hear(event, Utc::now());
         match event {
             ProgressEvent::StreamDelta { text } => self.saying.lock().push_str(text),
             ProgressEvent::StreamDiscard {
