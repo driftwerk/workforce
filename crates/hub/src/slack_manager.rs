@@ -7565,14 +7565,21 @@ pub(crate) const ANSWER_CHUNK_CAP: usize = 2_500;
 pub(crate) const ANSWER_CHUNK_MAX_PARAGRAPH_BREAKS: usize = 12;
 
 /// Sanitise agent prose for delivery: render leaked secret markers as their
-/// preview, redact any cleartext credential the tokenizer missed, and drop raw
-/// tool-result blocks the model echoed from its context.
+/// preview, redact any cleartext credential the tokenizer missed, mask bank
+/// details, and drop raw tool-result blocks the model echoed from its context.
 ///
 /// Shared by the final post and the streamed answer so text that becomes
 /// durable while streaming gets exactly the same treatment as text posted at
 /// the end — approximating it in two places is how a credential ends up
 /// permanently in a channel.
 pub(crate) fn sanitize_outbound(text: &str) -> String {
+    strip_tool_result_blocks(&scanned_outbound(text))
+}
+
+/// What leaves for Slack before its tool data is stripped: secret markers
+/// shown as previews, credentials redacted, bank details masked (Slack keeps
+/// everything it is sent).
+fn scanned_outbound(text: &str) -> String {
     let rendered = workforce_common::secret_marker::render_markers_as_preview(text);
     let scanned = if workforce_common::security_scanner::contains_credentials(&rendered) {
         tracing::warn!(
@@ -7583,23 +7590,14 @@ pub(crate) fn sanitize_outbound(text: &str) -> String {
     } else {
         rendered
     };
-    strip_tool_result_blocks(&scanned)
+    workforce_common::financial::masked_text(&scanned)
 }
 
 /// [`sanitize_outbound`] for one-shot posts: logs what the strip dropped, so
 /// "where did my text go?" has a log line to find. The streamed path uses the
 /// silent form — it re-sanitises the full prefix on every delta.
 pub(crate) fn sanitize_outbound_logged(text: &str) -> String {
-    let rendered = workforce_common::secret_marker::render_markers_as_preview(text);
-    let scanned = if workforce_common::security_scanner::contains_credentials(&rendered) {
-        tracing::warn!(
-            target: "sentinel",
-            "Credential detected in outbound message — redacting"
-        );
-        workforce_common::security_scanner::redact_credentials(&rendered)
-    } else {
-        rendered
-    };
+    let scanned = scanned_outbound(text);
     let (cleaned, tool_blocks, json_blocks) = strip_tool_result_blocks_counted(&scanned);
     if tool_blocks + json_blocks > 0 {
         tracing::info!(

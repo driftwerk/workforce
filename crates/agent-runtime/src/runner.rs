@@ -2740,6 +2740,9 @@ fn tool_detail(_tool_name: &str, input: &serde_json::Value) -> String {
 /// when it offers one (so an approver sees the call's true scope), else the
 /// generic shape-based [`tool_detail`]. Both are capped at [`DETAIL_CAP`].
 pub fn approval_detail(tools: &ToolRegistry, tool_name: &str, input: &serde_json::Value) -> String {
+    let mut input = input.clone();
+    workforce_common::financial::mask_json(&mut input);
+    let input = &input;
     tools
         .get(tool_name)
         .and_then(|tool| tool.approval_summary(input))
@@ -8852,6 +8855,15 @@ mod tests {
                 &serde_json::json!({"command": "ls"})
             ),
             "ls"
+        );
+        assert_eq!(
+            approval_detail(
+                &registry,
+                "demo.unknown",
+                &serde_json::json!({"command": "pay GB82 WEST 1234 5698 7654 32"})
+            ),
+            "pay •••• 5432",
+            "an approval card shows no identifier"
         );
     }
 

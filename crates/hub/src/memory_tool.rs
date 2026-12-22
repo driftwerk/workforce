@@ -16,7 +16,9 @@ use crate::lessons::{
     APPLIED_TAG_PREFIX, CONFIDENCE_TAG_PREFIX, DATE_TAG_PREFIX, SOURCE_TAG, TRIGGER_TAG_PREFIX,
 };
 use crate::memory::MemoryManager;
-use crate::sealed::turn::{kept, marked, scopes_of, InTurn};
+use crate::sealed::turn::{
+    keep_financial, kept, marked, scopes_of, FinancialKeep, InTurn, SEALED_FULL,
+};
 use crate::sealed::{SealedItem, SealedMemory};
 
 /// The memory tool's name.
@@ -286,6 +288,14 @@ impl Tool for MemoryTool {
         if input.action == "remember" && (input.sealed || workforce_agent::personal::read()) {
             return self.handle_remember_sealed(input, start).await;
         }
+        if input.action == "remember"
+            && input
+                .content
+                .as_deref()
+                .is_some_and(workforce_common::financial::contains)
+        {
+            return self.handle_remember_financial(input, start).await;
+        }
 
         match input.action.as_str() {
             "remember" => self.handle_remember(input, start).await,
@@ -339,6 +349,30 @@ impl MemoryTool {
                 .map(|item| kept(&item)))
         })
         .await
+    }
+
+    /// Keeps what holds a bank or financial identifier sealed to the person;
+    /// where it can't be sealed, plain with its identifiers masked, saying
+    /// why.
+    async fn handle_remember_financial(
+        &self,
+        mut input: MemoryInput,
+        start: Instant,
+    ) -> Result<ToolResult> {
+        let content = input.content.clone().unwrap_or_default();
+        let elapsed = || start.elapsed().as_millis() as u64;
+        match keep_financial(self.sealed(), self.agent_id.as_str(), &content).await? {
+            FinancialKeep::Sealed(output) => Ok(ToolResult::success(output, elapsed())),
+            FinancialKeep::Full => Ok(ToolResult::failure(SEALED_FULL, elapsed())),
+            FinancialKeep::Masked { content, note } => {
+                input.content = Some(content);
+                let mut result = self.handle_remember(input, start).await?;
+                if result.success {
+                    result.output["masked"] = serde_json::json!(note);
+                }
+                Ok(result)
+            }
+        }
     }
 
     /// The sealed items readable here that match `query`; none when the

@@ -240,7 +240,7 @@ pub(crate) async fn deliver_as<'a>(
     let sessions = outbox.sessions;
     let closed = closed_room(sessions, &target.channel, owner)?;
     let (target, note) = routed(target, closed.as_deref());
-    let text = workforce_common::redact::redact_secrets(&match note {
+    let text = workforce_common::financial::scrubbed(&match note {
         Some(note) => format!("{note} {}", delivery.text),
         None => delivery.text,
     });

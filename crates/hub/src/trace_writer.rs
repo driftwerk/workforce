@@ -361,12 +361,14 @@ impl JsonlTraceWriter {
         })
     }
 
-    /// One line, as written.
+    /// One line, as written: its bank and financial identifiers masked.
     fn line<T: Serialize>(type_name: &str, data: &T) -> Result<String> {
-        Ok(serde_json::to_string(&TraceEnvelope {
+        let mut line = serde_json::to_value(TraceEnvelope {
             r#type: type_name,
             data,
-        })?)
+        })?;
+        workforce_common::financial::mask_json(&mut line);
+        Ok(serde_json::to_string(&line)?)
     }
 
     /// Takes a line of the run in hand: held until it ends, dropped with
@@ -689,6 +691,30 @@ mod tests {
         assert_eq!(traced(base.path()), ["ann-errs", "bob-errs"]);
         assert_eq!(all.lines().count(), 2 + 2, "ann's two lines, bob's two");
         assert!(all.contains("boom"));
+    }
+
+    #[tokio::test]
+    async fn trace_rounds_are_masked() {
+        let base = tempfile::tempdir().unwrap();
+        let writer = JsonlTraceWriter::new(base.path(), "kat").unwrap();
+        run(
+            &writer,
+            "ann-pays",
+            false,
+            &[(
+                "freeagent.bank_accounts",
+                serde_json::json!({ "iban": "GB82WEST12345698765432", "card": 4111111111111111u64 }),
+            )],
+        )
+        .await;
+        let all: String = walk(base.path())
+            .iter()
+            .map(|f| fs::read_to_string(f).unwrap())
+            .collect();
+        assert!(all.contains("•••• 5432"));
+        assert!(!all.contains("WEST1234"));
+        all.lines()
+            .for_each(|l| drop(serde_json::from_str::<serde_json::Value>(l).unwrap()));
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {

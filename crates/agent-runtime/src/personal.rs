@@ -112,18 +112,31 @@ pub async fn scoped<F: std::future::Future>(read: bool, fut: F) -> F::Output {
 /// `scopes` already (a session's, [`workforce_common::session::Session::read_scopes`]),
 /// and whatever the run around it has.
 pub async fn scoped_with<F: std::future::Future>(scopes: Scopes, fut: F) -> F::Output {
-    let parent = current();
-    let inherited = parent.as_ref().filter(|p| p.read.load(Ordering::SeqCst));
-    let run = Arc::new(RunPersonal {
-        read: AtomicBool::new(inherited.is_some()),
-        scopes: Mutex::new(inherited.map(|p| p.scopes()).unwrap_or_default()),
-        parent,
-        ends: Default::default(),
-    });
+    let run = child();
     if !scopes.is_empty() {
         run.mark(&scopes);
     }
     RUN.scope(run, fut).await
+}
+
+/// `fut` as a run of its own, under the flag around it, and whether it read
+/// something private: what a sink outside the run decides what to keep by.
+pub async fn noting<F: std::future::Future>(fut: F) -> (F::Output, bool) {
+    let run = child();
+    let out = RUN.scope(Arc::clone(&run), fut).await;
+    (out, run.read.load(Ordering::SeqCst))
+}
+
+/// A new run's flag under the one around it, having read what it has.
+fn child() -> Arc<RunPersonal> {
+    let parent = current();
+    let inherited = parent.as_ref().filter(|p| p.read.load(Ordering::SeqCst));
+    Arc::new(RunPersonal {
+        read: AtomicBool::new(inherited.is_some()),
+        scopes: Mutex::new(inherited.map(|p| p.scopes()).unwrap_or_default()),
+        parent,
+        ends: Default::default(),
+    })
 }
 
 /// `fut` under `flag` itself (a spawned task's share of its run's), or as
@@ -147,6 +160,13 @@ pub fn sync_within<T>(flag: Option<Arc<RunPersonal>>, f: impl FnOnce() -> T) -> 
 pub fn read() -> bool {
     RUN.try_with(|r| r.read.load(Ordering::SeqCst))
         .unwrap_or(false)
+}
+
+/// `text` as a log, a floor or a notice outside the run keeps it: a stand-in
+/// when the run in hand read something private, else with its bank and
+/// financial identifiers masked ([`workforce_common::seal::shown_for`]).
+pub fn shown(text: &str) -> std::borrow::Cow<'_, str> {
+    workforce_common::seal::shown_for(read(), text)
 }
 
 /// Marks the run in hand, and those it is part of, as having read the bank.

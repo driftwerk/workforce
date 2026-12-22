@@ -89,6 +89,7 @@ pub mod line_store;
 pub mod lineage_store;
 pub mod local;
 pub mod machine_spent_store;
+pub mod masked_rows;
 pub mod memory;
 pub mod memory_carry_store;
 pub mod memory_derive_store;

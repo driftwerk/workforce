@@ -14,6 +14,9 @@ use tracing_subscriber::{fmt, layer::SubscriberExt, reload, util::SubscriberInit
 use metrics_exporter_prometheus::PrometheusHandle;
 
 mod datadog;
+mod masked;
+
+pub use masked::stderr as masked_stderr;
 
 /// Handle for dynamically changing the log filter at runtime.
 ///
@@ -197,7 +200,7 @@ impl<S: Subscriber> tracing_subscriber::Layer<S> for BufferLayer {
             timestamp: Utc::now(),
             level: metadata.level().to_string(),
             target: metadata.target().to_string(),
-            message: visitor.message,
+            message: crate::financial::masked_text(&visitor.message),
         });
     }
 }
@@ -331,7 +334,9 @@ pub fn setup_logging() -> Result<()> {
                 .map(|p| tracing_opentelemetry::layer().with_tracer(p.tracer.clone())),
         )
         .with(otel_providers.as_ref().map(|p| {
-            opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&p.log_provider)
+            opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(
+                &masked::otel::Provider(p.log_provider.clone()),
+            )
         }));
     #[cfg(feature = "otel")]
     if let Some(p) = otel_providers {
@@ -353,11 +358,17 @@ where
     if json_mode_from_env(std::env::var("WORKFORCE_LOG_FORMAT").ok().as_deref()) {
         Box::new(
             fmt::layer()
+                .with_writer(masked::stdout)
                 .fmt_fields(datadog::json_fields())
                 .event_format(datadog::DatadogJson),
         )
     } else {
-        Box::new(fmt::layer().with_target(true).with_thread_ids(false))
+        Box::new(
+            fmt::layer()
+                .with_writer(masked::stdout)
+                .with_target(true)
+                .with_thread_ids(false),
+        )
     }
 }
 
@@ -378,7 +389,7 @@ fn init_sentry() {
     {
         options = options.environment(env);
     }
-    let guard = sentry::init((dsn, options));
+    let guard = sentry::init((dsn, masked::sentry(options)));
     let _ = SENTRY_GUARD.set(guard);
 }
 

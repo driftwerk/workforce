@@ -979,15 +979,16 @@ impl SessionMessage {
             STORAGE_INPUT_FIELD_MAX_CHARS,
             STORAGE_INPUT_MAX_CHARS,
         );
+        crate::financial::mask_json(&mut input_to_store);
         let mut tool_data = serde_json::json!({
             "name": tool_name,
             "input": input_to_store,
-            "output": output,
+            "output": crate::seal::kept_output(tool_name, output),
             "duration_ms": duration_ms,
             "success": success,
         });
         if let Some(err) = error.filter(|e| !e.is_empty()) {
-            tool_data["error"] = serde_json::Value::String(err.to_string());
+            tool_data["error"] = serde_json::Value::String(crate::seal::kept_error(tool_name, err));
         }
         let content = if success {
             let headline = format!("Tool '{}' completed in {}ms", tool_name, duration_ms);
@@ -995,7 +996,7 @@ impl SessionMessage {
                 Some(text) => format!(
                     "{headline}\n\n{}",
                     crate::text::truncate_with_ellipsis(
-                        &crate::redact::redact_secrets(&text),
+                        &crate::financial::mask(&crate::redact::redact_secrets(&text)),
                         DELIVERED_TEXT_MAX_BYTES,
                     )
                 ),
@@ -2906,13 +2907,16 @@ pub struct SessionSearchResult {
     pub timestamp: DateTime<Utc>,
 }
 
-/// Outcome of redacting one session's stored secrets at rest.
+/// Outcome of scrubbing one session's stored messages at rest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RedactionStats {
     /// Live messages examined.
     pub messages_scanned: usize,
     /// Live messages whose content or `tool_data` was rewritten.
     pub messages_redacted: usize,
+    /// Of those, the ones a bank or financial detail was masked in, or a
+    /// private connector's answer replaced in.
+    pub messages_masked: usize,
     /// Append-only archive lines rewritten.
     pub archive_messages_redacted: usize,
 }
@@ -2924,30 +2928,81 @@ impl RedactionStats {
     }
 }
 
-/// Redact secrets in one message's text and `tool_data` string leaves.
-/// Returns whether anything changed. Reuses the ingress pattern
-/// catalogue, so `[[secret:…]]` markers and already-masked values are
-/// left untouched (idempotent).
-pub(crate) fn redact_message_secrets(msg: &mut SessionMessage) -> bool {
-    let new_content = crate::redact::redact_secrets(&msg.content);
-    let content_changed = new_content != msg.content;
-    if content_changed {
-        msg.content = new_content;
-    }
-    let tool_changed = msg
-        .tool_data
-        .as_mut()
-        .is_some_and(|td| crate::redact::redact_json_strings(td, 32));
-    content_changed || tool_changed
+/// What scrubbing one message changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Scrubbed {
+    pub secrets: bool,
+    pub financial: bool,
 }
 
-pub(crate) fn redact_messages_in_place(messages: &mut [SessionMessage]) -> RedactionStats {
+impl Scrubbed {
+    pub(crate) fn changed(self) -> bool {
+        self.secrets || self.financial
+    }
+}
+
+/// Scrubs one message as it is kept at rest: secrets redacted, bank and
+/// financial identifiers masked ([`crate::financial`]), and a private
+/// connector's answer replaced whole ([`crate::seal::kept_output`]). Markers
+/// and masked values are left as they are, so it is idempotent.
+pub(crate) fn scrub_message(msg: &mut SessionMessage) -> Scrubbed {
+    let redacted = crate::redact::redact_secrets(&msg.content);
+    let content_secrets = redacted != msg.content;
+    let masked = crate::financial::mask(&redacted).into_owned();
+    let content_financial = masked != redacted;
+    if content_secrets || content_financial {
+        msg.content = masked;
+    }
+    let (tool_secrets, tool_financial) = msg.tool_data.as_mut().map_or((false, false), |td| {
+        let secrets = crate::redact::redact_json_strings(td, 32);
+        let replaced = crate::seal::keep_tool_data(td);
+        (secrets, crate::financial::mask_json(td) || replaced)
+    });
+    Scrubbed {
+        secrets: content_secrets || tool_secrets,
+        financial: content_financial || tool_financial,
+    }
+}
+
+/// A JSONL transcript (one message a line) scrubbed line by line as
+/// [`scrub_message`] scrubs a message, and how many lines it changed. A line
+/// that isn't a message is scrubbed as text, never dropped; blank lines go.
+pub fn scrub_jsonl(content: &str) -> (String, usize) {
+    content.lines().filter(|line| !line.is_empty()).fold(
+        (String::new(), 0),
+        |(mut out, changed), line| {
+            let (kept, scrubbed) = match serde_json::from_str::<SessionMessage>(line) {
+                Ok(mut msg) => {
+                    let scrubbed = scrub_message(&mut msg).changed();
+                    match serde_json::to_string(&msg) {
+                        Ok(kept) => (kept, scrubbed),
+                        Err(_) => (crate::financial::scrubbed(line), true),
+                    }
+                }
+                Err(_) => {
+                    let kept = crate::financial::scrubbed(line);
+                    let scrubbed = kept != line;
+                    (kept, scrubbed)
+                }
+            };
+            out.push_str(&kept);
+            out.push('\n');
+            (out, changed + usize::from(scrubbed))
+        },
+    )
+}
+
+pub(crate) fn scrub_messages(messages: &mut [SessionMessage]) -> RedactionStats {
     messages
         .iter_mut()
         .fold(RedactionStats::default(), |mut acc, msg| {
             acc.messages_scanned += 1;
-            if redact_message_secrets(msg) {
+            let scrubbed = scrub_message(msg);
+            if scrubbed.changed() {
                 acc.messages_redacted += 1;
+            }
+            if scrubbed.financial {
+                acc.messages_masked += 1;
             }
             acc
         })
@@ -3582,15 +3637,11 @@ pub trait SessionStore: Send + Sync {
     /// clone-and-save can't lose messages; the worst tolerated outcome is
     /// a redaction overwritten by a racing cleartext save, caught by the
     /// next sweep.
-    fn redact_secrets_in_session(
-        &self,
-        session_id: &str,
-        dry_run: bool,
-    ) -> eyre::Result<RedactionStats>;
+    fn scrub_session(&self, session_id: &str, dry_run: bool) -> eyre::Result<RedactionStats>;
 
     /// Redact secrets in the append-only archive. The default (no archive)
     /// reports zero; [`JsonlSessionStore`] overrides to rewrite the file.
-    fn redact_archive_secrets(&self, _session_id: &str, _dry_run: bool) -> eyre::Result<usize> {
+    fn scrub_archive(&self, _session_id: &str, _dry_run: bool) -> eyre::Result<usize> {
         Ok(0)
     }
 
@@ -4319,11 +4370,7 @@ impl SessionStore for InMemorySessionStore {
         Ok(tool_calls_for(session))
     }
 
-    fn redact_secrets_in_session(
-        &self,
-        session_id: &str,
-        dry_run: bool,
-    ) -> eyre::Result<RedactionStats> {
+    fn scrub_session(&self, session_id: &str, dry_run: bool) -> eyre::Result<RedactionStats> {
         let mut sessions = self
             .sessions
             .lock()
@@ -4333,9 +4380,9 @@ impl SessionStore for InMemorySessionStore {
         };
         if dry_run {
             let mut probe = session.messages.clone();
-            Ok(redact_messages_in_place(&mut probe))
+            Ok(scrub_messages(&mut probe))
         } else {
-            Ok(redact_messages_in_place(&mut session.messages))
+            Ok(scrub_messages(&mut session.messages))
         }
     }
 
@@ -5808,24 +5855,20 @@ impl SessionStore for JsonlSessionStore {
         Ok(tool_calls_for(&session))
     }
 
-    fn redact_secrets_in_session(
-        &self,
-        session_id: &str,
-        dry_run: bool,
-    ) -> eyre::Result<RedactionStats> {
+    fn scrub_session(&self, session_id: &str, dry_run: bool) -> eyre::Result<RedactionStats> {
         self.hydrate_in_cache(session_id)?;
         let mut stats = match dry_run {
             true => self
                 .cached(session_id)?
-                .map(|mut session| redact_messages_in_place(&mut session.messages)),
+                .map(|mut session| scrub_messages(&mut session.messages)),
             false => self.rewrite(session_id, true, |session| {
-                let stats = redact_messages_in_place(&mut session.messages);
+                let stats = scrub_messages(&mut session.messages);
                 let changed = stats.messages_redacted > 0;
                 Ok((stats, changed))
             })?,
         }
         .unwrap_or_default();
-        stats.archive_messages_redacted = self.redact_archive_secrets(session_id, dry_run)?;
+        stats.archive_messages_redacted = self.scrub_archive(session_id, dry_run)?;
         Ok(stats)
     }
 
@@ -6016,48 +6059,14 @@ impl SessionStore for JsonlSessionStore {
         Ok(())
     }
 
-    fn redact_archive_secrets(&self, session_id: &str, dry_run: bool) -> eyre::Result<usize> {
+    fn scrub_archive(&self, session_id: &str, dry_run: bool) -> eyre::Result<usize> {
         let path = self.archive_path(session_id);
         if !path.exists() {
             return Ok(0);
         }
         let content = std::fs::read_to_string(&path)
             .map_err(|e| eyre::eyre!("Failed to read archive {}: {e}", path.display()))?;
-        let mut redacted = 0usize;
-        // Built only when applying; a dry run parses + counts without
-        // re-serializing the archive.
-        let mut out = String::new();
-        for line in content.lines() {
-            if line.is_empty() {
-                continue;
-            }
-            // Parse each line back to a message so `tool_data` leaves are
-            // walked too; a malformed line is still scrubbed as raw text
-            // rather than skipped.
-            match serde_json::from_str::<SessionMessage>(line) {
-                Ok(mut msg) => {
-                    if redact_message_secrets(&mut msg) {
-                        redacted += 1;
-                    }
-                    if !dry_run {
-                        out.push_str(&serde_json::to_string(&msg).map_err(|e| {
-                            eyre::eyre!("Failed to serialize archive message: {e}")
-                        })?);
-                        out.push('\n');
-                    }
-                }
-                Err(_) => {
-                    let scrubbed = crate::redact::redact_secrets(line);
-                    if scrubbed != line {
-                        redacted += 1;
-                    }
-                    if !dry_run {
-                        out.push_str(&scrubbed);
-                        out.push('\n');
-                    }
-                }
-            }
-        }
+        let (out, redacted) = scrub_jsonl(&content);
         if redacted > 0 && !dry_run {
             atomic_write(&path, out.as_bytes())?;
         }
@@ -7421,7 +7430,7 @@ mod tests {
         session.add_user_message(&format!("my token is {GH_SECRET} ok"), None);
         store.save_refreshing(&mut session).unwrap();
 
-        let stats = store.redact_secrets_in_session(&session.id, false).unwrap();
+        let stats = store.scrub_session(&session.id, false).unwrap();
         assert_eq!(stats.messages_redacted, 1);
         let reply = session.add_assistant_message("noted", 2);
         store.save(&session).unwrap();
@@ -8690,7 +8699,7 @@ mod tests {
         }
         store.save(&session).unwrap();
 
-        let stats = store.redact_secrets_in_session(&session.id, false).unwrap();
+        let stats = store.scrub_session(&session.id, false).unwrap();
         assert_eq!(stats.messages_scanned, 2);
         assert_eq!(stats.messages_redacted, 2);
 
@@ -8700,7 +8709,7 @@ mod tests {
         assert!(!blob.contains("ZYXWVUTSRQPONMLKJIHGFEDCBA"));
 
         // Second pass changes nothing — masked values don't re-match.
-        let again = store.redact_secrets_in_session(&session.id, false).unwrap();
+        let again = store.scrub_session(&session.id, false).unwrap();
         assert_eq!(again.messages_redacted, 0);
     }
 
@@ -8718,12 +8727,12 @@ mod tests {
         // Dry run and apply agree: markers are never counted as secrets.
         assert_eq!(
             store
-                .redact_secrets_in_session(&session.id, true)
+                .scrub_session(&session.id, true)
                 .unwrap()
                 .messages_redacted,
             0
         );
-        let stats = store.redact_secrets_in_session(&session.id, false).unwrap();
+        let stats = store.scrub_session(&session.id, false).unwrap();
         assert_eq!(stats.messages_redacted, 0);
         let got = store.get(&session.id).unwrap().unwrap();
         assert!(got.messages[0]
@@ -8733,13 +8742,88 @@ mod tests {
     }
 
     #[test]
+    fn a_bank_answer_is_never_stored() {
+        let row = SessionMessage::tool(
+            "bank.balances",
+            &serde_json::json!({ "account": "acc_1" }),
+            &serde_json::json!({ "amount": 1234.56, "currency": "GBP" }),
+            false,
+            12,
+            Some("the bank said 1234.56"),
+        );
+        let data = row.tool_data.unwrap();
+        assert_eq!(data["output"]["sealed"], serde_json::json!(["bank"]));
+        assert_eq!(data["output"][PERSONAL_READ_KEY], true);
+        assert_eq!(data["error"], crate::seal::PRIVATE_TEXT);
+        assert_eq!(data["name"], "bank.balances");
+    }
+
+    #[test]
+    fn tool_answers_are_stored_masked() {
+        let row = SessionMessage::tool(
+            "freeagent.bank_accounts",
+            &serde_json::json!({ "note": "card 4111 1111 1111 1111" }),
+            &serde_json::json!({ "iban": "GB82WEST12345698765432", "total": 10 }),
+            true,
+            12,
+            None,
+        );
+        let data = row.tool_data.unwrap();
+        assert_eq!(data["input"]["note"], "card •••• 1111");
+        assert_eq!(
+            data["output"],
+            serde_json::json!({ "iban": "•••• 5432", "total": 10 })
+        );
+    }
+
+    #[test]
+    fn the_sweep_masks_and_replaces_and_reports() {
+        let store = InMemorySessionStore::new();
+        let mut session = store.get_or_create("desk", "kings", "allan").unwrap();
+        session.add_user_message(
+            &format!("my IBAN is GB82 WEST 1234 5698 7654 32 and {GH_SECRET}"),
+            None,
+        );
+        session.add_user_message("nothing private here", None);
+        let mut old = SessionMessage::tool(
+            "bank.transactions",
+            &serde_json::json!({}),
+            &serde_json::json!([]),
+            true,
+            3,
+            None,
+        );
+        old.tool_data.as_mut().unwrap()["output"] =
+            serde_json::json!([{ "description": "TESCO", "amount": -23.4 }]);
+        old.tool_data.as_mut().unwrap()["output_full"] = serde_json::json!("TESCO -23.4");
+        session.messages.push(old);
+        store.save(&session).unwrap();
+
+        let stats = store.scrub_session(&session.id, false).unwrap();
+        assert_eq!(stats.messages_scanned, 3);
+        assert_eq!(stats.messages_redacted, 2);
+        assert_eq!(stats.messages_masked, 2);
+        let got = store.get(&session.id).unwrap().unwrap();
+        assert_eq!(
+            got.messages[0].content,
+            "my IBAN is •••• 5432 and [REDACTED GITHUB_PAT]"
+        );
+        let data = got.messages[2].tool_data.as_ref().unwrap();
+        assert_eq!(data["output"]["sealed"], serde_json::json!(["bank"]));
+        assert!(data.get("output_full").is_none());
+
+        let again = store.scrub_session(&session.id, false).unwrap();
+        assert_eq!((again.messages_redacted, again.messages_masked), (0, 0));
+    }
+
+    #[test]
     fn redact_session_dry_run_reports_without_mutating() {
         let store = InMemorySessionStore::new();
         let mut session = store.get_or_create("slack", "kings", "allan").unwrap();
         session.add_user_message(&format!("token {GH_SECRET}"), None);
         store.save(&session).unwrap();
 
-        let stats = store.redact_secrets_in_session(&session.id, true).unwrap();
+        let stats = store.scrub_session(&session.id, true).unwrap();
         assert_eq!(stats.messages_redacted, 1);
         let got = store.get(&session.id).unwrap().unwrap();
         assert!(got.messages[0]
@@ -8762,7 +8846,7 @@ mod tests {
             .clone();
         store.append_to_archive(&session.id, &archived).unwrap();
 
-        let stats = store.redact_secrets_in_session(&session.id, false).unwrap();
+        let stats = store.scrub_session(&session.id, false).unwrap();
         assert_eq!(stats.messages_redacted, 1);
         assert_eq!(stats.archive_messages_redacted, 1);
 
@@ -8775,7 +8859,7 @@ mod tests {
         assert!(!live.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
         assert!(!archive.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
 
-        let again = store.redact_secrets_in_session(&session.id, false).unwrap();
+        let again = store.scrub_session(&session.id, false).unwrap();
         assert_eq!(again.messages_redacted, 0);
         assert_eq!(again.archive_messages_redacted, 0);
     }

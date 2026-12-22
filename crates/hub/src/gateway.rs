@@ -5522,8 +5522,9 @@ async fn session_export(
         authorise_session_read(&state, &headers, query.token.as_deref(), &session_id).await?;
     match service.sessions.export_session(&session_id) {
         Ok(export) => {
-            let value =
+            let mut value =
                 serde_json::to_value(&export).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            workforce_common::financial::mask_json(&mut value);
             Ok(Json(value))
         }
         Err(e) => {

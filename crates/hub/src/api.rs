@@ -2604,56 +2604,77 @@ struct RedactQuery {
 
 /// `POST /api/sessions/redact` — operator-triggered secret redaction over
 /// stored sessions. Runs in-process through each agent's session store so
-/// the cache stays coherent with disk.
+/// the cache stays coherent with disk. Unless it is a dry run, it then
+/// seals or masks the bank details older paths kept in plain text
+/// ([`crate::financial_backfill`]) and reports that too.
 async fn redact_sessions(
     State(state): State<Arc<HubState>>,
     Query(query): Query<RedactQuery>,
 ) -> Json<serde_json::Value> {
-    let stores: Vec<Arc<dyn workforce_common::session::SessionStore>> = {
+    let services = {
         let Some(registry) = state.agent_registry() else {
             return Json(serde_json::json!({ "error": "agent registry unavailable" }));
         };
         match query.agent.as_deref() {
-            Some(agent) => registry
-                .get(agent)
-                .into_iter()
-                .map(|s| Arc::clone(&s.sessions))
-                .collect(),
-            None => registry
-                .all_services()
-                .into_iter()
-                .map(|s| Arc::clone(&s.sessions))
-                .collect(),
+            Some(agent) => registry.get(agent).into_iter().collect(),
+            None => registry.all_services(),
         }
     };
-    if stores.is_empty() {
+    if services.is_empty() {
         return Json(serde_json::json!({ "error": "no matching agent" }));
     }
 
     let dry_run = query.dry_run;
+    let stores: Vec<_> = services.iter().map(|s| Arc::clone(&s.sessions)).collect();
     let report = tokio::task::spawn_blocking(move || {
         stores.iter().fold(
             crate::session_redaction::RedactionReport::default(),
-            |mut acc, store| {
-                let r = crate::session_redaction::run_manual_sweep(store, dry_run);
-                acc.sessions_scanned += r.sessions_scanned;
-                acc.sessions_redacted += r.sessions_redacted;
-                acc.messages_redacted += r.messages_redacted;
-                acc.archive_messages_redacted += r.archive_messages_redacted;
-                acc
-            },
+            |acc, store| acc.merged(crate::session_redaction::run_manual_sweep(store, dry_run)),
         )
     })
     .await
     .unwrap_or_default();
+    let financial = match dry_run {
+        true => None,
+        false => Some(financial_backfill(&services).await),
+    };
 
     Json(serde_json::json!({
         "dry_run": dry_run,
         "sessions_scanned": report.sessions_scanned,
         "sessions_redacted": report.sessions_redacted,
         "messages_redacted": report.messages_redacted,
+        "messages_masked": report.messages_masked,
         "archive_messages_redacted": report.archive_messages_redacted,
+        "financial": financial,
     }))
+}
+
+/// The bank detail backfill over `services` and the hub's shared places:
+/// what it changed, or why it stopped.
+async fn financial_backfill(services: &[Arc<crate::serve::AgentService>]) -> serde_json::Value {
+    let sealed = crate::sealed::installed();
+    let mut report = match crate::financial_backfill::shared().await {
+        Ok(report) => report,
+        Err(e) => return serde_json::json!({ "error": format!("{e:#}") }),
+    };
+    for service in services {
+        let Some(memory) = service.memory_store.as_deref() else {
+            continue;
+        };
+        match crate::financial_backfill::run(
+            memory,
+            sealed.as_deref(),
+            &service.agent_id,
+            &service.workspace,
+        )
+        .await
+        {
+            Ok(own) => report = report.merged(own),
+            Err(e) => return serde_json::json!({ "error": format!("{e:#}") }),
+        }
+    }
+    serde_json::to_value(report).unwrap_or_default()
 }
 
 // ─── Sub-agent management (DW-428) ───

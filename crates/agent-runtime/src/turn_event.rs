@@ -198,8 +198,8 @@ impl TurnTelemetry {
             user_id = self.user_id.as_deref().unwrap_or(""),
             channel = self.channel_id.as_deref().unwrap_or(""),
             model = model,
-            task = %self.task,
-            response = response,
+            task = %crate::personal::shown(&self.task),
+            response = &*crate::personal::shown(response),
             rounds = rounds,
             tokens_in = usage.input_tokens,
             tokens_out = usage.output_tokens,
@@ -214,7 +214,7 @@ impl TurnTelemetry {
             ttft_ms = self.ttft_ms.unwrap_or(0),
             duration_ms = self.started.elapsed().as_millis() as u64,
             outcome = outcome,
-            error = error,
+            error = &*workforce_common::financial::mask(error),
             "agent turn"
         );
     }
@@ -253,7 +253,10 @@ fn resolve_outcome(cancelled: bool, budget_capped: bool) -> &'static str {
 /// multi-line prompt/response stays one readable attribute, truncated with an
 /// ellipsis past [`PREVIEW_CHARS`].
 fn text_preview(text: &str) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = workforce_common::financial::mask(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     match collapsed.char_indices().nth(PREVIEW_CHARS) {
         Some((byte_idx, _)) => format!("{}…", &collapsed[..byte_idx]),
         None => collapsed,

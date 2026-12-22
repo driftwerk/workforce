@@ -110,7 +110,7 @@ fn plain_cut(s: &str, max: usize) -> (String, bool) {
             c.is_control().then_some(' ')
         })
         .collect();
-    let redacted = workforce_common::redact::redact_secrets(&s);
+    let redacted = workforce_common::financial::scrubbed(&s);
     changed |= redacted != s;
     match redacted.char_indices().nth(max) {
         Some((i, _)) => (format!("{}…", &redacted[..i]), true),

@@ -46,7 +46,23 @@ pub struct RedactionReport {
     pub sessions_scanned: usize,
     pub sessions_redacted: usize,
     pub messages_redacted: usize,
+    /// Of those, the ones a bank or financial detail was masked in.
+    pub messages_masked: usize,
     pub archive_messages_redacted: usize,
+}
+
+impl RedactionReport {
+    /// Both sweeps' outcomes together.
+    pub fn merged(self, other: Self) -> Self {
+        Self {
+            sessions_scanned: self.sessions_scanned + other.sessions_scanned,
+            sessions_redacted: self.sessions_redacted + other.sessions_redacted,
+            messages_redacted: self.messages_redacted + other.messages_redacted,
+            messages_masked: self.messages_masked + other.messages_masked,
+            archive_messages_redacted: self.archive_messages_redacted
+                + other.archive_messages_redacted,
+        }
+    }
 }
 
 /// Redact each session id through the store, aggregating stats. Per-session
@@ -60,16 +76,18 @@ pub fn redact_session_ids(
         .iter()
         .fold(RedactionReport::default(), |mut report, id| {
             report.sessions_scanned += 1;
-            match store.redact_secrets_in_session(id, dry_run) {
+            match store.scrub_session(id, dry_run) {
                 Ok(stats) if stats.changed() => {
                     report.sessions_redacted += 1;
                     report.messages_redacted += stats.messages_redacted;
+                    report.messages_masked += stats.messages_masked;
                     report.archive_messages_redacted += stats.archive_messages_redacted;
                     tracing::info!(
                         target: "sentinel.audit",
                         session_id = %id,
                         dry_run,
                         messages_redacted = stats.messages_redacted,
+                        messages_masked = stats.messages_masked,
                         archive_messages_redacted = stats.archive_messages_redacted,
                         "session secrets redacted"
                     );
@@ -83,8 +101,11 @@ pub fn redact_session_ids(
         })
 }
 
+/// Where the scheduled sweep keeps its cursor, named for what it scrubs:
+/// one that scrubs more (bank details too, DW-974) starts again from the
+/// first session, so what was stored before it is scrubbed as well.
 fn cursor_path(workspace: &Path) -> PathBuf {
-    workspace.join(".sessions-redaction-cursor")
+    workspace.join(".sessions-scrub-cursor-financial")
 }
 
 /// Where the sweep resumes; the start of 1970 before any sweep ran. Not

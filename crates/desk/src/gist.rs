@@ -91,6 +91,18 @@ pub struct Gist {
 }
 
 impl Gist {
+    /// The gist as it is kept: its bank and financial identifiers masked.
+    pub fn masked(&self) -> Self {
+        Self {
+            purpose: self
+                .purpose
+                .as_deref()
+                .map(workforce_common::financial::masked_text),
+            now: workforce_common::financial::masked_text(&self.now),
+            ..self.clone()
+        }
+    }
+
     pub fn said(&self) -> Said {
         Said {
             purpose: self.purpose.clone(),

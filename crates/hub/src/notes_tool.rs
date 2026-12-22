@@ -12,11 +12,22 @@ use workforce_memory::store::{apply_agent_scope, MemoryStore};
 use workforce_memory::types::{Memory, MemoryFilter, MemoryLayer, MemorySource};
 
 use crate::memory::{MemoryManager, SessionTask, SessionTaskStatus};
+use crate::sealed::turn::{keep_financial, FinancialKeep};
 use crate::serve::AgentService;
 
 /// Cap on the notes joined into one day's rendered string, preserved from
 /// the pre-agent-scoping `limit: 50` query.
 const DAILY_NOTE_LIMIT: usize = 50;
+
+/// The actions that keep what they are given as notes or memory: sealed in a
+/// run that read something private, or when it holds a bank detail.
+const KEEPS: &[&str] = &[
+    "write_daily",
+    "append_memory",
+    "write_profile",
+    "write_human",
+    "write_technical",
+];
 
 /// One day's store-backed daily notes, distinguishing "the store has nothing
 /// for this user/date" from "rows exist but none survive the agent scope".
@@ -215,9 +226,10 @@ fn append_technical_log(workspace: &std::path::Path, content: &str, heading: &st
 #[async_trait]
 impl workforce_agent::compaction::MemoryWriter for DailyNotesMemoryWriter {
     async fn write_flush(&self, content: &str, label: &str) -> Result<()> {
-        if self.forgets {
+        if self.forgets || workforce_agent::personal::read() {
             return Ok(());
         }
+        let content = &workforce_common::financial::masked_text(content);
         if let Some(ref store) = self.store {
             if let Some(uid) = crate::user_config::current_identity_id() {
                 let tags = vec![
@@ -247,9 +259,10 @@ impl workforce_agent::compaction::MemoryWriter for DailyNotesMemoryWriter {
     }
 
     async fn write_technical_log(&self, content: &str, label: &str) -> Result<()> {
-        if self.forgets {
+        if self.forgets || workforce_agent::personal::read() {
             return Ok(());
         }
+        let content = &workforce_common::financial::masked_text(content);
         if let Some(ref store) = self.store {
             if let Some(uid) = crate::user_config::current_identity_id() {
                 let tags = vec![
@@ -578,15 +591,43 @@ impl Tool for NotesTool {
             _ => MemoryManager::new(&self.workspace),
         };
 
-        if matches!(
-            input.action.as_str(),
-            "write_daily" | "append_memory" | "write_profile"
-        ) && workforce_agent::personal::read()
-        {
+        let keeps = KEEPS.contains(&input.action.as_str());
+        if keeps && workforce_agent::personal::read() {
             return self.keep_sealed(input.content, start).await;
         }
-
-        match input.action.as_str() {
+        let mut input = input;
+        let mut masked = None;
+        if keeps
+            && input
+                .content
+                .as_deref()
+                .is_some_and(workforce_common::financial::contains)
+        {
+            let elapsed = || start.elapsed().as_millis() as u64;
+            match keep_financial(
+                self.sealed.clone().or_else(crate::sealed::installed),
+                self.agent_id.as_str(),
+                input.content.as_deref().unwrap_or_default(),
+            )
+            .await?
+            {
+                FinancialKeep::Sealed(output) => return Ok(ToolResult::success(output, elapsed())),
+                FinancialKeep::Full => {
+                    return Ok(ToolResult::failure(
+                        crate::sealed::turn::SEALED_FULL,
+                        elapsed(),
+                    ))
+                }
+                FinancialKeep::Masked { content, note } => {
+                    input.content = Some(content);
+                    masked = Some(note);
+                }
+            }
+        }
+        input.content = input
+            .content
+            .map(|c| workforce_common::financial::masked_text(&c));
+        let result: Result<ToolResult> = async { match input.action.as_str() {
             "write_daily" => {
                 let content = match input.content {
                     Some(c) if !c.is_empty() => c,
@@ -1043,7 +1084,13 @@ impl Tool for NotesTool {
                 ),
                 start.elapsed().as_millis() as u64,
             )),
+        } }
+        .await;
+        let mut result = result?;
+        if let Some(note) = masked.filter(|_| result.success) {
+            result.output["masked"] = serde_json::json!(note);
         }
+        Ok(result)
     }
 }
 

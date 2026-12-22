@@ -135,52 +135,71 @@ fn spans(text: &str) -> Vec<(usize, usize, Hide)> {
     found
 }
 
+/// `text` with every secret the hub knows redacted, a URL's credentials
+/// written as the hub writes such a URL.
+fn secrets_hidden(text: &str) -> Redacted<'_> {
+    // A marker's own grammar is looser than any pattern: one is never
+    // passed over.
+    if !ANY.is_match(text) && !text.contains("[[secret:") {
+        return Redacted {
+            text: Cow::Borrowed(text),
+            count: 0,
+        };
+    }
+    let mut found = spans(text);
+    if found.is_empty() {
+        return Redacted {
+            text: Cow::Borrowed(text),
+            count: 0,
+        };
+    }
+    // By start; at one start, the earlier pattern's label wins.
+    found.sort_by_key(|(start, _, _)| *start);
+    let mut merged: Vec<(usize, usize, Hide, bool)> = Vec::new();
+    for (start, end, hide) in found {
+        match merged.last_mut() {
+            Some((_, last_end, _, alone)) if start < *last_end => {
+                *last_end = (*last_end).max(end);
+                *alone = false;
+            }
+            _ => merged.push((start, end, hide, true)),
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (start, end, hide, alone) in &merged {
+        out.push_str(&text[at..*start]);
+        match (hide, alone) {
+            (Hide::Url, true) => out.push_str(&workforce_common::redact::redact_url_str(
+                &text[*start..*end],
+            )),
+            (Hide::Label(name), _) => out.push_str(&label(name)),
+            (Hide::Url, false) => out.push_str(&label("URL_CREDENTIALS")),
+        }
+        at = *end;
+    }
+    out.push_str(&text[at..]);
+    Redacted {
+        text: Cow::Owned(out),
+        count: u32::try_from(merged.len()).unwrap_or(u32::MAX),
+    }
+}
+
 impl Redactor for HubRedactor {
+    /// `text` with its secrets redacted ([`secrets_hidden`]) and its bank
+    /// and financial identifiers masked ([`workforce_common::financial`]).
     fn stored<'a>(&self, text: &'a str) -> Redacted<'a> {
-        // A marker's own grammar is looser than any pattern: one is never
-        // passed over.
-        if !ANY.is_match(text) && !text.contains("[[secret:") {
-            return Redacted {
-                text: Cow::Borrowed(text),
-                count: 0,
-            };
+        let hidden = secrets_hidden(text);
+        let found = workforce_common::financial::findings(&hidden.text).len();
+        if found == 0 {
+            return hidden;
         }
-        let mut found = spans(text);
-        if found.is_empty() {
-            return Redacted {
-                text: Cow::Borrowed(text),
-                count: 0,
-            };
-        }
-        // By start; at one start, the earlier pattern's label wins.
-        found.sort_by_key(|(start, _, _)| *start);
-        let mut merged: Vec<(usize, usize, Hide, bool)> = Vec::new();
-        for (start, end, hide) in found {
-            match merged.last_mut() {
-                Some((_, last_end, _, alone)) if start < *last_end => {
-                    *last_end = (*last_end).max(end);
-                    *alone = false;
-                }
-                _ => merged.push((start, end, hide, true)),
-            }
-        }
-        let mut out = String::with_capacity(text.len());
-        let mut at = 0;
-        for (start, end, hide, alone) in &merged {
-            out.push_str(&text[at..*start]);
-            match (hide, alone) {
-                (Hide::Url, true) => out.push_str(&workforce_common::redact::redact_url_str(
-                    &text[*start..*end],
-                )),
-                (Hide::Label(name), _) => out.push_str(&label(name)),
-                (Hide::Url, false) => out.push_str(&label("URL_CREDENTIALS")),
-            }
-            at = *end;
-        }
-        out.push_str(&text[at..]);
+        let masked = workforce_common::financial::masked_text(&hidden.text);
         Redacted {
-            text: Cow::Owned(out),
-            count: u32::try_from(merged.len()).unwrap_or(u32::MAX),
+            text: Cow::Owned(masked),
+            count: hidden
+                .count
+                .saturating_add(u32::try_from(found).unwrap_or(u32::MAX)),
         }
     }
 
@@ -517,6 +536,15 @@ mod tests {
         let out = HubRedactor.stored(&text);
         assert_eq!(out.text, "key [REDACTED OPENAI_KEY] end");
         assert_eq!(out.count, 1);
+    }
+
+    #[test]
+    fn desk_memory_masks_identifiers() {
+        let longer = ["sk-", &"qW4".repeat(20)].concat();
+        let text = format!("key {longer}, pay GB82 WEST 1234 5698 7654 32");
+        let out = HubRedactor.stored(&text);
+        assert_eq!(out.text, "key [REDACTED OPENAI_KEY], pay •••• 5432");
+        assert_eq!(out.count, 2);
     }
 
     #[test]

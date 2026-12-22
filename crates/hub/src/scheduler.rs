@@ -66,6 +66,7 @@ pub(crate) async fn slack_dm(
 ) -> eyre::Result<()> {
     let slack_uid = slack_user(service, user_id)
         .ok_or_else(|| eyre::eyre!("'{user_id}' has no linked Slack id"))?;
+    let text = workforce_common::financial::masked_text(&text);
     let registry = service.surface_registry.read().await;
     let (surface, dm_channel) = registry
         .resolve_user_dm(

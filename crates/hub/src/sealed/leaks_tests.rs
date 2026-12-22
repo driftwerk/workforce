@@ -600,3 +600,129 @@ async fn a_recall_about_something_else_brings_nothing_sealed_and_marks_nothing()
     assert!(seen.is_empty());
     assert!(!read, "nothing sealed came into the turn");
 }
+
+const IBAN: &str = "GB82 WEST 1234 5698 7654 32";
+
+/// Every file the notes tool wrote under `dir`, read whole.
+fn notes_written(dir: &std::path::Path) -> String {
+    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .flat_map(|e| match e.path().is_dir() {
+                        true => walk(&e.path()),
+                        false => vec![e.path()],
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    walk(dir)
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .collect()
+}
+
+#[tokio::test]
+async fn remembering_an_iban_keeps_it_sealed_and_a_new_conversation_recalls_it() {
+    let kat = Kat::new();
+    let content = format!("rent goes to {IBAN}");
+    let (ok, out, _) = as_person(
+        "ann",
+        in_desk_dm(conversation(kat.remember(&content, false))),
+    )
+    .await;
+    assert!(ok);
+    assert_eq!(out["status"], "sealed");
+    assert_eq!(out["scopes"], json!(["private"]));
+    assert_eq!(kat.plain_memories().await, 0, "nothing plain was kept");
+    let recalled = as_person(
+        "ann",
+        in_desk_dm(conversation(kat.recalled("rent goes to"))),
+    )
+    .await;
+    assert_eq!(recalled, [content]);
+}
+
+#[tokio::test]
+async fn where_it_can_t_be_sealed_it_is_kept_masked() {
+    let kat = Kat::new();
+    let (ok, out, _) = as_person(
+        "ann",
+        in_slack(
+            "C1",
+            true,
+            conversation(kat.remember(&format!("supplier account {IBAN}"), false)),
+        ),
+    )
+    .await;
+    assert!(ok);
+    assert!(out["masked"].is_string());
+    let kept: Vec<String> = kat
+        .store
+        .list(MemoryFilter::system_unscoped())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.content)
+        .collect();
+    assert_eq!(kept, ["supplier account •••• 5432"]);
+}
+
+#[tokio::test]
+async fn notes_with_an_iban_are_sealed_in_the_dm_and_masked_elsewhere() {
+    let kat = Kat::new();
+    let (ok, out) = as_person(
+        "ann",
+        in_desk_dm(conversation(kat.notes(json!({
+            "action": "write_daily",
+            "content": format!("paid rent to {IBAN}"),
+        })))),
+    )
+    .await;
+    assert!(ok);
+    assert_eq!(out["status"], "sealed");
+    assert!(!notes_written(kat.dir.path()).contains("WEST"));
+
+    let (ok, out) = as_person(
+        "ann",
+        in_slack(
+            "C1",
+            true,
+            conversation(kat.notes(json!({
+                "action": "write_daily",
+                "content": format!("supplier paid from {IBAN}"),
+            }))),
+        ),
+    )
+    .await;
+    assert!(ok);
+    assert!(out["masked"].is_string());
+    let written = notes_written(kat.dir.path());
+    assert!(
+        written.contains("supplier paid from •••• 5432"),
+        "{written}"
+    );
+    assert!(!written.contains("WEST"));
+}
+
+#[tokio::test]
+async fn a_read_run_writes_no_note_in_plain_text() {
+    let kat = Kat::new();
+    let (ok, out) = as_person(
+        "ann",
+        in_desk_dm(conversation(async {
+            workforce_agent::personal::calling("bank.balances");
+            kat.notes(json!({
+                "action": "append_memory",
+                "content": "balance is £212",
+            }))
+            .await
+        })),
+    )
+    .await;
+    assert!(ok);
+    assert_eq!(out["status"], "sealed");
+    assert!(!notes_written(kat.dir.path()).contains("£212"));
+}
