@@ -134,8 +134,10 @@ There is no buffer or in-process map, and no timer beyond the sweeper's post aga
   - `decide` is split into `claim_decision` (pure claim plus rewrite) and `launch_resume`, so the batch route and the single route share it.
 - The single-request route stays as it is.
 
-**"Don't ask again today when Kat explains bank transactions in FreeAgent".**
-- A new store table `approval_trust (person, agent, tool, connection, until, created_at)` holds it: in `V007` for Postgres, and as the SQLite equivalent.
+**"Don't ask again today when Kat wants to explain bank transactions in FreeAgent".**
+- The box reads the card's own action words after "wants to", so it needs no third-person form of `ActionWords` (a deliberate change from the mockup's "explains").
+- It is offered only when the person is the batch's only approver.
+- A new store table `approval_trust (person, agent, tool, connection, until, created_at)` holds it: in `V008` for Postgres, and as the SQLite equivalent.
 - **Who can trust:** only tools whose view is **explicitly declared** `Undoable`, through an adapter declaration or a hand-written view.
   - The schema fallback is never trustable, so MCP and plugin tools are never trustable.
   - Neither is anything on the never-without-you list (`workforce_core::never`), and so never deletes, payments, sends, commands or irreversible computer actions.
@@ -145,6 +147,7 @@ There is no buffer or in-process map, and no timer beyond the sweeper's post aga
 - `HubApprovalRouter::route` checks it after the rules. While a trust for (person, agent, tool, connection) is live, and only when the route would ask the person alone, the call runs without asking.
   - This goes through a new `ApprovalDecision::Trusted`, which the runner and the CLI gate treat as allowed and audit (`approvals.trusted_call`).
   - The undo class and the never list are checked again at call time.
+  - It stands in only for an ask the permissions, or this computer's gate about a write to a connected service, raise (`GateOutcome::RequireApproval { trustable }`). Never for one the computer gate raises about what a call does here or on a browser's site, nor for a credential in the call, the content guard or a post off Desk. And only where no routing rule names anyone for the tool.
   - The connection comes from the call's view, so `ApprovalRouteCtx` gains the call's input. `cargo check --workspace` covers every match.
 
 **The Floor groups the same way.**
