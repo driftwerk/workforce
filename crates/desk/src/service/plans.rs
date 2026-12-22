@@ -285,6 +285,19 @@ enum Stopping {
     End,
 }
 
+/// What a start of ticket `key` waiting for `machine` to hold its plan's
+/// grant says, the machine having said `why`: only what that grant lacks
+/// there beyond not having arrived is said on.
+fn waits_for_grant(key: &str, machine: &str, why: &str) -> String {
+    let lacks = why
+        .split_once(": ")
+        .map(|(_, lacks)| format!(" {machine} says: {lacks}"))
+        .unwrap_or_default();
+    format!(
+        "{key} waits for {machine} to receive its plan's permission from Desk on this computer, which usually takes under a minute; it starts by itself then.{lacks}"
+    )
+}
+
 fn internal(e: eyre::Report) -> DeskError {
     DeskError::Internal(e)
 }
@@ -3695,7 +3708,7 @@ impl Desk {
         // machine can't hold for its boss yet waits, as the machine says.
         let refused = |e: crew::MachineRefused| match e {
             crew::MachineRefused::NotHeld(why) => (
-                StartRefused::Waits(format!("{key} waits on {machine}: {why}")),
+                StartRefused::Waits(waits_for_grant(&key, machine, &why)),
                 false,
             ),
             crew::MachineRefused::Refused(why) => sure(DeskError::Invalid(format!(

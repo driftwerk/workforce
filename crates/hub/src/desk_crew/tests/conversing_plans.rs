@@ -5,7 +5,8 @@
 //! settled with its goal not read met is finished by the boss, or by Desk
 //! once the goal is met; a goal the person agreed is kept with its facts
 //! and checkpoints; an approved plan's tickets start, held for the boss;
-//! and a plan made before its conversation began is left to it, never run.
+//! and a plan made before its conversation began is left to it, and its
+//! boss told so once, until a change to it applies.
 
 use workforce_desk::board::TicketState;
 use workforce_desk::plan::{Paused, PlanState};
@@ -14,7 +15,7 @@ use super::conversing::{conversing, with_stores, Boss};
 use super::plans::{judged, person_says, proposed, started};
 use super::*;
 use crate::boss::store::NoticeKind;
-use crate::desk_crew::plan_conversing::{done_dedupe, settled_dedupe};
+use crate::desk_crew::plan_conversing::{done_dedupe, left_dedupe, settled_dedupe};
 
 const ACTS: &str = "hand_out_work = true";
 
@@ -515,6 +516,72 @@ async fn an_approved_plan_starts_its_tickets_held_for_the_conversation_boss() {
         assert_eq!(c.boss, "desk", "held for the boss");
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(started(&b.d).len(), 1, "its limit holds");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_from_before_its_conversation_is_said_left_once_and_runs_once_a_change_to_it_applies(
+) {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let old = proposed(&d, dir.path(), 2).await.summary.plan.id;
+        d.approve_plan(old, 1, &By::you()).await.unwrap();
+        let b = Boss::over(
+            dir.path(),
+            d,
+            store,
+            &conversing("act", ACTS),
+            crate::boss::BossKey::MAIN,
+        )
+        .await;
+        b.open_dm();
+        let p = b.d.plan(old).await.unwrap().summary.plan;
+        assert!(!b.crew.runs_plan(&p).await, "the classic boss's plan is left");
+        b.crew.plan_left(&p).await;
+        b.crew.plan_left(&p).await;
+        let n = told(&b, &left_dedupe(old, 1))
+            .await
+            .expect("its boss is told the plan is left to it");
+        assert!(n.text.contains(&format!("plan_id {old}")), "{}", n.text);
+        assert!(
+            !n.text.contains("crew.plan_update"),
+            "said in its own tools' words: {}",
+            n.text
+        );
+        assert!(
+            plan_notices(&b, "Desk doesn't start the tickets").await.len() <= 1,
+            "told once"
+        );
+
+        let keys: Vec<String> = b
+            .d
+            .plan(old)
+            .await
+            .unwrap()
+            .tickets
+            .iter()
+            .map(|t| t.ticket.key.clone().unwrap())
+            .collect();
+        let folder = dir.path().to_string_lossy().into_owned();
+        let changed = b
+            .call(
+                "crew.plan",
+                json!({ "action": "update", "plan_id": old.to_string(), "why": "The second unblocks the first.",
+                        "tickets": [
+                            { "key": keys[1], "title": "Fix flaky test 2", "folder": folder },
+                            { "key": keys[0], "title": "Fix flaky test 1", "folder": folder },
+                        ] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed["applied"], true, "{changed}");
+        let p = b.d.plan(old).await.unwrap().summary.plan;
+        assert!(
+            b.crew.runs_plan(&p).await,
+            "a change made since its conversation began makes it the conversation's own"
+        );
     })
     .await;
 }

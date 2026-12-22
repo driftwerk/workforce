@@ -4315,3 +4315,120 @@ async fn a_restart_keeps_how_often_a_ticket_failed_to_start() {
     })
     .await;
 }
+
+/// A ticket whose machine doesn't hold its plan's grant yet waits: its
+/// boss is told as it begins to wait and again while it lasts, it is tried
+/// again, and its plan never pauses for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_ticket_waiting_on_its_plans_grant_is_told_again_while_it_lasts() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, state, d, llm) = hub_with(dir.path(), pool, ACTS).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        let refusal = json!({
+            "error": "This machine doesn't hold its plan's grant for that boss yet.",
+            "code": workforce_desk::grant::NOT_HELD,
+        });
+        let (poller, starts) = refusing_devbox(&crew, refusal);
+        let (id, key) = approved_on_devbox(&overseer, &d).await;
+        eventually("its boss told it waits", async || {
+            (newly_said(
+                &llm,
+                &format!("{key} waits for devbox to receive its plan's permission"),
+            )
+            .await
+                >= 1)
+                .then_some(())
+        })
+        .await;
+        eventually("told again while it lasts", async || {
+            (newly_said(&llm, "It has waited").await >= 1).then_some(())
+        })
+        .await;
+        assert!(starts.lock().len() >= 2, "tried again as it waits");
+        assert_eq!(
+            d.plan(id).await.unwrap().summary.plan.paused,
+            None,
+            "a wait never pauses its plan"
+        );
+        poller.abort();
+    })
+    .await;
+}
+
+/// A machine that stops answering holds up the plan runner's pass only a
+/// short while: its sessions' read is given up, not waited on for the
+/// relay's whole wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_stops_answering_holds_up_a_plan_pass_only_briefly() {
+    use super::super::relay::RelayAnswer;
+    use super::super::served::ServedStatus;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, state, d, _llm) = hub_with(dir.path(), pool, ACTS).await;
+        let loops = CancellationToken::new();
+        let crew = CrewHub::start(state, d.clone(), FAST, loops.clone());
+        let answering = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let there: Arc<parking_lot::Mutex<Vec<Value>>> = Arc::default();
+        let poller = {
+            let (crew, there, answering) = (
+                Arc::clone(&crew),
+                Arc::clone(&there),
+                Arc::clone(&answering),
+            );
+            tokio::spawn(async move {
+                loop {
+                    for c in crew.relay_take(Duration::from_millis(100)).await {
+                        let body = match c.tool.as_str() {
+                            "desk.sessions"
+                                if answering.load(std::sync::atomic::Ordering::SeqCst) =>
+                            {
+                                Value::Array(there.lock().clone())
+                            }
+                            "desk.session_start" => {
+                                let s = json!({
+                                    "id": uuid::Uuid::new_v4(), "name": c.input["name"],
+                                    "cwd": c.input["cwd"], "state": "working", "lastReply": null,
+                                });
+                                there.lock().push(s.clone());
+                                s
+                            }
+                            _ => continue,
+                        };
+                        crew.relay_answer(
+                            c.id,
+                            RelayAnswer {
+                                status: ServedStatus::Ok,
+                                body,
+                            },
+                        );
+                    }
+                }
+            })
+        };
+        let (id, _) = approved_on_devbox(&overseer, &d).await;
+        eventually("its ticket started on devbox", async || {
+            d.plan(id)
+                .await
+                .unwrap()
+                .tickets
+                .iter()
+                .all(|t| t.ticket.ticket.state == TicketState::Doing)
+                .then_some(())
+        })
+        .await;
+        loops.cancel();
+        answering.store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let began = std::time::Instant::now();
+        crew.watch_machines().await;
+        assert!(
+            began.elapsed()
+                < super::super::machine_grants::MACHINE_READ_WITHIN + Duration::from_secs(2),
+            "the pass waited {:?}",
+            began.elapsed()
+        );
+        poller.abort();
+    })
+    .await;
+}
