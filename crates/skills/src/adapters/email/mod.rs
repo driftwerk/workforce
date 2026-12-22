@@ -19,6 +19,8 @@ mod live_tests;
 pub mod mailbox;
 #[cfg(feature = "email")]
 pub mod manage;
+#[cfg(feature = "email")]
+pub mod message;
 pub mod presets;
 pub mod schemas;
 #[cfg(feature = "email")]
@@ -350,13 +352,14 @@ impl EmailSkill {
                 },
                 SkillTool {
                     name: "email.read".to_string(),
-                    description: "Fetch a single email message by UID with full MIME parsing. Its `attachments` list each file's `part`; open one with email.get_attachment.".to_string(),
+                    description: "Fetch a single email message by UID: its headers, its text, and a list of its attachments and inline images (without their bytes). Each attachment's `part` opens it with email.get_attachment. A long thread shows its newest messages; pass full_thread to read the older ones quoted below them.".to_string(),
                     input_schema: serde_json::json!({
                         "type": "object",
                         "properties": {
                             "account": { "type": "string" },
                             "uid": { "type": "integer" },
-                            "folder": { "type": "string" }
+                            "folder": { "type": "string" },
+                            "full_thread": { "type": "boolean" }
                         },
                         "required": ["account", "uid"]
                     }),
