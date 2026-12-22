@@ -24,7 +24,7 @@ use workforce_identity::types::IdentityRole;
 use workforce_permissions::store::PermissionStore;
 use workforce_permissions::types::{ApproverRef, PermissionScope};
 
-use super::store::{Kept, PendingApprovalStore};
+use super::store::{Kept, PendingApprovalStore, Trust};
 
 /// Same short TTL the cascade gate uses for its team-membership cache —
 /// long enough that a multi-turn conversation doesn't hammer the
@@ -46,6 +46,8 @@ pub struct HubApprovalRouter {
     ask_ttl: Duration,
     /// The person who owns an agent, asked on a turn that isn't a person's.
     owner_of: OwnerOf,
+    /// Where each call a person's trust for the day lets run is kept.
+    audit: Option<Arc<dyn workforce_common::telemetry::TelemetryStore>>,
     team_cache: Mutex<HashMap<Uuid, (Vec<String>, Instant)>>,
 }
 
@@ -67,6 +69,7 @@ impl HubApprovalRouter {
             default_ttl,
             ask_ttl: default_ttl,
             owner_of: Arc::new(|_| None),
+            audit: None,
             team_cache: Mutex::new(HashMap::new()),
         }
     }
@@ -82,6 +85,16 @@ impl HubApprovalRouter {
     /// turn that isn't a person's (a system job's).
     pub fn with_owners(mut self, owner_of: OwnerOf) -> Self {
         self.owner_of = owner_of;
+        self
+    }
+
+    /// Keep each call a person's trust for the day lets run in `telemetry`'s
+    /// audit log.
+    pub fn with_audit(
+        mut self,
+        telemetry: Arc<dyn workforce_common::telemetry::TelemetryStore>,
+    ) -> Self {
+        self.audit = Some(telemetry);
         self
     }
 
@@ -260,21 +273,37 @@ pub(crate) fn person(id: &str) -> Option<String> {
     Uuid::from_str(id).is_ok().then(|| id.to_string())
 }
 
+/// Whether `decision` asks `person` and nobody else: their own prompt, or
+/// a routed approval only they are asked for.
+fn asks_alone(decision: &ApprovalDecision, person: &str) -> bool {
+    match decision {
+        ApprovalDecision::SelfServe => true,
+        ApprovalDecision::Routed(route) => route.approver_user_ids == [person],
+        ApprovalDecision::DenyUnreachable | ApprovalDecision::Trusted => false,
+    }
+}
+
 impl ApprovalRouter for HubApprovalRouter {
     fn route(&self, ctx: &ApprovalRouteCtx<'_>) -> ApprovalDecision {
+        let ruled = self.route_by_rules(ctx);
+        let unruled = ruled.is_none();
         let decision = for_unattended_desk(
-            self.route_by_rules(ctx),
+            ruled.unwrap_or(ApprovalDecision::SelfServe),
             ctx.user_id,
             workforce_agent::runner::current_desk().as_ref(),
             self.default_ttl,
         );
         let decision = for_boss_wake(decision, ctx.user_id, self.default_ttl);
-        match workforce_agent::runner::acting_on_its_own() {
+        let decision = match workforce_agent::runner::acting_on_its_own() {
             true => {
                 let asked = person(ctx.user_id)
                     .or_else(|| (self.owner_of)(ctx.agent_id).and_then(|owner| person(&owner)));
                 for_on_its_own(decision, asked.as_deref(), self.ask_ttl)
             }
+            false => decision,
+        };
+        match unruled {
+            true => self.trusted_or(ctx, decision),
             false => decision,
         }
     }
@@ -300,12 +329,54 @@ impl ApprovalRouter for HubApprovalRouter {
 }
 
 impl HubApprovalRouter {
-    /// Who the permission rules say approves the call, after the
-    /// four-eyes and Slack-reachability filters; self-serve with no rules.
-    fn route_by_rules(&self, ctx: &ApprovalRouteCtx<'_>) -> ApprovalDecision {
-        let Some(permissions) = &self.permissions else {
-            return ApprovalDecision::SelfServe;
+    /// [`ApprovalDecision::Trusted`] when `decision` would ask the person
+    /// whose call it is alone, only the permissions ask about it
+    /// ([`ApprovalRouteCtx::trust`]), it is trustable now
+    /// ([`trustable_view`](workforce_agent::tools::view::trustable_view)),
+    /// and they trust its agent with its tool on its connection today;
+    /// `decision` otherwise. Each call so let run is kept in the audit log.
+    fn trusted_or(
+        &self,
+        ctx: &ApprovalRouteCtx<'_>,
+        decision: ApprovalDecision,
+    ) -> ApprovalDecision {
+        let trust =
+            ctx.trust
+                .zip(person(ctx.user_id))
+                .filter(|(_, person)| asks_alone(&decision, person))
+                .and_then(|(tools, person)| {
+                    workforce_agent::tools::view::trustable_view(tools, ctx.tool_name, ctx.input)
+                        .map(|view| Trust {
+                            person,
+                            agent: ctx.agent_id.to_string(),
+                            tool: ctx.tool_name.to_string(),
+                            connection: view.connection,
+                        })
+                });
+        let Some(trust) = trust else {
+            return decision;
         };
+        match self.pending.trusted_until(&trust, chrono::Utc::now()) {
+            Ok(Some(until)) => {
+                if let Some(telemetry) = &self.audit {
+                    super::trust::audit(telemetry, super::trust::TRUSTED_CALL, &trust, until);
+                }
+                tracing::info!(agent = %trust.agent, tool = %trust.tool, %until, "a call ran without asking: its person trusts it today");
+                ApprovalDecision::Trusted
+            }
+            Ok(None) => decision,
+            Err(e) => {
+                tracing::warn!(error = %e, tool = %ctx.tool_name, "reading a trust for the day failed; asking");
+                decision
+            }
+        }
+    }
+
+    /// Who the permission rules say approves the call, after the
+    /// four-eyes and Slack-reachability filters; `None` when no rule
+    /// names anyone for it.
+    fn route_by_rules(&self, ctx: &ApprovalRouteCtx<'_>) -> Option<ApprovalDecision> {
+        let permissions = self.permissions.as_ref()?;
         let team_ids = self.team_ids_for(ctx.user_id);
         let mut scopes: Vec<(PermissionScope, &str)> = vec![
             (PermissionScope::Agent, ctx.agent_id),
@@ -314,18 +385,17 @@ impl HubApprovalRouter {
         scopes.extend(team_ids.iter().map(|t| (PermissionScope::Team, t.as_str())));
 
         let rule = match permissions.approval_routing_for(&scopes, ctx.tool_name) {
-            Ok(Some(rule)) => rule,
-            Ok(None) => return ApprovalDecision::SelfServe,
+            Ok(rule) => rule?,
             Err(e) => {
                 tracing::warn!(error = %e, tool = %ctx.tool_name, "approval routing lookup failed; self-serve");
-                return ApprovalDecision::SelfServe;
+                return Some(ApprovalDecision::SelfServe);
             }
         };
 
         let candidates = self.expand_approvers(&rule.approvers);
         let eligible = self.filter_eligible(candidates, ctx.user_id, rule.allow_self_approval);
 
-        if !eligible.is_empty() {
+        Some(if !eligible.is_empty() {
             ApprovalDecision::Routed(ApprovalRoute {
                 approver_user_ids: eligible,
                 allow_self_approval: rule.allow_self_approval,
@@ -335,7 +405,7 @@ impl HubApprovalRouter {
             ApprovalDecision::SelfServe
         } else {
             ApprovalDecision::DenyUnreachable
-        }
+        })
     }
 
     fn defer_core(&self, record: &PendingApprovalCore) -> eyre::Result<()> {
@@ -537,6 +607,8 @@ mod tests {
             user_id: user,
             agent_id: agent,
             tool_name: tool,
+            input: &serde_json::Value::Null,
+            trust: None,
         }
     }
 
@@ -903,6 +975,7 @@ mod tests {
                         "a secret",
                         &serde_json::json!({}),
                         None,
+                        None,
                     )
                 }),
             ),
@@ -921,6 +994,204 @@ mod tests {
             f.router.pending.kept(&request_id).unwrap(),
             Some(Kept::Reminded)
         );
+    }
+
+    use crate::approvals::trust::testing::{books, EXPLAIN};
+
+    fn trusting<'a>(
+        user: &'a str,
+        agent: &'a str,
+        tool: &'a str,
+        input: &'a serde_json::Value,
+        tools: &'a workforce_agent::tools::registry::ToolRegistry,
+    ) -> ApprovalRouteCtx<'a> {
+        ApprovalRouteCtx {
+            input,
+            trust: Some(tools),
+            ..ctx(user, agent, tool)
+        }
+    }
+
+    /// A person's trust lets exactly their own calls of the agent's action
+    /// on the connection run without asking, while it lasts, kept in the
+    /// audit log; never another person's, agent's, action's or connection's,
+    /// one another gate holds, or one no longer undoable when it is called.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trust_stands_in_only_for_its_own_person_agent_action_and_connection() {
+        use workforce_agent::tools::view::Undo;
+        let telemetry: Arc<dyn workforce_common::telemetry::TelemetryStore> =
+            Arc::new(workforce_common::persistence::SqliteStore::in_memory().unwrap());
+        let router = fixture(vec![]).router.with_audit(Arc::clone(&telemetry));
+        let person = Uuid::new_v4().to_string();
+        let tools = books(Undo::Undoable);
+        let acme = serde_json::json!({ "workspace": "Acme" });
+        let other = serde_json::json!({ "workspace": "Other" });
+        let trusted =
+            |ctx: ApprovalRouteCtx<'_>| matches!(router.route(&ctx), ApprovalDecision::Trusted);
+        assert!(!trusted(trusting(&person, "kat", EXPLAIN, &acme, &tools)));
+        let until = chrono::Utc::now() + chrono::Duration::hours(1);
+        router
+            .pending
+            .grant_trust(
+                &Trust {
+                    person: person.clone(),
+                    agent: "kat".into(),
+                    tool: EXPLAIN.into(),
+                    connection: Some("Acme".into()),
+                },
+                until,
+            )
+            .unwrap();
+        assert!(trusted(trusting(&person, "kat", EXPLAIN, &acme, &tools)));
+        let someone = Uuid::new_v4().to_string();
+        for (user, agent, tool, input) in [
+            (someone.as_str(), "kat", EXPLAIN, &acme),
+            (person.as_str(), "sam", EXPLAIN, &acme),
+            (person.as_str(), "kat", "books.explanation_update", &acme),
+            (person.as_str(), "kat", EXPLAIN, &other),
+        ] {
+            assert!(
+                !trusted(trusting(user, agent, tool, input, &tools)),
+                "{user} {agent} {tool} {input}"
+            );
+        }
+        assert!(
+            !trusted(ApprovalRouteCtx {
+                input: &acme,
+                ..ctx(&person, "kat", EXPLAIN)
+            }),
+            "another gate holds it"
+        );
+        assert!(
+            !trusted(trusting(
+                &person,
+                "kat",
+                EXPLAIN,
+                &acme,
+                &books(Undo::Delete)
+            )),
+            "no longer undoable when it is called"
+        );
+        let kept = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let rows = telemetry.recent_audit(10).unwrap();
+                if let Some(row) = rows
+                    .into_iter()
+                    .find(|row| row.action == super::super::trust::TRUSTED_CALL)
+                {
+                    break row;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("kept within 5 s");
+        assert_eq!(
+            (kept.actor.as_str(), kept.resource.as_str()),
+            (person.as_str(), EXPLAIN)
+        );
+    }
+
+    /// A trust never waives anyone a rule names, nor stands where a rule
+    /// decides who is asked; where the person alone is asked on a run they
+    /// don't attend, it stands.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trust_stands_only_where_the_person_alone_would_be_asked() {
+        use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget};
+        let bob = Uuid::new_v4();
+        let f = fixture(vec![identity(bob, IdentityRole::Manager, Some("U_BOB"))]);
+        let person = Uuid::new_v4().to_string();
+        let tools = books(workforce_agent::tools::view::Undo::Undoable);
+        let acme = serde_json::json!({ "workspace": "Acme" });
+        for agent in ["kat", "sam"] {
+            f.router
+                .pending
+                .grant_trust(
+                    &Trust {
+                        person: person.clone(),
+                        agent: agent.into(),
+                        tool: EXPLAIN.into(),
+                        connection: Some("Acme".into()),
+                    },
+                    chrono::Utc::now() + chrono::Duration::hours(1),
+                )
+                .unwrap();
+        }
+        f.permissions
+            .upsert_rule(
+                &PermissionRule::new(
+                    PermissionScope::Agent,
+                    "sam",
+                    "books.*",
+                    PermissionState::AlwaysAsk,
+                    PermissionOrigin::Admin,
+                )
+                .with_approvers(vec![ApproverRef::User {
+                    id: bob.to_string(),
+                }])
+                .with_allow_self_approval(true),
+            )
+            .unwrap();
+        match f
+            .router
+            .route(&trusting(&person, "sam", EXPLAIN, &acme, &tools))
+        {
+            ApprovalDecision::Routed(route) => {
+                assert_eq!(route.approver_user_ids, vec![bob.to_string()])
+            }
+            _ => panic!("the designated approver is still asked"),
+        }
+        let scope = DeskScope {
+            target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, "desk", None, false),
+            attended: false,
+            relayed: false,
+            relayed_by: None,
+            owner: person.clone(),
+        };
+        let routed = workforce_agent::runner::with_desk(Some(scope), async {
+            f.router
+                .route(&trusting(&person, "kat", EXPLAIN, &acme, &tools))
+        })
+        .await;
+        assert!(matches!(routed, ApprovalDecision::Trusted));
+    }
+
+    /// The runner's routing carries a trusted call out as one to run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_runner_runs_a_trusted_call() {
+        use workforce_agent::runner::{
+            route_approval, RouteResolution, CURRENT_SESSION_KEY, CURRENT_USER_ID,
+        };
+        let f = fixture(vec![]);
+        let person = Uuid::new_v4().to_string();
+        let tools = books(workforce_agent::tools::view::Undo::Undoable);
+        let acme = serde_json::json!({ "workspace": "Acme" });
+        f.router
+            .pending
+            .grant_trust(
+                &Trust {
+                    person: person.clone(),
+                    agent: "kat".into(),
+                    tool: EXPLAIN.into(),
+                    connection: Some("Acme".into()),
+                },
+                chrono::Utc::now() + chrono::Duration::hours(1),
+            )
+            .unwrap();
+        let (router, acme) = (&f.router, &acme);
+        let routed = |trust| {
+            CURRENT_USER_ID.scope(
+                person.clone(),
+                CURRENT_SESSION_KEY.scope("desk:s1".into(), async move {
+                    route_approval(Some(router), "kat", EXPLAIN, "books", acme, None, trust)
+                }),
+            )
+        };
+        assert!(matches!(
+            routed(Some(&tools)).await,
+            RouteResolution::Trusted
+        ));
+        assert!(matches!(routed(None).await, RouteResolution::SelfServe));
     }
 
     #[test]
