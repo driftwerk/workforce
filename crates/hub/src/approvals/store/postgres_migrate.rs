@@ -1,9 +1,9 @@
 //! One-shot SQLite → Postgres migration for the pending-approval store.
 //!
-//! Reads the `pending_approvals` and `pending_approval_targets` tables
-//! from a SQLite approvals DB file and writes them into a Postgres
-//! backend (after running the refinery migrations against the
-//! destination).
+//! Reads the `pending_approvals`, `pending_approval_targets`,
+//! `approval_cards` and `approval_trust` tables from a SQLite approvals DB
+//! file and writes them into a Postgres backend (after running the
+//! refinery migrations against the destination).
 //!
 //! Idempotent — every insert uses `ON CONFLICT (<pk>) DO NOTHING`, so
 //! re-running on a partially-migrated destination is safe.
@@ -23,11 +23,13 @@ use crate::approvals::store::postgres::PostgresPendingApprovalStore;
 pub struct PendingApprovalMigrationReport {
     pub approvals: usize,
     pub targets: usize,
+    pub cards: usize,
+    pub trusts: usize,
 }
 
 impl PendingApprovalMigrationReport {
     pub fn total(&self) -> usize {
-        self.approvals + self.targets
+        self.approvals + self.targets + self.cards + self.trusts
     }
 }
 
@@ -59,16 +61,22 @@ pub async fn migrate_sqlite_to_postgres_with_pool(
 
     let approvals = read_approvals(&sqlite)?;
     let targets = read_targets(&sqlite)?;
+    let cards = read_cards(&sqlite)?;
+    let trusts = read_trusts(&sqlite)?;
     drop(sqlite);
 
     // Parents before children — `pending_approval_targets.request_id`
     // references `pending_approvals(request_id)`.
     let approval_count = write_approvals(&pool, approvals).await?;
     let target_count = write_targets(&pool, targets).await?;
+    let card_count = write_cards(&pool, cards).await?;
+    let trust_count = write_trusts(&pool, trusts).await?;
 
     Ok(PendingApprovalMigrationReport {
         approvals: approval_count,
         targets: target_count,
+        cards: card_count,
+        trusts: trust_count,
     })
 }
 
@@ -97,6 +105,9 @@ struct ApprovalMigRow {
     channel_notice_ts: Option<String>,
     created_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
+    source: Option<String>,
+    batch: Option<String>,
+    card: Option<String>,
 }
 
 fn read_approvals(sqlite: &Connection) -> Result<Vec<ApprovalMigRow>> {
@@ -104,7 +115,7 @@ fn read_approvals(sqlite: &Connection) -> Result<Vec<ApprovalMigRow>> {
         "SELECT request_id, agent_id, session_key, workspace_id, channel_id, thread_ts,
                 requester_id, tool_name, tool_input, reason, allow_self_approval, status,
                 resolved_by, resolved_at, channel_notice, channel_notice_ts,
-                created_at, expires_at
+                created_at, expires_at, source, batch, card
          FROM pending_approvals",
     )?;
     let rows = stmt
@@ -133,6 +144,9 @@ fn read_approvals(sqlite: &Connection) -> Result<Vec<ApprovalMigRow>> {
                 channel_notice_ts: r.get(15)?,
                 created_at: parse_ts(&created_at_str),
                 expires_at: parse_ts(&expires_at_str),
+                source: r.get(18)?,
+                batch: r.get(19)?,
+                card: r.get(20)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -150,9 +164,9 @@ async fn write_approvals(pool: &PostgresPool, rows: Vec<ApprovalMigRow>) -> Resu
                 request_id, agent_id, session_key, workspace_id, channel_id, thread_ts,
                 requester_id, tool_name, tool_input, reason, allow_self_approval, status,
                 resolved_by, resolved_at, channel_notice, channel_notice_ts,
-                created_at, expires_at
+                created_at, expires_at, source, batch, card
              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                       $13, $14, $15, $16, $17, $18)
+                       $13, $14, $15, $16, $17, $18, $19, $20, $21)
              ON CONFLICT (request_id) DO NOTHING",
             &[
                 &r.request_id,
@@ -173,6 +187,9 @@ async fn write_approvals(pool: &PostgresPool, rows: Vec<ApprovalMigRow>) -> Resu
                 &r.channel_notice_ts,
                 &r.created_at,
                 &r.expires_at,
+                &r.source,
+                &r.batch,
+                &r.card,
             ],
         )
         .await
@@ -234,11 +251,104 @@ async fn write_targets(pool: &PostgresPool, rows: Vec<TargetMigRow>) -> Result<u
     Ok(rows.len())
 }
 
+struct CardMigRow {
+    batch: String,
+    card: String,
+    since: DateTime<Utc>,
+}
+
+fn read_cards(sqlite: &Connection) -> Result<Vec<CardMigRow>> {
+    let mut stmt = sqlite.prepare("SELECT batch, card, since FROM approval_cards")?;
+    let rows = stmt
+        .query_map([], |r| {
+            let since: String = r.get(2)?;
+            Ok(CardMigRow {
+                batch: r.get(0)?,
+                card: r.get(1)?,
+                since: parse_ts(&since),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+async fn write_cards(pool: &PostgresPool, rows: Vec<CardMigRow>) -> Result<usize> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let conn = pool.get().await?;
+    for r in &rows {
+        conn.execute(
+            "INSERT INTO approval_cards (batch, card, since) VALUES ($1, $2, $3)
+             ON CONFLICT (batch) DO NOTHING",
+            &[&r.batch, &r.card, &r.since],
+        )
+        .await
+        .context("insert approval_cards row")?;
+    }
+    Ok(rows.len())
+}
+
+struct TrustMigRow {
+    person: String,
+    agent: String,
+    tool: String,
+    connection: String,
+    until: DateTime<Utc>,
+    created_at: DateTime<Utc>,
+}
+
+fn read_trusts(sqlite: &Connection) -> Result<Vec<TrustMigRow>> {
+    let mut stmt = sqlite
+        .prepare("SELECT person, agent, tool, connection, until, created_at FROM approval_trust")?;
+    let rows = stmt
+        .query_map([], |r| {
+            let until: String = r.get(4)?;
+            let created_at: String = r.get(5)?;
+            Ok(TrustMigRow {
+                person: r.get(0)?,
+                agent: r.get(1)?,
+                tool: r.get(2)?,
+                connection: r.get(3)?,
+                until: parse_ts(&until),
+                created_at: parse_ts(&created_at),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+async fn write_trusts(pool: &PostgresPool, rows: Vec<TrustMigRow>) -> Result<usize> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let conn = pool.get().await?;
+    for r in &rows {
+        conn.execute(
+            "INSERT INTO approval_trust (person, agent, tool, connection, until, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (person, agent, tool, connection) DO NOTHING",
+            &[
+                &r.person,
+                &r.agent,
+                &r.tool,
+                &r.connection,
+                &r.until,
+                &r.created_at,
+            ],
+        )
+        .await
+        .context("insert approval_trust row")?;
+    }
+    Ok(rows.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::approvals::store::sqlite::SqlitePendingApprovalStore;
-    use crate::approvals::store::{ApprovalOutcome, PendingApprovalStore};
+    use crate::approvals::store::{card_for, ApprovalOutcome, PendingApprovalStore, Trust};
+    use workforce_agent::run_source::{RunKind, RunSource};
     use workforce_agent::runner::PendingApprovalCore;
     use workforce_postgres::test_support::{now_micros, with_test_pool};
 
@@ -275,9 +385,32 @@ mod tests {
                 let sqlite = SqlitePendingApprovalStore::open(tmp.path()).unwrap();
 
                 // A still-pending row: resolved_at must stay NULL.
+                let source = RunSource {
+                    kind: RunKind::Job,
+                    id: "j1".into(),
+                    name: "Nightly books".into(),
+                };
                 sqlite
-                    .insert_core(&core(&pending_id), Some("ws"), Some("T1"), expires)
+                    .insert_core(
+                        &PendingApprovalCore {
+                            source: Some(source.clone()),
+                            ..core(&pending_id)
+                        },
+                        Some("ws"),
+                        Some("T1"),
+                        expires,
+                    )
                     .unwrap();
+                let card = sqlite
+                    .claim_card(&pending_id, "b1", &card_for(&sqlite, &pending_id))
+                    .unwrap();
+                let trust = Trust {
+                    person: "alice".into(),
+                    agent: "atlas".into(),
+                    tool: "books.explanation_create".into(),
+                    connection: Some("Books Ltd".into()),
+                };
+                sqlite.grant_trust(&trust, expires).unwrap();
                 sqlite.add_target(&pending_id, "bob", "U_BOB").unwrap();
                 sqlite
                     .set_target_message(&pending_id, "bob", "D_BOB", "111.1")
@@ -300,6 +433,8 @@ mod tests {
                     .expect("migration succeeds");
                 assert_eq!(report.approvals, 2);
                 assert_eq!(report.targets, 1);
+                assert_eq!(report.cards, 1);
+                assert_eq!(report.trusts, 1);
 
                 let dest = PostgresPendingApprovalStore::with_pool(pool.clone())
                     .await
@@ -316,6 +451,20 @@ mod tests {
                 assert!(pending.is_pending());
                 assert_eq!(pending.channel_notice.as_deref(), Some("C1"));
                 assert_eq!(pending.channel_notice_ts.as_deref(), Some("999.9"));
+                assert_eq!(pending.source, Some(source));
+                assert_eq!(pending.batch.as_deref(), Some("b1"));
+                assert_eq!(pending.card.as_ref(), Some(&card));
+                assert_eq!(
+                    store
+                        .claim_card(&pending_id, "b1", &card_for(store.as_ref(), &resolved_id))
+                        .unwrap(),
+                    card,
+                    "the card that stands came along"
+                );
+                assert_eq!(
+                    store.trusted_until(&trust, now_micros()).unwrap(),
+                    Some(expires)
+                );
 
                 let targets = store.targets(&pending_id).unwrap();
                 assert_eq!(targets.len(), 1);
@@ -364,6 +513,8 @@ mod tests {
                     .expect("idempotent");
                 assert_eq!(report2.approvals, 2);
                 assert_eq!(report2.targets, 1);
+                assert_eq!(report2.cards, 1);
+                assert_eq!(report2.trusts, 1);
             },
         )
         .await;
