@@ -171,7 +171,7 @@ contribute zero tools (so `tools/list` stays clean).
 | `impact.*`     | 1  | BFS across the shared graph for impact analysis |
 | `context.fuse` | 1  | Concurrent code + memory fan-out in one call |
 | `jira.*`       | 18 | Full Jira REST coverage (search, CRUD, transitions, …) |
-| `linear.*`     | 22 | Full Linear GraphQL coverage |
+| `linear.*`     | 73 | Tickets, labels, projects, milestones, updates, initiatives, documents |
 | `datadog.*`    | 31 | Logs, metrics, monitors, incidents, dashboards |
 | `metabase.*`   | 22 | Query cards/dashboards, run native SQL, manage collections |
 | `grafana.*`    | 15 | Loki logs, Prometheus metrics, Tempo traces, alerts, dashboards, annotations |
