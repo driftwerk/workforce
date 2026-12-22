@@ -527,7 +527,7 @@ mod tests {
             "a request joins the card left unposted"
         );
         assert!(store
-            .claim("r7", super::super::store::ApprovalOutcome::Approved, "p1")
+            .claim("r17", super::super::store::ApprovalOutcome::Approved, "p1")
             .unwrap());
         assert_eq!(cards().len(), 3, "the hub stopped before posting it");
         repost(&registry, &store, Utc::now()).await;
@@ -550,7 +550,7 @@ mod tests {
                 .desk
                 .as_ref()
                 .and_then(|d| d.request_id.as_deref()),
-            Some("r8"),
+            Some("r18"),
             "it is posted for the oldest request still pending on it"
         );
         repost(&registry, &store, later + REPOST_AFTER * 2).await;
