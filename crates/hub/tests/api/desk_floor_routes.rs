@@ -643,7 +643,7 @@ async fn check_now_reads_the_callers_own_chatgpt_logins_and_refuses_anyone_unkno
                 "kind": "chatgpt",
                 "name": "ChatGPT plan · a person's own",
                 "state": "room",
-                "said": "ChatGPT plan · a person's own has room: five-hour 12%, weekly 40%",
+                "said": "ChatGPT plan · a person's own has room: 5-hour 12%, weekly 40%",
                 "windows": [
                     {"usedPercent": 12.0, "resetsAt": "2100-01-01T00:00:00Z", "minutes": 300},
                     {"usedPercent": 40.0, "resetsAt": "2100-01-08T00:00:00Z", "minutes": 10080}

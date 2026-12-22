@@ -1323,6 +1323,9 @@ async fn check_usage(State(r): S, headers: HeaderMap, Query(q): Query<TokenQuery
         Err(refused) => return refused,
     };
     let mut checks = Vec::new();
+    if let Some(desk) = caller.personal.then(|| (sources.desk)()).flatten() {
+        checks.extend(desk.check_usage().await);
+    }
     if let Some(reads) = &sources.reads {
         checks.extend(reads.check_now(|login| plan_scope(login, &caller)).await);
     }

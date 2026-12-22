@@ -117,17 +117,19 @@ All of these rules are pure functions over what is already kept, so they are tes
 
 - **Where:** `hub/src/floor/plan_reads.rs`, which is `PlanReads`.
 - **Which logins:** the ChatGPT logins in the vaults `gateway::login_vaults` lists. These are the logins the plans board shows.
-- **One replica reads:** the loop runs only on the leader (`LeaderGate`), every minute.
+- **One replica reads:** the loop runs only on the leader (`LeaderGate`), every minute, after the boot wait. It reads nothing while the install's direct ChatGPT calls are off.
 - **Due-ness:** whether a login is due is decided from the reading the floor store keeps (`observed_at`, shared), never from memory. So a failover or a restart reads nothing twice.
 - **Backoff:** kept in memory on the leader. A new leader starts with none, so at most one extra read happens after a failover.
 - **What a read does:**
-  1. It calls `ChatGptBackend::usage(auth)`.
+  1. It calls `ChatGptBackend::usage(login)`, which takes the login rather than its auth because a refresh is stored back in the login's vault slot.
   2. A 401 refreshes the token once, through `TokenRefresher`, as calls do.
   3. The windows are filed through `Login::observe_usage`, the same path response headers take. So the reading reaches the floor store and the plan guard.
   4. A reading with room in every plan window, taken after the login's cooldown was noted, clears the cooldown (`CooldownStore::clear_since`).
+- **Check now on the hub** reads only the logins the caller may see on the plans board (`plan_scope`).
 - **Every replica honours a fresh reading:**
   - `resolve`, `login_state` and `pool_listing` ask `PlanGuard::room_since(login, noted)`. That is backed by the store, and each replica reads it again at most every 30 seconds.
   - So a cooldown on any replica ends once any replica, or Desk, has stored a reading with room taken after that cooldown was noted.
+  - For a ChatGPT login only that login's own readings count, because members of one workspace each have their own limits.
 
 ## The app
 

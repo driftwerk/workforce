@@ -25,7 +25,7 @@ use crate::hub_core::logins::chatgpt_backend::{ChatGptBackend, UsageError};
 use crate::hub_core::logins::cooldown::CooldownStore;
 use crate::hub_core::logins::limits::chatgpt_usage;
 use crate::hub_core::logins::resolve::{Login, LoginKey};
-use crate::hub_core::plan_guard::{has_room, points, window_words};
+use crate::hub_core::plan_guard::has_room;
 
 /// How often the leader looks for logins due a read.
 const TICK: Duration = Duration::from_secs(60);
@@ -126,13 +126,10 @@ fn name_of(login: &Login) -> String {
     format!("ChatGPT plan · {whose}")
 }
 
-/// "five-hour 12%, weekly 40%".
+/// "5-hour 12%, weekly 40%", as Desk says its own logins' windows.
 fn windows_said(windows: &[Window]) -> String {
-    windows
-        .iter()
-        .map(|w| format!("{} {}", window_words(w.minutes), points(w.used_percent)))
-        .collect::<Vec<_>>()
-        .join(", ")
+    let windows: Vec<_> = windows.iter().cloned().map(limit_window).collect();
+    workforce_desk::engine_accounts::windows_said(&windows)
 }
 
 /// Why a read that failed didn't read the login. A sign-in refused for
@@ -701,7 +698,7 @@ mod tests {
         assert_eq!(room.state, CheckState::Room);
         assert_eq!(
             room.said,
-            "ChatGPT plan · agents has room: five-hour 12%, weekly 40%"
+            "ChatGPT plan · agents has room: 5-hour 12%, weekly 40%"
         );
         assert_eq!(room.windows.len(), 2);
         let full = check(
@@ -716,7 +713,7 @@ mod tests {
             (
                 CheckState::Full,
                 Some(reset),
-                "ChatGPT plan · agents is full: five-hour 100%, weekly 40%"
+                "ChatGPT plan · agents is full: 5-hour 100%, weekly 40%"
             )
         );
     }
