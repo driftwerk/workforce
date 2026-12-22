@@ -9,15 +9,17 @@ use std::collections::HashSet;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use uuid::Uuid;
+use workforce_common::oversight::Route;
 use workforce_core::desk::Importance;
 use workforce_desk::crew::{ItemRefused, NeedsAct};
 use workforce_desk::needs_you::{
-    choices_of, listed, needs_item, sessions_own, snoozed_till, NeedsItem, NeedsState, KEPT_SETTLED,
+    choices_of, listed, loudness_of, needs_item, sessions_own, snoozed_till, NeedsItem, NeedsState,
+    KEPT_SETTLED,
 };
 use workforce_desk::open_item::{ClosedBy, OpenItem, OpenState, DELEGATED_WHY};
 
 use super::CrewHub;
-use crate::notices::send::{ride, Ride, Sending};
+use crate::notices::send::{ride, NeedsRef, Ride, Sending};
 use crate::notices::{Action, BODY_MAX, TITLE_MAX};
 use crate::serve::AgentService;
 
@@ -25,13 +27,13 @@ use crate::serve::AgentService;
 const SETTLED_ON: &str = "Desk";
 
 /// The key that makes an item's popup one, however often it is sent.
-fn popup_key(item: Uuid) -> String {
+pub(super) fn popup_key(item: Uuid) -> String {
     format!("needs:{item}")
 }
 
 /// What an item's popup says under its title: what it holds up, else why
 /// it needs the person, else who it is from.
-fn popup_body(n: &NeedsItem) -> String {
+pub(super) fn popup_body(n: &NeedsItem) -> String {
     n.holding_up
         .as_deref()
         .or(n.why.as_deref())
@@ -51,7 +53,7 @@ impl CrewHub {
     /// `item` as the person's Needs you list shows it at `now`: nothing
     /// suggested at Act fully, and no Undo of an answer a boss that can't
     /// be told otherwise already has.
-    fn needs_shown(&self, item: &OpenItem, now: DateTime<Utc>) -> Option<NeedsItem> {
+    pub(super) fn needs_shown(&self, item: &OpenItem, now: DateTime<Utc>) -> Option<NeedsItem> {
         needs_item(item, self.acts_fully(&item.boss), now).map(|n| NeedsItem {
             undo: n.undo && !(answered(n.state) && self.runs_classic(&item.boss)),
             ..n
@@ -80,6 +82,9 @@ impl CrewHub {
         let n = self
             .needs_shown(&i, Utc::now())
             .filter(|n| n.state == NeedsState::Open)?;
+        if loudness_of(&self.needs_sources_now().await, &i.dedupe_key) != Route::RightAway {
+            return None;
+        }
         let sending = Sending {
             title: n.title.chars().take(TITLE_MAX).collect(),
             body: popup_body(&n),
@@ -90,17 +95,16 @@ impl CrewHub {
             },
             key: Some(popup_key(n.id)),
             exempt: true,
-            item: Some(n.id),
+            item: Some(NeedsRef {
+                id: n.id,
+                kind: n.kind,
+            }),
         };
         ride(store, service, owner, sending, Utc::now())
             .await
             .inspect_err(|e| tracing::warn!(item = %item, error = %format!("{e:#}"), "an item of the person's Needs you didn't pop up: it is in their list"))
             .ok()
             .flatten()
-            .map(|mut ride| {
-                ride.shown.needs_kind = Some(n.kind.as_str().to_string());
-                ride
-            })
     }
 
     /// Item `item`'s card was posted as `message`: its first is the anchor
@@ -146,13 +150,31 @@ impl CrewHub {
             .filter(|i| i.state == OpenState::Closed || i.snoozed_until.is_some_and(|t| t > now))
             .map(|i| i.id)
             .collect();
-        let (notices, owner) = (&notices, &owner);
-        let settled = futures::stream::iter(open.into_iter().filter(|(_, i)| waits_not.contains(i)))
-            .filter_map(|(notice, _)| async move {
-                notices
+        Self::dismiss_popups(
+            notices.as_ref(),
+            &owner,
+            open.into_iter()
+                .filter(|(_, i)| waits_not.contains(i))
+                .map(|(notice, _)| notice),
+        )
+        .await
+    }
+
+    /// Acts on each of `owner`'s popups `notices` as dismissed on Desk,
+    /// first-wins, and tells every Desk of theirs once if any moved: how
+    /// many moved.
+    pub(super) async fn dismiss_popups(
+        store: &dyn crate::notices::NoticeStore,
+        owner: &str,
+        notices: impl Iterator<Item = Uuid>,
+    ) -> usize {
+        let now = Utc::now();
+        let settled = futures::stream::iter(notices)
+            .filter_map(|notice| async move {
+                store
                     .act(owner, notice, Action::Dismissed, Some(SETTLED_ON), now)
                     .await
-                    .inspect_err(|e| tracing::warn!(notice = %notice, error = %format!("{e:#}"), "a popup of a settled item wasn't settled"))
+                    .inspect_err(|e| tracing::warn!(notice = %notice, error = %format!("{e:#}"), "a popup of an item that no longer waits wasn't settled"))
                     .ok()
                     .flatten()
                     .filter(|(_, moved)| *moved)

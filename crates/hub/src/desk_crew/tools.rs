@@ -82,9 +82,7 @@ fn only_reads(keeps: &str, input: &Value) -> bool {
             input["action"].as_str().map(str::trim).unwrap_or_default(),
             "" | "list"
         ),
-        super::cadence_tool::NAME => {
-            super::cadence_tool::changes(input).is_ok_and(|c| c.is_empty())
-        }
+        super::cadence_tool::NAME => super::cadence_tool::looks_only(input),
         super::watches::WATCHES => input["end"].is_null(),
         _ => false,
     }

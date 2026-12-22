@@ -2384,7 +2384,11 @@ impl CrewHub {
         let remind = minute * o.wake.remind_minutes as i32;
         let due: Vec<&OpenItem> = items
             .iter()
-            .filter(|i| !waiting::is_waiting(&i.dedupe_key) && i.due(now, first, remind))
+            .filter(|i| {
+                i.needs.is_none()
+                    && !waiting::is_waiting(&i.dedupe_key)
+                    && i.due(now, first, remind)
+            })
             .collect();
         restatements(&due, now)
     }
@@ -2399,8 +2403,12 @@ impl CrewHub {
                 continue;
             };
             // With the composer on, what is due goes in the boss's update.
-            // What a session waits on is reminded on its own cadence.
-            if o.wake.remind_minutes == 0 || o.updates.enabled || waiting::is_waiting(&i.dedupe_key)
+            // What a session waits on is reminded on its own cadence, and
+            // Needs you follows up its own items.
+            if o.wake.remind_minutes == 0
+                || o.updates.enabled
+                || waiting::is_waiting(&i.dedupe_key)
+                || i.needs.is_some()
             {
                 continue;
             }
@@ -2507,6 +2515,8 @@ impl CrewHub {
         self.post_held_questions().await;
         self.look_for_silent_waits().await;
         self.look_at_plans().await;
+        self.nudge_needs(&items).await;
+        self.roundup_needs(&items).await;
         self.settle_alerts().await;
     }
 }
@@ -2743,6 +2753,8 @@ mod tests {
                     option_notes: Default::default(),
                     snoozed_until: None,
                     anchor: None,
+                    nudges: 0,
+                    next_nudge_at: None,
                 }
             })
             .collect();
@@ -2800,6 +2812,8 @@ mod tests {
             option_notes: Default::default(),
             snoozed_until: None,
             anchor: None,
+            nudges: 0,
+            next_nudge_at: None,
         }
     }
 

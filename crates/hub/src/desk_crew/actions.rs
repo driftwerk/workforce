@@ -2291,7 +2291,8 @@ impl CrewHub {
                     }
                     super::cadence_tool::NAME => {
                         let changes = super::cadence_tool::changes(input)?;
-                        apart(|| self.keep_cadence(&b, &changes)).await
+                        apart(|| self.with_needs_from(input, || self.keep_cadence(&b, &changes)))
+                            .await
                     }
                     _ => apart(|| self.preferences_tool(tool, &b, input)).await,
                 }?;

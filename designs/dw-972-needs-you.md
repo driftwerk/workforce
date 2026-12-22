@@ -301,7 +301,7 @@ New store functions in `open_item_store.rs`:
 - `item_nudge_planned(id, n, next)` gives an item its first planned time: `SET next_nudge_at = $3 WHERE id = $1 AND nudges = $2 AND next_nudge_at IS NULL AND state <> 'closed'`.
 - `item_reopen` also sets `nudges = 0, next_nudge_at = NULL, nudge_lease = NULL`, so an item taken back starts its schedule again.
 - `roundup_take(boss, day, at) -> bool` is `INSERT … ON CONFLICT DO NOTHING RETURNING`. `roundup_release(boss, day)` deletes the row when posting failed, so the next look retries. `roundup_before(boss, day)` gives the `at` of the boss's last roundup before `day`.
-- `needs_resolved_since(boss, since)` gives the boss's items with `needs` set that were closed by anyone but the person since `since`.
+- `needs_closed_since(boss, since)` gives the boss's items with `needs` set that closed since `since`. The roundup counts those whose `state_of` is `Resolved`, so "settled without you" has one definition, PR 1's.
 - `needs_sources()` and `needs_source_set(setting, by)` read and upsert §4.5's rows.
 
 ### 4.2 The nudge schedule (pure, `workforce_desk::needs_you`)
@@ -348,12 +348,14 @@ Every minute's look (`look_at_items`) runs `CrewHub::nudge_needs()` after `close
 
    Its constants are `NUDGE_LEASE = 5 minutes` and `NUDGES_AT_ONCE = 20`.
 3. **Step.** Each taken item goes through `nudge_step`. When it pops:
-   - First, the item's earlier popups are acted on as `Dismissed` on "Desk". There is only ever one live popup per item. This is `settle_alerts`' first-wins core, factored into `CrewHub::dismiss_popups(owner, pairs)`, which both use.
-   - Then a notification is sent through `notices::send::send`, from the item's boss to the person:
+   - First, a notification is sent through `notices::send::send`, from the item's boss to the person:
      - `key = needs:<item>:<n+1>`: a named key holds for 24 hours, so a replica that dies after sending and is retaken notifies once;
      - the title is "Still waiting: <title>";
      - the body is as PR 1's popup;
      - `item` is the item with its kind, so the Desk popup is the Needs-you popup (Answer, Snooze 1 hr, Dismiss) and opens the item.
+   - Then, by what `send` answered:
+     - `Delivered(id)` or `Duplicate(id)`: the item's other open popups are acted on as `Dismissed` on "Desk", so there is only ever one live popup per item. This is `settle_alerts`' first-wins core, factored into `CrewHub::dismiss_popups(store, owner, notices)`, which both use.
+     - `Held` (mute, the agent's quiet hours, the hourly limit) or an error: nothing is dismissed, so the popup already live stays live. Sending first is what keeps a held nudge, or a retaken one, from leaving the person no popup at all.
 4. **Mark.** `item_nudged(id, n, counted, next, now)` records the step, whether or not anything popped. A taker that fails to send still records the step, so a failing ledger never loops on one item every minute; the failure is logged.
 
 `Sending.item` becomes `Option<NeedsRef { id, kind }>`. The kind reaches `DeskNotification.needs_kind` through `shown()` in both `ride` and `send`. That replaces PR 1's after-the-fact patch in `pops_up`, so there is one way a popup says its kind.
@@ -363,17 +365,18 @@ Every minute's look (`look_at_items`) runs `CrewHub::nudge_needs()` after `close
 **When.** It is sent once a day, as the brief asks. The cadence gains `needs_you_roundup: Option<(u32, u32)>`, default `08:30`, in `[oversight.updates]` and in the per-person settings (`boss::updates`). It is a string key like `quiet_hours`: `needs_you_roundup = "08:30"`, and `""` turns it off.
 - It is a plain `(u32, u32)`, so `Cadence` stays `Copy`.
 - It is in `Cadence::KEYS`, `written()`, `cadence_of` (one shared `clock` parser with `quiet_hours`), `laid()`, the cadence tool's schema and description, `describe()`, and Desk's `src/crew/cadence.ts` (read, written, and shown in the boss's update settings). No side drops or refuses it.
+- The hub's updates `OPTIONS` gain `needs_you_roundup`. Desk shows the roundup time in the boss's update settings only to a hub that offers it, and never writes the key into a classic boss's config (`withCadence` keeps to the keys every hub reads), so an older hub never refuses a file. A classic boss's roundup time is changed in words.
 - Presets don't set it.
 - The person says "send my morning roundup at 9" and the boss changes it through `crew.updates_cadence` or `crew.preferences of:"updates"`, on their word, as every cadence key is changed.
 
 `roundup_due(at, tz, now) -> Option<(NaiveDate, DateTime<Utc>)>` is pure. Today's local slot is due from its time until `ROUNDUP_GRACE` (3h) after it. A hub that was down through the window skips that day, rather than saying "Good morning" in the afternoon.
 
 **Once across replicas.** Every minute's look runs `CrewHub::roundup_needs()`. For each overseer whose effective cadence has a due slot, it takes `needs_you_roundups (boss, day)`. Only the taker goes on:
-1. It reads the boss's open items with `needs` set, not snoozed, whose source loudness isn't `ask` (list only), in `listed` order. It also reads what settled without the person since the boss's last roundup (`roundup_before`), else in the last 24 hours. That is `needs_resolved_since`, plus, for a boss that runs as one conversation, its `work_items` done since then.
+1. It reads the boss's open items with `needs` set, not snoozed, whose source loudness isn't `ask` (list only), in `listed` order. It also reads what settled without the person since the boss's last roundup (`roundup_before`), else in the last 24 hours. That is `needs_closed_since` (counted as above), plus, for a boss that runs as one conversation, its `work_items` done since then.
 2. `roundup_words(open, done) -> Option<Roundup>` is pure:
    - The headline is "Good morning. 4 things need you today, 2 of them are holding up work." With nothing blocking: "Good morning. 2 things need you today." With nothing open but something done: "Good morning. Nothing needs you today."
    - Then one line per open item, its title only. The ids go in `Extras.needs_list`, which Desk draws as rows that open the item (§4.6). Older Desks and the Slack copy read the plain lines.
-   - "Done since yesterday without you: 3 pull requests merged, 2 other pieces of work finished, 1 question settled itself." The counts are in words, and a part with none is left out. A boss that runs classic has no `work_items`, so only settled items count there.
+   - "Done since yesterday without you: 3 pull requests merged, 2 other pieces of work finished, 1 question settled itself." ("N questions settled themselves" for more than one.) The counts are in words, and a part with none is left out. A boss that runs classic has no `work_items`, so only settled items count there.
    - Nothing open and nothing done is `None`: nothing is posted, and the day's row stays taken.
 3. It posts the roundup with `deliver_with_extras` in the boss's DM, riding one popup (`ride`), not exempt:
    - `key = roundup:<boss>:<day>`;
@@ -437,7 +440,7 @@ The person asked to "make it configurable where the needs you looks for datasour
 **The boss, in words.** `crew.updates_cadence`, and `crew.preferences of:"updates"` (which routes to it), gain `needs_you_from: { <from>: SourceChange }`, in the same snake_case grammar as the cadence keys, with `ask` for "list only". There is no new tool name.
 - The tool's existing "only in a turn answering the person's own message" check covers it on both runtimes: `cadence_tool` for a classic boss, and `updates_changed` behind `Acting::Updates` for one that runs as one conversation.
 - `cadence_tool::looks_only(input)` replaces the two `changes(input).is_empty()` checks (`tools.rs`, `conversing/route.rs`), so a sources change is never mistaken for a look.
-- `CrewHub::keep_needs_from(input)` applies each source's change in turn, recorded `changed_by = 'chat'`. It answers with the sources in plain words ("Needs you looks at: sessions (popups), agents (popups), email (roundup only, from any account), Slack (roundup only, DMs and mentions, from Ann only)…"). A refusal changes nothing, because every change is checked before any is kept.
+- `CrewHub::with_needs_from(input, cadence)` wraps the cadence change on every path (`cadence_tool`, `updates_changed`, and the Desk-approved `Action::Preference`). It checks every source change against what is kept before anything is written, runs the cadence part (with no cadence keys, that is the cadence as it is, written nowhere), then keeps each source's change, recorded `changed_by = 'chat'`. It answers with the sources in plain words ("Needs you looks at: sessions (popups), agents (popups), email (roundup only, from any account), Slack (roundup only, DMs and mentions, from Ann only)…"). A refusal changes nothing, because every change is checked before any is kept.
 - The examples in the description: "stop making items from email" is `{email: {enabled: false}}`; "only Slack DMs from X" is as above.
 
 ### 4.6 Desk (PR 2)

@@ -11,17 +11,17 @@ use tokio_postgres::Row;
 use uuid::Uuid;
 
 use crate::goal::{GoalAsk, Proposal};
-use crate::needs_you::NeedsKind;
+use crate::needs_you::{NeedsFrom, NeedsKind};
 use crate::open_item::{AskLayout, ClosedBy, NewItem, OpenItem, OpenKind, OpenState};
 use crate::store::DeskStore;
 
-const COLUMNS: &str = "id, boss, owner, kind, session, line_message, text, holding_up, \
+pub(crate) const COLUMNS: &str = "id, boss, owner, kind, session, line_message, text, holding_up, \
      recommendation, options, generalizes, done_when, dedupe_key, opened_at, last_said_at, \
      said_count, changed_at, state, closed_at, closed_by, closed_why, raised_at, sessions, \
      prefer_scope, question, points, recommended, not_blocking, cant_decide, due_at, chased_at, \
-     delivered_at, needs, source, option_notes, snoozed_until, anchor";
+     delivered_at, needs, source, option_notes, snoozed_until, anchor, nudges, next_nudge_at";
 
-fn item(r: &Row) -> Result<OpenItem> {
+pub(crate) fn item(r: &Row) -> Result<OpenItem> {
     Ok(OpenItem {
         id: r.try_get(0)?,
         boss: r.try_get(1)?,
@@ -68,6 +68,8 @@ fn item(r: &Row) -> Result<OpenItem> {
         option_notes: serde_json::from_value(r.try_get(34)?).unwrap_or_default(),
         snoozed_until: r.try_get(35)?,
         anchor: r.try_get(36)?,
+        nudges: r.try_get(37)?,
+        next_nudge_at: r.try_get(38)?,
     })
 }
 
@@ -216,14 +218,25 @@ impl DeskStore {
 
     /// Opens `new`, or updates the item not closed with its key: in one
     /// transaction, the row locked, so two openings of one matter make one
-    /// item and say it once.
+    /// item and say it once. One from a source the person turned off isn't
+    /// in their Needs you list.
     pub async fn item_open(&self, new: &NewItem) -> Result<Opened> {
         let mut client = self.pool().get().await?;
         let tx = client.transaction().await?;
         let now = crate::crew::now();
         let options = serde_json::to_value(&new.options)?;
         let points = serde_json::to_value(&new.layout.points)?;
-        let needs = NeedsKind::of(new).map(NeedsKind::as_str);
+        let needs = match NeedsKind::of(new) {
+            Some(kind) => tx
+                .query_opt(
+                    "SELECT enabled FROM needs_you_sources WHERE kind = $1",
+                    &[&NeedsFrom::of(&new.dedupe_key).as_str()],
+                )
+                .await?
+                .is_none_or(|r| r.get::<_, bool>(0))
+                .then_some(kind.as_str()),
+            None => None,
+        };
         let notes = serde_json::to_value(&new.option_notes)?;
         let select = format!(
             "SELECT {COLUMNS} FROM boss_open_items \
@@ -841,7 +854,8 @@ impl DeskStore {
         let n = client
             .execute(
                 "UPDATE boss_open_items SET state = 'open', closed_at = NULL, closed_by = NULL, \
-                 closed_why = NULL, delivered_at = NULL, snoozed_until = NULL, changed_at = now() \
+                 closed_why = NULL, delivered_at = NULL, snoozed_until = NULL, nudges = 0, \
+                 next_nudge_at = NULL, nudge_lease = NULL, changed_at = now() \
                  WHERE id = $1 AND state = 'closed' \
                  AND NOT EXISTS (SELECT 1 FROM boss_open_items o WHERE o.boss = boss_open_items.boss \
                  AND o.dedupe_key = boss_open_items.dedupe_key AND o.state <> 'closed')",

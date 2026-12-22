@@ -363,9 +363,7 @@ fn preference_call(input: &Value) -> Result<Call, String> {
         _ => return Err("Say of: preferences, directives or updates.".into()),
     };
     let lists = match call {
-        super::super::cadence_tool::NAME => {
-            super::super::cadence_tool::changes(input).is_ok_and(|c| c.is_empty())
-        }
+        super::super::cadence_tool::NAME => super::super::cadence_tool::looks_only(input),
         _ => action == "list",
     };
     Ok(match lists {

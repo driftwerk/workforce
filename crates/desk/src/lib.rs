@@ -101,6 +101,7 @@ mod move_api;
 pub mod move_store;
 pub mod moves;
 pub mod needs_you;
+pub mod needs_you_store;
 pub mod never;
 pub mod open_item;
 pub mod open_item_store;

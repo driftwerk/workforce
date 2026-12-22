@@ -1159,6 +1159,7 @@ impl CrewHub {
         let tz = self.desk.timezone();
         for i in items.iter().filter(|i| {
             is_waiting(&i.dedupe_key)
+                && i.needs.is_none()
                 && i.state == workforce_desk::open_item::OpenState::Open
                 && i.said()
         }) {

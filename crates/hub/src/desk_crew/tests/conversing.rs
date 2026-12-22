@@ -2078,7 +2078,8 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
                 "stopped",
                 "working_notes",
                 "very_quiet",
-                "channels"
+                "channels",
+                "needs_you_roundup"
             ])
         );
         for key in ["preset", "nextRoundup", "held", "quietNow"] {
