@@ -15,6 +15,7 @@ use workforce_common::channels::desk::DeskScope;
 use workforce_common::channels::{ChannelSurface, OutboundMessage};
 use workforce_core::policy::{PermissionChoice, PermissionPromptOptions};
 
+use super::card::Place;
 use crate::hosts::{RegistryView, RoutedApproval};
 use crate::hub_core::approvals::{ApprovalOutcome, PendingApproval, PendingApprovalStore, Target};
 use crate::serve::AgentService;
@@ -244,23 +245,17 @@ async fn deliver(registry: &dyn RegistryView, routed: RoutedApproval) {
         tracing::warn!(request = %routed.request_id, "routed approval has no store to reach its approvers");
         return;
     };
-    let in_slack = match &routed.desk {
-        Some(desk) => match pending_row(&store, &routed.request_id) {
-            Some(row) => {
-                ask_on_desk(
-                    &svc,
-                    &store,
-                    &row,
-                    &routed.detail,
-                    &routed.approver_user_ids,
-                    Some(desk),
-                )
-                .await
-            }
-            None => return,
-        },
-        None => routed.approver_user_ids.clone(),
+    let Some(row) = pending_row(&store, &routed.request_id) else {
+        return;
     };
+    let in_slack = ask_on_desk(
+        &svc,
+        &store,
+        &row,
+        &routed.approver_user_ids,
+        routed.desk.as_ref(),
+    )
+    .await;
     if in_slack.is_empty() {
         return;
     }
@@ -308,23 +303,23 @@ fn pending_row(store: &Arc<dyn PendingApprovalStore>, request_id: &str) -> Optio
     }
 }
 
-/// Ask `row`'s requester in `desk`, the Desk conversation the run answers
-/// to, when they are one of `approvers`. The approvers left for Slack: the
-/// requester too when Desk couldn't take the ask.
+/// Ask `row`'s requester on a card in `desk`, the Desk conversation the run
+/// answers to, when they are one of `approvers`; batch it for the Floor
+/// otherwise. The approvers left for Slack: the requester too when Desk
+/// couldn't take the ask.
 async fn ask_on_desk(
     svc: &Arc<AgentService>,
     store: &Arc<dyn PendingApprovalStore>,
     row: &PendingApproval,
-    detail: &str,
     approvers: &[String],
     desk: Option<&DeskScope>,
 ) -> Vec<String> {
-    let asked = match desk.filter(|_| approvers.contains(&row.requester_id)) {
-        Some(scope) => {
-            super::desk::deliver_routed_approval(svc, store, row, detail, &scope.target).await
-        }
-        None => false,
-    };
+    let place = desk
+        .filter(|_| approvers.contains(&row.requester_id))
+        .map_or(Place::Floor, |scope| {
+            Place::Conversation(scope.target.clone())
+        });
+    let asked = super::card::ask(svc, store, row, place).await;
     approvers
         .iter()
         .filter(|approver| !asked || **approver != row.requester_id)
@@ -418,15 +413,7 @@ pub async fn deliver_routed_for_invocations(
                 }
             }
         }
-        let in_slack = ask_on_desk(
-            svc,
-            &store,
-            &row,
-            &req.detail,
-            &req.approver_user_ids,
-            desk.as_ref(),
-        )
-        .await;
+        let in_slack = ask_on_desk(svc, &store, &row, &req.approver_user_ids, desk.as_ref()).await;
         if in_slack.is_empty() {
             continue;
         }
@@ -679,6 +666,10 @@ mod tests {
             chat: false,
             origin: None,
             content_scope: None,
+            source: None,
+            batch: None,
+            card: None,
+            resolved_at: None,
         };
 
         let card = reconstructed_prompt(&service, &row).to_string();
@@ -767,6 +758,7 @@ mod tests {
             chat: false,
             origin: None,
             content_scope: None,
+            source: None,
         };
         store
             .insert_core(
@@ -800,6 +792,21 @@ mod tests {
             "listed for Sam to answer on Desk"
         );
         assert_eq!(targets[0].slack_user_id, "U0SAM");
+        let row = store.get("r1").unwrap().unwrap();
+        let in_desk = workforce_common::channels::desk::DeskTarget {
+            place: workforce_common::channels::desk::DeskPlace::Dm { thread: None },
+            channel: "desk:dm-1".into(),
+            device: None,
+            spoken: false,
+        };
+        assert!(
+            super::super::card::ask(&service, &store, &row, Place::Conversation(in_desk)).await
+        );
+        assert_eq!(
+            store.targets("r1").unwrap()[0].slack_user_id,
+            "U0SAM",
+            "asked on Desk too, Sam is still the one their Slack card reaches"
+        );
     }
 
     /// What a CLI round asks of the person in the Desk conversation it
@@ -839,6 +846,7 @@ mod tests {
                 chat: true,
                 origin: None,
                 content_scope: None,
+                source: None,
             };
             store
                 .insert_core(
@@ -875,40 +883,69 @@ mod tests {
             ask("r2", vec![person.clone(), "approver-2".into()]),
         );
 
-        let asked = |request_id: &'static str| {
-            let sessions = Arc::clone(&service.sessions);
-            let owner = person.clone();
-            let agent = service.agent_id.to_string();
+        let on_card = |request_id: &'static str| {
+            let store = Arc::clone(&store);
             async move {
                 for _ in 0..200 {
-                    let id = sessions
-                        .get_or_create("desk:dm-1", &owner, &agent)
-                        .unwrap()
-                        .id;
-                    let session = sessions.get(&id).unwrap().unwrap();
-                    if let Some(m) = session.messages.iter().find(|m| {
-                        m.desk
-                            .as_ref()
-                            .is_some_and(|d| d.request_id.as_deref() == Some(request_id))
-                    }) {
-                        return m.clone();
+                    if let Some(card) = store.get(request_id).unwrap().and_then(|row| row.card) {
+                        return card;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
                 panic!("{request_id} was never asked on Desk");
             }
         };
+        let card = on_card("r1").await;
+        assert_eq!(
+            on_card("r2").await,
+            card,
+            "the second ask joins the first's card"
+        );
+        let cards = || {
+            let id = service
+                .sessions
+                .get_or_create("desk:dm-1", &person, service.agent_id.as_str())
+                .unwrap()
+                .id;
+            service
+                .sessions
+                .get(&id)
+                .unwrap()
+                .unwrap()
+                .messages
+                .into_iter()
+                .filter(|m| {
+                    m.desk.as_ref().is_some_and(|d| {
+                        d.delivery == Some(workforce_common::channels::desk::DeliveryKind::Approval)
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let posted = cards();
+        assert_eq!(posted.len(), 1, "one card for the batch: {posted:?}");
+        assert_eq!(posted[0].id, card.message_id);
+        let mark = posted[0].desk.clone().unwrap();
+        assert_eq!(mark.request_id.as_deref(), Some("r1"));
+        let batch = mark.batch.expect("the card names its batch");
+        assert_eq!(batch.since, card.since);
+        assert!(
+            posted[0]
+                .content
+                .contains("wants to update an entry in Ledger"),
+            "{}",
+            posted[0].content
+        );
+        assert!(!posted[0].content.contains("ledger.entry_update"));
+        assert_eq!(
+            store
+                .batch(&batch.id, &person, batch.since, &card.message_id)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.request_id)
+                .collect::<Vec<_>>(),
+            ["r1", "r2"]
+        );
         for request_id in ["r1", "r2"] {
-            let card = asked(request_id).await;
-            assert_eq!(
-                card.desk.as_ref().and_then(|d| d.delivery),
-                Some(workforce_common::channels::desk::DeliveryKind::Approval)
-            );
-            assert!(
-                card.content.contains("ledger.entry_update"),
-                "{}",
-                card.content
-            );
             let targets = store.targets(request_id).unwrap();
             assert_eq!(
                 targets
@@ -919,8 +956,7 @@ mod tests {
                 "the person decides it from Desk; nobody else is reached without Slack"
             );
         }
-        let row = store.get("r2").unwrap().unwrap();
-        let approvers = [person.clone(), "approver-2".to_string()];
+        let first = store.get("r1").unwrap().unwrap();
         let scope = DeskScope {
             target,
             owner: person.clone(),
@@ -929,14 +965,25 @@ mod tests {
             relayed_by: None,
         };
         assert_eq!(
-            ask_on_desk(&service, &store, &row, "", &approvers, Some(&scope)).await,
+            ask_on_desk(&service, &store, &first, &[person.clone()], Some(&scope)).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(cards().len(), 1, "a repeat delivery posts nothing");
+        let row = store.get("r2").unwrap().unwrap();
+        let approvers = [person.clone(), "approver-2".to_string()];
+        assert_eq!(
+            ask_on_desk(&service, &store, &row, &approvers, Some(&scope)).await,
             ["approver-2"],
             "a designated approver is still asked in Slack, the person not twice"
         );
         assert_eq!(
-            ask_on_desk(&service, &store, &row, "", &approvers, None).await,
+            ask_on_desk(&service, &store, &row, &approvers, None).await,
             approvers,
             "outside Desk everyone is asked in Slack"
+        );
+        assert!(
+            store.get("r2").unwrap().unwrap().batch.is_some(),
+            "asked outside Desk, it is still batched for the Floor"
         );
     }
 
@@ -1014,6 +1061,7 @@ mod tests {
             chat: false,
             origin: None,
             content_scope: None,
+            source: None,
         };
         store
             .insert_core(
