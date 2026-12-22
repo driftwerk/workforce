@@ -27,6 +27,7 @@ use eyre::Result;
 use serde_json::{json, Value};
 use tracing::warn;
 
+use workforce_agent::tools::view::ApprovalView;
 use workforce_agent::tools::{Tool, ToolResult};
 use workforce_core::computer::Effect;
 
@@ -77,6 +78,10 @@ impl Tool for FreeAgentTool {
             .access
             .reads(input)
             .then_some(workforce_agent::tools::Reach::Reads)
+    }
+
+    fn approval_view(&self, input: &Value) -> Option<ApprovalView> {
+        self.spec.view.map(|view| view.render(input))
     }
 
     fn effect(&self, input: &Value) -> Effect {

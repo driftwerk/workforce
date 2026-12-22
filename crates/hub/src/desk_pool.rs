@@ -65,6 +65,10 @@ impl InstallPool for DeskPool {
         self.desk.account_who(Uuid::parse_str(id).ok()?)
     }
 
+    fn name(&self, id: &str) -> Option<String> {
+        self.desk.account_name(Uuid::parse_str(id).ok())
+    }
+
     fn plan_key(&self, id: &str) -> Option<String> {
         self.desk.account_plan_key(Uuid::parse_str(id).ok()?)
     }

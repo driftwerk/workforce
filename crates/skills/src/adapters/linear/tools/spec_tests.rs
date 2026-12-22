@@ -1356,6 +1356,38 @@ fn only_the_destructive_tools_ask_first() {
 }
 
 #[test]
+fn every_tool_a_person_approves_says_what_it_does_on_its_card() {
+    for tool in all(&Ctx::unbound())
+        .into_iter()
+        .filter(|t| DESTRUCTIVE.contains(&t.name()))
+    {
+        let view = tool
+            .approval_view(&json!({ "workspace": "acme", "id": "x", "identifier": "ENG-1", "identifiers": ["ENG-1"] }))
+            .unwrap_or_else(|| panic!("{} has no card", tool.name()));
+        assert_eq!(
+            (view.action.service.as_str(), view.connection.as_deref()),
+            ("Linear", Some("acme")),
+            "{}",
+            tool.name()
+        );
+        assert!(!view.fields.is_empty(), "{}", tool.name());
+    }
+    let deleted = all(&Ctx::unbound())
+        .into_iter()
+        .find(|t| t.name() == "linear.issue_delete")
+        .and_then(|t| t.approval_view(&json!({ "identifier": "ENG-12" })))
+        .unwrap();
+    assert_eq!(
+        (deleted.action.sentence(2), deleted.summary(), deleted.undo),
+        (
+            "delete 2 issues in Linear".to_string(),
+            "Issue: ENG-12".to_string(),
+            workforce_agent::tools::view::Undo::Delete
+        )
+    );
+}
+
+#[test]
 fn every_tool_reads_or_writes_as_its_name_says() {
     for spec in specs() {
         assert_eq!(

@@ -1095,3 +1095,78 @@ async fn a_write_to_a_business_that_only_reads_never_reaches_freeagent() {
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[1].method.as_str(), "PUT");
 }
+
+fn view_of(name: &str, input: Value) -> workforce_agent::tools::view::ApprovalView {
+    specs()
+        .into_iter()
+        .find(|spec| spec.name == name)
+        .and_then(|spec| spec.view)
+        .unwrap_or_else(|| panic!("{name} declares no view"))
+        .render(&input)
+}
+
+#[test]
+fn an_approval_card_shows_a_bank_explanation_as_the_books_would() {
+    use workforce_agent::tools::view::Undo;
+    let view = view_of(
+        "freeagent.bank_transaction_explanation_create",
+        json!({
+            "workspace": "Acme Ltd",
+            "bank_transaction_explanation": {
+                "bank_transaction": "https://api.freeagent.com/v2/bank_transactions/991",
+                "dated_on": "2026-12-01",
+                "gross_value": -42.5,
+                "category": "https://api.freeagent.com/v2/categories/285",
+                "description": "Train to the client"
+            }
+        }),
+    );
+    assert_eq!(
+        view.action.sentence(12),
+        "explain 12 bank transactions in FreeAgent"
+    );
+    assert_eq!(view.connection.as_deref(), Some("Acme Ltd"));
+    assert_eq!(
+        view.summary(),
+        "Date: 2026-12-01 · On the bank statement: 991 · Amount: -42.5 · Category: 285 · Note: Train to the client"
+    );
+    assert_eq!(view.undo, Undo::Undoable);
+}
+
+#[test]
+fn every_freeagent_invoice_bill_and_contact_write_declares_its_view() {
+    use workforce_agent::tools::view::Undo;
+    for name in [
+        "freeagent.bank_transaction_explanation_update",
+        "freeagent.bank_transaction_explanation_delete",
+        "freeagent.invoice_create",
+        "freeagent.invoice_update",
+        "freeagent.invoice_delete",
+        "freeagent.invoice_transition",
+        "freeagent.bill_create",
+        "freeagent.bill_update",
+        "freeagent.bill_delete",
+        "freeagent.contact_create",
+        "freeagent.contact_update",
+        "freeagent.contact_delete",
+    ] {
+        view_of(name, json!({}));
+    }
+    let invoice = view_of(
+        "freeagent.invoice_create",
+        json!({ "invoice": { "contact": "https://api.freeagent.com/v2/contacts/7", "dated_on": "2026-12-02", "payment_terms_in_days": 30 } }),
+    );
+    assert_eq!(
+        invoice.summary(),
+        "Customer: 7 · Date: 2026-12-02 · Payment terms (days): 30"
+    );
+    assert_eq!(
+        view_of("freeagent.bill_delete", json!({ "id": "12" })).undo,
+        Undo::Delete
+    );
+    let contact = view_of(
+        "freeagent.contact_create",
+        json!({ "contact": { "organisation_name": "Northwind" } }),
+    );
+    assert_eq!(contact.action.sentence(1), "add a contact in FreeAgent");
+}

@@ -346,21 +346,28 @@ pub(crate) async fn run(
     let model = crate::turn_loop::heavy_model(&service);
     let turn = workforce_agent::runner::CURRENT_AUTOMATED_ORIGIN.scope(
         ORIGIN.to_string(),
-        service.process_turn(
-            &channel,
-            &person,
-            &said,
-            None,
-            None,
-            channel_id.as_deref(),
-            thread.as_deref(),
-            None,
-            None,
-            model.as_deref(),
-            None,
-            None,
-            None,
-            crate::serve::RunAuthor::Other,
+        workforce_agent::runner::with_run_source(
+            Some(workforce_agent::runner::RunSource::new(
+                workforce_agent::runner::RunKind::Wake,
+                &channel,
+                group_name(&desk),
+            )),
+            service.process_turn(
+                &channel,
+                &person,
+                &said,
+                None,
+                None,
+                channel_id.as_deref(),
+                thread.as_deref(),
+                None,
+                None,
+                model.as_deref(),
+                None,
+                None,
+                None,
+                crate::serve::RunAuthor::Other,
+            ),
         ),
     );
     let reply = match turn.await.map_err(|e| format!("{e:#}"))? {

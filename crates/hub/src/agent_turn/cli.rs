@@ -781,16 +781,16 @@ impl AgentTurnRig {
                     failure_of(login, service.agent_id.as_str(), turn.cli.route(), &result);
                 let called = tools.as_ref().is_some_and(|t| !t.invocations().is_empty());
                 if !produced && !called && tally.rounds == 0 {
-                    return Ok(CliAttempt::Unserved(RouteMiss::new(
-                        route,
-                        failure.to_string(),
-                    )));
+                    return Ok(CliAttempt::Unserved(
+                        RouteMiss::new(route, failure.to_string()).on_login(login.key.clone()),
+                    ));
                 }
                 return Err(failure);
             }
             // What a served round says of its login too: how full the plan's
             // windows are, kept as its reading.
             login.settle(&result.round_end(), service.agent_id.as_str());
+            crate::subscription::catalog::note_seen(login.kind, result.served_model.as_deref());
             tally.add(&result);
             transcript.resume |= transcript.keeps();
             let (follow_ups, stop) = drain(inbox.as_mut(), &mut pending);

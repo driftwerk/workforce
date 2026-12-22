@@ -9,7 +9,112 @@ use super::files::{attachment, attachment_schema, pdf};
 use super::spec::{
     answer, create, create_with, delete, described, duplicate, get, handler, item_id, list, object,
     report, require_object, resource_id, transition, update, update_with, wrap_payload, Param,
-    Resource, ToolSpec,
+    Resource, ToolSpec, CONNECTION,
+};
+use workforce_agent::tools::view::{FieldKind, FieldSpec, Undo, ViewSpec};
+
+const CONTACT_FIELDS: &[FieldSpec] = &[
+    FieldSpec::new(
+        "Organisation",
+        FieldKind::Text,
+        &["/contact/organisation_name"],
+    ),
+    FieldSpec::new("First name", FieldKind::Text, &["/contact/first_name"]),
+    FieldSpec::new("Last name", FieldKind::Text, &["/contact/last_name"]),
+    FieldSpec::new("Email", FieldKind::Mono, &["/contact/email"]),
+    FieldSpec::new("Status", FieldKind::Tag, &["/contact/status"]),
+];
+
+const CONTACT_CREATE_VIEW: ViewSpec = ViewSpec {
+    one: "add a contact",
+    many: "add {n} contacts",
+    service: "FreeAgent",
+    connection: CONNECTION,
+    fields: CONTACT_FIELDS,
+    undo: Undo::Undoable,
+};
+
+const CONTACT_UPDATE_VIEW: ViewSpec = ViewSpec {
+    one: "change a contact",
+    many: "change {n} contacts",
+    fields: &[
+        FieldSpec::new("Contact", FieldKind::Ref, &["/id"]),
+        FieldSpec::new(
+            "Organisation",
+            FieldKind::Text,
+            &["/contact/organisation_name"],
+        ),
+        FieldSpec::new("First name", FieldKind::Text, &["/contact/first_name"]),
+        FieldSpec::new("Last name", FieldKind::Text, &["/contact/last_name"]),
+        FieldSpec::new("Email", FieldKind::Mono, &["/contact/email"]),
+        FieldSpec::new("Status", FieldKind::Tag, &["/contact/status"]),
+    ],
+    ..CONTACT_CREATE_VIEW
+};
+
+const CONTACT_DELETE_VIEW: ViewSpec = ViewSpec {
+    one: "delete a contact",
+    many: "delete {n} contacts",
+    fields: &[FieldSpec::new("Contact", FieldKind::Ref, &["/id"])],
+    undo: Undo::Delete,
+    ..CONTACT_CREATE_VIEW
+};
+
+const INVOICE_FIELDS: &[FieldSpec] = &[
+    FieldSpec::new("Customer", FieldKind::Ref, &["/invoice/contact"]),
+    FieldSpec::new("Date", FieldKind::Date, &["/invoice/dated_on"]),
+    FieldSpec::new("Reference", FieldKind::Mono, &["/invoice/reference"]),
+    FieldSpec::new(
+        "Payment terms (days)",
+        FieldKind::Text,
+        &["/invoice/payment_terms_in_days"],
+    ),
+    FieldSpec::new("Currency", FieldKind::Tag, &["/invoice/currency"]),
+];
+
+const INVOICE_CREATE_VIEW: ViewSpec = ViewSpec {
+    one: "create a draft invoice",
+    many: "create {n} draft invoices",
+    service: "FreeAgent",
+    connection: CONNECTION,
+    fields: INVOICE_FIELDS,
+    undo: Undo::Undoable,
+};
+
+const INVOICE_UPDATE_VIEW: ViewSpec = ViewSpec {
+    one: "change an invoice",
+    many: "change {n} invoices",
+    fields: &[
+        FieldSpec::new("Invoice", FieldKind::Ref, &["/id"]),
+        FieldSpec::new("Customer", FieldKind::Ref, &["/invoice/contact"]),
+        FieldSpec::new("Date", FieldKind::Date, &["/invoice/dated_on"]),
+        FieldSpec::new("Reference", FieldKind::Mono, &["/invoice/reference"]),
+        FieldSpec::new(
+            "Payment terms (days)",
+            FieldKind::Text,
+            &["/invoice/payment_terms_in_days"],
+        ),
+    ],
+    ..INVOICE_CREATE_VIEW
+};
+
+const INVOICE_DELETE_VIEW: ViewSpec = ViewSpec {
+    one: "delete an invoice",
+    many: "delete {n} invoices",
+    fields: &[FieldSpec::new("Invoice", FieldKind::Ref, &["/id"])],
+    undo: Undo::Delete,
+    ..INVOICE_CREATE_VIEW
+};
+
+const INVOICE_TRANSITION_VIEW: ViewSpec = ViewSpec {
+    one: "change an invoice's status",
+    many: "change {n} invoices' status",
+    fields: &[
+        FieldSpec::new("Invoice", FieldKind::Ref, &["/id"]),
+        FieldSpec::new("To", FieldKind::Tag, &["/transition"]),
+    ],
+    undo: Undo::Irreversible,
+    ..INVOICE_CREATE_VIEW
 };
 
 const CONTACT: Resource = Resource::new("contacts", "contact");
@@ -368,14 +473,17 @@ pub(super) fn specs() -> Vec<ToolSpec> {
              sales_tax_registration_number, default_payment_terms_in_days, locale, \
              contact_name_on_invoices, uses_contact_invoice_sequence",
             vec![],
-        ),
+        )
+        .viewed(CONTACT_CREATE_VIEW),
         update(
             "freeagent.contact_update",
             "Change a contact's fields.",
             CONTACT,
             "the fields to change, as on freeagent.contact_create; status (Active, Hidden)",
-        ),
-        delete("freeagent.contact_delete", "Delete a contact.", CONTACT),
+        )
+        .viewed(CONTACT_UPDATE_VIEW),
+        delete("freeagent.contact_delete", "Delete a contact.", CONTACT)
+            .viewed(CONTACT_DELETE_VIEW),
         list(
             "freeagent.invoices_list",
             "List invoices, paged, newest first with sort=-created_at. Use `view` for what is \
@@ -406,15 +514,18 @@ pub(super) fn specs() -> Vec<ToolSpec> {
             INVOICE,
             invoice_schema(&["contact", "dated_on", "payment_terms_in_days"]),
             vec![],
-        ),
+        )
+        .viewed(INVOICE_CREATE_VIEW),
         update_with(
             "freeagent.invoice_update",
             "Change an invoice's fields or lines (only the fields given change). Its status \
              changes only through freeagent.invoice_transition.",
             INVOICE,
             invoice_schema(&[]),
-        ),
-        delete("freeagent.invoice_delete", "Delete an invoice.", INVOICE),
+        )
+        .viewed(INVOICE_UPDATE_VIEW),
+        delete("freeagent.invoice_delete", "Delete an invoice.", INVOICE)
+            .viewed(INVOICE_DELETE_VIEW),
         invoice_duplicate(),
         transition(
             "freeagent.invoice_transition",
@@ -425,7 +536,8 @@ pub(super) fn specs() -> Vec<ToolSpec> {
              paid it with freeagent.bank_transaction_explanation_create (paid_invoice).",
             INVOICE,
             INVOICE_TRANSITIONS,
-        ),
+        )
+        .viewed(INVOICE_TRANSITION_VIEW),
         send_email(
             "freeagent.invoice_send_email",
             "Email an invoice to the customer as a PDF, and mark it sent.",

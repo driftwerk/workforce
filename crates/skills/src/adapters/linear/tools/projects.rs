@@ -3,11 +3,12 @@
 
 use eyre::Result;
 use serde_json::{json, Map, Value};
+use workforce_agent::tools::view::{FieldKind, FieldSpec, Undo, ViewSpec};
 
 use super::spec::{
     by_id, by_id_of, create, done, filter, get, handler, input_of, list, object, optional_str,
     page, page_props, page_vars, prop, props, require_str, update, Access, Call, Entity, Field,
-    Kind, Mode, Op, Ref, ToolSpec,
+    Kind, Mode, Op, Ref, ToolSpec, VIEW,
 };
 
 macro_rules! project_brief {
@@ -227,6 +228,14 @@ const RELATION_CREATE: Op = Op::new(
 const DELETE_REASON: &str =
     "Deleting a Linear project moves it to the trash, so a person approves it first.";
 
+const DELETE_VIEW: ViewSpec = ViewSpec {
+    one: "delete a project",
+    many: "delete {n} projects",
+    fields: &[FieldSpec::new("Project", FieldKind::Mono, &["/id"])],
+    undo: Undo::Delete,
+    ..VIEW
+};
+
 pub(super) fn specs() -> Vec<ToolSpec> {
     let project = Ref::Url(Entity::Project);
     vec![
@@ -320,7 +329,8 @@ pub(super) fn specs() -> Vec<ToolSpec> {
             Op::new("projectDelete", &[("id", "String!")], concat!("entity { ", project_brief!(), " }")),
             project,
             "project",
-        ),
+        )
+        .viewed(DELETE_VIEW),
         ToolSpec::new(
             "linear.project_statuses_list",
             "List the workspace's project statuses (Backlog, Planned, In Progress, ...) with their ids and types, for a project's status_id.",

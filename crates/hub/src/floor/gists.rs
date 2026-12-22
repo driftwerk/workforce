@@ -1000,10 +1000,12 @@ fn person_of(owner: Option<&str>) -> Option<Uuid> {
 }
 
 /// Run a gist's model call on its own agent `service` as `principal`
-/// ([`principal_for`]). `quiet` (a personal hub's Desk) when the call may
-/// have no owner by design: a login it draws on with no identity in scope
-/// is then noted at debug, where a hub many people share warns of it.
-/// `None`, with no call made, when no login serves `model` on it.
+/// ([`principal_for`]), as the hub's own work for its person: on the
+/// person's own hub it rolls over their accounts in Desk as the hub's own
+/// calls do. `quiet` (a personal hub's Desk) when the call may have no
+/// owner by design: a login it draws on with no identity in scope is then
+/// noted at debug, where a hub many people share warns of it. `None`, with
+/// no call made, when no login serves `model` on it.
 async fn written_on<F: std::future::Future>(
     service: &crate::serve::AgentService,
     principal: &workforce_common::session::TurnPrincipal,
@@ -1011,9 +1013,13 @@ async fn written_on<F: std::future::Future>(
     quiet: bool,
     call: F,
 ) -> Option<F::Output> {
-    let work = service.in_background(principal, crate::serve::Route::Model(Some(model)), call);
+    let work = crate::hub_core::logins::install_pool::hub_own_work(service.in_background(
+        principal,
+        crate::serve::Route::Model(Some(model)),
+        call,
+    ));
     match quiet {
-        true => crate::desk_calls::hub_own(work).await,
+        true => crate::subscription::unowned_by_design(work).await,
         false => work.await,
     }
 }
@@ -1031,8 +1037,10 @@ fn own_provider(
 }
 
 /// Run a gist's model call on a fallback agent `service`, as `person` and
-/// on `person`'s own `kind` login only: never a login the agent or the hub
-/// shares, and never a metered provider. `None`, with no call made, when
+/// on `person`'s own `kind` logins only ([`crate::subscription::personal_logins_only`]):
+/// on their own hub, as the hub's own calls do, its install login and then
+/// their accounts in Desk; never a login the agent or a hub shares with
+/// others, and never a metered provider. `None`, with no call made, when
 /// `person` has no usable `kind` login there.
 async fn written_as<F: std::future::Future>(
     service: &crate::serve::AgentService,
@@ -2646,6 +2654,115 @@ mod tests {
             its,
             "never the other agent's"
         );
+    }
+
+    /// On the person's own hub, a gist's fallback runs on the logins the
+    /// hub's own calls run on: its install login, then the person's accounts
+    /// in Desk, each with room in turn; never for anyone else.
+    #[tokio::test]
+    async fn a_gists_fallback_on_the_persons_own_hub_rolls_over_their_accounts_in_desk() {
+        use crate::hub_core::logins::install_pool;
+        use crate::subscription::test_support::DeskAccounts;
+        use crate::subscription::Credential;
+        use workforce_common::subscription::SubscriptionKind;
+        let tmp = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let fallback = codex_agent(tmp.path(), &server).await;
+        let global = Arc::clone(fallback.global_vault.as_ref().unwrap());
+        let [alice, bob] = [ALICE, BOB].map(|p| Uuid::parse_str(p).unwrap());
+        let on = |person| {
+            written_as(&fallback, person, SubscriptionKind::Claude, async {
+                fallback.logins.probe(SubscriptionKind::Claude)
+            })
+        };
+        assert!(on(alice).await.is_none(), "no Claude login of theirs yet");
+
+        let (room, full) = (
+            format!("room-{}", Uuid::new_v4()),
+            format!("full-{}", Uuid::new_v4()),
+        );
+        install_pool::set(
+            &global,
+            Some(Arc::new(DeskAccounts {
+                person: Some(alice),
+                accounts: vec![
+                    (full.clone(), Some("sk-ant-oat01-full".into())),
+                    (room.clone(), Some("sk-ant-oat01-room".into())),
+                ],
+            })),
+        );
+        crate::subscription::CooldownStore::global().note(
+            &install_pool::login_key(&full),
+            &crate::subscription::LimitSignal {
+                status: crate::subscription::LimitStatus::Rejected,
+                resets_at: Some(chrono::Utc::now() + chrono::TimeDelta::days(3)),
+                window: None,
+            },
+            chrono::Utc::now(),
+        );
+        let theirs = on(alice).await.unwrap().unwrap();
+        assert!(
+            matches!(&theirs.credential, Credential::Pooled(id) if *id == room),
+            "past the full account to the one with room"
+        );
+        assert!(on(bob).await.is_none(), "never someone else's accounts");
+        install_pool::set(&global, None);
+    }
+
+    /// A gist on an agent on the Claude plan whose install login is at its
+    /// limit is written on the person's next account in Desk with room, as
+    /// the hub's own calls are, with or without an owner, and whether or
+    /// not the hub lets the Floor fall back on another provider.
+    #[tokio::test]
+    async fn a_gist_rolls_over_the_persons_accounts_in_desk_as_the_hubs_own_calls_do() {
+        use crate::hub_core::logins::install_pool;
+        use crate::subscription::test_support::DeskAccounts;
+        use crate::subscription::Credential;
+        use workforce_common::subscription::SubscriptionKind;
+        let tmp = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let service = crate::serve::testing::chatgpt_service(tmp.path(), &server, |config| {
+            config.llm.provider = "claude-code".into();
+            config.llm.default_model = "sonnet".into();
+        })
+        .await;
+        let global = Arc::clone(service.global_vault.as_ref().unwrap());
+        let holder = Uuid::new_v4();
+        let room = format!("room-{}", Uuid::new_v4());
+        let written = |owner: Option<String>, quiet: bool| {
+            let service = Arc::clone(&service);
+            async move {
+                let principal = principal_for(&service, owner.as_deref());
+                written_on(&service, &principal, "sonnet", quiet, async {
+                    service.logins.probe(SubscriptionKind::Claude)
+                })
+                .await
+            }
+        };
+        assert!(written(None, false).await.is_none(), "no login to write on");
+
+        install_pool::set(
+            &global,
+            Some(Arc::new(DeskAccounts {
+                person: Some(holder),
+                accounts: vec![(room.clone(), Some("sk-ant-oat01-room".into()))],
+            })),
+        );
+        for (owner, quiet) in [
+            (None, false),
+            (None, true),
+            (Some(holder.to_string()), false),
+        ] {
+            let login = written(owner.clone(), quiet).await;
+            assert!(
+                matches!(
+                    login.as_ref().map(|l| l.as_ref().map(|l| &l.credential)),
+                    Some(Ok(Credential::Pooled(id))) if *id == room
+                ),
+                "{owner:?}, quiet {quiet}: written on their account with room"
+            );
+        }
+        install_pool::set(&global, None);
     }
 
     #[tokio::test]

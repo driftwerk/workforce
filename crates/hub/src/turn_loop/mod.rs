@@ -4025,8 +4025,8 @@ pub(crate) async fn process_admitted(
         capability_gate: service.capability_gate.read().clone(),
         approval_router: service.approval_router.read().clone(),
         preexecute: workforce_agent::runner::CURRENT_PREEXECUTE
-            .try_with(|p| p.clone())
-            .ok(),
+            .try_with(Clone::clone)
+            .unwrap_or_default(),
         journal: Some(turn_journal.clone()),
         collect,
         seeds: None,
@@ -4640,8 +4640,8 @@ pub(crate) async fn run_isolated(
         // reports back to its caller.
         approval_router: None,
         preexecute: workforce_agent::runner::CURRENT_PREEXECUTE
-            .try_with(|p| p.clone())
-            .ok(),
+            .try_with(Clone::clone)
+            .unwrap_or_default(),
         journal: None,
         collect: Vec::new(),
         seeds: None,
@@ -5676,8 +5676,8 @@ pub(crate) async fn stream_admitted(
         capability_gate: service.capability_gate.read().clone(),
         approval_router: service.approval_router.read().clone(),
         preexecute: workforce_agent::runner::CURRENT_PREEXECUTE
-            .try_with(|p| p.clone())
-            .ok(),
+            .try_with(Clone::clone)
+            .unwrap_or_default(),
         journal: Some(turn_journal.clone()),
         collect,
         seeds: None,

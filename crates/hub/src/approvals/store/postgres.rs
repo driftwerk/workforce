@@ -14,7 +14,9 @@ use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
 
-use super::{ApprovalOutcome, Kept, PendingApproval, PendingApprovalStore, Target, PRUNABLE};
+use super::{
+    ApprovalCard, ApprovalOutcome, Kept, PendingApproval, PendingApprovalStore, Target, PRUNABLE,
+};
 use workforce_agent::runner::PendingApprovalCore;
 use workforce_common::telemetry::{prune_in_batches, PRUNE_BATCH};
 
@@ -95,6 +97,14 @@ fn row_to_approval(row: &Row) -> Result<PendingApproval> {
         content_scope: row
             .try_get::<_, Option<String>>("content_scope")?
             .and_then(|kept| serde_json::from_str(&kept).ok()),
+        source: row
+            .try_get::<_, Option<String>>("source")?
+            .and_then(|kept| serde_json::from_str(&kept).ok()),
+        batch: row.try_get("batch")?,
+        card: row
+            .try_get::<_, Option<String>>("card")?
+            .and_then(|kept| serde_json::from_str(&kept).ok()),
+        resolved_at: row.try_get("resolved_at")?,
     })
 }
 
@@ -114,7 +124,8 @@ fn parse_uuid(s: &str) -> Result<uuid::Uuid> {
 
 const SELECT_COLS: &str = "request_id, agent_id, session_key, workspace_id, channel_id, thread_ts,
      requester_id, tool_name, tool_input, reason, allow_self_approval, status,
-     resolved_by, channel_notice, channel_notice_ts, created_at, expires_at, chat, origin, content_scope";
+     resolved_by, channel_notice, channel_notice_ts, created_at, expires_at, chat, origin, content_scope,
+     source, batch, card, resolved_at";
 
 impl PendingApprovalStore for PostgresPendingApprovalStore {
     fn insert_core(
@@ -129,6 +140,11 @@ impl PendingApprovalStore for PostgresPendingApprovalStore {
         let workspace_id = workspace_id.map(str::to_string);
         let thread_ts = thread_ts.map(str::to_string);
         let content_scope = core.content_scope.as_ref().map(|kept| kept.to_string());
+        let source = core
+            .source
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         let core = core.clone();
         self.block_on(async move {
             let conn = self.pool.get().await?;
@@ -136,8 +152,8 @@ impl PendingApprovalStore for PostgresPendingApprovalStore {
                 "INSERT INTO pending_approvals (
                     request_id, agent_id, session_key, workspace_id, channel_id, thread_ts,
                     requester_id, tool_name, tool_input, reason, allow_self_approval, status,
-                    created_at, expires_at, chat, origin, content_scope
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending', $12, $13, $14, $15, $16)
+                    created_at, expires_at, chat, origin, content_scope, source
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending', $12, $13, $14, $15, $16, $17)
                  ON CONFLICT (request_id) DO NOTHING",
                 &[
                     &request_id,
@@ -156,6 +172,7 @@ impl PendingApprovalStore for PostgresPendingApprovalStore {
                     &core.chat,
                     &core.origin,
                     &content_scope,
+                    &source,
                 ],
             )
             .await
@@ -174,7 +191,9 @@ impl PendingApprovalStore for PostgresPendingApprovalStore {
                 "INSERT INTO pending_approval_targets (request_id, approver_id, slack_user_id)
                  VALUES ($1, $2, $3)
                  ON CONFLICT (request_id, approver_id)
-                 DO UPDATE SET slack_user_id = EXCLUDED.slack_user_id",
+                 DO UPDATE SET slack_user_id = COALESCE(
+                     NULLIF(EXCLUDED.slack_user_id, ''),
+                     pending_approval_targets.slack_user_id)",
                 &[&request_id, &approver_id, &slack_user_id],
             )
             .await
@@ -447,11 +466,162 @@ impl PendingApprovalStore for PostgresPendingApprovalStore {
                  LIMIT $2 FOR UPDATE SKIP LOCKED)"
         );
         let batch = PRUNE_BATCH as i64;
-        prune_in_batches(|| {
+        let pruned = prune_in_batches(|| {
             self.block_on(async {
                 let conn = self.pool.get().await?;
                 Ok(conn.execute(&delete, &[&before, &batch]).await? as usize)
             })
+        })?;
+        self.block_on(async {
+            let conn = self.pool.get().await?;
+            conn.execute(super::UNHELD_CARDS, &[]).await?;
+            Ok(pruned)
+        })
+    }
+
+    fn set_batch(&self, request_id: &str, batch: &str) -> Result<()> {
+        let request_id = parse_uuid(request_id)?;
+        let batch = batch.to_string();
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            conn.execute(
+                "UPDATE pending_approvals SET batch = $2 WHERE request_id = $1 AND card IS NULL",
+                &[&request_id, &batch],
+            )
+            .await
+            .context("set_batch failed")?;
+            Ok(())
+        })
+    }
+
+    fn claim_card(
+        &self,
+        request_id: &str,
+        batch: &str,
+        proposed: &ApprovalCard,
+    ) -> Result<ApprovalCard> {
+        let request_id = parse_uuid(request_id)?;
+        let batch = batch.to_string();
+        let proposed_text = serde_json::to_string(proposed)?;
+        let now = Utc::now();
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let tx = conn.transaction().await?;
+            tx.execute(
+                "INSERT INTO approval_cards (batch, card, since, tried) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (batch) DO NOTHING",
+                &[&batch, &proposed_text, &proposed.since, &now],
+            )
+            .await?;
+            let held: String = tx
+                .query_one(
+                    "SELECT card FROM approval_cards WHERE batch = $1 FOR UPDATE",
+                    &[&batch],
+                )
+                .await?
+                .try_get("card")?;
+            let live = tx
+                .query_opt(
+                    "SELECT 1 FROM pending_approvals
+                     WHERE batch = $1 AND status = 'pending' AND card IS NOT NULL LIMIT 1",
+                    &[&batch],
+                )
+                .await?
+                .is_some();
+            let standing = match serde_json::from_str::<ApprovalCard>(&held) {
+                Ok(standing) if live => standing,
+                _ => {
+                    tx.execute(
+                        "UPDATE approval_cards SET card = $2, since = $3, posted = FALSE, tried = $4
+                         WHERE batch = $1",
+                        &[&batch, &proposed_text, &proposed.since, &now],
+                    )
+                    .await?;
+                    proposed.clone()
+                }
+            };
+            tx.execute(
+                "UPDATE pending_approvals SET batch = $2, card = $3 WHERE request_id = $1",
+                &[&request_id, &batch, &serde_json::to_string(&standing)?],
+            )
+            .await?;
+            tx.commit().await.context("claim_card failed")?;
+            Ok(standing)
+        })
+    }
+
+    fn card_posted(&self, batch: &str, since: DateTime<Utc>) -> Result<()> {
+        let batch = batch.to_string();
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            conn.execute(
+                "UPDATE approval_cards SET posted = TRUE WHERE batch = $1 AND since = $2",
+                &[&batch, &since],
+            )
+            .await
+            .context("card_posted failed")?;
+            Ok(())
+        })
+    }
+
+    fn unposted_cards(
+        &self,
+        stale: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(String, ApprovalCard)>> {
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let rows = conn
+                .query(
+                    "UPDATE approval_cards c SET tried = $2
+                     WHERE NOT c.posted AND c.tried < $1
+                       AND EXISTS (SELECT 1 FROM pending_approvals p
+                                   WHERE p.batch = c.batch AND p.status = 'pending'
+                                     AND p.card IS NOT NULL)
+                     RETURNING c.batch, c.card",
+                    &[&stale, &now],
+                )
+                .await
+                .context("unposted_cards failed")?;
+            Ok(rows
+                .iter()
+                .filter_map(|row| {
+                    let card: String = row.get("card");
+                    serde_json::from_str(&card)
+                        .ok()
+                        .map(|card| (row.get("batch"), card))
+                })
+                .collect())
+        })
+    }
+
+    fn batch(
+        &self,
+        batch: &str,
+        approver: &str,
+        since: DateTime<Utc>,
+        card: &str,
+    ) -> Result<Vec<PendingApproval>> {
+        let batch = batch.to_string();
+        let approver = approver.to_string();
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let sql = format!(
+                "SELECT {SELECT_COLS} FROM pending_approvals
+                 WHERE batch = $1
+                   AND request_id IN (SELECT request_id FROM pending_approval_targets
+                                      WHERE approver_id = $2)
+                 ORDER BY created_at"
+            );
+            let rows = conn.query(&sql, &[&batch, &approver]).await?;
+            let rows = rows
+                .iter()
+                .map(row_to_approval)
+                .collect::<Result<Vec<_>>>()?;
+            Ok(rows
+                .into_iter()
+                .filter(|row| row.on_card(since, card))
+                .collect())
         })
     }
 }
@@ -548,6 +718,62 @@ mod tests {
                     .map(|(row, _)| row.request_id)
                     .collect();
                 assert_eq!(pending, std::slice::from_ref(&reminded.request_id));
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_is_asked_on_one_card_at_a_time() {
+        with_test_pool(
+            PostgresPendingApprovalStore::build_pool,
+            |pool| async move {
+                let store = PostgresPendingApprovalStore::with_pool(pool).await.unwrap();
+                crate::approvals::store::batches_contract(store.as_ref());
+            },
+        )
+        .await;
+    }
+
+    /// Two replicas delivering the first requests of a batch at once open
+    /// one card: the other joins it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_replicas_claiming_a_batch_at_once_open_one_card() {
+        with_test_pool(
+            PostgresPendingApprovalStore::build_pool,
+            |pool| async move {
+                let one = PostgresPendingApprovalStore::with_pool(pool.clone())
+                    .await
+                    .unwrap();
+                let other = PostgresPendingApprovalStore::with_pool(pool).await.unwrap();
+                let expires = Utc::now() + chrono::Duration::hours(1);
+                for _ in 0..10 {
+                    let [a, b] = [(); 2].map(|_| crate::approvals::store::asked_on_its_own());
+                    for core in [&a, &b] {
+                        one.insert_core(core, None, None, expires).unwrap();
+                    }
+                    let batch = uuid::Uuid::new_v4().to_string();
+                    let claim = |store: Arc<PostgresPendingApprovalStore>, id: String| {
+                        let batch = batch.clone();
+                        tokio::spawn(async move {
+                            let card = crate::approvals::store::card_for(store.as_ref(), &id);
+                            store.claim_card(&id, &batch, &card).unwrap()
+                        })
+                    };
+                    let (x, y) = tokio::join!(
+                        claim(Arc::clone(&one), a.request_id.clone()),
+                        claim(Arc::clone(&other), b.request_id.clone())
+                    );
+                    assert_eq!(x.unwrap(), y.unwrap(), "one card stands for the batch");
+                }
+                let later = Utc::now() + chrono::Duration::hours(1);
+                let take = |store: Arc<PostgresPendingApprovalStore>| {
+                    tokio::spawn(async move { store.unposted_cards(later, later).unwrap() })
+                };
+                let (x, y) = tokio::join!(take(Arc::clone(&one)), take(Arc::clone(&other)));
+                let (x, y) = (x.unwrap(), y.unwrap());
+                assert_eq!(x.len() + y.len(), 10, "each unposted card is taken once");
+                assert!(x.iter().all(|card| !y.contains(card)));
             },
         )
         .await;

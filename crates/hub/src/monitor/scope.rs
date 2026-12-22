@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use workforce_agent::runner::{with_content_guard, with_tool_whitelist, ToolWhitelist};
+use workforce_agent::runner::{
+    with_content_guard, with_run_source, with_tool_whitelist, RunKind, RunSource, ToolWhitelist,
+};
 use workforce_agent::security::monitor::{
     AnomalySignal, ContentGuard, ContentScope, Knowledge, Place,
 };
@@ -97,6 +99,7 @@ pub(crate) fn turn_tools(delivery: &Delivery<'_>, named: &[String]) -> Vec<Strin
 pub(crate) struct MonitorTurn {
     guard: Arc<ContentGuard>,
     tools: Vec<String>,
+    source: RunSource,
 }
 
 impl MonitorTurn {
@@ -118,6 +121,7 @@ impl MonitorTurn {
                 ..ContentScope::default()
             })),
             tools: turn_tools(delivery, named),
+            source: RunSource::new(RunKind::Monitor, &monitor.id, &monitor.name),
         }
     }
 
@@ -134,21 +138,24 @@ impl MonitorTurn {
             Some(ToolWhitelist::for_own_session(&self.tools)),
             with_content_guard(
                 Some(Arc::clone(&self.guard)),
-                service.process_turn(
-                    session,
-                    "monitor",
-                    task,
-                    None,
-                    None,
-                    dest,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(session),
-                    None,
-                    owner,
-                    crate::serve::RunAuthor::Other,
+                with_run_source(
+                    Some(self.source.clone()),
+                    service.process_turn(
+                        session,
+                        "monitor",
+                        task,
+                        None,
+                        None,
+                        dest,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(session),
+                        None,
+                        owner,
+                        crate::serve::RunAuthor::Other,
+                    ),
                 ),
             ),
         )

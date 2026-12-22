@@ -4,11 +4,12 @@
 
 use eyre::{eyre, Result};
 use serde_json::{json, Map, Value};
+use workforce_agent::tools::view::{FieldKind, FieldSpec, Undo, ViewSpec};
 
 use super::spec::{
     by_id, by_id_of, changes, done, filter, get, handler, input_of, issue_ids, object,
     optional_str, page, page_props, page_vars, prop, props, require_str, with, Access, Call,
-    Entity, Field, Kind, Mode, Op, Ref, ToolSpec,
+    Entity, Field, Kind, Mode, Op, Ref, ToolSpec, VIEW,
 };
 
 macro_rules! document {
@@ -94,6 +95,35 @@ const UPDATE: Op = Op::new(
 
 const DELETE_REASON: &str =
     "Deleting a Linear document moves it and its pages to the trash, so a person approves it first.";
+
+const CREATE_VIEW: ViewSpec = ViewSpec {
+    one: "create a document",
+    many: "create {n} documents",
+    fields: &[
+        FieldSpec::new("Title", FieldKind::Text, &["/title"]),
+        FieldSpec::new("Content", FieldKind::Text, &["/content"]),
+    ],
+    ..VIEW
+};
+
+const UPDATE_VIEW: ViewSpec = ViewSpec {
+    one: "update a document",
+    many: "update {n} documents",
+    fields: &[
+        FieldSpec::new("Document", FieldKind::Mono, &["/id"]),
+        FieldSpec::new("Title", FieldKind::Text, &["/title"]),
+        FieldSpec::new("Content", FieldKind::Text, &["/content"]),
+    ],
+    ..VIEW
+};
+
+const DELETE_VIEW: ViewSpec = ViewSpec {
+    one: "delete a document",
+    many: "delete {n} documents",
+    fields: &[FieldSpec::new("Document", FieldKind::Mono, &["/id"])],
+    undo: Undo::Delete,
+    ..VIEW
+};
 
 pub(super) fn specs() -> Vec<ToolSpec> {
     let document = Ref::Url(Entity::Document);
@@ -198,7 +228,8 @@ pub(super) fn specs() -> Vec<ToolSpec> {
                 input.extend(place(&call, Mode::Create).await?.ok_or_else(|| eyre!("Say where it goes: one of {PLACES}"))?);
                 Ok(done("document", CREATE.mutate(&call.client, json!({ "input": input })).await?))
             }),
-        ),
+        )
+        .viewed(CREATE_VIEW),
         ToolSpec::new(
             "linear.document_update",
             "Change a document's title, text (markdown, replacing the whole text), icon or colour, or move it to another project, initiative, team, ticket or parent document.",
@@ -224,7 +255,8 @@ pub(super) fn specs() -> Vec<ToolSpec> {
                 let id = document.resolve(&call.client, &call.input).await?;
                 Ok(done("document", UPDATE.mutate(&call.client, json!({ "id": id, "input": input })).await?))
             }),
-        ),
+        )
+        .viewed(UPDATE_VIEW),
         by_id(
             "linear.document_delete",
             "Delete a document: Linear archives it and its pages to the trash, where linear.document_unarchive restores them.",
@@ -232,7 +264,8 @@ pub(super) fn specs() -> Vec<ToolSpec> {
             Op::new("documentDelete", &[("id", "String!")], concat!("entity { ", document!(), " }")),
             document,
             "document",
-        ),
+        )
+        .viewed(DELETE_VIEW),
         by_id(
             "linear.document_unarchive",
             "Restore a deleted (archived) document and its pages from the trash.",

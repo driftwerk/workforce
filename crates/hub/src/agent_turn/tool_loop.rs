@@ -15,8 +15,8 @@ use workforce_common::subscription::Served;
 
 use super::cli::{CliAttempt, CliTurn};
 use super::{
-    answered, names_a_login, rig_or_miss, route_provider, Oversight, TurnChain, TurnRoute,
-    TurnUnavailable, AGENT_TURN_TIMEOUT, MAX_LOGINS_PER_ROUTE,
+    answered, next_login, rig_or_miss, route_provider, Oversight, TurnChain, TurnRoute,
+    TurnUnavailable, AGENT_TURN_TIMEOUT,
 };
 use crate::advisor_loop::{run_advisor_tool_loop, AdvisorLoopOutcome, AdvisorLoopRequest};
 use crate::serve::AgentService;
@@ -146,14 +146,17 @@ impl TurnChain {
                     // Its login at its limit or turned away is skipped from
                     // then, so the route runs again on the payer's next login
                     // of the same plan, as a turn's own route does.
-                    let mut tries = 0;
+                    let mut tried = std::collections::HashSet::new();
+                    let mut spent = std::time::Duration::ZERO;
                     loop {
-                        tries += 1;
                         let started = Instant::now();
-                        let timeout = request.budget.map_or(AGENT_TURN_TIMEOUT, |budget| {
-                            (budget.research_deadline + budget.write_up_reserve)
-                                .saturating_duration_since(started)
-                        });
+                        let timeout = request.budget.map_or(
+                            AGENT_TURN_TIMEOUT.saturating_sub(spent),
+                            |budget| {
+                                (budget.research_deadline + budget.write_up_reserve)
+                                    .saturating_duration_since(started)
+                            },
+                        );
                         let principal = CURRENT_USER_ID
                             .try_with(String::clone)
                             .unwrap_or_else(|_| format!("agent:{}", service.agent_id.as_str()));
@@ -195,14 +198,11 @@ impl TurnChain {
                                 };
                             }
                             Ok(CliAttempt::Unserved(miss))
-                                if tries < MAX_LOGINS_PER_ROUTE
-                                    && names_a_login(&miss.reason)
-                                    && super::personal_if(*personal, async {
-                                        service.logins.probe(cli.login()).is_ok()
-                                    })
+                                if next_login(service, *cli, *personal, &miss, &mut tried)
                                     .await =>
                             {
                                 tracing::warn!(agent = %service.agent_id, route = %miss.route, reason = %miss.reason, "advisor route's login can't serve; trying the next login");
+                                spent += started.elapsed();
                             }
                             Ok(CliAttempt::Unserved(miss)) => {
                                 misses.push(miss);

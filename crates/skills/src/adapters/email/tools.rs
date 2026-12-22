@@ -1611,6 +1611,40 @@ use lettre::message::{Mailbox, MessageBuilder};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 
+use workforce_agent::tools::view::{ApprovalView, FieldKind, FieldSpec, Undo, ViewSpec};
+
+const SEND_VIEW: ViewSpec = ViewSpec {
+    one: "send an email",
+    many: "send {n} emails",
+    service: "",
+    connection: &["/account"],
+    fields: &[
+        FieldSpec::new("To", FieldKind::Mono, &["/to"]),
+        FieldSpec::new("Cc", FieldKind::Mono, &["/cc"]),
+        FieldSpec::new("Subject", FieldKind::Text, &["/subject"]),
+        FieldSpec::new("Message", FieldKind::Text, &["/body", "/html"]),
+    ],
+    undo: Undo::Irreversible,
+};
+
+const DRAFT_VIEW: ViewSpec = ViewSpec {
+    one: "save an email draft",
+    many: "save {n} email drafts",
+    undo: Undo::Undoable,
+    ..SEND_VIEW
+};
+
+const FORWARD_VIEW: ViewSpec = ViewSpec {
+    one: "forward an email",
+    many: "forward {n} emails",
+    fields: &[
+        FieldSpec::new("To", FieldKind::Mono, &["/to"]),
+        FieldSpec::new("Cc", FieldKind::Mono, &["/cc"]),
+        FieldSpec::new("Message", FieldKind::Text, &["/comment"]),
+    ],
+    ..SEND_VIEW
+};
+
 /// Parse a comma-separated list of email addresses and validate each one.
 fn parse_and_validate_addresses(input: &str) -> Result<Vec<Mailbox>, EmailError> {
     let mut mailboxes = Vec::new();
@@ -1830,6 +1864,10 @@ fn staged_parts(input: &serde_json::Value) -> std::result::Result<Vec<MailPart>,
 impl Tool for EmailSendTool {
     fn name(&self) -> &str {
         "email.send"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(SEND_VIEW.render(input))
     }
 
     fn surface_effect(
@@ -2246,6 +2284,10 @@ impl Tool for EmailDraftTool {
         "email.draft"
     }
 
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(DRAFT_VIEW.render(input))
+    }
+
     fn description(&self) -> &str {
         "Create a draft email and save it to the Drafts folder"
     }
@@ -2495,6 +2537,10 @@ impl EmailForwardTool {
 impl Tool for EmailForwardTool {
     fn name(&self) -> &str {
         "email.forward"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(FORWARD_VIEW.render(input))
     }
 
     fn surface_effect(
@@ -3861,5 +3907,24 @@ mod tests {
         ] {
             assert!(message_locator(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_email_send_is_shown_by_its_recipients_and_subject() {
+        use workforce_agent::tools::view::Undo;
+        let sent = super::SEND_VIEW.render(&json!({
+            "account": "work",
+            "to": ["sam@example.com"],
+            "subject": "Invoice 42",
+            "body": "Attached."
+        }));
+        assert_eq!(sent.action.sentence(1), "send an email");
+        assert_eq!(sent.connection.as_deref(), Some("work"));
+        assert_eq!(
+            sent.summary(),
+            "To: sam@example.com · Subject: Invoice 42 · Message: Attached."
+        );
+        assert_eq!(sent.undo, Undo::Irreversible);
+        assert_eq!(super::DRAFT_VIEW.render(&json!({})).undo, Undo::Undoable);
     }
 }

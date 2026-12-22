@@ -3,7 +3,9 @@
 use chrono::DateTime;
 use chrono::Utc;
 use eyre::Result;
-use workforce_agent::runner::PendingApprovalCore;
+use serde::{Deserialize, Serialize};
+use workforce_agent::runner::{PendingApprovalCore, RunSource};
+use workforce_common::channels::desk::DeskPlace;
 
 /// Terminal status of a routed approval. `pending` is the implicit
 /// starting state and never an outcome.
@@ -67,12 +69,48 @@ pub struct PendingApproval {
     /// the turn resumed on the decision runs under it. `None` when it read
     /// none, and for rows written before this was kept.
     pub content_scope: Option<serde_json::Value>,
+    /// The unattended work the asking turn was part of; `None` for a
+    /// person's own turn, and for rows written before this was kept.
+    pub source: Option<RunSource>,
+    /// The batch it was delivered in: the requests of one person, for one
+    /// agent, action and connection, in one place, asked on one card. `None`
+    /// until it is delivered, and for rows delivered before batches.
+    pub batch: Option<String>,
+    /// The Desk card its batch is asked on, when it has one.
+    pub card: Option<ApprovalCard>,
+    /// When it was resolved, if it has been.
+    pub resolved_at: Option<DateTime<Utc>>,
 }
 
 impl PendingApproval {
     pub fn is_pending(&self) -> bool {
         self.status == "pending"
     }
+
+    /// Whether the card whose message is `card`, standing since `since`,
+    /// lists it: delivered on it, or asked since it stood and not yet
+    /// delivered on another.
+    pub fn on_card(&self, since: DateTime<Utc>, card: &str) -> bool {
+        match &self.card {
+            Some(on) => on.message_id == card,
+            None => self.created_at >= since,
+        }
+    }
+}
+
+/// The Desk message a batch of requests is asked on: the conversation of
+/// `owner` with `agent` it is in (`channel`, at `place`), its message, the
+/// request that opened it and since when it stands, the time that request
+/// was asked. It lists the batch's requests from `since` on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalCard {
+    pub agent: String,
+    pub owner: String,
+    pub channel: String,
+    pub place: DeskPlace,
+    pub message_id: String,
+    pub opener: String,
+    pub since: DateTime<Utc>,
 }
 
 /// One DM we posted (or will post) to an eligible approver. The
@@ -197,4 +235,46 @@ pub trait PendingApprovalStore: Send + Sync {
     /// First-wins, across replicas: count pending `request_id`'s notices
     /// sent as `to`, from the `had` read. Whether this call counted them.
     fn claim_reminder(&self, request_id: &str, had: u32, to: u32) -> Result<bool>;
+
+    /// Record that `request_id` was delivered in `batch`, with no Desk card
+    /// (the Floor alone groups it), unless it is on a card already.
+    fn set_batch(&self, request_id: &str, batch: &str) -> Result<()>;
+
+    /// First-wins, across replicas: the card `batch` is asked on now, which
+    /// `request_id` is then delivered on. `proposed` stands when the batch
+    /// has no card, or only one no pending request is on any more (it was
+    /// answered and folded); otherwise the card that stands is kept. One
+    /// transaction, so two requests of a batch never open two cards.
+    fn claim_card(
+        &self,
+        request_id: &str,
+        batch: &str,
+        proposed: &ApprovalCard,
+    ) -> Result<ApprovalCard>;
+
+    /// Record that the message of `batch`'s card standing since `since` was
+    /// posted.
+    fn card_posted(&self, batch: &str, since: DateTime<Utc>) -> Result<()>;
+
+    /// First-wins, across replicas: the cards left unposted whose posting
+    /// was last tried before `stale`, each with its batch, that a pending
+    /// request is still on; each is marked tried at `now`, so only the
+    /// caller that took it posts it.
+    fn unposted_cards(
+        &self,
+        stale: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(String, ApprovalCard)>>;
+
+    /// What the card `card` (its message id) of `batch` lists for
+    /// `approver`: the batch's requests that name them among their
+    /// approvers and were asked at or after `since`, or were delivered on
+    /// it, pending or resolved, oldest first.
+    fn batch(
+        &self,
+        batch: &str,
+        approver: &str,
+        since: DateTime<Utc>,
+        card: &str,
+    ) -> Result<Vec<PendingApproval>>;
 }

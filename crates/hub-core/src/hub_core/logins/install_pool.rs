@@ -78,6 +78,11 @@ pub trait InstallPool: Send + Sync {
         None
     }
 
+    /// What the person calls account `id` ("Work"), when Desk knows.
+    fn name(&self, _id: &str) -> Option<String> {
+        None
+    }
+
     /// The key account `id`'s plan readings are kept under, as the Floor
     /// names its card: a call's reading on it is the account's.
     fn plan_key(&self, _id: &str) -> Option<String> {
@@ -130,6 +135,11 @@ tokio::task_local! {
 /// calls may run on the person's accounts ([`InstallPool`]).
 pub async fn hub_own_work<F: std::future::Future>(work: F) -> F::Output {
     HUB_OWN_WORK.scope((), work).await
+}
+
+/// [`hub_own_work`] for `work` that doesn't wait.
+pub fn hub_own_work_now<T>(work: impl FnOnce() -> T) -> T {
+    HUB_OWN_WORK.sync_scope((), work)
 }
 
 /// Whether the hub's own work for its person is under way here.
