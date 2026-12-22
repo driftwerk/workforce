@@ -16,6 +16,93 @@ use super::client::LinearClient;
 use crate::adapters::utils::{
     coerce_to_i64, coerce_to_u64, instance_choices, LiveInstances, LIVE_INSTANCE_DESCRIPTION,
 };
+use workforce_agent::tools::view::{ApprovalView, FieldKind, FieldSpec, Undo, ViewSpec};
+
+const ISSUE_CREATE_VIEW: ViewSpec = ViewSpec {
+    one: "create an issue",
+    many: "create {n} issues",
+    service: "Linear",
+    connection: &["/workspace"],
+    fields: &[
+        FieldSpec::new("Title", FieldKind::Text, &["/title"]),
+        FieldSpec::new("Priority", FieldKind::Tag, &["/priority"]),
+        FieldSpec::new("Description", FieldKind::Text, &["/description"]),
+    ],
+    undo: Undo::Undoable,
+};
+
+const ISSUE_UPDATE_VIEW: ViewSpec = ViewSpec {
+    one: "update an issue",
+    many: "update {n} issues",
+    fields: &[
+        FieldSpec::new("Issue", FieldKind::Mono, &["/identifier"]),
+        FieldSpec::new("Title", FieldKind::Text, &["/title"]),
+        FieldSpec::new("Priority", FieldKind::Tag, &["/priority"]),
+        FieldSpec::new("Description", FieldKind::Text, &["/description"]),
+    ],
+    ..ISSUE_CREATE_VIEW
+};
+
+const ISSUE_BULK_UPDATE_VIEW: ViewSpec = ViewSpec {
+    one: "update several issues at once",
+    many: "update several issues at once, {n} times",
+    fields: &[
+        FieldSpec::new("Issues", FieldKind::Mono, &["/identifiers"]),
+        FieldSpec::new("Priority", FieldKind::Tag, &["/priority"]),
+    ],
+    ..ISSUE_CREATE_VIEW
+};
+
+const ISSUE_LINK_VIEW: ViewSpec = ViewSpec {
+    one: "link two issues",
+    many: "link {n} pairs of issues",
+    fields: &[
+        FieldSpec::new("Issue", FieldKind::Mono, &["/identifier"]),
+        FieldSpec::new("Link", FieldKind::Tag, &["/type"]),
+        FieldSpec::new("To", FieldKind::Mono, &["/related_identifier"]),
+    ],
+    ..ISSUE_CREATE_VIEW
+};
+
+const COMMENT_ADD_VIEW: ViewSpec = ViewSpec {
+    one: "comment on an issue",
+    many: "comment on {n} issues",
+    fields: &[
+        FieldSpec::new("Issue", FieldKind::Mono, &["/identifier"]),
+        FieldSpec::new("Comment", FieldKind::Text, &["/body"]),
+    ],
+    undo: Undo::Irreversible,
+    ..ISSUE_CREATE_VIEW
+};
+
+const DOCUMENT_CREATE_VIEW: ViewSpec = ViewSpec {
+    one: "create a document",
+    many: "create {n} documents",
+    fields: &[
+        FieldSpec::new("Title", FieldKind::Text, &["/title"]),
+        FieldSpec::new("Content", FieldKind::Text, &["/content"]),
+    ],
+    ..ISSUE_CREATE_VIEW
+};
+
+const DOCUMENT_UPDATE_VIEW: ViewSpec = ViewSpec {
+    one: "update a document",
+    many: "update {n} documents",
+    fields: &[
+        FieldSpec::new("Document", FieldKind::Mono, &["/id"]),
+        FieldSpec::new("Title", FieldKind::Text, &["/title"]),
+        FieldSpec::new("Content", FieldKind::Text, &["/content"]),
+    ],
+    ..ISSUE_CREATE_VIEW
+};
+
+const DOCUMENT_DELETE_VIEW: ViewSpec = ViewSpec {
+    one: "delete a document",
+    many: "delete {n} documents",
+    fields: &[FieldSpec::new("Document", FieldKind::Mono, &["/id"])],
+    undo: Undo::Delete,
+    ..ISSUE_CREATE_VIEW
+};
 
 /// The largest page a `rich` listing reads: its labels, files, relations
 /// and sub-issues raise each issue's share of Linear's per-query
@@ -943,6 +1030,10 @@ impl Tool for LinearIssueCreateTool {
         "linear.issue_create"
     }
 
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(ISSUE_CREATE_VIEW.render(input))
+    }
+
     fn description(&self) -> &str {
         "Create a new issue."
     }
@@ -1146,6 +1237,10 @@ impl LinearIssueUpdateTool {
 impl Tool for LinearIssueUpdateTool {
     fn name(&self) -> &str {
         "linear.issue_update"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(ISSUE_UPDATE_VIEW.render(input))
     }
 
     fn description(&self) -> &str {
@@ -1566,6 +1661,10 @@ impl LinearCommentAddTool {
 impl Tool for LinearCommentAddTool {
     fn name(&self) -> &str {
         "linear.comment_add"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(COMMENT_ADD_VIEW.render(input))
     }
 
     fn description(&self) -> &str {
@@ -3004,6 +3103,10 @@ impl Tool for LinearIssueBulkUpdateTool {
         "linear.issue_bulk_update"
     }
 
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(ISSUE_BULK_UPDATE_VIEW.render(input))
+    }
+
     fn description(&self) -> &str {
         "Bulk update multiple issues at once (state, priority, assignee, labels)."
     }
@@ -3230,6 +3333,10 @@ impl LinearIssueLinkTool {
 impl Tool for LinearIssueLinkTool {
     fn name(&self) -> &str {
         "linear.issue_link"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(ISSUE_LINK_VIEW.render(input))
     }
 
     fn description(&self) -> &str {
@@ -3783,6 +3890,10 @@ impl Tool for LinearDocumentCreateTool {
         "linear.document_create"
     }
 
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(DOCUMENT_CREATE_VIEW.render(input))
+    }
+
     fn description(&self) -> &str {
         "Create a new Linear document."
     }
@@ -3948,6 +4059,10 @@ impl LinearDocumentUpdateTool {
 impl Tool for LinearDocumentUpdateTool {
     fn name(&self) -> &str {
         "linear.document_update"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(DOCUMENT_UPDATE_VIEW.render(input))
     }
 
     fn description(&self) -> &str {
@@ -4122,6 +4237,10 @@ impl LinearDocumentDeleteTool {
 impl Tool for LinearDocumentDeleteTool {
     fn name(&self) -> &str {
         "linear.document_delete"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(DOCUMENT_DELETE_VIEW.render(input))
     }
 
     fn description(&self) -> &str {
@@ -5274,5 +5393,29 @@ mod tests {
                 .is_err());
             });
         });
+    }
+
+    #[test]
+    fn an_issue_write_is_shown_by_its_title_and_identifier() {
+        let created = super::ISSUE_CREATE_VIEW.render(&serde_json::json!({
+            "title": "Fix the login page",
+            "team_id": "9c1e…",
+            "priority": 2,
+            "workspace": "acme"
+        }));
+        assert_eq!(created.action.sentence(3), "create 3 issues in Linear");
+        assert_eq!(created.connection.as_deref(), Some("acme"));
+        assert_eq!(created.summary(), "Title: Fix the login page · Priority: 2");
+        let comment = super::COMMENT_ADD_VIEW.render(&serde_json::json!({
+            "identifier": "ENG-12",
+            "body": "Shipped"
+        }));
+        assert_eq!(comment.summary(), "Issue: ENG-12 · Comment: Shipped");
+        assert_eq!(
+            super::DOCUMENT_DELETE_VIEW
+                .render(&serde_json::json!({ "id": "d1" }))
+                .undo,
+            workforce_agent::tools::view::Undo::Delete
+        );
     }
 }

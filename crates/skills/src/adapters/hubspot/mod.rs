@@ -12,6 +12,7 @@ pub mod config;
 pub mod notes;
 pub mod objects;
 pub mod tools;
+mod views;
 
 use std::sync::Arc;
 

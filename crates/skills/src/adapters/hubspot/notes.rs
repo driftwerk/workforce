@@ -16,6 +16,9 @@ use super::tools::{
 };
 use crate::adapters::utils::coerce_to_u64;
 
+use super::views;
+use workforce_agent::tools::view::ApprovalView;
+
 /// What a note is, unless the caller asks for more.
 pub const NOTE_PROPERTIES: &[&str] = &[
     "hs_note_body",
@@ -197,6 +200,10 @@ impl Tool for NoteUpdateTool {
     fn name(&self) -> &str {
         "hubspot.note_update"
     }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(views::NOTE_UPDATE.render(input))
+    }
     fn description(&self) -> &str {
         "MUTATING: edit a note. `body` replaces its text (plain or simple HTML); `properties` sets any other note property, such as hs_timestamp or hubspot_owner_id."
     }
@@ -247,6 +254,10 @@ hubspot_tool!(NoteDeleteTool);
 impl Tool for NoteDeleteTool {
     fn name(&self) -> &str {
         "hubspot.note_delete"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(views::NOTE_DELETE.render(input))
     }
     fn description(&self) -> &str {
         "MUTATING: archive (delete) a note. It leaves every record it was attached to; HubSpot keeps it in the recycle bin for 90 days."
