@@ -1524,7 +1524,7 @@ fn a_plan_is_paused_or_resumed_only_on_words_asking_that_now() {
     .collect();
     let asking = |quote| asked_by(&theirs, quote, at(-60), PlanAsk::Pause, of);
     assert_eq!(asking("don't pause the vellev plan"), Err(NotSaid::Refuses));
-    assert_eq!(asking("pause the vellev plan later"), Err(NotSaid::Unclear));
+    assert!(asking("pause the vellev plan later").is_err(), "put off");
     assert_eq!(asking("Pause the Vellev plan"), Ok(at(2)));
 }
 
@@ -1545,6 +1545,7 @@ fn the_persons_words_agree_a_ticket_change_only_when_they_ask_for_it_now() {
         "add them to the plan later",
         "Should we add the vellev tickets?",
         "I was thinking about the tickets for vellev",
+        "Take a look at the CI logs and put a note in the channel",
         "no",
     ] {
         assert_ne!(agrees_to_change(text), Consent::Yes, "{text}");

@@ -65,8 +65,10 @@ Who applies a scope change at once is unchanged. The person always does. An unbo
 1. **With a ticket change, and nothing waiting.**
    - The hub finds the words first, before anything is written.
    - `change_plan` writes the revision. If it is scope and waits, the hub approves exactly that revision (the number `change_plan` returned) on the words, through `Desk::approve_said`.
-   - If another hub wrote a newer revision in between, the approval is refused as stale. The change then waits on the card, and the boss is told so.
-2. **Alone (no other change), while a change waits.** The hub approves the waiting revision on the words. This covers the common case: the boss proposed, told the person, and the person said yes in the DM. A waiting change that touches the goal or the result is refused. Those are answered with `person_said`, as today.
+   - If another hub wrote a newer revision in between, the approval is refused as stale. The change then waits on the card, and the boss is told so in the tool's answer (`applied: false`, with why), not as an error.
+2. **Alone (no other change), while a change waits.** The hub approves the waiting revision on the words. This covers the common case: the boss proposed, told the person, and the person said yes in the DM. Two rules keep it to what they agreed:
+   - **Their words must be newer than the newest waiting revision** (`Revision::at`). Words from the morning never approve a proposal made in the afternoon.
+   - **The waiting change may touch tickets only.** The approved and newest snapshots must be equal once their tickets are made equal (`only_tickets_wait`, built on the same `only_waits` helper as `only_goal_waits`). Otherwise, for example when a budget raise or a goal change waits with it, the person approves it on the card. A goal change is answered with `person_said`.
 3. **Refused, with nothing written:**
    - with `goal`, `result`, `person_said`, `agreed`, `met`, `budget`, `parallel`, `board`, `new_board`, `group` or `start_now`;
    - on a draft (its changes apply at once, and `start_now` starts it);
@@ -81,8 +83,10 @@ Who applies a scope change at once is unchanged. The person always does. An unbo
 
 Each message is read by the new `goal::agrees_to_change`:
 - a short one with `plainly`;
-- a longer one says no when it has a refusing word other than the change's own verbs (add, drop, remove, include, replace, swap, skip, take, put);
-- it is unclear when it asks back or puts the change off.
+- a longer one counts only when it holds a yes word, or one of the change's own verbs (add, drop, remove, include, replace, swap, skip);
+- read then like an ask, it says no when it has a refusing word other than those verbs, and it is unclear when it asks back or puts the change off.
+
+"Take a look at the CI logs and put a note in the channel" agrees to nothing.
 
 So "Yes, add those tickets" agrees, while "Add them, but not the docs one", "don't add them" and "add them later" don't. `goal::change_agreed_by(messages, quote, since)` is `found(…, Said::Agreeing, &agrees_to_change)`. Words the person never wrote are never found.
 
@@ -216,7 +220,8 @@ The ending test's cases are kept and ported to `PlanOf` and `asks_to`. New cases
 - **`agrees_to_change`:**
   - "Yes, add those tickets" agrees;
   - "Add them, but not the docs one", "don't add them" and "add them later" don't;
-  - "yes" agrees through `plainly`.
+  - "yes" agrees through `plainly`;
+  - "Take a look at the CI logs and put a note in the channel" doesn't.
 
 ### Hub (`tests/goals.rs`, `tests/plan_finish.rs`)
 

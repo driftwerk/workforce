@@ -473,9 +473,9 @@ impl GoalEdit {
     pub fn asking(&self, now: &PlanDetail) -> Option<&'static str> {
         let p = &now.summary.plan;
         (self.answered.is_none() && p.approved_revision.is_some() && p.awaiting()).then(|| {
-            match super::plan::goal_waits(now) {
-                true => ASK_TO_APPLY,
-                false => ASK_TO_APPLY_TICKETS,
+            match super::plan::only_tickets_wait(now) {
+                true => ASK_TO_APPLY_TICKETS,
+                false => ASK_TO_APPLY,
             }
         })
     }
@@ -688,15 +688,24 @@ impl CrewHub {
     }
 
     /// When the person agreed in `quote` to a change of a plan's tickets
-    /// ([`goal::change_agreed_by`], [`Self::words_at`]).
+    /// ([`goal::change_agreed_by`], [`Self::words_at`]): after it was
+    /// `proposed`, when it waits on them already.
     pub(super) fn change_agreed_at(
         &self,
         service: &AgentService,
         quote: &str,
+        proposed: Option<DateTime<Utc>>,
     ) -> Result<DateTime<Utc>, String> {
-        self.words_at(service, quote, "the change", &|messages, since| {
+        let at = self.words_at(service, quote, "the change", &|messages, since| {
             goal::change_agreed_by(messages, quote, since)
-        })
+        })?;
+        match proposed {
+            Some(proposed) if at <= proposed => Err(format!(
+                "The person's “{}” came before the change waiting on them was proposed, so it doesn't agree to it: tell them in your DM what it changes, then quote their reply.",
+                crew::one_line(quote, 120)
+            )),
+            _ => Ok(at),
+        }
     }
 
     /// When the person agreed in `quote` to `what`, word for word in one of

@@ -1493,8 +1493,8 @@ pub fn asked_by(
 
 /// The words that ask for a change to a plan's tickets: said in the
 /// person's words agreeing one, they refuse nothing.
-const CHANGE_VERBS: [&str; 10] = [
-    "add", "drop", "remove", "include", "replace", "swap", "skip", "take", "put", "change",
+const CHANGE_VERBS: [&str; 7] = [
+    "add", "drop", "remove", "include", "replace", "swap", "skip",
 ];
 
 /// What the person's message `text` says agreeing a change to a plan's

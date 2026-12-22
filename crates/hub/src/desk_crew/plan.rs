@@ -349,22 +349,27 @@ fn approved_and_newest(p: &PlanDetail) -> Option<(&plan::Revision, &plan::Revisi
     Some((approved, p.revisions.last()?))
 }
 
-/// Whether what waits on the person in `p` changes its goal or result.
-pub(super) fn goal_waits(p: &PlanDetail) -> bool {
+/// Whether all that waits on the person in `p` is what `takes` takes from
+/// its newest revision: the newest is the approved one but for that.
+fn only_waits(p: &PlanDetail, takes: impl Fn(&mut plan::Snapshot, &plan::Snapshot)) -> bool {
     approved_and_newest(p).is_some_and(|(a, n)| {
-        a.snapshot.goal.trim() != n.snapshot.goal.trim() || a.snapshot.result != n.snapshot.result
+        let mut a = a.snapshot.clone();
+        takes(&mut a, &n.snapshot);
+        a == n.snapshot
     })
 }
 
-/// Whether all that waits on the person in `p` is its goal or result: the
-/// newest revision is the approved one but for them.
+/// Whether all that waits on the person in `p` is its goal or result.
 fn only_goal_waits(p: &PlanDetail) -> bool {
-    approved_and_newest(p).is_some_and(|(a, n)| {
-        let mut a = a.snapshot.clone();
-        a.goal.clone_from(&n.snapshot.goal);
-        a.result.clone_from(&n.snapshot.result);
-        a == n.snapshot
+    only_waits(p, |a, n| {
+        a.goal.clone_from(&n.goal);
+        a.result.clone_from(&n.result);
     })
+}
+
+/// Whether all that waits on the person in `p` is its tickets.
+pub(super) fn only_tickets_wait(p: &PlanDetail) -> bool {
+    only_waits(p, |a, n| a.tickets.clone_from(&n.tickets))
 }
 
 const RESULT_NEEDED: &str = "Say how done is measured (result): CI's minutes or green runs, a pull request merged or its checks green, and judged only when nothing can measure it.";
@@ -1724,10 +1729,15 @@ impl CrewHub {
         match (given("tickets") || given("tickets_edit"), p.awaiting()) {
             (true, true) => return Err("Another change of this plan waits on the person already, and their words apply one change at a time: pass agreed_change alone to apply the waiting one on their words, or they approve it on the plan's card; then send this change.".into()),
             (false, false) => return Err("Nothing of this plan waits on the person: pass agreed_change with the change of its tickets (tickets or tickets_edit).".into()),
-            (false, true) if goal_waits(detail) => return Err("The change waiting on the person changes the plan's goal or how it's measured: pass their answer as person_said with that goal or result.".into()),
+            (false, true) if !only_tickets_wait(detail) => return Err("The change waiting on the person changes more than the plan's tickets (its goal, how it's measured, its limit or budget): they approve it on the plan's card, and a goal change on their answer as person_said.".into()),
             _ => {}
         }
-        self.change_agreed_at(&b.service, &words)?;
+        let proposed = detail
+            .revisions
+            .last()
+            .filter(|_| p.awaiting())
+            .map(|r| r.at);
+        self.change_agreed_at(&b.service, &words, proposed)?;
         Ok(Some(words))
     }
 
@@ -1945,6 +1955,7 @@ impl CrewHub {
         }
         // The change first, by the keys the boss read: the move after it
         // renumbers them.
+        let mut unapplied = None;
         let changed = match !more && (to.is_some() || regroup.is_some()) {
             true => None,
             false => {
@@ -1957,13 +1968,17 @@ impl CrewHub {
                 let changed = match (&agreed_change, changed.applied) {
                     (Some(words), false) => {
                         let revision = changed.plan.summary.plan.revision;
-                        let plan = self.approve_change(b, id, revision, words).await.map_err(|e| {
-                            format!("The change is proposed, but the person's words didn't apply it ({e}): it waits for them on the plan's card.")
-                        })?;
-                        Changed {
-                            plan,
-                            applied: true,
-                            ..changed
+                        match self.approve_change(b, id, revision, words).await {
+                            Ok(plan) => Changed {
+                                plan,
+                                applied: true,
+                                ..changed
+                            },
+                            Err(e) => {
+                                unapplied =
+                                    Some(format!("The person's words didn't apply it: {e}"));
+                                changed
+                            }
                         }
                     }
                     _ => changed,
@@ -2041,11 +2056,11 @@ impl CrewHub {
             |c| c.change.map(|c| c.as_str()),
         );
         let applied = changed.as_ref().is_none_or(|c| c.applied);
-        let mut note = changed
-            .as_ref()
-            .map(change_note)
-            .unwrap_or_default()
-            .to_string();
+        let mut note = [changed.as_ref().map(change_note), unapplied.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
         let now = match (moved, regrouped, changed) {
             (Some((m, board)), ..) => {
                 note = format!(

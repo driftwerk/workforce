@@ -715,6 +715,21 @@ async fn adding_tickets_to_an_agreed_plan_waits_unless_the_persons_words_agree()
             "tickets_edit": [{ "key": lint, "title": "Lint" }] }))
         .await;
         assert!(r.error.unwrap().contains("waits on the person already"));
+        let r = update(json!({ "plan_id": id.to_string(), "why": "They agreed.",
+            "agreed_change": { "person_said": "Also add a ticket to fix the link checker" } }))
+        .await;
+        assert!(r.error.unwrap().contains("came before"), "words older than the change waiting");
+
+        let r = update(json!({ "plan_id": id.to_string(), "why": "A cap.", "budget": { "amount": 20 } }))
+            .await;
+        assert_eq!(r.output["applied"], false, "{r:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        person_says(&overseer, "Yes, drop the link checker ticket");
+        let r = update(json!({ "plan_id": id.to_string(), "why": "They agreed.",
+            "agreed_change": { "person_said": "Yes, drop the link checker ticket" } }))
+        .await;
+        assert!(r.error.unwrap().contains("more than the plan's tickets"), "a budget waits with it");
+        assert!(awaiting().await);
 
         let r = update(json!({ "plan_id": id.to_string(), "why": "Narrower.",
             "tickets_edit": [{ "key": key, "body": "Only the API docs." }] }))
