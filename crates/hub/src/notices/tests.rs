@@ -25,6 +25,7 @@ fn new(owner: &str, agent: &str, key: &str, importance: Importance) -> NewNotice
         importance,
         held: None,
         exempt: false,
+        item: None,
         at: Utc::now(),
     }
 }
@@ -413,6 +414,58 @@ async fn only_its_person_acts_on_a_notification_and_the_first_action_holds() {
         );
         assert_eq!(store.states("p1", &[sent.id]).await.unwrap(), [still]);
         assert!(store.states("p2", &[sent.id]).await.unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_needs_you_popup_is_kept_with_its_item_until_someone_acts_on_it() {
+    each_store(|store| async move {
+        let item = uuid::Uuid::new_v4();
+        let popped = taken(
+            store
+                .admit(
+                    &NewNotice {
+                        item: Some(item),
+                        exempt: true,
+                        ..new("p1", "desk", "needs:1", Importance::Important)
+                    },
+                    LIMITS,
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!((popped.kind, popped.item), (Kind::NeedsYou, Some(item)));
+        assert!(!popped.counted(), "never eats the boss's hourly limit");
+        let plain = taken(
+            store
+                .admit(&new("p1", "desk", "prs", Importance::Normal), LIMITS)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(plain.kind, Kind::Notification);
+        assert_eq!(store.open_items("p1").await.unwrap(), [(popped.id, item)]);
+        assert!(store.open_items("p2").await.unwrap().is_empty());
+        let listed = store
+            .list(
+                "p1",
+                &Filter {
+                    kind: Some(Kind::NeedsYou),
+                    limit: 10,
+                    ..Filter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            listed.iter().map(|n| n.item).collect::<Vec<_>>(),
+            [Some(item)]
+        );
+        store
+            .act("p1", popped.id, Action::Dismissed, Some("Desk"), Utc::now())
+            .await
+            .unwrap();
+        assert!(store.open_items("p1").await.unwrap().is_empty());
     })
     .await;
 }
