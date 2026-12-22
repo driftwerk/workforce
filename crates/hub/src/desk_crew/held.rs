@@ -344,6 +344,11 @@ mod tests {
             due_at: None,
             chased_at: None,
             delivered_at: None,
+            needs: None,
+            source: None,
+            option_notes: Default::default(),
+            snoozed_until: None,
+            anchor: None,
         }
     }
 

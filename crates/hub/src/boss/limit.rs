@@ -143,13 +143,14 @@ fn hold(r: &Reading) -> Option<Hold> {
     }
 }
 
-/// Whether `pause`, a limit's, is over by `r` at `now`: a spent plan once
-/// its reset passed and no route is spent; the person's limit once the
-/// governor lets the turn run; a budget once it is no longer spent. A
-/// runaway lifts only by the person's word.
-fn lifts(pause: &Pause, r: &Reading, now: DateTime<Utc>) -> bool {
+/// Whether `pause`, a limit's, is over by `r`: a spent plan once
+/// any route can serve again (a reset, another login with room, a sign-in
+/// or a switch of provider), whatever reset it waited on; the person's
+/// limit once the governor lets the turn run; a budget once it is no longer
+/// spent. A runaway lifts only by the person's word.
+fn lifts(pause: &Pause, r: &Reading) -> bool {
     match pause.why {
-        PauseWhy::Plan => pause.until.is_none_or(|u| u <= now) && r.spent_until.is_none(),
+        PauseWhy::Plan => r.spent_until.is_none(),
         PauseWhy::Limit => !matches!(r.admitted, Admission::Waits(_)),
         PauseWhy::Budget => !matches!(r.admitted, Admission::Deny(_) | Admission::Held(_)),
         _ => false,
@@ -227,7 +228,7 @@ fn paused_words(hold: &Hold, r: &Reading, watches: usize, now: DateTime<Utc>, tz
     };
     match (hold.why, &r.held) {
         (PauseWhy::Plan, held) => format!(
-            "I've hit {} limit. Paused until {}. {unsteered} I'll act on it when I'm back.",
+            "I've hit {} limit, and no other login of yours could take my turns. Paused until {}, or sooner: I'm back by myself as soon as any login or provider can serve me (another account with room, a new sign-in, or a switch of provider). {unsteered} I'll act on it when I'm back.",
             held.as_ref().map_or_else(
                 || "your plan's".to_string(),
                 |h| format!("your {} plan's", plan_words(h.standing.plan))
@@ -253,7 +254,7 @@ fn paused_words(hold: &Hold, r: &Reading, watches: usize, now: DateTime<Utc>, tz
 /// What the person is told as `pause` lifts, by where the boss stands now.
 fn back_words(pause: &Pause, r: Option<&Reading>, now: DateTime<Utc>, tz: Tz) -> String {
     let why = match pause.why {
-        PauseWhy::Plan => "your plan reset".to_string(),
+        PauseWhy::Plan => "a login can take my turns again".to_string(),
         PauseWhy::Budget => "the budget allows my turns again".to_string(),
         PauseWhy::Runaway => "going on, as you said".to_string(),
         _ => match r.map(|r| (r.work.allowed.past_limit_until, r.held.is_some())) {
@@ -266,6 +267,15 @@ fn back_words(pause: &Pause, r: Option<&Reading>, now: DateTime<Utc>, tz: Tz) ->
         },
     };
     format!("Back: {why}. I'm picking up what came in while I was paused.")
+}
+
+/// What the person writing to a boss paused on a spent plan is told: why,
+/// until when, and what brings it back sooner.
+fn spent_words(until: Option<DateTime<Utc>>, now: DateTime<Utc>, tz: Tz) -> String {
+    let until = until.map_or_else(String::new, |u| format!(" until {}", at_time(u, now, tz)));
+    format!(
+        "I'm paused: every login I can run on is at its limit{until}, so I can't take this yet. Switch me to another provider, or sign in another account with room, and I'll carry on by myself."
+    )
 }
 
 /// What still holds a conversation `pause`d, which "go on" doesn't lift.
@@ -618,23 +628,42 @@ impl Limits {
 
     /// The person wrote `words` to the boss of the conversation keyed
     /// `key`: "go on" while their limit or a runaway pauses it lets it go
-    /// on, as its card would. The conversation, when it did.
+    /// on, as its card would; while a spent plan pauses it, it is back at
+    /// once if any route can serve it now, else they are told why it stays
+    /// paused and what brings it back, with no turn run. The conversation,
+    /// when it goes on.
     pub async fn person_wrote(&self, key: &BossKey, words: &str) -> Result<Option<Uuid>> {
-        if !says_go_on(words) {
-            return Ok(None);
-        }
         let Some(c) = self.store.find(key).await? else {
             return Ok(None);
         };
-        let held = c
-            .pause
-            .as_ref()
-            .is_some_and(|p| matches!(p.why, PauseWhy::Limit | PauseWhy::Runaway));
-        if !held {
-            return Ok(None);
+        match c.pause.as_ref().map(|p| p.why) {
+            Some(PauseWhy::Plan) => self.recheck_spent(&c).await,
+            Some(PauseWhy::Limit | PauseWhy::Runaway) if says_go_on(words) => {
+                self.go_on(c.id).await?;
+                Ok(Some(c.id))
+            }
+            _ => Ok(None),
         }
-        self.go_on(c.id).await?;
-        Ok(Some(c.id))
+    }
+
+    /// `c`, paused on a spent plan, weighed again now: back when any route
+    /// can serve it, else its person is told why it stays paused.
+    async fn recheck_spent(&self, c: &Conversation) -> Result<Option<Uuid>> {
+        let spent = self.hub.reading(c).await.map(|r| r.spent_until);
+        if spent.is_some_and(|until| until.is_none()) {
+            return Ok(self.lift(c, &[PauseWhy::Plan]).await?.then_some(c.id));
+        }
+        let (now, tz) = (Utc::now(), self.hub.timezone());
+        let until = spent
+            .flatten()
+            .or_else(|| c.pause.as_ref().and_then(|p| p.until));
+        self.say(
+            c,
+            spent_words(until, now, tz),
+            format!("still-paused:{}", now.timestamp_micros()),
+        )
+        .await;
+        Ok(None)
     }
 
     /// Weighs every conversation not paused, so a crossing is told even
@@ -642,7 +671,6 @@ impl Limits {
     /// close, and lifts each limit's pause that is over; the conversations
     /// lifted, to be woken.
     pub async fn sweep(&self) -> Vec<Uuid> {
-        let now = Utc::now();
         let mut lifted = Vec::new();
         for c in self.hub.conversations().await {
             let Some(r) = self.hub.reading(&c).await else {
@@ -661,7 +689,7 @@ impl Limits {
                         weighed => weighed.map(|_| ()),
                     }
                 }
-                Some(p) if lifts(p, &r, now) => self.lift(&c, &[p.why]).await.map(|up| {
+                Some(p) if lifts(p, &r) => self.lift(&c, &[p.why]).await.map(|up| {
                     if up {
                         lifted.push(c.id);
                     }

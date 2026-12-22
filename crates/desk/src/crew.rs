@@ -861,6 +861,24 @@ pub enum ItemRefused {
     Cant(String),
 }
 
+/// What the person does with an item of their Needs you list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NeedsAct {
+    /// One of its choices, or their own words.
+    Answer(String),
+    Snooze(crate::needs_you::Snooze),
+    /// Wakes a snoozed item now.
+    Wake,
+    /// Not needed any more.
+    Dismiss,
+    /// "You decide, Desk".
+    Delegate,
+    /// Done: what only they could do.
+    Done,
+    /// Takes back how it was settled.
+    Undo,
+}
+
 /// Why a call to one of the person's machines came to nothing here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MachineRefused {
@@ -1062,6 +1080,19 @@ pub trait Crew: Send + Sync {
     /// whoever asked.
     async fn answer_item(&self, _id: uuid::Uuid, _answer: &str) -> Result<String, ItemRefused> {
         Err(ItemRefused::Cant("There is no boss here to answer.".into()))
+    }
+    /// The person's Needs you list, in the order it is shown.
+    async fn needs_listed(&self) -> Result<Vec<crate::needs_you::NeedsItem>, String> {
+        Ok(Vec::new())
+    }
+    /// The person does `act` with item `id` of their Needs you list: the
+    /// item as it is now.
+    async fn needs_act(
+        &self,
+        _id: uuid::Uuid,
+        _act: NeedsAct,
+    ) -> Result<crate::needs_you::NeedsItem, ItemRefused> {
+        Err(ItemRefused::Cant("There is no boss here.".into()))
     }
     /// Drops the boss's open item `id` unanswered, as you.
     async fn drop_item(&self, _id: uuid::Uuid) -> Result<String, ItemRefused> {

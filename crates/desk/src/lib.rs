@@ -100,6 +100,7 @@ pub mod monitor_held_store;
 mod move_api;
 pub mod move_store;
 pub mod moves;
+pub mod needs_you;
 pub mod never;
 pub mod open_item;
 pub mod open_item_store;

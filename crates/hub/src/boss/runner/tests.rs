@@ -822,7 +822,9 @@ pub(super) async fn a_spent_plan_pauses_its_turns_and_is_back_once_at_the_reset(
     let said = install.told.said();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(
-        said[0].starts_with("I've hit your plan's limit."),
+        said[0].starts_with(
+            "I've hit your plan's limit, and no other login of yours could take my turns."
+        ),
         "{}",
         said[0]
     );

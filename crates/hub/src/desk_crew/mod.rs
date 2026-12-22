@@ -72,6 +72,7 @@ mod machines;
 mod measure;
 mod mind;
 pub(crate) mod monitors;
+mod needs_you;
 mod notifications;
 mod observe;
 mod orchestrator;
@@ -2127,18 +2128,35 @@ impl Crew for CrewHub {
         let me = self.me();
         let answered = me.answer_item(id, answer).await;
         me.show_asks().await;
+        me.needs_moved().await;
         answered
+    }
+
+    async fn needs_listed(&self) -> Result<Vec<workforce_desk::needs_you::NeedsItem>, String> {
+        self.me().needs_listed().await
+    }
+
+    async fn needs_act(
+        &self,
+        id: uuid::Uuid,
+        act: workforce_desk::crew::NeedsAct,
+    ) -> Result<workforce_desk::needs_you::NeedsItem, workforce_desk::crew::ItemRefused> {
+        self.me().needs_act(id, act).await
     }
 
     async fn drop_item(&self, id: uuid::Uuid) -> Result<String, workforce_desk::crew::ItemRefused> {
         let me = self.me();
         let dropped = me.drop_item(id).await;
         me.show_asks().await;
+        me.needs_moved().await;
         dropped
     }
 
     async fn done_item(&self, id: uuid::Uuid) -> Result<String, workforce_desk::crew::ItemRefused> {
-        self.me().done_item(id).await
+        let me = self.me();
+        let done = me.done_item(id).await;
+        me.needs_moved().await;
+        done
     }
 
     async fn always_item(

@@ -30,6 +30,8 @@ pub(crate) struct Sending {
     pub key: Option<String>,
     /// The end of a promise: never held for the hourly limits.
     pub exempt: bool,
+    /// The item of the person's Needs you list it pops up.
+    pub item: Option<Uuid>,
 }
 
 /// Where a notification reached the person.
@@ -102,6 +104,7 @@ async fn admitted(
         importance: sending.importance,
         held: held_by(&prefs, sending.importance, at.with_timezone(&tz).time()),
         exempt: sending.exempt,
+        item: sending.item,
         at,
     };
     Ok((store.admit(&notice, prefs.limits()).await?, prefs))
@@ -146,6 +149,77 @@ pub(crate) async fn send(
     };
     super::changed(owner).await;
     Ok(sent)
+}
+
+/// A notification that pops up as a message of its sender's own (an
+/// item's card), not one of its own.
+pub(crate) struct Ride {
+    store: Arc<dyn NoticeStore>,
+    pub shown: DeskNotification,
+    slack: bool,
+}
+
+/// Takes `sending` from `service`'s agent to `owner` into the ledger at
+/// `at`, to ride the next message `service` saves for them: what to mark
+/// that message with, when it pops up now; none when the same was sent
+/// already or the person's settings hold it, kept in their History.
+pub(crate) async fn ride(
+    store: Arc<dyn NoticeStore>,
+    service: &AgentService,
+    owner: &str,
+    sending: Sending,
+    at: DateTime<Utc>,
+) -> Result<Option<Ride>> {
+    let (admitted, prefs) = admitted(
+        store.as_ref(),
+        owner,
+        service.agent_id.as_str(),
+        service.config.user_timezone(),
+        sending,
+        at,
+    )
+    .await?;
+    let Admitted::Taken(taken) = admitted else {
+        return Ok(None);
+    };
+    if taken.held.is_some() {
+        super::changed(owner).await;
+        return Ok(None);
+    }
+    Ok(Some(Ride {
+        store,
+        shown: shown(*taken),
+        slack: prefs.slack_copy,
+    }))
+}
+
+/// `ride` rode the message `placed` of `service`'s to `owner`, or none
+/// when that message couldn't be saved: where it is noted, with its Slack
+/// copy when they asked for one; else it is taken back from the ledger.
+pub(crate) async fn rode(
+    service: &AgentService,
+    owner: &str,
+    ride: Ride,
+    placed: Option<&crate::desk_surface::Delivered>,
+) {
+    let Ride {
+        store,
+        shown,
+        slack,
+    } = ride;
+    let kept = match placed {
+        Some(d) => store.placed(shown.id, &d.session_id, &d.message_id).await,
+        None => store.withdraw(owner, shown.id).await,
+    };
+    if let Err(e) = kept {
+        tracing::warn!(target: "notices", notice = %shown.id, error = %format!("{e:#}"), "noting where a notification rode");
+    }
+    if slack && placed.is_some() {
+        if let Err(e) = crate::scheduler::slack_dm(service, owner, slack_text(&shown)).await {
+            tracing::info!(target: "notices", error = %format!("{e:#}"), "no Slack copy of a notification");
+        }
+    }
+    super::changed(owner).await;
 }
 
 /// Tells `owner` `sending` from `agent_id`, an agent gone from the hub, at
@@ -201,6 +275,8 @@ fn shown(taken: Notice) -> DeskNotification {
         body: taken.body,
         open: taken.open,
         importance: taken.importance,
+        needs: taken.item,
+        needs_kind: None,
     }
 }
 

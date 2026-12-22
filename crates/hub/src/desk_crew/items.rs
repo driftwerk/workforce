@@ -38,8 +38,8 @@ use workforce_desk::crew::{self, Card, Extras, ItemRefused, MentionedApproval};
 use workforce_desk::line::{Asked, Delivery, LineKind, LineMessage};
 use workforce_desk::model::{DeskEvent, SessionState};
 use workforce_desk::open_item::{
-    self, ClosedBy, NewItem, OpenItem, OpenKind, OpenState, DONE_WHY, FIRST_RESTATE, LAPSE_AFTER,
-    RESTATED_AT_ONCE, SWEEP_AFTER,
+    self, ClosedBy, NewItem, OpenItem, OpenKind, OpenState, DONE_WHY, DROPPED_WHY, FIRST_RESTATE,
+    LAPSE_AFTER, RESTATED_AT_ONCE, SWEEP_AFTER,
 };
 
 use super::actions::{Action, Handout, Target, STATUS_QUESTION};
@@ -162,6 +162,7 @@ pub fn schema(name: &str) -> Value {
             "cant_decide": { "type": "string", "description": "At Act fully: why the person's own instructions (their orders, preferences, the session's instructions) don't cover this and you can't decide it yourself. Touching production or staging is no reason by itself. Without it, at Act fully you decide and act instead of asking" },
             "session_id": { "type": "string", "description": "The session it is about, if one (from crew.overview)" },
             "options": { "type": "array", "items": { "type": "string" }, "description": "The answers to offer, as buttons. A question with a proposal is answered Yes or No: those are its buttons" },
+            "option_notes": { "type": "object", "additionalProperties": { "type": "string" }, "description": "For each of options, word for word: what happens if the person picks it, in one plain sentence" },
             "recommendation": { "type": "string" },
             "holding_up": { "type": "string", "description": "What waits on the answer, e.g. \"Billing migration is paused on this\"" },
             "generalizes": { "type": "string", "description": "The kind of case an answer would settle from then on" },
@@ -264,7 +265,7 @@ fn line_closed(
             format!("{session} went ahead without your answer."),
         )),
         Asked::Withdrawn => Some((ClosedBy::Session, "The session withdrew it.".into())),
-        Asked::Dismissed => Some((ClosedBy::Person, "You set it aside unanswered.".into())),
+        Asked::Dismissed => Some((ClosedBy::Person, open_item::SET_ASIDE_WHY.into())),
     }
 }
 
@@ -576,6 +577,21 @@ impl CrewHub {
                 .to_vec(),
             false => list("options"),
         };
+        new.option_notes = input["option_notes"]
+            .as_object()
+            .map(|notes| {
+                notes
+                    .iter()
+                    .filter(|(o, _)| new.options.contains(o))
+                    .filter_map(|(o, then)| {
+                        then.as_str()
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .map(|t| (o.clone(), t.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let recommended = match some("recommended").filter(|_| !proposes) {
             None => None,
             Some(r) => {
@@ -1631,7 +1647,7 @@ impl CrewHub {
     /// with it (`how`, once for each different thing they do). Closed first,
     /// so of two at once only one is told; when it doesn't reach the boss,
     /// `closed` opens again and the person is told why.
-    async fn closed_noticed(
+    pub(super) async fn closed_noticed(
         &self,
         closed: &OpenItem,
         how: &str,
@@ -1876,7 +1892,7 @@ impl CrewHub {
             }
         }
         let closed = store
-            .item_close(id, ClosedBy::Person, "You dropped it.")
+            .item_close(id, ClosedBy::Person, DROPPED_WHY)
             .await
             .map_err(|e| ItemRefused::Cant(Self::item_err(e)))?;
         if !self.runs_classic(&item.boss) && item.line_message.is_none() {
@@ -2491,6 +2507,7 @@ impl CrewHub {
         self.post_held_questions().await;
         self.look_for_silent_waits().await;
         self.look_at_plans().await;
+        self.settle_alerts().await;
     }
 }
 
@@ -2522,8 +2539,12 @@ pub(super) fn items_loop(
                     Ok(DeskEvent::Line { message, .. }) if message.kind == LineKind::Ask => {
                         let closed = crew.question_closed(&message, &message.from.name).await;
                         if let Some((by, why)) = closed {
-                            if let Err(e) = crew.desk.store().item_close_of_line(message.id, by, &why).await {
-                                tracing::warn!(error = %e, "closing a question's open item failed");
+                            match crew.desk.store().item_close_of_line(message.id, by, &why).await {
+                                Ok(Some(_)) => {
+                                    crew.settle_alerts().await;
+                                }
+                                Ok(None) => {}
+                                Err(e) => tracing::warn!(error = %e, "closing a question's open item failed"),
                             }
                         }
                     }
@@ -2717,6 +2738,11 @@ mod tests {
                     due_at: None,
                     chased_at: None,
                     delivered_at: None,
+                    needs: None,
+                    source: None,
+                    option_notes: Default::default(),
+                    snoozed_until: None,
+                    anchor: None,
                 }
             })
             .collect();
@@ -2769,6 +2795,11 @@ mod tests {
             due_at: None,
             chased_at: None,
             delivered_at: None,
+            needs: None,
+            source: None,
+            option_notes: Default::default(),
+            snoozed_until: None,
+            anchor: None,
         }
     }
 

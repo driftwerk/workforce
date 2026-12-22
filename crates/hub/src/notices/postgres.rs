@@ -35,7 +35,7 @@ impl MigrationRun for Migrations {
 const SEARCH_PATH: &str = "SET search_path TO notices, public";
 
 const COLUMNS: &str = "id, owner, agent_id, kind, title, body, open, importance, held, state, \
-     acted_at, acted_on, session_id, message_id, created_at, removed_at";
+     acted_at, acted_on, session_id, message_id, created_at, removed_at, item";
 
 pub struct PostgresNotices {
     pool: PostgresPool,
@@ -70,6 +70,7 @@ fn notice(row: &tokio_postgres::Row) -> Result<Notice> {
         message_id: row.get("message_id"),
         created_at: row.get("created_at"),
         removed_at: row.get("removed_at"),
+        item: row.get("item"),
     })
 }
 
@@ -214,20 +215,23 @@ impl NoticeStore for PostgresNotices {
         let row = tx
             .query_one(
                 &format!(
-                    "INSERT INTO notices (id, owner, agent_id, title, body, open, importance, held, \
-                       state, created_at) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'unseen', $9) RETURNING {COLUMNS}"
+                    "INSERT INTO notices (id, owner, agent_id, kind, title, body, open, importance, \
+                       held, state, created_at, item) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'unseen', $10, $11) \
+                     RETURNING {COLUMNS}"
                 ),
                 &[
                     &kept.id,
                     &kept.owner,
                     &kept.agent_id,
+                    &kept.kind.as_str(),
                     &kept.title,
                     &kept.body,
                     &open,
                     &kept.importance.as_str(),
                     &held.map(Held::as_str),
                     &kept.created_at,
+                    &kept.item,
                 ],
             )
             .await?;
@@ -258,8 +262,10 @@ impl NoticeStore for PostgresNotices {
             .await?
             .execute(
                 "INSERT INTO notices (id, owner, agent_id, kind, title, body, open, importance, \
-                   held, state, acted_at, acted_on, session_id, message_id, created_at, removed_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
+                   held, state, acted_at, acted_on, session_id, message_id, created_at, removed_at, \
+                   item) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
+                   $17) \
                  ON CONFLICT (id) DO NOTHING",
                 &[
                     &notice.id,
@@ -278,6 +284,7 @@ impl NoticeStore for PostgresNotices {
                     &notice.message_id,
                     &notice.created_at,
                     &notice.removed_at,
+                    &notice.item,
                 ],
             )
             .await?;
@@ -311,6 +318,22 @@ impl NoticeStore for PostgresNotices {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn open_items(&self, owner: &str) -> Result<Vec<(Uuid, Uuid)>> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .query(
+                "SELECT id, item FROM notices WHERE owner = $1 AND item IS NOT NULL \
+                 AND state IN ('unseen', 'seen')",
+                &[&owner],
+            )
+            .await?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect())
     }
 
     async fn states(&self, owner: &str, ids: &[Uuid]) -> Result<Vec<Notice>> {

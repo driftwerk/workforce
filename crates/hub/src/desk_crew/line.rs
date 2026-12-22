@@ -346,6 +346,10 @@ impl CrewHub {
         item.line_message = Some(q.id);
         item.options = e.options.clone();
         item.recommendation = e.draft.clone();
+        item.source = Some(q.from.name.clone());
+        item.holding_up = q
+            .from_session()
+            .map(|_| format!("{} waits on your answer.", q.from.name));
         // Given to the person is what the boss couldn't decide.
         item.cant_decide = Some(match e.why.trim() {
             "" => "It gave the person the session's question.".to_string(),
