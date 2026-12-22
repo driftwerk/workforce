@@ -1322,3 +1322,216 @@ async fn inputs_may_share_an_input_but_never_loop_once_published() {
         .unwrap_err();
     assert!(String::from(looped).contains("loop back"));
 }
+
+#[test]
+fn every_widget_golden_validates_exactly_as_desk_does() {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/widgets");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .collect();
+    files.sort();
+    assert!(files.len() >= 30, "the widget corpus is missing");
+    for file in files {
+        let body: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let ours = match widget::validate(&body["input"]) {
+            Ok(spec) => json!({ "ok": true, "spec": spec }),
+            Err(error) => json!({ "ok": false, "error": error }),
+        };
+        assert_eq!(ours, body["result"], "{}", file.display());
+        if let Ok(spec) = widget::validate(&body["input"]) {
+            let kept = serde_json::to_value(&spec).unwrap();
+            assert_eq!(widget::validate(&kept).unwrap(), spec, "{}", file.display());
+        }
+    }
+}
+
+#[test]
+fn a_view_names_the_columns_it_reads() {
+    let spec = widget::validate(&json!({ "parts": [
+        { "feed": ANN, "view": { "kind": "chart", "chart": "bar", "x": "month", "y": ["in", "out"] } },
+        { "feed": ANN, "view": { "kind": "stat", "value": "n", "tone": "mood" } },
+        { "feed": BOB, "view": { "kind": "custom", "html": "<p>hi</p>" } }
+    ] }))
+    .unwrap();
+    let columns: Vec<Vec<&str>> = spec.parts.iter().map(|p| p.view.columns()).collect();
+    assert_eq!(
+        columns,
+        vec![vec!["month", "in", "out"], vec!["n", "mood"], vec![]]
+    );
+    assert_eq!(
+        spec.feeds(),
+        vec![Uuid::parse_str(ANN).unwrap(), Uuid::parse_str(BOB).unwrap()]
+    );
+}
+
+fn a_widget(feed: Uuid, x: &str) -> Value {
+    json!({
+        "name": "Daily chart",
+        "title": "Count per day",
+        "parts": [{ "feed": feed, "view": { "kind": "chart", "chart": "line", "x": x, "y": ["n"] } }]
+    })
+}
+
+#[tokio::test]
+async fn an_agent_saves_a_widget_over_the_person_s_own_feeds() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let made = fx.call(ANN, "library.define_feed", daily()).await;
+    let feed = Uuid::parse_str(made.output["item"]["id"].as_str().unwrap()).unwrap();
+    let theirs = saved(store, &draft(BOB, "Theirs", counted()), 0).await;
+
+    let saved = fx
+        .call(ANN, "library.save_widget", a_widget(feed, "day"))
+        .await;
+    assert!(saved.success, "{:?}", saved.error);
+    assert!(saved.output["said"]
+        .as_str()
+        .unwrap()
+        .contains("a draft until you publish it"));
+    let id = saved.output["item"]["id"].as_str().unwrap().to_string();
+    let kept = fx.call(ANN, "library.get", json!({ "id": id })).await;
+    assert_eq!(kept.output["spec"]["parts"][0]["view"]["stacked"], false);
+    assert_eq!(kept.output["entry"]["wired"][0]["name"], "Daily count");
+    assert_eq!(kept.output["entry"]["wired"][0]["tool"], "fake.read");
+
+    let missing = fx
+        .call(ANN, "library.save_widget", a_widget(feed, "month"))
+        .await;
+    let said = missing.error.unwrap();
+    assert!(said.contains("needs the column 'month'"), "{said}");
+    assert!(said.contains("It gives day, n."), "{said}");
+
+    let not_theirs = fx
+        .call(ANN, "library.save_widget", json!({ "name": "Theirs", "parts": [{ "feed": theirs.id, "view": { "kind": "text", "text": "n" } }] }))
+        .await;
+    assert!(not_theirs.error.unwrap().contains("isn't one of yours"));
+
+    let invalid = fx
+        .call(
+            ANN,
+            "library.save_widget",
+            json!({ "name": "Bad", "parts": [] }),
+        )
+        .await;
+    assert!(invalid.error.unwrap().contains("a widget needs \"parts\""));
+
+    let mut sharing = a_widget(feed, "day");
+    sharing["name"] = json!("Shared chart");
+    sharing["shared"] = json!(true);
+    let shared = fx.call(ANN, "library.save_widget", sharing).await;
+    assert!(shared.error.unwrap().contains("isn't shared"));
+
+    let again = fx
+        .call(ANN, "library.save_widget", json!({ "id": id, "name": "Daily chart", "description": "Counts", "parts": a_widget(feed, "day")["parts"] }))
+        .await;
+    assert_eq!(again.output["item"]["version"], 2);
+    let feed_as_widget = fx
+        .call(
+            ANN,
+            "library.save_widget",
+            json!({ "id": feed, "name": "Nope", "parts": a_widget(feed, "day")["parts"] }),
+        )
+        .await;
+    assert!(feed_as_widget
+        .error
+        .unwrap()
+        .contains("no such widget of yours"));
+}
+
+#[tokio::test]
+async fn a_widget_over_a_feed_with_no_data_yet_is_kept_and_says_so() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let raw = saved(store, &draft(ANN, "Raw", spec("bank.balances")), 0).await;
+    let saved = fx
+        .call(
+            ANN,
+            "library.save_widget",
+            json!({ "name": "Balance", "parts": [
+            { "feed": raw.id, "view": { "kind": "stat", "value": "gbp" } },
+            { "feed": raw.id, "view": { "kind": "custom", "html": "<b>hi</b>" } }
+        ] }),
+        )
+        .await;
+    let said = saved.output["said"].as_str().unwrap().to_string();
+    assert!(
+        said.contains("\"Raw\" hasn't fetched any data yet"),
+        "{said}"
+    );
+    assert_eq!(said.matches("hasn't fetched").count(), 1);
+    assert!(said.contains("custom code"), "{said}");
+
+    store.settle(raw.id, 1, &fetched(3, &[], 1)).await.unwrap();
+    let checked = fx
+        .call(ANN, "library.save_widget", json!({ "name": "Other", "parts": [{ "feed": raw.id, "view": { "kind": "stat", "value": "gbp" } }] }))
+        .await;
+    assert!(checked.error.unwrap().contains("needs the column 'gbp'"));
+}
+
+#[tokio::test]
+async fn the_list_says_what_each_item_is_wired_to_and_what_uses_it() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let base = saved(store, &draft(ANN, "Base", counted()), 0).await;
+    let shaped = saved(
+        store,
+        &draft(
+            ANN,
+            "Shaped",
+            json!({ "source": { "tool": "fake.read", "inputs": { "base": base.id } } }),
+        ),
+        1,
+    )
+    .await;
+    let made = fx
+        .call(ANN, "library.save_widget", json!({ "name": "Chart", "parts": [{ "feed": base.id, "view": { "kind": "bars", "label": "day", "value": "n" } }] }))
+        .await;
+    assert!(made.success, "{:?}", made.error);
+    let items = ops::list(store, ANN, &Filter::default()).await.unwrap();
+    let item = |name: &str| {
+        items
+            .iter()
+            .find(|i| i.entry.name == name)
+            .unwrap()
+            .json(true)
+    };
+
+    let chart = item("Chart");
+    assert_eq!(
+        chart["wired"],
+        json!([{ "kind": "feed", "id": base.id, "name": "Base", "tool": "fake.read", "refresh": { "mode": "every", "every_secs": 3600 } }])
+    );
+    assert_eq!(chart["used_by"], json!([]));
+    assert_eq!(chart["spec"]["parts"][0]["view"]["kind"], "bars");
+
+    let base_item = item("Base");
+    let users: Vec<&str> = base_item["used_by"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(users.len(), 2);
+    assert!(users.contains(&"Chart") && users.contains(&"Shaped"));
+    assert_eq!(
+        base_item["wired"][0],
+        json!({ "kind": "tool", "tool": "fake.read", "refresh": { "mode": "every", "every_secs": 3600 } })
+    );
+
+    let shaped_item = item("Shaped");
+    assert_eq!(shaped_item["wired"][1]["input"], "base");
+    assert_eq!(shaped_item["wired"][1]["name"], "Base");
+
+    store.delete(ANN, base.id, at(2)).await.unwrap();
+    let after = ops::list(store, ANN, &Filter::default()).await.unwrap();
+    let chart = after
+        .iter()
+        .find(|i| i.entry.name == "Chart")
+        .unwrap()
+        .json(false);
+    assert_eq!(chart["wired"][0]["name"], Value::Null);
+    assert!(chart.get("spec").is_none());
+    assert!(after.iter().any(|i| i.entry.id == shaped.id));
+}

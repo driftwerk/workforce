@@ -718,3 +718,40 @@ select.wf-form-select { appearance: none; cursor: pointer; }
 .wf-learn-progress-label { font-size: 12.5px; color: var(--rich-muted); }
 .wf-learn-progress-lists { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
 .wf-learn-progress-list ul { margin: 4px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; font-size: 14px; line-height: 1.45; }
+
+/* Library widgets: a stack of parts, each one feed's frame drawn by its view.
+   Tones are the status tokens, so a widget follows whatever theme holds it. */
+.wf-widget { display: flex; flex-direction: column; gap: 14px; min-width: 0; color: var(--rich-text); font-family: var(--rich-font); }
+.wf-widget-part { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.wf-widget-part > .wf-rt, .wf-widget-part > .wf-chart, .wf-widget-part > .wf-dg { margin: 0; }
+.wf-widget-part-title { font-size: 12px; color: var(--rich-muted); }
+.wf-widget-note { margin: 0; font-size: 12.5px; color: var(--rich-muted); line-height: 1.45; }
+.wf-widget-loading { font-size: 12.5px; color: var(--rich-muted); padding: 10px 0; }
+.wf-widget-text { font-size: 13px; line-height: 1.5; }
+.wf-widget-text > :first-child { margin-top: 0; }
+.wf-widget-text > :last-child { margin-bottom: 0; }
+
+.wf-widget .tone-default { --wf-tone: var(--rich-muted); }
+.wf-widget .tone-accent { --wf-tone: var(--rich-accent); }
+.wf-widget .tone-good { --wf-tone: var(--rich-good); }
+.wf-widget .tone-warn { --wf-tone: var(--rich-warn); }
+.wf-widget .tone-bad { --wf-tone: var(--rich-bad); }
+
+.wf-stat { display: flex; flex-direction: column; gap: 4px; }
+.wf-stat-value { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.15; overflow-wrap: anywhere; }
+.wf-stat-delta { font-size: 12.5px; color: var(--wf-tone); }
+.wf-stat.tone-default .wf-stat-delta { color: var(--rich-muted); }
+
+.wf-bars { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.wf-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto 90px; gap: 10px; align-items: center; font-size: 13px; }
+.wf-bar-label { color: var(--rich-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wf-bar-value { font-variant-numeric: tabular-nums; }
+.wf-bar-track { height: 6px; border-radius: 3px; background: var(--rich-border); overflow: hidden; }
+.wf-bar-fill { display: block; height: 100%; border-radius: 3px; background: var(--rich-accent); }
+
+.wf-chips { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.wf-chip {
+  border-radius: 999px; padding: 4px 10px; font-size: 12.5px;
+  color: var(--rich-text); background: color-mix(in srgb, var(--wf-tone) 18%, transparent);
+  border: 1px solid color-mix(in srgb, var(--wf-tone) 40%, transparent);
+}

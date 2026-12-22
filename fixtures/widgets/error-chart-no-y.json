@@ -1,0 +1,19 @@
+{
+  "input": {
+    "parts": [
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "chart",
+          "chart": "bar",
+          "x": "a",
+          "y": []
+        }
+      }
+    ]
+  },
+  "result": {
+    "ok": false,
+    "error": "part 1: a chart view needs \"y\", the keys of the columns it plots"
+  }
+}

@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{feed, Entry, Filter, Kind, LibraryStore, Snapshot, Status};
+use super::{feed, widget, Entry, Filter, Kind, LibraryStore, Snapshot, Status};
 
 /// How long a read keeps a feed watched: Desk reads again well before.
 pub const WATCH_FOR: TimeDelta = TimeDelta::minutes(2);
@@ -16,6 +16,8 @@ pub const READ_MAX: usize = 100;
 pub const LIST_MAX: usize = 200;
 pub const MAX_NAME: usize = 80;
 pub const MAX_DESCRIPTION: usize = 500;
+/// The most of a reader's items looked through for what uses another.
+const USED_BY_SCAN: usize = 1000;
 const MISSING: &str = "There's no such item in the Library that you can see.";
 const NOT_YOURS: &str = "There's no such item of yours in the Library.";
 
@@ -70,19 +72,159 @@ pub fn named(name: &str, description: &str) -> Result<(), String> {
     }
 }
 
+/// The feeds an item reads: a feed's inputs, a widget's or an app's parts'.
+pub fn reads(kind: Kind, spec: &Value) -> Vec<Uuid> {
+    match kind {
+        Kind::Feed => feed::inputs_of(spec),
+        Kind::Widget | Kind::App => widget::validate(spec)
+            .map(|w| w.feeds())
+            .unwrap_or_default(),
+    }
+}
+
+/// An item as a reader finds it: what it is, its live spec, what it's wired
+/// to, and the reader's items that use it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub entry: Entry,
+    pub spec: Value,
+    pub wired: Vec<Value>,
+    pub used_by: Vec<Value>,
+}
+
+impl Listed {
+    pub fn json(&self, with_spec: bool) -> Value {
+        let mut item = summary(&self.entry);
+        item["wired"] = json!(self.wired);
+        item["used_by"] = json!(self.used_by);
+        if with_spec {
+            item["spec"] = self.spec.clone();
+        }
+        item
+    }
+}
+
+fn feed_wire(id: Uuid, feeds: &[(Entry, Value)]) -> Value {
+    let found = feeds.iter().find(|(e, _)| e.id == id);
+    let parsed = found.and_then(|(_, spec)| feed::parse(spec).ok());
+    json!({
+        "kind": "feed",
+        "id": id,
+        "name": found.map(|(e, _)| &e.name),
+        "tool": parsed.as_ref().map(|p| &p.source.tool),
+        "refresh": parsed.map(|p| p.refresh),
+    })
+}
+
+/// What `entry` reads with: a feed's tool and its inputs, a widget's feeds.
+fn wired(entry: &Entry, spec: &Value, feeds: &[(Entry, Value)]) -> Vec<Value> {
+    match entry.kind {
+        Kind::Feed => feed::parse(spec)
+            .map(|parsed| {
+                std::iter::once(json!({
+                    "kind": "tool",
+                    "tool": parsed.source.tool,
+                    "refresh": parsed.refresh,
+                }))
+                .chain(parsed.source.inputs.iter().map(|(name, id)| {
+                    let mut wire = feed_wire(*id, feeds);
+                    wire["input"] = json!(name);
+                    wire
+                }))
+                .collect()
+            })
+            .unwrap_or_default(),
+        Kind::Widget | Kind::App => reads(entry.kind, spec)
+            .into_iter()
+            .map(|id| feed_wire(id, feeds))
+            .collect(),
+    }
+}
+
+/// `items`, each with what it's wired to and what of `reader`'s uses it.
+async fn wiring(
+    store: &dyn LibraryStore,
+    reader: &str,
+    items: Vec<(Entry, Value)>,
+) -> Result<Vec<Listed>, Refusal> {
+    let mut read: Vec<Uuid> = items
+        .iter()
+        .flat_map(|(entry, spec)| reads(entry.kind, spec))
+        .collect();
+    read.sort();
+    read.dedup();
+    let feeds: Vec<(Entry, Value)> = store
+        .live(&read)
+        .await
+        .map_err(|e| unreadable(&e))?
+        .into_iter()
+        .filter(|(e, _)| e.kind == Kind::Feed && e.readable_by(reader))
+        .collect();
+    let users: Vec<(Entry, Vec<Uuid>)> = match items.iter().any(|(e, _)| e.kind == Kind::Feed) {
+        true => {
+            let theirs: Vec<Uuid> = store
+                .list(reader, &Filter::default(), USED_BY_SCAN)
+                .await
+                .map_err(|e| unreadable(&e))?
+                .iter()
+                .map(|e| e.id)
+                .collect();
+            store
+                .live(&theirs)
+                .await
+                .map_err(|e| unreadable(&e))?
+                .into_iter()
+                .map(|(entry, spec)| {
+                    let read = reads(entry.kind, &spec);
+                    (entry, read)
+                })
+                .collect()
+        }
+        false => Vec::new(),
+    };
+    Ok(items
+        .into_iter()
+        .map(|(entry, spec)| Listed {
+            wired: wired(&entry, &spec, &feeds),
+            used_by: users
+                .iter()
+                .filter(|(_, read)| read.contains(&entry.id))
+                .map(|(user, _)| json!({ "id": user.id, "kind": user.kind, "name": user.name }))
+                .collect(),
+            entry,
+            spec,
+        })
+        .collect())
+}
+
+/// What `reader` finds in the Library under `filter`, newest first.
 pub async fn list(
     store: &dyn LibraryStore,
     reader: &str,
     filter: &Filter,
-) -> Result<Vec<Entry>, Refusal> {
-    store
+) -> Result<Vec<Listed>, Refusal> {
+    let found = store
         .list(reader, filter, LIST_MAX)
         .await
-        .map_err(|e| unreadable(&e))
+        .map_err(|e| unreadable(&e))?;
+    let ids: Vec<Uuid> = found.iter().map(|e| e.id).collect();
+    let specs = store.live(&ids).await.map_err(|e| unreadable(&e))?;
+    let items = found
+        .into_iter()
+        .map(|entry| {
+            let spec = specs
+                .iter()
+                .find(|(e, _)| e.id == entry.id)
+                .map_or(Value::Null, |(_, spec)| spec.clone());
+            (entry, spec)
+        })
+        .collect();
+    wiring(store, reader, items).await
 }
 
-/// `reader`'s view of entry `id`: what it is, its live spec, its latest
-/// draft when that is newer, and a feed's data as it is kept now.
+/// `reader`'s view of entry `id`: what it is, what it's wired to and what
+/// uses it, its live spec, its latest draft when that is newer, and a
+/// feed's data as it is kept now.
 pub async fn view(store: &dyn LibraryStore, reader: &str, id: Uuid) -> Result<Value, Refusal> {
     let entry = readable(store, reader, id).await?;
     let spec = |version| async move {
@@ -111,8 +253,17 @@ pub async fn view(store: &dyn LibraryStore, reader: &str, id: Uuid) -> Result<Va
         }
         Kind::Widget | Kind::App => None,
     };
+    let listed = wiring(
+        store,
+        reader,
+        vec![(entry, live.clone().unwrap_or(Value::Null))],
+    )
+    .await?
+    .into_iter()
+    .next()
+    .ok_or_else(|| Refusal::Missing(MISSING.into()))?;
     Ok(json!({
-        "entry": summary(&entry),
+        "entry": listed.json(false),
         "spec": live,
         "draft": draft,
         "data": data,
@@ -263,11 +414,13 @@ pub async fn publish(
             .await
             .map_err(Refusal::Invalid)?;
     }
-    store
+    let entry = store
         .publish(owner, id, version, Utc::now())
         .await
         .map_err(|e| unreadable(&e))?
-        .ok_or_else(|| Refusal::Missing(NOT_YOURS.into()))
+        .ok_or_else(|| Refusal::Missing(NOT_YOURS.into()))?;
+    super::changed(&[owner.to_string()]).await;
+    Ok(entry)
 }
 
 pub fn published_said(entry: &Entry) -> String {
@@ -290,7 +443,10 @@ pub async fn delete(store: &dyn LibraryStore, owner: &str, id: Uuid) -> Result<(
         .await
         .map_err(|e| unreadable(&e))?
     {
-        true => Ok(()),
+        true => {
+            super::changed(&[owner.to_string()]).await;
+            Ok(())
+        }
         false => Err(Refusal::Missing(NOT_YOURS.into())),
     }
 }

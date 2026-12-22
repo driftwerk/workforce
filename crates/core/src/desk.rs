@@ -1179,8 +1179,9 @@ pub enum DeskSignal {
     /// One of a boss's work channels or threads began a turn the person
     /// didn't start there; its frame names the conversation.
     Channels,
-    /// The data of a Library feed the person watches changed: their Desks
-    /// read the feeds they watch again.
+    /// The person's Library changed: an item of theirs was saved, published
+    /// or removed, or the data of a feed they watch changed. Their Desks read
+    /// the Library and the feeds they watch again.
     Library,
 }
 

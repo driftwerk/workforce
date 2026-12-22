@@ -1,0 +1,16 @@
+{
+  "input": {
+    "parts": [
+      {
+        "view": {
+          "kind": "text",
+          "text": "t"
+        }
+      }
+    ]
+  },
+  "result": {
+    "ok": false,
+    "error": "part 1 needs \"feed\", the id of the feed it shows"
+  }
+}

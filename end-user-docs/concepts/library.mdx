@@ -12,8 +12,10 @@ and Desk shows it beside Boards and Grids.
   tools that only reads: a connector's read (Datadog metrics, Grafana queries,
   FreeAgent bank transactions, GitHub runs) or a wasm skill's tool. A skill
   can also shape other feeds: their data is handed to it as its inputs.
-- A **widget** shows feeds. An **app** is a widget with actions. Both come
-  in later releases of this feature.
+- A **widget** shows feeds. Desk draws it in its own theme, and agent-written
+  code never runs in Desk.
+- An **app** is a widget with actions. Apps come in a later release of this
+  feature.
 
 ## Feeds
 
@@ -48,6 +50,39 @@ suspended, their feeds aren't fetched.
 A feed that reads the person's own data, such as their bank or mail, stays
 theirs alone. It's never shared, and nobody else is shown its data.
 
+## Widgets
+
+A widget has a title and up to 12 parts. Each part shows one of the person's
+feeds through a **view** that names that feed's columns. A view never holds
+data, so the widget always shows what its feeds have now.
+
+| View | Columns it names | Shows |
+|---|---|---|
+| `stat` | `value`, and optionally `delta` and `tone` | One big number from the first row, with its change. |
+| `chart` | `x`, and `y` (one or more) | A pie, bar, line, area or scatter chart. |
+| `table` | `columns` | A table of the rows. |
+| `bars` | `label`, `value`, and optionally `max` | A bar for each row. |
+| `chips` | `label`, and optionally `tone` | A chip for each row. |
+| `text` | `text` | Markdown from the first row. |
+| `stages` | `name`, `state`, and optionally `order` | A pipeline's steps, left to right. A step is green when `passed`, accented when `running` and red when `failed`. |
+| `flow` | `from`, `to`, and optionally `label` and `tone` | A graph with one edge for each row. A row's tone colours the step it points at. |
+
+A tone is one of `good`, `warn`, `bad` or `accent`; anything else is shown
+plainly. Colours always come from the theme.
+
+When a widget is saved, every column its parts name must be one its feed
+gives. A feed that hasn't fetched any data yet is checked when it has. If a
+feed later stops giving a column, that part says which column it needs and
+the rest of the widget still shows.
+
+A shared widget shows its feeds to everyone on the hub, so each of them must
+be shared too.
+
+In Desk, the **Library** lists widgets, apps and feeds. You can filter them by
+status and search them by name, description, tool or column. Each item shows
+what it's wired to, which widgets use a feed, and a live preview. You can
+publish an item, take it back to a draft, or delete it from there.
+
 ## Drafts and versions
 
 Every save keeps a new version. An item is a **draft** until it's published.
@@ -58,10 +93,11 @@ the item is published again.
 
 | Tool | What it does |
 |---|---|
-| `library.list` | Finds items by kind, status and search. |
+| `library.list` | Finds items by kind, status and search, with what each is wired to and what uses it. |
 | `library.get` | Shows one item, and a feed's data as it's kept now. |
 | `library.define_feed` | Makes a feed, or a new version of one. |
 | `library.preview_feed` | Runs a feed's definition once without saving it. |
+| `library.save_widget` | Makes a widget, or a new version of one. |
 | `library.publish` | Publishes a version, or takes an item back to a draft. |
 | `library.delete` | Removes an item. |
 
