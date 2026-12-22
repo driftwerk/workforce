@@ -656,6 +656,18 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             "/api/approvals/{request_id}/decision",
             post(crate::approvals::decide::decision),
         )
+        .route(
+            "/api/approvals/decisions",
+            post(crate::approvals::decide::decisions),
+        )
+        .route(
+            "/api/approvals/batches/{batch}",
+            get(crate::approvals::decide::batch),
+        )
+        .route(
+            "/api/approvals/{request_id}",
+            get(crate::approvals::decide::request),
+        )
         // Pairing endpoints
         .route("/api/pair/pending", get(pair_list_pending))
         .route("/api/pair/approve/{code}", post(pair_approve))
@@ -1752,6 +1764,10 @@ const DESK_EDIT: &str = "desk.edit";
 /// An agent's words to the person may be asked for as they are to be heard
 /// (`POST /api/desk/agents/{agent}/speech`, [`crate::desk_speech`]).
 const DESK_SPEECH: &str = "desk.speech";
+/// Routed approvals are asked a batch to a card
+/// (`GET /api/approvals/batches/{batch}`) and decided together
+/// (`POST /api/approvals/decisions`).
+const DESK_APPROVAL_BATCHES: &str = "desk.approval_batches";
 
 /// Frames only a Desk connection is sent; any other connection is sent the
 /// frames it always was.
@@ -1830,6 +1846,7 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         DESK_SPEECH,
         workforce_common::channels::desk::PROGRESS_FEATURE,
         crate::sentinel_switch::FEATURE,
+        DESK_APPROVAL_BATCHES,
     ]
     .into_iter()
         // Deleting is a conversation route, served where the link is.

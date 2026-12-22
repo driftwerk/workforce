@@ -25,6 +25,20 @@ use crate::adapters::utils::{
     coerce_to_u64, decode_upload_content, resolve_staged_file, StagedFile, WorkspaceFile,
 };
 
+use workforce_agent::tools::view::{ApprovalView, FieldKind, FieldSpec, Undo, ViewSpec};
+
+const SEND_VIEW: ViewSpec = ViewSpec {
+    one: "send a message",
+    many: "send {n} messages",
+    service: "",
+    connection: &[],
+    fields: &[
+        FieldSpec::new("To", FieldKind::Mono, &["/channel"]),
+        FieldSpec::new("Message", FieldKind::Text, &["/text"]),
+    ],
+    undo: Undo::Irreversible,
+};
+
 /// The messaging tools that only look.
 pub const READS: &[&str] = &[
     "messaging.read",
@@ -177,6 +191,10 @@ impl MessagingSendTool {
 impl Tool for MessagingSendTool {
     fn name(&self) -> &str {
         "messaging.send"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(SEND_VIEW.render(input))
     }
 
     fn surface_effect(&self, input: &serde_json::Value) -> Option<SurfaceEffect> {
@@ -3054,5 +3072,13 @@ mod tests {
             (&on_desk.output["platform"], &on_desk.output["channel"]),
             (&serde_json::json!("desk"), &serde_json::json!(""))
         );
+    }
+
+    #[test]
+    fn a_message_send_is_shown_by_where_it_goes_and_what_it_says() {
+        let view =
+            SEND_VIEW.render(&serde_json::json!({ "channel": "telegram:42", "text": "On my way" }));
+        assert_eq!(view.action.sentence(1), "send a message");
+        assert_eq!(view.summary(), "To: telegram:42 · Message: On my way");
     }
 }

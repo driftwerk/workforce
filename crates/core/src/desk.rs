@@ -804,6 +804,20 @@ pub struct DeskMark {
     /// What an agent's `notify` pops up, as it sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notification: Option<DeskNotification>,
+    /// The batch of approvals the message asks, read live from its hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<DeskBatch>,
+}
+
+/// The batch of routed approvals an approval card asks: the requests of one
+/// person, for one agent, action and connection, in one place, asked from
+/// `since` on, on the card whose message is `card`. Desk reads them at
+/// `GET /api/approvals/batches/{id}?since=&card=`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeskBatch {
+    pub id: String,
+    pub since: chrono::DateTime<chrono::Utc>,
+    pub card: String,
 }
 
 /// Where a row of a boss's main DM points: the work channel's

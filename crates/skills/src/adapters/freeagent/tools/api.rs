@@ -96,6 +96,7 @@ pub(super) fn spec() -> ToolSpec {
             full `url`.",
         schema: object(props, &["method", "path"]),
         access: Access::ByMethod,
+        view: None,
         handler: handler(|c, input| async move {
             let method = method(&input)?;
             let path = checked_path(input["path"].as_str().unwrap_or_default())?;

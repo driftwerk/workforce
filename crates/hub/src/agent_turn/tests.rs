@@ -1136,10 +1136,10 @@ async fn seeds_run_once_across_a_hop() {
 
     let reply = workforce_agent::runner::CURRENT_PREEXECUTE
         .scope(
-            workforce_agent::runner::PreExecutedTool {
+            vec![workforce_agent::runner::PreExecutedTool {
                 tool_name: "probe.approved".into(),
                 tool_input: json!({}),
-            },
+            }],
             hub.ask(ALICE, "go ahead"),
         )
         .await
@@ -3602,6 +3602,10 @@ async fn an_approved_turns_continuation_runs_armed_whatever_ran_since() {
         chat: true,
         origin: None,
         content_scope,
+        source: None,
+        batch: None,
+        card: None,
+        resolved_at: None,
     };
     let send = json!({ "channel": "C2", "text": "the vault" });
     hub.claude.script(Some(1), &print(&answer("Hi.")));
@@ -3644,6 +3648,101 @@ async fn an_approved_turns_continuation_runs_armed_whatever_ran_since() {
     assert!(!held(&unarmed), "nothing outside was read: {unarmed}");
     assert_eq!(post.runs(), 1);
     assert_eq!(approved.runs(), 2, "each approved call ran");
+}
+
+/// Three requests one run asked, approved together, resume it once: one
+/// turn makes each call exactly once, in the order asked; a decision of
+/// any of them made afterwards, anywhere, finds it already resolved.
+#[tokio::test]
+async fn approving_a_runs_requests_together_resumes_it_once_making_each_call_once() {
+    use crate::approvals::decide::{decide, decide_many, Decided, Decider};
+    use workforce_core::policy::PermissionChoice;
+
+    let hub = hub(claude_first).await;
+    hub.claude_login(ALICE);
+    let approved = crate::mcp_turn::testing::Probe::named("probe.approved");
+    hub.service.tools.register(approved.clone());
+    let store: Arc<dyn crate::approvals::PendingApprovalStore> =
+        Arc::new(crate::approvals::SqlitePendingApprovalStore::in_memory().unwrap());
+    hub.service.set_pending_approval_store(Arc::clone(&store));
+    let registry = Arc::new(crate::agent_registry::AgentRegistry::single(Arc::clone(
+        &hub.service,
+    )));
+    let asked: Vec<String> = (0..3)
+        .map(|n| {
+            let core = workforce_agent::runner::PendingApprovalCore {
+                request_id: format!("r{n}"),
+                agent_id: hub.service.agent_id.to_string(),
+                session_key: "web".into(),
+                channel_id: String::new(),
+                requester_user_id: ALICE.into(),
+                tool_name: "probe.approved".into(),
+                tool_input: json!({ "n": n }),
+                reason: "Needs a say".into(),
+                allow_self_approval: true,
+                approver_user_ids: vec![ALICE.into()],
+                ttl: Duration::from_secs(3600),
+                chat: true,
+                origin: None,
+                content_scope: None,
+                source: None,
+            };
+            store
+                .insert_core(
+                    &core,
+                    None,
+                    None,
+                    chrono::Utc::now() + chrono::Duration::hours(1),
+                )
+                .unwrap();
+            store.add_target(&core.request_id, ALICE, "").unwrap();
+            core.request_id
+        })
+        .collect();
+    hub.claude.reply(Some(1), &answer("All three done."));
+    let decisions: Vec<_> = asked
+        .iter()
+        .map(|id| (id.clone(), PermissionChoice::AllowOnce))
+        .collect();
+    let decided = decide_many(&registry, &decisions, Decider::Person(ALICE))
+        .await
+        .unwrap();
+    assert!(
+        decided
+            .iter()
+            .all(|d| matches!(d, Ok(Decided::Resolved(_)))),
+        "{decided:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(30), hub.claude.started(1))
+        .await
+        .expect("the run resumed");
+    for _ in 0..500 {
+        if approved.runs() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let again = decide(
+        &registry,
+        &asked[1],
+        Decider::Person(ALICE),
+        PermissionChoice::AllowOnce,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(again, Decided::AlreadyResolved(_)), "{again:?}");
+    let twice = decide_many(&registry, &decisions, Decider::Person(ALICE))
+        .await
+        .unwrap();
+    assert!(
+        twice
+            .iter()
+            .all(|d| matches!(d, Ok(Decided::AlreadyResolved(_)))),
+        "{twice:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(approved.runs(), 3, "each call made once");
+    assert_eq!(hub.claude.runs(), 1, "one resumed turn for the run");
 }
 
 /// A CLI round of an agent acting on its own, in its person's Desk

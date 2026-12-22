@@ -233,6 +233,7 @@ pub(crate) async fn offer_again(
         chat: row.chat,
         origin: row.origin.clone(),
         content_scope: row.content_scope.clone(),
+        source: row.source.clone(),
     };
     store.insert_core(
         &core,
@@ -348,6 +349,10 @@ mod tests {
             chat: false,
             origin: None,
             content_scope: None,
+            source: None,
+            batch: None,
+            card: None,
+            resolved_at: None,
         };
         assert_eq!(
             reminder(&row, 40, now),

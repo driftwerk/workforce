@@ -8,8 +8,8 @@
 
 use uuid::Uuid;
 use workforce_common::channels::desk::{
-    DeliveryKind, DeskCard, DeskDelivered, DeskFile, DeskMark, DeskNotification, DeskPlace,
-    DeskTarget, DESK_CHANNEL,
+    DeliveryKind, DeskBatch, DeskCard, DeskDelivered, DeskFile, DeskMark, DeskNotification,
+    DeskPlace, DeskTarget, DESK_CHANNEL,
 };
 use workforce_common::session::{
     estimate_tokens, MessageRole, Session, SessionMessage, SessionStore,
@@ -64,6 +64,8 @@ pub(crate) struct Delivery {
     pub stamp: Option<Stamp>,
     /// What it pops up, as an agent's `notify` ([`DeskMark::notification`]).
     pub notification: Option<DeskNotification>,
+    /// The batch of approvals it asks ([`DeskMark::batch`]).
+    pub batch: Option<DeskBatch>,
 }
 
 /// How a boss's word was weighed by the person's update settings.
@@ -94,6 +96,7 @@ impl Delivery {
             alarm: None,
             stamp: None,
             notification: None,
+            batch: None,
         }
     }
 
@@ -267,6 +270,7 @@ pub(crate) async fn deliver_as<'a>(
             notify: delivery.stamp.as_ref().map(|s| s.notify),
             said: delivery.stamp.and_then(|s| s.said).map(str::to_string),
             notification: delivery.notification,
+            batch: delivery.batch,
             ..target.place.mark()
         }),
     };
@@ -359,6 +363,7 @@ pub(crate) async fn into_own_room(
             source: Some(source_key(LOCAL_HUB, agent_id, &delivered.message_id)),
             delivery: mark.delivery,
             request_id: mark.request_id.clone(),
+            batch: mark.batch.clone(),
             ..NewMessage::default()
         },
     )
@@ -790,9 +795,15 @@ mod tests {
                 channel: format!("desk:{}", Uuid::new_v4()),
                 ..target.clone()
             };
+            let batch = DeskBatch {
+                id: "b1".into(),
+                since: chrono::Utc::now(),
+                card: "m2".into(),
+            };
             let approval = DeskMark {
                 delivery: Some(DeliveryKind::Approval),
                 request_id: Some("req-1".into()),
+                batch: Some(batch.clone()),
                 ..target.place.mark()
             };
             let asked = Delivered {
@@ -812,6 +823,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(thread[1].request_id.as_deref(), Some("req-1"));
+            assert_eq!(
+                thread[1].batch.as_ref(),
+                Some(&batch),
+                "the room's card reads its batch"
+            );
             for elsewhere in [elsewhere, target.dm()] {
                 assert!(
                     !into_own_room(&desk, "scout", &elsewhere, &delivered, "x", &approval)

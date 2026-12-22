@@ -3,10 +3,11 @@
 use eyre::{eyre, Result};
 use futures::future::try_join_all;
 use serde_json::{json, Map, Value};
+use workforce_agent::tools::view::{FieldKind, FieldSpec, Undo, ViewSpec};
 
 use super::spec::{
     by_id, by_id_of, create, filter, get, handler, ids_prop, list, list_or_empty, object,
-    optional_str, prop, update, Access, Call, Entity, Field, Kind, Op, Ref, ToolSpec,
+    optional_str, prop, update, Access, Call, Entity, Field, Kind, Op, Ref, ToolSpec, VIEW,
 };
 
 macro_rules! initiative_brief {
@@ -69,6 +70,14 @@ const PROJECT_LINKS: Op = Op::new(
 
 const DELETE_REASON: &str =
     "Deleting a Linear initiative moves it to the trash, so a person approves it first.";
+
+const DELETE_VIEW: ViewSpec = ViewSpec {
+    one: "delete an initiative",
+    many: "delete {n} initiatives",
+    fields: &[FieldSpec::new("Initiative", FieldKind::Mono, &["/id"])],
+    undo: Undo::Delete,
+    ..VIEW
+};
 
 pub(super) fn specs() -> Vec<ToolSpec> {
     let initiative = Ref::Url(Entity::Initiative);
@@ -157,7 +166,8 @@ pub(super) fn specs() -> Vec<ToolSpec> {
             Op::new("initiativeDelete", &[("id", "String!")], "entityId"),
             initiative,
             "deleted",
-        ),
+        )
+        .viewed(DELETE_VIEW),
         ToolSpec::new(
             "linear.initiative_projects_update",
             "Add projects to an initiative or take them out (project ids come from linear.project_list).",

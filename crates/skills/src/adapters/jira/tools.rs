@@ -30,6 +30,96 @@ use crate::adapters::utils::{
 use super::client::{JiraClient, AGILE, REST};
 use super::markdown::markdown_to_adf;
 
+use workforce_agent::tools::view::{ApprovalView, FieldKind, FieldSpec, Undo, ViewSpec};
+
+const ISSUE_CREATE_VIEW: ViewSpec = ViewSpec {
+    one: "create an issue",
+    many: "create {n} issues",
+    service: "Jira",
+    connection: &["/workspace"],
+    fields: &[
+        FieldSpec::new("Project", FieldKind::Mono, &["/project_key"]),
+        FieldSpec::new("Type", FieldKind::Tag, &["/issue_type"]),
+        FieldSpec::new("Summary", FieldKind::Text, &["/summary"]),
+        FieldSpec::new("Priority", FieldKind::Tag, &["/priority"]),
+        FieldSpec::new("Labels", FieldKind::Tag, &["/labels"]),
+    ],
+    undo: Undo::Undoable,
+};
+
+const ISSUE_UPDATE_VIEW: ViewSpec = ViewSpec {
+    one: "update an issue",
+    many: "update {n} issues",
+    fields: &[
+        FieldSpec::new("Issue", FieldKind::Mono, &["/issue_key"]),
+        FieldSpec::new("Summary", FieldKind::Text, &["/summary"]),
+        FieldSpec::new("Priority", FieldKind::Tag, &["/priority"]),
+        FieldSpec::new("Labels", FieldKind::Tag, &["/labels"]),
+    ],
+    ..ISSUE_CREATE_VIEW
+};
+
+const ISSUE_DELETE_VIEW: ViewSpec = ViewSpec {
+    one: "delete an issue",
+    many: "delete {n} issues",
+    fields: &[FieldSpec::new("Issue", FieldKind::Mono, &["/issue_key"])],
+    undo: Undo::Delete,
+    ..ISSUE_CREATE_VIEW
+};
+
+const ISSUE_ASSIGN_VIEW: ViewSpec = ViewSpec {
+    one: "assign an issue",
+    many: "assign {n} issues",
+    fields: &[
+        FieldSpec::new("Issue", FieldKind::Mono, &["/issue_key"]),
+        FieldSpec::new("To", FieldKind::Mono, &["/account_id"]),
+    ],
+    ..ISSUE_CREATE_VIEW
+};
+
+const ISSUE_TRANSITION_VIEW: ViewSpec = ViewSpec {
+    one: "move an issue on",
+    many: "move {n} issues on",
+    fields: &[
+        FieldSpec::new("Issue", FieldKind::Mono, &["/issue_key"]),
+        FieldSpec::new("To", FieldKind::Tag, &["/transition"]),
+    ],
+    ..ISSUE_CREATE_VIEW
+};
+
+const COMMENT_ADD_VIEW: ViewSpec = ViewSpec {
+    one: "comment on an issue",
+    many: "comment on {n} issues",
+    fields: &[
+        FieldSpec::new("Issue", FieldKind::Mono, &["/issue_key"]),
+        FieldSpec::new("Comment", FieldKind::Text, &["/body"]),
+    ],
+    undo: Undo::Irreversible,
+    ..ISSUE_CREATE_VIEW
+};
+
+const ATTACHMENT_ADD_VIEW: ViewSpec = ViewSpec {
+    one: "attach a file to an issue",
+    many: "attach {n} files to issues",
+    fields: &[
+        FieldSpec::new("Issue", FieldKind::Mono, &["/issue_key"]),
+        FieldSpec::new("File", FieldKind::Mono, &["/path"]),
+    ],
+    ..ISSUE_CREATE_VIEW
+};
+
+const WORKLOG_ADD_VIEW: ViewSpec = ViewSpec {
+    one: "log time on an issue",
+    many: "log time on {n} issues",
+    fields: &[
+        FieldSpec::new("Issue", FieldKind::Mono, &["/issue_key"]),
+        FieldSpec::new("Time", FieldKind::Tag, &["/time_spent"]),
+        FieldSpec::new("Started", FieldKind::Date, &["/started"]),
+        FieldSpec::new("Comment", FieldKind::Text, &["/comment"]),
+    ],
+    ..ISSUE_CREATE_VIEW
+};
+
 // ──────────────────────────────────────────────────────────────────────
 // Helpers
 // ──────────────────────────────────────────────────────────────────────
@@ -799,6 +889,10 @@ impl Tool for JiraCreateIssueTool {
     fn name(&self) -> &str {
         "jira.create_issue"
     }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(ISSUE_CREATE_VIEW.render(input))
+    }
     fn description(&self) -> &str {
         "Create a new Jira issue. Descriptions accept markdown (rendered to ADF), a raw ADF object, or null."
     }
@@ -895,6 +989,10 @@ jira_tool_struct!(JiraUpdateIssueTool);
 impl Tool for JiraUpdateIssueTool {
     fn name(&self) -> &str {
         "jira.update_issue"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(ISSUE_UPDATE_VIEW.render(input))
     }
     fn description(&self) -> &str {
         "Update fields on an existing Jira issue, and/or move it on its boards (rank it before or after another issue). Descriptions accept markdown (rendered to ADF) or a raw ADF object."
@@ -1056,6 +1154,10 @@ impl Tool for JiraDeleteIssueTool {
     fn name(&self) -> &str {
         "jira.delete_issue"
     }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(ISSUE_DELETE_VIEW.render(input))
+    }
     fn description(&self) -> &str {
         "Delete a Jira issue permanently. Requires delete permission on the project."
     }
@@ -1101,6 +1203,10 @@ jira_tool_struct!(JiraAssignIssueTool);
 impl Tool for JiraAssignIssueTool {
     fn name(&self) -> &str {
         "jira.assign_issue"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(ISSUE_ASSIGN_VIEW.render(input))
     }
     fn description(&self) -> &str {
         "Assign a Jira issue to a user by accountId. Pass null to unassign."
@@ -1312,6 +1418,10 @@ impl Tool for JiraAddCommentTool {
     fn name(&self) -> &str {
         "jira.add_comment"
     }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(COMMENT_ADD_VIEW.render(input))
+    }
     fn description(&self) -> &str {
         "Add a comment to a Jira issue. Bodies accept markdown (rendered to ADF) or a raw ADF object."
     }
@@ -1510,6 +1620,10 @@ impl Tool for JiraTransitionIssueTool {
     fn name(&self) -> &str {
         "jira.transition_issue"
     }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(ISSUE_TRANSITION_VIEW.render(input))
+    }
     fn description(&self) -> &str {
         "Move a Jira issue through a workflow transition by transition id or name."
     }
@@ -1599,6 +1713,10 @@ jira_tool_struct!(JiraAddAttachmentTool);
 impl Tool for JiraAddAttachmentTool {
     fn name(&self) -> &str {
         "jira.add_attachment"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(ATTACHMENT_ADD_VIEW.render(input))
     }
     fn description(&self) -> &str {
         "Upload a local file as an attachment on a Jira issue."
@@ -2474,6 +2592,10 @@ jira_tool_struct!(JiraAddWorklogTool);
 impl Tool for JiraAddWorklogTool {
     fn name(&self) -> &str {
         "jira.add_worklog"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(WORKLOG_ADD_VIEW.render(input))
     }
     fn description(&self) -> &str {
         "Log time spent on a Jira issue. time_spent uses Jira format like '3h 30m' or '1d 2h'."
@@ -4079,5 +4201,32 @@ mod tests {
             .await
             .unwrap();
         assert!(!r.success, "nothing but a key goes into the query");
+    }
+
+    #[test]
+    fn a_jira_write_is_shown_by_its_issue_key() {
+        use workforce_agent::tools::view::Undo;
+        let created = ISSUE_CREATE_VIEW.render(&json!({
+            "workspace": "acme",
+            "project_key": "OPS",
+            "issue_type": "Bug",
+            "summary": "Backups failing",
+            "labels": ["infra", "urgent"]
+        }));
+        assert_eq!(created.action.sentence(2), "create 2 issues in Jira");
+        assert_eq!(created.connection.as_deref(), Some("acme"));
+        assert_eq!(
+            created.summary(),
+            "Project: OPS · Type: Bug · Summary: Backups failing · Labels: infra, urgent"
+        );
+        let moved =
+            ISSUE_TRANSITION_VIEW.render(&json!({ "issue_key": "OPS-3", "transition": "Done" }));
+        assert_eq!(moved.summary(), "Issue: OPS-3 · To: Done");
+        assert_eq!(
+            ISSUE_DELETE_VIEW
+                .render(&json!({ "issue_key": "OPS-3" }))
+                .undo,
+            Undo::Delete
+        );
     }
 }

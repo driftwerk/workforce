@@ -9,6 +9,7 @@ use serde_json::Value;
 use tracing::{info, warn};
 
 use workforce_agent::security::external_content::wrap_external_content;
+use workforce_agent::tools::view::{ApprovalView, FieldKind, FieldSpec, Undo, ViewSpec};
 use workforce_agent::tools::{Tool, ToolResult};
 
 use super::client::LinearClient;
@@ -33,7 +34,52 @@ mod spec;
 #[cfg(test)]
 mod spec_tests;
 
-use spec::{Call, Field, Kind, ToolSpec};
+use spec::{Call, Field, Kind, ToolSpec, VIEW};
+
+const ISSUE_CREATE_VIEW: ViewSpec = ViewSpec {
+    one: "create an issue",
+    many: "create {n} issues",
+    fields: &[
+        FieldSpec::new("Title", FieldKind::Text, &["/title"]),
+        FieldSpec::new("Priority", FieldKind::Tag, &["/priority"]),
+        FieldSpec::new("Description", FieldKind::Text, &["/description"]),
+    ],
+    ..VIEW
+};
+
+const ISSUE_UPDATE_VIEW: ViewSpec = ViewSpec {
+    one: "update an issue",
+    many: "update {n} issues",
+    fields: &[
+        FieldSpec::new("Issue", FieldKind::Mono, &["/identifier"]),
+        FieldSpec::new("Title", FieldKind::Text, &["/title"]),
+        FieldSpec::new("Priority", FieldKind::Tag, &["/priority"]),
+        FieldSpec::new("Description", FieldKind::Text, &["/description"]),
+    ],
+    ..VIEW
+};
+
+const ISSUE_LINK_VIEW: ViewSpec = ViewSpec {
+    one: "link two issues",
+    many: "link {n} pairs of issues",
+    fields: &[
+        FieldSpec::new("Issue", FieldKind::Mono, &["/identifier"]),
+        FieldSpec::new("Link", FieldKind::Tag, &["/type"]),
+        FieldSpec::new("To", FieldKind::Mono, &["/related_identifier"]),
+    ],
+    ..VIEW
+};
+
+const COMMENT_ADD_VIEW: ViewSpec = ViewSpec {
+    one: "comment on an issue",
+    many: "comment on {n} issues",
+    fields: &[
+        FieldSpec::new("Issue", FieldKind::Mono, &["/identifier"]),
+        FieldSpec::new("Comment", FieldKind::Text, &["/body"]),
+    ],
+    undo: Undo::Irreversible,
+    ..VIEW
+};
 
 /// What a ticket is planned as, set on create and changed or cleared on
 /// update.
@@ -222,6 +268,10 @@ impl Tool for LinearSpecTool {
 
     fn approval_requirement(&self) -> Option<String> {
         self.spec.access.requirement().map(str::to_string)
+    }
+
+    fn approval_view(&self, input: &Value) -> Option<ApprovalView> {
+        self.spec.view.map(|view| view.render(input))
     }
 
     fn reach(&self, _input: &Value) -> Option<workforce_agent::tools::Reach> {
@@ -1227,6 +1277,10 @@ impl Tool for LinearIssueCreateTool {
         "linear.issue_create"
     }
 
+    fn approval_view(&self, input: &Value) -> Option<ApprovalView> {
+        Some(ISSUE_CREATE_VIEW.render(input))
+    }
+
     fn description(&self) -> &str {
         "Create a new issue."
     }
@@ -1444,6 +1498,10 @@ impl LinearIssueUpdateTool {
 impl Tool for LinearIssueUpdateTool {
     fn name(&self) -> &str {
         "linear.issue_update"
+    }
+
+    fn approval_view(&self, input: &Value) -> Option<ApprovalView> {
+        Some(ISSUE_UPDATE_VIEW.render(input))
     }
 
     fn description(&self) -> &str {
@@ -1882,6 +1940,10 @@ impl LinearCommentAddTool {
 impl Tool for LinearCommentAddTool {
     fn name(&self) -> &str {
         "linear.comment_add"
+    }
+
+    fn approval_view(&self, input: &Value) -> Option<ApprovalView> {
+        Some(COMMENT_ADD_VIEW.render(input))
     }
 
     fn description(&self) -> &str {
@@ -2926,6 +2988,10 @@ impl LinearIssueLinkTool {
 impl Tool for LinearIssueLinkTool {
     fn name(&self) -> &str {
         "linear.issue_link"
+    }
+
+    fn approval_view(&self, input: &Value) -> Option<ApprovalView> {
+        Some(ISSUE_LINK_VIEW.render(input))
     }
 
     fn description(&self) -> &str {
@@ -4051,5 +4117,23 @@ mod tests {
                 .is_err());
             });
         });
+    }
+
+    #[test]
+    fn an_issue_write_is_shown_by_its_title_and_identifier() {
+        let created = super::ISSUE_CREATE_VIEW.render(&serde_json::json!({
+            "title": "Fix the login page",
+            "team_id": "9c1e…",
+            "priority": 2,
+            "workspace": "acme"
+        }));
+        assert_eq!(created.action.sentence(3), "create 3 issues in Linear");
+        assert_eq!(created.connection.as_deref(), Some("acme"));
+        assert_eq!(created.summary(), "Title: Fix the login page · Priority: 2");
+        let comment = super::COMMENT_ADD_VIEW.render(&serde_json::json!({
+            "identifier": "ENG-12",
+            "body": "Shipped"
+        }));
+        assert_eq!(comment.summary(), "Issue: ENG-12 · Comment: Shipped");
     }
 }
