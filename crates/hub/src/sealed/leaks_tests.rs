@@ -699,12 +699,16 @@ async fn notes_with_an_iban_are_sealed_in_the_dm_and_masked_elsewhere() {
     .await;
     assert!(ok);
     assert!(out["masked"].is_string());
-    let written = notes_written(kat.dir.path());
-    assert!(
-        written.contains("supplier paid from •••• 5432"),
-        "{written}"
-    );
-    assert!(!written.contains("WEST"));
+    let kept: Vec<String> = kat
+        .store
+        .list(MemoryFilter::system_unscoped())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.content)
+        .collect();
+    assert_eq!(kept, ["supplier paid from •••• 5432"]);
+    assert!(!notes_written(kat.dir.path()).contains("WEST"));
 }
 
 #[tokio::test]
