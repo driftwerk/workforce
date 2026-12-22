@@ -20,6 +20,9 @@ use crate::adapters::utils::{
     coerce_to_u64, instance_choices, LiveInstances, LIVE_INSTANCE_DESCRIPTION,
 };
 
+use super::views;
+use workforce_agent::tools::view::ApprovalView;
+
 // ── shared helpers ──────────────────────────────────────────────────
 
 fn resolve_client(
@@ -272,6 +275,10 @@ impl Tool for ContactCreateTool {
     fn name(&self) -> &str {
         "hubspot.contact_create"
     }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(views::CONTACT_CREATE.render(input))
+    }
     fn description(&self) -> &str {
         "MUTATING: create a new CRM contact."
     }
@@ -312,6 +319,10 @@ hubspot_tool!(ContactUpdateTool);
 impl Tool for ContactUpdateTool {
     fn name(&self) -> &str {
         "hubspot.contact_update"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(views::CONTACT_UPDATE.render(input))
     }
     fn description(&self) -> &str {
         "MUTATING: update an existing CRM contact. Include only properties to change."
@@ -462,6 +473,10 @@ impl Tool for CompanyCreateTool {
     fn name(&self) -> &str {
         "hubspot.company_create"
     }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(views::COMPANY_CREATE.render(input))
+    }
     fn description(&self) -> &str {
         "MUTATING: create a new CRM company."
     }
@@ -502,6 +517,10 @@ hubspot_tool!(CompanyUpdateTool);
 impl Tool for CompanyUpdateTool {
     fn name(&self) -> &str {
         "hubspot.company_update"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(views::COMPANY_UPDATE.render(input))
     }
     fn description(&self) -> &str {
         "MUTATING: update an existing CRM company. Include only properties to change."
@@ -651,6 +670,10 @@ impl Tool for DealCreateTool {
     fn name(&self) -> &str {
         "hubspot.deal_create"
     }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(views::DEAL_CREATE.render(input))
+    }
     fn description(&self) -> &str {
         "MUTATING: create a new CRM deal."
     }
@@ -691,6 +714,10 @@ hubspot_tool!(DealUpdateTool);
 impl Tool for DealUpdateTool {
     fn name(&self) -> &str {
         "hubspot.deal_update"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(views::DEAL_UPDATE.render(input))
     }
     fn description(&self) -> &str {
         "MUTATING: update an existing CRM deal. Include only properties to change."
@@ -838,6 +865,10 @@ impl Tool for TicketCreateTool {
     fn name(&self) -> &str {
         "hubspot.ticket_create"
     }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(views::TICKET_CREATE.render(input))
+    }
     fn description(&self) -> &str {
         "MUTATING: create a new CRM ticket."
     }
@@ -878,6 +909,10 @@ hubspot_tool!(TicketUpdateTool);
 impl Tool for TicketUpdateTool {
     fn name(&self) -> &str {
         "hubspot.ticket_update"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(views::TICKET_UPDATE.render(input))
     }
     fn description(&self) -> &str {
         "MUTATING: update an existing CRM ticket. Include only properties to change."
@@ -1073,6 +1108,10 @@ fn note_association_type_id(object_type: &str) -> Option<i64> {
 impl Tool for NoteCreateTool {
     fn name(&self) -> &str {
         "hubspot.note_create"
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        Some(views::NOTE_CREATE.render(input))
     }
     fn description(&self) -> &str {
         "MUTATING: create a note and optionally associate it with contacts, companies, deals, or tickets. The body may be simple HTML (p, br, strong, em, ul/ol/li, a, code, blockquote). Read, list, edit and remove notes with hubspot.note_get, hubspot.note_list, hubspot.note_update and hubspot.note_delete."
@@ -1428,5 +1467,29 @@ mod tests {
         assert_eq!(note_association_type_id("deals"), Some(214));
         assert_eq!(note_association_type_id("tickets"), Some(228));
         assert_eq!(note_association_type_id("unknown"), None);
+    }
+
+    #[test]
+    fn a_hubspot_write_is_shown_by_the_record_it_makes() {
+        use workforce_agent::tools::view::Undo;
+        let deal = super::views::DEAL_CREATE.render(&json!({
+            "properties": { "dealname": "Renewal", "amount": "12000", "dealstage": "contractsent" }
+        }));
+        assert_eq!(deal.action.sentence(4), "add 4 deals in HubSpot");
+        assert_eq!(
+            deal.summary(),
+            "Deal: Renewal · Amount: 12000 · Stage: contractsent"
+        );
+        let contact = super::views::CONTACT_UPDATE.render(&json!({
+            "id": "51",
+            "properties": { "email": "sam@example.com" }
+        }));
+        assert_eq!(contact.summary(), "Contact: 51 · Email: sam@example.com");
+        assert_eq!(
+            super::views::OBJECT_DELETE
+                .render(&json!({ "object_type": "tasks", "id": "9" }))
+                .undo,
+            Undo::Delete
+        );
     }
 }

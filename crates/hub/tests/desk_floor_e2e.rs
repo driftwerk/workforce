@@ -384,6 +384,7 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
                 chat: false,
                 origin: None,
                 content_scope: None,
+                source: None,
             },
             None,
             None,
@@ -397,4 +398,58 @@ async fn run(pg: workforce_postgres::PostgresConfig) {
     assert_eq!(floor.decide(&at, "deny").await.0, 204);
     signalled(&mut link).await;
     floor.needs_once(<[Value]>::is_empty).await;
+
+    // A batch of them is one need, its action counted, decided at once.
+    let batched: Vec<String> = (0..3)
+        .map(|n| {
+            let request = Uuid::new_v4().to_string();
+            pending
+                .insert_core(
+                    &workforce_agent::runner::PendingApprovalCore {
+                        request_id: request.clone(),
+                        agent_id: agent.clone(),
+                        session_key: "scheduler:j1".into(),
+                        channel_id: String::new(),
+                        requester_user_id: person.clone(),
+                        tool_name: "slack.send".into(),
+                        tool_input: json!({"channel": "#ops", "text": format!("weekly {n}")}),
+                        reason: "Posts outside Desk".into(),
+                        allow_self_approval: true,
+                        approver_user_ids: vec![person.clone()],
+                        ttl: Duration::from_secs(3600),
+                        chat: false,
+                        origin: None,
+                        content_scope: None,
+                        source: None,
+                    },
+                    None,
+                    None,
+                    chrono::Utc::now() + chrono::Duration::hours(1),
+                )
+                .unwrap();
+            pending.add_target(&request, &person, "").unwrap();
+            pending.set_batch(&request, "b-weekly").unwrap();
+            request
+        })
+        .collect();
+    let needs = floor.needs_once(|n| !n.is_empty()).await;
+    assert_eq!(needs.len(), 1, "{needs:?}");
+    assert_eq!(needs[0]["id"], "batch:b-weekly");
+    assert!(needs[0]["ask"].as_str().unwrap().contains('3'), "{needs:?}");
+    let at = needs[0]["answer"]["at"].clone();
+    assert_eq!(
+        at,
+        json!({"kind": "batch", "batch": "b-weekly", "requestIds": batched})
+    );
+    assert_eq!(floor.decide(&at, "deny").await.0, 204);
+    signalled(&mut link).await;
+    floor.needs_once(<[Value]>::is_empty).await;
+    for request in &batched {
+        assert_eq!(pending.get(request).unwrap().unwrap().status, "denied");
+    }
+    assert_eq!(
+        floor.decide(&at, "deny").await.0,
+        409,
+        "each is decided once"
+    );
 }

@@ -512,6 +512,7 @@ pub async fn asked(
         chat: false,
         origin: None,
         content_scope: None,
+        source: None,
     };
     if let Err(e) = store.insert_core(
         &core,
@@ -1031,6 +1032,10 @@ mod tests {
             chat: false,
             origin: None,
             content_scope: None,
+            source: None,
+            batch: None,
+            card: None,
+            resolved_at: None,
         };
         let anywhere = row(json!(["allow", "deny", "stop"]));
         assert_eq!(refuses(&anywhere, PermissionChoice::AllowOnce), None);

@@ -9,8 +9,9 @@ use super::super::client::Payload;
 use super::files::{attachment, attachment_schema, file_input};
 use super::spec::{
     answer, create_with, delete, described, get, handler, item_id, list, object, require_str,
-    update_with, wrap_payload, Param, Resource, ToolSpec,
+    update_with, wrap_payload, Param, Resource, ToolSpec, CONNECTION,
 };
+use workforce_agent::tools::view::{FieldKind, FieldSpec, Undo, ViewSpec};
 
 const BANK_ACCOUNT: Resource = Resource::new("bank_accounts", "bank_account");
 const BANK_TRANSACTION: Resource = Resource::new("bank_transactions", "bank_transaction");
@@ -19,6 +20,75 @@ const EXPLANATION: Resource = Resource::new(
     "bank_transaction_explanation",
 );
 const ATTACHMENT: Resource = Resource::new("attachments", "attachment");
+
+/// What an approval card shows of an explanation: the transaction it
+/// explains, when, how much, and what it was.
+const EXPLAINED: &[FieldSpec] = &[
+    FieldSpec::new(
+        "Date",
+        FieldKind::Date,
+        &["/bank_transaction_explanation/dated_on"],
+    ),
+    FieldSpec::new(
+        "On the bank statement",
+        FieldKind::Ref,
+        &["/bank_transaction_explanation/bank_transaction"],
+    ),
+    FieldSpec::new(
+        "Amount",
+        FieldKind::Amount,
+        &["/bank_transaction_explanation/gross_value"],
+    ),
+    FieldSpec::new(
+        "Category",
+        FieldKind::Ref,
+        &["/bank_transaction_explanation/category"],
+    ),
+    FieldSpec::new(
+        "Pays invoice",
+        FieldKind::Ref,
+        &["/bank_transaction_explanation/paid_invoice"],
+    ),
+    FieldSpec::new(
+        "Pays bill",
+        FieldKind::Ref,
+        &["/bank_transaction_explanation/paid_bill"],
+    ),
+    FieldSpec::new(
+        "Transfer to",
+        FieldKind::Ref,
+        &["/bank_transaction_explanation/transfer_bank_account"],
+    ),
+    FieldSpec::new(
+        "Note",
+        FieldKind::Text,
+        &["/bank_transaction_explanation/description"],
+    ),
+];
+
+const EXPLAIN_VIEW: ViewSpec = ViewSpec {
+    one: "explain a bank transaction",
+    many: "explain {n} bank transactions",
+    service: "FreeAgent",
+    connection: CONNECTION,
+    fields: EXPLAINED,
+    undo: Undo::Undoable,
+};
+
+const REEXPLAIN_VIEW: ViewSpec = ViewSpec {
+    one: "change a bank transaction's explanation",
+    many: "change {n} bank transactions' explanations",
+    ..EXPLAIN_VIEW
+};
+
+const UNEXPLAIN_VIEW: ViewSpec = ViewSpec {
+    one: "delete a bank transaction's explanation",
+    many: "delete {n} bank transactions' explanations",
+    service: "FreeAgent",
+    connection: CONNECTION,
+    fields: &[FieldSpec::new("Explanation", FieldKind::Ref, &["/id"])],
+    undo: Undo::Delete,
+};
 
 /// The most files FreeAgent takes in one call to an explanation.
 const ATTACHMENTS_PER_CALL: usize = 10;
@@ -272,20 +342,23 @@ pub(super) fn specs() -> Vec<ToolSpec> {
             EXPLANATION,
             explanation_schema(&["dated_on", "gross_value"]),
             vec![],
-        ),
+        )
+        .viewed(EXPLAIN_VIEW),
         update_with(
             "freeagent.bank_transaction_explanation_update",
             "Change an explanation (only the fields given change): re-categorise it, point it at \
              another invoice or bill, or change its amount to re-split a transaction.",
             EXPLANATION,
             explanation_schema(&[]),
-        ),
+        )
+        .viewed(REEXPLAIN_VIEW),
         delete(
             "freeagent.bank_transaction_explanation_delete",
             "Delete an explanation, leaving that part of the transaction unexplained (and the \
              invoice or bill it paid unpaid again).",
             EXPLANATION,
-        ),
+        )
+        .viewed(UNEXPLAIN_VIEW),
         explanation_attach(),
         explanation_attachments_list(),
         get(

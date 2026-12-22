@@ -4460,12 +4460,15 @@ impl WorkflowRuntime {
                         artifact_scope(instance_id),
                         workforce_agent::runner::CURRENT_AUTOMATED_ORIGIN.scope(
                             self.run_origin(instance_id).to_string(),
-                            Box::pin(self.execute_loop_inner(
-                                instance_id,
-                                channel_id,
-                                thread_id,
-                                originating_agent_id,
-                            )),
+                            workforce_agent::runner::with_run_source(
+                                self.run_source(instance_id).await,
+                                Box::pin(self.execute_loop_inner(
+                                    instance_id,
+                                    channel_id,
+                                    thread_id,
+                                    originating_agent_id,
+                                )),
+                            ),
                         ),
                     ),
                 ),
@@ -6355,6 +6358,24 @@ impl WorkflowRuntime {
             }
         }
         Err(eyre!("workflow {id} kept changing; nothing was changed").into())
+    }
+
+    /// The unattended work a run's turns are part of, as what they ask says
+    /// it: the workflow, by its name, as the webhook or monitor that started
+    /// it, else as itself.
+    async fn run_source(&self, instance_id: &str) -> Option<workforce_agent::runner::RunSource> {
+        use workforce_agent::runner::{RunKind, RunSource};
+        let instance = self.load_instance(instance_id).ok()?;
+        let kind = match self.run_origin(instance_id) {
+            "webhook" => RunKind::Webhook,
+            workforce_common::subscription::MONITOR => RunKind::Monitor,
+            _ => RunKind::Workflow,
+        };
+        let name = self
+            .get_definition(&instance.workflow_id)
+            .await
+            .map_or_else(|| instance.workflow_id.clone(), |def| def.workflow.name);
+        Some(RunSource::new(kind, instance.workflow_id, name))
     }
 
     /// What a run's turns descend from: the engine, for a run the person

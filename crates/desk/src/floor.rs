@@ -168,6 +168,16 @@ pub enum DecideRef {
     /// boss requests, asked when it first did: Allow lets it, Deny keeps
     /// it off. Only the person answers it.
     Hand { agent: String },
+    /// A batch of routed approvals the person is an approver of, by the
+    /// requests of it the Floor showed: the answer is given to each.
+    Batch {
+        batch: String,
+        request_ids: Vec<String>,
+    },
+    /// A need a newer hub answers in a way this one doesn't know: shown,
+    /// with nothing to answer it by here.
+    #[serde(other)]
+    Other,
 }
 
 /// A stretch of a turn that waited on the person: one per ask.
@@ -2394,5 +2404,24 @@ mod tests {
             progress.masked(),
             TurnOp::Progress { doing: Some(d), .. } if d == "sort code ••-••-••"
         ));
+    }
+
+    #[test]
+    fn a_batch_is_decided_by_its_requests_and_an_unknown_kind_is_read_as_other() {
+        let batch = DecideRef::Batch {
+            batch: "b1".into(),
+            request_ids: vec!["r1".into(), "r2".into()],
+        };
+        let said = serde_json::to_value(&batch).unwrap();
+        assert_eq!(
+            said,
+            serde_json::json!({ "kind": "batch", "batch": "b1", "requestIds": ["r1", "r2"] })
+        );
+        assert_eq!(serde_json::from_value::<DecideRef>(said).unwrap(), batch);
+        assert_eq!(
+            serde_json::from_value::<DecideRef>(serde_json::json!({ "kind": "newer", "x": 1 }))
+                .unwrap(),
+            DecideRef::Other
+        );
     }
 }

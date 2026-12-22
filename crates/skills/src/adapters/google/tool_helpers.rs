@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use eyre::Result;
+use workforce_agent::tools::view::{ApprovalView, FieldKind, FieldSpec, Undo, ViewSpec};
 use workforce_agent::tools::{SurfaceEffect, Tool, ToolResult};
 
 use super::api::{GoogleApi, GoogleApis};
@@ -92,6 +93,46 @@ pub const READS: &[&str] = &[
     "google.slides.list_slides",
 ];
 
+const GMAIL_SEND: ViewSpec = ViewSpec {
+    one: "send an email",
+    many: "send {n} emails",
+    service: "Gmail",
+    connection: &["/workspace", "/account"],
+    fields: &[
+        FieldSpec::new("To", FieldKind::Mono, &["/to"]),
+        FieldSpec::new("Cc", FieldKind::Mono, &["/cc"]),
+        FieldSpec::new("Subject", FieldKind::Text, &["/subject"]),
+        FieldSpec::new("Message", FieldKind::Text, &["/body", "/html_body"]),
+    ],
+    undo: Undo::Irreversible,
+};
+
+const GMAIL_DRAFT_SEND: ViewSpec = ViewSpec {
+    one: "send an email draft",
+    many: "send {n} email drafts",
+    fields: &[FieldSpec::new("Draft", FieldKind::Mono, &["/draft_id"])],
+    ..GMAIL_SEND
+};
+
+const CHAT_SEND: ViewSpec = ViewSpec {
+    one: "send a message",
+    many: "send {n} messages",
+    service: "Google Chat",
+    fields: &[
+        FieldSpec::new("To", FieldKind::Mono, &["/space", "/user", "/email"]),
+        FieldSpec::new("Message", FieldKind::Text, &["/text"]),
+    ],
+    ..GMAIL_SEND
+};
+
+/// How an approval card shows each Google write that declares it.
+const VIEWS: &[(&str, ViewSpec)] = &[
+    ("google.gmail.send", GMAIL_SEND),
+    ("google.gmail.draft_send", GMAIL_DRAFT_SEND),
+    ("google.chat.messages_send", CHAT_SEND),
+    ("google.chat.dm_send", CHAT_SEND),
+];
+
 /// The reads of the person's account ([`READS`]) that return what others
 /// wrote: files found, contacts and people. A turn that reads one is
 /// guarded from then on, as by [`OUTSIDE_READS`].
@@ -145,6 +186,13 @@ impl Tool for GoogleTool {
 
     fn surface_effect(&self, input: &serde_json::Value) -> Option<SurfaceEffect> {
         self.effect.map(|effect| effect(input))
+    }
+
+    fn approval_view(&self, input: &serde_json::Value) -> Option<ApprovalView> {
+        VIEWS
+            .iter()
+            .find(|(name, _)| *name == self.name)
+            .map(|(_, view)| view.render(input))
     }
 
     fn reads_outside_content(&self) -> bool {
@@ -539,5 +587,21 @@ mod tests {
     fn optional_array_returns_none_for_invalid_shape() {
         let input = json!({ "x": 42 });
         assert!(optional_array(&input, "x").is_none());
+    }
+
+    #[test]
+    fn a_gmail_send_is_shown_by_its_recipients_and_subject() {
+        let (_, view) = VIEWS
+            .iter()
+            .find(|(name, _)| *name == "google.gmail.send")
+            .unwrap();
+        let shown = view.render(
+            &json!({ "to": "sam@example.com", "subject": "Hi", "html_body": "<p>Hello</p>" }),
+        );
+        assert_eq!(shown.action.sentence(1), "send an email in Gmail");
+        assert_eq!(
+            shown.summary(),
+            "To: sam@example.com · Subject: Hi · Message: <p>Hello</p>"
+        );
     }
 }

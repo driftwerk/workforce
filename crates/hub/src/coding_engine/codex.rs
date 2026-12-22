@@ -1141,6 +1141,7 @@ fn result_of(
         text,
         engine: String::new(),
         model: Some(model.to_string()),
+        served_model: None,
         exit_code,
         duration,
         input_tokens: spent.input_tokens.into(),

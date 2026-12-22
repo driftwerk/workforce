@@ -13,6 +13,7 @@ use reqwest::Method;
 use serde_json::{json, Map, Value};
 
 use workforce_agent::security::external_content::wrap_external_content;
+use workforce_agent::tools::view::ViewSpec;
 
 use super::super::client::{clamp_page, clamp_per_page, FreeAgentClient, Payload};
 use crate::adapters::utils::coerce_to_u64;
@@ -65,6 +66,9 @@ pub(super) struct ToolSpec {
     pub schema: Value,
     pub access: Access,
     pub handler: Handler,
+    /// How an approval card shows a call; `None` describes it from its
+    /// name and schema.
+    pub view: Option<ViewSpec>,
 }
 
 impl ToolSpec {
@@ -80,6 +84,7 @@ impl ToolSpec {
             schema,
             access: Access::Reads,
             handler,
+            view: None,
         }
     }
 
@@ -95,9 +100,21 @@ impl ToolSpec {
             schema,
             access: Access::Writes,
             handler,
+            view: None,
+        }
+    }
+
+    /// It, shown on an approval card as `view` declares.
+    pub(super) fn viewed(self, view: ViewSpec) -> Self {
+        Self {
+            view: Some(view),
+            ..self
         }
     }
 }
+
+/// The connection a FreeAgent call acts on: the business it names.
+pub(super) const CONNECTION: &[&str] = &["/workspace"];
 
 /// A FreeAgent collection: its path, the singular name its request body
 /// and answers are keyed by (`invoices`, `invoice`), and what names one

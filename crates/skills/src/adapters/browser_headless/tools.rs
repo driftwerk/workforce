@@ -7,6 +7,7 @@ use futures::FutureExt;
 use serde_json::{json, Value};
 use tracing::warn;
 
+use workforce_agent::tools::view::ApprovalView;
 use workforce_agent::tools::{Tool, ToolResult};
 
 use super::client::BrowserClient;
@@ -80,6 +81,14 @@ impl Tool for BrowserTool {
     /// capped, so two fills can be told apart.
     fn approval_summary(&self, input: &Value) -> Option<String> {
         (self.spec.name == "browser.fill").then(|| fill_summary(input))
+    }
+
+    fn approval_view(&self, input: &Value) -> Option<ApprovalView> {
+        let site = match input["url"].as_str() {
+            Some(url) => super::address::origin_of(url),
+            None => super::client::origin_now(),
+        };
+        ApprovalView::of_browser(self.spec.name, site.as_deref(), input)
     }
 
     async fn execute(&self, input: Value) -> Result<ToolResult> {
