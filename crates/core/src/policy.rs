@@ -191,6 +191,10 @@ pub struct PolicyContext {
     /// says nothing and its name decides.
     #[serde(default)]
     pub writes: Option<bool>,
+    /// Desk's board sync makes this call of its board's
+    /// ([`crate::desk::syncs_a_board`]), for the person whose board it is.
+    #[serde(default)]
+    pub board_sync: bool,
 }
 
 impl PolicyContext {
@@ -201,6 +205,7 @@ impl PolicyContext {
             task_id: None,
             role: None,
             writes: None,
+            board_sync: false,
         }
     }
 }

@@ -2863,6 +2863,7 @@ impl AgentService {
             arguments: self.config.tools.validation.mode,
             // The turn's guard when a guarded turn (a monitor's, a
             // workflow step's, a resumed one) binds them.
+            board_sync: false,
             content_guard: workforce_agent::runner::caller_content_guard(),
         }
     }

@@ -58,6 +58,10 @@ pub struct ToolGates {
     pub on_its_own: bool,
     pub arguments: ArgumentValidation,
     pub content_guard: Option<Arc<ContentGuard>>,
+    /// The caller is Desk's board sync, the person's own program: the
+    /// hub's defaults never ask about its board's calls
+    /// ([`workforce_core::desk::syncs_a_board`]); its rules still decide.
+    pub board_sync: bool,
 }
 
 impl From<&RunnerConfig> for ToolGates {
@@ -73,6 +77,7 @@ impl From<&RunnerConfig> for ToolGates {
             on_its_own: crate::runner::acting_on_its_own(),
             arguments: config.arguments,
             content_guard: None,
+            board_sync: false,
         }
     }
 }
@@ -187,6 +192,13 @@ fn gate_with(
         tool_name,
         input,
     );
+    let request = PolicyRequest {
+        context: PolicyContext {
+            board_sync: gates.board_sync && workforce_core::desk::syncs_a_board(tool_name),
+            ..request.context
+        },
+        ..request
+    };
     let response = policy.evaluate(&request);
     let response = apply_capability_gate(gates, response, tool_name, input);
     let response = apply_cascade_gate(gates, response, tool_name);
@@ -1435,6 +1447,7 @@ mod tests {
             computer_gate: None,
             arguments: ArgumentValidation::default(),
             content_guard: None,
+            board_sync: false,
         }
     }
 
@@ -3061,7 +3074,8 @@ mod tests {
 
         /// On a hub without Desk, the hub's default asks an agent that acts
         /// on its own before a connector write, and a call its tool says
-        /// only reads runs.
+        /// only reads runs. Desk's board sync is never asked about its
+        /// board's calls, and is about any other.
         #[test]
         fn a_team_hubs_default_asks_an_agent_on_its_own_before_a_connector_write() {
             let tools = registry();
@@ -3099,6 +3113,21 @@ mod tests {
                     "{tool} should run"
                 );
             }
+            let syncing = ToolGates {
+                board_sync: true,
+                ..acting(true)
+            };
+            let synced = |tool: &str, input: Value| {
+                as_user(|| gate_tool_call(&syncing, &policy, &tools, tool, &input))
+            };
+            assert!(matches!(
+                synced("linear.issue_create", serde_json::json!({})),
+                GateOutcome::Execute { .. }
+            ));
+            assert!(matches!(
+                synced("freeagent.api", serde_json::json!({"method": "POST"})),
+                GateOutcome::RequireApproval { .. }
+            ));
         }
 
         struct Kinded(&'static str, Requirement);

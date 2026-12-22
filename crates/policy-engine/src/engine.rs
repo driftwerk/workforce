@@ -94,7 +94,8 @@ impl PolicyEngine {
 
     /// Set the hub's defaults: where the first rule a call matches is the
     /// catch-all `*` and no rule names the call, the most restrictive of
-    /// that rule and every matching default decides. A default never opens
+    /// that rule and every matching default decides. A board's own sync is
+    /// never held by them: the person made the change it carries. A default never opens
     /// a call no rule matches, and any rule naming the call overrides it.
     /// An ask from a default reads [`DEFAULT_ASK`] and offers no "always".
     pub fn with_defaults(mut self, rules: Vec<PolicyRule>) -> Self {
@@ -117,14 +118,16 @@ impl PolicyEngine {
         let named = || rules().any(|rule| names(rule) && matches(rule, request));
         let ruled = matched.map(|rule| (rule, self.decide(rule, &request.parameters)));
         let decided = match ruled {
-            Some((rule, decision)) if !names(rule) => match self.fallback(request) {
-                Some((default, tighter))
-                    if restrictiveness(&tighter) > restrictiveness(&decision) && !named() =>
-                {
+            Some((rule, decision)) if !names(rule) && !request.context.board_sync => {
+                match self.fallback(request) {
                     Some((default, tighter))
+                        if restrictiveness(&tighter) > restrictiveness(&decision) && !named() =>
+                    {
+                        Some((default, tighter))
+                    }
+                    _ => Some((rule, decision)),
                 }
-                _ => Some((rule, decision)),
-            },
+            }
             ruled => ruled,
         };
         let elapsed_us = start.elapsed().as_micros() as u64;
@@ -1002,6 +1005,33 @@ rules:
         ));
         assert!(asks_by_default(
             &engine.evaluate(&said("linear.issue_get", true))
+        ));
+    }
+
+    #[test]
+    fn a_boards_own_sync_is_never_held_by_the_defaults_and_still_by_a_rule() {
+        let syncing = |tool: &str| PolicyRequest {
+            context: PolicyContext {
+                board_sync: true,
+                ..PolicyContext::empty()
+            },
+            ..make_request("dev", tool)
+        };
+        let defaults = PolicyEngine::from_yaml(ALLOW_ALL)
+            .unwrap()
+            .with_defaults(connector_writes_ask());
+        assert!(defaults
+            .evaluate(&syncing("linear.issue_create"))
+            .decision
+            .is_allowed());
+        let ruled = PolicyEngine::from_yaml(
+            "rules:\n  - name: jira-asks\n    scope: global\n    tool: \"jira.*\"\n    action: ask\n  - name: allow-all\n    scope: global\n    tool: \"*\"\n    action: allow\n",
+        )
+        .unwrap()
+        .with_defaults(connector_writes_ask());
+        assert!(matches!(
+            ruled.evaluate(&syncing("jira.create_issue")).decision,
+            PolicyDecision::RequireApproval { .. }
         ));
     }
 }

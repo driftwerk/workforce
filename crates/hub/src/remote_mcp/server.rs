@@ -352,6 +352,7 @@ async fn serve(
         access = access.for_a_turn();
     }
     let mut gates = service.tool_gates(crate::desk_surface::allows());
+    gates.board_sync = program;
     if caller.as_member {
         held_to_member(&mut gates);
     }
@@ -416,17 +417,8 @@ pub const DEVICE_SURFACE_EXTRA: &[&str] = &["help", "identity.whoami"];
 /// `surface` narrowed to the device surface, by exact names only.
 fn device_surface(surface: &ToolRegistry) -> ToolRegistry {
     let narrowed = ToolRegistry::empty_like(surface);
-    workforce_core::desk::BOARD_SYNC_JIRA_TOOLS
-        .iter()
-        .chain(workforce_core::desk::BOARD_SYNC_JIRA_PICK_TOOLS)
-        .chain(workforce_core::desk::BOARD_SYNC_LINEAR_TOOLS)
-        .chain(workforce_core::desk::BOARD_SYNC_GITHUB_TOOLS)
-        .chain(workforce_core::desk::BOARD_SYNC_GITHUB_PICK_TOOLS)
-        .chain(workforce_core::desk::BOARD_SYNC_IDENTITY_TOOLS)
-        .chain(workforce_core::desk::BOARD_SYNC_WORKSPACE_TOOLS)
-        .chain(workforce_core::desk::BOARD_SYNC_VIEW_TOOLS)
-        .chain(workforce_core::desk::BOARD_SYNC_ORDER_TOOLS)
-        .chain(DEVICE_SURFACE_EXTRA)
+    workforce_core::desk::board_sync_tools()
+        .chain(DEVICE_SURFACE_EXTRA.iter().copied())
         .filter_map(|name| surface.get(name))
         .for_each(|tool| narrowed.register(tool));
     narrowed
@@ -1042,6 +1034,7 @@ mod tests {
                     on_its_own: false,
                     computer_gate: None,
                     arguments: workforce_agent::tools::arguments::ArgumentValidation::default(),
+                    board_sync: false,
                     content_guard: None,
                 },
                 policy: Arc::new(
