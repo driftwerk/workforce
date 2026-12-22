@@ -1,0 +1,367 @@
+# Calendars in Desk (DW-981)
+
+## Design brief (verbatim)
+
+> Please design a full solution correctly and ensure you don't miss anything or cause any bugs and you handle any edge cases.
+> Please design a robust, elegant, production quality engineering solution that employs idiomatic code using a functional programming style and follows the existing codebase tech patterns.
+> Please make sure to design the most elegant and best solution possible from both a code and an architectural perspective
+> Please ensure you specify that there should be no todos or partial implementations and make sure to design appropriate tests.
+> Please ensure the design specifies to not write any comments that are not absolutely needed and to not create excess code duplication.
+
+## Goal
+
+Desk gets a **Calendars** section in the sidebar, beside Boards and Grids. A person can:
+- start a new Desk calendar;
+- bring in calendars they already have, from several places and several accounts at once;
+- see them all together in one view (day, week, month or agenda), each with its own colour and an on/off tick;
+- keep saved views such as "Everything", "Work only" and "Family";
+- find a free time across everything shown, and across teammates;
+- let agents read the combined calendar, find free time, and hold or create events with the person's go-ahead.
+
+The approved mockup (four artboards: Main, AddCalendar, Month, Chat) is the reference for every screen. The ask-first step uses Desk's **real** approval card (`chat/BatchCard`), not the mockup's amber card.
+
+## Rules for the implementation
+
+- **Complete PRs.** No TODOs and no partial implementations. Every PR ships something whole and usable.
+- **Code style.** Idiomatic, functional Rust and TypeScript that follow the patterns already there:
+  - the Library (`crates/hub/src/library`): an async store trait with memory and Postgres backends, `install()`, `ops.rs` shared by tools and routes, `take_due … FOR UPDATE SKIP LOCKED` leases and `settle`;
+  - the feed runner's `GovernedInvoker` path for every unattended read of a connector;
+  - the `DeskSignal` push and the `desk.*` link features;
+  - Desk's Needs you (`src/needs`): `api.ts`, a Zustand `store.ts`, a section and a view.
+- **Comments.** Write only the ones that are strictly needed.
+- **No duplicated code.** One combined-calendar service serves the routes, the tools and (phase 5) the feed. One recurrence expander serves Desk events, ics and CalDAV. One free-time function serves the UI, the tools and the chat card. One `When` type and one serialiser in each language.
+- **Migrations.** Additive only, in the store's own folder `crates/hub/migrations_calendars/` (schema `calendars`), with a `track_dir` line in `build.rs` and a line in `migrations.lock`. Its own folder never races other stores' version numbers.
+- **Replicas.** Everything works with two or more hub replicas. Nothing that matters is held in one process.
+- **Plain words.** Every message a person reads, and every tool result an agent reads, is in plain words. Ids appear only inside brackets.
+- **Tests use fakes.** No test reads a real calendar, triggers a real EventKit prompt, or writes to a real Google account.
+
+## Concepts
+
+### Calendars, sources and where they live
+
+A **calendar** is a row the person keeps on their **own local hub** (the hub Desk runs), the way dashboards are. It has:
+- an owner (a person);
+- a **source**: where its events come from;
+- a name, a **colour slot** (1–8) and whether it is **shown**;
+- the **agent** whose tools read it (for Google: the agent whose Google connection it uses; for the others: the agent that added it);
+- a position.
+
+| Source | Events kept where | Reads | Writes | Phase |
+|---|---|---|---|---|
+| `desk` | Postgres, `calendars.events` | the store | straight away | 1 |
+| `google { account, calendar }` | Google; nothing cached | `google.calendar.events` through the feed runner's `GovernedInvoker`, as the owner | ask first | 1 (reads, agent writes), 4 (UI writes) |
+| `ics { url, every_secs }` | Postgres, `calendars.ics_snapshots` (parsed) | the snapshot, refreshed on a schedule under a lease | never: read-only | 1 |
+| `mac { calendar }` | Postgres mirror, `calendars.mirrored` | the mirror; kept by Desk.app over its native link | ask first, relayed to Desk.app | 2 |
+| `caldav { account, href }` | the CalDAV server; nothing cached | CalDAV `REPORT calendar-query`, read-through | ask first | 3 |
+
+Why Google and CalDAV are read through and not cached: they are fast, a cache would be one more copy of personal data to keep correct, and read-through holds on any number of replicas with no state. ics needs a cache (a link is fetched on a schedule, not per view). Mac needs a mirror because only Desk.app can read EventKit (see phase 2), and agents must see Mac calendars while Desk's window is closed.
+
+Calendar **colour** is a slot, not a hex. Slot *n* renders as Desk's `--series{n}` token, so every theme colours calendars its own way. A calendar imported from Google takes the slot nearest Google's own colour on first add; the person can change it.
+
+Desk shows Calendars when its local hub declares the `desk.calendars` feature on its link.
+
+### Events and time
+
+```rust
+enum When {
+    Timed { start: DateTime<Utc>, end: DateTime<Utc>, zone: Option<Tz> },
+    AllDay { start: NaiveDate, end: NaiveDate },   // end exclusive, floating
+}
+```
+
+- Timed events are instants. `zone` is the zone they were made in, which matters for recurrence (a 09:00 weekly meeting in London stays at 09:00 London across daylight-saving changes) and for showing "09:00 London" to a viewer elsewhere.
+- **All-day events are floating dates.** They never shift with the viewer's zone. A window `[from, to)` includes an all-day event when its dates overlap the window's dates in the viewer's zone (`zone`, sent by Desk and by tools).
+- An event with `end <= start` is refused on save. An all-day event with no end lasts one day.
+- In JSON a `When` is `{ "start": "<RFC3339>", "end": "<RFC3339>", "zone"?: "Europe/London" }` or `{ "date": "2026-12-25", "until": "2026-12-26" }`. One serde shape, mirrored by one TypeScript type.
+
+An **occurrence** is what a view shows: an event, or one instance of a recurring one.
+
+```json
+{ "calendar": "<uuid>", "id": "<source event id>", "occurrence": "<RFC3339 original start>"?,
+  "title": "Team standup", "when": {...}, "location"?: "...", "notes"?: "...",
+  "busy": true, "recurring": true, "attendees"?: [{ "email": "...", "name"?: "...", "response"?: "accepted" }],
+  "link"?: "https://...", "editable": true }
+```
+
+`busy` is false for events marked free (Google `transparency: transparent`, ics `TRANSP:TRANSPARENT`) and for declined invitations. Free time ignores events that are not busy.
+
+### Recurrence
+
+- One expander, `calendars::recur::expand(event, window, zone) -> Vec<Occurrence>`, uses the `rrule` crate with `RRULE`, `RDATE`, `EXDATE` and overridden instances (`RECURRENCE-ID`). It serves Desk events, ics and (phase 3) CalDAV.
+- Expansion is in the event's own zone, so local times hold across daylight saving. A rule with no zone is expanded in UTC.
+- Expansion is bounded: at most 1000 occurrences per event per window, and windows are at most 92 days. A rule that would exceed the bound yields the first 1000 and the result says it was cut.
+- An unparseable rule shows the first instance only and the calendar's problem line says which event's rule couldn't be read.
+- Google is asked with `single_events=true`, so Google expands its own and returns instance ids that edit "this one".
+- **Editing recurring Desk events** (agents in phase 1, the UI in phase 4) takes `scope: "this" | "following" | "all"`:
+  - `this` writes an override row (`series`, `occurrence`) or, for a delete, adds the occurrence to `exdates`;
+  - `following` ends the series before the occurrence (`UNTIL`) and starts a new series from it with the change;
+  - `all` changes the series; overrides keep their own changed fields.
+
+### The combined calendar
+
+`calendars::combined::read(parts, owner, Ask { from, to, zone, calendars }) -> Combined { occurrences, problems, cut }`:
+1. Takes the owner's calendars (a saved view's, or every shown one).
+2. Reads each source concurrently (`futures::future::join_all`), each with a 20 s timeout.
+3. Expands recurrence where the source didn't.
+4. Removes duplicates (phase 2): a Mac event and a Google event with the same iCalendar UID and start show once, from the Google calendar, which says "also on this Mac".
+5. Sorts by start, all-day first on each day.
+
+A source that fails never fails the read: its calendar gets a **problem** in plain words ("Google said the work account needs signing in again. Ask Desk to reconnect it."), and the others still show. Windows over 92 days are refused ("Ask for at most 92 days at a time.").
+
+### Free time
+
+`calendars::free::find(busy, Ask { from, to, minutes, day: (start, end), days, zone }) -> Vec<Slot>` is pure:
+- busy intervals are the shown calendars' busy occurrences, all-day busy events included as whole days, plus teammates' busy times (from `google.calendar.freebusy`);
+- it merges them, inverts them within each day's working hours (default 09:00–17:00 in `zone`, weekdays) and keeps the gaps at least `minutes` long;
+- it rounds starts up to the next quarter hour;
+- each slot says who is free (`everyone`, or the names left out when `minimum` allows some to be busy).
+
+The UI's "Find a free time" draws the same slots on the grid. The chat card (phase 5) draws them as the day strip.
+
+### Privacy
+
+Calendar contents are personal, the same as mail.
+- Calendars, events, snapshots, views and mirrors are the owner's alone. Every store call takes the owner; every route and tool uses the turn's or request's person. Nothing is ever shared with another person, and no route serves one person's calendar to another.
+- The mockup's "Who can see it" select becomes the fixed line "Only you can see it". There is no team sharing; imported calendars are never shared either.
+- `calendar.events`, `calendar.free_time` (it returns event titles of the person's own) and the Google reads they make declare `reads_outside_content`, so a turn that reads them is guarded against invitations that try to steer it, as with mail.
+- The Library refuses `shared: true` for a feed whose tool is `calendar.*` or `google.calendar.*`, beside the refusal it already makes for `email.` (one predicate, `library::tools::reads_the_persons_own`).
+- Calendars are not added to `connector_binding::PERSONAL`: that would switch on bank masking everywhere. Their privacy comes from being owner-only.
+- iCloud's app-specific password (phase 3) is kept in the person's vault tier through Connections, never in Postgres.
+
+### Asking before writes
+
+- **Desk calendars** save straight away, with Undo in the UI (phase 4 adds Undo to moves; phase 1 has Undo for quick-create and delete).
+- **Agents** writing to a connected calendar go through the normal tool dispatch. `calendar.create_event`, `update_event` and `delete_event` hold a call to a connected calendar for the person with `Tool::approval_requirement_for`, which the gate composes last, so no policy or saved allow can skip it. `Tool::approval_view` renders it on the real card in plain words ("add an event to Work (Google, work account)", with Title, When, Calendar, Guests). After the go-ahead, the tool runs the source's own write (for Google, `google.calendar.create|update|delete` from the agent's registry, in the same turn and as the same person).
+- **The Google tools' own card.** `google.calendar.create`, `update` and `delete` get `ViewSpec`s in `tool_helpers::VIEWS`, so an agent calling them directly also gets a plain-words card.
+- **The person in the UI** (phase 4): moving, resizing or quick-creating on a connected calendar posts to `POST /api/desk/calendars/act`. The hub runs the matching `calendar.*` call as the person through the full tool path in the boss's agent. The person's click is the go-ahead for exactly that call (DW-970); a call that still needs asking (an agent acting on its own, a stale version) lands as a batch and Desk shows that `BatchCard` inside the popover. A successful act keeps its inverse in `calendars.undo` for 10 minutes for the toast's Undo.
+
+### Agent-first setup
+
+- `calendar.connect` adds a Google calendar of a connected account, an ics link, a new Desk calendar, or (phase 2) a Mac calendar, all without the person typing an id.
+- When the Google account isn't connected yet, it answers with the next step in words: "Your personal Google account isn't connected. I can start its sign-in with `connection.setup`; you'll pick the account in your browser." The agent then runs the existing connection setup; nothing new is needed for sign-in.
+- The AddCalendar sheet's "Or ask Desk" box sends the text to the boss chat with a calendars hint, and the reply's changes show live by the `calendars_changed` signal.
+
+## Storage
+
+`crates/hub/migrations_calendars/`, schema `calendars`:
+
+```sql
+-- V001__calendars.sql (phase 1)
+CREATE TABLE calendars (
+  id uuid PRIMARY KEY, owner text NOT NULL,
+  kind text NOT NULL CHECK (kind IN ('desk','google','ics','mac','caldav')),
+  account text NOT NULL DEFAULT '', remote text NOT NULL DEFAULT '',
+  name text NOT NULL, colour smallint NOT NULL CHECK (colour BETWEEN 1 AND 8),
+  shown boolean NOT NULL DEFAULT true, writable boolean NOT NULL,
+  agent text NOT NULL, every_secs integer, position integer NOT NULL,
+  created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
+CREATE UNIQUE INDEX calendars_source ON calendars (owner, kind, account, remote) WHERE kind <> 'desk';
+CREATE INDEX calendars_owner ON calendars (owner, position);
+
+CREATE TABLE events (
+  id uuid PRIMARY KEY, calendar uuid NOT NULL REFERENCES calendars ON DELETE CASCADE,
+  series uuid REFERENCES events ON DELETE CASCADE, occurrence timestamptz,
+  title text NOT NULL, notes text NOT NULL DEFAULT '', location text NOT NULL DEFAULT '',
+  starts_at timestamptz, ends_at timestamptz, start_date date, end_date date, zone text,
+  busy boolean NOT NULL DEFAULT true, rrule text, exdates timestamptz[] NOT NULL DEFAULT '{}',
+  revision integer NOT NULL DEFAULT 1, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL,
+  CHECK ((starts_at IS NOT NULL AND ends_at > starts_at AND start_date IS NULL)
+      OR (start_date IS NOT NULL AND end_date > start_date AND starts_at IS NULL)));
+CREATE INDEX events_calendar ON events (calendar, starts_at, start_date);
+CREATE UNIQUE INDEX events_override ON events (series, occurrence) WHERE series IS NOT NULL;
+
+CREATE TABLE ics_snapshots (
+  calendar uuid PRIMARY KEY REFERENCES calendars ON DELETE CASCADE,
+  events jsonb, fingerprint text, error text, failures integer NOT NULL DEFAULT 0,
+  fetched_at timestamptz, next_at timestamptz NOT NULL, lease_until timestamptz);
+CREATE INDEX ics_snapshots_due ON ics_snapshots (next_at);
+
+CREATE TABLE views (
+  id uuid PRIMARY KEY, owner text NOT NULL, name text NOT NULL,
+  calendars uuid[] NOT NULL, position integer NOT NULL,
+  created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL);
+CREATE UNIQUE INDEX views_name ON views (owner, lower(name));
+```
+
+- Only `calendars.owner` and `views.owner` name people; both are claimed by a new `Calendars` identity category in `schema_guard`.
+- **Phase 2:** `V002__mirrored.sql` adds `mirrored (calendar, uid, occurrence_key, event jsonb, starts_at, ends_at, PRIMARY KEY (calendar, occurrence_key))` and `mirror_state (calendar, synced_from, synced_to, synced_at)`.
+- **Phase 4:** `V003__undo.sql` adds `undo (id, owner, call jsonb, inverse jsonb, done_at, undone_at)`.
+- **Identity merge and delete:** `reassign(from, into)` moves calendars and views (renaming a clashing view "Name (2)"); `forget(owner)` deletes them (events and snapshots cascade); suspend changes no rows, and reads as a suspended person stop because the runner asks `held` first.
+- **Pruning:** ics snapshots of deleted calendars cascade; phase 4's undo rows older than a day are pruned hourly on every replica (by age, so twice is harmless).
+
+## ics subscriptions
+
+- `webcal://` and `webcals://` become `https://`. Only `https` (and `http` to a public address) are fetched.
+- Every fetch goes through the agent runtime's SSRF guard (`workforce_agent::security::ssrf`: `check_url_for_ssrf` and `ssrf_safe_client`, the ones `http.*` and the web tools use): private, loopback and link-local addresses are refused, including after redirects (at most 5).
+- A response over 10 MiB, or that isn't `text/calendar` or parseable ics, fails with words ("That link didn't give a calendar.").
+- `If-None-Match` / `If-Modified-Since` are sent from the last fetch; a 304 keeps the snapshot and moves `next_at`.
+- Refresh choices: every 15 minutes, every hour (default) or every day. A failure backs off `min(every × 2^failures, 1 day)` and keeps the last good events with the error beside them.
+- The refresh loop runs on every replica every 30 s and takes due snapshots with `FOR UPDATE SKIP LOCKED`, limit 8, a 2-minute lease; `settle` writes the result and, when the fingerprint changed, signals `DeskSignal::Calendars` to the owner. A new ics calendar is due at once.
+- Parsing uses the `icalendar` crate (parser): `VEVENT`s with `UID`, `SUMMARY`, `DTSTART`/`DTEND`/`DURATION` (with `TZID`, `VALUE=DATE` and floating times), `RRULE`, `RDATE`, `EXDATE`, `RECURRENCE-ID`, `LOCATION`, `DESCRIPTION`, `URL`, `TRANSP`, `STATUS:CANCELLED` (dropped). Unknown `TZID`s fall back to UTC and are named in the problem line. At most 20 000 events are kept per link.
+
+## Agent tools
+
+`calendar.*` is registered like `library.*` on every agent, added to the remote MCP `DEFAULT_TOOLS_ALLOW` and `FAMILY_TOPICS`, and has an end-user docs page (`concepts/calendars`).
+
+| Tool | Does | Effect | Phase |
+|---|---|---|---|
+| `calendar.list` | The person's calendars (source in words, colour, shown, writable, any problem) and saved views. | reads | 1 |
+| `calendar.events` | The combined calendar for a window (`from`, `to`, `view` or `calendars`, `search`), at most 92 days. | reads; outside content | 1 |
+| `calendar.free_time` | Free slots of at least `minutes` across the shown calendars, within working hours, optionally with teammates (`people`: emails, read with `google.calendar.freebusy` on a work account). | reads; outside content | 1 |
+| `calendar.connect` | Adds a Google calendar of a connected account (`google: {account, calendar?}`; with no calendar it lists that account's calendars), an ics link, or a new Desk calendar. Phase 2 adds `mac`, phase 3 `icloud`. | none | 1 |
+| `calendar.change` | Renames, recolours, shows, hides or removes a calendar; saves, renames or removes a view. | none | 1 |
+| `calendar.create_event` | Creates an event, a hold (`hold: true`: busy, titled "… (hold)", no guests) or an invite (`attendees`, Google sends the invitations). Desk calendars at once; connected ones ask first. | Desk: none; connected: held for the person | 1 |
+| `calendar.update_event` | Changes an event; `scope` for recurring ones. | same | 1 |
+| `calendar.delete_event` | Deletes an event; `scope` for recurring ones. | same | 1 |
+| `calendar.show` | The line that shows a free-time day strip inline in the reply. | none | 5 |
+
+- Every call is the turn's person's (`desk_jobs::current_person()`), on their own calendars.
+- `reach()` is `Reads` for list, events and free_time; `effect()` is `Effect::None` for all (they don't touch the computer); the hold for connected calendars is `approval_requirement_for`, tested.
+- A Google call needs the agent to have the Google tools; when it doesn't, the answer says which agent has the account ("Your work Google account is connected for Desk, not for this agent.").
+- Times in and out are RFC3339; a bare local time is read in `zone` (default: the hub's zone setting for the person, else UTC).
+
+## REST, for Desk
+
+Merged in `desk_routes`, authenticated by `HubConversations::person`, on the person's own hub.
+
+| Route | Does |
+|---|---|
+| `GET /api/desk/calendars` | `{ calendars, views, sources: { mac, caldav } }` |
+| `POST /api/desk/calendars` | Body `{desk:{name,colour}}`, `{google:{account,calendar,name?,colour?}}` or `{ics:{url,name,every_secs}}`. `{ calendar }` |
+| `PATCH /api/desk/calendars/{id}` | `{name?, colour?, shown?}` → `{ calendar }` |
+| `DELETE /api/desk/calendars/{id}` | Removes it (a Desk calendar's events with it). |
+| `GET /api/desk/calendars/google` | `{ accounts: [{ account, email?, problem?, calendars: [{ id, name, colour, writable, primary, added? }] }] }`: each Google connection the boss agent can use, and its calendars. |
+| `GET /api/desk/calendars/events?from&to&zone&view?` | `{ occurrences, problems: [{calendar, said}], cut }` |
+| `POST /api/desk/calendars/free` | `{ from, to, zone, minutes, day_start?, day_end?, weekends?, view? }` → `{ slots }` |
+| `POST /api/desk/calendars/{id}/events` | Create on a Desk calendar. `{ occurrence }` |
+| `PATCH /api/desk/calendars/{id}/events/{event}` | `{ title?, when?, notes?, location?, busy?, rrule?, scope?, occurrence?, revision }`, compare-and-swapped on `revision`. |
+| `DELETE /api/desk/calendars/{id}/events/{event}?scope&occurrence` | Delete on a Desk calendar. |
+| `POST /api/desk/calendars/views`, `PATCH/DELETE …/views/{id}` | Saved views. |
+| `POST /api/desk/calendars/act` | Phase 4: a UI write to a connected calendar. |
+
+Every write signals `DeskSignal::Calendars` (`calendars_changed`, feature `desk.calendars`) to the owner, through `session_push` over NATS to every replica's `/ws/desk` links. Desk reads the window again on that signal, on focus, and every 60 s while Calendars is open (Google and CalDAV changes made elsewhere have no push).
+
+## Module layout (hub)
+
+```
+crates/hub/src/calendars/
+  mod.rs        types (Calendar, Source, Colour, View), the CalendarStore trait, install(), changed()
+  when.rs       When, Occurrence, window overlap, JSON shape
+  recur.rs      RRULE/RDATE/EXDATE/override expansion
+  ics.rs        ics parsing into events; fetching through the URL guard
+  memory.rs     MemoryCalendars
+  postgres.rs   PostgresCalendars (schema calendars, take_due / settle for ics)
+  sources.rs    reading each source: desk, google (through the Runner), ics snapshot
+  combined.rs   the combined read and dedup
+  free.rs       free time
+  refresh.rs    the ics refresh loop on every replica
+  ops.rs        what tools and routes both do
+  tools.rs      calendar.* tools
+  routes.rs     /api/desk/calendars…
+  tests.rs      store contract (memory; Postgres in CI), recurrence, ics, combined, free, tools, routes
+```
+
+The Google reads use `library::refresh::Runner`'s production `HubRunner` path, generalised to a `ToolRunner` trait both modules use (`run(agent, owner, tool, args) -> Result<(Value, scopes), String>`), so there is one unattended gauntlet path. The feed runner keeps its feed-specific steps (inputs, select) on top of it.
+
+## Desk (workforce-desk)
+
+- **Views and sidebar.** `View` gains `calendars`; `restore/ui.ts` lists it. The sidebar gains a Calendars section (`calendars/CalendarsSection.tsx`, through `SideSection`): "Everything", each saved view, then "+ Add or new calendar".
+- **Store.** `calendars/store.ts` (Zustand): the local hub's calendars, views, the open view, the visible range and mode, and the occurrences per range, read again on `calendars_changed`, on focus and every 60 s while open. `calendars/api.ts` mirrors the routes.
+- **Pure layout.** `calendars/layout.ts`: week and day columns (overlapping events in lanes), month cells (four chips and "+n more"), agenda days, the now line, all-day rows, and conversion of `When` into the viewer's zone. Unit tested without React.
+- **Components** (matching the mockup, on Desk's tokens: `--surface`, `--raised`, `--sunken`, `--border`, `--text`, `--muted`, `--faint`, `--signal`, `--on-signal`, `--signal-soft`, `--done`, `--blocked`, `--series1..8`):
+  - `CalendarsView`: header (title, range, Today, Day/Week/Month/Agenda, Find a free time, + New event), the aside (mini month, calendars grouped by where they come from with ticks), and the grid;
+  - `WeekGrid` (day and week), `MonthGrid`, `AgendaList`, `MiniMonth`;
+  - `EventPopover`: title, when, "From *Work* · Google · work account", notes, Edit and Ask Desk;
+  - `QuickCreate`: title, from/to, which calendar; Desk calendars save at once with Undo; connected calendars arrive in phase 4 with the real `BatchCard`;
+  - `AddCalendar`: the sheet with Google (accounts and their calendars as toggles, "Connect another account" through Connections' sign-in), Calendar link, New Desk calendar, and (phase 2/3) This Mac and iCloud, plus "Or ask Desk".
+- Calendars shows only when the local hub declares `desk.calendars`.
+
+## Phase 2: every calendar on the Mac (EventKit)
+
+**Which process holds the permission.** The hub runs in **Desk Helper** (`desk-hubd`), started at login by `SMAppService` from the LaunchAgent `xyz.driftwerk.desk.helper`. A launchd-started program is its own *responsible process* for TCC; being inside Desk.app's bundle doesn't make it Desk, so a prompt from the hub would be attributed to "Desk Helper", a background program that may not be able to prompt at all, and would need its own usage string. Desk Agents and Desk Memory are the helper's children and inherit that. So:
+
+- **EventKit lives in Desk.app's own process** (the Tauri app), through `objc2-event-kit`. Desk.app is the foreground app the person sees, so the one prompt ("Desk would like to access your calendars") comes from Desk, once, when the person picks "Calendars on this Mac".
+  - Info.plist gains `NSCalendarsFullAccessUsageDescription` (macOS 14+) and `NSCalendarsUsageDescription` (macOS 13, Desk's minimum): "Desk shows your calendars beside your other ones, and adds events when you say so."
+  - `entitlements/Desk.entitlements` gains `com.apple.security.personal-information.calendars`, the hardened runtime's calendar resource access (Desk already carries `com.apple.security.device.audio-input` the same way). It is signed onto Desk.app only, not the helpers.
+  - It asks with `requestFullAccessToEventsWithCompletion:` on macOS 14+ and `requestAccessToEntityType:completion:` on 13, and reads `authorizationStatusForEntityType:` first so it never asks twice. Denied says "Calendar access is off for Desk. Turn it on in System Settings › Privacy & Security › Calendars," with a button opening that pane (`privacy::Pane::Calendars`).
+- **The native link.** Desk.app opens `GET /ws/desk/calendar` on the local hub with its device token, as Desk Helper does for the Chrome bridge (`desk_chrome`). Over it Desk.app sends the calendar list and events for the windows the hub asks for, and `changed` on `EKEventStoreChangedNotification`; the hub sends `sync {from, to}` and, for writes, `save` / `remove` calls with ids.
+- **The mirror.** The hub keeps Mac events in `calendars.mirrored` for a rolling window (30 days back, 400 days ahead), resyncing on connect, on `changed`, and daily. Reads (UI, agents, feeds) come from the mirror, so agents see Mac calendars while Desk's window is closed; each Mac calendar says when it was last synced if that is more than an hour ago.
+- **Writes** are relayed to Desk.app while the link is up, after the same ask-first; with no link they're refused in words ("Open Desk on your Mac to change Apple calendars.").
+- **Dedup.** A Mac calendar that is the same Google calendar the person also connected directly shows each event once (by iCalendar UID and start).
+- **Replicas.** The Mac source exists only on the hub Desk runs locally, which is one process by construction; the mirror is in Postgres, so nothing is lost on restart.
+- Tests: the link protocol against a fake EventKit; Desk's TS for the permission states; no test triggers a real prompt.
+
+## Phase 3: iCloud by CalDAV
+
+- A Connections connector `icloud_calendar` with fields Apple ID email and app-specific password, kept at the person's vault tier; Test does a `PROPFIND` for the principal.
+- Discovery: `current-user-principal` → `calendar-home-set` → the calendars (`displayname`, `calendar-color`, `supported-calendar-component-set` with `VEVENT`).
+- Reads: `REPORT calendar-query` with a `time-range`, parsed by `ics.rs`, expanded by `recur.rs`. Writes: `PUT` with `If-Match` (ETag) and `DELETE`, after the same ask-first; a 412 says "It changed in iCloud meanwhile; here it is now."
+- The AddCalendar "iCloud without a Mac" pane, and `calendar.connect { icloud }`.
+
+## Phase 4: moving and editing with ask-first and Undo
+
+- Drag to move and drag the bottom edge to resize in day and week; drag between days in month. Desk calendars save straight away; connected ones post `POST /api/desk/calendars/act` and show the real `BatchCard` in the popover when it asks.
+- Undo on every successful write for 10 minutes (`calendars.undo`).
+- Recurring edits ask "This event / This and following / All events".
+- The quick-create popover offers every writable calendar.
+
+## Phase 5: chat, the dashboard agenda and Needs you
+
+- `calendar.show` and a `calendar` directive (`::calendar{from to minutes people}`) render the Chat artboard's day strip in the message host, with Hold and Send invite running `calendar.create_event` through the normal path (the real card), and Open in Calendars.
+- **The agenda feed and widget.** DW-980 phase 2 (widgets) has no open PR yet; this phase waits on it and is re-checked before it starts. The design then is: a built-in `calendar.agenda` read tool that `library.define_feed` accepts (it only reads), returning a frame (time, title, calendar, colour slot) for today, and the Today agenda widget using the `table`-like `agenda` view the widget phase provides.
+- **Needs you.** Invitations that need an answer become Needs you items in Needs you part 3, where the calendar source's stored settings (from part 2) are read. They are left out of this ticket's phases because part 3 owns the item kinds and their answers.
+
+## Edge cases
+
+| Case | Behaviour |
+|---|---|
+| A Google account is disconnected or its token revoked. | That calendar's problem says so with the fix; the rest show; the calendar stays so reconnecting restores it. |
+| A Google calendar is unsubscribed or deleted at Google. | 404 → problem "Google says this calendar isn't there any more. Remove it?" |
+| The agent a calendar reads with is removed. | Problem "The agent this calendar reads with is gone. Ask Desk to take it over." `calendar.connect` again moves it. |
+| The same calendar added twice. | Refused by the unique source index: "Work is already in your calendars." |
+| An ics link that redirects to a private address, is huge, or isn't ics. | Refused with words; the snapshot keeps the last good events. |
+| An ics link that stops updating. | Kept, with "Last updated 3 days ago" after three failed refreshes. |
+| A recurring rule with no end. | Expanded only within the window, bounded. |
+| An all-day event across a daylight-saving change or seen from another zone. | Floating dates; never shifts. |
+| A timed event that spans midnight. | Shown in both days' columns, clipped. |
+| Two people's views. | Owner-only everywhere; another person's id is "There's no such calendar of yours." |
+| Two saves of one Desk event. | `revision` compare-and-swap; the loser gets the current event and "It changed meanwhile; here it is now." |
+| A hub restart mid-refresh. | The lease lapses after 2 minutes; any replica takes it again. |
+| A replica on the previous build gets `Relayed::Signal{calendars}`. | It drops the unknown variant, as old relays do. Tested. |
+| A memory hub (no Postgres). | The memory backend behaves the same within the process; the contract tests run against both. |
+| A window over 92 days, or `to <= from`. | Refused in words. |
+| An event with `end <= start`. | Refused in words. |
+| Zone names Desk sends that the hub doesn't know. | Refused: "That isn't a time zone I know." |
+
+## Tests
+
+**Phase 1, hub:**
+- **Store contract** against `MemoryCalendars` and, in CI, `PostgresCalendars`: add, list in order, change, remove (with cascade); the unique source; Desk events create, update with revision, delete; overrides and exdates; views create, rename, unique names; ics `take_due` gives a snapshot to one taker, the lease lapses, `settle` backs off and keeps the last good events; `reassign` and `forget`; owner-only reads.
+- **When:** all-day overlap in different zones, timed overlap, midnight spans, the JSON shape both ways.
+- **Recurrence:** weekly across a daylight-saving change in London stays 09:00 local; `EXDATE`, `RDATE`, overrides, `UNTIL` and `COUNT`; the 1000 bound with `cut`; a broken rule yields the first instance and a problem.
+- **ics:** parse a fixture with `TZID`, `VALUE=DATE`, floating times, `DURATION`, `RECURRENCE-ID`, `STATUS:CANCELLED`, `TRANSP`; `webcal` mapping; the URL guard refuses private addresses and redirects to them; size and type refusals; 304 keeps the snapshot.
+- **Combined:** sources in parallel; a failing source becomes a problem and the others still show; a view's calendars only; hidden calendars left out; sorting; the 92-day limit.
+- **Free:** merging, working hours, weekends, rounding, all-day busy, free events ignored, teammates' busy times, a slot at the very end of the window.
+- **Google source:** over a fake `ToolRunner`: the call made (`account`, `calendar_id`, `time_min/max`, `single_events`), mapping of `dateTime`/`date`/`transparency`/`responseStatus`, and errors in words.
+- **Tools:** each tool's success and refusals in words; another person's calendars are invisible; `reach()` and `effect()` as declared; `approval_requirement_for` holds a connected-calendar write and not a Desk one; `approval_view` says what the write does; a write after the go-ahead calls the Google tool with the right arguments (fake registry).
+- **Routes:** list, add (each source), change, remove, events, free, Desk event writes with revision, views; another person's id is not found; the signal goes to the owner.
+- **Signals:** a write signals the owner; an old-build relay drops `calendars` cleanly.
+- **Library:** a `calendar.*` or `google.calendar.*` feed can't be shared.
+
+**Phase 1, Desk:** `layout.ts` (lanes, month cells, agenda grouping, the now line, zones and all-day), the store (reads on signal, per-range keeping), the sidebar section, the view's modes and show/hide, the popover, quick-create with Undo, the AddCalendar sheet's Google, link and new panes, and Find a free time drawing slots.
+
+**Phase 2:** the native link's protocol with a fake store; mirror resync on `changed`; reads from the mirror while the link is down; writes refused without a link; dedup with Google; Desk's permission states (not asked, granted, denied with the System Settings button).
+
+**Phase 3:** CalDAV discovery, report parsing, ETag writes and the 412 path, against a fake server.
+
+**Phase 4:** drag and resize maths; act as a click-go-ahead; the `BatchCard` when it asks; Undo within and after the window; "this / following / all".
+
+**Phase 5:** the directive renders and its buttons go through the normal path; the agenda feed's frame; the widget.
+
+## Phases (stacked PRs, each shippable)
+
+1. **Calendars, combined (hub + Desk).** Hub: the `calendars` module, V001, the Desk/Google (multi-account)/ics sources, recurrence, ics refresh, the combined read, free time, the `calendar.*` tools, the routes, the signal and feature, identity lifecycle, the Google `ViewSpec`s, the Library share refusal and the docs page. Desk: the sidebar section, the Calendars view (day, week, month, agenda, mini month, now line, show/hide, colours, saved views), the popover, quick-create on Desk calendars with Undo, Find a free time, and the AddCalendar sheet for Google, links and new Desk calendars.
+2. **Every calendar on the Mac.** EventKit in Desk.app, the native link, the mirror (V002), dedup, the This Mac pane.
+3. **iCloud by CalDAV.** The connector, the source, the iCloud pane.
+4. **Editing and moving with ask-first and Undo** (V003), recurring edit choices, quick-create on every writable calendar.
+5. **Inline chat free time, the agenda feed and widget** (after DW-980 phase 2 lands).
