@@ -334,6 +334,7 @@ impl CliCompletion {
         match result.completion {
             Completion::Success => {
                 login.settle(&result.round_end(), self.plans.scope().caller());
+                super::catalog::note_seen(login.kind, result.model.as_deref());
                 Ok(result)
             }
             _ => Err(failure_of(

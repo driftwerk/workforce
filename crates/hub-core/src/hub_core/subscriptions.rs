@@ -1022,6 +1022,23 @@ mod tests {
         }
     }
 
+    /// A Claude plan model newer than the price table (Opus 5.6) gets no
+    /// price made up: it counts at its plan's dearest rates.
+    #[test]
+    fn a_claude_plan_model_newer_than_the_table_counts_at_its_plans_dearest_rates() {
+        let tracker = workforce_common::cost::CostTracker::new();
+        tracker.load_pricing_toml(workforce_agent::llm::DEFAULT_PRICING_TOML, None);
+        let million = 1_000_000;
+        let cost = |model: &str| tracker.priced_cost(model, million, million, million, million);
+        let (newer, own) = cost("claude-code:claude-opus-5-6");
+        assert!(!own, "no price of its own");
+        let dearest = ["fable", "opus", "sonnet", "haiku"]
+            .map(|line| cost(&format!("claude-code:{line}")).0)
+            .into_iter()
+            .fold(0.0, f64::max);
+        assert!(newer >= dearest, "{newer} < {dearest}");
+    }
+
     /// Every Claude id the tables here name is one the CLI is given: none
     /// of the known is turned away.
     #[test]

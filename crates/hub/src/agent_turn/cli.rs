@@ -790,6 +790,7 @@ impl AgentTurnRig {
             // What a served round says of its login too: how full the plan's
             // windows are, kept as its reading.
             login.settle(&result.round_end(), service.agent_id.as_str());
+            crate::subscription::catalog::note_seen(login.kind, result.model.as_deref());
             tally.add(&result);
             transcript.resume |= transcript.keeps();
             let (follow_ups, stop) = drain(inbox.as_mut(), &mut pending);

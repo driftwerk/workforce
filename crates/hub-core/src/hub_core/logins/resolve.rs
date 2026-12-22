@@ -517,17 +517,13 @@ fn pooled(
     let mut refused = false;
     let mut turned_away: Option<super::cooldown::Refusal> = None;
     for account in pool.claude_accounts() {
-        let credential = Credential::Pooled(account.id.clone());
-        let key = super::install_pool::login_key(&account.id);
-        let slot = VaultSlot {
-            vault: Arc::clone(vault),
-            key: super::install_pool::slot_key(&account.id),
-        };
+        let login = pool_login(vault, payer, &account.id);
+        let (key, slot) = (&login.key, &login.slot);
         if let Some(cleared) = account.cleared_at {
-            cooldowns.clear_since(&key, cleared);
-            cooldowns.clear_dead_since(&slot, cleared);
+            cooldowns.clear_since(key, cleared);
+            cooldowns.clear_dead_since(slot, cleared);
         }
-        match cooldowns.dead_at(&slot, &credential.fingerprint(), now) {
+        match cooldowns.dead_at(slot, &login.credential.fingerprint(), now) {
             Some(Some(refusal)) => {
                 turned_away.get_or_insert(refusal);
                 continue;
@@ -538,11 +534,11 @@ fn pooled(
             }
             None => {}
         }
-        if let Some(until) = cooldowns.unreadable_until(&key, now) {
+        if let Some(until) = cooldowns.unreadable_until(key, now) {
             unreadable = Some(unreadable.map_or(until, |u| u.min(until)));
             continue;
         }
-        if let Some((until, at)) = cooldowns.cooling_at(&key, now) {
+        if let Some((until, at)) = cooldowns.cooling_at(key, now) {
             if account.full_until.is_none_or(|f| f < until) {
                 pool.cooling(&account.id, until, at);
             }
@@ -555,18 +551,7 @@ fn pooled(
             soonest = Some(soonest.map_or(full, |s| s.min(full)));
             continue;
         }
-        return Some(Ok(Login {
-            kind: SubscriptionKind::Claude,
-            tier: CredentialTier::SystemShared,
-            // Whose plan it is, on its cost row: the person's own.
-            owner: match payer {
-                Payer::Person(person) => LoginOwner::Person(*person),
-                _ => LoginOwner::Install,
-            },
-            credential,
-            slot,
-            key,
-        }));
+        return Some(Ok(login));
     }
     // An account passed over only for a sign-in that couldn't be read is
     // read again shortly: never a plan spent until the others' resets.
@@ -582,6 +567,53 @@ fn pooled(
         (None, None, true) => Some(Err(Miss::Invalid)),
         (None, None, false) => None,
     }
+}
+
+/// Pool account `id` on the hub whose install vault is `vault`, as a login
+/// for `payer`.
+fn pool_login(vault: &Arc<Vault>, payer: &Payer, id: &str) -> Login {
+    Login {
+        kind: SubscriptionKind::Claude,
+        tier: CredentialTier::SystemShared,
+        // Whose plan it is, on its cost row: the person's own.
+        owner: match payer {
+            Payer::Person(person) => LoginOwner::Person(*person),
+            _ => LoginOwner::Install,
+        },
+        credential: Credential::Pooled(id.to_string()),
+        slot: VaultSlot {
+            vault: Arc::clone(vault),
+            key: super::install_pool::slot_key(id),
+        },
+        key: super::install_pool::login_key(id),
+    }
+}
+
+/// The first of the person's accounts in the install pool that may be
+/// asked something now, at its limit or not: what a plan's models are
+/// listed on, which takes no room. Never one refused or whose sign-in
+/// couldn't be read just now; `None` where the pool may not serve `payer`.
+pub fn pool_listing(
+    vaults: &Vaults<'_>,
+    payer: &Payer,
+    owner: &AgentOwner,
+    cooldowns: &CooldownStore,
+    now: DateTime<Utc>,
+) -> Option<Login> {
+    let vault = vaults.of(CredentialTier::SystemShared)?;
+    let pool = super::install_pool::of(vault)?;
+    if !pool_serves(pool.as_ref(), &Miss::Absent, payer, owner) {
+        return None;
+    }
+    pool.claude_accounts()
+        .into_iter()
+        .map(|account| pool_login(vault, payer, &account.id))
+        .find(|login| {
+            cooldowns.unreadable_until(&login.key, now).is_none()
+                && cooldowns
+                    .dead_at(&login.slot, &login.credential.fingerprint(), now)
+                    .is_none()
+        })
 }
 
 /// Whether the person's own accounts may pay for this call: only for the
