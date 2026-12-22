@@ -53,7 +53,8 @@ pub fn schema() -> Value {
 /// Whether `input` changes nothing: no cadence key, and no change to
 /// where Needs you looks.
 pub(crate) fn looks_only(input: &Value) -> bool {
-    changes(input).is_ok_and(|c| c.is_empty()) && input.get(FROM).is_none_or(Value::is_null)
+    changes(input).is_ok_and(|c| c.is_empty())
+        && workforce_desk::needs_you::changes_of(&input[FROM]).is_ok_and(|c| c.is_empty())
 }
 
 /// The key of `input` that changes where Needs you looks.

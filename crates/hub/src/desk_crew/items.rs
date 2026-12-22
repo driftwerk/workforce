@@ -37,6 +37,7 @@ use workforce_desk::crew::By;
 use workforce_desk::crew::{self, Card, Extras, ItemRefused, MentionedApproval};
 use workforce_desk::line::{Asked, Delivery, LineKind, LineMessage};
 use workforce_desk::model::{DeskEvent, SessionState};
+use workforce_desk::needs_you::{follows, SourceSetting};
 use workforce_desk::open_item::{
     self, ClosedBy, NewItem, OpenItem, OpenKind, OpenState, DONE_WHY, DROPPED_WHY, FIRST_RESTATE,
     LAPSE_AFTER, RESTATED_AT_ONCE, SWEEP_AFTER,
@@ -2374,6 +2375,7 @@ impl CrewHub {
         &self,
         items: &'a [OpenItem],
         o: &Oversight,
+        sources: &[SourceSetting],
         now: DateTime<Utc>,
     ) -> Vec<(&'a OpenItem, String, bool)> {
         if o.wake.remind_minutes == 0 {
@@ -2385,7 +2387,7 @@ impl CrewHub {
         let due: Vec<&OpenItem> = items
             .iter()
             .filter(|i| {
-                i.needs.is_none()
+                !follows(sources, i)
                     && !waiting::is_waiting(&i.dedupe_key)
                     && i.due(now, first, remind)
             })
@@ -2393,7 +2395,7 @@ impl CrewHub {
         restatements(&due, now)
     }
 
-    async fn resurface(&self, items: &[OpenItem]) {
+    async fn resurface(&self, items: &[OpenItem], sources: &[SourceSetting]) {
         let now = Utc::now();
         let minute = chrono::Duration::from_std(self.timing.minute).unwrap_or_default();
         let first = minute * FIRST_RESTATE.num_minutes() as i32;
@@ -2408,7 +2410,7 @@ impl CrewHub {
             if o.wake.remind_minutes == 0
                 || o.updates.enabled
                 || waiting::is_waiting(&i.dedupe_key)
-                || i.needs.is_some()
+                || follows(sources, i)
             {
                 continue;
             }
@@ -2508,15 +2510,16 @@ impl CrewHub {
             Err(_) => return,
         };
         self.desk.set_asked_of_you(asks_of_sessions(&items));
-        self.resurface(&items).await;
-        self.remind_waiting(&items).await;
+        let sources = self.needs_sources_now().await;
+        self.resurface(&items, &sources).await;
+        self.remind_waiting(&items, &sources).await;
         self.look_at_rechecks(&items).await;
         self.chase_owed().await;
         self.post_held_questions().await;
         self.look_for_silent_waits().await;
         self.look_at_plans().await;
-        self.nudge_needs(&items).await;
-        self.roundup_needs().await;
+        self.nudge_needs(&items, &sources).await;
+        self.roundup_needs(&sources).await;
         self.settle_alerts().await;
     }
 }

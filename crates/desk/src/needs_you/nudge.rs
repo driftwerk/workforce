@@ -4,11 +4,11 @@
 //! morning roundup when that comes within the hour; what they snoozed,
 //! once it wakes.
 
-use chrono::{DateTime, Duration, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, NaiveTime, Utc};
 use chrono_tz::Tz;
 use workforce_common::oversight::{Cadence, Route};
 
-use super::blocks;
+use super::{at_local, blocks, roundup_at};
 use crate::open_item::{OpenItem, OpenState};
 use crate::update_cadence::in_quiet;
 
@@ -34,16 +34,6 @@ pub struct NudgeStep {
     pub counted: bool,
     /// When the item is looked at again.
     pub next: Option<DateTime<Utc>>,
-}
-
-/// `local` on `day`, in `tz`: the earliest instant it names, or the one
-/// read as UTC when the clock skips it.
-fn at_local(tz: &Tz, day: chrono::NaiveDate, time: NaiveTime) -> DateTime<Utc> {
-    let local = day.and_time(time);
-    tz.from_local_datetime(&local)
-        .earliest()
-        .unwrap_or_else(|| tz.from_utc_datetime(&local))
-        .with_timezone(&Utc)
 }
 
 /// `at`, or the end of `quiet` (local in `tz`) when `at` falls inside it.
@@ -100,16 +90,9 @@ pub fn planned(
 /// Whether the morning roundup of `c`, in `tz`, comes within
 /// [`ROUNDUP_FOLDS`] after `now`.
 fn roundup_soon(c: &Cadence, tz: &Tz, now: DateTime<Utc>) -> bool {
-    let Some((h, m)) = c.needs_you_roundup else {
-        return false;
-    };
-    let Some(time) = NaiveTime::from_hms_opt(h, m, 0) else {
-        return false;
-    };
     let today = now.with_timezone(tz).date_naive();
-    [today, today + Duration::days(1)]
-        .into_iter()
-        .map(|day| at_local(tz, day, time))
+    (-1..=1)
+        .filter_map(|d| roundup_at(c, tz, today + Duration::days(d)))
         .any(|at| at >= now && at - now <= ROUNDUP_FOLDS)
 }
 

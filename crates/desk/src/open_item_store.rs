@@ -883,8 +883,9 @@ impl DeskStore {
             .collect()
     }
 
-    /// Snoozes item `id` until `until`, or wakes it with `None`: the item
-    /// as it is now, or `None` when it is closed or gone.
+    /// Snoozes item `id` until `until`, or wakes it with `None`, its
+    /// reminders planned again from now: the item as it is now, or `None`
+    /// when it is closed or gone.
     pub async fn item_snooze(
         &self,
         id: Uuid,
@@ -894,8 +895,8 @@ impl DeskStore {
         client
             .query_opt(
                 &format!(
-                    "UPDATE boss_open_items SET snoozed_until = $2, changed_at = now() \
-                     WHERE id = $1 AND state <> 'closed' RETURNING {COLUMNS}"
+                    "UPDATE boss_open_items SET snoozed_until = $2, next_nudge_at = NULL, \
+                     changed_at = now() WHERE id = $1 AND state <> 'closed' RETURNING {COLUMNS}"
                 ),
                 &[&id, &until],
             )

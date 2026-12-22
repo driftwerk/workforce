@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use workforce_common::oversight::Route;
 
 use crate::model::text_enum;
-use crate::open_item::{STALLED_KEY, WAITING_KEY};
+use crate::open_item::{OpenItem, STALLED_KEY, WAITING_KEY};
 
 text_enum!(NeedsFrom {
     Sessions => "sessions",
@@ -224,6 +224,18 @@ pub fn loudness_of(sources: &[SourceSetting], key: &str) -> Route {
         })
 }
 
+/// Whether Needs you follows `item` up by `sources`: it is in the list,
+/// from a source that is on. One from a source turned off is restated and
+/// reminded in the DM as before Needs you.
+pub fn follows(sources: &[SourceSetting], item: &OpenItem) -> bool {
+    let from = NeedsFrom::of(&item.dedupe_key);
+    item.needs.is_some()
+        && sources
+            .iter()
+            .find(|s| s.from == from)
+            .is_none_or(|s| s.enabled)
+}
+
 /// `names` trimmed, the empty and repeated ones gone, or what is wrong
 /// with them, in words.
 fn names(part: Part, names: Vec<String>) -> Result<Vec<String>, String> {
@@ -328,15 +340,15 @@ fn listed(names: &[String]) -> String {
     }
 }
 
-/// `s` in plain words: "email (roundup only, from any account)".
+/// `s` in plain words: "email (morning roundup only, from any account)".
 pub fn said(s: &SourceSetting) -> String {
     if !s.enabled {
         return format!("{} (off)", s.from.title());
     }
     let loud = match s.loudness {
-        Route::RightAway => "popups",
-        Route::Roundup => "roundup only",
-        Route::Ask => "list only",
+        Route::RightAway => "pop up now",
+        Route::Roundup => "morning roundup only",
+        Route::Ask => "only in the list",
     };
     let f = s.from;
     let sc = &s.scope;
@@ -406,6 +418,26 @@ mod tests {
     }
 
     #[test]
+    fn needs_you_follows_up_only_what_it_lists_from_a_source_that_is_on() {
+        let mut i = crate::needs_you::test_item(Some(crate::needs_you::NeedsKind::Decision));
+        i.dedupe_key = "line:9b1c".into();
+        let on: Vec<SourceSetting> = EVERY_SOURCE.into_iter().map(default_setting).collect();
+        assert!(follows(&on, &i));
+        assert!(follows(&[], &i), "a source with nothing kept is on");
+        let off: Vec<SourceSetting> = on
+            .iter()
+            .cloned()
+            .map(|s| SourceSetting {
+                enabled: s.from != NeedsFrom::Sessions,
+                ..s
+            })
+            .collect();
+        assert!(!follows(&off, &i));
+        i.needs = None;
+        assert!(!follows(&on, &i));
+    }
+
+    #[test]
     fn the_defaults_pop_up_for_sessions_and_agents_and_wait_for_the_rest() {
         let d = |f| default_setting(f);
         for f in [NeedsFrom::Sessions, NeedsFrom::Agents] {
@@ -446,7 +478,10 @@ mod tests {
         assert_eq!(only_ann.scope.people, vec!["Ann".to_string()]);
         assert!(only_ann.scope.dms && !only_ann.scope.mentions);
         assert_eq!(only_ann.loudness, Route::Roundup, "what isn't given stays");
-        assert_eq!(said(&only_ann), "Slack (roundup only, DMs, only from Ann)");
+        assert_eq!(
+            said(&only_ann),
+            "Slack (morning roundup only, DMs, only from Ann)"
+        );
         assert_eq!(
             changed(
                 &slack,
@@ -539,7 +574,7 @@ mod tests {
         let all: Vec<SourceSetting> = EVERY_SOURCE.into_iter().map(default_setting).collect();
         assert_eq!(
             all_said(&all),
-            "Needs you looks at: sessions (popups); agents (popups); email (roundup only, from any account); Slack (roundup only, DMs and mentions); calendar (roundup only, from any account); promises (roundup only); tickets (roundup only, every board)."
+            "Needs you looks at: sessions (pop up now); agents (pop up now); email (morning roundup only, from any account); Slack (morning roundup only, DMs and mentions); calendar (morning roundup only, from any account); promises (morning roundup only); tickets (morning roundup only, every board)."
         );
     }
 }

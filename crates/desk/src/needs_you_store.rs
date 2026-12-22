@@ -42,20 +42,15 @@ impl DeskStore {
         limit: i64,
     ) -> Result<Vec<OpenItem>> {
         let client = self.pool().get().await?;
-        let columns = COLUMNS
-            .split(", ")
-            .map(|c| format!("boss_open_items.{}", c.trim()))
-            .collect::<Vec<_>>()
-            .join(", ");
         client
             .query(
                 &format!(
                     "UPDATE boss_open_items SET nudge_lease = $2 \
-                     FROM (SELECT id FROM boss_open_items \
+                     WHERE id IN (SELECT id FROM boss_open_items \
                            WHERE needs IS NOT NULL AND state <> 'closed' \
                              AND next_nudge_at <= $1 AND (nudge_lease IS NULL OR nudge_lease < $1) \
-                           ORDER BY next_nudge_at FOR UPDATE SKIP LOCKED LIMIT $3) d \
-                     WHERE boss_open_items.id = d.id RETURNING {columns}"
+                           ORDER BY next_nudge_at FOR UPDATE SKIP LOCKED LIMIT $3) \
+                     RETURNING {COLUMNS}"
                 ),
                 &[&now, &lease, &limit],
             )
@@ -67,8 +62,9 @@ impl DeskStore {
 
     /// Item `id`, taken with `n` reminders sent, was looked at, at `now`:
     /// one more counted when `counted`, looked at next at `next`, its lease
-    /// let go and a snooze that is past cleared. False when another look
-    /// moved it first, or it closed.
+    /// let go, and a snooze that is past cleared unless its wake still
+    /// waits for `next`. False when another look moved it first, or it
+    /// closed.
     pub async fn item_nudged(
         &self,
         id: Uuid,
@@ -82,7 +78,8 @@ impl DeskStore {
             .execute(
                 "UPDATE boss_open_items SET nudges = nudges + $3::INT, next_nudge_at = $4, \
                  nudge_lease = NULL, \
-                 snoozed_until = CASE WHEN snoozed_until <= $5 THEN NULL ELSE snoozed_until END \
+                 snoozed_until = CASE WHEN snoozed_until <= $5 AND ($3 = 1 OR $4 IS NULL) \
+                 THEN NULL ELSE snoozed_until END \
                  WHERE id = $1 AND nudges = $2 AND state <> 'closed'",
                 &[&id, &n, &i32::from(counted), &next, &now],
             )
@@ -208,12 +205,13 @@ impl DeskStore {
             .collect())
     }
 
-    /// Keeps `setting`, as `by` changed it.
-    pub async fn needs_source_set(&self, setting: &SourceSetting, by: ChangedBy) -> Result<()> {
-        let client = self.pool().get().await?;
-        let scope = serde_json::to_value(&setting.scope)?;
-        client
-            .execute(
+    /// Keeps `settings`, as `by` changed them: all of them or none.
+    pub async fn needs_sources_set(&self, settings: &[SourceSetting], by: ChangedBy) -> Result<()> {
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        for setting in settings {
+            let scope = serde_json::to_value(&setting.scope)?;
+            tx.execute(
                 "INSERT INTO needs_you_sources (kind, enabled, loudness, scope, changed_at, changed_by) \
                  VALUES ($1, $2, $3, $4, now(), $5) \
                  ON CONFLICT (kind) DO UPDATE SET enabled = $2, loudness = $3, scope = $4, \
@@ -227,6 +225,8 @@ impl DeskStore {
                 ],
             )
             .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 }

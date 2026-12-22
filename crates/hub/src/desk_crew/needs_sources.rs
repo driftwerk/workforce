@@ -90,14 +90,14 @@ impl CrewHub {
         planned: &[SourceSetting],
         by: ChangedBy,
     ) -> Result<(), String> {
-        let store = self.desk.store();
-        for setting in planned {
-            store.needs_source_set(setting, by).await.map_err(|e| {
-                tracing::warn!(source = setting.from.as_str(), error = %format!("{e:#}"), "where Needs you looks wasn't kept");
+        self.desk
+            .store()
+            .needs_sources_set(planned, by)
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %format!("{e:#}"), "where Needs you looks wasn't kept");
                 UNKEPT.to_string()
-            })?;
-        }
-        Ok(())
+            })
     }
 
     /// Runs `cadence`, the cadence tool's own change or look, with

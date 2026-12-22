@@ -14,10 +14,10 @@ mod sources;
 pub use nudge::{
     nudge_at, nudge_step, out_of_quiet, planned, NudgeStep, NUDGE_GAPS, ROUNDUP_FOLDS,
 };
-pub use roundup::{roundup_due, roundup_words, Done, Roundup, ROUNDUP_GRACE};
+pub use roundup::{roundup_at, roundup_due, roundup_words, Done, Roundup, ROUNDUP_GRACE};
 pub use sources::{
-    all_said, changed, changes_of, default_setting, from_schema, loudness_of, said, NeedsFrom,
-    Part, Scope, SourceChange, SourceSetting, EVERY_SOURCE,
+    all_said, changed, changes_of, default_setting, follows, from_schema, loudness_of, said,
+    NeedsFrom, Part, Scope, SourceChange, SourceSetting, EVERY_SOURCE,
 };
 
 use crate::model::text_enum;

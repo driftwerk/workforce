@@ -46,24 +46,20 @@ fn roundup_open(
 impl CrewHub {
     /// Posts each boss's morning roundup that is due, once a day across
     /// replicas: how many were posted.
-    pub(crate) async fn roundup_needs(&self) -> usize {
+    pub(crate) async fn roundup_needs(&self, sources: &[SourceSetting]) -> usize {
         let now = Utc::now();
         let tz = self.desk.timezone();
         let mut due = Vec::new();
         for (service, o) in self.overseers() {
             let boss = service.agent_id.as_str().to_string();
             let c = self.person_cadence(&boss, &o).await;
-            if let Some((day, _)) = roundup_due(c.needs_you_roundup, &tz, now) {
+            if let Some((day, _)) = roundup_due(&c, &tz, now) {
                 due.push((boss, day));
             }
         }
-        if due.is_empty() {
-            return 0;
-        }
-        let sources = self.needs_sources_now().await;
         let mut posted = 0;
         for (boss, day) in due {
-            posted += usize::from(self.roundup_of(&boss, day, &sources, now).await);
+            posted += usize::from(self.roundup_of(&boss, day, sources, now).await);
         }
         posted
     }
@@ -177,16 +173,7 @@ impl CrewHub {
             Some(notices) => {
                 let sending = Sending {
                     title: roundup.title.chars().take(TITLE_MAX).collect(),
-                    body: roundup
-                        .text
-                        .lines()
-                        .filter(|l| l.starts_with("- "))
-                        .map(|l| l.trim_start_matches("- "))
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                        .chars()
-                        .take(BODY_MAX)
-                        .collect(),
+                    body: roundup.body.chars().take(BODY_MAX).collect(),
                     open: None,
                     importance: Importance::Normal,
                     key: Some(format!("roundup:{boss}:{day}")),

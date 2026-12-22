@@ -118,7 +118,11 @@ async fn a_question_left_waiting_is_nudged_once_a_step_with_one_live_popup() {
         })
         .await;
         let items = d.store().items_not_closed(None).await.unwrap();
-        let (a, b) = tokio::join!(crew.nudge_needs(&items), crew.nudge_needs(&items));
+        let sources = crew.needs_sources_now().await;
+        let (a, b) = tokio::join!(
+            crew.nudge_needs(&items, &sources),
+            crew.nudge_needs(&items, &sources)
+        );
         assert_eq!(a + b, 0, "not due again yet");
         assert_eq!(popups(asked.id).await, 1, "one live popup");
         let nudged = item(&d, asked.id).await;
@@ -141,7 +145,7 @@ async fn a_question_left_waiting_is_nudged_once_a_step_with_one_live_popup() {
             ..o
         };
         assert!(crew
-            .due_again(&[nudged], &o, Utc::now() + Duration::days(2))
+            .due_again(&[nudged], &o, &sources, Utc::now() + Duration::days(2))
             .is_empty());
     })
     .await;
@@ -171,7 +175,8 @@ async fn where_needs_you_looks_decides_what_is_listed_and_what_pops_up() {
         assert!(asked.needs.is_some());
         assert_eq!(popups(asked.id).await, 0, "list only");
         let items = d.store().items_not_closed(None).await.unwrap();
-        crew.nudge_needs(&items).await;
+        crew.nudge_needs(&items, &crew.needs_sources_now().await)
+            .await;
         assert_eq!(item(&d, asked.id).await.next_nudge_at, None);
 
         crew.needs_source_set(
@@ -188,6 +193,26 @@ async fn where_needs_you_looks_decides_what_is_listed_and_what_pops_up() {
         let listed = crew.needs_listed().await.unwrap();
         assert!(listed.iter().any(|n| n.id == asked.id));
         assert!(!listed.iter().any(|n| n.id == off.id));
+        let (_, o) = crew.overseer_named("desk").unwrap();
+        let o = workforce_common::oversight::Oversight {
+            wake: workforce_common::oversight::Wake {
+                remind_minutes: 1,
+                ..o.wake
+            },
+            ..o
+        };
+        let still = [item(&d, asked.id).await, item(&d, off.id).await];
+        assert_eq!(
+            crew.due_again(
+                &still,
+                &o,
+                &crew.needs_sources_now().await,
+                Utc::now() + Duration::days(2)
+            )
+            .len(),
+            2,
+            "with the source off, both are restated in the DM as before"
+        );
 
         assert_eq!(
             crew.needs_source_set(
@@ -204,6 +229,44 @@ async fn where_needs_you_looks_decides_what_is_listed_and_what_pops_up() {
         );
         let sessions = crew.needs_sources().await.unwrap();
         assert!(!sessions[0].enabled && sessions[0].scope.boards.is_empty());
+    })
+    .await;
+}
+
+/// Snoozing or waking an item plans its reminders again; one that wakes
+/// in the quiet hours keeps its snooze until the step that pops it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snooze_waking_in_the_quiet_hours_still_pops_once_they_end() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        notices().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, _crew, d, _llm) = overseeing(dir.path(), pool, "ok", WATCH, &[]).await;
+        let asked = session_asks(&d, dir.path(), "May I purge the old builds?").await;
+        let store = d.store();
+        let snoozed = store
+            .item_snooze(asked.id, Some(Utc::now() + Duration::days(1)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snoozed.next_nudge_at, None, "planned again from its wake");
+        let woke_at = Utc::now() - Duration::minutes(1);
+        store.item_snooze(asked.id, Some(woke_at)).await.unwrap();
+        let n = item(&d, asked.id).await.nudges;
+        let quiet_end = Utc::now() + Duration::hours(1);
+        assert!(store
+            .item_nudged(asked.id, n, false, Some(quiet_end), Utc::now())
+            .await
+            .unwrap());
+        assert!(
+            item(&d, asked.id).await.snoozed_until.is_some(),
+            "its wake still waits for the quiet hours' end"
+        );
+        assert!(store
+            .item_nudged(asked.id, n, true, None, Utc::now())
+            .await
+            .unwrap());
+        let popped = item(&d, asked.id).await;
+        assert_eq!((popped.snoozed_until, popped.nudges), (None, n + 1));
     })
     .await;
 }
@@ -258,7 +321,8 @@ async fn the_morning_roundup_comes_once_a_day_across_hubs() {
             (!roundups().is_empty()).then_some(())
         })
         .await;
-        let (a, b) = tokio::join!(crew.roundup_needs(), crew2.roundup_needs());
+        let sources = crew.needs_sources_now().await;
+        let (a, b) = tokio::join!(crew.roundup_needs(&sources), crew2.roundup_needs(&sources));
         assert_eq!(a + b, 0, "once a day");
         let posted = roundups();
         assert_eq!(posted.len(), 1);

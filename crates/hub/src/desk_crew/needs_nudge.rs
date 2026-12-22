@@ -57,10 +57,9 @@ impl CrewHub {
 
     /// Plans the first nudge of each of `items` that has none, then nudges
     /// the due ones this replica takes: how many popped up.
-    pub(crate) async fn nudge_needs(&self, items: &[OpenItem]) -> usize {
+    pub(crate) async fn nudge_needs(&self, items: &[OpenItem], sources: &[SourceSetting]) -> usize {
         let now = Utc::now();
         let tz = self.desk.timezone();
-        let sources = self.needs_sources_now().await;
         let mut seen = Cadences::new();
         for item in items
             .iter()
@@ -69,7 +68,7 @@ impl CrewHub {
             let Some(c) = self.cadence_seen(&mut seen, &item.boss).await else {
                 continue;
             };
-            let Some(next) = planned(item, loudness_of(&sources, &item.dedupe_key), &c, &tz, now)
+            let Some(next) = planned(item, loudness_of(sources, &item.dedupe_key), &c, &tz, now)
             else {
                 continue;
             };
@@ -96,13 +95,14 @@ impl CrewHub {
         };
         let mut popped = 0;
         for item in due {
-            popped += usize::from(self.nudge_one(&item, &sources, &mut seen, now).await);
+            popped += usize::from(self.nudge_one(&item, sources, &mut seen, now).await);
         }
         popped
     }
 
     /// Takes `item`'s step at `now` and keeps it, whether or not its popup
-    /// went: whether it popped up.
+    /// went: whether it popped up. While the person is away it is left to
+    /// its lease, as their catch-up lists what waits.
     async fn nudge_one(
         &self,
         item: &OpenItem,
@@ -110,6 +110,9 @@ impl CrewHub {
         seen: &mut Cadences,
         now: DateTime<Utc>,
     ) -> bool {
+        if self.away_now(&item.boss).await {
+            return false;
+        }
         let tz = self.desk.timezone();
         let step = self
             .cadence_seen(seen, &item.boss)

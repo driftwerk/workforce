@@ -431,7 +431,7 @@ impl CrewHub {
             .collect();
         let restated: Vec<(Uuid, bool)> = match composed {
             true => self
-                .due_again(&open, o, now)
+                .due_again(&open, o, &self.needs_sources_now().await, now)
                 .into_iter()
                 .map(|(i, _, park)| (i.id, park))
                 .collect(),

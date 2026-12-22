@@ -5,8 +5,9 @@
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use chrono_tz::Tz;
 use uuid::Uuid;
+use workforce_common::oversight::Cadence;
 
-use super::{at_local, NeedsItem};
+use super::{at_local, out_of_quiet, NeedsItem};
 
 /// How long after its time a morning roundup may still come: a hub down
 /// through it skips the day rather than say good morning at teatime.
@@ -28,24 +29,32 @@ pub struct Done {
 pub struct Roundup {
     /// What its popup says: "4 things need you today".
     pub title: String,
+    /// What its popup says under the title: each item's title, else what
+    /// was done.
+    pub body: String,
     /// The message, in plain words for any reader.
     pub text: String,
     /// The items it lists, in order, which Desk draws as rows.
     pub ids: Vec<Uuid>,
 }
 
-/// The day and time of the morning roundup at `at` (local, in `tz`) that is
-/// due at `now`: from its time until [`ROUNDUP_GRACE`] after.
-pub fn roundup_due(
-    at: Option<(u32, u32)>,
-    tz: &Tz,
-    now: DateTime<Utc>,
-) -> Option<(NaiveDate, DateTime<Utc>)> {
-    let (h, m) = at?;
+/// When `c`'s morning roundup of local `day` comes, in `tz`: at its time,
+/// or at the end of the quiet hours that time falls in.
+pub fn roundup_at(c: &Cadence, tz: &Tz, day: NaiveDate) -> Option<DateTime<Utc>> {
+    let (h, m) = c.needs_you_roundup?;
     let time = NaiveTime::from_hms_opt(h, m, 0)?;
-    let day = now.with_timezone(tz).date_naive();
-    let slot = at_local(tz, day, time);
-    (slot <= now && now - slot < ROUNDUP_GRACE).then_some((day, slot))
+    Some(out_of_quiet(at_local(tz, day, time), c.quiet_hours, tz))
+}
+
+/// The day and time of `c`'s morning roundup (in `tz`) that is due at
+/// `now`: from when it comes until [`ROUNDUP_GRACE`] after, past midnight
+/// too.
+pub fn roundup_due(c: &Cadence, tz: &Tz, now: DateTime<Utc>) -> Option<(NaiveDate, DateTime<Utc>)> {
+    let today = now.with_timezone(tz).date_naive();
+    [today, today - Duration::days(1)]
+        .into_iter()
+        .filter_map(|day| roundup_at(c, tz, day).map(|at| (day, at)))
+        .find(|(_, at)| *at <= now && now - *at < ROUNDUP_GRACE)
 }
 
 /// `n` of `one`, said with its count: "1 thing", "3 things".
@@ -99,6 +108,14 @@ pub fn roundup_words(open: &[NeedsItem], done: Done) -> Option<Roundup> {
     };
     let headline = format!("**Good morning. {title}{holding}.**");
     let lines = open.iter().map(|n| format!("- {}", n.title));
+    let body = match open.is_empty() {
+        true => done.clone().unwrap_or_default(),
+        false => open
+            .iter()
+            .map(|n| n.title.as_str())
+            .collect::<Vec<_>>()
+            .join(" · "),
+    };
     let text = std::iter::once(headline)
         .chain((!open.is_empty()).then(|| lines.collect::<Vec<_>>().join("\n")))
         .chain(done)
@@ -106,6 +123,7 @@ pub fn roundup_words(open: &[NeedsItem], done: Done) -> Option<Roundup> {
         .join("\n\n");
     Some(Roundup {
         title,
+        body,
         text,
         ids: open.iter().map(|n| n.id).collect(),
     })
@@ -127,23 +145,53 @@ mod tests {
         needs_item(&i, false, Utc::now()).unwrap()
     }
 
+    fn at(roundup: Option<(u32, u32)>, quiet: Option<((u32, u32), (u32, u32))>) -> Cadence {
+        Cadence {
+            needs_you_roundup: roundup,
+            quiet_hours: quiet,
+            ..Cadence::default()
+        }
+    }
+
     #[test]
     fn the_roundup_is_due_from_its_time_for_three_hours() {
         let tz: Tz = "Europe/London".parse().unwrap();
-        let at = Some((8, 30));
+        let c = at(Some((8, 30)), Some(((22, 0), (7, 0))));
         let day = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
-        assert_eq!(roundup_due(at, &tz, utc("2026-07-15T07:29:00Z")), None);
+        assert_eq!(roundup_due(&c, &tz, utc("2026-07-15T07:29:00Z")), None);
         assert_eq!(
-            roundup_due(at, &tz, utc("2026-07-15T07:30:00Z")),
+            roundup_due(&c, &tz, utc("2026-07-15T07:30:00Z")),
             Some((day, utc("2026-07-15T07:30:00Z")))
         );
-        assert!(roundup_due(at, &tz, utc("2026-07-15T10:29:00Z")).is_some());
-        assert_eq!(roundup_due(at, &tz, utc("2026-07-15T10:30:00Z")), None);
-        assert_eq!(roundup_due(None, &tz, utc("2026-07-15T08:00:00Z")), None);
+        assert!(roundup_due(&c, &tz, utc("2026-07-15T10:29:00Z")).is_some());
+        assert_eq!(roundup_due(&c, &tz, utc("2026-07-15T10:30:00Z")), None);
         assert_eq!(
-            roundup_due(at, &tz, utc("2026-10-25T08:45:00Z")).map(|(_, at)| at),
+            roundup_due(&at(None, None), &tz, utc("2026-07-15T08:00:00Z")),
+            None
+        );
+        assert_eq!(
+            roundup_due(&c, &tz, utc("2026-10-25T08:45:00Z")).map(|(_, at)| at),
             Some(utc("2026-10-25T08:30:00Z")),
             "the day the clocks go back, 08:30 is GMT"
+        );
+    }
+
+    #[test]
+    fn a_roundup_in_the_quiet_hours_waits_for_their_end_and_late_ones_run_past_midnight() {
+        let tz: Tz = "Europe/London".parse().unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
+        let early = at(Some((8, 30)), Some(((22, 0), (9, 0))));
+        assert_eq!(roundup_due(&early, &tz, utc("2026-07-15T07:45:00Z")), None);
+        assert_eq!(
+            roundup_due(&early, &tz, utc("2026-07-15T08:00:00Z")),
+            Some((day, utc("2026-07-15T08:00:00Z"))),
+            "at 09:00 BST, as the quiet hours end"
+        );
+        let late = at(Some((23, 0)), None);
+        assert_eq!(
+            roundup_due(&late, &tz, utc("2026-07-15T23:30:00Z")),
+            Some((day, utc("2026-07-15T22:00:00Z"))),
+            "half past midnight is still the day before's"
         );
     }
 
@@ -164,6 +212,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.title, "3 things need you today");
+        assert_eq!(r.body, "Erase for good? · Which fix? · Test the apps");
         assert_eq!(
             r.text,
             "**Good morning. 3 things need you today, 2 of them are holding up work.**\n\n- Erase for good?\n- Which fix?\n- Test the apps\n\nDone since yesterday without you: 3 pull requests merged, 1 other piece of work finished, 2 questions settled themselves."
@@ -197,6 +246,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(quiet.title, "Nothing needs you today");
+        assert_eq!(
+            quiet.body,
+            "Done since yesterday without you: 1 pull request merged."
+        );
         assert_eq!(
             quiet.text,
             "**Good morning. Nothing needs you today.**\n\nDone since yesterday without you: 1 pull request merged."
