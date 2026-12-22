@@ -103,7 +103,10 @@ fn a_pause_says_why_and_when_it_lifts_in_the_persons_time() {
     );
     let paused = plan.paused.as_ref().unwrap();
     assert_eq!((paused.why, paused.until), ("plan", Some(reset)));
-    assert!(plan.said.ends_with("Back at Sat 14:30."), "{}", plan.said);
+    assert_eq!(
+        plan.said,
+        "Paused: every login your plan could use is at its limit; nobody is steering your sessions. Back at Sat 14:30, or as soon as any login or provider can serve me.",
+    );
 
     let stop = standing(
         &conversation(Some((PauseWhy::Stop, None))),

@@ -143,7 +143,7 @@ fn said(c: &Conversation, t: Tally, at: impl Fn(DateTime<Utc>) -> String) -> Str
                 .into()
         }
         PauseWhy::Plan => format!(
-            "Paused: your plan's limit is reached; nobody is steering your sessions. {}.",
+            "Paused: every login your plan could use is at its limit; nobody is steering your sessions. {}, or as soon as any login or provider can serve me.",
             back("Back")
         ),
         PauseWhy::Limit => format!(
