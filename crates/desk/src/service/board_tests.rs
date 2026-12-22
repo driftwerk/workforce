@@ -92,6 +92,18 @@ async fn history(d: &Desk, id: Uuid, n: usize) -> Vec<crate::crew::Event> {
     panic!("fewer than {n} events were recorded");
 }
 
+/// Ticket `id`'s history once it holds an event saying `text`.
+async fn history_saying(d: &Desk, id: Uuid, text: &str) -> Vec<crate::crew::Event> {
+    for _ in 0..200 {
+        let page = d.ticket_history(id, None, 50).await.unwrap();
+        if page.events.iter().any(|e| e.text == text) {
+            return page.events;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no event said {text:?}");
+}
+
 async fn spend(d: &Desk, session: Uuid, at: chrono::DateTime<Utc>) -> String {
     let key = Uuid::new_v4().to_string();
     d.0.store
@@ -420,14 +432,24 @@ async fn assigning_a_session_links_it_sets_its_goal_tells_it_and_stamps_its_spen
         );
 
         // History by ticket and by session.
-        let events = history(&d, t.ticket.id, 2).await;
+        let events = history_saying(&d, t.ticket.id, "gave ACM-2 to acme-web").await;
         assert_eq!(events[0].kind, Kind::TicketAssigned);
         assert_eq!(events[0].text, "gave ACM-2 to acme-web");
-        let of = d.history_of(&s.id.to_string(), None, 50).await.unwrap();
-        assert!(of
-            .events
-            .iter()
-            .any(|e| e.kind == Kind::TicketAssigned && e.ticket == Some(next.ticket.id)));
+        // Events are kept in the background: the later assignment's may
+        // land after the first ticket's two.
+        let mut assigned = false;
+        for _ in 0..200 {
+            let of = d.history_of(&s.id.to_string(), None, 50).await.unwrap();
+            assigned = of
+                .events
+                .iter()
+                .any(|e| e.kind == Kind::TicketAssigned && e.ticket == Some(next.ticket.id));
+            if assigned {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(assigned, "the session's history has the later assignment");
 
         // Taken off it: no one's, and its spend is no longer stamped.
         let v = d

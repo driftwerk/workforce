@@ -44,6 +44,7 @@ enum LinkFrame<'a> {
     ReadChanged { agent_id: &'a str, channel: &'a str },
     NoticesChanged,
     ChannelsChanged { agent_id: &'a str, channel: &'a str },
+    LibraryChanged,
     Pong,
 }
 
@@ -62,6 +63,7 @@ impl<'a> LinkFrame<'a> {
                 agent_id: msg.agent_id.as_deref().unwrap_or_default(),
                 channel: &msg.content,
             },
+            DeskSignal::Library => Self::LibraryChanged,
         }
     }
 }

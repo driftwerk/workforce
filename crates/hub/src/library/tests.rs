@@ -1,0 +1,1324 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use chrono::{TimeDelta, TimeZone, Utc};
+use serde_json::{json, Value};
+use uuid::Uuid;
+use workforce_agent::runner::CURRENT_USER_ID;
+use workforce_agent::tools::access::ToolAccessSnapshot;
+use workforce_agent::tools::arguments::ArgumentValidation;
+use workforce_agent::tools::dispatch::ToolGates;
+use workforce_agent::tools::registry::ToolRegistry;
+use workforce_agent::tools::{Reach, Tool, ToolResult};
+use workforce_core::types::AgentId;
+use workforce_wasm_runtime::SkillManifest;
+
+use super::feed::{self, FeedSpec, Ran, Refresh};
+use super::frame::{self, ColumnType, Frame, Select};
+use super::ops::{self, Ask};
+use super::refresh::{self, Runner};
+use super::tools::{LibraryTool, Parts};
+use super::*;
+use crate::monitor::GovernedInvoker;
+
+const ANN: &str = "6f1c2a3b-4d5e-4f60-8a1b-2c3d4e5f6a7b";
+const BOB: &str = "7a2d3b4c-5e6f-4a71-9b2c-3d4e5f6a7b8c";
+
+fn at(minute: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 22, 12, minute, 0).unwrap()
+}
+
+fn draft(owner: &str, name: &str, spec: Value) -> Draft {
+    Draft {
+        id: None,
+        owner: owner.into(),
+        kind: Kind::Feed,
+        name: name.into(),
+        description: String::new(),
+        shared: false,
+        agent: "atlas".into(),
+        spec,
+        note: String::new(),
+    }
+}
+
+fn spec(tool: &str) -> Value {
+    json!({ "source": { "tool": tool, "args": {} }, "refresh": { "mode": "every", "every_secs": 60 } })
+}
+
+fn a_frame(n: i64) -> Frame {
+    frame::take(
+        &json!({ "columns": [{ "key": "n", "label": "N", "type": "number" }], "rows": [[n]] }),
+        None,
+    )
+    .unwrap()
+}
+
+fn fetched(n: i64, sealed: &[&str], minute: u32) -> Settled {
+    Settled::Fetched {
+        frame: a_frame(n),
+        sealed_scopes: sealed.iter().map(|s| s.to_string()).collect(),
+        fetched_at: at(minute),
+        next_at: at(minute + 1),
+    }
+}
+
+async fn saved(store: &dyn LibraryStore, d: &Draft, minute: u32) -> Entry {
+    store.save(d, at(minute)).await.unwrap().unwrap()
+}
+
+async fn saved_now(store: &dyn LibraryStore, d: &Draft) -> Entry {
+    store.save(d, Utc::now()).await.unwrap().unwrap()
+}
+
+/// What every backend does alike.
+async fn contract(store: &dyn LibraryStore) {
+    let first = saved(store, &draft(ANN, "Hub errors", spec("fake.read")), 0).await;
+    assert_eq!(
+        (first.head, first.published, first.status()),
+        (1, None, Status::Draft)
+    );
+    assert_eq!(
+        store
+            .save(&draft(ANN, "hub ERRORS", spec("fake.read")), at(0))
+            .await
+            .unwrap(),
+        Err(Refused::NameTaken("hub ERRORS".into()))
+    );
+    let theirs = saved(store, &draft(BOB, "Hub errors", spec("fake.read")), 0).await;
+    let second = saved(
+        store,
+        &Draft {
+            id: Some(first.id),
+            note: "wider".into(),
+            ..draft(ANN, "Hub errors", spec("fake.other"))
+        },
+        1,
+    )
+    .await;
+    assert_eq!((second.id, second.head), (first.id, 2));
+    assert_eq!(
+        store.version(first.id, 2).await.unwrap().unwrap().note,
+        "wider"
+    );
+    assert_eq!(
+        store.version(first.id, 1).await.unwrap().unwrap().spec,
+        spec("fake.read")
+    );
+    assert_eq!(
+        store
+            .save(
+                &Draft {
+                    id: Some(theirs.id),
+                    ..draft(ANN, "Not mine", spec("fake.read"))
+                },
+                at(1)
+            )
+            .await
+            .unwrap(),
+        Err(Refused::Missing)
+    );
+
+    let listed = |filter: Filter| async move {
+        store
+            .list(ANN, &filter, 200)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed(Filter::default()).await, vec![first.id]);
+    assert!(store
+        .list(ANN, &Filter::default(), 0)
+        .await
+        .unwrap()
+        .is_empty());
+    let mut live: Vec<(Uuid, Value)> = store
+        .live(&[first.id, theirs.id, Uuid::new_v4()])
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(e, spec)| (e.id, spec))
+        .collect();
+    live.sort_by_key(|(id, _)| *id);
+    let mut expected = vec![
+        (first.id, spec("fake.other")),
+        (theirs.id, spec("fake.read")),
+    ];
+    expected.sort_by_key(|(id, _)| *id);
+    assert_eq!(live, expected);
+    assert_eq!(
+        listed(Filter {
+            search: Some("other".into()),
+            ..Filter::default()
+        })
+        .await,
+        vec![first.id]
+    );
+    assert!(listed(Filter {
+        search: Some("nothing like it".into()),
+        ..Filter::default()
+    })
+    .await
+    .is_empty());
+    assert!(listed(Filter {
+        kind: Some(Kind::Widget),
+        ..Filter::default()
+    })
+    .await
+    .is_empty());
+    assert!(listed(Filter {
+        status: Some(Status::Published),
+        ..Filter::default()
+    })
+    .await
+    .is_empty());
+
+    let published = store
+        .publish(ANN, first.id, Some(1), at(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((published.published, published.live()), (Some(1), 1));
+    assert_eq!(
+        listed(Filter {
+            status: Some(Status::Published),
+            ..Filter::default()
+        })
+        .await,
+        vec![first.id]
+    );
+    assert!(store
+        .publish(ANN, first.id, Some(3), at(2))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store
+        .publish(BOB, first.id, None, at(2))
+        .await
+        .unwrap()
+        .is_none());
+
+    assert!(store
+        .take_due(at(3), TimeDelta::minutes(2), 8)
+        .await
+        .unwrap()
+        .is_empty());
+    store.watch(&[first.id], BOB, at(10)).await.unwrap();
+    let due = store
+        .take_due(at(3), TimeDelta::minutes(2), 8)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(
+        (due[0].entry.id, due[0].spec.clone(), due[0].failures),
+        (first.id, spec("fake.read"), 0)
+    );
+    assert!(store
+        .take_due(at(3), TimeDelta::minutes(2), 8)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store
+            .take_due(at(6), TimeDelta::minutes(2), 8)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    assert!(!store
+        .settle(first.id, 2, &fetched(1, &[], 6))
+        .await
+        .unwrap());
+    assert!(store
+        .settle(first.id, 1, &fetched(1, &[], 6))
+        .await
+        .unwrap());
+    assert!(!store
+        .settle(first.id, 1, &fetched(1, &[], 7))
+        .await
+        .unwrap());
+    assert!(store
+        .settle(first.id, 1, &fetched(2, &["bank"], 8))
+        .await
+        .unwrap());
+    let kept = store.snapshots(&[first.id]).await.unwrap().remove(0);
+    assert_eq!(
+        (kept.frame, kept.sealed_scopes.clone()),
+        (Some(a_frame(2)), vec!["bank".to_string()])
+    );
+    let failed = Settled::Failed {
+        error: "Datadog said no".into(),
+        next_at: at(20),
+    };
+    assert!(store.settle(first.id, 1, &failed).await.unwrap());
+    assert!(!store.settle(first.id, 1, &failed).await.unwrap());
+    let kept = store.snapshots(&[first.id]).await.unwrap().remove(0);
+    assert_eq!(
+        (kept.failures, kept.frame.is_some(), kept.next_at),
+        (2, true, at(20))
+    );
+    let waiting = Settled::Waiting {
+        error: "Its input 'x' has no data yet".into(),
+        next_at: at(21),
+    };
+    assert!(store.settle(first.id, 1, &waiting).await.unwrap());
+    let kept = store.snapshots(&[first.id]).await.unwrap().remove(0);
+    assert_eq!((kept.failures, kept.next_at), (2, at(21)));
+
+    let back = store
+        .publish(ANN, first.id, None, at(9))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(back.live(), 2);
+    let kept = store.snapshots(&[first.id]).await.unwrap().remove(0);
+    assert_eq!((kept.version, kept.next_at, kept.failures), (2, at(9), 0));
+    assert_eq!(
+        store.watchers(first.id, at(9)).await.unwrap(),
+        vec![BOB.to_string()]
+    );
+    assert!(store.watchers(first.id, at(10)).await.unwrap().is_empty());
+    assert_eq!(store.prune(at(11)).await.unwrap(), 1);
+
+    let clash = saved(store, &draft(BOB, "Spend", spec("fake.read")), 12).await;
+    saved(store, &draft(ANN, "Spend", spec("fake.read")), 12).await;
+    store.reassign(BOB, ANN).await.unwrap();
+    let mut names: Vec<String> = store
+        .list(ANN, &Filter::default(), 200)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["Hub errors", "Hub errors (2)", "Spend", "Spend (2)"]
+    );
+    assert_eq!(store.entry(clash.id).await.unwrap().unwrap().owner, ANN);
+    assert!(store.people().await.unwrap().iter().all(|(p, _)| p == ANN));
+    assert!(store.held(ANN).await.unwrap() >= 4);
+
+    assert!(store.delete(ANN, first.id, at(13)).await.unwrap());
+    assert!(!store.delete(ANN, first.id, at(13)).await.unwrap());
+    assert!(store.entry(first.id).await.unwrap().is_none());
+    assert!(store.snapshots(&[first.id]).await.unwrap().is_empty());
+    let quiet = saved(store, &draft(ANN, "Hub errors", spec("fake.read")), 14).await;
+    store.publish(ANN, quiet.id, Some(1), at(14)).await.unwrap();
+    store.watch(&[quiet.id], ANN, at(40)).await.unwrap();
+    assert_eq!(
+        store
+            .take_due(at(15), TimeDelta::minutes(2), 8)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    saved(
+        store,
+        &Draft {
+            id: Some(quiet.id),
+            ..draft(ANN, "Hub errors", spec("fake.other"))
+        },
+        15,
+    )
+    .await;
+    assert!(
+        store
+            .take_due(at(16), TimeDelta::minutes(2), 8)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a draft saved while its published version is fetched keeps that fetch's lease"
+    );
+    store.forget(ANN).await.unwrap();
+    assert_eq!(store.held(ANN).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn the_memory_library_keeps_the_contract() {
+    contract(&MemoryLibrary::default()).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn the_postgres_library_keeps_the_contract() {
+    workforce_postgres::test_support::with_test_pool(
+        super::postgres::PostgresLibrary::build_pool,
+        |pool| async move {
+            contract(
+                &super::postgres::PostgresLibrary::with_pool(pool)
+                    .await
+                    .unwrap(),
+            )
+            .await;
+        },
+    )
+    .await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn two_replicas_never_take_the_same_feed() {
+    workforce_postgres::test_support::with_test_pool(
+        super::postgres::PostgresLibrary::build_pool,
+        |pool| async move {
+            let a = super::postgres::PostgresLibrary::with_pool(pool.clone())
+                .await
+                .unwrap();
+            let b = super::postgres::PostgresLibrary::with_pool(pool)
+                .await
+                .unwrap();
+            for n in 0..6 {
+                let e = saved(&a, &draft(ANN, &format!("Feed {n}"), spec("fake.read")), 0).await;
+                a.watch(&[e.id], ANN, at(30)).await.unwrap();
+            }
+            let (one, two) = tokio::join!(
+                a.take_due(at(1), TimeDelta::minutes(2), 4),
+                b.take_due(at(1), TimeDelta::minutes(2), 4)
+            );
+            let mut ids: Vec<Uuid> = one
+                .unwrap()
+                .into_iter()
+                .chain(two.unwrap())
+                .map(|d| d.entry.id)
+                .collect();
+            assert_eq!(ids.len(), 6);
+            ids.sort();
+            ids.dedup();
+            assert_eq!(ids.len(), 6);
+        },
+    )
+    .await;
+}
+
+#[test]
+fn a_select_takes_typed_columns_and_nulls_what_does_not_fit() {
+    let answer = json!({ "series": [{ "points": [
+        [1_766_404_800, "12"], [1_766_404_860_000_i64, "n/a"], ["2026-12-22", 3.5]
+    ] }] });
+    let select: Select = serde_json::from_value(json!({
+        "rows": "/series/0/points",
+        "columns": [
+            { "key": "at", "label": "Time", "type": "date", "at": "/0" },
+            { "key": "errors", "type": "number", "at": "/1" }
+        ]
+    }))
+    .unwrap();
+    select.validate().unwrap();
+    let f = frame::take(&answer, Some(&select)).unwrap();
+    assert_eq!(f.columns[1].label, "errors");
+    assert_eq!(f.rows[0], vec![json!("2025-12-22T12:00:00Z"), json!(12.0)]);
+    assert_eq!(f.rows[1], vec![json!("2025-12-22T12:01:00Z"), Value::Null]);
+    assert_eq!(f.rows[2], vec![json!("2026-12-22T00:00:00Z"), json!(3.5)]);
+    assert_eq!((f.nulled, f.cut), (1, false));
+    assert!(frame::take(&json!({}), Some(&select))
+        .unwrap()
+        .rows
+        .is_empty());
+}
+
+#[test]
+fn cells_become_their_columns_type_or_null() {
+    use frame::cell_as;
+    assert_eq!(cell_as(&json!(3), ColumnType::Text), json!("3"));
+    assert_eq!(cell_as(&json!("yes"), ColumnType::Bool), json!(true));
+    assert_eq!(cell_as(&json!("maybe"), ColumnType::Bool), Value::Null);
+    assert_eq!(cell_as(&json!({ "a": 1 }), ColumnType::Text), Value::Null);
+    assert_eq!(cell_as(&json!([1]), ColumnType::Number), Value::Null);
+    assert_eq!(
+        cell_as(&json!("2026-12-22T10:00:00+01:00"), ColumnType::Date),
+        json!("2026-12-22T09:00:00Z")
+    );
+}
+
+#[test]
+fn a_frame_is_cut_to_its_limits_and_says_so() {
+    let rows: Vec<Value> = (0..frame::MAX_ROWS + 5).map(|n| json!([n])).collect();
+    let f = frame::take(
+        &json!({ "columns": [{ "key": "n", "label": "N", "type": "number" }], "rows": rows }),
+        None,
+    )
+    .unwrap();
+    assert_eq!((f.rows.len(), f.cut), (frame::MAX_ROWS, true));
+    let wide = "x".repeat(4000);
+    let rows: Vec<Value> = (0..500).map(|_| json!([wide])).collect();
+    let f = frame::take(
+        &json!({ "columns": [{ "key": "t", "label": "T", "type": "text" }], "rows": rows }),
+        None,
+    )
+    .unwrap();
+    assert!(f.cut && serde_json::to_vec(&f).unwrap().len() <= frame::MAX_BYTES + 4096);
+}
+
+#[test]
+fn a_frame_given_by_its_tool_is_checked_and_padded() {
+    let f = frame::take(&json!({ "columns": [{ "key": "a", "label": "A", "type": "text" }, { "key": "b", "label": "B", "type": "bool" }], "rows": [["x"]] }), None)
+        .unwrap();
+    assert_eq!(f.rows[0], vec![json!("x"), Value::Null]);
+    for bad in [
+        json!({ "rows": [] }),
+        json!({ "columns": [], "rows": [] }),
+        json!({ "columns": [{ "key": "a b", "label": "A", "type": "text" }], "rows": [] }),
+        json!({ "columns": [{ "key": "a", "label": "A", "type": "text" }, { "key": "a", "label": "A", "type": "text" }], "rows": [] }),
+    ] {
+        assert!(frame::take(&bad, None).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn equal_frames_have_equal_fingerprints() {
+    assert_eq!(
+        frame::fingerprint(&a_frame(1)),
+        frame::fingerprint(&a_frame(1))
+    );
+    assert_ne!(
+        frame::fingerprint(&a_frame(1)),
+        frame::fingerprint(&a_frame(2))
+    );
+}
+
+#[test]
+fn a_feed_spec_is_checked_for_shape() {
+    let ok = feed::parse(&json!({ "source": { "tool": "fake.read" } })).unwrap();
+    assert_eq!(ok.refresh, Refresh::default());
+    assert_eq!(ok.source.args, json!({}));
+    for (bad, said) in [
+        (json!({ "source": { "tool": " " } }), "names the tool"),
+        (json!({ "source": { "tool": "x", "args": [1] } }), "`args`"),
+        (
+            json!({ "source": { "tool": "x", "inputs": { "a-b": Uuid::nil() } } }),
+            "input's name",
+        ),
+        (
+            json!({ "source": { "tool": "x" }, "refresh": { "mode": "live", "every_secs": 5 } }),
+            "too often",
+        ),
+        (
+            json!({ "source": { "tool": "x" }, "refresh": { "mode": "every", "every_secs": 30 } }),
+            "too often",
+        ),
+        (
+            json!({ "source": { "tool": "x" }, "select": { "rows": "data", "columns": [{ "key": "a", "type": "text" }] } }),
+            "JSON pointer",
+        ),
+        (
+            json!({ "source": { "tool": "x" }, "colour": "red" }),
+            "isn't a feed",
+        ),
+    ] {
+        let e = feed::parse(&bad).unwrap_err();
+        assert!(e.contains(said), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn a_failing_feed_waits_longer_each_time_up_to_an_hour() {
+    let every = Refresh::Every { every_secs: 60 };
+    assert_eq!(every.retry_at(0, at(0)), at(1));
+    assert_eq!(every.retry_at(2, at(0)), at(4));
+    assert_eq!(every.retry_at(30, at(0)), at(0) + feed::MAX_BACKOFF);
+}
+
+struct Fixed {
+    name: &'static str,
+    reads: bool,
+    answer: Value,
+    asked: Arc<Mutex<Vec<Value>>>,
+}
+
+#[async_trait]
+impl Tool for Fixed {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn description(&self) -> &str {
+        "fixed"
+    }
+    fn input_schema(&self) -> Value {
+        json!({ "type": "object" })
+    }
+    fn reach(&self, _input: &Value) -> Option<Reach> {
+        self.reads.then_some(Reach::Reads)
+    }
+    async fn execute(&self, input: Value) -> eyre::Result<ToolResult> {
+        self.asked.lock().unwrap().push(input);
+        Ok(ToolResult::success(self.answer.clone(), 1))
+    }
+}
+
+fn manifest(tool: &str, hosts: &[&str], calls: &[&str], can: &[&str]) -> SkillManifest {
+    serde_json::from_value(json!({
+        "name": "shape", "version": "1.0.0", "description": "d",
+        "tools": [{ "name": tool, "description": "d" }],
+        "allowed_hosts": hosts,
+        "capabilities": can,
+        "permissions": calls.iter().map(|t| json!({ "tool": t, "description": "d" })).collect::<Vec<_>>()
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_feed_reads_only_with_tools_that_only_read() {
+    let tools = ToolRegistry::new();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    for (name, reads) in [("fake.read", true), ("fake.write", false)] {
+        tools.register(Arc::new(Fixed {
+            name,
+            reads,
+            answer: json!({}),
+            asked: Arc::clone(&asked),
+        }));
+    }
+    let none = |_: &str| None::<SkillManifest>;
+    assert!(feed::reads_only(&tools, &none, "fake.read", &json!({})));
+    assert!(!feed::reads_only(&tools, &none, "fake.write", &json!({})));
+    assert!(feed::reads_only(
+        &tools,
+        &none,
+        "datadog.metrics_query",
+        &json!({})
+    ));
+    let skill = |hosts: &'static [&'static str],
+                 calls: &'static [&'static str],
+                 can: &'static [&'static str]| {
+        move |_: &str| Some(manifest("group", hosts, calls, can))
+    };
+    let reads =
+        |skill: &feed::Skills, name: &str| feed::reads_only(&tools, skill, name, &json!({}));
+    let pure = skill(
+        &[],
+        &["datadog.metrics_query"],
+        &["tools", "config", "http"],
+    );
+    assert!(reads(&pure, "shape.group"));
+    assert!(!reads(&pure, "shape.other"));
+    assert!(!reads(
+        &skill(&["api.example.com"], &[], &["http"]),
+        "shape.group"
+    ));
+    assert!(!reads(
+        &skill(&[], &["fake.write"], &["tools"]),
+        "shape.group"
+    ));
+    assert!(
+        !reads(&skill(&[], &["fake.read"], &["tools"]), "shape.group"),
+        "a skill may call a tool with arguments of its own, so only a tool that reads whatever \
+         it's asked counts"
+    );
+    for keeps in ["store", "memory", "vault", "nats", "artifacts"] {
+        let keeper = move |_: &str| Some(manifest("group", &[], &[], &[keeps]));
+        assert!(!reads(&keeper, "shape.group"), "{keeps}");
+    }
+}
+
+/// Denies every person but the one it names.
+struct OnlyFor(&'static str);
+
+impl workforce_agent::runner::CapabilityGate for OnlyFor {
+    fn deny_reason(&self, user_id: &str, _: &str, tool: &str, _: &Value) -> Option<String> {
+        (user_id != self.0).then(|| format!("{user_id} may not call {tool}"))
+    }
+}
+
+/// Runs feeds through the gauntlet over a test registry, as the hub's
+/// runner does over an agent's.
+struct Governed {
+    tools: Arc<ToolRegistry>,
+    invoker: GovernedInvoker,
+    held: Option<String>,
+}
+
+impl Governed {
+    fn over(tools: Arc<ToolRegistry>, gate: Option<OnlyFor>, held: Option<&str>) -> Self {
+        let gate: Option<Arc<dyn workforce_agent::runner::CapabilityGate>> =
+            gate.map(|g| Arc::new(g) as _);
+        let invoker = GovernedInvoker::new(
+            Arc::clone(&tools),
+            Arc::new(
+                workforce_policy::engine::PolicyEngine::from_yaml(
+                    "rules:\n  - name: allow-all\n    scope: global\n    tool: \"*\"\n    action: allow\n",
+                )
+                .unwrap(),
+            ),
+            Arc::new(move || ToolGates {
+                agent_id: AgentId::new("atlas"),
+                team_id: None,
+                role: None,
+                capability_gate: gate.clone(),
+                permission_gate: None,
+                surface_allows: None,
+                on_its_own: false,
+                computer_gate: None,
+                arguments: ArgumentValidation::Off,
+                content_guard: None,
+            }),
+            Arc::new(ToolAccessSnapshot::default),
+            None,
+        )
+        .from_origin(feed::ACTOR);
+        Self {
+            tools,
+            invoker,
+            held: held.map(str::to_string),
+        }
+    }
+}
+
+#[async_trait]
+impl Runner for Governed {
+    fn tools(&self, agent: &str) -> Option<Arc<ToolRegistry>> {
+        (agent == "atlas").then(|| Arc::clone(&self.tools))
+    }
+
+    fn held(&self, _agent: &str, _owner: &str) -> Option<String> {
+        self.held.clone()
+    }
+
+    async fn run(
+        &self,
+        agent: &str,
+        owner: &str,
+        spec: &FeedSpec,
+        inputs: BTreeMap<String, Frame>,
+        inputs_sealed: Vec<String>,
+    ) -> Result<Ran, String> {
+        self.tools(agent).ok_or_else(|| refresh::gone(agent))?;
+        feed::run(
+            &self.invoker,
+            &|_: &str| None,
+            owner,
+            spec,
+            inputs,
+            inputs_sealed,
+        )
+        .await
+    }
+}
+
+struct Fixture {
+    store: Arc<MemoryLibrary>,
+    parts: Parts,
+    asked: Arc<Mutex<Vec<Value>>>,
+}
+
+fn fixture() -> Fixture {
+    fixture_with(None, None)
+}
+
+fn fixture_with(gate: Option<OnlyFor>, held: Option<&str>) -> Fixture {
+    let store = Arc::new(MemoryLibrary::default());
+    let tools = Arc::new(ToolRegistry::new());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let points =
+        json!({ "data": [{ "day": "2026-12-21", "n": 4 }, { "day": "2026-12-22", "n": "7" }] });
+    for (name, reads, answer) in [
+        ("fake.read", true, points),
+        ("fake.write", false, json!({})),
+        (
+            "bank.balances",
+            true,
+            json!({ "columns": [{ "key": "gbp", "label": "GBP", "type": "number" }], "rows": [[24310]] }),
+        ),
+        ("email.inbox", true, json!({ "messages": [] })),
+    ] {
+        tools.register(Arc::new(Fixed {
+            name,
+            reads,
+            answer,
+            asked: Arc::clone(&asked),
+        }));
+    }
+    let skills: Arc<feed::Skills> = Arc::new(|_: &str| None);
+    let parts = Parts {
+        store: store.clone(),
+        runner: Arc::new(Governed::over(tools, gate, held)),
+        skills,
+    };
+    Fixture {
+        store,
+        parts,
+        asked,
+    }
+}
+
+impl Fixture {
+    fn tool(&self, name: &str) -> LibraryTool {
+        LibraryTool::all("atlas", Some(self.parts.clone()))
+            .into_iter()
+            .find(|t| t.name() == name)
+            .unwrap()
+    }
+
+    async fn call(&self, person: &str, name: &str, input: Value) -> ToolResult {
+        CURRENT_USER_ID
+            .scope(person.into(), self.tool(name).execute(input))
+            .await
+            .unwrap()
+    }
+}
+
+fn daily() -> Value {
+    json!({
+        "name": "Daily count",
+        "source": { "tool": "fake.read", "args": { "days": 2 } },
+        "select": { "rows": "/data", "columns": [
+            { "key": "day", "label": "Day", "type": "date", "at": "/day" },
+            { "key": "n", "label": "Count", "type": "number", "at": "/n" }
+        ] },
+        "refresh": { "mode": "live", "every_secs": 15 }
+    })
+}
+
+#[tokio::test]
+async fn an_agent_previews_defines_and_publishes_a_feed() {
+    let fx = fixture();
+    let preview = fx.call(ANN, "library.preview_feed", daily()).await;
+    assert!(preview.success, "{:?}", preview.error);
+    assert_eq!(preview.output["total_rows"], 2);
+    assert_eq!(
+        preview.output["rows"][1],
+        json!(["2026-12-22T00:00:00Z", 7.0])
+    );
+    assert_eq!(fx.asked.lock().unwrap()[0], json!({ "days": 2 }));
+    assert!(fx
+        .store
+        .list(ANN, &Filter::default(), 200)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let made = fx.call(ANN, "library.define_feed", daily()).await;
+    assert!(made.success, "{:?}", made.error);
+    assert!(made.output["said"].as_str().unwrap().contains("draft"));
+    let id = made.output["item"]["id"].as_str().unwrap().to_string();
+
+    let again = fx.call(ANN, "library.define_feed", daily()).await;
+    assert!(again.error.unwrap().contains("already a feed called"));
+
+    let listed = fx
+        .call(ANN, "library.list", json!({ "search": "daily" }))
+        .await;
+    assert_eq!(listed.output["items"][0]["id"], json!(id));
+    assert!(
+        fx.call(BOB, "library.list", json!({})).await.output["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !fx.call(BOB, "library.get", json!({ "id": id }))
+            .await
+            .success
+    );
+
+    let published = fx.call(ANN, "library.publish", json!({ "id": id })).await;
+    assert_eq!(published.output["item"]["status"], "published");
+    let got = fx.call(ANN, "library.get", json!({ "id": id })).await;
+    assert_eq!(got.output["spec"]["source"]["tool"], "fake.read");
+    assert!(got.output["draft"].is_null());
+
+    let gone = fx.call(BOB, "library.delete", json!({ "id": id })).await;
+    assert!(gone.error.unwrap().contains("no such item of yours"));
+    assert!(
+        fx.call(ANN, "library.delete", json!({ "id": id }))
+            .await
+            .success
+    );
+}
+
+#[tokio::test]
+async fn a_feed_that_could_change_things_is_refused() {
+    let fx = fixture();
+    let write = json!({ "name": "Oops", "source": { "tool": "fake.write" } });
+    let refused = fx.call(ANN, "library.define_feed", write).await;
+    assert!(refused
+        .error
+        .unwrap()
+        .contains("A feed only reads, and fake.write"));
+    let missing = fx
+        .call(
+            ANN,
+            "library.preview_feed",
+            json!({ "source": { "tool": "nope.read" } }),
+        )
+        .await;
+    assert!(missing.error.unwrap().contains("no tool called nope.read"));
+    let itself = fx
+        .call(
+            ANN,
+            "library.preview_feed",
+            json!({ "source": { "tool": "library.list" } }),
+        )
+        .await;
+    assert!(itself
+        .error
+        .unwrap()
+        .contains("not from the Library itself"));
+}
+
+#[tokio::test]
+async fn a_feed_s_inputs_are_the_owner_s_feeds_without_a_loop() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let base = saved(store, &draft(ANN, "Base", spec("fake.read")), 0).await;
+    let theirs = saved(store, &draft(BOB, "Theirs", spec("fake.read")), 0).await;
+    let on = |inputs: Value| json!({ "source": { "tool": "fake.read", "inputs": inputs } });
+    let tools = fx.parts.runner.tools("atlas").unwrap();
+    let check = |spec: Value, id: Option<Uuid>| {
+        let tools = Arc::clone(&tools);
+        async move {
+            let parsed = feed::parse(&spec).unwrap();
+            feed::checked(store, &tools, &|_: &str| None, ANN, id, &parsed).await
+        }
+    };
+    check(on(json!({ "base": base.id })), None).await.unwrap();
+    assert!(check(on(json!({ "x": theirs.id })), None)
+        .await
+        .unwrap_err()
+        .contains("isn't one of your feeds"));
+
+    let mid = saved(store, &draft(ANN, "Mid", on(json!({ "base": base.id }))), 1).await;
+    let top = saved(store, &draft(ANN, "Top", on(json!({ "mid": mid.id }))), 2).await;
+    assert!(check(on(json!({ "top": top.id })), Some(base.id))
+        .await
+        .unwrap_err()
+        .contains("loop back"));
+    let four = saved(store, &draft(ANN, "Four", on(json!({ "top": top.id }))), 3).await;
+    assert!(check(on(json!({ "four": four.id })), None)
+        .await
+        .unwrap_err()
+        .contains("deeper"));
+}
+
+#[tokio::test]
+async fn a_refresh_keeps_the_data_and_hands_inputs_on() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let base = saved_now(store, &draft(ANN, "Balances", spec("bank.balances"))).await;
+    let shaped = json!({ "source": { "tool": "fake.read", "inputs": { "money": base.id } }, "select": daily()["select"] });
+    let top = saved_now(store, &draft(ANN, "Shaped", shaped)).await;
+    let read = ops::read_feeds(
+        store,
+        ANN,
+        &[Ask {
+            id: top.id,
+            fingerprint: None,
+        }],
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read["feeds"][0]["refreshing"], true);
+    let later = Utc::now() + TimeDelta::hours(1);
+    let balances = Settled::Fetched {
+        frame: a_frame(24310),
+        sealed_scopes: vec!["bank".into()],
+        fetched_at: Utc::now(),
+        next_at: later,
+    };
+    store.settle(base.id, 1, &balances).await.unwrap();
+
+    assert_eq!(
+        refresh::pass(store, fx.parts.runner.as_ref())
+            .await
+            .unwrap(),
+        1
+    );
+    let kept = store.snapshots(&[top.id]).await.unwrap().remove(0);
+    assert_eq!(kept.frame.unwrap().rows.len(), 2);
+    assert_eq!(kept.sealed_scopes, vec!["bank".to_string()]);
+    assert_eq!(
+        fx.asked.lock().unwrap()[0]["inputs"]["money"],
+        serde_json::to_value(a_frame(24310)).unwrap()
+    );
+    assert!(
+        refresh::pass(store, fx.parts.runner.as_ref())
+            .await
+            .unwrap()
+            == 0
+    );
+}
+
+#[tokio::test]
+async fn a_feed_waits_briefly_for_its_inputs_and_keeps_its_last_data_when_it_fails() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let base = saved_now(store, &draft(ANN, "Base", spec("fake.write"))).await;
+    let top = saved_now(
+        store,
+        &draft(
+            ANN,
+            "Top",
+            json!({ "source": { "tool": "fake.read", "inputs": { "base": base.id } } }),
+        ),
+    )
+    .await;
+    store
+        .watch(&[top.id], ANN, Utc::now() + TimeDelta::minutes(2))
+        .await
+        .unwrap();
+    refresh::pass(store, fx.parts.runner.as_ref())
+        .await
+        .unwrap();
+    let kept = store.snapshots(&[top.id]).await.unwrap().remove(0);
+    assert!(kept.error.unwrap().contains("'base' has no data yet"));
+    assert!(kept.next_at <= Utc::now() + TimeDelta::seconds(15));
+    assert_eq!(kept.failures, 0, "waiting isn't failing");
+
+    assert!(store.delete(ANN, base.id, Utc::now()).await.unwrap());
+    store
+        .watch(&[top.id], ANN, Utc::now() + TimeDelta::minutes(2))
+        .await
+        .unwrap();
+    refresh::refresh(
+        store,
+        fx.parts.runner.as_ref(),
+        due_now(store, top.id).await,
+    )
+    .await
+    .unwrap();
+    let kept = store.snapshots(&[top.id]).await.unwrap().remove(0);
+    assert!(kept.error.unwrap().contains("'base' was removed"));
+    assert_eq!(kept.failures, 1);
+    assert!(kept.next_at > Utc::now() + TimeDelta::seconds(15));
+}
+
+/// `id` taken as due now, as a pass would take it.
+async fn due_now(store: &dyn LibraryStore, id: Uuid) -> Due {
+    let (entry, spec) = store.live(&[id]).await.unwrap().remove(0);
+    let failures = store.snapshots(&[id]).await.unwrap()[0].failures;
+    Due {
+        entry,
+        spec,
+        failures,
+    }
+}
+
+#[tokio::test]
+async fn a_read_watches_returns_only_what_changed_and_keeps_sealed_data_its_owner_s() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let shared = saved(
+        store,
+        &Draft {
+            shared: true,
+            ..draft(ANN, "Errors", spec("fake.read"))
+        },
+        0,
+    )
+    .await;
+    let bank = saved(
+        store,
+        &Draft {
+            shared: true,
+            ..draft(ANN, "Bank", spec("bank.balances"))
+        },
+        0,
+    )
+    .await;
+    store
+        .settle(shared.id, 1, &fetched(5, &[], 1))
+        .await
+        .unwrap();
+    store
+        .settle(bank.id, 1, &fetched(9, &["bank"], 1))
+        .await
+        .unwrap();
+
+    let asks = [
+        Ask {
+            id: shared.id,
+            fingerprint: None,
+        },
+        Ask {
+            id: bank.id,
+            fingerprint: None,
+        },
+    ];
+    let theirs = ops::read_feeds(store, BOB, &asks, at(2)).await.unwrap();
+    assert_eq!(theirs["missing"], json!([bank.id]));
+    assert_eq!(
+        theirs["feeds"][0]["frame"],
+        serde_json::to_value(a_frame(5)).unwrap()
+    );
+    assert_eq!(
+        store.watchers(shared.id, at(2)).await.unwrap(),
+        vec![BOB.to_string()]
+    );
+    assert!(store.watchers(bank.id, at(2)).await.unwrap().is_empty());
+
+    let print = theirs["feeds"][0]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let same = ops::read_feeds(
+        store,
+        BOB,
+        &[Ask {
+            id: shared.id,
+            fingerprint: Some(print),
+        }],
+        at(3),
+    )
+    .await
+    .unwrap();
+    assert!(same["feeds"][0]["frame"].is_null());
+    assert_eq!(same["feeds"][0]["same"], true);
+
+    let own = ops::read_feeds(store, ANN, &asks, at(3)).await.unwrap();
+    assert_eq!(own["feeds"].as_array().unwrap().len(), 2);
+
+    let share = fx
+        .call(ANN, "library.define_feed", json!({ "id": bank.id, "name": "Bank", "shared": true, "source": { "tool": "bank.balances" } }))
+        .await;
+    assert!(share.error.unwrap().contains("can't be shared"));
+}
+
+#[tokio::test]
+async fn the_tools_need_a_person_and_change_nothing_on_this_computer() {
+    let fx = fixture();
+    let outside = fx.tool("library.list").execute(json!({})).await.unwrap();
+    assert!(!outside.success);
+    let slack = fx.call("slack-U123", "library.list", json!({})).await;
+    assert!(!slack.success);
+    for tool in LibraryTool::all("atlas", None) {
+        assert_eq!(
+            tool.effect(&json!({})),
+            workforce_core::computer::Effect::None
+        );
+        let reads = matches!(
+            tool.name(),
+            "library.list" | "library.get" | "library.preview_feed"
+        );
+        assert_eq!(
+            tool.reach(&json!({})) == Some(Reach::Reads),
+            reads,
+            "{}",
+            tool.name()
+        );
+        assert_eq!(
+            tool.reads_outside_content(),
+            matches!(tool.name(), "library.get" | "library.preview_feed"),
+            "{}",
+            tool.name()
+        );
+    }
+}
+
+#[test]
+fn a_name_taken_on_merge_gets_the_next_free_one() {
+    assert_eq!(free_name("Spend", &[]), "Spend");
+    assert_eq!(
+        free_name("Spend", &["spend".into(), "Spend (2)".into()]),
+        "Spend (3)"
+    );
+}
+
+#[test]
+fn the_library_signal_is_a_personal_frame() {
+    assert_eq!(DeskSignal::Library.frame(), "library_changed");
+    assert_eq!(
+        DeskSignal::of_frame("library_changed"),
+        Some(DeskSignal::Library)
+    );
+    assert!(DeskSignal::Library.personal());
+}
+
+/// A feed that counts by day with `fake.read`.
+fn counted() -> Value {
+    json!({ "source": { "tool": "fake.read" }, "select": daily()["select"] })
+}
+
+/// A feed `spec` of `owner`'s, saved and watched now.
+async fn watched(store: &dyn LibraryStore, owner: &str, name: &str, spec: Value) -> Entry {
+    let entry = saved_now(store, &draft(owner, name, spec)).await;
+    store
+        .watch(&[entry.id], owner, Utc::now() + TimeDelta::minutes(2))
+        .await
+        .unwrap();
+    entry
+}
+
+#[tokio::test]
+async fn a_refresh_asks_again_whether_its_tool_only_reads() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let feed = watched(store, ANN, "Turned", spec("fake.write")).await;
+    refresh::pass(store, fx.parts.runner.as_ref())
+        .await
+        .unwrap();
+    let kept = store.snapshots(&[feed.id]).await.unwrap().remove(0);
+    assert!(kept.error.unwrap().contains("may change things"));
+    assert!(fx.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_refresh_is_refused_what_its_owner_may_not_call() {
+    let fx = fixture_with(Some(OnlyFor(ANN)), None);
+    let store = fx.store.as_ref();
+    let theirs = watched(store, BOB, "Errors", counted()).await;
+    let mine = watched(store, ANN, "Errors", counted()).await;
+    refresh::pass(store, fx.parts.runner.as_ref())
+        .await
+        .unwrap();
+    let kept = store.snapshots(&[theirs.id, mine.id]).await.unwrap();
+    let of = |id: Uuid| kept.iter().find(|s| s.feed == id).unwrap();
+    assert!(of(theirs.id)
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("may not call fake.read"));
+    assert!(of(theirs.id).frame.is_none());
+    assert!(of(mine.id).frame.is_some());
+    assert_eq!(fx.asked.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_suspended_owner_s_feed_waits_without_running_or_failing() {
+    let fx = fixture_with(None, Some("Its owner is suspended"));
+    let store = fx.store.as_ref();
+    let feed = watched(store, ANN, "Errors", spec("fake.read")).await;
+    refresh::pass(store, fx.parts.runner.as_ref())
+        .await
+        .unwrap();
+    let kept = store.snapshots(&[feed.id]).await.unwrap().remove(0);
+    assert!(kept.error.unwrap().contains("suspended"));
+    assert_eq!(kept.failures, 0);
+    assert!(kept.next_at > Utc::now() + TimeDelta::minutes(4));
+    assert!(fx.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_feed_reading_the_bank_is_sealed_by_the_call_itself() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let bank = watched(store, ANN, "Balances", spec("bank.balances")).await;
+    refresh::pass(store, fx.parts.runner.as_ref())
+        .await
+        .unwrap();
+    let kept = store.snapshots(&[bank.id]).await.unwrap().remove(0);
+    assert!(kept.frame.is_some(), "{:?}", kept.error);
+    assert_eq!(kept.sealed_scopes, vec!["bank".to_string()]);
+}
+
+#[tokio::test]
+async fn only_a_changed_frame_tells_its_watchers() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let feed = watched(store, ANN, "Errors", counted()).await;
+    store
+        .watch(&[feed.id], BOB, Utc::now() + TimeDelta::minutes(2))
+        .await
+        .unwrap();
+    let mut told = refresh::refresh(
+        store,
+        fx.parts.runner.as_ref(),
+        due_now(store, feed.id).await,
+    )
+    .await
+    .unwrap();
+    told.sort();
+    let mut both = vec![ANN.to_string(), BOB.to_string()];
+    both.sort();
+    assert_eq!(told, both);
+    let again = refresh::refresh(
+        store,
+        fx.parts.runner.as_ref(),
+        due_now(store, feed.id).await,
+    )
+    .await
+    .unwrap();
+    assert!(again.is_empty());
+    let kept = store.snapshots(&[feed.id]).await.unwrap().remove(0);
+    assert!(kept.frame.is_some(), "{:?}", kept.error);
+}
+
+#[tokio::test]
+async fn a_new_version_keeps_what_it_wasn_t_told_to_change() {
+    let fx = fixture();
+    let first = fx
+        .call(
+            ANN,
+            "library.define_feed",
+            json!({ "name": "Errors", "description": "Hub errors by hour", "shared": true, "source": { "tool": "fake.read" }, "select": daily()["select"] }),
+        )
+        .await;
+    assert!(first.success, "{:?}", first.error);
+    let id = first.output["item"]["id"].clone();
+    let next = fx
+        .call(
+            ANN,
+            "library.define_feed",
+            json!({ "id": id, "name": "Errors", "source": { "tool": "fake.read", "args": { "days": 3 } }, "select": daily()["select"] }),
+        )
+        .await;
+    assert!(next.success, "{:?}", next.error);
+    assert_eq!(next.output["item"]["shared"], true);
+    assert_eq!(next.output["item"]["description"], "Hub errors by hour");
+    assert_eq!(next.output["item"]["version"], 2);
+    let personal = fx
+        .call(
+            ANN,
+            "library.define_feed",
+            json!({ "name": "Money", "shared": true, "source": { "tool": "bank.balances" } }),
+        )
+        .await;
+    assert!(personal.error.unwrap().contains("can't be shared"));
+    let mail = fx
+        .call(
+            ANN,
+            "library.define_feed",
+            json!({ "name": "Mail", "shared": true, "source": { "tool": "email.inbox" }, "select": { "rows": "/messages", "columns": [{ "key": "subject", "type": "text", "at": "/subject" }] } }),
+        )
+        .await;
+    assert!(mail.error.unwrap().contains("can't be shared"));
+}
+
+#[tokio::test]
+async fn inputs_may_share_an_input_but_never_loop_once_published() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let on = |inputs: Value| json!({ "source": { "tool": "fake.read", "inputs": inputs } });
+    let tools = fx.parts.runner.tools("atlas").unwrap();
+    let base = saved(store, &draft(ANN, "Base", spec("fake.read")), 0).await;
+    let left = saved(store, &draft(ANN, "Left", on(json!({ "b": base.id }))), 0).await;
+    let right = saved(store, &draft(ANN, "Right", on(json!({ "b": base.id }))), 0).await;
+    let both = feed::parse(&on(json!({ "l": left.id, "r": right.id }))).unwrap();
+    feed::checked(store, &tools, &|_: &str| None, ANN, None, &both)
+        .await
+        .unwrap();
+
+    store.publish(ANN, left.id, Some(1), at(1)).await.unwrap();
+    store.publish(ANN, right.id, Some(1), at(1)).await.unwrap();
+    let left_next = saved(
+        store,
+        &Draft {
+            id: Some(left.id),
+            ..draft(ANN, "Left", on(json!({ "r": right.id })))
+        },
+        2,
+    )
+    .await;
+    let right_next = saved(
+        store,
+        &Draft {
+            id: Some(right.id),
+            ..draft(ANN, "Right", on(json!({ "l": left.id })))
+        },
+        2,
+    )
+    .await;
+    ops::publish(store, ANN, left.id, Some(left_next.head), false)
+        .await
+        .unwrap();
+    let looped = ops::publish(store, ANN, right.id, Some(right_next.head), false)
+        .await
+        .unwrap_err();
+    assert!(String::from(looped).contains("loop back"));
+}

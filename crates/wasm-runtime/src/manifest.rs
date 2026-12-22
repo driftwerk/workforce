@@ -89,13 +89,18 @@ pub const DENIED_TOOL_PREFIXES: &[&str] = &[
     "jobs",
 ];
 
+/// Whether `tool` is in one of the [`DENIED_TOOL_PREFIXES`] families.
+pub fn is_denied_family(tool: &str) -> bool {
+    DENIED_TOOL_PREFIXES
+        .iter()
+        .any(|p| tool == p.trim_end_matches('.') || tool.starts_with(p))
+}
+
 /// Whether `tool` falls in a family that can never be granted to a skill:
 /// one of [`DENIED_TOOL_PREFIXES`], or a person's private connector's
 /// ([`PERSONAL`](workforce_common::connector_binding::PERSONAL)).
 pub fn is_denied_tool(tool: &str) -> bool {
-    DENIED_TOOL_PREFIXES
-        .iter()
-        .any(|p| tool == p.trim_end_matches('.') || tool.starts_with(p))
+    is_denied_family(tool)
         || workforce_common::connector_binding::is_personal(tool)
         || workforce_common::connector_binding::PERSONAL.contains(&tool)
 }
@@ -792,6 +797,8 @@ allowed_hosts = []
         assert!(is_denied_tool("bank.transactions"));
         assert!(!is_denied_tool("banking.x"));
         assert!(!is_denied_tool("http.request"));
+        assert!(is_denied_family("vault.list"));
+        assert!(!is_denied_family("bank.transactions"));
     }
 
     #[test]

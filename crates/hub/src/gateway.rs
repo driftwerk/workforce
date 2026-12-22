@@ -1325,6 +1325,9 @@ fn desk_routes(state: Arc<GatewayState>) -> Router {
             // What each agent keeps sealed to the person: theirs to list
             // and forget.
             .merge(crate::sealed::routes::router(Arc::clone(&state)))
+            // The person's Library of feeds, widgets and apps, and the data
+            // of the feeds on their screen.
+            .merge(crate::library::routes::router(Arc::clone(&state)))
             .merge(
                 Router::new()
                     .route("/ws/desk", get(crate::desk_surface::link::handler))
@@ -1868,6 +1871,10 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
                 .then_some(workforce_desk::needs_you::FEATURE),
         )
         .chain((deliveries && crate::sealed::installed().is_some()).then_some(crate::sealed::FEATURE))
+        .chain(
+            (deliveries && crate::library::installed().is_some())
+                .then(|| workforce_common::channels::desk::DeskSignal::Library.feature()),
+        )
         .chain(signals)
         .chain(reads)
         .chain(in_postgres.then_some(DESK_CLIENT_IDS))
@@ -2012,6 +2019,7 @@ fn server_frame(mut msg: BroadcastMessage, declared: bool) -> Option<ServerMessa
             .or(msg.since)
             .map(|since| since.to_rfc3339()),
         thread: msg.thread.filter(|_| declared),
+        doing: msg.doing.filter(|_| declared),
         text: snapshot.map(|s| s.text),
         command: msg.command && declared,
         progress,
@@ -2280,7 +2288,7 @@ mod desk_frame_tests {
     }
 
     #[test]
-    fn a_boss_turn_s_beat_reaches_desk_with_the_thread_it_answers_in() {
+    fn a_boss_turn_s_beat_reaches_desk_with_the_thread_it_answers_in_and_what_it_is_doing() {
         let since: chrono::DateTime<chrono::Utc> = "2026-12-18T09:00:00Z".parse().unwrap();
         let beat = |wire: serde_json::Value| {
             let progress: ChatProgress = serde_json::from_value(wire).unwrap();
@@ -2292,12 +2300,17 @@ mod desk_frame_tests {
         let threaded = ChatProgress::Alive {
             since,
             thread: Some("p-1".into()),
+            doing: Some(workforce_core::desk::Doing::Tool {
+                tool: "crew.sessions".into(),
+                since,
+            }),
         };
         assert_eq!(
             beat(serde_json::to_value(&threaded).unwrap()),
             serde_json::json!({
                 "type": "turn_alive", "content": "", "session_id": "s1", "speakable": false,
                 "since": "2026-12-18T09:00:00+00:00", "thread": "p-1",
+                "doing": {"kind": "tool", "tool": "crew.sessions", "since": "2026-12-18T09:00:00Z"},
             })
         );
         assert_eq!(
@@ -2780,6 +2793,7 @@ async fn handle_ws(
         status: None,
         since: None,
         thread: None,
+        doing: None,
         text: None,
         command: false,
         progress: None,
@@ -4865,9 +4879,13 @@ pub(crate) fn chat_progress_to_broadcast(
             file.caption.clone(),
         )),
         ChatProgress::TurnEnd(end) => Some(BroadcastMessage::turn_end(session_id, end)),
-        ChatProgress::Alive { since, thread } => {
-            Some(BroadcastMessage::turn_alive(session_id, since, thread))
-        }
+        ChatProgress::Alive {
+            since,
+            thread,
+            doing,
+        } => Some(BroadcastMessage::turn_alive(
+            session_id, since, thread, doing,
+        )),
     }
 }
 
