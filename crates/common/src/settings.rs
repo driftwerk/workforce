@@ -9924,6 +9924,7 @@ impl RemoteMcpConfig {
         "approval.*",
         "skill.*",
         "pipeline.*",
+        "library.*",
         "hubspot.*",
         // Desk's board sync, by name: the raw, delete and bulk tools of
         // both stay opt-in.

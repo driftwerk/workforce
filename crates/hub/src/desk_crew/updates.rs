@@ -1595,7 +1595,7 @@ impl CrewHub {
                 false => a.headline.as_str(),
             });
             let (purpose, state) = brief::floor_line(&shown, away);
-            let state = workforce_common::redact::redact_secrets(&state);
+            let state = workforce_common::financial::scrubbed(&state);
             crate::floor::agents::briefed(
                 log.as_ref(),
                 service.agent_id.as_str(),

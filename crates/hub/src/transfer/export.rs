@@ -9,7 +9,7 @@ use workforce_common::session::is_install_state;
 use workforce_common::settings::{AgentConfig, AgentLlmConfig, AgentWorkspaceConfig, OwnerType};
 use workforce_core::types::AgentId;
 use workforce_identity::types::Identity;
-use workforce_memory::types::MemoryFilter;
+use workforce_memory::types::{Memory, MemoryFilter};
 
 use super::bundle::BundleWriter;
 use super::model::{
@@ -118,8 +118,23 @@ async fn export_agent<W: Write + Seek>(
         }
     }
     counts.memories += memories.len();
+    let memories: Vec<_> = memories.into_iter().map(exported_memory).collect();
     writer.add_ndjson(&agent_memory_entry(agent_id), &memories)?;
     Ok(())
+}
+
+/// A memory as a bundle carries it: its bank and financial identifiers
+/// masked, whatever older path wrote it.
+fn exported_memory(memory: Memory) -> Memory {
+    Memory {
+        content: workforce_common::financial::masked_text(&memory.content),
+        tags: memory
+            .tags
+            .iter()
+            .map(|t| workforce_common::financial::masked_text(t))
+            .collect(),
+        ..memory
+    }
 }
 
 fn export_sessions<W: Write + Seek>(
@@ -163,9 +178,20 @@ fn export_sessions<W: Write + Seek>(
                 }
             }
         }
-        writer.add_bytes(&format!("{prefix}{name}"), &bytes)?;
+        writer.add_bytes(&format!("{prefix}{name}"), &exported(&name, bytes))?;
     }
     Ok(())
+}
+
+/// A session file as a bundle carries it: a transcript scrubbed as the
+/// at-rest sweep scrubs one (no secret, no bank detail in plain text),
+/// anything else as it is.
+fn exported(name: &str, bytes: Vec<u8>) -> Vec<u8> {
+    match (name.ends_with(".jsonl"), String::from_utf8(bytes)) {
+        (true, Ok(text)) => workforce_common::session::scrub_jsonl(&text).0.into_bytes(),
+        (_, Ok(text)) => text.into_bytes(),
+        (_, Err(raw)) => raw.into_bytes(),
+    }
 }
 
 pub async fn export_bundle<W: Write + Seek>(
@@ -200,4 +226,33 @@ pub async fn export_bundle<W: Write + Seek>(
         checksums: Default::default(),
     };
     Ok((bundle.finish(manifest)?, counts))
+}
+
+#[cfg(test)]
+mod masking_tests {
+    use super::*;
+    use workforce_common::session::SessionMessage;
+    use workforce_memory::types::MemoryLayer;
+
+    #[test]
+    fn exports_hold_no_identifier() {
+        let line = serde_json::to_string(&SessionMessage::user(
+            "my IBAN is GB82 WEST 1234 5698 7654 32",
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        let transcript =
+            String::from_utf8(exported("s.jsonl", format!("{line}\n").into_bytes())).unwrap();
+        assert!(transcript.contains("my IBAN is •••• 5432"), "{transcript}");
+        assert_eq!(exported("s.meta.json", b"{}".to_vec()), b"{}");
+
+        let memory = Memory::new(
+            "card 4111 1111 1111 1111",
+            MemoryLayer::Episodic,
+            AgentId::new("kat"),
+        );
+        assert_eq!(exported_memory(memory).content, "card •••• 1111");
+    }
 }

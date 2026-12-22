@@ -405,7 +405,7 @@ impl Watch {
                     service,
                     origin.channel,
                     origin.user,
-                    origin.message,
+                    &workforce_common::financial::mask(origin.message),
                     session_id,
                     room_of(origin),
                 )
@@ -440,13 +440,19 @@ impl Watch {
         self.track.is_none() && self.floor.is_none()
     }
 
-    async fn finish(self, outcome: Result<&str, String>) {
+    /// The turn ended with `outcome`; what it says is kept as a turn that
+    /// `read` something private may be ([`workforce_common::seal::shown_for`]).
+    async fn finish(self, outcome: Result<&str, String>, read: bool) {
         let Self { track, floor } = self;
+        let shown = |text: &str| workforce_common::seal::shown_for(read, text).into_owned();
+        let outcome = outcome.map(shown).map_err(|e| shown(&e));
         if let Some(floor) = floor {
             floor.end(outcome.as_deref().map_err(String::as_str));
         }
         if let Some(track) = track {
-            track.finish(outcome).await;
+            track
+                .finish(outcome.as_deref().map_err(String::clone))
+                .await;
         }
     }
 
@@ -524,10 +530,33 @@ impl Bind {
     }
 }
 
+/// Whether the turn that gave `result` in session `session_id` read
+/// something private: a call that brought it in, or the session read before.
+fn read_private(
+    result: Option<&workforce_agent::runner::RunResult>,
+    sessions: &dyn workforce_common::session::SessionStore,
+    session_id: &str,
+) -> bool {
+    result.is_some_and(|r| {
+        r.tool_invocations
+            .iter()
+            .any(|i| workforce_common::seal::answer_read(&i.tool_name, &i.output))
+    }) || sessions
+        .get(session_id)
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.read_personal())
+}
+
 /// `progress` with its turn recorded: its tools mark the agent busy, and
 /// its end is recorded once the turn's own task ends; the files it
 /// delivered are put on its answer.
-fn observed(progress: MessageProgress, watch: Watch, bind: Option<Bind>) -> MessageProgress {
+fn observed(
+    progress: MessageProgress,
+    watch: Watch,
+    bind: Option<Bind>,
+    sessions: Arc<dyn workforce_common::session::SessionStore>,
+) -> MessageProgress {
     let MessageProgress {
         progress_rx: mut inner_rx,
         handle: inner,
@@ -567,11 +596,12 @@ fn observed(progress: MessageProgress, watch: Watch, bind: Option<Bind>) -> Mess
         drop(guard);
         match joined {
             Ok(result) => {
+                let read = read_private(result.as_ref().ok(), sessions.as_ref(), &ran_in);
                 let outcome = match &result {
                     Ok(r) => Ok(r.response.as_str()),
                     Err(e) => Err(format!("{e:#}")),
                 };
-                watch.finish(outcome).await;
+                watch.finish(outcome, read).await;
                 if let Some(bind) = bind {
                     bind.ended(&ran_in).await;
                 }
@@ -633,27 +663,25 @@ impl<T: TurnHost> TurnHost for Observed<T> {
         let mut watch = Watch::new(service, &origin, None);
         watch.begin_floor(service, &origin, None, None, crew::now());
         let bind = Bind::starting(service, channel, None);
-        let result = self
-            .0
-            .process_message(
-                service,
-                channel,
-                user,
-                message,
-                external_id,
-                channel_system_prompt,
-                channel_id,
-                thread_id,
-                attachments,
-                max_rounds_override,
-                model_override,
-                task_id,
-                trust_level,
-                run_as,
-            )
-            .await;
+        let (result, read) = workforce_agent::personal::noting(self.0.process_message(
+            service,
+            channel,
+            user,
+            message,
+            external_id,
+            channel_system_prompt,
+            channel_id,
+            thread_id,
+            attachments,
+            max_rounds_override,
+            model_override,
+            task_id,
+            trust_level,
+            run_as,
+        ))
+        .await;
         watch
-            .finish(result.as_deref().map_err(|e| format!("{e:#}")))
+            .finish(result.as_deref().map_err(|e| format!("{e:#}")), read)
             .await;
         if let Some(bind) = bind {
             bind.ended_for(channel, user).await;
@@ -745,11 +773,11 @@ impl<T: TurnHost> TurnHost for Observed<T> {
                 );
                 Ok(match (watch.is_empty(), bind) {
                     (true, None) => progress,
-                    (_, bind) => observed(progress, watch, bind),
+                    (_, bind) => observed(progress, watch, bind, Arc::clone(&service.sessions)),
                 })
             }
             Err(e) => {
-                watch.finish(Err(format!("{e:#}"))).await;
+                watch.finish(Err(format!("{e:#}")), false).await;
                 Err(e)
             }
         }
@@ -788,30 +816,28 @@ impl<T: TurnHost> TurnHost for Observed<T> {
         let mut watch = Watch::new(service, &origin, None);
         watch.begin_floor(service, &origin, None, None, crew::now());
         let bind = Bind::starting(service, channel, None);
-        let result = self
-            .0
-            .process_turn(
-                service,
-                channel,
-                user,
-                message,
-                external_id,
-                channel_system_prompt,
-                channel_id,
-                thread_id,
-                attachments,
-                max_rounds_override,
-                model_override,
-                task_id,
-                trust_level,
-                run_as,
-                author,
-            )
-            .await;
+        let (result, read) = workforce_agent::personal::noting(self.0.process_turn(
+            service,
+            channel,
+            user,
+            message,
+            external_id,
+            channel_system_prompt,
+            channel_id,
+            thread_id,
+            attachments,
+            max_rounds_override,
+            model_override,
+            task_id,
+            trust_level,
+            run_as,
+            author,
+        ))
+        .await;
         match &result {
-            Ok(TurnOutcome::Answered(answer)) => watch.finish(Ok(answer)).await,
+            Ok(TurnOutcome::Answered(answer)) => watch.finish(Ok(answer), read).await,
             Ok(other) => watch.unanswered(other),
-            Err(e) => watch.finish(Err(format!("{e:#}"))).await,
+            Err(e) => watch.finish(Err(format!("{e:#}")), read).await,
         }
         if let Some(bind) = bind {
             bind.ended_for(channel, user).await;
@@ -915,6 +941,72 @@ mod tests {
         assert_eq!(
             ended,
             [(Outcome::Failed, Some("no login to run on".to_string()))]
+        );
+    }
+
+    fn watched(log: &Arc<dyn TurnLog>, message: &str) -> Watch {
+        let origin = Origin {
+            channel: "desk",
+            user: "u1",
+            run_as: None,
+            message,
+            channel_id: None,
+            thread_id: None,
+            desk: None,
+            answers_to: None,
+        };
+        Watch {
+            track: None,
+            floor: AgentTurn::begin(log, "kat", "Kat".into(), &origin, None, None, crew::now()),
+        }
+    }
+
+    fn floor_said(recorded: &Recorded) -> Vec<String> {
+        recorded
+            .0
+            .lock()
+            .iter()
+            .filter_map(|op| match op {
+                TurnOp::Begin { turn, .. } => turn.task.clone(),
+                TurnOp::Progress { doing, .. } => doing.clone(),
+                TurnOp::End { answer, .. } => answer.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_floor_never_shows_a_read_turn() {
+        let recorded = Arc::new(Recorded::default());
+        let log: Arc<dyn TurnLog> = recorded.clone();
+        let watch = watched(&log, "What did I spend at Tesco?");
+        let mut heard = watch.floor.as_ref().map(AgentTurn::heard).unwrap();
+        heard.saw(&ProgressEvent::ToolStart {
+            name: "bank.transactions".into(),
+            round: 1,
+            detail: "Tesco since 1 December".into(),
+        });
+        watch.finish(Ok("You spent £84.20 at Tesco."), true).await;
+        assert_eq!(
+            floor_said(&recorded),
+            [
+                "What did I spend at Tesco?".to_string(),
+                "● bank.transactions".to_string(),
+                workforce_common::seal::PRIVATE_TEXT.to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unread_turn_s_answer_is_kept_masked() {
+        let recorded = Arc::new(Recorded::default());
+        let log: Arc<dyn TurnLog> = recorded.clone();
+        watched(&log, "Send the invoice.")
+            .finish(Ok("Sent; card 4111 1111 1111 1111 was charged."), false)
+            .await;
+        assert_eq!(
+            floor_said(&recorded).last().map(String::as_str),
+            Some("Sent; card •••• 1111 was charged.")
         );
     }
 }

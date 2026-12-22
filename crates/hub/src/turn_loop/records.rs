@@ -298,7 +298,8 @@ pub(crate) fn observe_system_prefix(session: &mut Session, stable: &str) -> bool
     changed.is_none()
 }
 
-/// Store the assistant's response with secrets masked at rest. Unlike
+/// Store the assistant's response with secrets and bank identifiers masked
+/// at rest. Unlike
 /// ingress (which tokenizes), assistant output is masked — a model echo
 /// of a credential must not become a cache-backed marker the agent could
 /// later resolve back to cleartext at a sink.
@@ -307,7 +308,7 @@ pub(crate) fn add_redacted_assistant_message(
     response: &str,
     desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
 ) {
-    let masked = workforce_common::redact::redact_secrets(response);
+    let masked = workforce_common::financial::scrubbed(response);
     let tokens = estimate_tokens(&masked);
     let (id, mark) = reply_slot(desk, &session.channel);
     let round = desk.is_none() && answers_boss_round(session);
@@ -746,7 +747,7 @@ pub(crate) fn failure_row(
     ran: &[workforce_common::session::SessionMessage],
 ) -> workforce_common::session::SessionMessage {
     archive_row(
-        workforce_common::redact::redact_secrets(error),
+        workforce_common::financial::scrubbed(error),
         workforce_common::channels::desk::DeskMark {
             in_reply_to: desk.turn.message,
             steps: steps_ran(ran),

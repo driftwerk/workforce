@@ -183,6 +183,22 @@ pub fn read_only_adapter_tools() -> Vec<&'static str> {
     tools
 }
 
+/// Every compiled-in adapter tool that only reads, the person's own
+/// connectors (bank, email) included: what a Library feed may refresh from
+/// with no one there.
+pub fn feed_read_tools() -> Vec<&'static str> {
+    let mut tools = read_only_adapter_tools();
+    #[cfg(feature = "bank")]
+    tools.extend_from_slice(bank::READ_TOOLS);
+    #[cfg(feature = "email")]
+    tools.extend_from_slice(email::READ_TOOLS);
+    #[cfg(feature = "github")]
+    tools.extend_from_slice(github::READ_TOOLS);
+    #[cfg(feature = "notion")]
+    tools.extend_from_slice(notion::READ_TOOLS);
+    tools
+}
+
 /// The tools whose results are what other people wrote in a connected
 /// system (an issue, a comment, a page, a ticket, an alert): outside content
 /// as it is, fenced or not, so a turn that reads it is guarded against it

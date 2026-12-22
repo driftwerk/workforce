@@ -80,6 +80,24 @@ pub(crate) struct Reach<'a> {
     pub voice: Option<&'a VoiceAnnouncer>,
 }
 
+/// What a notice sent from a run that read something private says instead:
+/// neither its ledger row nor its Slack copy holds what it read.
+const PRIVATE_TITLE: &str = "Something private from your agent";
+const PRIVATE_BODY: &str = "Open your conversation with them to read it.";
+
+/// A notice's title and body as the ledger keeps them: secrets redacted
+/// and bank details masked, or the private stand-in from a run that read
+/// something private.
+fn kept_text(title: &str, body: &str) -> (String, String) {
+    match workforce_agent::personal::read() {
+        true => (PRIVATE_TITLE.to_string(), PRIVATE_BODY.to_string()),
+        false => (
+            workforce_common::financial::scrubbed(title.trim()),
+            workforce_common::financial::scrubbed(body.trim()),
+        ),
+    }
+}
+
 /// Takes `sending` from `agent_id` to `owner` into the ledger at `at`, held
 /// as their settings for it say, their quiet hours read in `tz` when those
 /// name no time zone: what the ledger made of it, and those settings.
@@ -92,8 +110,7 @@ async fn admitted(
     at: DateTime<Utc>,
 ) -> Result<(Admitted, NoticePrefs, Option<NeedsRef>)> {
     let needs = sending.item;
-    let title = workforce_common::redact::redact_secrets(sending.title.trim());
-    let body = workforce_common::redact::redact_secrets(sending.body.trim());
+    let (title, body) = kept_text(&sending.title, &sending.body);
     let prefs = store.prefs(owner, agent_id).await?;
     let tz = prefs
         .time_zone
@@ -388,4 +405,22 @@ fn slack_text(shown: &DeskNotification) -> String {
         .chain(open.map(str::to_string))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_notice_from_a_read_run_says_nothing_private() {
+        let read = workforce_agent::personal::scoped(true, async {
+            kept_text("Balance low", "£12.40 left in current account")
+        })
+        .await;
+        assert_eq!(read, (PRIVATE_TITLE.to_string(), PRIVATE_BODY.to_string()));
+        assert_eq!(
+            kept_text(" Card ", "Card 4111 1111 1111 1111 expires"),
+            ("Card".to_string(), "Card •••• 1111 expires".to_string())
+        );
+    }
 }

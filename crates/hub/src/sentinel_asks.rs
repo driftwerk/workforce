@@ -22,7 +22,7 @@ use serde::Serialize;
 use workforce_agent::runner::{OnItsOwn, RanOnItsOwn};
 use workforce_common::admin::{AuditEntry, AuditOutcome};
 use workforce_common::config_files::{self, WORKSPACE_CONFIG};
-use workforce_common::redact::redact_secrets;
+use workforce_common::financial::scrubbed;
 use workforce_common::sentinel_asks::{of_config, Asks, Sentinel};
 use workforce_common::telemetry::TelemetryStore;
 use workforce_orchestrator::workflow_store::{WorkflowStore, KIND_AGENT_CONFIG};
@@ -88,8 +88,9 @@ impl RanOnItsOwn for AuditLog {
         let session = workforce_agent::runner::CURRENT_SESSION_KEY
             .try_with(Clone::clone)
             .unwrap_or_default();
-        let detail =
-            serde_json::json!({ "signal": signal, "read": read, "session": session }).to_string();
+        let detail = scrubbed(
+            &serde_json::json!({ "signal": signal, "read": read, "session": session }).to_string(),
+        );
         let (telemetry, agent, tool) = (
             Arc::clone(&self.telemetry),
             self.agent.clone(),
@@ -159,7 +160,7 @@ fn ran((id, entry): (i64, AuditEntry)) -> Ran {
         .as_deref()
         .and_then(|d| serde_json::from_str(d).ok())
         .unwrap_or_default();
-    let said = |key: &str| redact_secrets(detail[key].as_str().unwrap_or_default());
+    let said = |key: &str| scrubbed(detail[key].as_str().unwrap_or_default());
     Ran {
         id: id.to_string(),
         at: entry.timestamp,

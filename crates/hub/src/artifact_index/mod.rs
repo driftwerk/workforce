@@ -335,9 +335,13 @@ fn indexed_text(artifact: &Artifact, tags: &[String]) -> String {
     text_embedded(&artifact.title, tags, &artifact.content)
 }
 
-/// What is embedded for an artifact of this title, tags and content.
+/// What is embedded for an artifact of this title, tags and content: its
+/// bank and financial identifiers masked, so no index holds them.
 pub(crate) fn text_embedded(title: &str, tags: &[String], content: &str) -> String {
-    format!("{title}\n\ntags: {}\n\n{content}", tags.join(", "))
+    workforce_common::financial::masked_text(&format!(
+        "{title}\n\ntags: {}\n\n{content}",
+        tags.join(", ")
+    ))
 }
 
 /// Deterministic object id for an artifact id, so re-indexing replaces
@@ -511,6 +515,14 @@ mod tests {
         let failed = index(&held).reindex(&runbook(), "h1").await.unwrap_err();
         assert!(failed.to_string().contains("is down"), "{failed}");
         assert!(held.upserted.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_artifact_index_holds_no_identifier() {
+        assert_eq!(
+            text_embedded("Pay", &["iban".into()], "to GB82 WEST 1234 5698 7654 32"),
+            "Pay\n\ntags: iban\n\nto •••• 5432"
+        );
     }
 
     #[test]

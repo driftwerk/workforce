@@ -216,6 +216,13 @@ async fn send(
     blocks: Option<Vec<Value>>,
 ) -> Result<(), String> {
     let (workspace, channel, thread) = dm_thread(key).ok_or("not a Slack DM thread")?;
+    let text = &workforce_common::financial::masked_text(text);
+    let blocks = blocks.map(|mut blocks| {
+        blocks.iter_mut().for_each(|b| {
+            workforce_common::financial::mask_json(b);
+        });
+        blocks
+    });
     let hint = workforce_common::channels::ChannelHint::from_parts(
         Some(workspace.to_string()),
         None,

@@ -36,6 +36,7 @@ const FAMILY_TOPICS: &[(&str, &str)] = &[
     ("approval", "reference/remote-mcp"),
     ("help", "reference/remote-mcp"),
     ("pipeline", "concepts/pipelines"),
+    ("library", "concepts/library"),
     ("hubspot", "adapters/hubspot"),
     ("linear", "adapters/linear"),
     ("jira", "adapters/jira"),

@@ -221,6 +221,7 @@ impl DeskStore {
     /// item and say it once. One from a source the person turned off isn't
     /// in their Needs you list.
     pub async fn item_open(&self, new: &NewItem) -> Result<Opened> {
+        let new = &new.masked();
         let mut client = self.pool().get().await?;
         let tx = client.transaction().await?;
         let now = crate::crew::now();

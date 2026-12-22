@@ -19,6 +19,7 @@ pub mod engagement;
 pub mod errors;
 #[cfg(unix)]
 pub mod executable;
+pub mod financial;
 pub mod heartbeat_check;
 pub mod identity;
 pub mod inherited_secrets;

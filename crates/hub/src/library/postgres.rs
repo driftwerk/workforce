@@ -1,0 +1,610 @@
+//! The Library in Postgres, under the `library` schema. Saves take a
+//! transaction lock on their owner, so names and versions hold across every
+//! replica; refreshes take feeds with `FOR UPDATE SKIP LOCKED`, so one
+//! replica fetches each.
+
+use async_trait::async_trait;
+use chrono::{DateTime, TimeDelta, Utc};
+use eyre::{Context, Result};
+use uuid::Uuid;
+use workforce_postgres::{
+    MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
+};
+
+use super::frame::fingerprint;
+use super::{
+    free_name, Draft, Due, Entry, Filter, Frame, Kind, LibraryStore, Refused, Settled, Snapshot,
+    Status, Version,
+};
+
+mod embedded {
+    refinery::embed_migrations!("migrations_library");
+}
+
+struct Migrations;
+
+#[async_trait]
+impl MigrationRun for Migrations {
+    async fn run(&self, client: &mut tokio_postgres::Client) -> Result<(), PostgresError> {
+        workforce_postgres::run_embedded(embedded::migrations::runner(), client).await?;
+        Ok(())
+    }
+}
+
+const SEARCH_PATH: &str = "SET search_path TO library, public";
+
+const ENTRY: &str = "e.id, e.owner, e.kind, e.name, e.description, e.shared, e.agent, e.head, \
+     e.published, e.created_at, e.updated_at";
+
+const SNAPSHOT: &str =
+    "feed, version, frame, fingerprint, error, failures, sealed_scopes, fetched_at, next_at";
+
+pub struct PostgresLibrary {
+    pool: PostgresPool,
+}
+
+fn entry(row: &tokio_postgres::Row) -> Result<Entry> {
+    let kind: String = row.get("kind");
+    Ok(Entry {
+        id: row.get("id"),
+        owner: row.get("owner"),
+        kind: Kind::parse(&kind).ok_or_else(|| eyre::eyre!("unknown kind {kind:?}"))?,
+        name: row.get("name"),
+        description: row.get("description"),
+        shared: row.get("shared"),
+        agent: row.get("agent"),
+        head: row.get("head"),
+        published: row.get("published"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    })
+}
+
+fn snapshot(row: &tokio_postgres::Row) -> Result<Snapshot> {
+    let frame: Option<serde_json::Value> = row.get("frame");
+    Ok(Snapshot {
+        feed: row.get("feed"),
+        version: row.get("version"),
+        frame: frame
+            .map(serde_json::from_value::<Frame>)
+            .transpose()
+            .context("reading a feed's kept data")?,
+        fingerprint: row.get("fingerprint"),
+        error: row.get("error"),
+        failures: row.get("failures"),
+        sealed_scopes: row.get("sealed_scopes"),
+        fetched_at: row.get("fetched_at"),
+        next_at: row.get("next_at"),
+    })
+}
+
+/// One saver at a time per owner, on every replica: `owners` are locked in
+/// one order, so two who each wait for the other never deadlock.
+async fn saver(tx: &tokio_postgres::Transaction<'_>, owners: &[&str]) -> Result<()> {
+    let mut owners = owners.to_vec();
+    owners.sort_unstable();
+    owners.dedup();
+    for owner in owners {
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('library:' || $1, 0))",
+            &[&owner],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn taken(
+    tx: &tokio_postgres::Transaction<'_>,
+    owner: &str,
+    kind: Kind,
+    name: &str,
+    other_than: Option<Uuid>,
+) -> Result<bool> {
+    Ok(tx
+        .query_opt(
+            "SELECT 1 FROM entries WHERE owner = $1 AND kind = $2 AND lower(name) = lower($3) \
+             AND deleted_at IS NULL AND ($4::uuid IS NULL OR id <> $4)",
+            &[&owner, &kind.as_str(), &name, &other_than],
+        )
+        .await?
+        .is_some())
+}
+
+/// A feed's data due again at `at` when the version it runs moved, or it
+/// never had data: kept, so it shows until the new one lands.
+async fn due_again(
+    tx: &tokio_postgres::Transaction<'_>,
+    entry: &Entry,
+    at: DateTime<Utc>,
+) -> Result<()> {
+    if entry.kind != Kind::Feed {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO feed_snapshots (feed, version, next_at) VALUES ($1, $2, $3) \
+         ON CONFLICT (feed) DO UPDATE SET version = EXCLUDED.version, next_at = EXCLUDED.next_at, \
+           failures = 0, \
+           lease_until = CASE WHEN feed_snapshots.version <> EXCLUDED.version THEN NULL \
+                              ELSE feed_snapshots.lease_until END \
+         WHERE feed_snapshots.version <> EXCLUDED.version OR feed_snapshots.fetched_at IS NULL",
+        &[&entry.id, &entry.live(), &at],
+    )
+    .await?;
+    Ok(())
+}
+
+impl PostgresLibrary {
+    pub const SCHEMA: &'static str = "library";
+
+    pub fn build_pool(config: &PostgresConfig) -> Result<PostgresPool, PostgresError> {
+        PostgresPool::from_config_with_session_init(&config.small(), &[SEARCH_PATH])
+    }
+
+    pub async fn new(config: &PostgresConfig) -> Result<Self> {
+        let pool = Self::build_pool(config).context("building the Library's pool")?;
+        Self::with_pool(pool).await
+    }
+
+    pub async fn with_pool(pool: PostgresPool) -> Result<Self> {
+        MigrationRunner::run(
+            &pool,
+            &[MigrationSet::new(
+                Self::SCHEMA,
+                Box::new(Migrations) as Box<dyn MigrationRun>,
+            )],
+        )
+        .await
+        .context("running the Library's migrations")?;
+        Ok(Self { pool })
+    }
+}
+
+#[async_trait]
+impl LibraryStore for PostgresLibrary {
+    async fn save(&self, draft: &Draft, at: DateTime<Utc>) -> Result<Result<Entry, Refused>> {
+        let mut conn = self.pool.get().await?;
+        let tx = conn.transaction().await?;
+        saver(&tx, &[draft.owner.as_str()]).await?;
+        if taken(&tx, &draft.owner, draft.kind, &draft.name, draft.id).await? {
+            return Ok(Err(Refused::NameTaken(draft.name.clone())));
+        }
+        let row = match draft.id {
+            None => {
+                tx.query_one(
+                    &format!(
+                        "INSERT INTO entries AS e (id, owner, kind, name, description, shared, agent, \
+                           head, created_at, updated_at) \
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $8) RETURNING {ENTRY}"
+                    ),
+                    &[
+                        &Uuid::new_v4(),
+                        &draft.owner,
+                        &draft.kind.as_str(),
+                        &draft.name,
+                        &draft.description,
+                        &draft.shared,
+                        &draft.agent,
+                        &at,
+                    ],
+                )
+                .await?
+            }
+            Some(id) => {
+                let Some(row) = tx
+                    .query_opt(
+                        &format!(
+                            "UPDATE entries AS e SET name = $4, description = $5, shared = $6, \
+                               agent = $7, head = head + 1, updated_at = $8 \
+                             WHERE id = $1 AND owner = $2 AND kind = $3 AND deleted_at IS NULL \
+                             RETURNING {ENTRY}"
+                        ),
+                        &[
+                            &id,
+                            &draft.owner,
+                            &draft.kind.as_str(),
+                            &draft.name,
+                            &draft.description,
+                            &draft.shared,
+                            &draft.agent,
+                            &at,
+                        ],
+                    )
+                    .await?
+                else {
+                    return Ok(Err(Refused::Missing));
+                };
+                row
+            }
+        };
+        let saved = entry(&row)?;
+        tx.execute(
+            "INSERT INTO versions (entry, version, spec, note, agent, made_at) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            &[
+                &saved.id,
+                &saved.head,
+                &draft.spec,
+                &draft.note,
+                &draft.agent,
+                &at,
+            ],
+        )
+        .await?;
+        due_again(&tx, &saved, at).await?;
+        tx.commit().await?;
+        Ok(Ok(saved))
+    }
+
+    async fn entry(&self, id: Uuid) -> Result<Option<Entry>> {
+        self.pool
+            .get()
+            .await?
+            .query_opt(
+                &format!("SELECT {ENTRY} FROM entries e WHERE id = $1 AND deleted_at IS NULL"),
+                &[&id],
+            )
+            .await?
+            .as_ref()
+            .map(entry)
+            .transpose()
+    }
+
+    async fn live(&self, ids: &[Uuid]) -> Result<Vec<(Entry, serde_json::Value)>> {
+        self.pool
+            .get()
+            .await?
+            .query(
+                &format!(
+                    "SELECT {ENTRY}, v.spec FROM entries e \
+                     JOIN versions v ON v.entry = e.id AND v.version = COALESCE(e.published, e.head) \
+                     WHERE e.id = ANY($1) AND e.deleted_at IS NULL"
+                ),
+                &[&ids],
+            )
+            .await?
+            .iter()
+            .map(|row| Ok((entry(row)?, row.get("spec"))))
+            .collect()
+    }
+
+    async fn version(&self, id: Uuid, version: i32) -> Result<Option<Version>> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .query_opt(
+                "SELECT v.entry, v.version, v.spec, v.note, v.agent, v.made_at FROM versions v \
+                 JOIN entries e ON e.id = v.entry \
+                 WHERE v.entry = $1 AND v.version = $2 AND e.deleted_at IS NULL",
+                &[&id, &version],
+            )
+            .await?
+            .map(|row| Version {
+                entry: row.get("entry"),
+                version: row.get("version"),
+                spec: row.get("spec"),
+                note: row.get("note"),
+                agent: row.get("agent"),
+                made_at: row.get("made_at"),
+            }))
+    }
+
+    async fn list(&self, reader: &str, filter: &Filter, limit: usize) -> Result<Vec<Entry>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let kind = filter.kind.map(Kind::as_str);
+        let published = filter.status.map(|s| s == Status::Published);
+        let search = filter.search.as_deref().map(|q| {
+            format!(
+                "%{}%",
+                q.replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_")
+            )
+        });
+        self.pool
+            .get()
+            .await?
+            .query(
+                &format!(
+                    "SELECT {ENTRY} FROM entries e \
+                     JOIN versions v ON v.entry = e.id AND v.version = COALESCE(e.published, e.head) \
+                     WHERE e.deleted_at IS NULL AND (e.owner = $1 OR e.shared) \
+                       AND ($2::text IS NULL OR e.kind = $2) \
+                       AND ($3::bool IS NULL OR (e.published IS NOT NULL) = $3) \
+                       AND ($4::text IS NULL OR e.name ILIKE $4 OR e.description ILIKE $4 \
+                            OR v.spec::text ILIKE $4) \
+                     ORDER BY e.updated_at DESC, e.id LIMIT $5"
+                ),
+                &[&reader, &kind, &published, &search, &limit],
+            )
+            .await?
+            .iter()
+            .map(entry)
+            .collect()
+    }
+
+    async fn publish(
+        &self,
+        owner: &str,
+        id: Uuid,
+        version: Option<i32>,
+        at: DateTime<Utc>,
+    ) -> Result<Option<Entry>> {
+        let mut conn = self.pool.get().await?;
+        let tx = conn.transaction().await?;
+        saver(&tx, &[owner]).await?;
+        let Some(row) = tx
+            .query_opt(
+                &format!(
+                    "UPDATE entries AS e SET published = $3, updated_at = $4 \
+                     WHERE id = $1 AND owner = $2 AND deleted_at IS NULL \
+                       AND ($3::int IS NULL OR ($3 >= 1 AND $3 <= head)) \
+                     RETURNING {ENTRY}"
+                ),
+                &[&id, &owner, &version, &at],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let published = entry(&row)?;
+        due_again(&tx, &published, at).await?;
+        tx.commit().await?;
+        Ok(Some(published))
+    }
+
+    async fn delete(&self, owner: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+        let mut conn = self.pool.get().await?;
+        let tx = conn.transaction().await?;
+        let gone = tx
+            .execute(
+                "UPDATE entries SET deleted_at = $3 WHERE id = $1 AND owner = $2 AND deleted_at IS NULL",
+                &[&id, &owner, &at],
+            )
+            .await?
+            > 0;
+        if gone {
+            tx.execute("DELETE FROM feed_snapshots WHERE feed = $1", &[&id])
+                .await?;
+            tx.execute("DELETE FROM feed_watches WHERE feed = $1", &[&id])
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(gone)
+    }
+
+    async fn snapshots(&self, feeds: &[Uuid]) -> Result<Vec<Snapshot>> {
+        self.pool
+            .get()
+            .await?
+            .query(
+                &format!("SELECT {SNAPSHOT} FROM feed_snapshots WHERE feed = ANY($1)"),
+                &[&feeds],
+            )
+            .await?
+            .iter()
+            .map(snapshot)
+            .collect()
+    }
+
+    async fn watch(&self, feeds: &[Uuid], person: &str, until: DateTime<Utc>) -> Result<()> {
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "INSERT INTO feed_watches (feed, person, until) \
+                 SELECT id, $2, $3 FROM entries WHERE id = ANY($1) AND deleted_at IS NULL \
+                 ON CONFLICT (feed, person) DO UPDATE \
+                   SET until = GREATEST(feed_watches.until, EXCLUDED.until)",
+                &[&feeds, &person, &until],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn watchers(&self, feed: Uuid, at: DateTime<Utc>) -> Result<Vec<String>> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .query(
+                "SELECT person FROM feed_watches WHERE feed = $1 AND until > $2 ORDER BY person",
+                &[&feed, &at],
+            )
+            .await?
+            .iter()
+            .map(|row| row.get("person"))
+            .collect())
+    }
+
+    async fn take_due(
+        &self,
+        at: DateTime<Utc>,
+        lease: TimeDelta,
+        limit: usize,
+    ) -> Result<Vec<Due>> {
+        let until = at + lease;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.pool
+            .get()
+            .await?
+            .query(
+                &format!(
+                    "WITH due AS ( \
+                       UPDATE feed_snapshots s SET lease_until = $2 \
+                       FROM (SELECT feed FROM feed_snapshots \
+                             WHERE next_at <= $1 AND (lease_until IS NULL OR lease_until <= $1) \
+                               AND EXISTS (SELECT 1 FROM feed_watches w \
+                                           WHERE w.feed = feed_snapshots.feed AND w.until > $1) \
+                             ORDER BY next_at LIMIT $3 FOR UPDATE SKIP LOCKED) picked \
+                       WHERE s.feed = picked.feed RETURNING s.feed, s.failures) \
+                     SELECT {ENTRY}, v.spec, due.failures FROM due \
+                     JOIN entries e ON e.id = due.feed AND e.deleted_at IS NULL \
+                     JOIN versions v ON v.entry = e.id AND v.version = COALESCE(e.published, e.head)"
+                ),
+                &[&at, &until, &limit],
+            )
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(Due {
+                    entry: entry(row)?,
+                    spec: row.get("spec"),
+                    failures: row.get("failures"),
+                })
+            })
+            .collect()
+    }
+
+    async fn settle(&self, feed: Uuid, version: i32, settled: &Settled) -> Result<bool> {
+        let conn = self.pool.get().await?;
+        let row = match settled {
+            Settled::Fetched {
+                frame,
+                sealed_scopes,
+                fetched_at,
+                next_at,
+            } => {
+                let print = fingerprint(frame);
+                conn.query_opt(
+                    "WITH was AS (SELECT fingerprint, error FROM feed_snapshots \
+                                  WHERE feed = $1 AND version = $2 FOR UPDATE) \
+                     UPDATE feed_snapshots s SET frame = $3, fingerprint = $4, error = NULL, \
+                       failures = 0, sealed_scopes = $5, fetched_at = $6, next_at = $7, \
+                       lease_until = NULL \
+                     FROM was WHERE s.feed = $1 AND s.version = $2 \
+                     RETURNING (was.fingerprint IS DISTINCT FROM $4 OR was.error IS NOT NULL) AS changed",
+                    &[
+                        &feed,
+                        &version,
+                        &serde_json::to_value(frame)?,
+                        &print,
+                        sealed_scopes,
+                        fetched_at,
+                        next_at,
+                    ],
+                )
+                .await?
+            }
+            Settled::Failed { error, next_at } | Settled::Waiting { error, next_at } => {
+                let failed = i32::from(matches!(settled, Settled::Failed { .. }));
+                conn.query_opt(
+                    "WITH was AS (SELECT error FROM feed_snapshots \
+                                  WHERE feed = $1 AND version = $2 FOR UPDATE) \
+                     UPDATE feed_snapshots s SET error = $3, failures = s.failures + $5, \
+                       next_at = $4, lease_until = NULL \
+                     FROM was WHERE s.feed = $1 AND s.version = $2 \
+                     RETURNING (was.error IS DISTINCT FROM $3) AS changed",
+                    &[&feed, &version, error, next_at, &failed],
+                )
+                .await?
+            }
+        };
+        Ok(row.is_some_and(|row| row.get("changed")))
+    }
+
+    async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .execute("DELETE FROM feed_watches WHERE until < $1", &[&before])
+            .await?)
+    }
+
+    async fn people(&self) -> Result<Vec<(String, u64)>> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .query(
+                "SELECT person, count(*)::bigint AS held FROM ( \
+                   SELECT owner AS person FROM entries \
+                   UNION ALL SELECT person FROM feed_watches) rows \
+                 GROUP BY person ORDER BY person",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|row| {
+                let held: i64 = row.get("held");
+                (row.get("person"), u64::try_from(held).unwrap_or_default())
+            })
+            .collect())
+    }
+
+    async fn held(&self, owner: &str) -> Result<u64> {
+        let held: i64 = self
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT (SELECT count(*) FROM entries WHERE owner = $1) \
+                      + (SELECT count(*) FROM feed_watches WHERE person = $1) AS held",
+                &[&owner],
+            )
+            .await?
+            .get("held");
+        Ok(u64::try_from(held).unwrap_or_default())
+    }
+
+    async fn reassign(&self, from: &str, into: &str) -> Result<()> {
+        let mut conn = self.pool.get().await?;
+        let tx = conn.transaction().await?;
+        saver(&tx, &[from, into]).await?;
+        let moving = tx
+            .query(
+                "SELECT id, kind, name FROM entries WHERE owner = $1 AND deleted_at IS NULL ORDER BY created_at",
+                &[&from],
+            )
+            .await?;
+        for row in &moving {
+            let id: Uuid = row.get("id");
+            let kind: String = row.get("kind");
+            let name: String = row.get("name");
+            let names: Vec<String> = tx
+                .query(
+                    "SELECT name FROM entries WHERE owner = $1 AND kind = $2 AND deleted_at IS NULL",
+                    &[&into, &kind],
+                )
+                .await?
+                .iter()
+                .map(|r| r.get("name"))
+                .collect();
+            tx.execute(
+                "UPDATE entries SET owner = $2, name = $3 WHERE id = $1",
+                &[&id, &into, &free_name(&name, &names)],
+            )
+            .await?;
+        }
+        tx.execute(
+            "UPDATE entries SET owner = $2 WHERE owner = $1",
+            &[&from, &into],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO feed_watches (feed, person, until) \
+             SELECT feed, $2, until FROM feed_watches WHERE person = $1 \
+             ON CONFLICT (feed, person) DO UPDATE \
+               SET until = GREATEST(feed_watches.until, EXCLUDED.until)",
+            &[&from, &into],
+        )
+        .await?;
+        tx.execute("DELETE FROM feed_watches WHERE person = $1", &[&from])
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn forget(&self, owner: &str) -> Result<()> {
+        let mut conn = self.pool.get().await?;
+        let tx = conn.transaction().await?;
+        tx.execute("DELETE FROM entries WHERE owner = $1", &[&owner])
+            .await?;
+        tx.execute("DELETE FROM feed_watches WHERE person = $1", &[&owner])
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}

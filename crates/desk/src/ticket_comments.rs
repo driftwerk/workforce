@@ -502,7 +502,7 @@ impl DeskStore {
                     &ticket,
                     &c.remote_id,
                     &serde_json::to_value(&c.author)?,
-                    &c.body,
+                    &workforce_common::financial::masked_text(&c.body),
                     &c.flagged,
                     &c.at,
                     &c.edited_at,
@@ -553,7 +553,7 @@ impl DeskStore {
                     &remote_id,
                     &serde_json::to_value(author)?,
                     &serde_json::to_value(posted_by)?,
-                    &body,
+                    &workforce_common::financial::masked_text(body),
                     &at,
                 ],
             )
