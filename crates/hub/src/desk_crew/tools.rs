@@ -1824,6 +1824,7 @@ mod tests {
                 super::super::notifications::NAME,
                 super::super::tickets::READ,
                 super::super::items::OPEN,
+                super::super::asks_in_tool::NAME,
                 super::super::github::PR,
                 super::super::github::BRANCH,
                 super::super::github::CI,
