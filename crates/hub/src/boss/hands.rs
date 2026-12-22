@@ -33,6 +33,7 @@ use workforce_nats::chat::ChatProgress;
 use super::closing::BossTurn;
 use super::deliver::{Carded, Word};
 use super::limit::Round;
+use super::liveness::Cut;
 use super::roundup::Beside;
 use super::runner::{Ended, Hands};
 use super::store::{Conversation, Notice};
@@ -823,6 +824,7 @@ async fn attempt(
         super::conversation::mark(service.sessions.as_ref(), sid, &c.key)?;
     }
     let ours = Own::mark(&turns.live, c.id);
+    turn.live(Utc::now());
     let person = c.key.person.as_str();
     let progress = Box::pin(workforce_agent::runner::with_desk(
         seat.desk.clone(),
@@ -859,10 +861,16 @@ async fn attempt(
     shown.say(&session_id, ChatProgress::Typing).await;
     let alive = shown.alive(&session_id, {
         let turn = Arc::clone(turn);
-        move || turn.thread()
+        move || turn.beat(Utc::now())
     });
+    let watching = watch(c.id, Arc::clone(turn), live.cancel_token());
     let forward = shown.forward(&session_id);
-    let conducted = crate::live_turns::conduct(&mut live, service, progress, forward).await;
+    let conducted =
+        crate::live_turns::conduct_handing_over(&mut live, service, progress, forward, || {
+            turn.handover()
+        })
+        .await;
+    drop(watching);
     alive.abort();
     let _ = alive.await;
     let (ended, reply_id) = match &conducted.ending {
@@ -884,7 +892,7 @@ async fn attempt(
         ),
         _ if crate::shutdown::in_progress() => (Ended::Cut, None),
         Ending::Finished(Err(e)) => (Ended::Failed(format!("{e:#}")), None),
-        Ending::Stopped => (Ended::Stopped, None),
+        Ending::Stopped => (stopped(turn.cut()), None),
         Ending::Failed(e) => (Ended::Failed(e.clone()), None),
     };
     drop(ours);
@@ -893,6 +901,52 @@ async fn attempt(
         .await;
     drop(live);
     Ok(ended)
+}
+
+/// How often a live turn is looked at for going silent.
+const WATCH: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Watches `turn`, a live turn of conversation `conversation`, every
+/// [`WATCH`] until dropped, and cuts it through `token` once it is silent.
+fn watch(
+    conversation: Uuid,
+    turn: Arc<BossTurn>,
+    token: tokio_util::sync::CancellationToken,
+) -> tokio_util::task::AbortOnDropHandle<()> {
+    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(WATCH);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if let Some(why) = watched(&turn, &token, Utc::now()) {
+                tracing::warn!(%conversation, turn = turn.id(), ?why, "a boss turn went silent and was cut");
+                return;
+            }
+        }
+    }))
+}
+
+/// Cuts `turn` through `token` when it is silent at `now`: why, when it
+/// did. A turn already stopped, as by the person's Stop, is left as it is.
+fn watched(
+    turn: &BossTurn,
+    token: &tokio_util::sync::CancellationToken,
+    now: DateTime<Utc>,
+) -> Option<Cut> {
+    let why = turn.silent(now).filter(|_| !token.is_cancelled())?;
+    turn.cut_for(why);
+    token.cancel();
+    Some(why)
+}
+
+/// How a turn that was stopped ended: cut for going silent when it was
+/// (`cut`), else stopped by the person.
+fn stopped(cut: Option<Cut>) -> Ended {
+    match cut {
+        Some(Cut::ToAnswer) => Ended::Interrupted,
+        Some(Cut::Stalled) => Ended::Stalled,
+        None => Ended::Stopped,
+    }
 }
 
 #[cfg(test)]
@@ -956,13 +1010,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_stopped_turn_ends_as_the_cut_that_stopped_it_or_as_the_person_s_stop() {
+        assert_eq!(stopped(Some(Cut::ToAnswer)), Ended::Interrupted);
+        assert_eq!(stopped(Some(Cut::Stalled)), Ended::Stalled);
+        assert_eq!(stopped(None), Ended::Stopped);
+    }
+
+    #[test]
+    fn a_silent_turn_is_cut_once_and_a_lively_or_stopped_one_is_left_alone() {
+        use crate::boss::liveness::{ANSWER_QUIET, STALL};
+        let start = Utc::now();
+        let after = |d: std::time::Duration| start + chrono::TimeDelta::from_std(d).unwrap();
+        let turn = BossTurn::new("c:1".into(), &[]);
+        turn.live(start);
+        let token = tokio_util::sync::CancellationToken::new();
+        assert_eq!(watched(&turn, &token, after(ANSWER_QUIET)), None);
+        assert!(!token.is_cancelled(), "a minute of quiet alone is no stall");
+
+        turn.followed_up("f-1", &[said_in("dm:m2")]);
+        let stopped_by_person = tokio_util::sync::CancellationToken::new();
+        stopped_by_person.cancel();
+        assert_eq!(watched(&turn, &stopped_by_person, after(STALL)), None);
+        assert_eq!(turn.cut(), None, "the person's Stop stands");
+
+        assert_eq!(
+            watched(&turn, &token, after(ANSWER_QUIET)),
+            Some(Cut::ToAnswer)
+        );
+        assert!(token.is_cancelled());
+        assert_eq!(turn.cut(), Some(Cut::ToAnswer));
+        turn.cut_for(Cut::Stalled);
+        assert_eq!(turn.cut(), Some(Cut::ToAnswer), "the first cut stands");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn each_beat_names_the_thread_the_turn_answers_in_as_it_stands() {
         let (tx, mut rx) = tokio::sync::broadcast::channel(8);
         let turn = BossTurn::new("c:1".into(), &[said_in("thread:p-1:m1")]);
         let beats = Shown::Here(tx).alive("s1", {
             let turn = Arc::clone(&turn);
-            move || turn.thread()
+            move || turn.beat(Utc::now())
         });
         let first = rx.recv().await.unwrap();
         assert_eq!(first.msg_type, crate::broadcast::TURN_ALIVE);
@@ -971,6 +1059,7 @@ mod tests {
             "beats go to the DM, whose turn it is"
         );
         assert_eq!(first.thread.as_deref(), Some("p-1"));
+        assert_eq!(first.doing, None, "it has only just begun");
         turn.followed_up("f-1", &[said_in("dm:m2")]);
         let next = rx.recv().await.unwrap();
         assert_eq!(
