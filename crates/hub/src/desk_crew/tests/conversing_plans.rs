@@ -6,7 +6,7 @@
 //! once the goal is met; a goal the person agreed is kept with its facts
 //! and checkpoints; an approved plan's tickets start, held for the boss;
 //! and a plan made before its conversation began is left to it, and its
-//! boss told so once, until a change to it applies.
+//! boss told so once, until the person approves a change to it since.
 
 use workforce_desk::board::TicketState;
 use workforce_desk::plan::{Paused, PlanState};
@@ -521,7 +521,7 @@ async fn an_approved_plan_starts_its_tickets_held_for_the_conversation_boss() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_plan_from_before_its_conversation_is_said_left_once_and_runs_once_a_change_to_it_applies(
+async fn a_plan_from_before_its_conversation_is_said_left_once_and_runs_once_the_person_approves_it_since(
 ) {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
@@ -537,11 +537,12 @@ async fn a_plan_from_before_its_conversation_is_said_left_once_and_runs_once_a_c
         )
         .await;
         b.open_dm();
-        let p = b.d.plan(old).await.unwrap().summary.plan;
-        assert!(!b.crew.runs_plan(&p).await, "the classic boss's plan is left");
-        b.crew.plan_left(&p).await;
-        b.crew.plan_left(&p).await;
-        let n = told(&b, &left_dedupe(old, 1))
+        let plan = async || b.d.plan(old).await.unwrap().summary.plan;
+        let runs = async || b.crew.runs_plan(&plan().await).await;
+        assert!(!runs().await, "the classic boss's plan is left");
+        b.crew.plan_left(&plan().await).await;
+        b.crew.plan_left(&plan().await).await;
+        let n = told(&b, &left_dedupe(old))
             .await
             .expect("its boss is told the plan is left to it");
         assert!(n.text.contains(&format!("plan_id {old}")), "{}", n.text);
@@ -550,8 +551,9 @@ async fn a_plan_from_before_its_conversation_is_said_left_once_and_runs_once_a_c
             "said in its own tools' words: {}",
             n.text
         );
-        assert!(
-            plan_notices(&b, "Desk doesn't start the tickets").await.len() <= 1,
+        assert_eq!(
+            plan_notices(&b, "Desk doesn't start the tickets").await.len(),
+            1,
             "told once"
         );
 
@@ -565,23 +567,63 @@ async fn a_plan_from_before_its_conversation_is_said_left_once_and_runs_once_a_c
             .map(|t| t.ticket.key.clone().unwrap())
             .collect();
         let folder = dir.path().to_string_lossy().into_owned();
-        let changed = b
-            .call(
+        let update = |tickets: Value| {
+            b.call(
                 "crew.plan",
-                json!({ "action": "update", "plan_id": old.to_string(), "why": "The second unblocks the first.",
-                        "tickets": [
-                            { "key": keys[1], "title": "Fix flaky test 2", "folder": folder },
-                            { "key": keys[0], "title": "Fix flaky test 1", "folder": folder },
-                        ] }),
+                json!({ "action": "update", "plan_id": old.to_string(), "why": "The second unblocks the first.", "tickets": tickets }),
             )
+        };
+        let reordered = json!([
+            { "key": keys[1], "title": "Fix flaky test 2", "folder": folder },
+            { "key": keys[0], "title": "Fix flaky test 1", "folder": folder },
+        ]);
+        let changed = update(reordered).await.unwrap();
+        assert_eq!(changed["applied"], true, "{changed}");
+        assert!(
+            !runs().await,
+            "a change of the boss's alone that applies without the person leaves it theirs"
+        );
+        b.crew.plan_left(&plan().await).await;
+        assert_eq!(
+            plan_notices(&b, "Desk doesn't start the tickets").await.len(),
+            1,
+            "and its boss isn't told again"
+        );
+
+        let added = json!([
+            { "key": keys[1], "title": "Fix flaky test 2", "folder": folder },
+            { "key": keys[0], "title": "Fix flaky test 1", "folder": folder },
+            { "title": "Fix flaky test 3", "folder": folder },
+        ]);
+        let waits = update(added.clone()).await.unwrap();
+        assert_eq!(waits["applied"], false, "{waits}");
+        b.d.reject_plan(old, plan().await.revision, &By::you())
             .await
             .unwrap();
-        assert_eq!(changed["applied"], true, "{changed}");
-        let p = b.d.plan(old).await.unwrap().summary.plan;
+        assert!(!runs().await, "a change the person turned down leaves it theirs");
+
+        let waits = update(added).await.unwrap();
+        assert_eq!(waits["applied"], false, "{waits}");
+        b.d.approve_plan(old, plan().await.revision, &By::you())
+            .await
+            .unwrap();
         assert!(
-            b.crew.runs_plan(&p).await,
-            "a change made since its conversation began makes it the conversation's own"
+            runs().await,
+            "a change the person approved since its conversation began makes it the conversation's own"
         );
+        let mut now: Vec<Value> = b
+            .d
+            .plan(old)
+            .await
+            .unwrap()
+            .tickets
+            .iter()
+            .map(|t| json!({ "key": t.ticket.key, "title": t.ticket.ticket.title, "folder": folder }))
+            .collect();
+        now.reverse();
+        let changed = update(Value::Array(now)).await.unwrap();
+        assert_eq!(changed["applied"], true, "{changed}");
+        assert!(runs().await, "and a later change of the boss's alone keeps it so");
     })
     .await;
 }

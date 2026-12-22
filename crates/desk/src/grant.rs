@@ -416,6 +416,10 @@ pub fn plan_of(group: &str) -> Option<Uuid> {
 /// for it.
 pub const NOT_HELD: &str = "plan_grant_not_held";
 
+/// What a [`NOT_HELD`] refusal says, before what else the machine knows of
+/// that grant, if anything.
+pub const NOT_HELD_YET: &str = "This machine doesn't hold its plan's grant for that boss yet";
+
 fn check_list(what: &str, list: &[String]) -> Result<(), Refusal> {
     if list.len() > MAX_LIST {
         return Err(invalid(format!("at most {MAX_LIST} {what}")));

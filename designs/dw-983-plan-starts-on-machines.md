@@ -39,25 +39,26 @@ These are not tonight's cause, but they share its class: something that stops st
 
 ### 1. Which plans the runner runs (plan_conversing.rs)
 
-The DW-925 rule stays: a classic boss's plan, brought onto a new conversation's work list, never starts by surprise. What changes is the moment a plan becomes the conversation's own. That is when it was made since the conversation began, **or when the revision the runner follows (`approved_revision`) was made since then**. The boss changing it with `crew.plan` and the person approving that change is the person's say-so under the conversation.
+The DW-925 rule stays: a classic boss's plan, brought onto a new conversation's work list, never starts by surprise. What changes is the moment a plan becomes the conversation's own: when it was made since the conversation began, **or when the person approved it since then** (or its boss did on their own words). Starting an old plan starts sessions, so only the person's go-ahead adopts it; a change of the boss's alone that applies without them never does.
 
-- `plan_conversation` keeps `conversation_of_plan` and filters it with one predicate, `own_since(p, c.created_at)`:
-  - `p.created_at >= since`, or
-  - the approved revision's `at >= since`, read with `DeskStore::revision`.
-- The revision is read only when the created-at test fails. A store error is logged and counts as not own, which keeps the old behaviour.
-- No new state, so the rule holds on every replica.
+- **When it was approved.** Plans gain `approved_at` (additive migration `V113__plan_approved_at`, null on every plan there is). `Desk::approve` stamps it where it moves `approved_revision`, and nothing else does:
+  - the person's approval on the plan's card, with or without a budget;
+  - a boss's approval on the person's own words (`approve_agreed`, an unbound boss's `start_now`, and DW-985's `approve_said`, which all go through `approve`);
+  - never the edit path. So a minor change, or an unbound boss's change that applies as the person's would, doesn't adopt it, and neither does the person turning a change down (`reject_plan`).
+- `plan_conversation` keeps `conversation_of_plan` and filters it: `p.created_at >= c.created_at || p.approved_at >= c.created_at`. That needs no read beyond the plan, and once adopted, a later minor change keeps it adopted.
+- No state in memory, so the rule holds on every replica.
 
 #### A plan the runner leaves is said
 
-In `run_plans`, a running plan the runner leaves goes to `plan_left(p)`. That applies when the boss runs as a conversation that exists and the plan isn't its own. It is not used when the boss has no conversation yet: in that case nothing can be told.
+In `run_plans`, a running plan the runner leaves goes to `plan_left(p)`. Nothing is told while its boss has no conversation.
 
-`plan_left` does two things:
+`plan_left` does two things, once per plan:
 
-- **Logs once per process per `(plan, approved_revision)`:** `tracing::info!(plan, revision, "a plan from before its boss's conversation is left to the boss")`. The set of plans already said lives in memory and is pruned to running plans each pass.
-- **Records a plan notice** in the boss's conversation, with dedupe `plan_left:{id}:{approved_revision}`. `BossStore::record` with a dedupe is idempotent in Postgres, so the boss is told exactly once per revision, across replicas and restarts. The text says, in Desk's voice:
+- **Logs** `tracing::info!(plan, "a plan from before its boss's conversation is left to the boss")`, once per process. The plans already said live in memory, pruned to running plans each pass.
+- **Records a plan notice** in the boss's conversation, with dedupe `plan_left:{id}`. `BossStore::record` with a dedupe is first-wins in Postgres (`Ok(None)` for a duplicate, with no kick), so the boss is told exactly once, across replicas and restarts. The text says, in Desk's voice:
   - the plan, by goal and id, is left to the boss because it was made before the boss ran as one conversation;
   - its tickets start only as the boss hands them out;
-  - to have Desk start them, the boss changes the plan with `crew.plan_update`, and the person approves the change.
+  - to have Desk start them it needs the person's go-ahead: a change proposed with `crew.plan_update` that waits on them, or a new plan taking on its open tickets. A change that applies without them doesn't.
 
   The existing `in_its_words` keeps the tool names right.
 
@@ -69,7 +70,7 @@ In `run_plans`, a running plan the runner leaves goes to `plan_left(p)`. That ap
 pub(crate) struct Waiting { plan: Uuid, why: String, ready: bool, since: Instant, told: Instant }
 ```
 
-`plan_waits(plan, ticket, why)` becomes one decision, `Waiting::tell(prev, why, now, retell) -> Option<String>`, a pure function that returns the line to tell:
+`plan_waits(plan, ticket, why)` becomes one decision, `Waiting::wait(prev, plan, why, now, retell) -> (Option<String>, Waiting)`, a pure function that returns the line to tell and the wait as it stands:
 
 - **New or changed `why`:** tell `why`; `since` and `told` are now.
 - **Same `why`, and `told` at least `WAIT_RETOLD` ago:** tell `"{why} It has waited {n} minutes."`; `told` becomes now. `n` is the whole minutes since `since`.
@@ -87,7 +88,8 @@ The other places that read or write the tuple move to the struct:
 
 ### 3. Passes are bounded (plan.rs)
 
-- **Machine reads in `watch_machines`.** Each `desk.sessions` read runs under `tokio::time::timeout(MACHINE_READ_WITHIN, …)`, the 5 s bound `watch_ungrouped` already uses; it moves to `pub(super)` in machine_grants.rs. The reads run concurrently with `join_all`, each under its own bound, as `watch_ungrouped` does.
+- **Machine reads in `watch_machines`.** Each `desk.sessions` read goes through `machine_sessions_within`, which `watch_ungrouped` now shares: the call under the 5 s `MACHINE_READ_WITHIN`, a timeout read as `Unreached`. The reads run concurrently with `join_all`. A dropped call is forgotten by the relay's own guard.
+  - A read that fails or times out changes nothing of `machine_seen` or `machine_plans`, which the plans' grants are made of: a slow machine never takes a grant away.
   - A read that times out counts as a failed read: `machine_down`, and the "can't read" line after `MACHINE_DOWN_SAID`.
   - So that whole phase is bounded by about 5 s, however many machines there are.
 - **Starts are never cut.** A start may already have reached a machine; each relayed call in it is bounded by the relay wait.
@@ -115,14 +117,16 @@ Tonight's new plan showed the delivery lag. All five starts first came back "doe
 Two changes:
 
 - **The wait is said plainly (desk, plans.rs).** A start refused `NotHeld` waits, and is said by one pure function, `waits_for_grant(key, machine, why)`: "VEL-15 waits for devbox to receive its plan's permission from Desk on this computer, which usually takes under a minute; it starts by itself then." Only when the machine said more than "not here yet" (the text after `: `, such as a stop made there) does that follow, as "devbox says: …".
-- **Sooner (hub, plan_loop).** Every `DeskEvent::Plan` (approved, changed, resumed) clears the machine watch's plans gate (`machine_read[""]`). The very next pass then puts the plan in `machine_plans`, and the native side's next poll carries the grant. Bounded by that one 30 s poll, instead of watch gate plus poll.
-
-Writing the grant from the hub at approval time is not possible without the native side: only Desk's native side may write machines' grants (remote bosses §4.3). Waking the native poll from the hub is a follow-up in workforce-desk.
+- **Sooner (hub, plan_loop).** A `DeskEvent::Plan` whose plan's state, approved revision or pause changed clears the machine watch's plans gate (`machine_read[""]`). The very next pass then puts the plan in `machine_plans`, and the native side's next poll carries the grant. Other plan events leave the gate alone, so a busy plan doesn't re-read every plan each pass.
+- **Sooner still (workforce-desk).** Only Desk's native side may write machines' grants (remote bosses §4.3). Desk's page hears the same plan event, and on such a change wakes the native side's grant keeping (`local_bosses::WAKE`), which reads the wanted grants after its 5 s floor, past the hub's next pass.
 
 ## Edge cases
 
-- **Plan approved before the conversation, changed after but not yet approved:** `approved_revision` is still the old one, so it stays left.
-- **Plan made before; the boss's change approved after:** it runs from the next pass. The `plan_left` dedupe is per revision, so nothing more is told.
+- **Plan approved before the conversation, changed after but not yet approved:** it stays left.
+- **Plan made before; the boss changes it, and the change applies without the person:** it stays left, and its boss isn't told again.
+- **Plan made before; the person turns down a change:** it stays left.
+- **Plan made before; the person approves a change after:** it runs from the next pass, and a later minor change keeps it running.
+- **An unbound boss's change:** it applies through the edit path, not an approval, so it doesn't adopt the plan; the unbound boss's `start_now` on the person's words is an approval only for a draft.
 - **Classic boss, or a conversing boss with no conversation yet:** unchanged.
 - **Wait reason flips between two reasons:** each change is told, as now.
 - **Ticket leaves To do:** its `Waiting` goes in the same retain as now.
@@ -131,11 +135,13 @@ Writing the grant from the hub at approval time is not possible without the nati
 
 ## Tests (crates/hub/src/desk_crew/tests)
 
-1. conversing_plans.rs: `a_plan_from_before_its_conversation_runs_once_a_change_to_it_is_approved_since`
+1. conversing_plans.rs: `a_plan_from_before_its_conversation_is_said_left_once_and_runs_once_the_person_approves_it_since`
    - An old plan is left, and its boss gets exactly one `plan_left` notice, even over two passes.
-   - After a `crew.plan_update` change approved by the person, `runs_plan` is true and no second notice comes.
+   - A minor change of the boss's alone applies and leaves it left, with no second notice.
+   - A change the person turns down leaves it left.
+   - A change the person approves makes `runs_plan` true, and a later minor change keeps it so.
 2. The existing `a_plan_made_before_its_conversation_began_is_left_to_it_and_one_made_since_runs` keeps passing unchanged.
-3. plan.rs unit tests for the pure `Waiting::tell`:
+3. plan.rs unit tests for the pure `Waiting::wait`:
    - new `why` is told;
    - same `why` within `WAIT_RETOLD` says nothing;
    - same `why` after it is told with its minutes;
@@ -154,8 +160,8 @@ Writing the grant from the hub at approval time is not possible without the nati
 - No comments beyond the ones that are absolutely needed. Existing doc comments are updated where behaviour changes.
 - No duplicated code. The wait decision and the grant diff are each one pure function, used from one place.
 - Follow the crate's patterns: `parking_lot::Mutex` state on `CrewHub`, `timing` for every duration, and plan notices through `BossStore::record` with a dedupe.
-- No migrations.
-- Must hold with 2 or more hub replicas: the boss notice is deduped in Postgres; everything else held in memory is a log cadence only.
+- One additive migration: `plans.approved_at`.
+- Replicas: adoption reads Postgres alone, and the boss notice is deduped first-wins in Postgres. The re-told waits' pacing is in memory, as the plan runner's waits always were: Desk's crew runs in the one hub of the person's computer (`[desk] enabled`), never on a hub with replicas, and two runners on one Desk would race their starts long before their telling.
 
 ## Tonight, without a build
 

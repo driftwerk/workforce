@@ -4326,7 +4326,7 @@ async fn a_machine_ticket_waiting_on_its_plans_grant_is_told_again_while_it_last
         let (overseer, state, d, llm) = hub_with(dir.path(), pool, ACTS).await;
         let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
         let refusal = json!({
-            "error": "This machine doesn't hold its plan's grant for that boss yet.",
+            "error": format!("{}.", workforce_desk::grant::NOT_HELD_YET),
             "code": workforce_desk::grant::NOT_HELD,
         });
         let (poller, starts) = refusing_devbox(&crew, refusal);
@@ -4334,7 +4334,7 @@ async fn a_machine_ticket_waiting_on_its_plans_grant_is_told_again_while_it_last
         eventually("its boss told it waits", async || {
             (newly_said(
                 &llm,
-                &format!("{key} waits for devbox to receive its plan's permission"),
+                &format!("“Fix the login race” ({key}) waits for devbox to receive its plan's permission"),
             )
             .await
                 >= 1)

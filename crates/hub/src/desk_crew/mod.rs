@@ -399,9 +399,9 @@ pub struct CrewHub {
     /// The plan tickets waiting on something under way (a clone, their
     /// plan's grant on a machine) to start ([`plan::Waiting`]).
     plan_waiting: Mutex<HashMap<uuid::Uuid, plan::Waiting>>,
-    /// The running plans of a conversing boss the runner leaves to it, at
-    /// the revision each runs at, as this hub told their bosses.
-    plans_left: Mutex<std::collections::HashSet<(uuid::Uuid, i32)>>,
+    /// The running plans of a conversing boss the runner leaves to it, as
+    /// this hub told their bosses.
+    plans_left: Mutex<std::collections::HashSet<uuid::Uuid>>,
     /// The plans' grants this hub last said machines should hold.
     plan_grants_said: Mutex<machine_grants::PlanGrants>,
     /// Plans' sessions on the person's machines, as last read there, by

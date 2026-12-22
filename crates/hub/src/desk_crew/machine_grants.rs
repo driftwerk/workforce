@@ -51,7 +51,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::oversight::{Level, Oversight, Scope, TakeOn};
-use workforce_desk::crew::{Crew, MachineSession};
+use workforce_desk::crew::{Crew, MachineRefused, MachineSession};
 use workforce_desk::grant::{plan_key, plan_of, BossRef, MAX_MEMBERS};
 use workforce_desk::UNGROUPED;
 
@@ -503,23 +503,20 @@ impl CrewHub {
         let read = due.map(|machine| {
             let boss = &boss;
             async move {
-                let listed = tokio::time::timeout(
-                    MACHINE_READ_WITHIN,
-                    self.machine_call(machine, None, boss, "desk.sessions", json!({})),
-                )
-                .await;
+                let listed = self
+                    .machine_sessions_within(machine, None, boss, json!({}))
+                    .await;
                 (machine, listed)
             }
         });
         for (machine, listed) in futures::future::join_all(read).await {
             match listed {
-                Ok(Ok(v)) => {
+                Ok(v) => {
                     self.machine_listed(machine, v);
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     tracing::debug!(%machine, error = %e, "a machine's sessions weren't read")
                 }
-                Err(_) => tracing::debug!(%machine, "a machine's sessions weren't read in time"),
             }
         }
         self.say_unread(&reached, since);
@@ -696,6 +693,27 @@ impl CrewHub {
             .into_iter()
             .find(|((m, _), (_, members))| m == machine && members.contains(&id))
             .map(|((_, plan), _)| plan_key(plan))
+    }
+
+    /// `machine`'s sessions as Desk there lists them for `boss` (`input`
+    /// may name which), waited for [`MACHINE_READ_WITHIN`] at most: one
+    /// slow machine holds up no other's read.
+    pub(super) async fn machine_sessions_within(
+        &self,
+        machine: &str,
+        group: Option<&str>,
+        boss: &str,
+        input: Value,
+    ) -> Result<Value, MachineRefused> {
+        let call = self.machine_call(machine, group, boss, "desk.sessions", input);
+        tokio::time::timeout(MACHINE_READ_WITHIN, call)
+            .await
+            .unwrap_or_else(|_| {
+                Err(MachineRefused::Unreached(format!(
+                    "{machine} didn't answer within {} seconds",
+                    MACHINE_READ_WITHIN.as_secs()
+                )))
+            })
     }
 
     /// Logs each plan's grant a machine should now hold, or no longer, as

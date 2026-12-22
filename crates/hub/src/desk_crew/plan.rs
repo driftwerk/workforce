@@ -40,7 +40,6 @@ use workforce_desk::plan::{self, Closing, Draft, DraftTicket, Plan, PlanState, P
 use workforce_desk::{plan_group, Changed, NewPlan, PlanDetail, PlanEdit, UNGROUPED_NAME};
 
 use super::actions::{Action, Handout};
-use super::machine_grants::MACHINE_READ_WITHIN;
 use super::tools::Bound;
 use super::watcher::{as_carried, reported};
 use super::{down, goal};
@@ -114,9 +113,9 @@ impl Failed {
 /// boss was last told, and whether it is ready to be tried again.
 #[derive(Debug, Clone)]
 pub(crate) struct Waiting {
-    pub plan: Uuid,
-    pub why: String,
-    pub ready: bool,
+    plan: Uuid,
+    why: String,
+    ready: bool,
     since: Instant,
     told: Instant,
 }
@@ -126,7 +125,7 @@ impl Waiting {
     /// boss is told now, if anything (as it begins, as what it waits on
     /// changes, and again each `retell` it lasts), and the wait as it
     /// stands.
-    pub(crate) fn wait(
+    fn wait(
         was: Option<&Self>,
         plan: Uuid,
         why: String,
@@ -141,17 +140,14 @@ impl Waiting {
                     ..w.clone()
                 },
             ),
-            Some(w) => {
-                let minutes = now.duration_since(w.since).as_secs() / 60;
-                (
-                    Some(format!("{why} It has waited {minutes} minutes.")),
-                    Self {
-                        ready: false,
-                        told: now,
-                        ..w.clone()
-                    },
-                )
-            }
+            Some(w) => (
+                Some(format!("{why} It has waited {} minutes.", w.minutes(now))),
+                Self {
+                    ready: false,
+                    told: now,
+                    ..w.clone()
+                },
+            ),
             None => (
                 Some(why.clone()),
                 Self {
@@ -163,6 +159,11 @@ impl Waiting {
                 },
             ),
         }
+    }
+
+    /// The whole minutes it has waited at `now`.
+    fn minutes(&self, now: Instant) -> u64 {
+        now.duration_since(self.since).as_secs() / 60
     }
 }
 
@@ -2402,21 +2403,13 @@ impl CrewHub {
                 .iter()
                 .filter_map(|(item, ..)| item.rsplit('/').next())
                 .collect();
-            let call = self.machine_call(
+            self.machine_sessions_within(
                 machine,
                 group.as_deref(),
                 &first.boss,
-                "desk.sessions",
                 json!({ "ids": ids }),
-            );
-            tokio::time::timeout(MACHINE_READ_WITHIN, call)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(workforce_desk::crew::MachineRefused::Unreached(format!(
-                        "{machine} didn't answer within {} seconds",
-                        MACHINE_READ_WITHIN.as_secs()
-                    )))
-                })
+            )
+            .await
         });
         let read = futures::future::join_all(reads).await;
         for ((machine, sessions), listed) in due.into_iter().zip(read) {
@@ -2824,12 +2817,11 @@ impl CrewHub {
     /// `ticket` of plan `plan` waits on `why` to start: its boss is told
     /// and it is logged as [`Waiting::wait`] says.
     fn plan_waits(&self, plan: Uuid, ticket: Uuid, why: String) {
-        let retell = self.timing.minute * WAIT_RETOLD_MINUTES;
+        let (retell, now) = (self.timing.minute * WAIT_RETOLD_MINUTES, Instant::now());
         let told = {
             let mut waiting = self.plan_waiting.lock();
-            let (told, next) =
-                Waiting::wait(waiting.get(&ticket), plan, why, Instant::now(), retell);
-            let minutes = next.since.elapsed().as_secs() / 60;
+            let (told, next) = Waiting::wait(waiting.get(&ticket), plan, why, now, retell);
+            let minutes = next.minutes(now);
             waiting.insert(ticket, next);
             told.map(|line| (line, minutes))
         };
@@ -4070,6 +4062,8 @@ pub(super) fn plan_loop(
         let mut states = crew.plan_states().await;
         let mut running: HashMap<Uuid, tokio::task::JoinHandle<()>> = HashMap::new();
         let mut pass: Option<Pass> = None;
+        let mut standing: HashMap<Uuid, (PlanState, Option<i32>, Option<plan::Paused>)> =
+            HashMap::new();
         let mut dirty = true;
         let mut last = Instant::now()
             .checked_sub(Duration::from_secs(60))
@@ -4089,20 +4083,27 @@ pub(super) fn plan_loop(
                     }
                     Ok(DeskEvent::Plan { plan }) => {
                         dirty = true;
-                        // Its machines' plan grants are said from the next
-                        // pass, not a machine watch later.
-                        crew.machine_read.lock().remove("");
-                        if matches!(plan.plan.state, PlanState::Done | PlanState::Dropped) {
-                            crew.forget_plan(plan.plan.id).await;
+                        // A plan approved, paused or resumed has its
+                        // machines' plan grants said from the next pass, not
+                        // a machine watch later.
+                        let p = &plan.plan;
+                        let stands = (p.state, p.approved_revision, p.paused);
+                        if standing.insert(p.id, stands) != Some(stands) {
+                            crew.machine_read.lock().remove("");
+                        }
+                        if matches!(p.state, PlanState::Done | PlanState::Dropped) {
+                            standing.remove(&p.id);
+                            crew.forget_plan(p.id).await;
                         } else {
                             // A plan approved, changed, resumed: its tickets as they are.
-                            for t in crew.desk.plan_tickets(plan.plan.id).await.unwrap_or_default() {
+                            for t in crew.desk.plan_tickets(p.id).await.unwrap_or_default() {
                                 states.entry(t.id).or_insert(t.state);
                             }
                         }
                     }
                     Ok(DeskEvent::PlanRemoved { id }) => {
                         gathering.remove(&id);
+                        standing.remove(&id);
                         crew.forget_plan(id).await;
                     }
                     Ok(DeskEvent::Activity { event }) => {
