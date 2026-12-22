@@ -80,9 +80,10 @@ impl Node {
     }
 
     /// The part's size once decoded: base64 carries 57 bytes in each 78 of
-    /// its lines.
+    /// its lines, and a multipart about what its parts do.
     fn decoded_size(&self) -> u64 {
         match self.encoding.as_str() {
+            _ if self.is_multipart() => self.children.iter().map(Node::decoded_size).sum(),
             "base64" => self.octets * 57 / 78,
             _ => self.octets,
         }
@@ -122,10 +123,16 @@ impl Node {
             .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned())
     }
 
+    /// The part's file as fetched `body` decodes; a multipart's is its body
+    /// as it stands, parts and boundaries.
     fn bytes(&self, body: &[u8]) -> Vec<u8> {
-        self.parsed(body, |mail| mail.get_body_raw().ok())
-            .flatten()
-            .unwrap_or_else(|| body.to_vec())
+        match self.is_multipart() {
+            true => body.to_vec(),
+            false => self
+                .parsed(body, |mail| mail.get_body_raw().ok())
+                .flatten()
+                .unwrap_or_else(|| body.to_vec()),
+        }
     }
 }
 
@@ -427,16 +434,21 @@ impl<'a, S: MessageParts> Reading<'a, S> {
         retried!(self, source => source.outline(uid))
     }
 
-    /// `node`'s bytes up to `most`, a chunk to a command.
+    /// `node`'s bytes up to `most`, a chunk to a command. A multipart's
+    /// size is not given, so it is read to its end or to `most`.
     async fn fetch(&mut self, node: &Node, most: u64) -> Result<Fetched, EmailError> {
         let (uid, spec, chunk) = (self.uid, node.spec(), self.limits.chunk);
-        let want = node.octets.min(most);
+        let sized = !node.is_multipart();
+        let want = match sized {
+            true => node.octets.min(most),
+            false => most,
+        };
         let mut data = Vec::new();
         loop {
             let offset = data.len() as u64;
             if offset >= want {
                 return Ok(Fetched {
-                    complete: offset >= node.octets,
+                    complete: sized && offset >= node.octets,
                     data,
                 });
             }
@@ -477,6 +489,20 @@ impl<'a, S: MessageParts> Reading<'a, S> {
             }
         }
         Ok((text, false))
+    }
+
+    /// The message's text/plain body or, when it has none with any text, its
+    /// HTML; whether the text limit cut it short; and whether it is HTML.
+    async fn body(&mut self, layout: &Layout<'_>) -> Result<(String, bool, bool), EmailError> {
+        match self.text(&layout.text).await? {
+            (text, capped) if !text.trim().is_empty() || layout.html.is_empty() => {
+                Ok((text, capped, false))
+            }
+            _ => {
+                let (html, capped) = self.text(&layout.html).await?;
+                Ok((html, capped, true))
+            }
+        }
     }
 
     /// Why this message could not be read, naming it by its sender, subject
@@ -617,15 +643,14 @@ pub async fn read<S: MessageParts>(
     let mut reading = Reading::new(source, folder, uid, limits);
     let outline = reading.outlined().await?;
     let layout = Layout::of(&outline.root);
-    let from_html = layout.text.is_empty();
+    let (body, capped, from_html) = reading
+        .body(&layout)
+        .await
+        .map_err(|e| reading.failed(Some(&outline.envelope), &e))?;
     let parts = match from_html {
         true => &layout.html,
         false => &layout.text,
     };
-    let (body, capped) = reading
-        .text(parts)
-        .await
-        .map_err(|e| reading.failed(Some(&outline.envelope), &e))?;
     let body = match from_html && !body.is_empty() {
         true => htmd::convert(&body).unwrap_or(body),
         false => body,
@@ -696,11 +721,11 @@ pub async fn attachment<S: MessageParts>(
         return Err(over(node.decoded_size()));
     }
     let fetched = reading
-        .fetch(node, node.octets)
+        .fetch(node, MAX_VIEW_BYTES * 78 / 57 + 4)
         .await
         .map_err(|e| reading.failed(Some(&outline.envelope), &e))?;
     let data = node.bytes(&fetched.data);
-    match within_view_cap(data.len() as u64) {
+    match fetched.complete && within_view_cap(data.len() as u64) {
         true => Ok(Attachment {
             filename,
             mime_type: node.mime_type.clone(),
@@ -778,6 +803,14 @@ pub(super) mod fake {
     }
 
     fn encoded(mail: &ParsedMail) -> Vec<u8> {
+        if mail.ctype.mimetype.starts_with("multipart/") {
+            let raw = mail.raw_bytes;
+            let body = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map_or(0, |i| i + 4);
+            return raw[body..].to_vec();
+        }
         match mail.get_body_encoded() {
             mailparse::body::Body::Base64(b) | mailparse::body::Body::QuotedPrintable(b) => {
                 b.get_raw().to_vec()
@@ -1124,6 +1157,45 @@ mod tests {
         ] {
             assert!(err.contains(said), "{said}: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_blank_text_part_gives_way_to_the_html() {
+        let raw = format!(
+            "{}--alt\r\nContent-Type: text/plain\r\n\r\n \r\n\
+             --alt\r\nContent-Type: text/html\r\n\r\n<p>Spring sale</p>\r\n\
+             --alt--\r\n",
+            headers("multipart/alternative; boundary=\"alt\"")
+        );
+        let mut fake = FakeMail::new(raw);
+        let opened = read_of(&mut fake, Limits::default()).await.unwrap();
+        assert!(opened.body_text.is_empty());
+        assert_eq!(opened.body_markdown.trim(), "Spring sale");
+        assert_eq!(fake.fetched(), vec!["1", "2"]);
+    }
+
+    #[tokio::test]
+    async fn an_attached_multipart_is_fetched_to_its_end() {
+        let raw = format!(
+            "{}--outer\r\nContent-Type: text/plain\r\n\r\nBody\r\n\
+             --outer\r\nContent-Type: multipart/mixed; boundary=\"inner\"\r\n\
+             Content-Disposition: attachment; filename=\"bundle\"\r\n\r\n\
+             --inner\r\nContent-Type: text/plain\r\n\r\nhidden inside the bundle\r\n\
+             --inner--\r\n\
+             --outer--\r\n",
+            headers("multipart/mixed; boundary=\"outer\"")
+        );
+        let mut fake = FakeMail::new(raw);
+        let opened = read_of(&mut fake, SMALL).await.unwrap();
+        assert_eq!(opened.attachments[0]["part"], "2");
+        assert_eq!(opened.attachments[0]["filename"], "bundle");
+        let bundle = attachment(&mut fake, FOLDER, UID, "2", SMALL)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&bundle.data).contains("hidden inside the bundle"),
+            "{bundle:?}"
+        );
     }
 
     #[tokio::test]

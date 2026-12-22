@@ -586,10 +586,19 @@ where
 {
     let path = section_path(section)?;
     let query = format!("(UID BODY.PEEK[{section}]<{offset}.{len}>)");
-    Ok(uid_fetch(session, uid, &query)
-        .await?
-        .and_then(|f| f.section(&path).map(<[u8]>::to_vec))
-        .unwrap_or_default())
+    let fetch = uid_fetch(session, uid, &query).await?;
+    answered(section, fetch.as_ref().and_then(|f| f.section(&path)))
+}
+
+/// The bytes a partial fetch of `section` answered. A server answers one at
+/// any offset, empty past the part's end, so an answer without it is the
+/// connection ending early, never the part.
+fn answered(section: &str, data: Option<&[u8]>) -> Result<Vec<u8>, EmailError> {
+    data.map(<[u8]>::to_vec)
+        .ok_or_else(|| EmailError::Disconnected {
+            operation: format!("FETCH {section}"),
+            detail: "the answer ended without the part".to_string(),
+        })
 }
 
 /// The path a FETCH answer names `section` by.
@@ -645,6 +654,14 @@ mod tests {
             SectionPath::Part(vec![1, 2], None)
         );
         assert!(section_path("1.x").is_err());
+    }
+
+    #[test]
+    fn a_partial_fetch_without_its_part_is_a_dropped_connection() {
+        assert_eq!(answered("1.1", Some(b"abc")).unwrap(), b"abc");
+        assert!(answered("1.1", Some(b"")).unwrap().is_empty());
+        let missing = answered("1.1", None).unwrap_err();
+        assert!(missing.is_transient(), "{missing}");
     }
 
     #[test]
