@@ -103,23 +103,26 @@ async fn a_jobs_asks_open_in_the_boss_chat_and_only_the_person_decides_them() {
         let first = asked_of(&store, &kat, &person, "r1");
         crate::approvals::slack::deliver_routed_for_invocations(&kat, &[first]).await;
         let routed = crate::agent_registry::AgentRegistry::routed_delivery(&crew.state.registry);
-        let second = asked_of(&store, &kat, &person, "r2");
-        crate::approvals::slack::hand_off(
-            &routed,
-            crate::hosts::RoutedApproval {
-                agent_id: kat.agent_id.to_string(),
-                request_id: "r2".into(),
-                tool_name: second.tool_name,
-                detail: "entry".into(),
-                reason: "Changes your books".into(),
-                options: workforce_core::policy::PermissionPromptOptions::ask(false),
-                approver_user_ids: vec![person.clone()],
-                requester_user_id: person.clone(),
-                channel: None,
-                thread: None,
-                desk: None,
-            },
-        );
+        let queued = |request_id: &str| {
+            let asked = asked_of(&store, &kat, &person, request_id);
+            crate::approvals::slack::hand_off(
+                &routed,
+                crate::hosts::RoutedApproval {
+                    agent_id: kat.agent_id.to_string(),
+                    request_id: request_id.into(),
+                    tool_name: asked.tool_name,
+                    detail: "entry".into(),
+                    reason: "Changes your books".into(),
+                    options: workforce_core::policy::PermissionPromptOptions::ask(false),
+                    approver_user_ids: vec![person.clone()],
+                    requester_user_id: person.clone(),
+                    channel: None,
+                    thread: None,
+                    desk: None,
+                },
+            );
+        };
+        queued("r2");
         eventually("the second ask to join the card", async || {
             store.get("r2").unwrap().and_then(|row| row.card)
         })
@@ -161,9 +164,13 @@ async fn a_jobs_asks_open_in_the_boss_chat_and_only_the_person_decides_them() {
                 "a boss at Act fully leaves {request} to the person"
             );
         }
-        assert!(super::decides_at_once::calls_about(&llm, "ledger")
+        let woke = llm
+            .received_requests()
             .await
-            .is_empty());
+            .unwrap_or_default()
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.body).contains("Daily books"));
+        assert!(!woke, "the boss is neither woken nor asked to decide");
         let decided = crate::approvals::decide::decide(
             &crew.state.registry,
             "r1",
@@ -197,6 +204,13 @@ async fn a_jobs_asks_open_in_the_boss_chat_and_only_the_person_decides_them() {
         let own = cards(&kat, &person);
         assert_eq!(own.len(), 1, "asks_in = agent: its own chat");
         assert!(!own[0].content.contains("Only you can decide this"));
+        queued("r4");
+        eventually("the queued ask to join its card", async || {
+            store.get("r4").unwrap().and_then(|row| row.card)
+        })
+        .await;
+        assert_eq!(store.get("r4").unwrap().unwrap().card.unwrap().agent, "kat");
+        assert_eq!(cards(&kat, &person).len(), 1, "on the same card");
         assert_eq!(
             cards(&overseer, &person).len(),
             1,
