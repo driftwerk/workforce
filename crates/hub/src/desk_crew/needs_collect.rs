@@ -10,6 +10,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use workforce_desk::needs_you::{default_setting, Found, NeedsFrom, Settled, SourceSetting};
+use workforce_desk::needs_you_store::Poll;
 use workforce_desk::open_item::OpenItem;
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::scope::Scope;
@@ -24,6 +25,8 @@ mod slack;
 
 /// How long the replica that took a source's read holds it.
 const COLLECT_LEASE: Duration = Duration::minutes(10);
+/// The longest one read of a source may take, well inside its lease.
+const LOOK_MOST: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 /// The longest a source that keeps failing waits between reads.
 const COLLECT_MOST_WAIT: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 /// The most things one read of a source gives the reading.
@@ -98,6 +101,11 @@ pub(super) trait Collector: Send + Sync {
     /// How often it is read.
     fn every(&self) -> Duration;
     async fn look(&self, looking: Looking<'_>) -> Result<Looked, String>;
+}
+
+/// The name of `collector`'s poll row: its key family (`email`).
+fn polled(collector: &dyn Collector) -> &'static str {
+    collector.key().trim_end_matches(':')
 }
 
 /// Every source the hub reads.
@@ -262,7 +270,7 @@ impl CrewHub {
         collector: &dyn Collector,
         looking: Looking<'_>,
     ) -> usize {
-        let from = collector.key().trim_end_matches(':');
+        let from = polled(collector);
         let store = self.desk.store();
         let now = looking.now;
         let poll = match store.poll_take(from, now, now + COLLECT_LEASE).await {
@@ -273,44 +281,46 @@ impl CrewHub {
                 return 0;
             }
         };
-        let looked = collector
-            .look(Looking {
+        let looked = tokio::time::timeout(
+            LOOK_MOST,
+            collector.look(Looking {
                 cursor: &poll.cursor,
                 ..looking
-            })
-            .await;
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| Err(format!("it took longer than {LOOK_MOST:?}")));
         let kept = match looked {
             Ok(looked) => {
                 let mut opened = 0;
+                let mut unkept = None;
                 for found in &looked.found {
-                    opened += usize::from(self.open_found(boss, found).await);
+                    match self.open_found(boss, found).await {
+                        Ok(new) => opened += usize::from(new),
+                        Err(why) => unkept = Some(why),
+                    }
                 }
                 for settled in &looked.settled {
                     self.settle_found(settled).await;
                 }
-                let next = now + collector.every();
-                store
-                    .poll_done(from, &poll, &looked.cursor, next, now)
-                    .await
-                    .map(|_| opened)
+                match unkept {
+                    None => {
+                        let next = now + collector.every();
+                        store
+                            .poll_done(from, &poll, &looked.cursor, next, now)
+                            .await
+                            .map(|_| opened)
+                    }
+                    Some(why) => self
+                        .collect_failed(collector, &poll, &why, now)
+                        .await
+                        .map(|()| opened),
+                }
             }
-            Err(why) => {
-                let failures = u32::try_from(poll.failures).unwrap_or(0) + 1;
-                let wait = collector
-                    .every()
-                    .to_std()
-                    .map(|every| backoff::after(failures, every, COLLECT_MOST_WAIT))
-                    .ok()
-                    .and_then(|w| Duration::from_std(w).ok())
-                    .unwrap_or_else(|| collector.every());
-                tracing::info!(
-                    source = from,
-                    failures,
-                    why = %why,
-                    "a Needs you source couldn't be read: it is tried again later"
-                );
-                store.poll_failed(from, &poll, now + wait).await.map(|_| 0)
-            }
+            Err(why) => self
+                .collect_failed(collector, &poll, &why, now)
+                .await
+                .map(|()| 0),
         };
         kept.unwrap_or_else(|e| {
             tracing::warn!(source = from, error = %format!("{e:#}"), "a Needs you source's read wasn't kept: its lease lets the next look take it");
@@ -318,19 +328,48 @@ impl CrewHub {
         })
     }
 
+    /// Marks `collector`'s read taken as `poll` failed, for `why`: it is
+    /// tried again later from the cursor it had, twice as long after each
+    /// failure in a row.
+    async fn collect_failed(
+        &self,
+        collector: &dyn Collector,
+        poll: &Poll,
+        why: &str,
+        now: DateTime<Utc>,
+    ) -> eyre::Result<()> {
+        let from = polled(collector);
+        let failures = u32::try_from(poll.failures).unwrap_or(0) + 1;
+        let wait = collector
+            .every()
+            .to_std()
+            .map(|every| backoff::after(failures, every, COLLECT_MOST_WAIT))
+            .ok()
+            .and_then(|w| Duration::from_std(w).ok())
+            .unwrap_or_else(|| collector.every());
+        tracing::info!(
+            source = from,
+            failures,
+            why,
+            "a Needs you source couldn't be read: it is tried again later"
+        );
+        self.desk
+            .store()
+            .poll_failed(from, poll, now + wait)
+            .await
+            .map(drop)
+    }
+
     /// Opens `found` as `boss`'s item, its card posted when it is new:
-    /// whether it was.
-    async fn open_found(&self, boss: &str, found: &Found) -> bool {
+    /// whether it was, or why it wasn't kept.
+    async fn open_found(&self, boss: &str, found: &Found) -> Result<bool, String> {
         match self.desk.store().item_open(&found.item(boss)).await {
             Ok(Opened::New(i)) => {
                 self.post_item(boss, &i, needs_you(&i), Vec::new()).await;
-                true
+                Ok(true)
             }
-            Ok(Opened::Again(_)) => false,
-            Err(e) => {
-                tracing::warn!(key = %found.key, error = %format!("{e:#}"), "a thing that needs the person wasn't kept: the next read finds it again");
-                false
-            }
+            Ok(Opened::Again(_)) => Ok(false),
+            Err(e) => Err(format!("an item wasn't kept: {e:#}")),
         }
     }
 

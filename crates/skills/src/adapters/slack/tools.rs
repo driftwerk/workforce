@@ -932,6 +932,8 @@ struct SearchMessagesInput {
     cursor: Option<String>,
     #[serde(default)]
     newest_first: bool,
+    #[serde(default)]
+    me: bool,
 }
 
 fn default_search_count() -> u32 {
@@ -972,7 +974,8 @@ impl Tool for SlackSearchMessagesTool {
                 "query": {"type": "string"},
                 "count": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 20},
                 "cursor": {"type": "string"},
-                "newest_first": {"type": "boolean", "description": "Newest first, by time, instead of by relevance"}
+                "newest_first": {"type": "boolean", "description": "Newest first, by time, instead of by relevance"},
+                "me": {"type": "boolean", "description": "Also say whose Slack token searched, as `me`: its user id"}
             },
             "required": ["query"]
         })
@@ -993,13 +996,13 @@ impl Tool for SlackSearchMessagesTool {
             )
             .await;
         let me = match &searched {
-            Ok(_) => self
+            Ok(_) if params.me => self
                 .surface
                 .token_owner()
                 .await
                 .inspect_err(|e| warn!(error = %e, "whose Slack token searched couldn't be read"))
                 .ok(),
-            Err(_) => None,
+            _ => None,
         };
         let outcome = searched.map(|p| {
             let count = p.matches.len();
@@ -2971,12 +2974,31 @@ mod tests {
         let tool = SlackSearchMessagesTool::new(surface);
         let res = run_as_user(
             "kingsley",
-            tool.execute(serde_json::json!({"query": "after:2026-12-20", "newest_first": true})),
+            tool.execute(
+                serde_json::json!({"query": "after:2026-12-20", "newest_first": true, "me": true}),
+            ),
         )
         .await
         .unwrap();
         assert!(res.success, "err: {:?}", res.error);
         assert_eq!(res.output["me"], "U_ME");
+
+        let plain = run_as_user(
+            "kingsley",
+            tool.execute(serde_json::json!({"query": "after:2026-12-20", "newest_first": true})),
+        )
+        .await
+        .unwrap();
+        assert!(plain.success, "err: {:?}", plain.error);
+        assert!(plain.output["me"].is_null());
+        let owners = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.url.path() == "/auth.test")
+            .count();
+        assert_eq!(owners, 1, "only a search that asks says whose token it was");
     }
 
     #[tokio::test]
