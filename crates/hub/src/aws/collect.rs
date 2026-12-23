@@ -26,6 +26,7 @@ use tracing::info;
 use workforce_agent::artifacts::{
     download_filename, download_marker, export_csv, global_store, stage_table, staged_to_output,
     zip_table, ArtifactStore, Flow, RowProducer, RowSink, StreamCaps, DEFAULT_INLINE_THRESHOLD,
+    FORMULA_TEXT_NOTE,
 };
 use workforce_agent::runner::SessionContext;
 use workforce_agent::tools::image_gen::GENERATED_IMAGES_KEY;
@@ -354,7 +355,13 @@ impl AwsS3CollectTool {
                     export.bytes
                 )]),
             );
-            map.insert("note".to_string(), json!(collect_note(export.truncated)));
+            map.insert(
+                "note".to_string(),
+                json!(format!(
+                    "{} {FORMULA_TEXT_NOTE}",
+                    collect_note(export.truncated)
+                )),
+            );
         } else {
             map.insert(
                 "note".to_string(),
@@ -1319,6 +1326,28 @@ mod tests {
             ws.write_number(1, 0, 826281843.0).unwrap();
             ws.write_string(1, 1, "UnFilled").unwrap();
         })
+    }
+
+    #[tokio::test]
+    async fn collected_text_cannot_run_as_a_formula_and_negatives_stay_numbers() {
+        let store = install_store();
+        let backend = Arc::new(MockBackend::new(&[(
+            "d1/main.csv",
+            Ok("@id,note,amount,phone\n1,=1+1,-12.50,+44 7700 900123\n"),
+        )]));
+        let tool = AwsS3CollectTool::new(backend, allowlist(&["b"]), 1_000_000);
+        let res = run(
+            &tool,
+            json!({ "bucket": "b", "keys": ["d1/main.csv"], "path_columns": ["file_date"] }),
+        )
+        .await;
+        assert!(res.success, "{:?}", res.error);
+        let marker = &res.output[GENERATED_IMAGES_KEY][0];
+        assert_eq!(
+            staged_csv(store.as_ref(), marker),
+            "file_path,file_date,'@id,note,amount,phone\n\
+             d1/main.csv,d1,1,'=1+1,-12.50,+44 7700 900123\n"
+        );
     }
 
     #[tokio::test]

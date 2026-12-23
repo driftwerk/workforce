@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+workforce-core = { workspace = true }
 workforce-policy = { workspace = true }
 workforce-postgres = { workspace = true }
 async-trait = { workspace = true }

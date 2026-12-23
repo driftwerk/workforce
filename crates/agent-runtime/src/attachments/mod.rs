@@ -2166,6 +2166,46 @@ mod tests {
         .await;
         assert!(first_block_text(&blocks).contains("tabular_artifact"));
     }
+    #[tokio::test]
+    async fn an_exported_csv_reads_back_with_its_numbers_and_text() {
+        use crate::artifacts::{ArtifactBody, ArtifactStore, FsArtifactStore};
+        use crate::artifacts::{Flow, RowProducer, RowSink, StreamCaps};
+        use serde_json::json;
+
+        struct OneRow;
+
+        #[async_trait::async_trait]
+        impl RowProducer for OneRow {
+            async fn produce(&self, sink: &mut (dyn RowSink + Send)) -> Result<()> {
+                sink.columns(&["n".into(), "text".into(), "phone".into(), "note".into()])?;
+                let row = vec![
+                    json!(-5),
+                    json!("-7"),
+                    json!("+447700900123"),
+                    json!("=1+1"),
+                ];
+                assert_eq!(sink.push(row)?, Flow::Continue);
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsArtifactStore::new(dir.path().to_path_buf()).unwrap();
+        let caps = StreamCaps::default();
+        let export =
+            crate::artifacts::export_csv(store.as_ref(), "agent-a", "test.export", caps, &OneRow)
+                .await
+                .unwrap();
+        let ArtifactBody::Bytes(bytes) = store.read("agent-a", &export.artifact_id).unwrap() else {
+            panic!("expected bytes");
+        };
+        let (headers, rows) = parse_csv_typed(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(headers, ["n", "text", "phone", "note"]);
+        assert_eq!(
+            rows,
+            [[json!(-5), json!(-7), json!("+447700900123"), json!("'=1+1")]]
+        );
+    }
     #[test]
     fn csv_scalar_inference_is_round_trip_conservative() {
         assert_eq!(csv_scalar("42"), serde_json::json!(42));
