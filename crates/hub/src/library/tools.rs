@@ -17,7 +17,7 @@ use workforce_agent::tools::{Reach, Tool, ToolResult};
 use super::feed::{self, FeedSpec, Skills};
 use super::refresh::{gone, Runner};
 use super::widget::{self, WidgetSpec};
-use super::{inline, ops, Draft, Entry, Filter, Kind, LibraryStore, Refused, Status};
+use super::{builtin, inline, ops, Draft, Entry, Filter, Kind, LibraryStore, Refused, Status};
 
 const OPS: [(&str, Op); 8] = [
     ("library.list", Op::List),
@@ -373,7 +373,7 @@ impl LibraryTool {
             }
             Op::Get => {
                 let ask: IdInput = input(given)?;
-                Ok(ops::view(store, person, ask.id, None).await?)
+                Ok(ops::view(store, &builtin::Unread, person, ask.id, None).await?)
             }
             Op::DefineFeed => self.define(person, parts, given).await,
             Op::PreviewFeed => self.preview(person, parts, given).await,

@@ -1656,7 +1656,11 @@ async fn get_job_history(
         );
     }
 
-    run_history_answer(scheduler.job_run_history(&id).await)
+    run_history_answer(
+        scheduler
+            .job_run_history(&crate::scheduler::RunsOf::every(id))
+            .await,
+    )
 }
 
 /// How a history route answers what was read: the runs, or 500 when they

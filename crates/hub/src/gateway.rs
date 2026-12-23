@@ -1882,7 +1882,15 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         .chain((deliveries && crate::sealed::installed().is_some()).then_some(crate::sealed::FEATURE))
         .chain(
             (deliveries && crate::library::installed().is_some())
-                .then(|| workforce_common::channels::desk::DeskSignal::Library.feature()),
+                .then_some(
+                    [
+                        workforce_common::channels::desk::DeskSignal::Library,
+                        workforce_common::channels::desk::DeskSignal::Pipelines,
+                    ]
+                    .map(workforce_common::channels::desk::DeskSignal::feature),
+                )
+                .into_iter()
+                .flatten(),
         )
         .chain(
             (deliveries && crate::calendars::installed().is_some())
@@ -9109,13 +9117,24 @@ pub(crate) async fn require_capability_read(
     cap: crate::authz::Capability,
 ) -> Result<CallerContext, (StatusCode, Json<serde_json::Value>)> {
     let caller = resolve_caller_context(state, headers, query_token).await;
+    require_capability(state, &caller, cap)?;
+    Ok(caller)
+}
+
+/// Whether `caller` is signed in and may exercise `cap`, as
+/// [`require_capability_read`] checks it; a refusal is audited.
+pub(crate) fn require_capability(
+    state: &GatewayState,
+    caller: &CallerContext,
+    cap: crate::authz::Capability,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     if !caller.is_authenticated() {
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({"error": "unauthorized"})),
         ));
     }
-    if !caller_holds(state, &caller, cap) {
+    if !caller_holds(state, caller, cap) {
         crate::permissions_audit::emit_capability_deny(
             caller.identity_id.as_deref(),
             cap.key(),
@@ -9126,7 +9145,7 @@ pub(crate) async fn require_capability_read(
             Json(serde_json::json!({"error": "forbidden"})),
         ));
     }
-    Ok(caller)
+    Ok(())
 }
 
 /// Whether the capability engine lets `caller` exercise `cap`: anything but
@@ -15730,7 +15749,9 @@ async fn schedule_history(
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(crate::api::run_history_answer(
-        scheduler.job_run_history(&id).await,
+        scheduler
+            .job_run_history(&job.runs_shown(caller.is_admin))
+            .await,
     ))
 }
 
@@ -15738,6 +15759,92 @@ async fn schedule_history(
 mod schedule_auth_tests {
     use super::*;
     use chrono::Utc;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_jobs_history_shows_a_member_only_the_runs_under_its_owner() {
+        use crate::scheduler::tests::{hourly, run_under};
+        use crate::serve::Compose as _;
+        use workforce_identity::store::IdentityStore;
+        use workforce_identity::types::{Identity, IdentityRole};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = workforce_common::settings::WorkforceConfig::default();
+        config.hub.data_dir = dir.path().to_string_lossy().to_string();
+        config.memory.db_path = dir.path().join("memory.db").to_string_lossy().into_owned();
+        config.llm.api_key = Some("test-key".into());
+        let (service, scheduler) = AgentService::from_config_with_scheduler(config, None)
+            .await
+            .unwrap();
+        let fixture = crate::remote_mcp::testing::fixture(false);
+        let jwt = crate::jwt::JwtConfig::new("a-test-secret-of-at-least-32-bytes!!".into(), 3600)
+            .unwrap();
+        let [(ann, anns), (bob, bobs), (_, admins)] = [
+            ("Ann", IdentityRole::Member),
+            ("Bob", IdentityRole::Member),
+            ("Admin", IdentityRole::SystemAdmin),
+        ]
+        .map(|(name, role)| {
+            let person = Identity::new(name, role);
+            fixture.identities.create(&person).unwrap();
+            let id = person.id.to_string();
+            let token =
+                crate::jwt::generate_token_with_identity(&jwt, name, role, Some(id.clone()))
+                    .unwrap();
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+            (id, headers)
+        });
+        let agent = service.agent_id.to_string();
+        let state = Arc::new(GatewayState {
+            registry: Arc::new(AgentRegistry::from_parts(
+                [(agent.clone(), service)].into(),
+                agent,
+            )),
+            jwt_config: Some(jwt),
+            ..Arc::try_unwrap(fixture.state)
+                .ok()
+                .expect("the fixture's only handle")
+        });
+        let payload = JobPayload::Reminder {
+            text: "stretch".into(),
+            user_id: ann.clone(),
+        };
+        let id = scheduler
+            .add_job_owned("nightly", None, hourly(), payload, Some(ann.clone()), None)
+            .await
+            .unwrap();
+        scheduler
+            .push_history(run_under(Some(&ann), &id, "ann's"))
+            .await;
+        let shown = |headers: &axum::http::HeaderMap| {
+            let asked = schedule_history(
+                Path(id.clone()),
+                Query(ScheduleQuery { token: None }),
+                headers.clone(),
+                State(Arc::clone(&state)),
+            );
+            async move {
+                let (_, Json(answer)) = asked.await?;
+                let outputs: Vec<String> = answer["history"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|run| run["output"].as_str().unwrap().to_string())
+                    .collect();
+                Ok::<_, StatusCode>(outputs)
+            }
+        };
+        assert_eq!(shown(&anns).await.unwrap(), ["ann's"]);
+        assert_eq!(shown(&bobs).await.unwrap_err(), StatusCode::FORBIDDEN);
+
+        let ids = [id.clone()];
+        scheduler
+            .reassign_jobs(Some(&ids), &[ann], &bob, Some("root"))
+            .await
+            .unwrap();
+        assert!(shown(&bobs).await.unwrap().is_empty());
+        assert_eq!(shown(&anns).await.unwrap_err(), StatusCode::FORBIDDEN);
+        assert_eq!(shown(&admins).await.unwrap(), ["ann's"]);
+    }
 
     fn member(id: &str) -> CallerContext {
         CallerContext {

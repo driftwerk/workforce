@@ -1499,20 +1499,18 @@ impl CrewHub {
         let boss = service.agent_id.as_str();
         let id = p.id.to_string();
         let found = p.sent.clone().or_else(|| {
-            service
-                .sessions
-                .find(DESK_CHANNEL, owner)
-                .ok()
-                .flatten()
-                .and_then(|s| {
-                    s.messages
-                        .iter()
-                        .rev()
-                        .find(|m| {
-                            m.desk.as_ref().and_then(|d| d.request_id.as_deref()) == Some(&id)
-                        })
-                        .map(|m| m.id.clone())
-                })
+            super::conversing::cards::conversation_of(
+                service.sessions.as_ref(),
+                DESK_CHANNEL,
+                owner,
+            )
+            .and_then(|s| {
+                s.messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.desk.as_ref().and_then(|d| d.request_id.as_deref()) == Some(&id))
+                    .map(|m| m.id.clone())
+            })
         });
         let mut extras = Extras {
             update: Some(p.update.clone()),

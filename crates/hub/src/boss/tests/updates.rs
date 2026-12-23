@@ -260,61 +260,39 @@ async fn the_turn_given_to_answer_the_person_gets_its_answer_through_under_very_
     .await;
 }
 
-/// With working notes off, a card held for the person's roundup never
-/// answered them, and neither do the words the boss closes its turn on:
-/// the turn is given back as unanswered, and its tell reaches them.
+/// A card the boss makes answering the person's words goes now, as its
+/// answer does, whatever their settings hold of what needs them: the boss
+/// is told it is in their chat, and nothing waits for the roundup.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_turn_whose_card_was_held_is_given_back_and_its_tell_answers_the_person() {
+async fn a_card_answering_the_person_goes_now_whatever_their_settings_hold() {
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let quiet = Cadence {
             needs_you: Route::Roundup,
-            working_notes: WorkingNotes::Off,
             ..all_day(Cadence::default())
         };
         let hub = Hub::start(dir.path(), pool, &kept, &written(&quiet)).await;
         let c = hub.conversation().await;
         let asked = "Close the export ticket and start the billing one.";
-        hub.calls(
-            asked,
-            "crew.ask_person",
-            json!({ "text": "Start the billing ticket past the plan limit?" }),
-        )
-        .await;
-        let answer = "The export ticket is closed; the billing one waits on your go-ahead.";
-        crate::desk_crew::tests::says_once(&hub.llm, "Kept for the person", answer).await;
-        hub.calls(
-            "[Unanswered]",
-            "crew.tell_person",
-            json!({ "text": answer }),
-        )
-        .await;
+        let question = "Start the billing ticket past the plan limit?";
+        hub.calls(asked, "crew.ask_person", json!({ "text": question }))
+            .await;
         hub.tell(&c, NoticeKind::Person, asked).await;
-        eventually("the answer is told", async || {
-            marks(&hub, answer)
-                .into_iter()
-                .any(|m| m.told)
+        eventually("its card in the DM", async || {
+            (!rows(&hub, question).is_empty()).then_some(())
+        })
+        .await;
+        eventually("the boss told its card is in its chat", async || {
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains("It is a card in your chat with the person now"))
                 .then_some(())
         })
         .await;
-        assert_eq!(
-            marks(&hub, answer)
-                .iter()
-                .map(|m| (m.told, m.note))
-                .collect::<Vec<_>>(),
-            [(false, true), (true, false)],
-            "its closing words a note, its tell told"
-        );
-        assert_eq!(
-            kept.store
-                .held(c.id)
-                .await
-                .unwrap()
-                .iter()
-                .map(|h| h.kind)
-                .collect::<Vec<_>>(),
-            [HeldKind::NeedsYou],
-            "the card still waits for the roundup"
+        assert!(
+            kept.store.held(c.id).await.unwrap().is_empty(),
+            "nothing of it waits for the roundup"
         );
     })
     .await;
@@ -786,7 +764,7 @@ async fn a_card_held_for_the_roundup_waits_unposted_and_comes_once_up_to_the_per
             hub.sent()
                 .await
                 .iter()
-                .any(|b| b.contains("Kept for the person") && b.contains("roundup"))
+                .any(|b| b.contains("No card is in your chat") && b.contains("roundup"))
                 .then_some(())
         })
         .await;

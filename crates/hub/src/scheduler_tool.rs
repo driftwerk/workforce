@@ -956,27 +956,32 @@ impl SchedulerTool {
         let records = if let Some(job_id) = input.job_id.as_deref().filter(|id| !id.is_empty()) {
             // Single-job history reveals that job's run details, so gate it like
             // a mutation: admin or owner only, opaque refusal otherwise.
-            if let Err(denied) = self.job_if_mutable(job_id).await {
-                return Ok(denied);
-            }
-            match self.scheduler.job_run_history(job_id).await {
+            let job = match self.job_if_mutable(job_id).await {
+                Ok(job) => job,
+                Err(denied) => return Ok(denied),
+            };
+            match self
+                .scheduler
+                .job_run_history(&job.runs_shown(is_admin))
+                .await
+            {
                 Ok(runs) => runs,
                 Err(e) => return Ok(unread_history(&e, start)),
             }
         } else {
             // Cross-job history: an admin reads every run the store holds,
-            // anyone else only those of the jobs they may see, so the runs of
-            // one they can't see neither show nor crowd theirs out.
+            // anyone else only those of the jobs they may see, made under the
+            // owner each has now, so no others show or crowd theirs out.
             let read = if is_admin {
                 self.scheduler.run_history().await
             } else {
-                let visible: Vec<String> = self
+                let visible: Vec<_> = self
                     .scheduler
                     .list_jobs()
                     .await
                     .into_iter()
                     .filter(|job| schedule_visible_to(job, caller.as_deref(), is_admin))
-                    .map(|job| job.id)
+                    .map(|job| job.runs_shown(is_admin))
                     .collect();
                 self.scheduler.latest_runs(&visible, HISTORY_SHOWN).await
             };
@@ -1724,7 +1729,7 @@ mod tests {
             },
         )
         .await;
-        for id in [&aid, &bid] {
+        for (id, owner) in [(&aid, "user-A"), (&bid, "user-B")] {
             sched
                 .push_history(crate::scheduler::JobRunRecord {
                     job_id: id.clone(),
@@ -1736,6 +1741,7 @@ mod tests {
                     output: "done".into(),
                     delivered: true,
                     note: None,
+                    owner: Some(owner.into()),
                 })
                 .await;
         }
