@@ -816,7 +816,7 @@ impl Desk {
             .filter(|id| !self.charge_placing(*id) && self.servable_launch(*id))
             .filter(|id| {
                 self.view(*id)
-                    .is_ok_and(|v| v.state != crate::model::SessionState::Closed)
+                    .is_ok_and(|v| !matches!(v.state, crate::model::SessionState::Closed))
             })
             .collect();
         for id in held {
