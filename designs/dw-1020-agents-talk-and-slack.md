@@ -130,7 +130,12 @@ ALTER TABLE talks.talks ADD COLUMN IF NOT EXISTS remote_turn TEXT;
 ALTER TABLE talks.talks ADD COLUMN IF NOT EXISTS next_at TIMESTAMPTZ;
 ALTER TABLE talks.talks ADD COLUMN IF NOT EXISTS lease_until TIMESTAMPTZ;
 ALTER TABLE talks.talks ADD COLUMN IF NOT EXISTS failures INT NOT NULL DEFAULT 0;
+ALTER TABLE talks.talks ADD COLUMN IF NOT EXISTS waiting_said BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE INDEX IF NOT EXISTS talks_due ON talks.talks (next_at)
+    WHERE state = 'open' AND next_at IS NOT NULL;
 ```
+
+`waiting_said` keeps the line "<peer> is waiting for your OK on <hub>" to once per wait.
 
 Plus the indexes the queries need: talks by person, by pair and by grant (V001), and talks due (`next_at` where state is `open`, V002).
 
@@ -180,7 +185,7 @@ Every change sends `DeskSignal::Talks` ("talks_changed", feature `desk.talks`, p
 
 Registered for every agent on a `[desk]` hub with Postgres. Actions:
 - `peers`: the linked hubs and, for each, the agents the person may reach there (`hub_agents`), with which pairs are already allowed.
-- `start {hub, peer, purpose, shares[], message}`: opens a talk. When a grant covers the pair (or the person frees their own hubs and this is one), the talk opens at once and the first message is sent. Otherwise it is kept `asking`, and its card is posted in the agent's Desk DM with the person: a `DeliveryKind::Question` row whose `DeskMark.talk` is the talk's id. Returns `asking` and tells the agent to tell the person and end its turn.
+- `start {hub, peer, purpose, shares[], message}`: opens a talk. When a grant covers the pair (or the person frees their own hubs and this is one), the talk opens at once and the first message is sent. Otherwise it is kept `asking`, and its card is posted in the agent's Desk DM with the person: a `DeliveryKind::Notice` row whose `DeskMark.talk` is the talk's id (`Delivery::talk`), which Desk renders live from the route. A talk that opens at once posts the same row when the person's `tell_on_start` is on. Returns `asking` and tells the agent to tell the person and end its turn.
 - `say {talk, message}`: the next message. Refused unless the talk is open.
 - `read {talk, after?}`: the talk's messages after `after`, peers' fenced.
 - `end {talk}`: the agent ends the talk.
@@ -193,7 +198,7 @@ One loop per replica, every 2 s and at once when kicked locally. Each pass:
 1. **Claims** due talks: `UPDATE … SET lease_until = now() + 60 s WHERE state = 'open' AND next_at <= now() AND (lease_until IS NULL OR lease_until < now()) … FOR UPDATE SKIP LOCKED LIMIT 8 RETURNING`.
 2. For each claimed talk, re-reads it, and does one step:
    - past `ends_at`: stops it ("time").
-   - a remote turn running: `agent.poll`. If done, the reply is kept as a `peer` message. If the turn is unknown (the remote replica restarted), it reads `agent.history` on `remote_session` and keeps the last reply after the message sent. If it is waiting on an approval on the remote hub, a `hub` line says so once ("Lattice is waiting for your OK on Patchwork"), and the poll waits.
+   - a remote turn running: `agent.poll`. If done, the reply is kept as a `peer` message. If the turn is unknown (the remote replica restarted), it reads `agent.history` on `remote_session` and keeps its last reply when that differs from the last one kept; otherwise a `hub` line says the reply was lost. If it is waiting on an approval on the remote hub, a `hub` line says so once ("Lattice is waiting for your OK on Patchwork"), and the poll waits.
    - no remote turn and a queued message: sends it with `agent.chat {agent_id: peer, message: outbound(..), session: remote_session or "new", wait_seconds: 20}`, then marks it `sent` and keeps `remote_session` and `remote_turn`.
    - nothing to do: `next_at` is cleared.
 3. **Every write checks the state in the same statement** (`… WHERE id = $1 AND state = 'open'`). A Stop or revoke that lands while a call is in flight wins: the late reply is not kept.
@@ -216,10 +221,10 @@ pub trait Peers: Send + Sync {
 
 When a reply is kept:
 - if the talk has a `boss` conversation, a `NewNotice { kind: Talk, source: "talk", about: "talk:<id>", dedupe: "talk:<id>:<seq>", text }` is recorded and the bus kicks it. The text names the peer, the hub and the talk, and fences the reply. The boss answers with `agents.talk say` or `end`.
-- otherwise the reply is delivered to the agent's Desk DM with the person as a `Notice` row carrying `DeskMark.talk`, and the agent reads it with `read` on its next turn.
+- otherwise a `Notice` row carrying `DeskMark.talk` is delivered to the agent's Desk DM with the person. It says who replied and points at `agents.talk read`; it never holds the remote words, because a delivery is saved as the agent's own (assistant) message, and outside text must never be. The agent reads the reply, fenced, with `read` on its next turn.
 - the person's step-in is given the same way, unfenced, as the person's words.
 
-`NoticeKind::Talk` ("talk", weight Important) is added. `boss/migrations_boss/V017__talk_notices.sql` widens `inbox_kind_check` to accept `talk`, `NOT VALID`, exactly as V007, V008, V013 and V014 did. It only accepts more, rewrites nothing, and an older replica never reads a kind it doesn't know (`pending` filters on `NoticeKind::TEXTS`).
+`NoticeKind::Talk` ("talk", weight Routine: the talk's own card shows it live, so the DM row doesn't ring) is added. `boss/migrations_boss/V017__talk_notices.sql` widens `inbox_kind_check` to accept `talk`, `NOT VALID`, exactly as V007, V008, V013 and V014 did. It only accepts more, rewrites nothing, and an older replica never reads a kind it doesn't know (`pending` filters on `NoticeKind::TEXTS`).
 
 ### 1.9 Desk (phase 2)
 

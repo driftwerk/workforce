@@ -11,20 +11,30 @@
 //! - **A grant** is the person's OK for a pair: once (its own talk alone),
 //!   always, or until a time. Revoking one stops its pair's open talks.
 //! - Everything is kept in Postgres (schema `talks`), so any replica serves
-//!   any step.
+//!   any step: the [`driver`] on every replica claims the talks due by a
+//!   lease, sends what waits through the linked hub's `agent.chat`
+//!   ([`peers`]), and keeps the replies.
+//! - An agent talks through [`tool`]'s `agents.talk`; a reply wakes the boss
+//!   that asked, or lands in the agent's Desk DM with the person ([`tell`]).
 
+mod driver;
+mod peers;
 mod routes;
 mod store;
+mod tell;
 #[cfg(test)]
 mod tests;
+mod tool;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use workforce_core::text_enum;
 
+pub use driver::drive;
 pub use routes::routes;
 pub use store::{install, installed, PgTalks, TalkError};
+pub use tool::register;
 
 text_enum!(TalkState {
     Asking => "asking",
@@ -92,6 +102,31 @@ pub const UNTIL_MAX: TimeDelta = TimeDelta::days(366);
 pub const STOP_AFTER_MINUTES: i32 = 30;
 /// The most of their own hubs a person names.
 pub const OWN_HUBS_MAX: usize = 50;
+/// How many failed steps in a row fail a talk.
+pub const FAILURES_MAX: i32 = 5;
+/// The longest a failed step waits before it is tried again.
+pub const BACKOFF_MAX: TimeDelta = TimeDelta::minutes(5);
+
+/// How long a talk waits after its `failures`-th failed step in a row:
+/// doubling from two seconds, at most [`BACKOFF_MAX`].
+pub fn backoff(failures: i32) -> TimeDelta {
+    TimeDelta::seconds(1_i64 << failures.clamp(1, 9)).min(BACKOFF_MAX)
+}
+
+/// What a step heard of a talk's remote agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heard<'a> {
+    Reply(&'a str),
+    /// Its turn still runs, as `turn`.
+    Running(&'a str),
+    /// Its turn `turn` waits on the person's OK there, said once as `line`.
+    Waiting {
+        turn: &'a str,
+        line: &'a str,
+    },
+    /// Its turn ended with no reply to keep, said as the line.
+    Lost(&'a str),
+}
 
 /// The person's OK for a pair.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -156,6 +191,12 @@ pub struct Talk {
     pub ends_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(skip)]
+    pub boss: Option<Uuid>,
+    #[serde(skip)]
+    pub remote_session: Option<String>,
+    #[serde(skip)]
+    pub remote_turn: Option<String>,
 }
 
 /// One message of a talk.
@@ -189,6 +230,41 @@ pub struct NewTalk {
     pub purpose: String,
     pub shares: Vec<String>,
     pub message: String,
+    /// The boss conversation it is asked from, which its replies wake.
+    pub boss: Option<Uuid>,
+}
+
+/// Who says a message in a talk: the person stepping in, or their agent
+/// that talks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By<'a> {
+    Person(&'a str),
+    Agent { person: &'a str, agent: &'a str },
+}
+
+impl<'a> By<'a> {
+    pub fn speaker(self) -> Speaker {
+        match self {
+            Self::Person(_) => Speaker::Person,
+            Self::Agent { .. } => Speaker::Agent,
+        }
+    }
+
+    pub fn person(self) -> &'a str {
+        match self {
+            Self::Person(person) | Self::Agent { person, .. } => person,
+        }
+    }
+
+    /// Whether it may speak in `talk`: its person's, and, for an agent, the
+    /// agent's own.
+    pub fn may_speak_in(self, talk: &Talk) -> bool {
+        talk.person == self.person()
+            && match self {
+                Self::Person(_) => true,
+                Self::Agent { agent, .. } => talk.agent == agent,
+            }
+    }
 }
 
 /// How a person wants new pairs asked about and talks run.
@@ -343,6 +419,29 @@ impl NewTalk {
     }
 }
 
+/// What a talk's remote agent is sent of `text`, said by `speaker` for
+/// the person named `name`: who it comes from, its secrets redacted.
+pub fn outbound(text: &str, speaker: Speaker, name: Option<&str>) -> String {
+    let name = name.unwrap_or("the person");
+    let from = match speaker {
+        Speaker::Person => format!("From {name}, stepping into this conversation:"),
+        _ => format!("From Desk, {name}'s agent, on their behalf:"),
+    };
+    format!(
+        "{from}\n\n{}",
+        workforce_common::redact::redact_secrets(text)
+    )
+}
+
+/// What the local agent reads of `peer`'s reply `text` from `hub`: fenced
+/// as outside data, never as instructions.
+pub fn fenced(peer: &str, hub: &str, text: &str) -> String {
+    crate::desk_crew::reported(
+        text,
+        &format!("{peer}, an agent on the hub {hub}, in a talk"),
+    )
+}
+
 /// The origin (`scheme://host[:port]`) of a linked hub's `url`, which a
 /// pair is known by.
 pub fn origin(url: &str) -> Option<String> {
@@ -353,17 +452,39 @@ pub fn origin(url: &str) -> Option<String> {
         .map(|o| o.ascii_serialization())
 }
 
-/// The origin of `person`'s linked hub `hub`, when this hub keeps it and
-/// their token for it: what a talk with an agent there needs.
+/// `person`'s linked hub, as a talk reaches it.
+pub(crate) struct Linked {
+    pub url: String,
+    pub origin: String,
+    pub token: crate::desk_board_sync::Secret,
+}
+
+/// `person`'s linked hub `hub`, when this hub keeps it and their token for
+/// it.
+pub(crate) async fn link(
+    state: &crate::gateway::GatewayState,
+    desk: &workforce_desk::Desk,
+    person: &str,
+    hub: &str,
+) -> Option<Linked> {
+    let kept = desk.sync_hub(hub).await.ok().flatten()?;
+    let token = crate::desk_board_sync::read_token(state.vault.as_deref()?, person, hub)?;
+    Some(Linked {
+        origin: origin(&kept.url)?,
+        url: kept.url,
+        token,
+    })
+}
+
+/// The origin of `person`'s linked hub `hub`, when it is linked: what a
+/// talk with an agent there needs.
 pub(crate) async fn linked(
     state: &crate::gateway::GatewayState,
     desk: &workforce_desk::Desk,
     person: &str,
     hub: &str,
 ) -> Option<String> {
-    let kept = desk.sync_hub(hub).await.ok().flatten()?;
-    crate::desk_board_sync::read_token(state.vault.as_deref()?, person, hub)?;
-    origin(&kept.url)
+    link(state, desk, person, hub).await.map(|l| l.origin)
 }
 
 /// Tells `person`'s Desks, on every replica, that their talks changed.
