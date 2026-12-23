@@ -345,8 +345,9 @@ async fn a_hub_without_postgres_backs_off_after_a_failed_pass() {
     assert_eq!(runs.load(Ordering::SeqCst), 2);
 }
 
-/// A draining hub stops its pass and frees the slot: the next leader runs
-/// one at once rather than waiting out the lease, and nothing is counted.
+/// A draining hub stops its pass and frees the slot once the repo lease it
+/// leaves would be stale: the next leader runs one then rather than waiting
+/// out the 10-minute claim, and nothing is counted.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_draining_hub_frees_the_slot_for_the_next_leader() {
     with_postgres(|slot_a, slot_b| async move {
@@ -362,7 +363,13 @@ async fn a_draining_hub_frees_the_slot_for_the_next_leader() {
         assert!(matches!(tick, Tick::Stopped));
         assert_eq!(a.slot.state().await.unwrap().last_completed_at, None);
 
+        // Not while the stopped pass's repo lease may still be fresh.
         clock.set(t0() + mins(1));
+        assert!(matches!(
+            b.tick(true, || completes(&runs)).await,
+            Tick::NotDue
+        ));
+        clock.set(t0() + chrono_dur(DRAIN_HANDOFF) + chrono::Duration::seconds(1));
         assert!(matches!(
             b.tick(true, || completes(&runs)).await,
             Tick::Completed(_)

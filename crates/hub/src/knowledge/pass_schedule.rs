@@ -39,6 +39,12 @@ pub const LEASE: Duration = Duration::from_secs(10 * 60);
 /// interval itself).
 pub const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
 
+/// How long after a draining hub stops its pass the slot frees: past the
+/// repo lease it leaves behind going stale, so the next leader's pass indexes
+/// that repo rather than skipping it.
+pub const DRAIN_HANDOFF: Duration =
+    Duration::from_secs(workforce_codebase_knowledge::lease::STALE_THRESHOLD.as_secs() + 30);
+
 /// Pool size for the slot's own pool: running the telemetry migrations holds
 /// one connection for their lock and asks for another.
 const SLOT_POOL_SIZE: usize = 2;
@@ -94,8 +100,9 @@ pub enum Tick {
     Busy,
     /// The slot could not be read or claimed.
     SlotError(String),
-    /// The hub is draining: the pass was stopped and the slot freed, so the
-    /// next leader need not wait out the lease. Not counted as completed.
+    /// The hub is draining: the pass was stopped and the slot freed after
+    /// [`DRAIN_HANDOFF`], so the next leader need not wait out the lease. Not
+    /// counted as completed.
     Stopped,
 }
 
@@ -206,7 +213,10 @@ impl PassSchedule {
             tokio::select! {
                 out = &mut pass => break out,
                 _ = &mut stop => {
-                    self.release(&token, (self.clock)()).await;
+                    // Not at once: the repo this pass was indexing keeps its
+                    // lease fresh for STALE_THRESHOLD, and a pass reaching it
+                    // sooner would skip it and still count as completed.
+                    self.release(&token, (self.clock)() + chrono_dur(DRAIN_HANDOFF)).await;
                     info!("knowledge maintenance pass stopped — hub draining; slot freed");
                     return Tick::Stopped;
                 }
