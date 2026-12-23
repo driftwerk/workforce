@@ -807,6 +807,10 @@ pub struct DeskMark {
     /// The batch of approvals the message asks, read live from its hub.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<DeskBatch>,
+    /// The talk with an agent on another hub the row stands for, read live
+    /// from its hub at `GET /api/desk/agent-talks/{id}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talk: Option<Uuid>,
 }
 
 /// The batch of routed approvals an approval card asks: the requests of one
@@ -1187,6 +1191,9 @@ pub enum DeskSignal {
     /// changed, or a calendar link gave something new: their Desks read
     /// their calendars again.
     Calendars,
+    /// One of the person's talks between agents, or their OKs for them,
+    /// changed: their Desks read their talks again.
+    Talks,
 }
 
 impl DeskSignal {
@@ -1200,6 +1207,7 @@ impl DeskSignal {
             Self::Channels => "channels_changed",
             Self::Library => "library_changed",
             Self::Calendars => "calendars_changed",
+            Self::Talks => "talks_changed",
         }
     }
 
@@ -1213,6 +1221,7 @@ impl DeskSignal {
             Self::Channels => "desk.channels",
             Self::Library => "desk.library",
             Self::Calendars => "desk.calendars",
+            Self::Talks => "desk.talks",
         }
     }
 
@@ -1221,7 +1230,12 @@ impl DeskSignal {
     pub fn personal(self) -> bool {
         matches!(
             self,
-            Self::Read | Self::Notices | Self::Channels | Self::Library | Self::Calendars
+            Self::Read
+                | Self::Notices
+                | Self::Channels
+                | Self::Library
+                | Self::Calendars
+                | Self::Talks
         )
     }
 
@@ -1235,6 +1249,7 @@ impl DeskSignal {
             Self::Channels,
             Self::Library,
             Self::Calendars,
+            Self::Talks,
         ]
         .into_iter()
         .find(|s| s.frame() == frame)
@@ -1692,6 +1707,11 @@ mod tests {
             Some(DeskSignal::Channels)
         );
         assert!(DeskSignal::Channels.personal());
+        assert_eq!(
+            DeskSignal::of_frame("talks_changed"),
+            Some(DeskSignal::Talks)
+        );
+        assert!(DeskSignal::Talks.personal());
         assert!(!DeskSignal::Floor.personal() && !DeskSignal::Usage.personal());
     }
 
