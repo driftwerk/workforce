@@ -229,25 +229,27 @@ export function validateWidget(value: unknown): Validated<WidgetSpec> {
   }
 }
 
+const named = (...keys: (string | undefined)[]): string[] => keys.filter((k): k is string => k !== undefined);
+
 /** The keys of the columns a view reads from its feed's frame. */
 export function viewColumns(view: WidgetView): string[] {
   switch (view.kind) {
     case "stat":
-      return [view.value, view.delta, view.tone].filter((k): k is string => k !== undefined);
+      return named(view.value, view.delta, view.tone);
     case "chart":
       return [view.x, ...view.y];
     case "table":
       return view.columns.map((c) => c.key);
     case "bars":
-      return [view.label, view.value, view.max].filter((k): k is string => k !== undefined);
+      return named(view.label, view.value, view.max);
     case "chips":
-      return [view.label, view.tone].filter((k): k is string => k !== undefined);
+      return named(view.label, view.tone);
     case "text":
       return [view.text];
     case "stages":
-      return [view.name, view.state, view.order].filter((k): k is string => k !== undefined);
+      return named(view.name, view.state, view.order);
     case "flow":
-      return [view.from, view.to, view.label, view.tone].filter((k): k is string => k !== undefined);
+      return named(view.from, view.to, view.label, view.tone);
     case "custom":
       return [];
   }
