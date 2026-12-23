@@ -9,7 +9,7 @@ use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
 
-use super::buckets::{Bucket, BucketId, Decide, Decision, Moment, SharedBuckets, Verdict};
+use super::buckets::{Bucket, BucketId, Decide, Decision, Moment, SharedBuckets};
 
 // Own directory, never a subdir of another embed root — refinery's
 // embed_migrations is recursive.
@@ -112,7 +112,7 @@ impl SharedBuckets for PostgresBuckets {
         Ok((held, Moment(row.try_get("now")?)))
     }
 
-    async fn update(&self, id: &BucketId, decide: &Decide<'_>) -> Result<Verdict> {
+    async fn update(&self, id: &BucketId, decide: &Decide<'_>) -> Result<Decision> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         // Writing the row, new or not, is what takes its lock.
@@ -125,8 +125,8 @@ impl SharedBuckets for PostgresBuckets {
                 &[&id.kind, &id.key.as_slice()],
             )
             .await?;
-        let Decision { keep, verdict } = decide(bucket(&row)?, Moment(row.try_get("now")?));
-        match keep {
+        let decision = decide(bucket(&row)?, Moment(row.try_get("now")?));
+        match &decision.keep {
             Some((bucket, Moment(expires_at))) => {
                 let times: Vec<i64> = bucket.times.iter().map(|Moment(at)| *at).collect();
                 tx.execute(
@@ -139,7 +139,7 @@ impl SharedBuckets for PostgresBuckets {
                         &times,
                         &i64::from(bucket.strikes),
                         &bucket.locked_until.map(|Moment(at)| at),
-                        &expires_at,
+                        expires_at,
                     ],
                 )
                 .await?;
@@ -147,7 +147,7 @@ impl SharedBuckets for PostgresBuckets {
             }
             None => tx.rollback().await?,
         }
-        Ok(verdict)
+        Ok(decision)
     }
 
     async fn forget(&self, id: &BucketId) -> Result<()> {

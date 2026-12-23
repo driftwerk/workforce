@@ -15,6 +15,7 @@ use workforce_common::settings::SecretStore;
 use workforce_orchestrator::workflow::definition::{TriggerDefinition, WorkflowDefinition};
 use workforce_orchestrator::workflow::instance::{TriggerInfo, TriggerSource};
 
+use crate::refusals::Refusal;
 use crate::serve::AgentService;
 use crate::trigger_auth::{
     hmac_sha256_base64_matches, hmac_sha256_header_matches, hmac_sha256_hex_matches,
@@ -152,6 +153,7 @@ async fn accept_webhook(
     let stores = trigger_secret_stores(&state.service);
     let held = held_secrets(source, &stores, &definitions);
     let Some(verified) = authenticate_delivery(scheme, &held, &delivery) else {
+        scheme.refusal().count();
         warn!(
             target: "sentinel.audit",
             source,
@@ -292,6 +294,14 @@ impl SignatureScheme {
             "linear" => Some(Self::Linear),
             "hubspot" => Some(Self::HubSpot),
             _ => None,
+        }
+    }
+
+    fn refusal(self) -> Refusal {
+        match self {
+            Self::GitHub => Refusal::GitHubWebhook,
+            Self::Linear => Refusal::LinearWebhook,
+            Self::HubSpot => Refusal::HubSpotWebhook,
         }
     }
 
@@ -1616,6 +1626,7 @@ mod tests {
     async fn a_forged_push_is_refused_with_its_client_logged_and_no_secret() {
         let state = github_hub("hub-webhook-secret").await;
         let (lines, _logging, _others) = crate::log_testing::Lines::capture();
+        let counted = Refusal::GitHubWebhook.counted();
 
         assert_eq!(
             post_github_push(Arc::clone(&state), Some(github_signature("guess", b"{}"))).await,
@@ -1628,6 +1639,7 @@ mod tests {
 
         let refused = lines.at("WARN", "Webhook signature verification failed");
         assert_eq!(refused.len(), 2, "{}", lines.text());
+        assert!(Refusal::GitHubWebhook.counted() >= counted + 2);
         assert!(refused
             .iter()
             .all(|line| line.contains("github") && line.contains("203.0.113.9:40000")));

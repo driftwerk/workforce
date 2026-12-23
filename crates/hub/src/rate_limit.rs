@@ -19,6 +19,8 @@ pub mod postgres;
 pub use buckets::LimitStore;
 use buckets::{Bucket, BucketId, Decision, Moment, Verdict};
 
+use crate::refusals::Refusal;
+
 /// Rate limiter configuration.
 #[derive(Debug, Clone)]
 pub struct RateLimitConfig {
@@ -91,14 +93,30 @@ struct RateLimiter {
     config: RateLimitConfig,
     store: Arc<LimitStore>,
     kind: &'static str,
+    /// What a lockout beginning is counted as.
+    lockout: Option<Refusal>,
 }
 
 impl RateLimiter {
-    fn new(store: &Arc<LimitStore>, kind: &'static str, config: RateLimitConfig) -> Self {
+    fn new(
+        store: &Arc<LimitStore>,
+        kind: &'static str,
+        config: RateLimitConfig,
+        lockout: Option<Refusal>,
+    ) -> Self {
         Self {
             config,
             store: Arc::clone(store),
             kind,
+            lockout,
+        }
+    }
+
+    /// Counts the lockout `decision` begins, if it does: on whichever instance
+    /// gets there first, and once.
+    fn count(&self, decision: &Decision) {
+        if let Some(lockout) = self.lockout.filter(|_| decision.begins_lockout()) {
+            lockout.count();
         }
     }
 
@@ -119,10 +137,11 @@ impl RateLimiter {
         };
         let decision = self.config.check(bucket, now);
         if decision.keep.is_some() {
-            let _ = self
+            let locked = self
                 .store
                 .update(&id, &|bucket, now| self.config.check(bucket, now))
                 .await;
+            self.count(&locked);
         }
         self.answer(&id, decision.verdict)
     }
@@ -134,11 +153,12 @@ impl RateLimiter {
         match self.id(key) {
             Some(id) => {
                 self.held(&id)?;
-                let verdict = self
+                let decision = self
                     .store
                     .update(&id, &|bucket, now| self.config.spend(bucket, now))
                     .await;
-                self.answer(&id, verdict)
+                self.count(&decision);
+                self.answer(&id, decision.verdict)
             }
             None => Ok(()),
         }
@@ -147,8 +167,7 @@ impl RateLimiter {
     /// Record a failed attempt for `key`.
     async fn record_failure(&self, key: &LimitKey) {
         if let Some(id) = self.id(key) {
-            let _ = self
-                .store
+            self.store
                 .update(&id, &|bucket, now| self.config.fail(bucket, now))
                 .await;
         }
@@ -380,6 +399,9 @@ impl BackoffConfig {
 /// and strikes are forgiven as time passes. A refused attempt is no strike,
 /// so whoever keeps failing at every expiry holds the lockout near
 /// `forgive_every`, not at its ceiling.
+///
+/// The first lockouts last seconds and say nothing, so a failure counts as an
+/// account locked out from its [`Self::REPEATED`]th strike on.
 struct Backoff {
     config: BackoffConfig,
     store: Arc<LimitStore>,
@@ -387,6 +409,8 @@ struct Backoff {
 }
 
 impl Backoff {
+    const REPEATED: u32 = 8;
+
     /// `Err(retry_after_secs)` while `key` is locked out.
     async fn check(&self, key: &str) -> Verdict {
         let (bucket, now) = self.store.read(&self.store.id(self.kind, key)).await;
@@ -397,12 +421,18 @@ impl Backoff {
     }
 
     async fn record_failure(&self, key: &str) {
-        let _ = self
+        let struck = self
             .store
             .update(&self.store.id(self.kind, key), &|bucket, now| {
                 self.config.strike(bucket, now)
             })
             .await;
+        if struck
+            .keep
+            .is_some_and(|(bucket, _)| bucket.strikes >= Self::REPEATED)
+        {
+            Refusal::AccountLockout.count();
+        }
     }
 
     /// Clear every strike against `key`.
@@ -470,13 +500,23 @@ pub struct LoginLimits {
 impl LoginLimits {
     pub fn new(store: &Arc<LimitStore>, config: LoginLimitsConfig) -> Self {
         Self {
-            credentials: RateLimiter::new(store, "sign_in_credential", config.credentials),
+            credentials: RateLimiter::new(
+                store,
+                "sign_in_credential",
+                config.credentials,
+                Some(Refusal::CredentialLockout),
+            ),
             accounts: Backoff {
                 config: config.accounts,
                 store: Arc::clone(store),
                 kind: "sign_in_account",
             },
-            addresses: RateLimiter::new(store, "sign_in_address", config.addresses),
+            addresses: RateLimiter::new(
+                store,
+                "sign_in_address",
+                config.addresses,
+                Some(Refusal::AddressLockout),
+            ),
             store: Arc::clone(store),
             remember_for: config.remember_for,
         }
@@ -510,8 +550,7 @@ impl LoginLimits {
     /// `client` signed in to `account`.
     pub async fn succeeded(&self, client: IpAddr, account: &AccountDigest) {
         self.accounts.forget(&account.to_string()).await;
-        let _ = self
-            .store
+        self.store
             .update(
                 &self.known(&LimitKey::credential(client, account)),
                 &|_, now| Decision {
@@ -590,9 +629,19 @@ pub struct PairingLimits {
 impl PairingLimits {
     pub fn new(store: &Arc<LimitStore>, config: PairingLimitsConfig) -> Self {
         Self {
-            requests: RateLimiter::new(store, "pairing_request", config.requests),
-            polls: RateLimiter::new(store, "pairing_poll", config.polls),
-            approvals: RateLimiter::new(store, "pairing_approval", config.approvals),
+            requests: RateLimiter::new(
+                store,
+                "pairing_request",
+                config.requests,
+                Some(Refusal::PairingRequestLockout),
+            ),
+            polls: RateLimiter::new(
+                store,
+                "pairing_poll",
+                config.polls,
+                Some(Refusal::PairingPollLockout),
+            ),
+            approvals: RateLimiter::new(store, "pairing_approval", config.approvals, None),
         }
     }
 
@@ -699,12 +748,13 @@ mod tests {
         assert!(full.locked_until.is_none());
 
         let refused = config.spend(full, at(10));
+        assert!(refused.begins_lockout());
         assert_eq!(refused.verdict, Err(300));
         let (locked, expires) = refused.keep.unwrap();
         assert_eq!((locked.locked_until, expires), (Some(at(310)), at(310)));
 
         let again = config.spend(locked.clone(), at(200));
-        assert!(again.keep.is_none());
+        assert!(again.keep.is_none() && !again.begins_lockout());
         assert_eq!(again.verdict, Err(110));
         assert!(config.fail(locked.clone(), at(200)).keep.is_none());
 
@@ -767,7 +817,7 @@ mod tests {
     #[test]
     fn whoever_fails_at_every_expiry_holds_an_account_near_its_forgiveness_not_its_ceiling() {
         let config = backoff_config();
-        let lockouts: Vec<Duration> =
+        let (strikes, lockouts): (Vec<u32>, Vec<Duration>) =
             std::iter::successors(Some((Bucket::default(), at(0))), |(bucket, now)| {
                 let (struck, _) = config.strike(bucket.clone(), *now).keep.unwrap();
                 let expiry = struck.locked_until.unwrap();
@@ -775,11 +825,15 @@ mod tests {
             })
             .skip(1)
             .take(200)
-            .map(|(bucket, expiry)| expiry.since(bucket.times[0]))
-            .collect();
+            .map(|(bucket, expiry)| (bucket.strikes, expiry.since(bucket.times[0])))
+            .unzip();
         let sustained = lockouts[100..].iter().max().unwrap();
         assert!(*sustained <= config.forgive_every * 2, "{sustained:?}");
         assert!(*sustained < config.max, "{sustained:?}");
+        assert!(
+            strikes[100..].iter().all(|n| *n >= Backoff::REPEATED),
+            "one who never stops keeps being counted: {strikes:?}"
+        );
     }
 
     #[test]
@@ -1029,6 +1083,26 @@ mod tests {
         assert_eq!(store.local_len(), 1);
     }
 
+    #[tokio::test]
+    async fn a_lockout_and_a_persistent_failure_are_counted() {
+        let store = Arc::new(LimitStore::in_memory());
+        let pairing = PairingLimits::new(&store, pairing_config());
+        let counted = Refusal::PairingRequestLockout.counted();
+        for _ in 0..4 {
+            let _ = pairing.ask(ip("203.0.113.9")).await;
+        }
+        assert!(Refusal::PairingRequestLockout.counted() > counted);
+
+        let logins = LoginLimits::new(&store, login_config());
+        let counted = Refusal::AccountLockout.counted();
+        for _ in 0..Backoff::REPEATED {
+            logins
+                .failed(ip("203.0.113.9"), &account("member@example.com"))
+                .await;
+        }
+        assert!(Refusal::AccountLockout.counted() > counted);
+    }
+
     #[test]
     fn the_poll_budget_covers_several_clients_behind_one_address() {
         let ten_clients_polling_every_two_seconds = 10 * 30;
@@ -1057,7 +1131,7 @@ mod tests {
         async fn read(&self, _: &BucketId) -> eyre::Result<(Option<Bucket>, Moment)> {
             self.answer().await
         }
-        async fn update(&self, _: &BucketId, _: &buckets::Decide<'_>) -> eyre::Result<Verdict> {
+        async fn update(&self, _: &BucketId, _: &buckets::Decide<'_>) -> eyre::Result<Decision> {
             self.answer().await
         }
         async fn forget(&self, _: &BucketId) -> eyre::Result<()> {
@@ -1089,7 +1163,7 @@ mod tests {
             };
             Ok((Some(full), at(100)))
         }
-        async fn update(&self, _: &BucketId, _: &buckets::Decide<'_>) -> eyre::Result<Verdict> {
+        async fn update(&self, _: &BucketId, _: &buckets::Decide<'_>) -> eyre::Result<Decision> {
             Err(eyre::eyre!("canceling statement due to lock timeout"))
         }
         async fn forget(&self, _: &BucketId) -> eyre::Result<()> {
@@ -1119,7 +1193,7 @@ mod tests {
             tokio::time::sleep(buckets::SHARED_TIMEOUT / 2).await;
             Ok((None, at(100)))
         }
-        async fn update(&self, _: &BucketId, _: &buckets::Decide<'_>) -> eyre::Result<Verdict> {
+        async fn update(&self, _: &BucketId, _: &buckets::Decide<'_>) -> eyre::Result<Decision> {
             Err(eyre::eyre!("connection refused"))
         }
         async fn forget(&self, _: &BucketId) -> eyre::Result<()> {
