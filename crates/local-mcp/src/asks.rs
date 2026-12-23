@@ -10,7 +10,7 @@ use std::fmt;
 use eyre::Result;
 use tracing::warn;
 use workforce_common::settings::SecretStore;
-use workforce_policy::rules::{connector_writes, CONNECTOR_WRITE_PATTERN};
+use workforce_policy::rules::{connector_writes, on_connector, CONNECTOR_WRITE_PATTERN};
 
 use crate::paths;
 use crate::secret_store::LocalSecretStore;
@@ -19,7 +19,7 @@ use crate::secret_store::LocalSecretStore;
 pub const OFF: &str = "workforce-local-mcp config asks --off";
 
 /// The connectors whose held calls are asked about: none by default.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Asks(Vec<String>);
 
 impl Asks {
@@ -62,9 +62,8 @@ impl Asks {
 
     /// Whether a held call of `tool` is asked about.
     pub fn covers(&self, tool: &str) -> bool {
-        self.connectors().any(|connector| {
-            connector.is_none_or(|name| workforce_core::connector::prefix(tool) == name)
-        })
+        self.connectors()
+            .any(|connector| on_connector(connector, tool))
     }
 
     fn connectors(&self) -> impl Iterator<Item = Option<&str>> {
