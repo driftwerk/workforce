@@ -478,6 +478,45 @@ async fn a_google_change_waits_for_the_card_and_is_made_by_the_go_ahead() {
 }
 
 #[tokio::test]
+async fn moving_every_occurrence_of_a_mac_event_is_refused_before_anyone_is_asked() {
+    let (parts, tools) = parts(FakeTools::default());
+    let home = added(
+        parts.store.as_ref(),
+        new_calendar(
+            ANN,
+            Source::Mac {
+                source: "iCloud".into(),
+                calendar: "cal-home".into(),
+            },
+            "Home",
+        ),
+    )
+    .await;
+    let move_all = Act::Update {
+        calendar: home.id,
+        event: "d2".into(),
+        series: None,
+        edit: Edit {
+            fields: Fields {
+                when: Some(timed(utc(2026, 12, 22, 10, 0), 30)),
+                ..Fields::default()
+            },
+            scope: Scope::All,
+            occurrence: Some(utc(2026, 12, 22, 9, 0)),
+            ..Edit::default()
+        },
+    };
+
+    let refused = acts::act(&parts, ANN, "atlas", move_all).await;
+
+    assert!(
+        matches!(&refused, Err(Refusal::Invalid(said)) if said.contains("Calendar on the Mac")),
+        "{refused:?}"
+    );
+    assert!(tools.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_google_change_said_no_to_lapsed_or_refused_is_never_made() {
     let mut fake = FakeTools::with([("google.calendar.update", Err("Google is down".into()))]);
     fake.events = HashMap::from([(

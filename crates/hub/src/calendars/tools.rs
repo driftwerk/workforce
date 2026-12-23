@@ -627,30 +627,22 @@ impl CalendarTool {
         given: &Value,
     ) -> Result<Calendar, String> {
         let (calendar, ask, scope) = self.writing(person, parts, given).await?;
-        if let Source::Google {
-            account,
-            calendar: remote,
-        } = &calendar.source
-        {
-            google_call(self.op, account, remote, &ask, scope)?;
+        match &calendar.source {
+            Source::Google {
+                account,
+                calendar: remote,
+            } => google_call(self.op, account, remote, &ask, scope)?,
+            Source::Mac {
+                calendar: on_mac, ..
+            } => super::mac::checked(on_mac, self.mac_change(ask)?)?,
+            _ => {}
         }
         Ok(calendar)
     }
 
-    /// A write to a Mac or iCloud calendar, which the person let go ahead.
-    async fn write_elsewhere(
-        &self,
-        person: &str,
-        parts: &Parts,
-        calendar: &Calendar,
-        ask: EventInput,
-    ) -> Result<Value, String> {
-        if !ask.invite.is_empty() {
-            return Err(
-                "Invitations go out from Google calendars; put the event on one to invite people."
-                    .into(),
-            );
-        }
+    /// The change to a Mac event `ask` is.
+    fn mac_change(&self, ask: EventInput) -> Result<super::mac::Change, String> {
+        invitable(&ask)?;
         let event = || {
             ask.event
                 .clone()
@@ -662,39 +654,64 @@ impl CalendarTool {
             occurrence,
             ..
         } = ask.edit.clone();
+        Ok(match self.op {
+            Op::Create => super::mac::Change::Create(fields),
+            Op::Update => super::mac::Change::Update {
+                event: event()?,
+                fields,
+                scope,
+                occurrence,
+            },
+            _ => super::mac::Change::Delete {
+                event: event()?,
+                scope,
+                occurrence,
+            },
+        })
+    }
+
+    /// The change to an iCloud event `ask` is.
+    fn icloud_change(&self, ask: EventInput) -> Result<super::icloud::Change, String> {
+        invitable(&ask)?;
+        let event = || {
+            ask.event
+                .clone()
+                .ok_or_else(|| "Say which event (`event`).".to_string())
+        };
+        let Edit {
+            fields,
+            scope,
+            occurrence,
+            ..
+        } = ask.edit.clone();
+        Ok(match self.op {
+            Op::Create => super::icloud::Change::Create(fields),
+            Op::Update => super::icloud::Change::Update {
+                event: event()?,
+                fields,
+                scope,
+                occurrence,
+            },
+            _ => super::icloud::Change::Delete {
+                event: event()?,
+                scope,
+                occurrence,
+            },
+        })
+    }
+
+    /// A write to a Mac or iCloud calendar, which the person let go ahead.
+    async fn write_elsewhere(
+        &self,
+        person: &str,
+        parts: &Parts,
+        calendar: &Calendar,
+        ask: EventInput,
+    ) -> Result<Value, String> {
         let said = match &calendar.source {
-            Source::Mac { .. } => {
-                let change = match self.op {
-                    Op::Create => super::mac::Change::Create(fields),
-                    Op::Update => super::mac::Change::Update {
-                        event: event()?,
-                        fields,
-                        scope,
-                        occurrence,
-                    },
-                    _ => super::mac::Change::Delete {
-                        event: event()?,
-                        scope,
-                        occurrence,
-                    },
-                };
-                super::mac::write(parts, calendar, change).await?
-            }
+            Source::Mac { .. } => super::mac::write(parts, calendar, self.mac_change(ask)?).await?,
             _ => {
-                let change = match self.op {
-                    Op::Create => super::icloud::Change::Create(fields),
-                    Op::Update => super::icloud::Change::Update {
-                        event: event()?,
-                        fields,
-                        scope,
-                        occurrence,
-                    },
-                    _ => super::icloud::Change::Delete {
-                        event: event()?,
-                        scope,
-                        occurrence,
-                    },
-                };
+                let change = self.icloud_change(ask)?;
                 super::icloud::write(&parts.icloud, parts.store.as_ref(), calendar, change).await?
             }
         };
@@ -794,6 +811,17 @@ impl CalendarTool {
             .await?;
         super::changed(person).await;
         Ok(json!({ "google": done, "said": "Done in Google Calendar." }))
+    }
+}
+
+/// Whether `ask` can be made off Google: only Google sends invitations.
+fn invitable(ask: &EventInput) -> Result<(), String> {
+    match ask.invite.is_empty() {
+        true => Ok(()),
+        false => Err(
+            "Invitations go out from Google calendars; put the event on one to invite people."
+                .into(),
+        ),
     }
 }
 

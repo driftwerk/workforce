@@ -626,6 +626,11 @@ fn ask_for(on_mac: &str, change: Change, moved: Option<DateTime<Utc>>) -> Result
     })
 }
 
+/// Whether `change` to the Mac calendar `on_mac` can be asked of Desk.app.
+pub(super) fn checked(on_mac: &str, change: Change) -> Result<(), String> {
+    ask_for(on_mac, change, None).map(drop)
+}
+
 /// Makes `change` to the Mac calendar `calendar` through Desk.app, then
 /// keeps what it shows now; what was done.
 pub async fn write(parts: &Parts, calendar: &Calendar, change: Change) -> Result<String, String> {
