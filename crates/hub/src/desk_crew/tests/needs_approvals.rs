@@ -163,8 +163,16 @@ async fn a_card_of_asks_is_one_item_decided_only_by_its_decisions() {
         );
         let at = n.approval.clone().expect("its card");
         assert_eq!(
-            (at.batch.as_str(), at.card.to_string(), at.since),
-            ("books1", card.message_id.clone(), card.since)
+            (
+                at.batch.as_str(),
+                at.card.to_string(),
+                at.since.timestamp_micros()
+            ),
+            (
+                "books1",
+                card.message_id.clone(),
+                card.since.timestamp_micros()
+            )
         );
 
         for act in [NeedsAct::Dismiss, NeedsAct::Delegate] {
@@ -264,7 +272,7 @@ async fn a_card_elsewhere_gets_its_own_card_in_the_boss_dm_and_settles_however_i
         let lapsed = d.store().open_item(open.id).await.unwrap().unwrap();
         assert_eq!(
             (lapsed.state, lapsed.closed_why.as_deref()),
-            (OpenState::Closed, Some("It was settled without you."))
+            (OpenState::Closed, Some("It lapsed."))
         );
     })
     .await;

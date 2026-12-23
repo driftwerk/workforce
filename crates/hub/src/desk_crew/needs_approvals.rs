@@ -51,11 +51,11 @@ fn waiting_cards(store: &dyn PendingApprovalStore, person: &str) -> eyre::Result
         .into_iter()
         .filter_map(|row| {
             let card = row.card.clone()?;
-            let at = CardRef {
-                batch: row.batch.clone()?,
-                card: Uuid::parse_str(&card.message_id).ok()?,
-                since: card.since,
-            };
+            let at = CardRef::new(
+                row.batch.clone()?,
+                Uuid::parse_str(&card.message_id).ok()?,
+                card.since,
+            )?;
             Some((at, card, row))
         })
         .fold(Vec::<Waiting>::new(), |mut cards, (at, card, row)| {
@@ -87,9 +87,10 @@ fn card_closing(
             .filter(|r| r.status == status && r.resolved_by.as_deref() == Some(person))
             .count()
     };
-    let others = rows
-        .iter()
-        .any(|r| r.resolved_by.as_deref().is_some_and(|by| by != person));
+    let others = rows.iter().any(|r| {
+        matches!(r.status.as_str(), "approved" | "denied")
+            && r.resolved_by.as_deref().is_some_and(|by| by != person)
+    });
     card_settled(mine("approved"), mine("denied"), others)
 }
 

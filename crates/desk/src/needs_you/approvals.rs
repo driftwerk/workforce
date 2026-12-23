@@ -23,6 +23,10 @@ pub const APPROVE_PLAN: &str = "Approve and run";
 pub const APPROVE_CHANGE: &str = "Approve the change";
 pub const KEEP_PLAN: &str = "Keep the plan as it is";
 
+/// Why its boss never decides one, even at Act fully: so its answers are
+/// always offered.
+const ONLY_THE_PERSON: &str = "Only you decide what waits on your go-ahead.";
+
 /// What a person is told when they try to settle one another way.
 pub const DECIDED_ONLY: &str =
     "This is settled only by deciding it: approve or deny it here or on its card.";
@@ -79,6 +83,16 @@ pub enum Decided {
 }
 
 impl CardRef {
+    /// The card of `batch` whose message is `card`, standing since `since`
+    /// to the microsecond its key keeps.
+    pub fn new(batch: String, card: Uuid, since: DateTime<Utc>) -> Option<Self> {
+        Some(Self {
+            batch,
+            card,
+            since: DateTime::from_timestamp_micros(since.timestamp_micros())?,
+        })
+    }
+
     /// Its item's key: one word after its family, so the masking of what
     /// an item keeps never touches it.
     pub fn key(&self) -> String {
@@ -181,6 +195,7 @@ fn item(boss: &str, key: String, asked: &Asked<'_>, offers: &'static [Offer]) ->
     };
     NewItem {
         holding_up: Some(asked.waits.clone()),
+        cant_decide: Some(ONLY_THE_PERSON.into()),
         ..found.item(boss)
     }
 }
@@ -394,9 +409,24 @@ mod tests {
     }
 
     #[test]
+    fn a_card_stands_since_the_microsecond_its_key_keeps() {
+        let since = DateTime::from_timestamp(1_766_480_000, 123_456_789).unwrap();
+        let at = CardRef::new("b1".into(), Uuid::new_v4(), since).unwrap();
+        assert_eq!(
+            at.since.timestamp_nanos_opt(),
+            Some(1_766_480_000_123_456_000)
+        );
+        assert_eq!(Decided::of(&at.key()), Some(Decided::Card(at)));
+    }
+
+    #[test]
     fn a_plans_item_offers_turning_down_only_a_change() {
         let first = plan_item(&plan(1, None, PlanState::Proposed), &asked());
         assert_eq!(first.options, [APPROVE_PLAN]);
+        assert!(
+            first.cant_decide.is_some(),
+            "its answers are offered at Act fully too"
+        );
         let change = plan_item(&plan(3, Some(2), PlanState::Running), &asked());
         assert_eq!(change.options, [APPROVE_CHANGE, KEEP_PLAN]);
         assert!(matches!(
