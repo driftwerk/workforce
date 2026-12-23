@@ -747,9 +747,10 @@ impl CrewHub {
                     &format!("Asked, as item {}. {shown}", i.id),
                     slack,
                 );
-                let mut said = match on_card || classic {
-                    true => json!({ "said": asked }),
-                    false => unsent_answer(asked),
+                // Held, or waiting on their typing: nothing new before them now.
+                let mut said = match in_chat {
+                    Some(_) if !on_card && !classic => unsent_answer(asked),
+                    _ => json!({ "said": asked }),
                 };
                 said[CARD_SHOWN] = json!(on_card);
                 Ok(said)
