@@ -60,27 +60,33 @@ impl AskGrantTool {
                 "asked": false,
                 "said": format!("{skill} may already use its tools for them: nothing to ask."),
             })),
-            Ok(Raised::Asked { shown, .. }) => Ok(json!({
-                "asked": true,
-                CARD_SHOWN: shown,
-                "said": match shown {
-                    true => format!(
-                        "It is an Allow card in your chat with them now, and in their Needs you \
-                         list: they answer it Allow or No. When they allow it, {skill} may use \
-                         its tools and its feeds are fetched again. Tell them in a sentence \
-                         what it's for; never ask them to type a command."
-                    ),
-                    false => format!(
-                        "It waits for their Allow on Desk, but no card of it is in your chat \
-                         with them, so never point them to one: tell them in words what \
-                         {skill} is for and that it waits for their OK; never ask them to type \
-                         a command."
-                    ),
-                },
-            })),
+            Ok(Raised::Asked { shown, .. }) => Ok(asked(&skill, shown)),
             Err(refusal) => Err(refusal.to_string()),
         }
     }
+}
+
+/// What the agent is told of its grant ask for `skill`, its Allow card in
+/// its chat with the person when `shown`.
+fn asked(skill: &str, shown: bool) -> Value {
+    json!({
+        "asked": true,
+        CARD_SHOWN: shown,
+        "said": match shown {
+            true => format!(
+                "It is an Allow card in your chat with them now, and in their Needs you \
+                 list: they answer it Allow or No. When they allow it, {skill} may use \
+                 its tools and its feeds are fetched again. Tell them in a sentence \
+                 what it's for; never ask them to type a command."
+            ),
+            false => format!(
+                "It waits for their Allow on Desk, but no card of it is in your chat \
+                 with them, so never point them to one: tell them in words what \
+                 {skill} is for and that it waits for their OK; never ask them to type \
+                 a command."
+            ),
+        },
+    })
 }
 
 #[async_trait]
@@ -145,6 +151,27 @@ mod tests {
         assert_ne!(ASK_GRANT_TOOL, grant::TOOL);
         assert_eq!(grant::Ask::of_row(&held), None);
         assert!(crate::approvals::resumes(&held));
+    }
+
+    /// The agent points the person to the Allow card only when it is in
+    /// its chat with them, naming its buttons, as every card's tool says.
+    #[test]
+    fn a_grant_ask_says_its_card_is_shown_only_when_it_is_in_the_chat() {
+        let shown = asked("pr-board", true);
+        assert_eq!(shown[CARD_SHOWN], true, "{shown}");
+        assert!(
+            shown["said"].as_str().unwrap().contains("Allow or No"),
+            "{shown}"
+        );
+        let unshown = asked("pr-board", false);
+        assert_eq!(unshown[CARD_SHOWN], false, "{unshown}");
+        assert!(
+            unshown["said"]
+                .as_str()
+                .unwrap()
+                .contains("never point them to one"),
+            "{unshown}"
+        );
     }
 
     #[tokio::test]
