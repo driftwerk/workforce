@@ -214,6 +214,7 @@ fn found(account: &str, mail: &Mail) -> Found {
         ),
         source: format!("Email from {}", mail.who()),
         offers: OFFERS,
+        session: None,
     }
 }
 

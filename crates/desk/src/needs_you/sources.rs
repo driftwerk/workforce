@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use workforce_common::oversight::Route;
 
 use crate::model::text_enum;
-use crate::open_item::{OpenItem, STALLED_KEY, WAITING_KEY};
+use crate::open_item::{OpenItem, FOLLOW_KEY, LEFT_KEY, STALLED_KEY, WAITING_KEY};
 
 text_enum!(NeedsFrom {
     Sessions => "sessions",
@@ -32,7 +32,7 @@ pub const EVERY_SOURCE: [NeedsFrom; 7] = [
 
 /// What the keys of a session's items start with: its question on the
 /// line, its wait, its request and its stall.
-const SESSION_KEYS: [&str; 4] = ["line:", WAITING_KEY, "approval:", STALLED_KEY];
+const SESSION_KEYS: [&str; 5] = ["line:", WAITING_KEY, "approval:", STALLED_KEY, LEFT_KEY];
 
 /// The most names a scope's list keeps, and the longest a name may be.
 const MOST_NAMES: usize = 50;
@@ -78,8 +78,6 @@ pub struct SourceSetting {
     /// roundup; ask: only in the list.
     pub loudness: Route,
     pub scope: Scope,
-    /// It makes items now.
-    pub live: bool,
 }
 
 /// A change to a source, each part given replacing its own: its keys are
@@ -161,17 +159,9 @@ impl NeedsFrom {
             Self::Email => Some("email:"),
             Self::Slack => Some("slack:"),
             Self::Calendar => Some("calendar:"),
-            Self::Promises => Some("follow:"),
+            Self::Promises => Some(FOLLOW_KEY),
             Self::Tickets => Some("ticket:"),
         }
-    }
-
-    /// Whether it makes items now.
-    pub const fn live(self) -> bool {
-        matches!(
-            self,
-            Self::Sessions | Self::Agents | Self::Email | Self::Slack
-        )
     }
 
     /// Whether its scope has `part`.
@@ -210,7 +200,6 @@ pub fn default_setting(from: NeedsFrom) -> SourceSetting {
             _ => Route::Roundup,
         },
         scope: Scope::default(),
-        live: from.live(),
     }
 }
 
@@ -406,6 +395,7 @@ mod tests {
             ("waiting:s:stall", NeedsFrom::Sessions),
             ("approval:s:a", NeedsFrom::Sessions),
             ("stalled:s", NeedsFrom::Sessions),
+            ("left:s", NeedsFrom::Sessions),
             ("ask:none:which fix", NeedsFrom::Agents),
             ("ask:s:which fix", NeedsFrom::Agents),
             ("todo:test the apps", NeedsFrom::Agents),
@@ -444,21 +434,18 @@ mod tests {
     fn the_defaults_pop_up_for_sessions_and_agents_and_wait_for_the_rest() {
         let d = |f| default_setting(f);
         for f in [NeedsFrom::Sessions, NeedsFrom::Agents] {
-            assert_eq!(
-                (d(f).enabled, d(f).loudness, d(f).live),
-                (true, Route::RightAway, true)
-            );
+            assert_eq!((d(f).enabled, d(f).loudness), (true, Route::RightAway));
         }
-        for (f, live) in [
-            (NeedsFrom::Email, true),
-            (NeedsFrom::Slack, true),
-            (NeedsFrom::Calendar, false),
-            (NeedsFrom::Promises, false),
-            (NeedsFrom::Tickets, false),
+        for f in [
+            NeedsFrom::Email,
+            NeedsFrom::Slack,
+            NeedsFrom::Calendar,
+            NeedsFrom::Promises,
+            NeedsFrom::Tickets,
         ] {
             assert_eq!(
-                (d(f).enabled, d(f).loudness, d(f).live),
-                (true, Route::Roundup, live),
+                (d(f).enabled, d(f).loudness),
+                (true, Route::Roundup),
                 "{f:?}"
             );
         }
