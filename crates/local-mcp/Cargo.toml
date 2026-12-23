@@ -19,7 +19,7 @@ workforce-agent = { path = "../agent-runtime" }
 workforce-mcp-client = { workspace = true }
 workforce-skills = { path = "../skills", features = ["jira", "linear", "datadog", "metabase", "grafana", "postmark", "sendgrid", "xero"] }
 
-rmcp = { version = "2.1", features = ["server", "macros", "transport-io", "schemars"] }
+rmcp = { version = "2.1", features = ["server", "macros", "transport-io", "schemars", "elicitation"] }
 schemars = "0.8"
 fastembed = { version = "5", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls", "image-models"] }
 
