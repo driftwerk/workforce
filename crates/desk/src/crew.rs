@@ -1109,6 +1109,25 @@ pub trait Crew: Send + Sync {
     ) -> Result<crate::needs_you::NeedsItem, ItemRefused> {
         Err(ItemRefused::Cant("There is no boss here.".into()))
     }
+    /// Whether their phone may do `act` with item `id` with no signature: an
+    /// answer that would allow what can't be undone, or what can't be told,
+    /// waits until it can sign.
+    async fn phone_may_act(
+        &self,
+        _id: uuid::Uuid,
+        act: &NeedsAct,
+    ) -> Result<(), crate::phone::PhoneRefused> {
+        match act {
+            NeedsAct::Answer(_) | NeedsAct::Delegate => {
+                Err(crate::phone::PhoneRefused::NeedsFaceId)
+            }
+            NeedsAct::Snooze(_)
+            | NeedsAct::Wake
+            | NeedsAct::Dismiss
+            | NeedsAct::Done
+            | NeedsAct::Undo => Ok(()),
+        }
+    }
     /// Where the person's Needs you list looks, every source.
     async fn needs_sources(&self) -> Result<Vec<crate::needs_you::SourceSetting>, String> {
         Ok(Vec::new())

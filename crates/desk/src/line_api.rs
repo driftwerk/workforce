@@ -222,6 +222,18 @@ macro_rules! guarded {
     };
 }
 
+/// Refuses words a phone may not say to a session
+/// ([`crate::phone::Phone::may_say`]).
+macro_rules! said {
+    ($s:expr, $text:expr) => {
+        if let Some(phone) = $s.auth.phone() {
+            if let Err(refused) = phone.may_say(&$text).await {
+                return refused.into_response();
+            }
+        }
+    };
+}
+
 #[derive(Deserialize)]
 struct ThreadQuery {
     token: Option<String>,
@@ -262,6 +274,7 @@ async fn post_line(
     Json(b): Json<PostBody>,
 ) -> Response {
     guarded!(s, h, q.token.as_deref());
+    said!(s, b.text);
     s.desk
         .line_post(id, b.text, b.when)
         .await
@@ -282,6 +295,7 @@ async fn edit(
     Json(b): Json<TextBody>,
 ) -> Response {
     guarded!(s, h, q.token.as_deref());
+    said!(s, b.text);
     s.desk
         .line_edit(id, Some(b.text))
         .await
@@ -323,6 +337,7 @@ async fn answer(
     Json(b): Json<TextBody>,
 ) -> Response {
     guarded!(s, h, q.token.as_deref());
+    said!(s, b.text);
     s.desk
         .line_answer(id, Sender::Person, b.text)
         .await

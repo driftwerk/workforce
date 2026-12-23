@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::crew::By;
 use crate::model::Engine as CliEngine;
 use crate::model::{Decision, NewSession, SessionPatch};
+use crate::phone::{gone, Phone, PhoneRefused};
 use crate::providers::{self, AccountError, Accounts, Catalog, ConnectBody, Entry};
 use crate::pty::Frame;
 use crate::realtime::{Engine, Realtime, RealtimeError};
@@ -37,6 +38,13 @@ pub enum Signed {
     Admin,
     /// A person who isn't an administrator.
     Person(String),
+    /// A phone `person` paired, over its own link: only the [`Phone`] the
+    /// hub made for that link says so, never a header or a token.
+    Phone {
+        phone: Uuid,
+        person: String,
+        may_run: bool,
+    },
 }
 
 /// Decides whether a request may use the desk, and says who it is from: the
@@ -82,6 +90,12 @@ pub trait Authorize: Send + Sync {
         let _ = headers;
         false
     }
+
+    /// The phone every request here is from, on the routes the hub built for
+    /// it; none on any other.
+    fn phone(&self) -> Option<&Phone> {
+        None
+    }
 }
 
 struct ApiState {
@@ -95,7 +109,7 @@ struct ApiState {
 const HAND_OVER_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Deserialize)]
-struct TokenQuery {
+pub(crate) struct TokenQuery {
     token: Option<String>,
 }
 
@@ -173,12 +187,12 @@ macro_rules! guarded {
 /// own sign-in or the Desk paired with it, never the hub's own token alone,
 /// another person's, an agent's or a session's; from the `Authorization`
 /// header alone, never a token in the address, which logs keep.
-async fn holder_guard(
+pub(crate) async fn holder_guard(
     auth: &dyn Authorize,
     headers: &HeaderMap,
     q: &TokenQuery,
     why: &str,
-) -> Result<(), Response> {
+) -> Result<Option<String>, Response> {
     if q.token.is_some() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -188,7 +202,6 @@ async fn holder_guard(
     }
     auth.authorize_holder(headers, None)
         .await
-        .map(drop)
         .map_err(|status| (status, Json(json!({ "error": why }))).into_response())
 }
 
@@ -878,8 +891,25 @@ struct Start {
 /// is taken to carry.
 const HANDED_UNSAID: &str = "a start handed from another computer that didn't say what it carried";
 
+/// Whether a phone may start `start`: the person's own session, whose
+/// approvals are asked of them.
+fn phone_may_start(start: &Start) -> Result<(), PhoneRefused> {
+    if start.boss.is_some() || start.id.is_some() {
+        return Err(PhoneRefused::NotAllowed);
+    }
+    match start.new.approve_for_me {
+        true => Err(PhoneRefused::NeedsFaceId),
+        false => Ok(()),
+    }
+}
+
 async fn create(State(s): S, h: HeaderMap, Query(q): Q, Json(start): Json<Start>) -> Response {
     guarded!(s, h, q);
+    if s.auth.phone().is_some() {
+        if let Err(refused) = phone_may_start(&start) {
+            return refused.into_response();
+        }
+    }
     match (start.boss, start.id) {
         (Some(boss), id) => {
             let outside = start
@@ -1017,6 +1047,9 @@ async fn interrupt(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid>)
 
 async fn allow_asked(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid>) -> Response {
     guarded!(s, h, q);
+    if s.auth.phone().is_some() {
+        return PhoneRefused::NeedsFaceId.into_response();
+    }
     s.desk
         .allow_asked(id, Some(By::you()))
         .map(Json)
@@ -1093,6 +1126,13 @@ async fn decide(
     Json(b): Json<DecideBody>,
 ) -> Response {
     guarded!(s, h, q);
+    if s.auth.phone().is_some() {
+        match s.desk.phone_may_decide(id, approval, b.decision).await {
+            Ok(Ok(())) => {}
+            Ok(Err(refused)) => return refused.into_response(),
+            Err(e) => return e.into_response(),
+        }
+    }
     s.desk
         .decide(id, approval, b.decision, Some(By::you()))
         .map(Json)
@@ -1126,28 +1166,43 @@ fn bounded(ws: WebSocketUpgrade) -> WebSocketUpgrade {
 
 async fn events(State(s): S, h: HeaderMap, Query(q): Q, ws: WebSocketUpgrade) -> Response {
     guarded!(s, h, q);
-    let desk = s.desk.clone();
-    bounded(ws).on_upgrade(move |socket| stream_events(socket, desk))
+    let (desk, phone) = (s.desk.clone(), s.auth.phone().cloned());
+    bounded(ws).on_upgrade(move |socket| stream_events(socket, desk, phone))
 }
 
-async fn stream_events(socket: WebSocket, desk: Desk) {
+/// Takes nothing but its close from the client.
+async fn stream_events(socket: WebSocket, desk: Desk, phone: Option<Phone>) {
     let (mut tx, mut rx) = socket.split();
     let (snapshot, mut changes) = desk.subscribe();
-    let send = |e: &crate::model::DeskEvent| {
-        Message::text(serde_json::to_string(e).unwrap_or_else(|_| "{}".into()))
+    let send = |e: crate::model::DeskEvent| {
+        match phone {
+            Some(_) => e.for_phone(),
+            None => Some(e),
+        }
+        .map(|e| Message::text(serde_json::to_string(&e).unwrap_or_else(|_| "{}".into())))
     };
-    if tx.send(send(&snapshot)).await.is_err() {
-        return;
+    if let Some(m) = send(snapshot) {
+        if tx.send(m).await.is_err() {
+            return;
+        }
     }
     loop {
         tokio::select! {
+            () = gone(phone.as_ref()) => {
+                let _ = tx.send(Message::Close(None)).await;
+                return;
+            }
             change = changes.recv() => match change {
-                Ok(e) => if tx.send(send(&e)).await.is_err() { return },
+                Ok(e) => if let Some(m) = send(e) {
+                    if tx.send(m).await.is_err() { return }
+                },
                 // Fell behind: start again from a fresh snapshot.
                 Err(RecvError::Lagged(_)) => {
                     let (snapshot, fresh) = desk.subscribe();
                     changes = fresh;
-                    if tx.send(send(&snapshot)).await.is_err() { return }
+                    if let Some(m) = send(snapshot) {
+                        if tx.send(m).await.is_err() { return }
+                    }
                 }
                 Err(RecvError::Closed) => return,
             },
@@ -1167,8 +1222,11 @@ async fn pty(
     ws: WebSocketUpgrade,
 ) -> Response {
     guarded!(s, h, q);
+    let phone = s.auth.phone().cloned();
     match s.desk.attach(id) {
-        Ok(pty) => bounded(ws).on_upgrade(move |socket| stream_pty(socket, pty, "session", id)),
+        Ok(pty) => {
+            bounded(ws).on_upgrade(move |socket| stream_pty(socket, pty, "session", id, phone))
+        }
         Err(e) => e.into_response(),
     }
 }
@@ -1196,6 +1254,20 @@ fn pty_message(me: u64, frame: Frame) -> Option<Message> {
     }
 }
 
+/// Whether `phone`'s viewer only looks on, as it is told.
+fn read_only(phone: &Phone) -> Message {
+    Message::text(json!({ "type": "readOnly", "readOnly": !phone.may_run() }).to_string())
+}
+
+/// Waits until what `phone` may do changes, whether it is still let in;
+/// forever for anyone else.
+async fn moved(phone: &mut Option<Phone>) -> bool {
+    match phone {
+        Some(phone) => phone.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Logs, when dropped, that a viewer left.
 struct Detached {
     kind: &'static str,
@@ -1212,13 +1284,27 @@ impl Drop for Detached {
 /// Binary frames carry terminal bytes both ways; text frames carry control
 /// messages: `resize` and `claim` from the viewer, `size` and `role` to it.
 /// Only the active viewer's keys and size reach the terminal; a viewer that
-/// falls behind is sent the screen again rather than losing bytes.
-async fn stream_pty(socket: WebSocket, pty: Arc<crate::pty::Pty>, kind: &'static str, id: Uuid) {
+/// falls behind is sent the screen again rather than losing bytes. A
+/// `phone`'s viewer only looks on while it may not run things, whatever it
+/// sends, from the moment that changes; it is told so (`readOnly`), and its
+/// socket closes once it is let in no longer.
+async fn stream_pty(
+    socket: WebSocket,
+    pty: Arc<crate::pty::Pty>,
+    kind: &'static str,
+    id: Uuid,
+    mut phone: Option<Phone>,
+) {
     let (mut tx, mut rx) = socket.split();
-    let (viewer, frames, mut output) = pty.attach();
+    let (viewer, frames, mut output) = pty.attach_as(phone.as_ref().is_none_or(Phone::may_run));
     let me = viewer.id();
     tracing::info!(kind, id = %id, viewer = me, "terminal viewer attached");
     let _detached = Detached { kind, id, me };
+    if let Some(p) = &phone {
+        if tx.send(read_only(p)).await.is_err() {
+            return;
+        }
+    }
     for frame in frames {
         if let Some(m) = pty_message(me, frame) {
             if tx.send(m).await.is_err() {
@@ -1228,6 +1314,17 @@ async fn stream_pty(socket: WebSocket, pty: Arc<crate::pty::Pty>, kind: &'static
     }
     loop {
         tokio::select! {
+            let_in = moved(&mut phone) => {
+                let Some(p) = phone.as_ref().filter(|_| let_in) else {
+                    let _ = tx.send(Message::Close(None)).await;
+                    return;
+                };
+                match p.may_run() {
+                    true => viewer.take_part(),
+                    false => viewer.look_on(),
+                }
+                if tx.send(read_only(p)).await.is_err() { return }
+            }
             out = output.recv() => match out {
                 Ok(Frame::Exit) | Err(RecvError::Closed) => {
                     let _ = tx.send(Message::Close(None)).await;
@@ -1426,8 +1523,11 @@ async fn terminal_pty(
     ws: WebSocketUpgrade,
 ) -> Response {
     guarded!(s, h, q);
+    let phone = s.auth.phone().cloned();
     match s.desk.attach_terminal(id) {
-        Ok(pty) => bounded(ws).on_upgrade(move |socket| stream_pty(socket, pty, "terminal", id)),
+        Ok(pty) => {
+            bounded(ws).on_upgrade(move |socket| stream_pty(socket, pty, "terminal", id, phone))
+        }
         Err(e) => e.into_response(),
     }
 }
@@ -2415,6 +2515,10 @@ pub fn router(
             desk.clone(),
             Arc::clone(&auth),
         ))
+        .merge(crate::phone_api::phone_router(
+            desk.clone(),
+            Arc::clone(&auth),
+        ))
         .merge(crate::crew_api::crew_router(desk, Arc::clone(&auth), crew))
         .merge(voice_router(Arc::clone(&auth), realtime, speech))
         .merge(providers_router(auth, accounts))
@@ -2538,6 +2642,11 @@ async fn voice_session(
     Json(b): Json<SessionBody>,
 ) -> Response {
     guarded!(s, h, q);
+    // Gemini is spoken to with a token of its own, which a phone would still
+    // hold once removed: its voice goes through the hub.
+    if s.auth.phone().is_some() && b.engine != Engine::GptLive {
+        return PhoneRefused::NotAllowed.into_response();
+    }
     let host = h
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -2569,8 +2678,13 @@ async fn voice_relay(
     if !s.realtime.redeem(&r.ticket) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let realtime = Arc::clone(&s.realtime);
-    bounded(ws).on_upgrade(move |socket| async move { realtime.relay(socket).await })
+    let (realtime, phone) = (Arc::clone(&s.realtime), s.auth.phone().cloned());
+    bounded(ws).on_upgrade(move |socket| async move {
+        tokio::select! {
+            () = realtime.relay(socket) => {}
+            () = gone(phone.as_ref()) => {}
+        }
+    })
 }
 
 impl IntoResponse for SpeakError {

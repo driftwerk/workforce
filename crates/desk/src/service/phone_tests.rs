@@ -1,0 +1,501 @@
+//! A connected phone end to end in the desk: its identity whatever it
+//! sends, what it may say, allow and start, and its open sockets as what it
+//! may do changes, here or through another copy of the hub.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{to_bytes, Body};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
+use axum::Router;
+use futures::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio_tungstenite::tungstenite::Message as Ws;
+use tower::ServiceExt;
+use uuid::Uuid;
+use workforce_postgres::test_support::with_test_pool;
+use workforce_postgres::PostgresPool;
+
+use super::tests::{desk_on, new_session, options, post};
+use super::{Desk, NewTerminal};
+use crate::api::{sessions_router, Authorize, Signed};
+use crate::phone::{Phone, PhoneRefused};
+use crate::store::{build_pool, DeskStore};
+use crate::testing::{allow_all, paired_phone};
+
+const PERSON: &str = "person-1";
+
+type Client =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn desk(pool: PostgresPool, dir: &std::path::Path) -> Desk {
+    let mut opts = options(dir);
+    opts.env.insert("SHELL".into(), "/bin/sh".into());
+    desk_on(pool, opts).await
+}
+
+async fn connected(desk: &Desk, id: Uuid) -> Phone {
+    Phone::connect(desk.clone(), id, Arc::new(|p| p == PERSON))
+        .await
+        .unwrap()
+}
+
+fn routes(desk: &Desk, phone: &Phone) -> Router {
+    sessions_router(desk.clone(), Arc::new(phone.clone()))
+}
+
+async fn send(app: &Router, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let answer = app.clone().oneshot(request).await.unwrap();
+    let status = answer.status();
+    let bytes = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn refused(r: PhoneRefused, answer: &(StatusCode, Value)) -> bool {
+    answer.0 == r.status() && answer.1["code"] == r.code()
+}
+
+async fn served(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("ws://{addr}")
+}
+
+async fn open(url: &str) -> Client {
+    tokio_tungstenite::connect_async(url).await.unwrap().0
+}
+
+/// The next frame, None once the socket closes.
+async fn next(ws: &mut Client) -> Option<Ws> {
+    match tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await
+        .expect("a frame in time")
+    {
+        Some(Ok(Ws::Close(_)) | Err(_)) | None => None,
+        Some(Ok(m)) => Some(m),
+    }
+}
+
+async fn next_text(ws: &mut Client, kind: &str) -> Value {
+    while let Some(m) = next(ws).await {
+        if let Ws::Text(t) = m {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == kind {
+                return v;
+            }
+        }
+    }
+    panic!("closed before a {kind}");
+}
+
+async fn output_until(ws: &mut Client, needle: &str) -> String {
+    let mut seen = String::new();
+    while !seen.contains(needle) {
+        if let Ws::Binary(b) = next(ws).await.expect("output") {
+            seen.push_str(&String::from_utf8_lossy(&b));
+        }
+    }
+    seen
+}
+
+async fn closes(mut ws: Client) {
+    while next(&mut ws).await.is_some() {}
+}
+
+#[tokio::test]
+async fn a_phone_is_itself_whatever_token_a_request_carries_and_never_an_administrator() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let id = paired_phone(d.store(), PERSON, false).await.id;
+        let phone = connected(&d, id).await;
+        let mut h = HeaderMap::new();
+        h.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer hub-token"),
+        );
+        for (headers, token) in [
+            (HeaderMap::new(), None),
+            (h.clone(), None),
+            (h.clone(), Some("hub-token")),
+        ] {
+            assert_eq!(
+                phone.authorize(&headers, token).await,
+                Ok(Some(PERSON.to_string()))
+            );
+            assert_eq!(
+                phone.authorize_own(&headers, token).await,
+                Ok(Signed::Phone {
+                    phone: id,
+                    person: PERSON.into(),
+                    may_run: false,
+                })
+            );
+            assert_eq!(
+                phone.authorize_holder(&headers, token).await,
+                Err(StatusCode::FORBIDDEN)
+            );
+            assert!(!phone.is_hub_token(&headers));
+        }
+        assert!(
+            allow_all().phone().is_none(),
+            "no other caller is ever a phone"
+        );
+
+        d.store().phone_remove(PERSON, id).await.unwrap();
+        assert_eq!(phone.standing().await, Err(PhoneRefused::Removed));
+        assert_eq!(phone.authorize(&h, None).await, Err(StatusCode::FORBIDDEN));
+        assert_eq!(
+            phone.authorize_own(&h, None).await,
+            Err(StatusCode::FORBIDDEN)
+        );
+        let connect = async |id, holds: bool| {
+            Phone::connect(d.clone(), id, Arc::new(move |_| holds))
+                .await
+                .map(|p| p.id())
+        };
+        assert_eq!(connect(id, true).await, Err(PhoneRefused::Removed));
+        assert_eq!(
+            connect(Uuid::new_v4(), true).await,
+            Err(PhoneRefused::NotAllowed)
+        );
+        let other = paired_phone(d.store(), PERSON, true).await.id;
+        assert_eq!(connect(other, true).await, Ok(other));
+        assert_eq!(
+            connect(other, false).await,
+            Err(PhoneRefused::NotAllowed),
+            "its person no longer holds the hub"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_phones_terminal_only_shows_until_it_may_run_and_closes_when_it_is_removed() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool.clone(), dir.path()).await;
+        let other_copy = DeskStore::from_pool(pool);
+        let id = paired_phone(d.store(), PERSON, false).await.id;
+        let t = d
+            .create_terminal(NewTerminal {
+                id: None,
+                name: None,
+                cwd: dir.path().to_string_lossy().into_owned(),
+                env: Default::default(),
+            })
+            .await
+            .unwrap();
+        let path = format!("/api/desk/terminals/{}/pty", t.id);
+        let on_phone = served(routes(&d, &connected(&d, id).await)).await;
+        let in_window = served(sessions_router(d.clone(), allow_all())).await;
+
+        // Attached first, yet it never becomes the one that types.
+        let mut phone = open(&format!("{on_phone}{path}")).await;
+        assert_eq!(next_text(&mut phone, "readOnly").await["readOnly"], true);
+        let role = next_text(&mut phone, "role").await;
+        assert_eq!(
+            (&role["active"], &role["free"]),
+            (&json!(false), &json!(true))
+        );
+        for m in [
+            Ws::text(r#"{"type":"claim"}"#),
+            Ws::text(r#"{"type":"resize","cols":50,"rows":10}"#),
+            Ws::Binary("echo from-phone\n".into()),
+        ] {
+            phone.send(m).await.unwrap();
+        }
+        let mut window = open(&format!("{in_window}{path}")).await;
+        assert_eq!(next_text(&mut window, "role").await["active"], true);
+        window
+            .send(Ws::text(r#"{"type":"resize","cols":100,"rows":30}"#))
+            .await
+            .unwrap();
+        let size = next_text(&mut phone, "size").await;
+        assert_eq!((&size["cols"], &size["rows"]), (&json!(100), &json!(30)));
+        window
+            .send(Ws::Binary("echo from-window\n".into()))
+            .await
+            .unwrap();
+        let seen = output_until(&mut phone, "from-window\r\n").await;
+        assert!(!seen.contains("from-phone"), "{seen}");
+
+        // Turned on through another copy of the hub: it takes the terminal.
+        other_copy
+            .phone_change(PERSON, id, None, Some(true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next_text(&mut phone, "readOnly").await["readOnly"], false);
+        phone.send(Ws::text(r#"{"type":"claim"}"#)).await.unwrap();
+        assert_eq!(next_text(&mut phone, "role").await["active"], true);
+        phone
+            .send(Ws::Binary("echo now-phone\n".into()))
+            .await
+            .unwrap();
+        output_until(&mut window, "now-phone\r\n").await;
+
+        // The person's switch over all their phones, off through the other copy: the
+        // window types again and the phone's keys go nowhere.
+        other_copy.set_phones_may_run(PERSON, false).await.unwrap();
+        assert_eq!(next_text(&mut phone, "readOnly").await["readOnly"], true);
+        for m in [
+            Ws::text(r#"{"type":"claim"}"#),
+            Ws::Binary("echo too-late\n".into()),
+        ] {
+            phone.send(m).await.unwrap();
+        }
+        assert_eq!(next_text(&mut window, "role").await["active"], true);
+        window
+            .send(Ws::Binary("echo window-again\n".into()))
+            .await
+            .unwrap();
+        let seen = output_until(&mut phone, "window-again\r\n").await;
+        assert!(!seen.contains("too-late"), "{seen}");
+
+        other_copy.phone_remove(PERSON, id).await.unwrap();
+        closes(phone).await;
+        window
+            .send(Ws::Binary("echo still-here\n".into()))
+            .await
+            .unwrap();
+        output_until(&mut window, "still-here\r\n").await;
+        d.close_terminal(t.id).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_phones_events_leave_out_what_it_may_not_read_and_end_with_it() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let id = paired_phone(d.store(), PERSON, true).await.id;
+        let url = served(routes(&d, &connected(&d, id).await)).await;
+        let mut phone = open(&format!("{url}/api/desk/events")).await;
+        next_text(&mut phone, "snapshot").await;
+        d.put_state("desk.sidebar.width", json!(300)).await.unwrap();
+        let s = new_session(&d, dir.path()).await;
+        loop {
+            let Some(Ws::Text(told)) = next(&mut phone).await else {
+                panic!("the session's own events come");
+            };
+            let told: Value = serde_json::from_str(&told).unwrap();
+            assert_ne!(told["type"], "state", "{told}");
+            if told["type"] == "session" {
+                assert_eq!(told["session"]["id"], json!(s.id));
+                break;
+            }
+        }
+        d.store().phone_remove(PERSON, id).await.unwrap();
+        closes(phone).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_phone_whose_person_holds_the_hub_no_longer_is_cut_off_where_it_is() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let id = paired_phone(d.store(), PERSON, true).await.id;
+        let holds = Arc::new(AtomicBool::new(true));
+        let still = Arc::clone(&holds);
+        let connect = || {
+            let still = Arc::clone(&still);
+            Phone::connect(
+                d.clone(),
+                id,
+                Arc::new(move |_| still.load(Ordering::SeqCst)),
+            )
+        };
+        let phone = connect().await.unwrap();
+        let url = served(routes(&d, &phone)).await;
+        let mut events = open(&format!("{url}/api/desk/events")).await;
+        next_text(&mut events, "snapshot").await;
+        holds.store(false, Ordering::SeqCst);
+        assert_eq!(phone.standing().await, Err(PhoneRefused::NotAllowed));
+        assert_eq!(connect().await.err(), Some(PhoneRefused::NotAllowed));
+        closes(events).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_phone_that_may_not_run_things_cant_have_a_session_run_its_words() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        let id = paired_phone(d.store(), PERSON, false).await.id;
+        let app = routes(&d, &connected(&d, id).await);
+        let line = format!("/api/desk/sessions/{}/line", s.id);
+        for text in ["!rm -rf x", "  /permissions", "\u{1b}!ls"] {
+            let answer = send(&app, "POST", &line, json!({ "text": text })).await;
+            assert!(
+                refused(PhoneRefused::MayNotRun, &answer),
+                "{text}: {answer:?}"
+            );
+        }
+        assert!(d.line_thread(s.id, None, None).await.unwrap().is_empty());
+        let (status, said) = send(&app, "POST", &line, json!({ "text": "try the other" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{said}");
+        let edit = format!("/api/desk/line/{}", said["id"].as_str().unwrap());
+        let answer = send(&app, "PATCH", &edit, json!({ "text": "!ls" })).await;
+        assert!(refused(PhoneRefused::MayNotRun, &answer), "{answer:?}");
+
+        d.store()
+            .phone_change(PERSON, id, None, Some(true))
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, said) = send(&app, "POST", &line, json!({ "text": "/compact" })).await;
+        assert_eq!(status, StatusCode::CREATED, "{said}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_phone_starts_only_its_persons_own_sessions_with_their_approvals_asked() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let id = paired_phone(d.store(), PERSON, true).await.id;
+        let app = routes(&d, &connected(&d, id).await);
+        let start = |more: Value| {
+            let mut start = json!({ "engine": "claude", "name": "s", "cwd": dir.path() });
+            start
+                .as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            start
+        };
+        for (more, why) in [
+            (json!({ "boss": "local:desk" }), PhoneRefused::NotAllowed),
+            (json!({ "id": Uuid::new_v4() }), PhoneRefused::NotAllowed),
+            (json!({ "approveForMe": true }), PhoneRefused::NeedsFaceId),
+        ] {
+            let answer = send(&app, "POST", "/api/desk/sessions", start(more)).await;
+            assert!(refused(why, &answer), "{answer:?}");
+        }
+        assert!(d.list().is_empty());
+        let (status, s) = send(&app, "POST", "/api/desk/sessions", start(json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{s}");
+    })
+    .await;
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let done = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap();
+    assert!(done.success(), "git {args:?}");
+}
+
+#[tokio::test]
+async fn a_phone_allows_only_what_desk_judges_safe_and_may_deny_anything() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let own = base.join("acme-web");
+        std::fs::create_dir_all(&own).unwrap();
+        git(&own, &["init", "-q", "-b", "main"]);
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, &own).await;
+        let id = paired_phone(d.store(), PERSON, true).await.id;
+        let app = routes(&d, &connected(&d, id).await);
+        let ask = |tool: &str, input: Value| {
+            let (d, id) = (d.clone(), s.id);
+            let body = json!({ "hook_event_name": "PermissionRequest", "tool_name": tool,
+                "tool_input": input, "cwd": own });
+            tokio::spawn(async move { post(&d, id, body).await })
+        };
+        let waiting = async || {
+            for _ in 0..200 {
+                if let Some(p) = d.view(s.id).unwrap().pending {
+                    return format!("/api/desk/sessions/{}/approvals/{}", s.id, p.id);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("never asked");
+        };
+        let behaved = |answer: Value| answer["hookSpecificOutput"]["decision"]["behavior"].clone();
+
+        let read = || ask("Read", json!({ "file_path": own.join("README.md") }));
+        let unjudged = read();
+        let at = waiting().await;
+        let answer = send(&app, "POST", &at, json!({ "decision": "allow" })).await;
+        assert!(
+            refused(PhoneRefused::NeedsFaceId, &answer),
+            "nothing can judge it yet: {answer:?}"
+        );
+        assert_eq!(
+            send(&app, "POST", &at, json!({ "decision": "deny" }))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(behaved(unjudged.await.unwrap()), "deny");
+
+        d.boss_bounds_with(crate::charge::Bounds {
+            home: base.clone(),
+            ..Default::default()
+        });
+        for (tool, input) in [
+            ("Bash", json!({ "command": "git push origin main" })),
+            ("Bash", json!({ "command": "git push --force origin HEAD" })),
+            ("Bash", json!({ "command": "rm -rf ../acme-api" })),
+            ("Bash", json!({ "command": "cat ~/.ssh/id_ed25519" })),
+            ("mcp__books__payment_create", json!({ "amount": 10 })),
+            ("Unheard", json!({})),
+        ] {
+            let asked = ask(tool, input.clone());
+            let at = waiting().await;
+            let answer = send(&app, "POST", &at, json!({ "decision": "allow" })).await;
+            assert!(
+                refused(PhoneRefused::NeedsFaceId, &answer),
+                "{tool} {input}: {answer:?}"
+            );
+            let all = send(
+                &app,
+                "POST",
+                &at,
+                json!({ "decision": "allow_for_session" }),
+            )
+            .await;
+            assert!(refused(PhoneRefused::NeedsFaceId, &all), "{all:?}");
+            let (status, _) = send(&app, "POST", &at, json!({ "decision": "deny" })).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(behaved(asked.await.unwrap()), "deny");
+        }
+
+        let safe = read();
+        let at = waiting().await;
+        let answer = send(&app, "POST", &at, json!({ "decision": "allow" })).await;
+        assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+        assert_eq!(behaved(safe.await.unwrap()), "allow");
+        let (status, again) = send(&app, "POST", &at, json!({ "decision": "allow" })).await;
+        assert_eq!(status, StatusCode::CONFLICT, "answered already: {again}");
+
+        let asked = format!("/api/desk/sessions/{}/asked/allow", s.id);
+        let answer = send(&app, "POST", &asked, json!({})).await;
+        assert!(refused(PhoneRefused::NeedsFaceId, &answer), "{answer:?}");
+    })
+    .await;
+}

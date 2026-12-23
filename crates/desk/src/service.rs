@@ -92,6 +92,8 @@ mod machine_handoff_tests;
 mod machine_memory;
 #[cfg(test)]
 mod machine_memory_tests;
+#[cfg(test)]
+mod phone_tests;
 mod picture;
 pub use lifecycle::{Clearing, Closing, Hidden, KeptSession, Removal, Removed};
 #[cfg(test)]

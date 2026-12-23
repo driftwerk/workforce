@@ -86,13 +86,27 @@ struct Core {
     /// ([`Pty::spawn_unseen`]), kept across a reset.
     unseen: bool,
     active: Option<u64>,
-    /// Attached viewers, oldest first, with the size each last asked for.
+    /// Attached viewers that may become active, oldest first, with the size each last asked for.
     viewers: Vec<(u64, Option<(u16, u16)>)>,
     next_viewer: u64,
     exited: bool,
 }
 
 impl Core {
+    /// Takes viewer `id` in as one that may become active: it does at once
+    /// while no one is.
+    fn join(&mut self, id: u64, tx: &broadcast::Sender<Frame>) {
+        self.viewers.push((id, None));
+        if self.active.is_none() && !self.exited {
+            self.active = Some(id);
+            let _ = tx.send(Frame::Active(Some(id)));
+        }
+    }
+
+    fn has(&self, id: u64) -> bool {
+        self.viewers.iter().any(|(v, _)| *v == id)
+    }
+
     /// Makes `id` the active viewer; the size it asked for, to apply.
     fn activate(&mut self, id: u64, tx: &broadcast::Sender<Frame>) -> Option<(u16, u16)> {
         if self.active != Some(id) {
@@ -534,13 +548,20 @@ impl Pty {
     /// is active, the screen with its history) and every frame after them.
     /// The first viewer to attach while no one is active becomes active.
     pub fn attach(self: &Arc<Self>) -> (Viewer, Vec<Frame>, broadcast::Receiver<Frame>) {
+        self.attach_as(true)
+    }
+
+    /// [`Self::attach`], as a viewer that takes part or one that only looks
+    /// on ([`Viewer::look_on`]).
+    pub fn attach_as(
+        self: &Arc<Self>,
+        takes_part: bool,
+    ) -> (Viewer, Vec<Frame>, broadcast::Receiver<Frame>) {
         let mut core = self.screen.core.lock();
         let id = core.next_viewer;
         core.next_viewer += 1;
-        core.viewers.push((id, None));
-        if core.active.is_none() && !core.exited {
-            core.active = Some(id);
-            let _ = self.screen.tx.send(Frame::Active(Some(id)));
+        if takes_part {
+            core.join(id, &self.screen.tx);
         }
         let rx = self.screen.tx.subscribe();
         let (cols, rows) = core.term.size();
@@ -715,14 +736,50 @@ impl Viewer {
         self.pty.screen.core.lock().active == Some(self.id)
     }
 
-    /// Makes this viewer the active one, at the size it last asked for.
+    /// Makes this viewer the active one, at the size it last asked for;
+    /// nothing while it only looks on.
     pub fn claim(&self) {
-        let size = self
-            .pty
-            .screen
-            .core
-            .lock()
-            .activate(self.id, &self.pty.screen.tx);
+        let size = {
+            let mut core = self.pty.screen.core.lock();
+            match core.has(self.id) {
+                true => core.activate(self.id, &self.pty.screen.tx),
+                false => None,
+            }
+        };
+        if let Some((cols, rows)) = size {
+            let _ = self.pty.resize(cols, rows);
+        }
+    }
+
+    /// From now on it may become active, as any viewer that attaches.
+    pub fn take_part(&self) {
+        let mut core = self.pty.screen.core.lock();
+        if !core.has(self.id) {
+            core.join(self.id, &self.pty.screen.tx);
+        }
+    }
+
+    /// From now on it only sees the output: its keys, size and claims reach
+    /// nothing. When it was active, the most recently attached one left
+    /// takes over (a window's terminal reattaching before its old socket
+    /// closed must not end up unable to type), at its size; with none left,
+    /// no one is.
+    pub fn look_on(&self) {
+        let size = {
+            let mut core = self.pty.screen.core.lock();
+            core.viewers.retain(|(v, _)| *v != self.id);
+            if core.active != Some(self.id) {
+                return;
+            }
+            match core.viewers.last().map(|(v, _)| *v) {
+                Some(next) => core.activate(next, &self.pty.screen.tx),
+                None => {
+                    core.active = None;
+                    let _ = self.pty.screen.tx.send(Frame::Active(None));
+                    None
+                }
+            }
+        };
         if let Some((cols, rows)) = size {
             let _ = self.pty.resize(cols, rows);
         }
@@ -773,29 +830,9 @@ impl Viewer {
     }
 }
 
-/// When the active viewer goes, the most recently attached one left takes
-/// over (a window's terminal reattaching before its old socket closed must
-/// not end up unable to type), at its size; with none left, no one is.
 impl Drop for Viewer {
     fn drop(&mut self) {
-        let size = {
-            let mut core = self.pty.screen.core.lock();
-            core.viewers.retain(|(v, _)| *v != self.id);
-            if core.active != Some(self.id) {
-                return;
-            }
-            match core.viewers.last().map(|(v, _)| *v) {
-                Some(next) => core.activate(next, &self.pty.screen.tx),
-                None => {
-                    core.active = None;
-                    let _ = self.pty.screen.tx.send(Frame::Active(None));
-                    None
-                }
-            }
-        };
-        if let Some((cols, rows)) = size {
-            let _ = self.pty.resize(cols, rows);
-        }
+        self.look_on();
     }
 }
 

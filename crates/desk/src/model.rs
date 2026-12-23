@@ -651,6 +651,54 @@ pub enum DeskEvent {
     },
 }
 
+impl DeskEvent {
+    /// The event as a phone is told it: none for what a phone may not read
+    /// (`crates/hub/src/desk_phones/routes.rs` says which routes it may).
+    pub fn for_phone(self) -> Option<Self> {
+        match self {
+            Self::Snapshot {
+                sessions,
+                restore,
+                rooms: _,
+                terminals,
+                layout,
+            } => Some(Self::Snapshot {
+                sessions,
+                restore,
+                rooms: Vec::new(),
+                terminals,
+                layout,
+            }),
+            Self::Layout { .. }
+            | Self::Terminal { .. }
+            | Self::TerminalRemoved { .. }
+            | Self::Session { .. }
+            | Self::Removed { .. }
+            | Self::Line { .. } => Some(self),
+            Self::Setting { .. }
+            | Self::Room { .. }
+            | Self::RoomRemoved { .. }
+            | Self::RoomMessage { .. }
+            | Self::Activity { .. }
+            | Self::Read { .. }
+            | Self::Spend { .. }
+            | Self::Accounts { .. }
+            | Self::AccountSignIn { .. }
+            | Self::Budgets { .. }
+            | Self::Breaker { .. }
+            | Self::Charge { .. }
+            | Self::Plan { .. }
+            | Self::PlanRemoved { .. }
+            | Self::Handover { .. }
+            | Self::Ticket { .. }
+            | Self::TicketRemoved { .. }
+            | Self::Board { .. }
+            | Self::BoardRemoved { .. }
+            | Self::State { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewSession {

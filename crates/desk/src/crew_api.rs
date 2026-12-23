@@ -28,6 +28,7 @@ use crate::crew::{
     By, Card, Crew, Filter, GroupBoss, ItemRefused, Kind, ManagerView, NeedsAct, RoundupNow,
     SuggestionState, UndoRefused,
 };
+use crate::phone::{Phone, PhoneRefused};
 use crate::preference::{plain_when, PrefScope, PrefState, Preference};
 use crate::preference_store::PrefChange;
 use crate::reads::{AllScope, Read, ReadPut};
@@ -89,8 +90,12 @@ async fn own(
     let id = id.parse::<uuid::Uuid>().map_err(|_| missing())?;
     match signed {
         Signed::Admin => Ok(id),
-        Signed::Person(person) if s.crew.is_theirs(card(id), &person).await => Ok(id),
-        Signed::Person(_) => Err(missing()),
+        Signed::Person(person) | Signed::Phone { person, .. }
+            if s.crew.is_theirs(card(id), &person).await =>
+        {
+            Ok(id)
+        }
+        Signed::Person(_) | Signed::Phone { .. } => Err(missing()),
     }
 }
 
@@ -421,6 +426,19 @@ fn needs_act_of(act: &str, body: NeedsBody) -> Result<NeedsAct, &'static str> {
     }
 }
 
+/// Whether `phone` may do `act` with item `id`.
+async fn phone_acts(
+    s: &CrewApi,
+    phone: &Phone,
+    id: uuid::Uuid,
+    act: &NeedsAct,
+) -> Result<(), PhoneRefused> {
+    if let NeedsAct::Answer(answer) = act {
+        phone.may_say(answer).await?;
+    }
+    s.crew.phone_may_act(id, act).await
+}
+
 /// The person answers, snoozes, dismisses, delegates, does or takes back
 /// an item of their Needs you list: the item as it is now.
 async fn needs_you_act(
@@ -438,6 +456,11 @@ async fn needs_you_act(
         Ok(act) => act,
         Err(why) => return error(StatusCode::BAD_REQUEST, why),
     };
+    if let Some(phone) = s.auth.phone() {
+        if let Err(refused) = phone_acts(&s, phone, id, &act).await {
+            return refused.into_response();
+        }
+    }
     match s.crew.needs_act(id, act).await {
         Ok(item) => Json(json!({ "item": item })).into_response(),
         Err(e) => item_result(Err(e)),
@@ -1537,7 +1560,7 @@ mod tests {
         ) -> Result<Option<String>, StatusCode> {
             match &self.0 {
                 Signed::Admin => Ok(None),
-                Signed::Person(_) => Err(StatusCode::FORBIDDEN),
+                Signed::Person(_) | Signed::Phone { .. } => Err(StatusCode::FORBIDDEN),
             }
         }
 
