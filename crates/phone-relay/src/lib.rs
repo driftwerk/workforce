@@ -100,7 +100,8 @@ pub struct Limits {
     pub offer_passes: u32,
     /// Connections one address may try a minute, on all copies together.
     pub attempts_per_address: u32,
-    /// Computers never seen before that one address may bring an hour.
+    /// Computers never seen before that one address may bring an hour. In a
+    /// day it may bring five times as many.
     pub rooms_per_address: u32,
     /// Connections one computer may try a minute, on all copies together.
     pub attempts_per_computer: u32,

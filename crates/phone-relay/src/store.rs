@@ -1,7 +1,7 @@
 //! What the copies of the relay agree on, in Postgres: which one each
 //! computer is connected to, whose passes open its room, and how much was
-//! tried this minute and this hour. Every time is the database's, so the
-//! copies' own clocks never matter.
+//! tried lately. Every time is the database's, so the copies' own clocks
+//! never matter.
 //!
 //! A pass is only ever compared as its hash, inside Postgres. How long that
 //! takes says nothing about the pass: it is 32 random bytes, and nobody can
@@ -35,7 +35,7 @@ const UNACKNOWLEDGED_WITHIN: Duration = Duration::from_secs(10);
 /// How many rows one statement of a sweep deletes.
 const SWEPT_AT_ONCE: usize = 500;
 /// How many offers of one room are kept, those that are over included.
-const OFFERS_KEPT: i64 = 128;
+const OFFERS_KEPT: i64 = 512;
 
 /// Whether a stored pass still opens its room.
 const OPENS: &str = "(p.expires_at IS NULL OR (NOT p.used AND p.expires_at > now()))";
@@ -340,7 +340,7 @@ impl Store {
     }
 
     /// Counts one more attempt of each subject: how many there were in its
-    /// window, which is a minute or an hour, and how long that still lasts.
+    /// window, which is a minute, an hour or a day, and how long that still lasts.
     pub async fn attempt(
         &self,
         subjects: &[([u8; 32], Duration)],

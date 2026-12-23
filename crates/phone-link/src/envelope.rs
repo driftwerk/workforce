@@ -97,6 +97,7 @@ pub enum ToComputer {
         who: Who,
     },
     /// The pass wasn't registered or removed: [`Reason::Full`] for too many,
+    /// which for an offer can also mean too many that were over within the hour,
     /// [`Reason::Refused`] for an offer already used, removed or late, anything
     /// else to try again.
     NotDone {
@@ -273,7 +274,8 @@ pub enum Reason {
     /// it does.
     Unused = 4014,
     /// To a computer the relay has never seen: too many others like it came
-    /// from its network. It may try again within the hour.
+    /// from its network. Try again later: it may take until the hour is over,
+    /// or the day.
     TooManyNew = 4015,
     /// One this end doesn't know.
     #[serde(other)]

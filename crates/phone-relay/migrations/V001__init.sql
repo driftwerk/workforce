@@ -30,7 +30,7 @@ CREATE TABLE relay_passes (
 
 CREATE INDEX idx_relay_passes_expiry ON relay_passes (expires_at) WHERE expires_at IS NOT NULL;
 
--- What was tried until the end of a minute or an hour. `subject` is a keyed hash
+-- What was tried until the end of a minute, an hour or a day. `subject` is a keyed hash
 -- of an address or a room. Losing these in a crash costs that count.
 CREATE UNLOGGED TABLE relay_attempts (
     subject  BYTEA       NOT NULL,

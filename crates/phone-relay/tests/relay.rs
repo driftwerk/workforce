@@ -868,6 +868,39 @@ async fn sockets_are_limited_in_all_and_from_each_address() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_refused_computer_keeps_its_place_until_its_socket_is_closed() {
+    with_database(|config, _| async move {
+        let limits = Limits {
+            sockets_per_address: 1,
+            ..Limits::default()
+        };
+        let timing = Timing {
+            linger: Duration::from_secs(10),
+            ..Timing::default()
+        };
+        let copy = Running::start(&config, limits, timing).await;
+        let refused = Key::generate()
+            .prove(&copy, "https://another.example.com")
+            .await;
+        let let_in = timeout(Duration::from_secs(2), async {
+            while connect_async(copy.url(COMPUTER_PATH)).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(let_in.is_err(), "it is still open");
+        drop(refused);
+        soon("its place", async {
+            while connect_async(copy.url(COMPUTER_PATH)).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn strangers_cant_take_the_sockets_of_computers_that_have_phones() {
     with_database(|config, _| async move {
         // On a copy of its own, so that none of these sockets is still open
@@ -955,6 +988,36 @@ async fn a_removed_phone_goes_before_what_its_computer_asked_earlier() {
         };
         assert_eq!(reason, Reason::Refused);
         assert!(done < 5, "it waited for all that was asked before");
+        assert_eq!(why_closed(&mut phone).await, Reason::Refused);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_that_comes_back_before_it_is_removed_is_closed_again() {
+    with_database(|config, _| async move {
+        let limits = Limits {
+            asks_at_once: 1,
+            ..Limits::default()
+        };
+        let copy = Running::start(&config, limits, Timing::default()).await;
+        let mut computer = Computer::connect(&copy, &Key::generate()).await;
+        let paired = computer.pair().await;
+        for _ in 0..10 {
+            let asked = FromComputer::Register {
+                phone: Uuid::new_v4(),
+                pass: PassHash::of_phone(&Secret::generate()),
+            };
+            say(&mut computer.socket, &asked).await;
+        }
+        let mut phone = paired.come(&copy).await;
+        let who = paired.who();
+        let opened = |told| matches!(told, ToComputer::Opened { .. });
+        while !opened(computer.told().await.unwrap()) {}
+        say(&mut computer.socket, &FromComputer::Remove { who }).await;
+        assert_eq!(why_closed(&mut phone).await, Reason::Refused);
+        let mut phone = paired.come(&copy).await;
+        while !opened(computer.told().await.unwrap()) {}
         assert_eq!(why_closed(&mut phone).await, Reason::Refused);
     })
     .await;

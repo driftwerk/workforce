@@ -20,9 +20,10 @@ const MOST_SPENT: usize = 10_000;
 /// and those phones.
 const KEPT: usize = 5;
 /// Of those, a network gets one in this many of what it may otherwise open.
-const KEPT_SHARE: u32 = 8;
+const KEPT_SHARE: u32 = 4;
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(60 * 60);
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Adds `cost` to what is paid for until `paid`, and says how long to wait
 /// first when `at_once` of it may run ahead.
@@ -196,6 +197,8 @@ pub(crate) enum Subject {
     Network(IpNetwork),
     /// Computers never seen before, an hour.
     NewRooms(IpNetwork),
+    /// Computers never seen before, a day.
+    NewRoomsToday(IpNetwork),
     /// A computer that proved this room is its own.
     Computer(RoomId),
     /// One phone that has a pass to this room. Those that name it without its
@@ -209,6 +212,7 @@ impl Subject {
     fn window(&self) -> Duration {
         match self {
             Self::NewRooms(_) => HOUR,
+            Self::NewRoomsToday(_) => DAY,
             _ => MINUTE,
         }
     }
@@ -218,6 +222,9 @@ impl Subject {
         match self {
             Self::Network(network) => hasher.update(b"n").update(network.to_string().as_bytes()),
             Self::NewRooms(network) => hasher.update(b"r").update(network.to_string().as_bytes()),
+            Self::NewRoomsToday(network) => {
+                hasher.update(b"d").update(network.to_string().as_bytes())
+            }
             Self::Computer(room) => hasher.update(b"c").update(&room.0),
             Self::Phones(room) => hasher.update(b"p").update(&room.0),
             Self::Phone(room, Who::Phone(id)) => {
@@ -402,8 +409,21 @@ mod tests {
     }
 
     #[test]
+    fn new_computers_are_counted_by_the_hour_and_by_the_day() {
+        let network = "192.0.2.1/32".parse().unwrap();
+        let (hour, day) = (Subject::NewRooms(network), Subject::NewRoomsToday(network));
+        assert_eq!(hour.window(), Duration::from_secs(3600));
+        assert_eq!(day.window(), Duration::from_secs(86400));
+        assert_ne!(
+            hour.hash(&[1; 32]),
+            day.hash(&[1; 32]),
+            "the day's last hour ends when the day does"
+        );
+    }
+
+    #[test]
     fn one_network_gets_few_of_the_sockets_that_are_kept() {
-        let doors = Arc::new(Doors::new(100, 32));
+        let doors = Arc::new(Doors::new(100, 16));
         let enter = |last: u8| doors.enter(client(&format!("192.0.2.{last}"))).unwrap();
         let _busy: Vec<_> = (0..80).map(|n| enter(100 + n)).collect();
         let hoards: Vec<_> = (0..5).map(|_| enter(1)).collect();

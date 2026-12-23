@@ -15,11 +15,14 @@ use workforce_phone_link::{RoomId, Who, MAX_MESSAGE};
 
 use crate::limits::{Entered, Subject};
 use crate::room::Room;
+use crate::store::Holding;
 use crate::wire::{read, text, Reader, Wire, Writer};
 use crate::{tag, Relay};
 
 /// Passes a computer may register or remove before it waits for the answers.
 const REQUESTS: usize = 16;
+/// How many times an hour's new computers an address may bring in a day.
+const HOURS_WORTH_A_DAY: u32 = 5;
 
 /// Serves a computer's socket: its proof, and then its room.
 pub(crate) async fn serve(relay: Arc<Relay>, socket: WebSocket, entered: Entered) {
@@ -29,24 +32,30 @@ pub(crate) async fn serve(relay: Arc<Relay>, socket: WebSocket, entered: Entered
         .bytes_per_second
         .saturating_mul(phones.saturating_add(1));
     let mut wire = relay.wire(socket, pace);
+    // Whether refused or done, a computer keeps its place until its socket is
+    // closed.
     match relay
-        .unless_stopping(claim(&relay, &mut wire, entered))
+        .unless_stopping(claim(&relay, &mut wire, &entered))
         .await
     {
-        Ok((room, queue)) => {
-            let holding = room.holding;
-            let reason = hold(&relay, &mut wire, room, queue).await;
+        Ok((holding, leased, passes)) => {
+            let (room, queue) = Room::new(holding, entered, leased);
+            let reason = match room.tell(ToComputer::Ready { passes }).await {
+                Ok(()) => hold(&relay, &mut wire, &room, queue).await,
+                Err(reason) => reason,
+            };
             let _ = tokio::join!(wire.farewell(reason), relay.store.give_up(holding));
         }
         Err(reason) => wire.farewell(reason).await,
     }
 }
 
+/// The room as the computer holds it now, since when, and whose passes open it.
 async fn claim(
     relay: &Relay,
     wire: &mut Wire<WebSocket>,
-    entered: Entered,
-) -> Result<(Arc<Room>, mpsc::Receiver<Message>), Reason> {
+    entered: &Entered,
+) -> Result<(Holding, Instant, Vec<Who>), Reason> {
     let (limits, timing) = (&relay.settings.limits, &relay.settings.timing);
     let id = prove(relay, wire).await?;
     relay
@@ -57,7 +66,15 @@ async fn claim(
     if admitted.is_none() {
         let networks = entered.client().limits(limits.rooms_per_address);
         relay
-            .attempt(networks.map(|(network, most)| (Subject::NewRooms(network), most)))
+            .attempt(networks.flat_map(|(network, most)| {
+                [
+                    (Subject::NewRooms(network), most),
+                    (
+                        Subject::NewRoomsToday(network),
+                        most.saturating_mul(HOURS_WORTH_A_DAY),
+                    ),
+                ]
+            }))
             .await
             .map_err(|reason| match reason {
                 Reason::TooMany => Reason::TooManyNew,
@@ -66,10 +83,8 @@ async fn claim(
     }
     let asked = Instant::now();
     let holding = relay.store.claim(id, &relay.name, timing.lease).await?;
-    let (room, queue) = Room::new(holding, entered, asked);
     let passes = relay.store.passes(id).await?;
-    room.tell(ToComputer::Ready { passes }).await?;
-    Ok((room, queue))
+    Ok((holding, asked, passes))
 }
 
 /// Which room the computer proves is its own.
@@ -104,24 +119,24 @@ pub(crate) fn nonce() -> [u8; 32] {
 async fn hold(
     relay: &Relay,
     wire: &mut Wire<WebSocket>,
-    room: Arc<Room>,
+    room: &Arc<Room>,
     queue: mpsc::Receiver<Message>,
 ) -> Reason {
     let timing = &relay.settings.timing;
     let log =
         tracing::info_span!("room", room = %tag(&room.holding.room), epoch = room.holding.epoch);
-    relay.rooms.enter(&room);
+    relay.rooms.enter(room);
     tracing::info!(parent: &log, "a computer connected");
     let (ask, asked) = mpsc::channel(REQUESTS);
     let reason = tokio::select! {
         Err(reason) = send(&mut wire.writer, queue) => reason,
-        Err(reason) = listen(&mut wire.reader, &room, ask, timing.offer_lasts) => reason,
-        Err(reason) = keep_passes(relay, &room, asked) => reason,
+        Err(reason) = listen(&mut wire.reader, room, ask, timing.offer_lasts) => reason,
+        Err(reason) = keep_passes(relay, room, asked) => reason,
         reason = room.over() => reason,
         () = room.lease_runs_out(timing.lease.saturating_sub(timing.lease_margin)) => Reason::Unavailable,
         () = relay.stopping.cancelled() => Reason::Restarting,
     };
-    relay.rooms.leave(&room);
+    relay.rooms.leave(room);
     room.empty(match reason {
         Reason::Restarting => Reason::Restarting,
         _ => Reason::Away,
