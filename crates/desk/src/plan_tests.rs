@@ -31,6 +31,7 @@ pub(crate) fn plan(state: PlanState) -> Plan {
             PlanState::Proposed => None,
             _ => Some(1),
         },
+        approved_at: None,
         created_at: now,
         updated_at: now,
         result: None,
