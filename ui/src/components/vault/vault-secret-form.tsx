@@ -18,7 +18,8 @@ import {
   type VaultEntryView,
 } from "@/hooks/use-vault";
 import { useAgents, useAgentVaultSet, useAgentVaultMove } from "@/hooks/use-agents";
-import { useIdentities } from "@/hooks/use-identities";
+import { usePeople } from "@/hooks/use-identities";
+import { optionText, personOptions, selfFirst } from "@/lib/people";
 import { useSetMySecret } from "@/hooks/use-my-settings";
 import { useAuthStore } from "@/stores/auth-store";
 import { apiErrorMessage } from "@/lib/api-error";
@@ -77,7 +78,7 @@ export function VaultSecretForm({
 
   const { data: catalogData } = useVaultCatalog();
   const catalog = useMemo(() => catalogData?.entries ?? [], [catalogData]);
-  const { data: identitiesData } = useIdentities();
+  const { data: people } = usePeople();
   const { data: agentsData } = useAgents();
   const memberAgents = useMemo(() => agentsData?.agents ?? [], [agentsData]);
   const currentUser = useAuthStore((s) => s.identity);
@@ -182,16 +183,10 @@ export function VaultSecretForm({
     );
   }, [catalog, isMember]);
 
-  const identities = identitiesData?.identities ?? [];
-  const sortedIdentities = useMemo(() => {
-    const list = [...identities];
-    list.sort((a, b) => {
-      if (a.id === currentUser?.id) return -1;
-      if (b.id === currentUser?.id) return 1;
-      return a.display_name.localeCompare(b.display_name);
-    });
-    return list;
-  }, [identities, currentUser]);
+  const userOptions = useMemo(
+    () => selfFirst(personOptions(people ?? []), currentUser?.id),
+    [people, currentUser],
+  );
 
   const pending =
     vaultSet.isPending ||
@@ -415,10 +410,10 @@ export function VaultSecretForm({
                     onChange={(e) => setUserId(e.target.value)}
                   >
                     <option value="">Select a user…</option>
-                    {sortedIdentities.map((u) => (
-                      <option key={u.id} value={u.id}>
-                        {u.display_name}
-                        {u.id === currentUser?.id ? " (you)" : ""}
+                    {userOptions.map((u) => (
+                      <option key={u.value} value={u.value}>
+                        {optionText(u)}
+                        {u.value === currentUser?.id ? " (you)" : ""}
                       </option>
                     ))}
                   </select>

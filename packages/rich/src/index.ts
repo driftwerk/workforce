@@ -63,3 +63,24 @@ export {
 } from "./spec";
 export { GEOGRAPHY_IDS, type GeographyId } from "./geo/ids";
 export { LEARN_KINDS, validateLearn, type LearnKind, type LearnSpec } from "./learn";
+export {
+  MAX_HTML,
+  MAX_KEY,
+  MAX_PARTS,
+  WIDGET_TONES,
+  WIDGET_VIEW_KINDS,
+  toneOf,
+  validateWidget,
+  viewColumns,
+  widgetFeeds,
+  type FeedColumn,
+  type FeedColumnType,
+  type FeedFrame,
+  type WidgetPart,
+  type WidgetSpec,
+  type WidgetTableColumn,
+  type WidgetTone,
+  type WidgetView,
+  type WidgetViewKind,
+} from "./widget";
+export { WfBars, WfChips, WfStat, WfWidget } from "./WfWidget";

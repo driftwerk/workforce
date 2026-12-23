@@ -13,6 +13,7 @@ pub mod refresh;
 #[cfg(feature = "postgres")]
 pub mod routes;
 pub mod tools;
+pub mod widget;
 
 #[cfg(test)]
 mod tests;
@@ -260,7 +261,8 @@ pub fn free_name(name: &str, taken: &[String]) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
-/// Tells every Desk of `people` that what they watch in the Library changed.
+/// Tells every Desk of `people` that their Library, or what they watch in
+/// it, changed.
 pub(crate) async fn changed(people: &[String]) {
     if let Some(push) = crate::session_push::installed() {
         for person in people {

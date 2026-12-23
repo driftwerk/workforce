@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 
 import { layoutDiagram } from "./diagramLayout";
-import { CHART_GOLDEN_CASES, GOLDEN_CASES, GOLDEN_METRICS } from "./goldens";
+import { CHART_GOLDEN_CASES, GOLDEN_CASES, GOLDEN_METRICS, WIDGET_GOLDEN_CASES } from "./goldens";
 import { validateChart, validateDiagram } from "./spec";
+import { validateWidget } from "./widget";
 
 // The corpora the Rust ports are written against. Asserting them here too means
 // a change to this engine fails on THIS side first, with a readable diff,
@@ -26,6 +27,15 @@ const charts = corpus(
     { default: { input: unknown; result: unknown } }
   >,
 );
+
+const widgets = corpus(
+  import.meta.glob("../../../fixtures/widgets/*.json", { eager: true }) as Record<
+    string,
+    { default: { input: unknown; result: unknown } }
+  >,
+);
+
+const roundTrip = (v: unknown) => JSON.parse(JSON.stringify(v));
 
 describe("golden layouts", () => {
   it("has a committed fixture for every case", () => {
@@ -61,7 +71,6 @@ describe("golden chart validation", () => {
       expect(golden, `run \`npm run goldens\` to create ${name}.json`).toBeDefined();
       // Through JSON so `undefined` optionals drop out and `-0` reads back as
       // `0`, as they do in the file the Rust suite reads.
-      const roundTrip = (v: unknown) => JSON.parse(JSON.stringify(v));
       expect(golden!.input).toStrictEqual(roundTrip(input));
       expect(roundTrip(validateChart(input))).toStrictEqual(golden!.result);
     });
@@ -76,6 +85,31 @@ describe("golden chart validation", () => {
     it(`${name}'s normalised spec, as the hub stages it, validates unchanged`, () => {
       const staged = JSON.parse(JSON.stringify(result.spec));
       expect(JSON.parse(JSON.stringify(validateChart(staged)))).toStrictEqual({ ok: true, spec: result.spec });
+    });
+  }
+});
+
+describe("golden widget validation", () => {
+  it("has a committed fixture for every case", () => {
+    expect([...widgets.keys()].sort()).toEqual(WIDGET_GOLDEN_CASES.map((c) => c.name).sort());
+  });
+
+  for (const { name, input } of WIDGET_GOLDEN_CASES) {
+    it(`${name} still validates exactly as committed`, () => {
+      const golden = widgets.get(name);
+      expect(golden, `run \`npm run goldens\` to create ${name}.json`).toBeDefined();
+      expect(golden!.input).toStrictEqual(roundTrip(input));
+      expect(roundTrip(validateWidget(input))).toStrictEqual(golden!.result);
+    });
+  }
+
+  // The hub keeps a widget as it normalised it, and Desk validates what it
+  // reads again before drawing it, so a normalised spec must come back unchanged.
+  for (const [name, golden] of widgets) {
+    const result = golden.result as { ok: boolean; spec?: unknown };
+    if (!result.ok) continue;
+    it(`${name}'s normalised spec, as the hub keeps it, validates unchanged`, () => {
+      expect(roundTrip(validateWidget(roundTrip(result.spec)))).toStrictEqual({ ok: true, spec: result.spec });
     });
   }
 });

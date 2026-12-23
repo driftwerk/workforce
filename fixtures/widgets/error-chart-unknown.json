@@ -1,0 +1,21 @@
+{
+  "input": {
+    "parts": [
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "chart",
+          "chart": "donut",
+          "x": "a",
+          "y": [
+            "b"
+          ]
+        }
+      }
+    ]
+  },
+  "result": {
+    "ok": false,
+    "error": "part 1: \"chart\" must be one of pie, bar, line, area, scatter"
+  }
+}

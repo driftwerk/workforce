@@ -1,0 +1,10 @@
+{
+  "input": {
+    "title": "Empty",
+    "parts": []
+  },
+  "result": {
+    "ok": false,
+    "error": "a widget needs \"parts\", at least one"
+  }
+}

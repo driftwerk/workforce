@@ -143,6 +143,7 @@ Nothing is cached in process.
   Exactly one replica fetches a feed at a time, so Datadog is never asked twice. After the run, `settle` writes the frame or the error, clears the lease and sets `next_at`.
 - **On open.** A read is a watch, so a stale feed someone opens is taken by the next pass (within 5 s) under the same lease. The read returns the current frame with `refreshing: true`, and the push tells Desk when the new one lands.
 - **Push.** When `settle` changes the fingerprint, the hub signals `DeskSignal::Library` to each person watching the feed. The signal travels through `session_push` over NATS to every replica's `/ws/desk` links. Desk then reads again, asking only for the feeds it watches and sending the fingerprints it has, and gets back only the frames that changed.
+- **The Library itself.** Saving, publishing or removing an item signals `DeskSignal::Library` to its owner too, so every Desk of theirs reads their Library list again (phase 2).
 - **Watch.** A read is a watch: `POST /api/desk/library/feeds/read` upserts `(feed, person, until = now + 2 min)`. Desk reads every 60 s while a feed is on screen, so a closed screen stops the refreshing within 2 minutes.
 
 ### Widget
@@ -171,10 +172,23 @@ A widget is presentation only. Its spec is a small declarative document that Des
 
 **Tones.** `good`, `warn`, `bad`, `accent` and `default` map to Desk's tokens (`--done`, `--working`, `--blocked`, `--signal`, `--muted`). The diagram's tone names are reused.
 
-**Validation.** `library::widget::validate(&Value) -> Result<WidgetSpec, String>` in Rust, and `validateWidget` in `@workforce/rich`, accept and refuse the same documents. The golden corpus `fixtures/widgets/*.json` is run by both, as `fixtures/charts` already is for charts.
-- At most 12 parts.
+**Drawing a view from a frame** (`widgetViews.ts`, pure and tested, so `WfWidget` only draws):
+- `stat` takes the first row; a numeric `delta` is signed and takes the `unit`.
+- `chart` plots the first `MAX_POINTS` rows; empty or non-numeric cells plot as 0, and a scatter skips rows without numeric x and y. Series are named by `series_labels`, else their column's label.
+- `bars` and `chips` show the first 50 rows and say so when there are more. A bar's length is its value over its row's `max`, else over the largest value.
+- `stages` sorts by `order` (numbers numerically), and each step reads "Build (running)", so the state isn't told by colour alone.
+- `flow` makes a node per distinct `from`/`to` value, and a row's `tone` colours the node it points at. Both diagrams stop at the diagram limits and say how much they show.
+- A part with no frame yet says "Waiting for its data…"; one whose feed has no rows says so; a `custom` part says it's made with custom code until phase 4 draws it.
+
+**Validation.** `library::widget::validate(&Value) -> Result<WidgetSpec, String>` in Rust, and `validateWidget` in `@workforce/rich`, accept and refuse the same documents. The golden corpus `fixtures/widgets/*.json` is generated from the TypeScript validator (`npm run goldens`) and run by both, as `fixtures/charts` already is for charts.
+- At most 12 parts. A part's `feed` is a hyphenated feed id, kept lower-case.
+- A column a view names is a key as feeds make them: letters, digits and `_`, at most 64.
+- Optional labels (`title`, `unit`, `series_labels`, a table column's `label`) are trimmed and cut to `MAX_LABEL` characters, as diagram labels are; unknown fields are dropped. A chart keeps `stacked` and `horizontal` only where they mean something (not on a pie or scatter; `horizontal` only on a bar).
+- A `custom` view's `html` is at most 65536 characters.
 - Every `feed` must name a feed of the owner on the same hub.
-- Every column a view names must be in that feed's current schema. This is checked at save time against the feed's latest frame, and again at render time; a missing column renders "This widget needs the column 'month', which its feed no longer has."
+- Every column a view names must be in that feed's current schema. This is checked at save time against the feed's latest frame (when it was made from the version the feed runs), else the columns its `select` takes; a feed with neither (a skill that answers a frame, never fetched) is checked when it has data, and the save says so. It's checked again at render time; a missing column renders "This widget needs the column 'month', which its feed no longer has."
+- A shared widget shows its feeds to everyone on the hub, so saving one with `shared: true` is refused while any of its feeds isn't shared. Publishing a version checks its feeds again, as saving does.
+- Optional labels are trimmed as JavaScript trims, in Rust too, so both sides drop the same ones. A `text` view's markdown draws a remote image only as a link, whatever the host allows.
 - Labels follow the rich limits (`MAX_LABEL`).
 
 **Custom code, the escape hatch.** A `custom` view is HTML that an agent wrote. It is rendered only inside `<iframe sandbox="allow-scripts" srcdoc=…>`:
@@ -227,10 +241,12 @@ Changes are compare-and-swapped on `revision`. A stale save gets the current das
 
 ### Library
 
-The Library lists widgets, apps and feeds, filtered by kind, by status (All, Published or Draft) and by search over name, description, source tool and column names. Each item shows:
+The Library lists widgets, apps and feeds, filtered by kind, by status (All, Published or Draft) and by search over name, description, source tool and column names. `library.list` and `GET /api/desk/library` give each item `mine` (the reader owns it, so may publish, change or delete it), its `wired` (a feed's tool and refresh and its inputs; a widget's feeds, each with its name, tool and refresh, or a null name once removed) and its `used_by` (the reader's items that read it: widgets and feeds that take a feed as an input; dashboards join in phase 3). The route also gives each item's live `spec`, for the cards; `GET /api/desk/library/{id}` gives the same `wired` and `used_by` on its `entry`. Each item shows:
 - what it's wired to: its feeds, their tools and their refresh, and an app's actions;
 - where it's used: the dashboards that place it, counted from placements on the person's own hub;
 - its look: "Follows the dashboard's theme".
+
+The aside shows a widget live (`WfWidget`, its feeds watched through `useFeeds` while it's open; the owner sees their newer draft), and a feed's latest rows. Cards carry a small decorative strip drawn from their views' kinds, not a live render, so a Library page watches only the feeds of the item that's open.
 
 ### Versions and drafts
 
