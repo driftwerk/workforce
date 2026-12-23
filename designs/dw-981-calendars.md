@@ -134,7 +134,7 @@ Calendar contents are personal, the same as mail.
 - **Desk calendars** save straight away, with Undo in the UI (phase 4 adds Undo to moves; phase 1 has Undo for quick-create and delete).
 - **Agents** writing to a connected calendar go through the normal tool dispatch. `calendar.create_event`, `update_event` and `delete_event` hold a call to a connected calendar for the person with `Tool::approval_requirement_for`, which the gate composes last, so no policy or saved allow can skip it. `Tool::approval_view` renders it on the real card in plain words ("add an event to Work (Google, work account)", with Title, When, Calendar, Guests). After the go-ahead, the tool runs the source's own write (for Google, `google.calendar.create|update|delete` from the agent's registry, in the same turn and as the same person).
 - **The Google tools' own card.** `google.calendar.create`, `update` and `delete` get `ViewSpec`s in `tool_helpers::VIEWS`, so an agent calling them directly also gets a plain-words card.
-- **The person in the UI** (phase 4): moving, resizing or quick-creating on a connected calendar posts to `POST /api/desk/calendars/act`. The hub runs the matching `calendar.*` call as the person through the full tool path in the boss's agent. The person's click is the go-ahead for exactly that call (DW-970); a call that still needs asking (an agent acting on its own, a stale version) lands as a batch and Desk shows that `BatchCard` inside the popover. A successful act keeps its inverse in `calendars.undo` for 10 minutes for the toast's Undo.
+- **The person in the UI** (phase 4): moving, resizing, creating or deleting on any calendar they can write to posts to `POST /api/desk/calendars/act`. A Desk calendar's change is made at once. A connected calendar's is checked up front (Google's "this and following" is refused in words before anything is asked), then filed as a real approval on the person's Floor card (origin `calendars.act`, no chat message), which Desk shows beside the grid as a `BatchCard`. The decision or lapse is taken out of `resume_turn` before any agent turn: the replica that claims an approval runs the matching `calendar.*` call as the person through the full tool path, so nothing waits in memory. Each change keeps its inverse in `calendars.undo` for 10 minutes for Undo (`POST /api/desk/calendars/acts/{id}/undo`): revision-guarded writes on a Desk calendar (409 when it changed since), a new asked change on a Google one. Mac and iCloud changes are asked and made through the same path but keep no inverse, so they offer no Undo. `GET /api/desk/calendars/acts/{id}` says where a change stands.
 
 ### Calendar refs
 
@@ -233,9 +233,9 @@ CREATE UNIQUE INDEX views_name ON views (owner, lower(name));
 - The Library's and the calendars' stores share one `identity_lifecycle::OwnedRows` supertrait (`people`, `held`, `reassign`, `forget`), and one `records::ByOwner` holding serves both categories, so the merge and delete code isn't copied.
 - **Phase 2:** `V002__mirrored.sql` adds `mirrored (calendar, key, uid, occurrence, event jsonb, starts_at, ends_at, PRIMARY KEY (calendar, key))` and `mirror_state (calendar, synced_from, synced_to, synced_at, fingerprint)`. A send replaces a calendar's rows in one transaction; the fingerprint says whether what it shows changed, so only a real change signals.
 - **Phase 3:** `V003__caldav.sql` adds `caldav_items (calendar, href, etag, uid, unknown, PRIMARY KEY (calendar, href))`: each resource's version, for deltas and `If-Match`, and the time zones it names that the hub doesn't know, so the calendar says them as a link does even when only some resources are read again. An iCloud calendar's events, sync token (`etag`) and `getctag` (`modified`) live in its `ics_snapshots` row, so `take_due`/`settle` serve both.
-- **Phase 4:** `V004__undo.sql` adds `undo (id, owner, call jsonb, inverse jsonb, done_at, undone_at)`.
+- **Phase 4:** `V004__undo.sql` adds `undo (id, calendar → calendars ON DELETE CASCADE, call jsonb, state, inverse jsonb, said, created_at, done_at, undone_at)`. Its owner is its calendar's, so identity moves and erasure follow the calendar.
 - **Identity merge and delete:** `reassign(from, into)` moves calendars and views (renaming a clashing view "Name (2)"); `forget(owner)` deletes them (events and snapshots cascade); suspend changes no rows, and reads as a suspended person stop because the runner asks `held` first.
-- **Pruning:** ics snapshots of deleted calendars cascade; phase 4's undo rows older than a day are pruned hourly on every replica (by age, so twice is harmless).
+- **Pruning:** ics snapshots of deleted calendars cascade; phase 4's undo rows older than a day are pruned hourly on every replica (by age, so twice is harmless), and a change still asking long after its approval lapsed (the hub stopped first) is ended as not made.
 
 ## ics subscriptions
 
@@ -359,8 +359,8 @@ The Google reads use `library::refresh::Runner`'s production `HubRunner` path, g
 
 ## Phase 4: moving and editing with ask-first and Undo
 
-- Drag to move and drag the bottom edge to resize in day and week; drag between days in month. Desk calendars save straight away; connected ones post `POST /api/desk/calendars/act` and show the real `BatchCard` in the popover when it asks.
-- Undo on every successful write for 10 minutes (`calendars.undo`).
+- Drag to move and drag the bottom edge to resize in day and week; drag between days in month. A focused event moves the same way from the keyboard: Alt+arrows move it (a quarter hour up or down, a day across, a week up or down in month), and Alt+Shift+arrows pull its end (a quarter hour up or down, a day across). Every change posts `POST /api/desk/calendars/act`: Desk calendars save straight away; connected ones show the real `BatchCard` beside the grid while it asks.
+- Undo for 10 minutes (`calendars.undo`) on every change to a Desk or Google calendar, unless the event changed since (a Desk event's revision, a Google event's `updated`); a removed repeating Google event and Mac and iCloud changes offer none.
 - Recurring edits ask "This event / This and following / All events".
 - The quick-create popover offers every writable calendar.
 

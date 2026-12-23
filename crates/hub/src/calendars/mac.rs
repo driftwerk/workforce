@@ -498,8 +498,8 @@ pub fn start(parts: &Parts, cancel: CancellationToken) {
     });
 }
 
-/// A change to a Mac event an agent asks for, once the person let it go
-/// ahead.
+/// A change to a Mac or iCloud event an agent asks for, once the person
+/// let it go ahead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     Create(Fields),
@@ -624,6 +624,11 @@ fn ask_for(on_mac: &str, change: Change, moved: Option<DateTime<Utc>>) -> Result
             }
         }
     })
+}
+
+/// Whether `change` to the Mac calendar `on_mac` can be asked of Desk.app.
+pub(super) fn checked(on_mac: &str, change: Change) -> Result<(), String> {
+    ask_for(on_mac, change, None).map(drop)
 }
 
 /// Makes `change` to the Mac calendar `calendar` through Desk.app, then
