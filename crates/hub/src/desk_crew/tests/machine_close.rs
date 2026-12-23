@@ -1,7 +1,7 @@
 //! A close the person asked for of a session on one of their machines
 //! (DW-1100): their Desk's boss closes it through the relay, whoever runs
-//! it there and below Act fully too, and a cleanup with no names closes
-//! every one it has there. The boss's own close keeps its rules, a boss on
+//! it there and at every level, and a cleanup with no names closes every
+//! one it has there. The boss's own close keeps its rules, a boss on
 //! another hub carries no ask of theirs, and nothing closes as the grant
 //! settles.
 
@@ -62,10 +62,10 @@ fn is_open(d: &Desk, s: uuid::Uuid) -> bool {
 }
 
 /// On devbox, under a plan's grant at Act: the person's Desk's boss closes
-/// what the person asked, whoever runs it; its own close of one is still
-/// the person's; a boss on another hub can't carry the person's ask; a
-/// cleanup with no names closes what the boss has there and nothing else;
-/// and the grant settling closes nothing.
+/// what the person asked, whoever runs it, even at Watch; its own close of
+/// one is still the person's; a boss on another hub can't carry the
+/// person's ask; a cleanup with no names closes what the boss has there and
+/// nothing else; and the grant settling closes nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_person_asked_close_of_a_machine_session_closes_it_through_the_relay() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -130,15 +130,16 @@ async fn the_person_asked_close_of_a_machine_session_closes_it_through_the_relay
         assert_eq!(status, ServedStatus::Refused, "{body}");
         assert!(is_open(&d, own));
 
-        // Asked by the person, the one they took back closes at Act, sent
-        // as Desk's native side carries it from the person's Mac.
+        // Asked by the person, the one they took back closes even with its
+        // boss at Watch, sent as Desk's native side carries it from the
+        // person's Mac.
         let app = super::super::relay::routes(Arc::clone(&crew.state), Arc::clone(&crew));
         let out = post(
             &app,
             &crew.state.auth_token,
             json!({"group": group, "tool": super::super::closing::TOOL, "boss": "local:desk",
                    "linkId": relay, "id": uuid::Uuid::new_v4().to_string(),
-                   "level": "act", "act": {}, "input": one(taken_back, true)}),
+                   "level": "watch", "act": {}, "input": one(taken_back, true)}),
         )
         .await;
         assert_eq!(out["status"], "ok", "{out}");
@@ -157,6 +158,14 @@ async fn the_person_asked_close_of_a_machine_session_closes_it_through_the_relay
         assert_eq!(status, ServedStatus::Ok, "{body}");
         assert_eq!(body["done"].as_array().map(Vec::len), Some(3), "{body}");
         assert_eq!(body["not_done"], json!([]), "{body}");
+        let mut closing: Vec<String> = serde_json::from_value(body["closing"].clone()).unwrap();
+        closing.sort();
+        let mut swept_ids: Vec<String> = [own, swept, also_swept]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        swept_ids.sort();
+        assert_eq!(closing, swept_ids, "{body}");
         for s in [own, swept, also_swept] {
             assert!(!is_open(&d, s), "{body}");
         }

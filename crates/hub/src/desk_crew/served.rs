@@ -1421,7 +1421,8 @@ impl CrewHub {
     /// A cleanup the person asked the home's boss for with no names: every
     /// session of `g` it still has here ([`CrewHub::cleanup_of`]), each
     /// closed at once as its own close is, and what it leaves open, with
-    /// why.
+    /// why; `closing` names those it closed or will once their tool call
+    /// ends, for the home to look at again ([`CrewHub::follow_machine_close`]).
     async fn served_cleanup(
         self: &Arc<Self>,
         input: &Value,
@@ -1454,31 +1455,31 @@ impl CrewHub {
                     (id, closed)
                 }
             });
-        let (done, not_done) = futures::future::join_all(closes).await.into_iter().fold(
-            (Vec::new(), Vec::new()),
-            |(mut done, mut not_done), (id, closed)| {
-                match closed {
-                    Ok((ServedStatus::Ok, said)) => done.push(said["done"].clone()),
-                    Ok((_, said)) => {
-                        not_done.push(json!({ "session_id": id.to_string(), "why": said }))
-                    }
-                    Err(why) => not_done.push(json!({ "session_id": id.to_string(), "why": why })),
-                }
-                (done, not_done)
-            },
-        );
-        let left_open: Vec<Value> = cleanup
+        let closes: Vec<(String, Result<Value, Value>)> = futures::future::join_all(closes)
+            .await
+            .into_iter()
+            .map(|(id, closed)| {
+                let closed = match closed {
+                    Ok((ServedStatus::Ok, said)) => Ok(said["done"].clone()),
+                    Ok((_, said)) => Err(said),
+                    Err(why) => Err(Value::from(why)),
+                };
+                (id.to_string(), closed)
+            })
+            .collect();
+        let closing = json!(closes
+            .iter()
+            .filter(|(_, closed)| closed.is_ok())
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>());
+        let left: Vec<(Uuid, &'static str)> = cleanup
             .left
             .into_iter()
             .filter(|(id, _)| self.in_grant(g, *id))
-            .map(|(id, why)| {
-                json!({ "session_id": id.to_string(), "name": self.session_name(id), "why": why })
-            })
             .collect();
-        Ok((
-            ServedStatus::Ok,
-            json!({ "done": done, "not_done": not_done, "left_open": left_open }),
-        ))
+        let mut said = self.cleared(closes, &left);
+        said["closing"] = closing;
+        Ok((ServedStatus::Ok, said))
     }
 
     /// What a call left to the person, `why`, comes to: a card put before

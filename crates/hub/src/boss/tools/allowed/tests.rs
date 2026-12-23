@@ -319,6 +319,18 @@ fn the_persons_update_settings_change_on_their_word_at_every_level_and_are_a_car
 }
 
 #[test]
+fn a_close_the_person_asked_for_in_their_own_words_runs_at_every_level() {
+    for level in LEVELS {
+        for on in [true, false] {
+            for style in [WorkStyle::Direct, WorkStyle::SessionsOnly] {
+                let run = allowed(level, &act(on), style, &Acting::PersonsClose);
+                assert_eq!(run, Allowed::Run, "{level:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_desk_plan_is_its_own_rules_to_weigh_at_every_level_but_watch() {
     for on in [true, false] {
         for style in [WorkStyle::Direct, WorkStyle::SessionsOnly] {

@@ -79,18 +79,6 @@ pub(crate) enum Doing {
     Tool { tool: &'static str, input: Value },
 }
 
-/// `input` without the person's preferences it cites: they are this hub's,
-/// and a machine never weighs one it doesn't keep.
-fn unpreferred(input: &Value) -> Value {
-    let mut sent = input.clone();
-    if let Some(o) = sent.as_object_mut() {
-        for f in super::preferences::ACT_FIELDS {
-            o.remove(f);
-        }
-    }
-    sent
-}
-
 /// What a done call came to.
 #[derive(Debug)]
 pub(crate) enum Outcome {
@@ -186,7 +174,14 @@ impl CrewHub {
     ) -> Result<Weighed, String> {
         let agent = b.service.agent_id.as_str();
         if let Some(weighed) = self.weigh_machine(b, tool, input)? {
-            return Ok(weighed);
+            let acting = match tool == super::closing::TOOL {
+                true => {
+                    let asked = input["person_asked"].as_bool().unwrap_or(false);
+                    self.close_acting(asked, c).await
+                }
+                false => weighed.acting,
+            };
+            return Ok(Weighed { acting, ..weighed });
         }
         // A ticket of an open plan changes through its plan.
         if tool == super::tickets::EDIT {
@@ -248,7 +243,7 @@ impl CrewHub {
         let about = about(&prepared.action);
         let rules = match acting {
             Acting::Updates { theirs: true } => None,
-            Acting::Control(Control::End { charge: true }) => {
+            Acting::Control(Control::End { charge: true }) | Acting::PersonsClose => {
                 Some(self.ending_rules(&prepared.action, &b.oversight))
             }
             _ => Some(self.gate(&prepared.action, &b.oversight)),
@@ -329,7 +324,7 @@ impl CrewHub {
         };
         let grant = CrewTool::named(self, tool, b.service.agent_id.as_str(), &b.oversight.scope)
             .grant_for(self, b, machine, id)?;
-        let mut sent = unpreferred(input);
+        let mut sent = super::preferences::unpreferred(input);
         sent["session_id"] = json!(id.to_string());
         Ok(Some(Weighed {
             acting,
@@ -383,7 +378,7 @@ impl CrewHub {
             Action::StartSession { .. } | Action::TakeOn { .. } => Acting::Start { from: false },
             Action::Handoff { .. } => Acting::Start { from: true },
             // The person's ask to close one is theirs, whoever runs it.
-            Action::Close { asked: true, .. } => Acting::Control(Control::End { charge: true }),
+            Action::Close { asked: true, .. } => self.close_acting(true, c).await,
             Action::Stop { session }
             | Action::Close { session, .. }
             | Action::Release { session, .. } => Acting::Control(Control::End {
@@ -428,15 +423,31 @@ impl CrewHub {
             Action::MachineRun { .. } => Acting::MachineRun,
             Action::Preference { tool, .. } if tool == super::cadence_tool::NAME => {
                 Acting::Updates {
-                    theirs: match self.bosses() {
-                        Some(bosses) => crate::boss::updates::heard(bosses.store.as_ref(), c).await,
-                        None => false,
-                    },
+                    theirs: self.heard(c).await,
                 }
             }
             Action::Preference { .. }
             | Action::ChangeOversight { .. }
             | Action::Escalate { .. } => Acting::Preference,
+        }
+    }
+
+    /// Whether the turn of `c` now running was given the person's own
+    /// words alone ([`crate::boss::updates::heard`]).
+    async fn heard(&self, c: &Conversation) -> bool {
+        match self.bosses() {
+            Some(bosses) => crate::boss::updates::heard(bosses.store.as_ref(), c).await,
+            None => false,
+        }
+    }
+
+    /// How a close is weighed: as the person's own when they asked for it
+    /// (`asked`) in the words the turn of `c` was given; else as an end of
+    /// a session the boss runs, which its level holds.
+    async fn close_acting(&self, asked: bool, c: &Conversation) -> Acting {
+        match asked && self.heard(c).await {
+            true => Acting::PersonsClose,
+            false => Acting::Control(Control::End { charge: true }),
         }
     }
 
@@ -604,35 +615,30 @@ impl CrewHub {
                 return Err("Say which session to close (session_id, or session_ids for several), or set person_asked when the person asked you to clean up.".into())
             }
         };
-        let left_open: Vec<Value> = left
-            .iter()
-            .map(|(id, why)| json!({ "session_id": id.to_string(), "name": self.session_name(*id), "why": why }))
-            .collect();
-        if close.is_empty() && left_open.is_empty() && machines.is_empty() {
+        if close.is_empty() && left.is_empty() && machines.is_empty() {
             return Ok(json!("Nothing to close: you have no session open."));
         }
-        let mut done = Vec::new();
-        let mut not_done = Vec::new();
+        let mut closes = Vec::new();
         for id in close {
             let mut one = input.clone();
             if let Some(o) = one.as_object_mut() {
                 o.remove("session_ids");
                 o.insert("session_id".into(), json!(id));
             }
-            match Box::pin(self.act_conversing(store, c, since, b, super::closing::TOOL, &one))
-                .await
-            {
-                Ok(said) => done.push(said),
-                Err(why) => not_done.push(json!({ "session_id": id, "why": why })),
-            }
+            let closed =
+                Box::pin(self.act_conversing(store, c, since, b, super::closing::TOOL, &one))
+                    .await
+                    .map_err(Value::from);
+            closes.push((id, closed));
         }
         let sent = {
-            let mut sent = unpreferred(input);
+            let mut sent = super::preferences::unpreferred(input);
             if let Some(o) = sent.as_object_mut() {
                 o.remove("session_ids");
             }
             sent
         };
+        let acting = self.close_acting(person_asked, c).await;
         let on_machines = machines.into_iter().map(|(machine, grant)| {
             let doing = Doing::Machine {
                 tool: super::closing::TOOL,
@@ -640,9 +646,10 @@ impl CrewHub {
                 grant,
                 input: sent.clone(),
             };
+            let acting = acting.clone();
             async move {
                 let w = Weighed {
-                    acting: Acting::Control(Control::End { charge: true }),
+                    acting,
                     about: Vec::new(),
                     rules: None,
                     doing,
@@ -660,7 +667,7 @@ impl CrewHub {
             }
         });
         let on_machines = futures::future::join_all(on_machines).await;
-        let mut said = json!({ "done": done, "not_done": not_done, "left_open": left_open });
+        let mut said = self.cleared(closes, &left);
         if !on_machines.is_empty() {
             said["machines"] = Value::Array(on_machines);
         }
@@ -735,7 +742,12 @@ impl CrewHub {
                     &format!("{machine}'s answer"),
                 );
                 match answer.status {
-                    super::served::ServedStatus::Ok => Ok(Outcome::Done(json!(said))),
+                    super::served::ServedStatus::Ok => {
+                        if *tool == super::closing::TOOL {
+                            self.follow_machine_close(machine, agent, input, &answer.body);
+                        }
+                        Ok(Outcome::Done(json!(said)))
+                    }
                     super::served::ServedStatus::Refused => Err(Refused::other(format!(
                         "Not sent: {}",
                         super::relay::older(machine, tool, &answer).unwrap_or(said)
