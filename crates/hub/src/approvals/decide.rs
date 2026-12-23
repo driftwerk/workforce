@@ -109,7 +109,7 @@ pub(crate) async fn decide(
     choice: PermissionChoice,
 ) -> Result<Decided, DecideError> {
     let (svc, store) = kept_in(registry)?;
-    let decided = claim_decision(&svc, &store, request_id, decider, choice)?;
+    let decided = claim_decision(registry, &svc, &store, request_id, decider, choice)?;
     if let Decided::Resolved(row) = &decided {
         settle(registry, svc, store, vec![(row.clone(), choice)], decider);
     }
@@ -127,7 +127,9 @@ pub(crate) async fn decide_many(
     let (svc, store) = kept_in(registry)?;
     let decided: Vec<_> = decisions
         .iter()
-        .map(|(request_id, choice)| claim_decision(&svc, &store, request_id, decider, *choice))
+        .map(|(request_id, choice)| {
+            claim_decision(registry, &svc, &store, request_id, decider, *choice)
+        })
         .collect();
     let resolved = decided
         .iter()
@@ -146,6 +148,7 @@ pub(crate) async fn decide_many(
 /// Claim `request_id` for `decider`'s `choice`, first-wins across replicas:
 /// whether this decision resolved it.
 fn claim_decision(
+    registry: &Arc<AgentRegistry>,
     svc: &AgentService,
     store: &Arc<dyn PendingApprovalStore>,
     request_id: &str,
@@ -166,6 +169,19 @@ fn claim_decision(
             return Err(DecideError::NotOffered(why));
         }
     }
+    // A grant of a skill's tools: checked before the decision is claimed,
+    // made only by the person's decision that wins it.
+    let granting = match row.tool_name == super::grant::TOOL {
+        true => {
+            let Decider::Person(person) = decider else {
+                return Err(DecideError::NotOffered("Decide this in Desk."));
+            };
+            let asker =
+                super::resume::resume_service(registry, &row).ok_or(DecideError::Unknown)?;
+            super::grant::check(&asker, &row, person, choice)?
+        }
+        false => None,
+    };
     let won = store
         .claim(request_id, outcome_of(choice), &decider.resolver_id(svc))
         .map_err(DecideError::Failed)?;
@@ -174,6 +190,9 @@ fn claim_decision(
         return Ok(Decided::AlreadyResolved(row));
     }
     super::approvers_changed(targets.iter().map(|t| t.approver_id.as_str()));
+    granting
+        .as_ref()
+        .map_or(Ok(()), super::grant::Granting::make)?;
     Ok(Decided::Resolved(row))
 }
 
@@ -596,6 +615,10 @@ fn batch_json(
             }))
             .collect::<Vec<_>>(),
         "pending": rows.iter().filter(|row| row.is_pending()).count(),
+        "grant": (first.tool_name == super::grant::TOOL)
+            .then(|| super::resume::resume_service(registry, first))
+            .flatten()
+            .map(|service| super::grant::offered(&service, person)),
         "trustable": trust.is_some(),
         "trusted_until": trusted_until,
         "place": rows.iter().find_map(|row| row.card.as_ref()).map(|card| json!({

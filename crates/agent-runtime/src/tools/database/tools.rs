@@ -65,11 +65,16 @@ fn instance_arg(input: &Value) -> Option<&str> {
 }
 
 fn sql_arg(input: &Value) -> Result<&str> {
-    input["sql"]
+    let sql = input["sql"]
         .as_str()
         .map(|s| s.trim().trim_end_matches(';').trim())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| eyre!("`sql` is required and must be a non-empty string"))
+        .ok_or_else(|| eyre!("`sql` is required and must be a non-empty string"))?;
+    // MySQL reads one as the end of the text, and drops what follows.
+    match sql.contains('\0') {
+        true => Err(eyre!("`sql` can't contain a NUL character")),
+        false => Ok(sql),
+    }
 }
 
 fn str_arg<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
@@ -594,7 +599,12 @@ impl DbTool for ExecuteTool {
         "database.execute"
     }
     fn tool_description(&self) -> &'static str {
-        "Run a writing statement (INSERT/UPDATE/DELETE/DDL) against a WRITABLE database instance. \
+        "Run one writing statement (INSERT/UPDATE/DELETE/DDL) against a WRITABLE database instance, \
+         in a transaction that is committed for you. Several statements in one call are refused and \
+         none of them runs: send one per call. On MySQL a schema change, or a procedure that \
+         commits, can't be rolled back, and a table that doesn't support transactions (MyISAM) \
+         keeps what a failed statement wrote. A statement Postgres can't run inside a \
+         transaction (VACUUM, CREATE INDEX CONCURRENTLY, CREATE DATABASE, ALTER SYSTEM) fails. \
          Requires the SystemAdmin role, an instance with writes enabled, and per-call approval. \
          Use database.query for reads."
     }
@@ -602,7 +612,7 @@ impl DbTool for ExecuteTool {
         json!({
             "type": "object",
             "properties": {
-                "sql": { "type": "string", "description": "The writing statement to run." },
+                "sql": { "type": "string", "description": "The one writing statement to run." },
                 "instance": instance_schema_prop()
             },
             "required": ["sql"]
@@ -646,7 +656,6 @@ impl DbTool for ExecuteTool {
         Ok(json!({
             "instance": cfg.name,
             "rows_affected": outcome.rows_affected,
-            "statements": outcome.statements,
         }))
     }
 }
@@ -715,6 +724,7 @@ mod tests {
         );
         assert!(sql_arg(&json!({"sql": "  "})).is_err());
         assert!(sql_arg(&json!({"sql": ";"})).is_err());
+        assert!(sql_arg(&json!({"sql": "SELECT 1;\0SELECT 2"})).is_err());
         assert!(sql_arg(&json!({})).is_err());
     }
 

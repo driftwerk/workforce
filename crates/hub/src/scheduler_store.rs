@@ -1,4 +1,4 @@
-//! Persistence backend for the scheduler's job list.
+//! Persistence backend for the scheduler's job list and its run history.
 //!
 //! The file backend keeps today's per-agent `{workspace}/scheduler/jobs.json`
 //! (whole-list atomic rewrite). The Postgres backend stores one row per job
@@ -7,15 +7,26 @@
 //! whole-file model cannot avoid. Backend selection is `[scheduler_store]
 //! backend = "file" (default) | "postgres"` — explicit opt-in, because the
 //! Postgres path needs a `migrate-scheduler` backfill first.
+//!
+//! Run history lives where the jobs do: the file backend holds this
+//! process's latest runs in memory (and appends each to
+//! `{workspace}/scheduler/run-history.jsonl`), the Postgres backend keeps
+//! each job's latest runs in a table every instance reads.
 
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use eyre::{bail, Context, Result};
+use tracing::warn;
 use workforce_common::settings::WorkforceConfig;
 
-use crate::scheduler::ScheduledJob;
+use crate::scheduler::{JobRunRecord, ScheduledJob};
+
+/// The latest runs kept: of all an agent's jobs in the file backend's
+/// memory, of each job in Postgres; and the most [`JobStore::runs`] answers.
+pub const RUNS_KEPT: usize = 100;
 
 #[cfg(feature = "postgres")]
 pub mod postgres;
@@ -55,17 +66,83 @@ pub trait JobStore: Send + Sync {
     /// Whether other hub instances can write this store too — when true the
     /// scheduler periodically refreshes its in-memory list from it.
     fn is_shared(&self) -> bool;
+    /// Keep `run`, dropping the oldest past [`RUNS_KEPT`]. A shared store
+    /// keeps nothing for a job it no longer holds.
+    async fn record_run(&self, run: &JobRunRecord) -> Result<()>;
+    /// The latest [`RUNS_KEPT`] runs of `job`, or of every job, oldest first.
+    async fn runs(&self, job: Option<&str>) -> Result<Vec<JobRunRecord>>;
+    /// The latest `n` runs of each of `jobs`, oldest first.
+    async fn latest_runs(&self, jobs: &[String], n: usize) -> Result<Vec<JobRunRecord>>;
+    /// Drop every run of `jobs`, which are being forgotten: a run's output is
+    /// its person's.
+    async fn forget_runs(&self, jobs: &[String]);
 }
 
 /// Today's behaviour: the whole job list as pretty JSON, written to a temp
-/// file and renamed into place.
+/// file and renamed into place. Its runs are this process's own.
 pub struct FileJobStore {
     path: PathBuf,
+    /// Also held while the run log is written, so a rewrite of it loses no
+    /// run appended meanwhile.
+    runs: tokio::sync::Mutex<VecDeque<JobRunRecord>>,
 }
 
 impl FileJobStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            runs: tokio::sync::Mutex::default(),
+        }
+    }
+
+    fn run_log(&self) -> PathBuf {
+        run_log_path(&self.path)
+    }
+}
+
+/// Where the file backend logs an agent's runs: beside its `jobs_file`.
+pub fn run_log_path(jobs_file: &Path) -> PathBuf {
+    jobs_file.with_file_name("run-history.jsonl")
+}
+
+fn append_to_run_log(path: &Path, run: &JobRunRecord) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let line = serde_json::to_string(run).context("encoding a run")?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| writeln!(file, "{line}"))
+        .with_context(|| format!("appending to {}", path.display()))
+}
+
+/// Rewrite the run log at `path` with only the runs of the jobs `keep`
+/// admits; a line that is no run is kept.
+fn rewrite_run_log(path: &Path, keep: impl Fn(&str) -> bool) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let kept: String = raw
+        .lines()
+        .filter(|line| {
+            serde_json::from_str::<JobRunRecord>(line).map_or(true, |run| keep(&run.job_id))
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let staged = path.with_extension("jsonl.rewrite");
+    let written = workforce_common::private_fs::private_file_options()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&staged)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, kept.as_bytes()))
+        .and_then(|()| std::fs::rename(&staged, path));
+    if let Err(e) = written {
+        warn!(error = %e, path = %path.display(), "Rewriting scheduler run history failed");
     }
 }
 
@@ -95,6 +172,59 @@ impl JobStore for FileJobStore {
     fn is_shared(&self) -> bool {
         false
     }
+
+    async fn record_run(&self, run: &JobRunRecord) -> Result<()> {
+        let mut runs = self.runs.lock().await;
+        runs.push_back(run.clone());
+        let excess = runs.len().saturating_sub(RUNS_KEPT);
+        runs.drain(..excess);
+        if let Err(e) = append_to_run_log(&self.run_log(), run) {
+            warn!(job_id = %run.job_id, error = %format!("{e:#}"), "Logging a scheduled job's run failed");
+        }
+        Ok(())
+    }
+
+    async fn runs(&self, job: Option<&str>) -> Result<Vec<JobRunRecord>> {
+        Ok(self
+            .runs
+            .lock()
+            .await
+            .iter()
+            .filter(|run| job.is_none_or(|job| run.job_id == job))
+            .cloned()
+            .collect())
+    }
+
+    async fn latest_runs(&self, jobs: &[String], n: usize) -> Result<Vec<JobRunRecord>> {
+        Ok(latest_of_each(self.runs.lock().await.iter(), jobs, n))
+    }
+
+    async fn forget_runs(&self, jobs: &[String]) {
+        let mut runs = self.runs.lock().await;
+        runs.retain(|run| !jobs.contains(&run.job_id));
+        rewrite_run_log(&self.run_log(), |id| !jobs.iter().any(|job| job == id));
+    }
+}
+
+/// The latest `n` of `runs`, given oldest first, of each of `jobs`.
+pub(crate) fn latest_of_each<'a>(
+    runs: impl DoubleEndedIterator<Item = &'a JobRunRecord>,
+    jobs: &[String],
+    n: usize,
+) -> Vec<JobRunRecord> {
+    let mut taken: HashMap<&str, usize> = HashMap::new();
+    let mut latest: Vec<JobRunRecord> = runs
+        .rev()
+        .filter(|run| jobs.contains(&run.job_id))
+        .filter(|run| {
+            let of_its_job = taken.entry(run.job_id.as_str()).or_default();
+            *of_its_job += 1;
+            *of_its_job <= n
+        })
+        .cloned()
+        .collect();
+    latest.reverse();
+    latest
 }
 
 /// The part of an encoded job a [`JobChange`] writes over an existing row:
@@ -127,7 +257,7 @@ pub async fn build_job_store(
 ) -> Result<Arc<dyn JobStore>> {
     match config.scheduler_store.backend.as_str() {
         "" | "file" => Ok(Arc::new(FileJobStore::new(jobs_file_path(workspace)))),
-        "postgres" => build_postgres_job_store(config, agent_id).await,
+        "postgres" => build_postgres_job_store(config, workspace, agent_id).await,
         other => {
             bail!("unknown [scheduler_store] backend `{other}` — expected \"file\" or \"postgres\"")
         }
@@ -143,6 +273,7 @@ pub fn jobs_file_path(workspace: &Path) -> PathBuf {
 #[cfg(feature = "postgres")]
 async fn build_postgres_job_store(
     config: &WorkforceConfig,
+    workspace: &Path,
     agent_id: &str,
 ) -> Result<Arc<dyn JobStore>> {
     let pg = config
@@ -155,15 +286,14 @@ async fn build_postgres_job_store(
             )
         })?;
     let pool = postgres::shared_pool(pg).await?;
-    Ok(Arc::new(postgres::PostgresJobStore::new(
-        pool,
-        agent_id.to_string(),
-    )))
+    let store = postgres::PostgresJobStore::of_agent(pool, agent_id, workspace).await?;
+    Ok(Arc::new(store))
 }
 
 #[cfg(not(feature = "postgres"))]
 async fn build_postgres_job_store(
     _config: &WorkforceConfig,
+    _workspace: &Path,
     _agent_id: &str,
 ) -> Result<Arc<dyn JobStore>> {
     bail!("[scheduler_store] backend = \"postgres\" but this build lacks the `postgres` feature")
@@ -235,6 +365,63 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "{ not json").unwrap();
         assert!(FileJobStore::new(path).load_all().await.is_err());
+    }
+
+    fn run(job_id: &str, output: &str) -> JobRunRecord {
+        let now = chrono::Utc::now();
+        JobRunRecord {
+            job_id: job_id.into(),
+            job_name: job_id.into(),
+            started_at: now,
+            finished_at: now,
+            duration_ms: 1,
+            success: true,
+            output: output.into(),
+            delivered: true,
+            note: None,
+        }
+    }
+
+    fn outputs(runs: Vec<JobRunRecord>) -> Vec<String> {
+        runs.into_iter().map(|run| run.output).collect()
+    }
+
+    /// The file backend's runs are this process's latest, across all jobs;
+    /// every one is logged beside the jobs, and none is read back.
+    #[tokio::test]
+    async fn file_store_holds_its_latest_runs_and_logs_each() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FileJobStore::new(jobs_file_path(tmp.path()));
+        store.record_run(&run("quiet", "first")).await.unwrap();
+        for n in 0..RUNS_KEPT {
+            store
+                .record_run(&run("busy", &n.to_string()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.runs(None).await.unwrap().len(), RUNS_KEPT);
+        assert!(store.runs(Some("quiet")).await.unwrap().is_empty());
+        let jobs = ["busy".to_string(), "quiet".to_string()];
+        assert_eq!(
+            outputs(store.latest_runs(&jobs, 2).await.unwrap()),
+            ["98", "99"]
+        );
+
+        let logged = std::fs::read_to_string(run_log_path(&jobs_file_path(tmp.path()))).unwrap();
+        assert_eq!(logged.lines().count(), RUNS_KEPT + 1);
+        let restarted = FileJobStore::new(jobs_file_path(tmp.path()));
+        assert!(restarted.runs(None).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_latest_of_each_job_are_its_own_and_oldest_first() {
+        let runs = [run("a", "1"), run("b", "2"), run("a", "3"), run("a", "4")];
+        let asked = ["a".to_string(), "b".to_string(), "none".to_string()];
+        assert_eq!(
+            outputs(latest_of_each(runs.iter(), &asked, 2)),
+            ["2", "3", "4"]
+        );
+        assert_eq!(outputs(latest_of_each(runs.iter(), &asked[1..], 2)), ["2"]);
     }
 
     #[tokio::test]
