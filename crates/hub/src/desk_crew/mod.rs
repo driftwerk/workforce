@@ -72,6 +72,7 @@ mod machines;
 mod measure;
 mod mind;
 pub(crate) mod monitors;
+mod needs_collect;
 mod needs_nudge;
 mod needs_roundup;
 mod needs_sources;
@@ -2237,7 +2238,7 @@ impl Crew for CrewHub {
     }
 
     async fn asks(&self, reply: &str, group: Option<&str>) -> Option<bool> {
-        self.read_reply(reply, group).await
+        self.read(reading::Reading::Reply, reply, group).await
     }
 
     fn answers_lines(&self) -> bool {
