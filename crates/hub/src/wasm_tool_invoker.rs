@@ -1229,11 +1229,12 @@ mod tests {
         registry.register(Arc::new(Bank));
         let (_dir, bank, grants) = skill_bank(&["acc_1"]).await;
         let invoker = invoker_with(registry).with_skill_bank(bank);
+        let ctx = person_ctx();
         let read = |account: &str| {
             with_desk(
                 in_dm(true),
                 invoker.run(
-                    &person_ctx(),
+                    &ctx,
                     "bank.transactions",
                     serde_json::json!({ "account": account }),
                 ),
