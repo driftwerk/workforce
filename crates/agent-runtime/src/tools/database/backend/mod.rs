@@ -281,11 +281,15 @@ pub fn text_to_json(cell: Option<&str>) -> Value {
 }
 
 /// Strip leading SQL comments/whitespace and return the first keyword lowercased.
+/// MySQL and MariaDB run what is inside `/*! … */` and `/*M! … */`, so those are
+/// statement text, not comments.
 fn leading_keyword(sql: &str) -> Option<String> {
     let mut rest = sql.trim_start();
     loop {
         if let Some(after) = rest.strip_prefix("--") {
             rest = after.split_once('\n').map_or("", |(_, r)| r).trim_start();
+        } else if rest.starts_with("/*!") || rest.starts_with("/*M!") {
+            break;
         } else if let Some(after) = rest.strip_prefix("/*") {
             rest = after.split_once("*/").map_or("", |(_, r)| r).trim_start();
         } else {
@@ -299,11 +303,12 @@ fn leading_keyword(sql: &str) -> Option<String> {
 
 const READ_KEYWORDS: &[&str] = &["select", "with", "explain", "show", "values", "table"];
 
-/// Reject statements that are obviously not a single read. This is a usability
-/// guard, NOT the write-prevention guarantee — the read-only transaction and
-/// the least-privilege database role are the real boundaries. The driver's
-/// single-statement default and the read-only transaction defeat the cases this
-/// misses (data-modifying CTEs, multi-statement batches).
+/// Reject statements that don't start as a read. It looks at the first keyword
+/// alone, so it can't tell a data-modifying CTE or several statements from a
+/// read: each backend has the server take exactly one statement, in a read-only
+/// transaction. That one statement must still not be one that ends the
+/// transaction, which on MySQL only this check refuses (a `CALL`, say). The
+/// least-privilege database role is the real boundary.
 pub fn classify_read_only(sql: &str) -> Result<()> {
     match leading_keyword(sql) {
         Some(kw) if READ_KEYWORDS.contains(&kw.as_str()) => Ok(()),
@@ -371,6 +376,10 @@ mod tests {
         assert!(classify_read_only("DELETE FROM t").is_err());
         assert!(classify_read_only("update t set x=1").is_err());
         assert!(classify_read_only("DROP TABLE t").is_err());
+        assert!(classify_read_only("CALL p()").is_err());
+        // MySQL and MariaDB run what is in these.
+        assert!(classify_read_only("/*! SELECT 1 */ SELECT 1").is_err());
+        assert!(classify_read_only("/* c */ /*M! SELECT 1 */ SELECT 1").is_err());
         assert!(classify_read_only("   ").is_err());
     }
 
