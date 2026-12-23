@@ -6062,49 +6062,72 @@ rules:
                     let bg_runner = Arc::clone(&runner);
                     let maintenance_flag = leader_flag.clone();
                     let recheck_config = wf_config.clone();
+                    // DW-1004: due by when the last pass completed, kept where
+                    // every replica and restart sees it — not by this hub's boot.
                     tokio::spawn(async move {
+                        use workforce_hub::knowledge::pass_schedule::{
+                            PassSchedule, Tick, CHECK_EVERY,
+                        };
+                        let mut schedule: Option<PassSchedule> = None;
                         loop {
                             tokio::select! {
                                 _ = drain.cancelled() => break,
-                                _ = tokio::time::sleep(interval) => {
-                                    // Shared vector index — one writer per fleet.
-                                    let lead = maintenance_flag
-                                        .as_ref()
-                                        .map(|f| f.load(std::sync::atomic::Ordering::Relaxed))
-                                        .unwrap_or(true);
-                                    if !lead {
+                                _ = tokio::time::sleep(CHECK_EVERY) => {}
+                            }
+                            // Shared vector index — one writer per fleet.
+                            let lead = maintenance_flag
+                                .as_ref()
+                                .map(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                                .unwrap_or(true);
+                            if !lead {
+                                continue;
+                            }
+                            if schedule.is_none() {
+                                match PassSchedule::open(&recheck_config, interval).await {
+                                    Ok(s) => schedule = Some(s),
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            error = %e,
+                                            "knowledge maintenance schedule unavailable; retrying",
+                                        );
                                         continue;
                                     }
-                                    match bg_runner
-                                        .run_pass(workforce_hub::knowledge::IndexMode::Incremental)
-                                        .await
-                                    {
-                                        Ok(workforce_hub::knowledge::PassRunOutcome::Completed(report)) => {
-                                            tracing::info!(
-                                                target_count = report.target_count,
-                                                duration_ms = report.duration_ms,
-                                                "knowledge maintenance pass succeeded",
-                                            );
-                                            workforce_hub::know_how::stale::after_code_maintenance(
-                                                &recheck_config,
-                                            )
-                                            .await;
-                                        }
-                                        Ok(workforce_hub::knowledge::PassRunOutcome::AlreadyInFlight { .. }) => {
-                                            tracing::info!(
-                                                "knowledge maintenance pass skipped — another pass already in flight",
-                                            )
-                                        }
-                                        // The scheduler uses the blocking `run_pass`, which never
-                                        // returns `Started` (that's `start_pass` only); arm kept
-                                        // for exhaustiveness.
-                                        Ok(workforce_hub::knowledge::PassRunOutcome::Started { .. }) => {}
-                                        Err(e) => tracing::warn!(
-                                            error = %e,
-                                            "knowledge maintenance pass errored",
-                                        ),
-                                    }
                                 }
+                            }
+                            let Some(sched) = schedule.as_ref() else {
+                                continue;
+                            };
+                            match sched
+                                .tick(lead, || {
+                                    bg_runner.run_pass(
+                                        workforce_hub::knowledge::IndexMode::Incremental,
+                                    )
+                                })
+                                .await
+                            {
+                                Tick::Completed(report) => {
+                                    tracing::info!(
+                                        target_count = report.target_count,
+                                        duration_ms = report.duration_ms,
+                                        "knowledge maintenance pass succeeded",
+                                    );
+                                    workforce_hub::know_how::stale::after_code_maintenance(
+                                        &recheck_config,
+                                    )
+                                    .await;
+                                }
+                                Tick::Busy => tracing::info!(
+                                    "knowledge maintenance pass skipped — another pass already in flight",
+                                ),
+                                Tick::Failed(error) => tracing::warn!(
+                                    %error,
+                                    "knowledge maintenance pass errored; retrying later",
+                                ),
+                                Tick::SlotError(error) => tracing::warn!(
+                                    %error,
+                                    "knowledge maintenance schedule unreadable; retrying",
+                                ),
+                                Tick::NotLeader | Tick::NotDue => {}
                             }
                         }
                     });
