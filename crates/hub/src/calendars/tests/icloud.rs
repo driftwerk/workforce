@@ -166,7 +166,7 @@ async fn icloud_calendars_are_found_from_the_principal_and_a_wrong_password_is_s
         "a refused password isn't kept"
     );
 
-    let typed = icloud::login_of(&format!(" {APPLE_ID} "), "abcd efgh ijkl mnop").unwrap();
+    let typed = icloud::login_of(&format!(" {APPLE_ID} "), &format!(" {PASSWORD}\n")).unwrap();
     assert_eq!(typed, login());
     assert!(icloud::login_of("ann", PASSWORD).is_err());
     assert!(icloud::login_of(APPLE_ID, " ").is_err());

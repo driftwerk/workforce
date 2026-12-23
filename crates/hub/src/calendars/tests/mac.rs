@@ -63,7 +63,10 @@ async fn mirror_contract(store: &dyn CalendarStore) {
         .unwrap()
         .is_empty());
 
-    assert!(store.mirror(&synced(3), &[trip.clone()]).await.unwrap());
+    assert!(store
+        .mirror(&synced(3), std::slice::from_ref(&trip))
+        .await
+        .unwrap());
     assert_eq!(
         store
             .mirrored(&[home.id], at(0), at(60 * 24 * 30))
