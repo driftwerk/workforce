@@ -465,7 +465,7 @@ async fn an_unbound_boss_starts_its_own_plan_only_when_the_person_said_to() {
             .as_bool()
             .expect("it says whether its card is in the chat");
         assert_eq!(
-            r.output["note"].as_str().unwrap().contains("Approve button"),
+            r.output["note"].as_str().unwrap().contains("Approve and start button"),
             shown,
             "the note points to a card only when one is shown: {r:?}"
         );

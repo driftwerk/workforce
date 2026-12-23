@@ -86,13 +86,14 @@ pub(crate) fn made_in(s: &Suggestion) -> Option<MadeIn> {
 const ANSWERED_WITH: &str = "with its Do it and Dismiss buttons";
 
 /// What the boss is told of its card `id`, saying `text`, put before the
-/// person as `why` leaves it to them.
-pub(crate) fn said(id: &str, text: &str, why: &str) -> Value {
+/// person as `why` leaves it to them, and what `told` says of where it is.
+pub(crate) fn said(id: &str, text: &str, why: &str, told: Option<&str>) -> Value {
+    let told = told.map(|t| format!(" {t}")).unwrap_or_default();
     json!({
         "suggested": text,
         "card": id,
         "said": format!(
-            "Suggested to the person (card {id}); nothing done yet: {why}. Their accepting or dismissing it comes back to you here."
+            "Suggested to the person (card {id}); nothing done yet: {why}.{told} Their accepting or dismissing it comes back to you here."
         ),
     })
 }
@@ -189,31 +190,16 @@ impl CrewHub {
         s: &Suggestion,
         why: &str,
     ) -> Value {
-        let posted = self.post_card(service, c, s).await;
-        let (shown, on_card) = card_said(posted, ANSWERED_WITH, self.desk.timezone());
-        let mut said = said(&s.id, &s.text, why);
-        if !on_card {
-            said["said"] = json!(format!(
-                "Nothing done yet: {why}. {shown} Their accepting or dismissing it, once it reaches them, comes back to you here."
-            ));
-        }
+        let (shown, on_card) = self.card_told(self.post_card(service, c, s).await);
+        let mut said = said(&s.id, &s.text, why, Some(&shown));
         said[CARD_SHOWN] = json!(on_card);
         said
     }
 
-    /// What the boss `agent` is told of its card `s`, made by Desk as its
-    /// call was left to the person, and whether it is in their chat: none
-    /// for a boss that doesn't run as one conversation, whose suggestions
-    /// go beside its next message.
-    pub(crate) async fn card_in_chat(&self, agent: &str, s: &Suggestion) -> Option<(String, bool)> {
-        let (service, c) = self.conversing_boss(agent).await.ok().flatten()?;
-        let row = card_row(c.id, &s.id);
-        let shown = has_row(service.sessions.as_ref(), DESK_CHANNEL, &c.key.person, row);
-        Some(card_said(
-            shown.then_some(Delivered::Now),
-            ANSWERED_WITH,
-            self.desk.timezone(),
-        ))
+    /// What a boss is told of its card that `posted` says became of, and
+    /// whether it is in its chat with the person.
+    pub(crate) fn card_told(&self, posted: Option<Delivered>) -> (String, bool) {
+        card_said(posted, ANSWERED_WITH, self.desk.timezone())
     }
 
     /// Puts `s` in the DM of `c`'s person with `service` as their update

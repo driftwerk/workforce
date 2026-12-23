@@ -175,10 +175,7 @@ impl CrewHub {
             if let Some(waits) = self.card_waits(boss, &carded).await {
                 return Some(waits);
             }
-            return self
-                .card_now(boss, item_id, text, extras)
-                .await
-                .then_some(Delivered::Now);
+            return self.card_now(boss, item_id, text, extras).await;
         }
         let now = Utc::now();
         let c = o.updates.cadence;
@@ -209,9 +206,7 @@ impl CrewHub {
                 }
             };
         }
-        self.card_now(boss, item_id, text, extras)
-            .await
-            .then_some(Delivered::Now)
+        self.card_now(boss, item_id, text, extras).await
     }
 
     /// Whether `carded`, a card of the conversation boss `boss`, waits as
@@ -249,14 +244,14 @@ impl CrewHub {
 
     /// Puts a needs-you card in `boss`'s DM now, or once the person's
     /// typing to it pauses: a held one kept in Postgres, so a restart still
-    /// posts it. Whether it went out, or will.
+    /// posts it. Whether it went out, or when it will at the latest.
     pub(super) async fn card_now(
         &self,
         boss: &str,
         item_id: Option<Uuid>,
         text: String,
         extras: Extras,
-    ) -> bool {
+    ) -> Option<Delivered> {
         let (quiet, cap) = (self.quiet(), self.cap());
         let typing = self
             .dm_typing
@@ -267,7 +262,8 @@ impl CrewHub {
         let Some(typing) = typing else {
             return self
                 .deliver_card(boss, DeliveryKind::Question, &text, &extras, None, item_id)
-                .await;
+                .await
+                .then_some(Delivered::Now);
         };
         let card = HeldCard {
             id: Uuid::new_v4(),
@@ -284,12 +280,13 @@ impl CrewHub {
                 false
             }
         };
+        let by = card.post_by;
         let crew = self.me();
         tokio::spawn(async move {
             crew.after_typing(&card.boss).await;
             crew.post_held(card, kept).await;
         });
-        true
+        Some(Delivered::AfterTyping(by))
     }
 
     /// Posts the held `card` (kept in Postgres when `kept`) unless another
@@ -727,4 +724,38 @@ fn held_request(card: &HeldCard) -> String {
         || card.id.to_string(),
         |p| super::plan::plan_request(p.id, p.revision),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workforce_desk::crew::MentionedPlan;
+
+    /// A held plan card is looked for in the DM under the key its post
+    /// is kept under, so a restart midway never posts it twice.
+    #[test]
+    fn a_held_plan_card_is_kept_under_its_plan_and_revision() {
+        let plan = Uuid::new_v4();
+        let card = |extras| HeldCard {
+            id: Uuid::new_v4(),
+            boss: "desk".into(),
+            item_id: None,
+            text: "A plan to review".into(),
+            extras,
+            post_by: Utc::now(),
+        };
+        let planned = card(Extras {
+            plan: Some(MentionedPlan {
+                id: plan,
+                revision: 3,
+            }),
+            ..Extras::default()
+        });
+        assert_eq!(
+            held_request(&planned),
+            super::super::plan::plan_request(plan, 3)
+        );
+        let other = card(Extras::default());
+        assert_eq!(held_request(&other), other.id.to_string());
+    }
 }

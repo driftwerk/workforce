@@ -411,12 +411,17 @@ pub(super) fn plan_request(plan: Uuid, revision: i32) -> String {
     format!("plan:{plan}:{revision}")
 }
 
-/// Where the person approves a plan, as the boss may tell them: on its
-/// card only while that card is in their chat (`in_chat`).
-fn approve_on(in_chat: bool) -> &'static str {
+/// Where the person approves plan `p`, as the boss may tell them: on its
+/// card, by the button it shows, only while that card is in their chat
+/// (`in_chat`).
+fn approve_on(p: &Plan, in_chat: bool) -> String {
+    let button = match p.approved_revision {
+        Some(_) => "Approve the change",
+        None => "Approve and start",
+    };
     match in_chat {
-        true => "they approve it on the plan's card in your chat with them, with its Approve button",
-        false => "no card of it is in your chat with them, so never point them to one: they approve it in words in your chat, or on its board's Plans panel",
+        true => format!("they approve it on the plan's card in your chat with them, with its {button} button"),
+        false => "no card of it is in your chat with them, so never point them to one: they approve it in words in your chat, or on its board's Plans panel".into(),
     }
 }
 
@@ -1797,7 +1802,7 @@ impl CrewHub {
         }
         let o = &b.oversight;
         let p = &detail.summary.plan;
-        let on = || approve_on(self.plan_in_chat(b, p));
+        let on = || approve_on(p, self.plan_in_chat(b, p));
         if o.level == Level::Suggest && !self.unbound_given(b.service.agent_id.as_str(), o) {
             return Err(format!("At Suggest you only propose changes, which only the person approves: {}. Leave agreed_change out.", on()));
         }
@@ -2028,11 +2033,12 @@ impl CrewHub {
         if !more && to.is_none() && regroup.is_none() && goal_edit.any() {
             let (now, said) = self.goal_answered(b, detail, &goal_edit).await?;
             let mut out = self.goal_kept(b, &now, goal_edit).await?;
-            out["plan"] = plan_out(&self.desk.plan(id).await.map_err(plain)?);
+            let latest = self.desk.plan(id).await.map_err(plain)?;
+            out["plan"] = plan_out(&latest);
             if let Some(said) = said {
                 out["note"] = json!(said);
             }
-            out[CARD_SHOWN] = json!(self.plan_in_chat(b, &now.summary.plan));
+            out[CARD_SHOWN] = json!(self.plan_in_chat(b, &latest.summary.plan));
             return Ok(out);
         }
         // The change first, by the keys the boss read: the move after it
@@ -2174,13 +2180,15 @@ impl CrewHub {
         if let Some(answered) = answered {
             note = format!("{note} {answered}").trim().to_string();
         }
-        if let Some(asking) = goal_edit.asking(&now) {
-            let on = approve_on(self.plan_in_chat(b, &now.summary.plan));
+        let asking = goal_edit.asking(&now);
+        let goal_said = self.goal_kept(b, &now, goal_edit).await?;
+        let in_chat = self.plan_in_chat(b, &now.summary.plan);
+        let on = approve_on(&now.summary.plan, in_chat);
+        if let Some(asking) = asking {
             note = format!("{note} {asking} Otherwise {on}.")
                 .trim()
                 .to_string();
         }
-        let goal_said = self.goal_kept(b, &now, goal_edit).await?;
         let home = self.desk.home_folder().unwrap_or_default();
         let unseen = unseen_on_machines(&detail, &now, &home.to_string_lossy());
         if let Some(unseen) = &unseen {
@@ -2208,7 +2216,6 @@ impl CrewHub {
                 }));
             }
             if draft {
-                let on = approve_on(self.plan_in_chat(b, &now.summary.plan));
                 note = format!("{note} Only the person approves a plan at your level: {on}.")
                     .trim()
                     .to_string();
@@ -2219,7 +2226,7 @@ impl CrewHub {
             "change": change,
             "applied": applied,
             "note": note,
-            CARD_SHOWN: self.plan_in_chat(b, &now.summary.plan),
+            CARD_SHOWN: in_chat,
         });
         if let (Some(out), Value::Object(said)) = (out.as_object_mut(), goal_said) {
             out.extend(said);
@@ -2244,8 +2251,8 @@ impl CrewHub {
         let p = &now.summary.plan;
         let waits = p.approved_revision.is_some() && p.awaiting();
         if waits && !only_goal_waits(&now) {
-            let on = approve_on(self.plan_in_chat(b, p));
-            return Ok((now, Some(others_wait(on))));
+            let on = approve_on(p, self.plan_in_chat(b, p));
+            return Ok((now, Some(others_wait(&on))));
         }
         if let Some(item) = item {
             if !self.ask_applied(item).await? {
@@ -2302,7 +2309,7 @@ impl CrewHub {
         let shown = self.plan_in_chat(b, &detail.summary.plan);
         json!({
             key: plan_out(detail),
-            "note": format!("{note} Say it is ready for review: {}.", approve_on(shown)),
+            "note": format!("{note} Say it is ready for review: {}.", approve_on(&detail.summary.plan, shown)),
             CARD_SHOWN: shown,
         })
     }

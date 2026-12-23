@@ -43,6 +43,9 @@ pub(crate) enum Delivered {
     /// Held for the roundup at this time, if one is to come.
     Held(Option<DateTime<Utc>>),
     Kept,
+    /// A card that goes once the person pauses typing to its boss, by this
+    /// time at the latest.
+    AfterTyping(DateTime<Utc>),
 }
 
 impl Delivered {
@@ -59,7 +62,17 @@ impl Delivered {
                 "Kept for when they ask, as the person's settings say. It is counted in the next roundup."
                     .into(),
             ),
+            Self::AfterTyping(at) => Some(format!(
+                "It goes once the person pauses typing, by {} at the latest. It is kept: don't send it again.",
+                at.with_timezone(&tz).format("%H:%M")
+            )),
         }
+    }
+
+    /// Whether it reaches the person without waiting on their settings:
+    /// now, or once they pause typing.
+    pub(crate) fn reaches(self) -> bool {
+        matches!(self, Self::Now | Self::AfterTyping(_))
     }
 
     /// What the boss is told of a card of its that wasn't put before the
@@ -75,6 +88,10 @@ impl Delivered {
                     .to_string())
             ),
             Self::Kept => "their settings keep what needs them for when they ask".into(),
+            Self::AfterTyping(at) => format!(
+                "they are typing to you, so it goes in once they pause, by {} at the latest",
+                at.with_timezone(&tz).format("%H:%M")
+            ),
         };
         Some(format!(
             "No card is in your chat with the person: {when}. {NO_CARD} Carry on with what doesn't need them."
@@ -405,10 +422,13 @@ where
 }
 
 /// How a card of `c`'s made at `now` is weighed: as the boss's answer when
-/// the turn it answers for was given the person's words while they are
+/// its turn running now was given the person's words while they are
 /// likely still there, as its own words to them are, else as what needs
 /// them.
 async fn card_saying(store: &dyn BossStore, c: &Conversation, now: DateTime<Utc>) -> Saying {
+    if !super::hands::in_round() {
+        return Saying::NeedsYou;
+    }
     let heard = match super::dm::last_given(store, c.id, None).await {
         Ok(n) => n
             .filter(|n| super::work::asks::given_this_turn(c, n))
@@ -737,7 +757,8 @@ mod tests {
     #[test]
     fn what_the_boss_is_told_of_a_card_not_put_before_the_person() {
         assert_eq!(Delivered::Now.card_unsent(chrono_tz::UTC), None);
-        for d in [Delivered::Kept, Delivered::Held(None)] {
+        let typing = Delivered::AfterTyping(Utc::now());
+        for d in [Delivered::Kept, Delivered::Held(None), typing] {
             let said = d.card_unsent(chrono_tz::UTC).unwrap();
             assert!(said.starts_with("No card is in your chat"), "{said}");
             assert!(said.contains(NO_CARD) && !said.contains("Floor"), "{said}");
@@ -745,13 +766,22 @@ mod tests {
         assert!(Delivered::Held(None)
             .card_unsent(chrono_tz::UTC)
             .is_some_and(|s| s.contains("next roundup")));
+        assert!(typing
+            .card_unsent(chrono_tz::UTC)
+            .is_some_and(|s| s.contains("once they pause")));
+        assert!(typing.reaches() && Delivered::Now.reaches() && !Delivered::Kept.reaches());
     }
 
     #[test]
     fn the_boss_is_told_a_card_is_in_its_chat_only_when_it_was_posted() {
         let (said, shown) = card_said(Some(Delivered::Now), "with its Done button", chrono_tz::UTC);
         assert!(shown && said.contains("with its Done button"), "{said}");
-        for d in [None, Some(Delivered::Kept), Some(Delivered::Held(None))] {
+        for d in [
+            None,
+            Some(Delivered::Kept),
+            Some(Delivered::Held(None)),
+            Some(Delivered::AfterTyping(Utc::now())),
+        ] {
             let (said, shown) = card_said(d, "with its Done button", chrono_tz::UTC);
             assert!(!shown, "{d:?}");
             assert!(
@@ -792,7 +822,7 @@ mod tests {
         assert_eq!(
             card_saying(&store, &c, Utc::now()).await,
             Saying::NeedsYou,
-            "none of the person's words given"
+            "made outside a turn, none of the person's words given"
         );
     }
 }

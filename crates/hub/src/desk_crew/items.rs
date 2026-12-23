@@ -729,27 +729,29 @@ impl CrewHub {
                     None => i,
                 };
                 let delivered = self.post_item(boss, &i, needs_you(&i), Vec::new()).await;
-                if let Some(unsent) = delivered
-                    .filter(|_| !classic)
-                    .and_then(|d| d.card_unsent(tz))
-                {
-                    let mut said = unsent_answer(format!("Asked, as item {}. {unsent}", i.id));
-                    said[CARD_SHOWN] = json!(false);
-                    return Ok(said);
-                }
-                let (shown, on_card) =
-                    card_said(delivered, &answered_with(&i, self.acts_fully(boss)), tz);
-                let asked = format!("Asked, as item {}. {shown}", i.id);
                 let card = crate::boss::slack::Post::Card(&i);
-                let slack = match (classic, &asking) {
-                    (true, _) => None,
-                    (false, Some(c)) => crate::boss::slack::post(self, c, card).await,
-                    (false, None) => crate::boss::slack::post_as(self, boss, card).await,
+                let slack = match (classic, delivered, &asking) {
+                    (true, ..) | (false, Some(Delivered::Held(_) | Delivered::Kept), _) => None,
+                    (false, _, Some(c)) => crate::boss::slack::post(self, c, card).await,
+                    (false, _, None) => crate::boss::slack::post_as(self, boss, card).await,
                 };
-                Ok(json!({
-                    "said": crate::boss::slack::said_with(&asked, slack),
-                    CARD_SHOWN: on_card,
-                }))
+                // A card in their Slack thread is one in a chat with them.
+                let in_chat = match (delivered, &slack) {
+                    (None | Some(Delivered::AfterTyping(_)), Some(Ok(()))) => Some(Delivered::Now),
+                    (d, _) => d,
+                };
+                let (shown, on_card) =
+                    card_said(in_chat, &answered_with(&i, self.acts_fully(boss)), tz);
+                let asked = crate::boss::slack::said_with(
+                    &format!("Asked, as item {}. {shown}", i.id),
+                    slack,
+                );
+                let mut said = match on_card || classic {
+                    true => json!({ "said": asked }),
+                    false => unsent_answer(asked),
+                };
+                said[CARD_SHOWN] = json!(on_card);
+                Ok(said)
             }
             Opened::Again(i) => Ok(unsent_answer(format!(
                 "You already asked this at {} (item {}), so nothing new was said; it is updated.",
@@ -1531,10 +1533,7 @@ impl CrewHub {
             ..Default::default()
         };
         match i.is_offer() {
-            true => self
-                .card_now(boss, Some(i.id), text, extras)
-                .await
-                .then_some(Delivered::Now),
+            true => self.card_now(boss, Some(i.id), text, extras).await,
             false => self.card(boss, Some(i.id), text, extras).await,
         }
     }

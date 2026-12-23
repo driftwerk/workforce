@@ -829,25 +829,21 @@ impl CrewTool {
                 if action.starts_session() {
                     crew.start_suggestable(&by, oversight).await?;
                 }
-                let s = crew.suggest(self.name, input, &action, &by).await?;
+                let (s, card) = crew.suggest_told(self.name, input, &action, &by).await?;
                 // An answer it may not send is a draft the person sends.
                 crew.answer_drafted(&action, &by, &why).await;
                 // Its decision says which setting left it to the person.
                 crew.record_drafted(&action, &by, &s.text, &why, oversight.level)
                     .await;
-                Ok(match crew.card_in_chat(b.service.agent_id.as_str(), &s).await {
-                    None => json!({
-                        "suggested": s.text,
-                        "suggestion_id": s.id,
-                        "note": format!("Not done: {why}. The person sees it as a suggestion beside your message and can do it or dismiss it; mention it briefly, as the reason says."),
-                    }),
-                    Some((shown, on_card)) => json!({
-                        "suggested": s.text,
-                        "suggestion_id": s.id,
-                        "note": format!("Not done: {why}. {shown}"),
-                        CARD_SHOWN: on_card,
-                    }),
-                })
+                let mut out = json!({ "suggested": s.text, "suggestion_id": s.id });
+                match card {
+                    None => out["note"] = json!(format!("Not done: {why}. The person sees it as a suggestion beside your message and can do it or dismiss it; mention it briefly, as the reason says.")),
+                    Some((shown, on_card)) => {
+                        out["note"] = json!(format!("Not done: {why}. {shown}"));
+                        out[CARD_SHOWN] = json!(on_card);
+                    }
+                }
+                Ok(out)
             }
         }
     }
