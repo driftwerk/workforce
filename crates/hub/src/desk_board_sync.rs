@@ -138,14 +138,41 @@ impl HubRemote {
         http: Arc<reqwest::Client>,
         agent: Option<&str>,
     ) -> Result<Self, RemoteError> {
-        let base = url.trim_end_matches('/');
         // Marked as the board sync, a program: the hub offers it the file
         // readers it keeps off a model's client.
-        let mark = workforce_core::desk::BOARD_SYNC_CALLER;
+        Self::at(
+            url,
+            token,
+            http,
+            agent,
+            Some(workforce_core::desk::BOARD_SYNC_CALLER),
+        )
+    }
+
+    /// One reaching `agent` for an agent's talk with it: unmarked, so the
+    /// hub offers it only what it offers a model's client.
+    pub fn for_talk(
+        url: &str,
+        token: &Secret,
+        http: Arc<reqwest::Client>,
+        agent: &str,
+    ) -> Result<Self, RemoteError> {
+        Self::at(url, token, http, Some(agent), None)
+    }
+
+    fn at(
+        url: &str,
+        token: &Secret,
+        http: Arc<reqwest::Client>,
+        agent: Option<&str>,
+        mark: Option<&str>,
+    ) -> Result<Self, RemoteError> {
+        let base = url.trim_end_matches('/');
+        let query = mark.map(|m| format!("?{m}")).unwrap_or_default();
         let path = match agent {
-            Some(a) if agent_id_ok(a) => format!("{base}/mcp/agents/{a}?{mark}"),
+            Some(a) if agent_id_ok(a) => format!("{base}/mcp/agents/{a}{query}"),
             Some(_) => return Err(RemoteError::Refused("that isn't an agent's id".into())),
-            None => format!("{base}/mcp?{mark}"),
+            None => format!("{base}/mcp{query}"),
         };
         let endpoint = url::Url::parse(&path)
             .map_err(|_| RemoteError::Offline("the hub's address isn't one".into()))?;

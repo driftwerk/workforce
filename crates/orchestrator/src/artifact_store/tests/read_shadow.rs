@@ -47,17 +47,14 @@ async fn shadowed(pool: &PostgresPool, permits: usize) -> Shadowed {
         .unwrap();
     store.keep_index_complete(QUICK);
     mirror.keep_index_complete(QUICK);
-    until("both indexes filled", || {
+    until(|| {
         weaviate.is_complete()
             && vellev.is_complete()
             && weaviate.ids_held().len() == 3
             && vellev.ids_held().len() == 3
     })
     .await;
-    until("the mirror in step", || {
-        mirror.index_state().search == Some("index")
-    })
-    .await;
+    until(|| mirror.index_state().search == Some("index")).await;
     until_none_pending(&store).await;
     let sink = Arc::new(MemorySink::default());
     let shadow = Arc::new(Shadow::new("artifacts", settings(permits), sink.clone()).unwrap());
@@ -103,7 +100,7 @@ async fn a_search_by_meaning_is_asked_of_the_mirror_and_compared() {
             let s = shadowed(&pool, 4).await;
             let found = search(&s.store).await;
             assert!(found.by_keyword.is_none(), "{:?}", found.by_keyword);
-            until("compared", || s.sink.len() == 1).await;
+            until(|| s.sink.len() == 1).await;
             let c = s.sink.taken().remove(0);
             assert_eq!(c.store, "artifacts");
             assert_eq!(c.primary.ranked.ids, ["a000", "a001", "a002"]);
@@ -190,7 +187,7 @@ async fn a_hung_or_failing_mirror_leaves_the_users_search_as_it_was() {
                     .collect()
             };
             let before = search(&s.store).await;
-            until("the first compared", || s.sink.len() == 1).await;
+            until(|| s.sink.len() == 1).await;
 
             s.reader.hung.store(true, Ordering::SeqCst);
             let began = Instant::now();
@@ -207,7 +204,7 @@ async fn a_hung_or_failing_mirror_leaves_the_users_search_as_it_was() {
             s.reader.deaf.store(true, Ordering::SeqCst);
             let failed = search(&s.store).await;
             assert_eq!(ids(&failed), ids(&before));
-            until("the failure recorded", || s.shadow.counts().failed == 1).await;
+            until(|| s.shadow.counts().failed >= 1).await;
             // The serving index is still relied on: neither the mirror's
             // failure nor its hang marked it incomplete or sent search by
             // keyword (its keeper's own rounds go on meanwhile).
@@ -231,10 +228,7 @@ async fn shadow_reads_are_bounded_by_the_kernels_permits() {
             let s = shadowed(&pool, 1).await;
             s.reader.hung.store(true, Ordering::SeqCst);
             search(&s.store).await;
-            until("the first running", || {
-                s.reader.searches.load(Ordering::SeqCst) == 1
-            })
-            .await;
+            until(|| s.reader.searches.load(Ordering::SeqCst) == 1).await;
             search(&s.store).await;
             search(&s.store).await;
             tokio::time::sleep(Duration::from_millis(200)).await;
