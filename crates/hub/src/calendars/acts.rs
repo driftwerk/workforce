@@ -99,17 +99,19 @@ impl Act {
                 event,
                 series,
                 edit,
+                ..
             } => Some(match (edit.scope, series) {
-                (Scope::All, Some(series)) => series,
-                _ => event,
+                (Scope::All, Some(series)) => series.as_str(),
+                _ => event.as_str(),
             }),
             Self::Delete {
                 event,
                 series,
                 removal,
+                ..
             } => Some(match (removal.scope, series) {
-                (Scope::All, Some(series)) => series,
-                _ => event,
+                (Scope::All, Some(series)) => series.as_str(),
+                _ => event.as_str(),
             }),
         }
     }
