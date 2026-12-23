@@ -432,22 +432,25 @@ async fn an_identity_is_read_by_its_person_a_manager_or_an_admin_alone() {
 async fn the_directory_tells_a_member_ids_and_names_and_nothing_else() {
     let (state, fx) = state_with_fixtures();
     let hidden = Identity::new("Hidden", IdentityRole::Member).with_email("hidden@example.com");
-    state
-        .identity_store
-        .as_ref()
-        .unwrap()
-        .create(&hidden)
-        .unwrap();
+    let paired =
+        Identity::new("fresh@example.com", IdentityRole::Member).with_email("fresh@example.com");
+    let identities = state.identity_store.as_ref().unwrap();
+    identities.create(&hidden).unwrap();
+    identities.create(&paired).unwrap();
     let member = fx.token(&fx.member);
 
     let (s, body) = get_json(state.clone(), "/api/identity/directory", Some(&member)).await;
     assert_eq!(s, StatusCode::OK, "{body}");
-    assert_eq!(body["total"], 5);
+    assert_eq!(body["total"], 6);
     let people = body["people"].as_array().unwrap();
-    assert_eq!(people.len(), 5);
+    assert_eq!(people.len(), 6);
     assert!(people.contains(&serde_json::json!({
         "id": hidden.id.to_string(),
         "display_name": "Hidden",
+    })));
+    assert!(people.contains(&serde_json::json!({
+        "id": paired.id.to_string(),
+        "display_name": "fresh",
     })));
     for person in people {
         let mut fields: Vec<_> = person.as_object().unwrap().keys().collect();
@@ -461,10 +464,10 @@ async fn the_directory_tells_a_member_ids_and_names_and_nothing_else() {
         Some(&member),
     )
     .await;
-    assert_eq!(searched["total"], 5, "an email can't be looked up");
+    assert_eq!(searched["total"], 6, "an email can't be looked up");
     let (_, page) = get_json(
         state.clone(),
-        "/api/identity/directory?limit=2&offset=4",
+        "/api/identity/directory?limit=2&offset=5",
         Some(&member),
     )
     .await;
@@ -1029,6 +1032,10 @@ async fn roles_assign_holder_cannot_mint_system_admin() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "roles_assign grants ordinary assignment");
+    for path in ["/api/identities", victim.as_str()] {
+        let s = status(state.clone(), "GET", path, Some(&mgr_token), None).await;
+        assert_eq!(s, StatusCode::OK, "roles_assign reads {path}");
+    }
 
     // ...but CANNOT mint a System Admin — that stays reserved for a real admin.
     let s = status(

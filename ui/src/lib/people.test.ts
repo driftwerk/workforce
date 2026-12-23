@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { personOptions } from "./people";
+import { optionText, personOptions, selfFirst } from "./people";
 
 const ALICE = "11111111-1111-1111-1111-111111111111";
 const OTHER_ALICE = "22222222-2222-2222-2222-222222222222";
@@ -30,5 +30,24 @@ describe("personOptions", () => {
       { value: ALICE, label: "Alice", sub: "alice@example.com" },
       { value: BOB, label: BOB, sub: undefined },
     ]);
+  });
+});
+
+describe("optionText", () => {
+  it("adds what tells an option apart only where there is something", () => {
+    expect(optionText({ value: ALICE, label: "Alice", sub: "11111111" })).toBe("Alice (11111111)");
+    expect(optionText({ value: BOB, label: "Bob" })).toBe("Bob");
+  });
+});
+
+describe("selfFirst", () => {
+  it("puts the signed-in person ahead of everyone else by name", () => {
+    const options = [
+      { value: BOB, label: "Bob" },
+      { value: OTHER_ALICE, label: "Zed" },
+      { value: ALICE, label: "Alice" },
+    ];
+    expect(selfFirst(options, OTHER_ALICE).map((o) => o.label)).toEqual(["Zed", "Alice", "Bob"]);
+    expect(selfFirst(options).map((o) => o.label)).toEqual(["Alice", "Bob", "Zed"]);
   });
 });

@@ -4,6 +4,7 @@ import {
   useQueryClient,
   keepPreviousData,
 } from "@tanstack/react-query";
+import { ApiError } from "@/lib/api-client";
 import { identitiesApi, type IdentityListParams, type Person } from "@/lib/api/identities";
 import { useAuthStore } from "@/stores/auth-store";
 
@@ -28,11 +29,16 @@ export function useIdentities(params: IdentityListParams = DEFAULT_LIST_PARAMS) 
 }
 
 /** Everyone a picker can offer: an admin gets the full roster's emails, anyone
- * else the directory's names. */
+ * else the directory's names, as does an admin the hub no longer counts as one. */
 export async function fetchPeople(full: boolean): Promise<Person[]> {
-  return full
-    ? (await identitiesApi.list(DEFAULT_LIST_PARAMS)).identities
-    : (await identitiesApi.directory(DEFAULT_LIST_PARAMS)).people;
+  if (full) {
+    try {
+      return (await identitiesApi.list(DEFAULT_LIST_PARAMS)).identities;
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 403)) throw e;
+    }
+  }
+  return (await identitiesApi.directory(DEFAULT_LIST_PARAMS)).people;
 }
 
 export function usePeople() {

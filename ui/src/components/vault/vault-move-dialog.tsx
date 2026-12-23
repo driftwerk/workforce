@@ -16,6 +16,7 @@ import {
   type VaultTier,
 } from "@/lib/api/vault";
 import { usePeople } from "@/hooks/use-identities";
+import { optionText, personOptions, selfFirst } from "@/lib/people";
 import { useAuthStore } from "@/stores/auth-store";
 import { ApiError } from "@/lib/api-client";
 import { apiErrorMessage } from "@/lib/api-error";
@@ -82,16 +83,10 @@ export function VaultMoveDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, entry?.path, entry?.tier]);
 
-  const identities = people ?? [];
-  const sortedIdentities = useMemo(() => {
-    const list = [...identities];
-    list.sort((a, b) => {
-      if (a.id === currentUser?.id) return -1;
-      if (b.id === currentUser?.id) return 1;
-      return a.display_name.localeCompare(b.display_name);
-    });
-    return list;
-  }, [identities, currentUser]);
+  const userOptions = useMemo(
+    () => selfFirst(personOptions(people ?? []), currentUser?.id),
+    [people, currentUser],
+  );
 
   const needsOwner = target !== null && isPerUser(target);
   // Effective owner sent to the backend: fixed source owner when relocating a
@@ -166,10 +161,10 @@ export function VaultMoveDialog({
                 onChange={(e) => setUserId(e.target.value)}
               >
                 <option value="">Select a user…</option>
-                {sortedIdentities.map((u) => (
-                  <option key={u.id} value={u.id}>
-                    {u.display_name}
-                    {u.id === currentUser?.id ? " (you)" : ""}
+                {userOptions.map((u) => (
+                  <option key={u.value} value={u.value}>
+                    {optionText(u)}
+                    {u.value === currentUser?.id ? " (you)" : ""}
                   </option>
                 ))}
               </select>

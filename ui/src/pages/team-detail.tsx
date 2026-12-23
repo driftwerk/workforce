@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { PageSkeleton } from "@/components/loading-skeleton";
 import { useIdentityTeam, useTeamMutation } from "@/hooks/use-teams";
 import { usePeople } from "@/hooks/use-identities";
+import { personOptions } from "@/lib/people";
 import { useAgents } from "@/hooks/use-agents";
 import { CreateAgentDialog } from "@/components/agents/create-agent-dialog";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -55,12 +56,10 @@ function IdentityTeamDetail({
 
   const availableUsers = useMemo(() => {
     const memberSet = new Set(team.members);
-    return (people ?? [])
-      .filter((u) => !memberSet.has(u.id))
-      .filter((u) =>
-        !addSearch || u.display_name.toLowerCase().includes(addSearch.toLowerCase()) ||
-        u.email?.toLowerCase().includes(addSearch.toLowerCase())
-      );
+    const term = addSearch.toLowerCase();
+    return personOptions(people ?? [])
+      .filter((u) => !memberSet.has(u.value))
+      .filter((u) => [u.label, u.sub].some((text) => text?.toLowerCase().includes(term)));
   }, [people, team.members, addSearch]);
 
   return (
@@ -130,16 +129,16 @@ function IdentityTeamDetail({
                 ) : (
                   availableUsers.slice(0, 10).map((u) => (
                     <button
-                      key={u.id}
+                      key={u.value}
                       className="flex w-full items-center justify-between rounded px-2 py-1.5 text-sm hover:bg-accent"
                       onClick={() => {
-                        mutations.addMember.mutate({ teamId: team.id, identityId: u.id });
+                        mutations.addMember.mutate({ teamId: team.id, identityId: u.value });
                         setShowAddMember(false);
                         setAddSearch("");
                       }}
                     >
-                      <span>{u.display_name}</span>
-                      <span className="text-xs text-muted-foreground">{u.email ?? ""}</span>
+                      <span>{u.label}</span>
+                      <span className="text-xs text-muted-foreground">{u.sub}</span>
                     </button>
                   ))
                 )}

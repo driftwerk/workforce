@@ -37,6 +37,7 @@ import {
 } from "@/components/ui/tooltip";
 import { EmptyState } from "@/components/empty-state";
 import { usePeople } from "@/hooks/use-identities";
+import { optionText, personOptions } from "@/lib/people";
 import {
   useAgentNode,
   useAgentNodes,
@@ -531,10 +532,7 @@ function PlanDialog({ agentId, open, onOpenChange, plan }: PlanDialogProps) {
   const identityOptions = useMemo(
     () => [
       { value: "", label: identitiesLoading ? "Loading people…" : "Select a person…" },
-      ...identities.map((i) => ({
-        value: i.id,
-        label: i.email ? `${i.display_name} (${i.email})` : i.display_name,
-      })),
+      ...personOptions(identities).map((o) => ({ value: o.value, label: optionText(o) })),
     ],
     [identities, identitiesLoading],
   );

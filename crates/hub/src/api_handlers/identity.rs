@@ -202,6 +202,38 @@ pub(crate) fn require_self_or_admin(
     ))
 }
 
+/// Allow reading `target`'s identity in full: to that person, a manager or
+/// admin, or whoever may assign roles. A suspended caller reads only their own.
+async fn require_identity_reader(
+    state: &GatewayState,
+    headers: &axum::http::HeaderMap,
+    target: uuid::Uuid,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let caller = crate::gateway::resolve_caller_context(state, headers, None).await;
+    if !caller.is_authenticated() {
+        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    }
+    let principal = crate::gateway::gateway_principal(&caller, state.identity_store.as_ref());
+    let manages =
+        principal.status != IdentityStatus::Suspended && principal.role.can_manage_teams();
+    let assigns_roles = || {
+        crate::authz::enforce(
+            &principal,
+            crate::authz::Capability::RolesAssign,
+            &crate::authz::capability_matrix(),
+        )
+        .is_ok()
+    };
+    if caller.owns(&target.to_string()) || manages || assigns_roles() {
+        Ok(())
+    } else {
+        Err(err(
+            StatusCode::FORBIDDEN,
+            "You can only view your own details",
+        ))
+    }
+}
+
 fn require_store(
     state: &GatewayState,
 ) -> Result<&Arc<dyn workforce_identity::store::IdentityStore>, (StatusCode, Json<serde_json::Value>)>
@@ -304,6 +336,16 @@ pub struct DirectoryQuery {
     pub offset: Option<usize>,
 }
 
+/// `person`'s name as everyone may see it. Pairing and some sign-ins name a
+/// person by their email, of which only the part before the `@` is shown.
+fn directory_name(person: &Identity) -> &str {
+    let name = person.display_name.trim();
+    match name.split_once('@') {
+        Some((local, _)) if !local.is_empty() && !name.contains(char::is_whitespace) => local,
+        _ => name,
+    }
+}
+
 /// `GET /api/identity/directory`: everyone's id and display name, for any
 /// signed-in person to pick from. It takes no search, since the store's also
 /// matches emails and would confirm one to whoever guesses it.
@@ -326,7 +368,7 @@ pub async fn list_directory(
         .map(|person| {
             serde_json::json!({
                 "id": person.id.to_string(),
-                "display_name": person.display_name,
+                "display_name": directory_name(person),
             })
         })
         .collect();
@@ -342,8 +384,6 @@ pub async fn list_directory(
     })))
 }
 
-/// `GET /api/identities/{id}`: one identity in full, to the person themselves,
-/// a manager or admin, or whoever may assign roles.
 pub async fn get_identity(
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
@@ -351,9 +391,7 @@ pub async fn get_identity(
 ) -> ApiResult<serde_json::Value> {
     let uuid = uuid::Uuid::parse_str(&id)
         .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid identity ID"))?;
-    if require_self_or_admin(&state, &headers, &uuid.to_string()).is_err() {
-        require_roles_assign(&state, &headers).await?;
-    }
+    require_identity_reader(&state, &headers, uuid).await?;
     let store = require_store(&state)?;
 
     let identity = store

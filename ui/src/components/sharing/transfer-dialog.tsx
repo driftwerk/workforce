@@ -10,7 +10,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Combobox } from "@/components/permissions/combobox";
 import { usePeople } from "@/hooks/use-identities";
-import { personOptions } from "@/lib/people";
+import { optionText, personOptions } from "@/lib/people";
 import { useAuthStore } from "@/stores/auth-store";
 import { useTransferOwner } from "@/hooks/use-shares";
 import { apiErrorMessage } from "@/lib/api-error";
@@ -100,9 +100,7 @@ export function TransferDialog({
   const recipientLabel = chosen?.label;
   // Two members can share a display name, so the line that asks for the
   // confirmation names what tells them apart as well.
-  const recipientNamed = chosen?.sub
-    ? `${chosen.label} (${chosen.sub})`
-    : recipientLabel;
+  const recipientNamed = chosen && optionText(chosen);
   const noun = KIND_NOUN[kind];
   const rowOwner = IS_DEFINITION[kind] ? owner : null;
   const holder = mine ? "you" : "its current owner";
