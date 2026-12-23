@@ -576,7 +576,8 @@ impl CalendarStore for PostgresCalendars {
         }
         let calendars: Vec<Uuid> = tx
             .query(
-                "SELECT id FROM calendars WHERE owner = $1 AND id = ANY($2)",
+                "SELECT u.id FROM unnest($2::uuid[]) WITH ORDINALITY AS u(id, n) \
+                 JOIN calendars c ON c.id = u.id AND c.owner = $1 ORDER BY u.n",
                 &[&owner, &calendars],
             )
             .await?
