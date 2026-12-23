@@ -370,30 +370,39 @@ async fn the_boss_keeps_a_running_plan_current_and_asks_before_changing_its_scop
     .await;
 }
 
-/// Changes plan `id` to `tickets` as `by`, while a write of `ticket` that
-/// `sql` makes lands between the change's read of it and its own write:
-/// the write is held open until the change waits on it.
+/// Changes plan `id` to `tickets` as `by`, as [`as_written`] does.
 async fn changed_as_written(
     d: &Desk,
     pool: &workforce_postgres::PostgresPool,
-    (ticket, sql): (Uuid, &str),
+    write: (Uuid, &str),
     id: Uuid,
     tickets: Vec<DraftTicket>,
     by: By,
 ) -> Changed {
+    let d = d.clone();
+    let edit = PlanEdit {
+        tickets: Some(tickets),
+        ..Default::default()
+    };
+    as_written(pool, write, async move {
+        d.change_plan(id, edit, Engine::Claude, false, &by).await
+    })
+    .await
+    .unwrap()
+}
+
+/// What `doing` comes to while a write of tickets that `sql` makes, of
+/// `about`, lands between its read of them and its own write: the write is
+/// held open until `doing` waits on it.
+async fn as_written<T: std::marker::Send + 'static>(
+    pool: &workforce_postgres::PostgresPool,
+    (about, sql): (Uuid, &str),
+    doing: impl std::future::Future<Output = T> + std::marker::Send + 'static,
+) -> T {
     let mut client = pool.get().await.unwrap();
     let tx = client.transaction().await.unwrap();
-    assert_eq!(tx.execute(sql, &[&ticket]).await.unwrap(), 1);
-    let changing = tokio::spawn({
-        let d = d.clone();
-        async move {
-            let edit = PlanEdit {
-                tickets: Some(tickets),
-                ..Default::default()
-            };
-            d.change_plan(id, edit, Engine::Claude, false, &by).await
-        }
-    });
+    assert!(tx.execute(sql, &[&about]).await.unwrap() > 0);
+    let doing = tokio::spawn(doing);
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let waits: bool = tx
@@ -412,9 +421,57 @@ async fn changed_as_written(
         }
     })
     .await
-    .expect("the change waits on the ticket's write");
+    .expect("it waits on the tickets' write");
     tx.commit().await.unwrap();
-    changing.await.unwrap().unwrap()
+    doing.await.unwrap()
+}
+
+/// The person approves a plan as its tickets, its own and one it takes on,
+/// are written by someone else: it runs, and what was written stays.
+#[tokio::test]
+async fn an_approval_applies_over_tickets_edited_meanwhile() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool.clone(), dir.path()).await;
+        let first = d
+            .propose_plan(new_plan(dir.path(), &[("z", &[])]), &sarah(), &by_sarah())
+            .await
+            .unwrap();
+        let board = first.summary.plan.board;
+        let theirs = d
+            .create_ticket(
+                super::super::board::NewTicket {
+                    board,
+                    title: "b".into(),
+                    body: String::new(),
+                    state: Some(TicketState::Backlog),
+                    needs: vec![],
+                },
+                &By::you(),
+            )
+            .await
+            .unwrap()
+            .ticket;
+        let mut new = new_plan(dir.path(), &[("a", &[])]);
+        new.draft.tickets.push(DraftTicket {
+            adopt: Some(theirs.id),
+            folder: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let p = d.propose_plan(new, &sarah(), &by_sarah()).await.unwrap();
+        assert_eq!(states(&p), vec![TicketState::Backlog; 2]);
+        let id = p.summary.plan.id;
+        let approving = {
+            let d = d.clone();
+            async move { d.approve_plan(id, 1, &By::you()).await }
+        };
+        let pinned = "UPDATE tickets SET pinned = true, version = version + 1 WHERE plan = $1";
+        let p = as_written(&pool, (id, pinned), approving).await.unwrap();
+        assert_eq!(p.summary.plan.state, PlanState::Running);
+        assert_eq!(states(&p), vec![TicketState::Todo; 2]);
+        assert!(p.tickets.iter().all(|t| t.ticket.ticket.pinned), "{p:?}");
+    })
+    .await;
 }
 
 /// A plan's ticket that starts, or is written by anyone, as its boss
