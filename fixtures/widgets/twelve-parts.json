@@ -1,0 +1,181 @@
+{
+  "input": {
+    "parts": [
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "text",
+          "text": "t0"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "text",
+          "text": "t1"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "text",
+          "text": "t2"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "text",
+          "text": "t3"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "text",
+          "text": "t4"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "text",
+          "text": "t5"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "text",
+          "text": "t6"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "text",
+          "text": "t7"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "text",
+          "text": "t8"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "text",
+          "text": "t9"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "text",
+          "text": "t10"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "text",
+          "text": "t11"
+        }
+      }
+    ]
+  },
+  "result": {
+    "ok": true,
+    "spec": {
+      "parts": [
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "text",
+            "text": "t0"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "text",
+            "text": "t1"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "text",
+            "text": "t2"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "text",
+            "text": "t3"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "text",
+            "text": "t4"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "text",
+            "text": "t5"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "text",
+            "text": "t6"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "text",
+            "text": "t7"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "text",
+            "text": "t8"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "text",
+            "text": "t9"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "text",
+            "text": "t10"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "text",
+            "text": "t11"
+          }
+        }
+      ]
+    }
+  }
+}

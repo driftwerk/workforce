@@ -1179,8 +1179,9 @@ pub enum DeskSignal {
     /// One of a boss's work channels or threads began a turn the person
     /// didn't start there; its frame names the conversation.
     Channels,
-    /// The data of a Library feed the person watches changed: their Desks
-    /// read the feeds they watch again.
+    /// The person's Library changed: an item of theirs was saved, published
+    /// or removed, or the data of a feed they watch changed. Their Desks read
+    /// the Library and the feeds they watch again.
     Library,
     /// The person's calendars, their views or a Desk calendar's events
     /// changed, or a calendar link gave something new: their Desks read
@@ -1545,31 +1546,6 @@ pub const BOARD_SYNC_VIEW_TOOLS: &[&str] = &[
     "linear.issue_history",
 ];
 
-/// Every tool a Desk board's sync may call on a hub.
-const BOARD_SYNC_TOOLS: &[&[&str]] = &[
-    BOARD_SYNC_JIRA_TOOLS,
-    BOARD_SYNC_JIRA_PICK_TOOLS,
-    BOARD_SYNC_LINEAR_TOOLS,
-    BOARD_SYNC_GITHUB_TOOLS,
-    BOARD_SYNC_GITHUB_PICK_TOOLS,
-    BOARD_SYNC_IDENTITY_TOOLS,
-    BOARD_SYNC_WORKSPACE_TOOLS,
-    BOARD_SYNC_VIEW_TOOLS,
-    BOARD_SYNC_ORDER_TOOLS,
-];
-
-/// The tools a Desk board's sync may call on a hub, by name.
-pub fn board_sync_tools() -> impl Iterator<Item = &'static str> {
-    BOARD_SYNC_TOOLS
-        .iter()
-        .flat_map(|tools| tools.iter().copied())
-}
-
-/// Whether `tool` is one a Desk board's sync calls ([`board_sync_tools`]).
-pub fn syncs_a_board(tool: &str) -> bool {
-    board_sync_tools().any(|name| name == tool)
-}
-
 /// The view tools that answer a file's bytes: a program's, never a
 /// model's. No agent's turn or CLI round is offered them
 /// (`workforce_agent::tools::access::PROGRAM_ONLY_TOOLS`). The comment
@@ -1590,28 +1566,6 @@ mod tests {
 
     fn room_id() -> Uuid {
         Uuid::parse_str(ROOM).unwrap()
-    }
-
-    #[test]
-    fn a_board_syncs_by_its_own_tools_alone() {
-        for tool in [
-            "jira.create_issue",
-            "linear.issue_update",
-            "github.issue_comment",
-            "identity.jira_choose_me",
-            "linear.view_ordering",
-        ] {
-            assert!(syncs_a_board(tool), "{tool}");
-        }
-        for tool in [
-            "jira.delete_issue",
-            "jira.api",
-            "github.api",
-            "freeagent.api",
-            "help",
-        ] {
-            assert!(!syncs_a_board(tool), "{tool}");
-        }
     }
 
     #[test]

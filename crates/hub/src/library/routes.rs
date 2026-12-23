@@ -91,7 +91,7 @@ async fn list(
             .await
             .map_err(refused)?;
         Ok::<_, ConversationError>(Json(
-            json!({ "items": found.iter().map(ops::summary).collect::<Vec<_>>() }),
+            json!({ "items": found.iter().map(|item| item.json(true)).collect::<Vec<_>>() }),
         ))
     }
     .await

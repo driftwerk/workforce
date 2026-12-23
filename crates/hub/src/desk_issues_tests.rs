@@ -89,7 +89,7 @@ impl Tool for FakeLinear {
 
 /// Atlas, a hub with Linear: its remote MCP on a local port.
 async fn atlas(dir: &std::path::Path) -> (crate::desk_board_sync::tests::RemoteHub, Shared) {
-    let (fx, devices) = crate::remote_mcp::testing::fixture_with_devices(true);
+    let fx = fixture(true);
     with_agents(&fx, dir, &["default"]).await;
     let linear: Shared = Arc::new(Mutex::new(Linear {
         state: "Todo".into(),
@@ -105,7 +105,7 @@ async fn atlas(dir: &std::path::Path) -> (crate::desk_board_sync::tests::RemoteH
             linear: Arc::clone(&linear),
         }));
     }
-    let remote = serve_remote(fx, &["linear.*"], Arc::default(), Some(devices)).await;
+    let remote = serve_remote(fx, &["linear.*"], Arc::default(), None).await;
     (remote, linear)
 }
 

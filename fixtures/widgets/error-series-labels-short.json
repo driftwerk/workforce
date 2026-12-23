@@ -1,0 +1,25 @@
+{
+  "input": {
+    "parts": [
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "chart",
+          "chart": "bar",
+          "x": "a",
+          "y": [
+            "b",
+            "c"
+          ],
+          "series_labels": [
+            "B"
+          ]
+        }
+      }
+    ]
+  },
+  "result": {
+    "ok": false,
+    "error": "part 1: \"series_labels\" must give one label for each column in \"y\""
+  }
+}

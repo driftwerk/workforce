@@ -159,13 +159,9 @@ pub fn tool_matches(pattern: &str, tool_name: &str) -> bool {
 }
 
 /// Specificity score for tie-breaking when multiple patterns match
-/// the same tool. Exact > prefix.* > * / @destructive / @connector_write.
-/// Higher is more specific.
+/// the same tool. Exact > prefix.* > * / @destructive. Higher is more specific.
 pub fn pattern_specificity(pattern: &str) -> u32 {
-    if pattern == "*"
-        || pattern == workforce_policy::rules::DESTRUCTIVE_PATTERN
-        || pattern == workforce_policy::rules::CONNECTOR_WRITE_PATTERN
-    {
+    if pattern == "*" || pattern == workforce_policy::rules::DESTRUCTIVE_PATTERN {
         0
     } else if pattern.ends_with(".*") {
         1

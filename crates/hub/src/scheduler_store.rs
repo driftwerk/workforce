@@ -211,7 +211,6 @@ mod tests {
             plan_hourly_limit: None,
             alarm: Default::default(),
             reminder: None,
-            approved_writes: false,
         }
     }
 

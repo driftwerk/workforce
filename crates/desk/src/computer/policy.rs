@@ -38,7 +38,6 @@ use workforce_core::computer::{
     Ability, Access, Always, Asking, Books, By, Choice, ComputerAccess, Effect, Refusal, Refused,
     Verdict, Why,
 };
-use workforce_core::connector::ADAPTERS;
 
 use super::asks::{self, Asks, Place};
 use super::boss::fold;
@@ -52,33 +51,51 @@ pub enum Namespace {
     Connector,
 }
 
-/// The namespaces whose tools touch this computer. Every adapter's
-/// ([`ADAPTERS`]) and `connections` (an agent setting a connection up
-/// itself: keeping a key it made, turning a connection on) are connectors;
-/// every other namespace (`memory`, `web`, `artifact`, `messaging`,
-/// `knowledge`, …) touches nothing here and never asks.
-const COMPUTER: &[&str] = &[
-    "filesystem",
-    "code",
-    "exec",
-    "desk",
-    "coding",
-    "claude_code",
-    "wasm_skill",
-    "attachments",
+/// Every namespace whose tools the verdict decides. Every other namespace
+/// (`memory`, `web`, `artifact`, `messaging`, `knowledge`, …) touches
+/// nothing here and never asks.
+pub const NAMESPACES: &[(&str, Namespace)] = &[
+    ("filesystem", Namespace::Computer),
+    ("code", Namespace::Computer),
+    ("exec", Namespace::Computer),
+    ("desk", Namespace::Computer),
+    ("coding", Namespace::Computer),
+    ("claude_code", Namespace::Computer),
+    ("wasm_skill", Namespace::Computer),
+    ("attachments", Namespace::Computer),
+    // Every built-in adapter's `tool_prefix`.
+    ("github", Namespace::Connector),
+    ("google", Namespace::Connector),
+    ("linear", Namespace::Connector),
+    ("jira", Namespace::Connector),
+    ("datadog", Namespace::Connector),
+    ("cloudflare", Namespace::Connector),
+    ("grafana", Namespace::Connector),
+    ("bank", Namespace::Connector),
+    ("metabase", Namespace::Connector),
+    ("xero", Namespace::Connector),
+    ("spotify", Namespace::Connector),
+    ("freeagent", Namespace::Connector),
+    ("postmark", Namespace::Connector),
+    ("sendgrid", Namespace::Connector),
+    ("hubspot", Namespace::Connector),
+    ("notion", Namespace::Connector),
+    ("browser", Namespace::Connector),
+    ("obscura", Namespace::Connector),
+    ("email", Namespace::Connector),
+    ("slack", Namespace::Connector),
+    // An agent setting a connection up itself (`connections.*`): keeping a
+    // key it made, turning a connection on.
+    ("connections", Namespace::Connector),
 ];
 
 /// The namespace `tool` (`filesystem.read`) is in, if the verdict decides it.
 pub fn namespace(tool: &str) -> Option<Namespace> {
     let prefix = tool.split_once('.').map_or(tool, |(p, _)| p);
-    match (
-        COMPUTER.contains(&prefix),
-        ADAPTERS.contains(&prefix) || prefix == "connections",
-    ) {
-        (true, _) => Some(Namespace::Computer),
-        (_, true) => Some(Namespace::Connector),
-        _ => None,
-    }
+    NAMESPACES
+        .iter()
+        .find(|(name, _)| *name == prefix)
+        .map(|(_, ns)| *ns)
 }
 
 /// Why a connector tool's write is on the always-asks list, if it is: it

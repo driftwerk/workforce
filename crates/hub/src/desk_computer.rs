@@ -1384,7 +1384,6 @@ mod tests {
             on_its_own: false,
             computer_gate: gate,
             arguments: Default::default(),
-            board_sync: false,
             content_guard: None,
         }
     }

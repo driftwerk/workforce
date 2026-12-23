@@ -3,7 +3,6 @@ pub mod alarm;
 pub mod budget;
 pub mod code_citation;
 pub mod computer;
-pub mod connector;
 pub mod desk;
 pub mod home_secrets;
 pub mod instances;

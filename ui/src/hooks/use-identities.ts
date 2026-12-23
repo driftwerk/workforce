@@ -4,10 +4,13 @@ import {
   useQueryClient,
   keepPreviousData,
 } from "@tanstack/react-query";
-import { identitiesApi, type IdentityListParams } from "@/lib/api/identities";
+import { ApiError } from "@/lib/api-client";
+import { identitiesApi, type IdentityListParams, type Person } from "@/lib/api/identities";
+import { useAuthStore } from "@/stores/auth-store";
 
 const KEYS = {
   list: ["identities"] as const,
+  people: (full: boolean) => ["identities", "people", full] as const,
   detail: (id: string) => ["identities", id] as const,
 };
 
@@ -21,6 +24,29 @@ export function useIdentities(params: IdentityListParams = DEFAULT_LIST_PARAMS) 
     queryKey: [...KEYS.list, params],
     queryFn: () => identitiesApi.list(params),
     placeholderData: keepPreviousData,
+    staleTime: 30_000,
+  });
+}
+
+/** Everyone a picker can offer: an admin gets the full roster's emails, anyone
+ * else the directory's names, as does an admin the hub no longer counts as one. */
+export async function fetchPeople(full: boolean): Promise<Person[]> {
+  if (full) {
+    try {
+      return (await identitiesApi.list(DEFAULT_LIST_PARAMS)).identities;
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 403)) throw e;
+    }
+  }
+  return (await identitiesApi.directory(DEFAULT_LIST_PARAMS)).people;
+}
+
+export function usePeople() {
+  // A token-only sign-in has no identity and is the hub's own admin token.
+  const full = useAuthStore((s) => !s.identity || s.identity.role === "system_admin");
+  return useQuery({
+    queryKey: KEYS.people(full),
+    queryFn: () => fetchPeople(full),
     staleTime: 30_000,
   });
 }

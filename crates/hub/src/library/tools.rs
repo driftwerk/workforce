@@ -1,5 +1,6 @@
-//! `library.*`: an agent makes the person feeds, previews what one would
-//! give, publishes and removes them, and finds what the Library holds.
+//! `library.*`: an agent makes the person feeds and the widgets that show
+//! them, previews what a feed would give, publishes and removes them, and
+//! finds what the Library holds.
 //! Every call is the turn's person's, about their own Library on this hub.
 
 use std::collections::BTreeMap;
@@ -15,13 +16,15 @@ use workforce_agent::tools::{Reach, Tool, ToolResult};
 
 use super::feed::{self, FeedSpec, Skills};
 use super::refresh::{gone, Runner};
-use super::{ops, Draft, Filter, Kind, LibraryStore, Refused, Status};
+use super::widget::{self, WidgetSpec};
+use super::{ops, Draft, Entry, Filter, Kind, LibraryStore, Refused, Status};
 
-const OPS: [(&str, Op); 6] = [
+const OPS: [(&str, Op); 7] = [
     ("library.list", Op::List),
     ("library.get", Op::Get),
     ("library.define_feed", Op::DefineFeed),
     ("library.preview_feed", Op::PreviewFeed),
+    ("library.save_widget", Op::SaveWidget),
     ("library.publish", Op::Publish),
     ("library.delete", Op::Delete),
 ];
@@ -37,6 +40,7 @@ enum Op {
     Get,
     DefineFeed,
     PreviewFeed,
+    SaveWidget,
     Publish,
     Delete,
 }
@@ -104,7 +108,8 @@ pub fn register(service: &crate::serve::AgentService) {
 const LIST: &str = "Find what the person's Library holds: their feeds (live data a widget \
 shows), widgets and apps, and those others shared. Filter by `kind`, `status` (draft or \
 published) and `search` (name, description, or anything in its definition, like a tool or column \
-name). Each comes with its id, status and latest version.";
+name). Each comes with its id, status, latest version, what it's wired to (a feed's tool and \
+inputs, a widget's feeds) and what uses it.";
 
 const GET: &str = "One item of the Library by its id: what it is, its definition as published \
 (or its draft when never published), the newer draft when there is one, and for a feed its data \
@@ -123,6 +128,20 @@ to see what it gives. Pass `id` to save a new version of one of the person's fee
 as a draft: publish it with library.publish when the person is happy. `shared: true` lets \
 everyone on this hub see it (never for the person's own bank, mail or calendar).";
 
+const SAVE_WIDGET: &str = "Make the person a widget: a `title` and up to 12 `parts`, each \
+showing ONE of the person's feeds (`feed`: its id) through a `view` that names that feed's \
+columns by key and never holds data. Views: {kind: stat, value, delta?, tone?, unit?} (one big \
+number from the first row; tone is a column holding good, warn, bad or accent); {kind: chart, \
+chart: pie|bar|line|area|scatter, x, y: [columns], series_labels?, stacked?, horizontal?, unit?}; \
+{kind: table, columns: [key or {key, label?, format?: number|currency|integer|percent|id|text, \
+unit?}]}; {kind: bars, label, value, max?} (a bar per row); {kind: chips, label, tone?}; {kind: \
+text, text} (markdown from the first row); {kind: stages, name, state, order?} (a pipeline's \
+steps left to right; state passed, running, failed or waiting); {kind: flow, from, to, label?, \
+tone?} (a graph, one edge per row). Every column must be one its feed gives: library.get on a \
+feed shows them. Colours come from the person's theme. Pass `id` to save a new version of one of \
+the person's widgets. It is saved as a draft: publish it with library.publish when the person is \
+happy. `shared: true` lets everyone on this hub see it, once each of its feeds is shared.";
+
 const PREVIEW_FEED: &str = "Run a feed's definition once, as library.define_feed takes it, \
 without saving anything: its columns, the first rows, how many rows in all, how many cells didn't \
 fit their column's type, or why it failed. Use it to get `select` right before saving.";
@@ -135,6 +154,32 @@ const DELETE: &str = "Remove an item from the person's Library, by its id. Its d
 
 fn kind_schema() -> Value {
     json!({ "type": "string", "enum": ["feed", "widget", "app"] })
+}
+
+fn naming(properties: &mut Value, what: &str) {
+    properties["id"] = json!({ "type": "string", "description": format!("A {what} of the person's to save a new version of") });
+    properties["name"] =
+        json!({ "type": "string", "description": "What the person calls it, like \"Hub errors\"" });
+    properties["description"] =
+        json!({ "type": "string", "description": "What it holds, in a sentence" });
+    properties["shared"] =
+        json!({ "type": "boolean", "description": "Everyone on this hub may see it" });
+    properties["note"] = json!({ "type": "string", "description": "What changed in this version" });
+}
+
+fn widget_schema() -> Value {
+    let mut properties = json!({
+        "title": { "type": "string", "description": "What the widget's header says" },
+        "parts": { "type": "array", "maxItems": widget::MAX_PARTS, "items": { "type": "object", "properties": {
+            "feed": { "type": "string", "description": "The id of one of the person's feeds" },
+            "title": { "type": "string", "description": "What this part is, when the widget has several" },
+            "view": { "type": "object", "properties": {
+                "kind": { "type": "string", "enum": widget::VIEW_KINDS.iter().filter(|k| **k != "custom").collect::<Vec<_>>() }
+            }, "required": ["kind"], "description": "How the feed is shown, naming its columns by key" }
+        }, "required": ["feed", "view"] } }
+    });
+    naming(&mut properties, "widget");
+    json!({ "type": "object", "properties": properties, "required": ["name", "parts"] })
 }
 
 fn feed_schema(with_name: bool) -> Value {
@@ -172,14 +217,7 @@ fn feed_schema(with_name: bool) -> Value {
     });
     let mut required = vec!["source"];
     if with_name {
-        properties["id"] = json!({ "type": "string", "description": "A feed of the person's to save a new version of" });
-        properties["name"] = json!({ "type": "string", "description": "What the person calls it, like \"Hub errors\"" });
-        properties["description"] =
-            json!({ "type": "string", "description": "What it holds, in a sentence" });
-        properties["shared"] =
-            json!({ "type": "boolean", "description": "Everyone on this hub may see it" });
-        properties["note"] =
-            json!({ "type": "string", "description": "What changed in this version" });
+        naming(&mut properties, "feed");
         required.push("name");
     }
     json!({ "type": "object", "properties": properties, "required": required })
@@ -206,7 +244,7 @@ struct PublishInput {
 }
 
 #[derive(Debug, Deserialize)]
-struct DefineInput {
+struct SaveInput {
     id: Option<Uuid>,
     name: String,
     description: Option<String>,
@@ -215,10 +253,22 @@ struct DefineInput {
     note: String,
 }
 
-fn the_spec(input: &Value) -> Value {
+/// A save as it will be kept: what was asked, with the description and
+/// sharing the entry had when the call leaves them out.
+struct Saving {
+    kind: Kind,
+    ask: SaveInput,
+    description: String,
+    shared: bool,
+}
+
+const FEED_KEYS: [&str; 3] = ["source", "select", "refresh"];
+const WIDGET_KEYS: [&str; 2] = ["title", "parts"];
+
+fn the_spec(input: &Value, keys: &[&str]) -> Value {
     Value::Object(
-        ["source", "select", "refresh"]
-            .into_iter()
+        keys.iter()
+            .copied()
             .filter_map(|key| {
                 input
                     .get(key)
@@ -258,6 +308,19 @@ async fn reads_the_persons_own(
         .any(|s| !s.sealed_scopes.is_empty()))
 }
 
+fn saved_said(entry: &Entry) -> String {
+    format!(
+        "Saved \"{}\" as version {}. It's {}.",
+        entry.name,
+        entry.head,
+        match entry.status() {
+            Status::Draft => "a draft until you publish it",
+            Status::Published =>
+                "published at an earlier version, so this one is a draft until you publish it",
+        }
+    )
+}
+
 fn input<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, String> {
     serde_json::from_value(value.clone()).map_err(|e| format!("Those arguments don't fit: {e}."))
 }
@@ -274,7 +337,9 @@ impl LibraryTool {
                     search: ask.search.filter(|s| !s.trim().is_empty()),
                 };
                 let found = ops::list(store, person, &filter).await?;
-                Ok(json!({ "items": found.iter().map(ops::summary).collect::<Vec<_>>() }))
+                Ok(
+                    json!({ "items": found.iter().map(|item| item.json(false)).collect::<Vec<_>>() }),
+                )
             }
             Op::Get => {
                 let ask: IdInput = input(given)?;
@@ -282,6 +347,7 @@ impl LibraryTool {
             }
             Op::DefineFeed => self.define(person, parts, given).await,
             Op::PreviewFeed => self.preview(person, parts, given).await,
+            Op::SaveWidget => self.save_widget(person, store, given).await,
             Op::Publish => {
                 let ask: PublishInput = input(given)?;
                 let entry = ops::publish(store, person, ask.id, ask.version, ask.draft).await?;
@@ -302,7 +368,7 @@ impl LibraryTool {
         id: Option<Uuid>,
         given: &Value,
     ) -> Result<FeedSpec, String> {
-        let spec = feed::parse(&the_spec(given))?;
+        let spec = feed::parse(&the_spec(given, &FEED_KEYS))?;
         let tools = parts
             .runner
             .tools(&self.agent)
@@ -319,22 +385,28 @@ impl LibraryTool {
         Ok(spec)
     }
 
-    async fn define(&self, person: &str, parts: &Parts, given: &Value) -> Result<Value, String> {
-        let ask: DefineInput = input(given)?;
-        let store = parts.store.as_ref();
+    async fn saving(
+        &self,
+        person: &str,
+        store: &dyn LibraryStore,
+        kind: Kind,
+        given: &Value,
+    ) -> Result<Saving, String> {
+        let ask: SaveInput = input(given)?;
         let was = match ask.id {
             Some(id) => Some(
                 store
                     .entry(id)
                     .await
                     .map_err(|e| feed::library_unread(&e))?
-                    .filter(|e| e.owner == person && e.kind == Kind::Feed)
-                    .ok_or_else(|| Refused::Missing.said(Kind::Feed))?,
+                    .filter(|e| e.owner == person && e.kind == kind)
+                    .ok_or_else(|| Refused::Missing.said(kind))?,
             ),
             None => None,
         };
         let description = ask
             .description
+            .clone()
             .or_else(|| was.as_ref().map(|e| e.description.clone()))
             .unwrap_or_default();
         let shared = ask
@@ -342,42 +414,88 @@ impl LibraryTool {
             .or_else(|| was.as_ref().map(|e| e.shared))
             .unwrap_or_default();
         ops::named(&ask.name, &description)?;
-        let spec = self.feed_checked(person, parts, ask.id, given).await?;
-        if shared && reads_the_persons_own(store, ask.id, &spec).await? {
-            return Err(
-                "This feed reads the person's own data (their bank, mail or calendar), so it \
-                 stays theirs alone and can't be shared."
-                    .into(),
-            );
-        }
+        Ok(Saving {
+            kind,
+            ask,
+            description,
+            shared,
+        })
+    }
+
+    async fn keep(
+        &self,
+        person: &str,
+        store: &dyn LibraryStore,
+        saving: Saving,
+        spec: Value,
+    ) -> Result<Entry, String> {
+        let Saving {
+            kind,
+            ask,
+            description,
+            shared,
+        } = saving;
         let draft = Draft {
             id: ask.id,
             owner: person.to_string(),
-            kind: Kind::Feed,
+            kind,
             name: ask.name.trim().to_string(),
             description,
             shared,
             agent: self.agent.clone(),
-            spec: serde_json::to_value(&spec).map_err(|e| e.to_string())?,
+            spec,
             note: ask.note,
         };
         let entry = store
             .save(&draft, Utc::now())
             .await
             .map_err(|e| format!("The Library couldn't keep it: {e:#}"))?
-            .map_err(|refused| refused.said(Kind::Feed))?;
+            .map_err(|refused| refused.said(kind))?;
+        super::changed(&[person.to_string()]).await;
+        Ok(entry)
+    }
+
+    async fn define(&self, person: &str, parts: &Parts, given: &Value) -> Result<Value, String> {
+        let store = parts.store.as_ref();
+        let saving = self.saving(person, store, Kind::Feed, given).await?;
+        let spec = self
+            .feed_checked(person, parts, saving.ask.id, given)
+            .await?;
+        if saving.shared && reads_the_persons_own(store, saving.ask.id, &spec).await? {
+            return Err(
+                "This feed reads the person's own data (their bank, mail or calendar), so it \
+                 stays theirs alone and can't be shared."
+                    .into(),
+            );
+        }
+        let spec = serde_json::to_value(&spec).map_err(|e| e.to_string())?;
+        let entry = self.keep(person, store, saving, spec).await?;
         Ok(json!({
             "item": ops::summary(&entry),
-            "said": format!(
-                "Saved \"{}\" as version {}. It's {}; it fetches its data once someone opens it.",
-                entry.name,
-                entry.head,
-                match entry.status() {
-                    Status::Draft => "a draft until you publish it",
-                    Status::Published => "published at an earlier version, so this one is a draft until you publish it",
-                }
-            ),
+            "said": format!("{} It fetches its data once someone opens it.", saved_said(&entry)),
         }))
+    }
+
+    async fn save_widget(
+        &self,
+        person: &str,
+        store: &dyn LibraryStore,
+        given: &Value,
+    ) -> Result<Value, String> {
+        let saving = self.saving(person, store, Kind::Widget, given).await?;
+        let spec: WidgetSpec = widget::validate(&the_spec(given, &WIDGET_KEYS))
+            .map_err(|e| format!("That isn't a widget this hub can keep: {e}."))?;
+        let unknown = widget::checked(store, person, &spec, saving.shared).await?;
+        let custom = spec.parts.iter().any(|p| p.view.custom()).then(|| {
+            "Its custom code isn't drawn by Desk yet, so that part says so for now.".to_string()
+        });
+        let kept = serde_json::to_value(&spec).map_err(|e| e.to_string())?;
+        let entry = self.keep(person, store, saving, kept).await?;
+        let said: Vec<String> = std::iter::once(saved_said(&entry))
+            .chain(unknown)
+            .chain(custom)
+            .collect();
+        Ok(json!({ "item": ops::summary(&entry), "said": said.join(" ") }))
     }
 
     async fn preview(&self, person: &str, parts: &Parts, given: &Value) -> Result<Value, String> {
@@ -413,6 +531,7 @@ impl Tool for LibraryTool {
             Op::Get => GET,
             Op::DefineFeed => DEFINE_FEED,
             Op::PreviewFeed => PREVIEW_FEED,
+            Op::SaveWidget => SAVE_WIDGET,
             Op::Publish => PUBLISH,
             Op::Delete => DELETE,
         }
@@ -431,6 +550,7 @@ impl Tool for LibraryTool {
             }
             Op::DefineFeed => feed_schema(true),
             Op::PreviewFeed => feed_schema(false),
+            Op::SaveWidget => widget_schema(),
             Op::Publish => json!({ "type": "object", "properties": {
                 "id": id,
                 "version": { "type": "integer", "description": "The version to publish; the latest when left out" },

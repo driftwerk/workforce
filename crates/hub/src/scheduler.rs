@@ -823,7 +823,6 @@ impl Scheduler {
             plan_hourly_limit: None,
             alarm,
             reminder,
-            approved_writes: false,
         };
 
         if let Some(why) = personal_refusal(&job) {
@@ -864,31 +863,6 @@ impl Scheduler {
         )
     }
 
-    /// Add a cadence the hub's code defines. What it writes runs on the
-    /// code's say ([`ScheduledJob::approved_writes`]).
-    async fn add_code_cadence(
-        &self,
-        name: &str,
-        description: Option<&str>,
-        schedule: Schedule,
-        payload: JobPayload,
-    ) -> Result<String, String> {
-        let id = self
-            .add_job_reporting(name, description, schedule, payload, None, Alarm::default())
-            .await?;
-        let mut jobs = self.jobs.write().await;
-        if let Some(job) = jobs.iter_mut().find(|j| j.id == id) {
-            job.approved_writes = true;
-            let approved = job.clone();
-            self.persist_change(
-                &jobs,
-                crate::scheduler_store::JobChange::Fields(&approved, &["approved_writes"]),
-            )
-            .await;
-        }
-        Ok(id)
-    }
-
     /// Add a job only if one with the same name doesn't already exist.
     /// Returns the existing job's ID if it's already registered.
     pub async fn ensure_job(
@@ -904,7 +878,7 @@ impl Scheduler {
             return Ok(existing.id.clone());
         }
         drop(jobs);
-        self.add_code_cadence(name, description, schedule, payload)
+        self.add_job_reporting(name, description, schedule, payload, None, Alarm::default())
             .await
     }
 
@@ -937,7 +911,6 @@ impl Scheduler {
             }
             existing.description = description.map(str::to_string);
             existing.payload = payload;
-            existing.approved_writes = true;
             // Re-arm only when the cadence actually changed. Recomputing on an
             // unchanged schedule skips the pending occurrence whenever a reload
             // lands between a job falling due and the tick firing it.
@@ -963,7 +936,7 @@ impl Scheduler {
             return Ok(id);
         }
         drop(jobs);
-        self.add_code_cadence(name, description, schedule, payload)
+        self.add_job_reporting(name, description, schedule, payload, None, Alarm::default())
             .await
     }
 
@@ -1022,7 +995,6 @@ impl Scheduler {
                     plan_hourly_limit: None,
                     alarm: Default::default(),
                     reminder: None,
-                    approved_writes: false,
                 };
                 info!(job_id = %kept.id, key, "Hub job added");
                 jobs.push(kept.clone());
@@ -1298,11 +1270,6 @@ impl Scheduler {
         if edit.changes_control() || job.creator_identity_id.as_deref() == Some(editor.as_str()) {
             job.edited_by = Some(editor);
             fields.push("edited_by");
-        }
-        // New tools are new work: what it writes asks again.
-        if edit.tools.is_some() && job.approved_writes {
-            job.approved_writes = false;
-            fields.push("approved_writes");
         }
         edit.apply(job, &now, self.default_tz);
         let updated = job.clone();
@@ -2462,17 +2429,13 @@ impl Scheduler {
     /// context. The job is billed as [`Self::billing_of`] says.
     async fn execute_job_as(&self, job: &ScheduledJob) -> JobRunRecord {
         let billing = self.billing_of(job).unwrap_or_default();
-        // What it asks is said to come from the job, which carries the say
-        // of whoever approved its writes when it was set up.
+        // What it asks is said to come from the job.
         let run = workforce_agent::runner::with_run_source(
-            Some(
-                workforce_agent::runner::RunSource::new(
-                    workforce_agent::runner::RunKind::Job,
-                    &job.id,
-                    &job.name,
-                )
-                .writes_approved_by(job.writes_approved_by()),
-            ),
+            Some(workforce_agent::runner::RunSource::new(
+                workforce_agent::runner::RunKind::Job,
+                &job.id,
+                &job.name,
+            )),
             self.execute_job_inner(job),
         );
         // Billing scoped even when empty: an empty value is treated as unset
@@ -6090,7 +6053,6 @@ pub(crate) mod tests {
             plan_hourly_limit: None,
             alarm: Default::default(),
             reminder: None,
-            approved_writes: false,
         };
 
         let json = serde_json::to_string(&job).unwrap();
@@ -6143,72 +6105,7 @@ pub(crate) mod tests {
             plan_hourly_limit: None,
             alarm: Default::default(),
             reminder: None,
-            approved_writes: false,
         }
-    }
-
-    /// A job set up before the hub asked first keeps its creator's say
-    /// over what it writes, until its tools change; one set up since has
-    /// none, and a cadence the hub's code registers has the code's.
-    #[tokio::test]
-    async fn only_a_job_set_up_before_the_hub_asked_carries_its_creators_say() {
-        let mut record =
-            serde_json::to_value(job_fixture(Some("ann"), None, agent_turn())).unwrap();
-        record.as_object_mut().unwrap().remove("approved_writes");
-        let legacy: ScheduledJob = serde_json::from_value(record).unwrap();
-        assert_eq!(legacy.writes_approved_by().as_deref(), Some("ann"));
-        assert_eq!(
-            job_fixture(Some("ann"), None, agent_turn()).writes_approved_by(),
-            None
-        );
-        assert_eq!(
-            job_fixture(None, None, agent_turn()).writes_approved_by(),
-            None
-        );
-        let sched = test_scheduler().await;
-        let cadence = sched
-            .upsert_job(
-                "consolidation",
-                None,
-                Schedule::Cron {
-                    expr: "0 3 * * *".into(),
-                    tz: None,
-                },
-                agent_turn(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            sched
-                .get_job(&cadence)
-                .await
-                .unwrap()
-                .writes_approved_by()
-                .as_deref(),
-            Some(workforce_common::subscription::SCHEDULER)
-        );
-        sched.jobs.write().await.push(legacy);
-        let renamed = JobEdit {
-            name: Some("Morning triage".into()),
-            ..JobEdit::default()
-        };
-        let kept = sched
-            .update_job("fixture", renamed, "ann")
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(kept.approved_writes, "a rename is the same work");
-        let retooled = JobEdit {
-            tools: Some(vec!["linear".into()]),
-            confirmed: true,
-            ..JobEdit::default()
-        };
-        let changed = sched
-            .update_job("fixture", retooled, "ann")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(changed.writes_approved_by(), None);
     }
 
     fn agent_turn() -> JobPayload {
