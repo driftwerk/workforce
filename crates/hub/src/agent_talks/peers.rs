@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use workforce_desk::board_sync::{Remote, RemoteError};
 use workforce_desk::Desk;
 
-use crate::desk_board_sync::HubRemote;
+use crate::desk_board_sync::{HubRemote, NO_AGENT_LETS_YOU_IN};
 use crate::gateway::GatewayState;
 
 /// Whom a step reaches: the person's linked `hub`, known by `origin` when
@@ -121,20 +121,46 @@ pub fn last_reply_of(answer: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A linked hub's `answer` to a call, unless the hub parked the call for
+/// the person's OK there: trying again would ask them again each time.
+pub fn answered(answer: Value) -> Result<Value, PeerError> {
+    match answer.get("status").and_then(Value::as_str) {
+        Some("approval_pending") => Err(PeerError::Gone(
+            "the hub asks for the person's OK before the agent may be reached: once it's given there, ask again".into(),
+        )),
+        _ => Ok(answer),
+    }
+}
+
 fn odd(what: &str) -> PeerError {
     PeerError::Again(format!("the hub answered with {what}"))
 }
 
-/// What a linked hub's refusal means for a talk.
+/// What a linked hub's refusal means for a talk, in this hub's own words:
+/// the remote hub's are outside data, so they are logged, never put in a
+/// line a model reads.
 pub fn peer_error(e: RemoteError) -> PeerError {
+    let gone = |why: &str| PeerError::Gone(why.into());
+    let again = |why: &str| PeerError::Again(why.into());
     match e {
-        RemoteError::NoToken => PeerError::Gone("the hub turned the person's token away".into()),
-        RemoteError::Refused(why) => PeerError::Gone(why),
-        RemoteError::Missing(_) => PeerError::Gone(
-            "that agent isn't there for the person, or the hub doesn't offer agent.chat".into(),
-        ),
+        RemoteError::NoToken => gone("the hub turned the person's token away"),
+        RemoteError::Refused(why) if why == NO_AGENT_LETS_YOU_IN => PeerError::Gone(why),
+        RemoteError::Missing(_) => {
+            gone("that agent isn't there for the person, or the hub doesn't offer agent.chat")
+        }
         RemoteError::Failed(said) if said.starts_with("unknown turn") => PeerError::Unknown,
-        other => PeerError::Again(other.to_string()),
+        RemoteError::Offline(_) => again("the hub didn't answer"),
+        RemoteError::RateLimited { .. } => again("the hub asked to be called less often"),
+        other => {
+            tracing::warn!(
+                said = %workforce_common::redact::redact_secrets(&other.to_string()),
+                "a linked hub turned a talk's call away"
+            );
+            match other {
+                RemoteError::Failed(_) => again("the hub couldn't pass the message on"),
+                _ => gone("the hub refused the talk"),
+            }
+        }
     }
 }
 
@@ -181,6 +207,7 @@ impl HubPeers {
             .call(tool, args)
             .await
             .map_err(peer_error)
+            .and_then(answered)
     }
 }
 

@@ -14,9 +14,9 @@ use workforce_postgres::{
 };
 
 use super::{
-    backoff, message_of, refusal, scope_of, By, Choice, Counts, Grant, GrantView, Heard, Message,
-    NewTalk, Passing, Scope, Settings, Speaker, Stop, Talk, TalkState, TalkView, ASKING_LASTS,
-    FAILURES_MAX, MESSAGES_MAX, REFUSED_FOR,
+    backoff, clipped, message_of, refusal, scope_of, By, Choice, Counts, Grant, GrantView, Heard,
+    Message, NewTalk, Passing, Scope, Settings, Speaker, Stop, Talk, TalkState, TalkView,
+    ASKING_LASTS, FAILURES_MAX, MESSAGES_MAX, REFUSED_FOR,
 };
 
 // Own directory, never a subdir of another embed root: refinery's
@@ -94,6 +94,7 @@ fn talk_of(row: &Row) -> Result<Talk> {
         boss: row.try_get("boss")?,
         remote_session: row.try_get("remote_session")?,
         remote_turn: row.try_get("remote_turn")?,
+        lease_until: row.try_get("lease_until")?,
     })
 }
 
@@ -199,6 +200,21 @@ async fn held_by(tx: &Transaction<'_>, by: By<'_>, id: Uuid) -> Result<Talk> {
         true => Ok(talk),
         false => Err(TalkError::NotFound),
     }
+}
+
+/// `column` of open talk `talk`, held for this transaction while the step
+/// that read it still holds its lease: none once the talk stopped or
+/// another replica took it on.
+async fn stepping(tx: &Transaction<'_>, talk: &Talk, column: &str) -> Result<Option<Row>> {
+    Ok(tx
+        .query_opt(
+            &format!(
+                "SELECT {column} FROM talks WHERE id = $1 AND state = 'open' \
+                 AND lease_until IS NOT DISTINCT FROM $2 FOR UPDATE"
+            ),
+            &[&talk.id, &talk.lease_until],
+        )
+        .await?)
 }
 
 /// Lapses `person`'s requests unanswered for [`ASKING_LASTS`] by `now`,
@@ -335,7 +351,7 @@ async fn allowed(
 }
 
 /// Makes the grant `scope` for `talk`'s pair at `origin`: a pair's OK
-/// replaces the one it had.
+/// replaces the one it had, and the talks that ran on that one run on it.
 async fn grant(
     tx: &Transaction<'_>,
     talk: &Talk,
@@ -343,15 +359,21 @@ async fn grant(
     (scope, until): (Scope, Option<DateTime<Utc>>),
     now: DateTime<Utc>,
 ) -> Result<Uuid> {
-    if scope != Scope::Once {
-        tx.execute(
-            "UPDATE grants SET revoked_at = $5 WHERE person = $1 AND agent = $2 \
-             AND origin = $3 AND peer = $4 AND revoked_at IS NULL AND scope <> 'once'",
-            &[&talk.person, &talk.agent, &origin, &talk.peer, &now],
-        )
-        .await?;
-    }
     let id = Uuid::new_v4();
+    let replaced: Vec<Uuid> = match scope {
+        Scope::Once => Vec::new(),
+        Scope::Always | Scope::Until => tx
+            .query(
+                "UPDATE grants SET revoked_at = $5 WHERE person = $1 AND agent = $2 \
+                 AND origin = $3 AND peer = $4 AND revoked_at IS NULL AND scope <> 'once' \
+                 RETURNING id",
+                &[&talk.person, &talk.agent, &origin, &talk.peer, &now],
+            )
+            .await?
+            .iter()
+            .map(|row| row.try_get(0))
+            .collect::<Result<_, _>>()?,
+    };
     tx.execute(
         "INSERT INTO grants (id, person, agent, hub, origin, peer, scope, until, talk, created_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
@@ -369,6 +391,13 @@ async fn grant(
         ],
     )
     .await?;
+    if !replaced.is_empty() {
+        tx.execute(
+            "UPDATE talks SET grant_id = $1 WHERE grant_id = ANY($2)",
+            &[&id, &replaced],
+        )
+        .await?;
+    }
     Ok(id)
 }
 
@@ -446,8 +475,10 @@ impl PgTalks {
                 &new.purpose,
                 &Json(&new.shares),
                 &state.as_str(),
-                &grant.map(|g| g.id),
-                &settings.ends_at(now).filter(|_| opens),
+                &grant.as_ref().map(|g| g.id),
+                &settings
+                    .ends_at(now, grant.as_ref().and_then(|g| g.until))
+                    .filter(|_| opens),
                 &now,
                 &new.boss,
                 &opens.then_some(now),
@@ -474,6 +505,7 @@ impl PgTalks {
         let scope = scope_of(choice, until, now).map_err(TalkError::Refused)?;
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
+        lock(&tx, person).await?;
         lapse(&tx, person, now).await?;
         let talk = held(&tx, person, id).await?;
         if talk.state != TalkState::Asking {
@@ -496,7 +528,13 @@ impl PgTalks {
                 tx.execute(
                     "UPDATE talks SET state = 'open', origin = $2, grant_id = $3, ends_at = $4, \
                          updated_at = $5, next_at = $5 WHERE id = $1",
-                    &[&id, &origin, &grant_id, &settings.ends_at(now), &now],
+                    &[
+                        &id,
+                        &origin,
+                        &grant_id,
+                        &settings.ends_at(now, scope.1),
+                        &now,
+                    ],
                 )
                 .await?;
             }
@@ -535,7 +573,7 @@ impl PgTalks {
         }
         let message = append(&tx, id, by.speaker(), &text, Passing::Queued, now).await?;
         tx.execute(
-            "UPDATE talks SET next_at = COALESCE(next_at, $2) WHERE id = $1",
+            "UPDATE talks SET next_at = LEAST(COALESCE(next_at, $2), $2) WHERE id = $1",
             &[&id, &now],
         )
         .await?;
@@ -611,8 +649,9 @@ impl PgTalks {
         }
         tx.execute(
             "UPDATE talks SET state = 'open', why = NULL, ends_at = $2, updated_at = $3, \
-                 next_at = $3, remote_turn = NULL, failures = 0 WHERE id = $1",
-            &[&id, &settings.ends_at(now), &now],
+                 next_at = $3, remote_turn = NULL, failures = 0, lease_until = NULL \
+             WHERE id = $1",
+            &[&id, &settings.ends_at(now, talk.until), &now],
         )
         .await?;
         let talk = talk_in(&tx, person, id).await?;
@@ -871,28 +910,23 @@ impl PgTalks {
             .transpose()?)
     }
 
-    /// What a step of open talk `id` heard at `now`, its message `sent` (if
-    /// it sent one) in the remote session `session`: a turn still running is
-    /// looked at again at `again`. The message it kept, if any; nothing when
-    /// the talk stopped meanwhile.
+    /// What a step of open talk `talk` heard at `now`, its message `sent`
+    /// (if it sent one) in the remote session `session`: a turn still
+    /// running is looked at again at `again`. The message it kept, if any;
+    /// nothing when the talk stopped or its lease passed meanwhile.
     pub async fn heard(
         &self,
-        id: Uuid,
+        talk: &Talk,
         sent: Option<i32>,
         session: &str,
         heard: Heard<'_>,
         again: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<Option<Message>> {
+        let id = talk.id;
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
-        let Some(row) = tx
-            .query_opt(
-                "SELECT waiting_said FROM talks WHERE id = $1 AND state = 'open' FOR UPDATE",
-                &[&id],
-            )
-            .await?
-        else {
+        let Some(row) = stepping(&tx, talk, "waiting_said").await? else {
             return Ok(None);
         };
         let waiting_said: bool = row.try_get(0)?;
@@ -905,14 +939,14 @@ impl PgTalks {
             .await?;
         }
         let (turn, next_at, waiting, kept) = match heard {
-            Heard::Reply(text) => (None, now, false, Some((Speaker::Peer, text))),
-            Heard::Lost(line) => (None, now, false, Some((Speaker::Hub, line))),
+            Heard::Reply(text) => (None, now, false, Some((Speaker::Peer, clipped(text)))),
+            Heard::Lost(line) => (None, now, false, Some((Speaker::Hub, line.to_string()))),
             Heard::Running(turn) => (Some(turn), again, false, None),
             Heard::Waiting { turn, line } => (
                 Some(turn),
                 again,
                 true,
-                (!waiting_said).then_some((Speaker::Hub, line)),
+                (!waiting_said).then(|| (Speaker::Hub, line.to_string())),
             ),
         };
         tx.execute(
@@ -923,7 +957,7 @@ impl PgTalks {
         .await?;
         let kept = match kept {
             Some((speaker, text)) => {
-                Some(append(&tx, id, speaker, text, Passing::Kept, now).await?)
+                Some(append(&tx, id, speaker, &text, Passing::Kept, now).await?)
             }
             None => None,
         };
@@ -931,25 +965,20 @@ impl PgTalks {
         Ok(kept)
     }
 
-    /// A step of open talk `id` failed at `now` for `why`: tried again
+    /// A step of open talk `talk` failed at `now` for `why`: tried again
     /// after a [`backoff`], or failed for good when `fatal` or after
     /// [`FAILURES_MAX`] in a row, with the line kept that says so.
     pub async fn failed(
         &self,
-        id: Uuid,
+        talk: &Talk,
         why: &str,
         fatal: bool,
         now: DateTime<Utc>,
     ) -> Result<Option<Message>> {
+        let id = talk.id;
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
-        let Some(row) = tx
-            .query_opt(
-                "SELECT failures FROM talks WHERE id = $1 AND state = 'open' FOR UPDATE",
-                &[&id],
-            )
-            .await?
-        else {
+        let Some(row) = stepping(&tx, talk, "failures").await? else {
             return Ok(None);
         };
         let failures = row.try_get::<_, i32>(0)? + 1;
@@ -979,38 +1008,41 @@ impl PgTalks {
         Ok(line)
     }
 
-    /// Open talk `id` waits on nothing: it isn't looked at again till
-    /// something is queued in it.
-    pub async fn idle(&self, id: Uuid) -> Result<()> {
+    /// Open talk `talk` waits on nothing: it isn't looked at again till
+    /// something is queued in it, or its time runs out. Its lease ends
+    /// either way, so what was queued meanwhile is sent at once.
+    pub async fn idle(&self, talk: &Talk) -> Result<()> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
+        if stepping(&tx, talk, "id").await?.is_none() {
+            return Ok(());
+        }
         tx.execute(
-            "SELECT 1 FROM talks WHERE id = $1 AND state = 'open' FOR UPDATE",
-            &[&id],
-        )
-        .await?;
-        tx.execute(
-            "UPDATE talks SET next_at = NULL, lease_until = NULL WHERE id = $1 \
-             AND state = 'open' AND remote_turn IS NULL \
-             AND NOT EXISTS (SELECT 1 FROM messages WHERE talk = $1 AND state = 'queued')",
-            &[&id],
+            "UPDATE talks SET lease_until = NULL, next_at = CASE \
+                 WHEN remote_turn IS NULL AND NOT EXISTS \
+                     (SELECT 1 FROM messages WHERE talk = $1 AND state = 'queued') \
+                 THEN ends_at ELSE next_at END \
+             WHERE id = $1",
+            &[&talk.id],
         )
         .await?;
         tx.commit().await?;
         Ok(())
     }
 
-    /// Stops open talk `id` when its time ran out by `now`, with the line
-    /// kept that says so.
-    pub async fn timed_out(&self, id: Uuid, now: DateTime<Utc>) -> Result<Option<Message>> {
+    /// Stops open talk `talk` when its time ran out by `now`, with the
+    /// line kept that says so.
+    pub async fn timed_out(&self, talk: &Talk, now: DateTime<Utc>) -> Result<Option<Message>> {
+        let id = talk.id;
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         let stopped = tx
             .execute(
                 "UPDATE talks SET state = 'stopped', why = $2, next_at = NULL, \
                      lease_until = NULL, updated_at = $3 \
-                 WHERE id = $1 AND state = 'open' AND ends_at <= $3",
-                &[&id, &Stop::Time.as_str(), &now],
+                 WHERE id = $1 AND state = 'open' AND ends_at <= $3 \
+                     AND lease_until IS NOT DISTINCT FROM $4",
+                &[&id, &Stop::Time.as_str(), &now, &talk.lease_until],
             )
             .await?;
         let line = match stopped {

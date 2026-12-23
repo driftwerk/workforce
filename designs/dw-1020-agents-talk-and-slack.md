@@ -141,7 +141,7 @@ Plus the indexes the queries need: talks by person, by pair and by grant (V001),
 
 - `boss` is the boss conversation the talk was asked from, when it was a conversing boss's turn (`boss::this_turns`). Replies wake it (§1.8).
 - `remote_session` is the remote `agent.chat` session the talk continues; `remote_turn` the remote turn still running, if any.
-- `ends_at` is when an open talk stops by itself (`stop_after_minutes` when it opened; none when that is off).
+- `ends_at` is when an open talk stops by itself: `stop_after_minutes` after it opened, and an `until` grant's date at the latest; none when both are off. A pair grant that replaces another takes over its talks (`grant_id`), so revoking it stops them all.
 - Messages: `queued` (an agent's or the person's, not yet sent), `sent`, `kept` (a peer's reply or a hub line, never sent), `dropped` (queued when the talk stopped).
 - A missing settings row is the defaults: stop after 30 minutes, tell on start, show in chat, every new pair asks.
 
@@ -200,9 +200,9 @@ One loop per replica, every 2 s and at once when kicked locally. Each pass:
    - past `ends_at`: stops it ("time").
    - a remote turn running: `agent.poll`. If done, the reply is kept as a `peer` message. If the turn is unknown (the remote replica restarted), it reads `agent.history` on `remote_session` and keeps its last reply when that differs from the last one kept; otherwise a `hub` line says the reply was lost. If it is waiting on an approval on the remote hub, a `hub` line says so once ("Lattice is waiting for your OK on Patchwork"), and the poll waits.
    - no remote turn and a queued message: sends it with `agent.chat {agent_id: peer, message: outbound(..), session: remote_session or "new", wait_seconds: 20}`, then marks it `sent` and keeps `remote_session` and `remote_turn`.
-   - nothing to do: `next_at` is cleared.
-3. **Every write checks the state in the same statement** (`… WHERE id = $1 AND state = 'open'`). A Stop or revoke that lands while a call is in flight wins: the late reply is not kept.
-4. Failures back off (`next_at = now() + 2^failures s`, at most 5 minutes). A missing link or a refused token fails the talk at once, with why. Five failures in a row fail it too. A talk that fails, or whose time runs out, keeps a `hub` line saying why, and that line is told to its agent (§1.8), so a boss that asked and ended its turn learns the talk is over. A talk idle past its `ends_at` is stopped when it is next read.
+   - nothing to do: `next_at` becomes `ends_at` (none without one), so an idle talk is stepped once more when its time runs out, and its lease ends. A message queued meanwhile is sent on the next pass.
+3. **Every write checks the state and the lease** (`… WHERE id = $1 AND state = 'open' AND lease_until IS NOT DISTINCT FROM <the claimed lease>`). A Stop or revoke that lands while a call is in flight wins: the late reply is not kept. A step that outlives its lease (a stalled replica, clock skew) writes nothing, and a resume ends the lease, so a stop and resume during a call keeps that call's reply out too. Delivery is at least once: a replica that dies after sending and before keeping what it heard leaves the message queued, and the next holder sends it again.
+4. Failures back off (`next_at = now() + 2^failures s`, at most 5 minutes). A missing link, a refused token, or a call the linked hub parks for the person's OK (`approval_pending`, which every retry would ask again) fails the talk at once, with why. Five failures in a row fail it too. The why and the `hub` line are always in this hub's own words: a linked hub's error text is outside data, so it is logged (redacted) and never put where a model reads it. A talk that fails, or whose time runs out, keeps a `hub` line saying why, and that line is told to its agent (§1.8), so a boss that asked and ended its turn learns the talk is over. Every read also stops what is past its time, as a backstop. A peer's reply is kept clipped to `TEXT_MAX`.
 
 The transport is a trait, so tests use a fake:
 
