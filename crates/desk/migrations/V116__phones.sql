@@ -1,7 +1,8 @@
 -- The phones people paired with this computer, and the offers they are
--- paired from (DW-1074). A removed phone keeps its row and link key, so it
--- can be told it was removed; its approval key goes with the removal. An
--- offer keeps the key its phone's handshake is made with, never the QR
+-- paired from (DW-1074). A removed phone may do and sign nothing from that
+-- moment, but keeps its link key and pass until it has been told, or for 30
+-- days, so that it can be; then the relay forgets its pass and so does its
+-- row. An offer keeps the key its phone's handshake is made with, never the QR
 -- code's secret, and only while it may be claimed.
 -- Additive: new tables.
 CREATE TABLE desk_phones (
@@ -11,13 +12,16 @@ CREATE TABLE desk_phones (
     link_key     BYTEA       NOT NULL CHECK (octet_length(link_key) = 32),
     -- None on a phone with no passcode.
     approval_key BYTEA       CHECK (octet_length(approval_key) = 65 AND get_byte(approval_key, 0) = 4),
-    pass_hash    BYTEA       NOT NULL CHECK (octet_length(pass_hash) = 32),
+    pass_hash    BYTEA       CHECK (octet_length(pass_hash) = 32),
     -- Said by whoever pairs it, so no default.
     may_run      BOOLEAN     NOT NULL,
     paired_at    TIMESTAMPTZ NOT NULL,
     last_seen_at TIMESTAMPTZ,
     removed_at   TIMESTAMPTZ,
-    CHECK (removed_at IS NULL OR approval_key IS NULL)
+    -- When it was told, or was paired anew and has nothing to be told.
+    told_at      TIMESTAMPTZ,
+    CHECK (removed_at IS NULL OR (approval_key IS NULL AND NOT may_run)),
+    CHECK (removed_at IS NOT NULL OR (pass_hash IS NOT NULL AND told_at IS NULL))
 );
 CREATE UNIQUE INDEX desk_phones_link_key ON desk_phones (link_key) WHERE removed_at IS NULL;
 CREATE INDEX desk_phones_person ON desk_phones (person);

@@ -20,6 +20,8 @@ pub const OFFER_SECS: i32 = 120;
 pub const ALLOW_SECS: i32 = 600;
 /// How long an offer's row is kept, to say why a late scan is refused.
 const OFFER_KEPT_DAYS: i32 = 1;
+/// How long a removed phone that hasn't come back may still be told.
+const UNTOLD_DAYS: i32 = 30;
 
 /// A phone the person allows: what it said of itself, and the pass it is
 /// given to the computer's room on the relay.
@@ -35,21 +37,32 @@ pub struct NewPhone {
     pub may_run: bool,
 }
 
-/// A phone as kept, removed or not.
+/// A phone paired now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Phone {
     pub id: Uuid,
     pub person: String,
     pub name: String,
     pub link_key: PublicKey,
-    /// None on a phone with no passcode, and on a removed one.
+    /// None on a phone with no passcode.
     pub approval_key: Option<ApprovalKey>,
     pub pass_hash: [u8; 32],
     /// Its own switch, whatever its person's over all their phones says.
     pub may_run: bool,
     pub paired_at: DateTime<Utc>,
     pub last_seen_at: Option<DateTime<Utc>>,
-    pub removed_at: Option<DateTime<Utc>>,
+}
+
+/// Whom a link finds by a phone's id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Known {
+    Paired(Phone),
+    /// Removed and not yet told: it finishes its handshake with its key, is
+    /// told, and gets nothing else.
+    Removed {
+        person: String,
+        link_key: PublicKey,
+    },
 }
 
 /// What a phone may do now.
@@ -92,7 +105,7 @@ pub enum Claimed {
 }
 
 const PHONE: &str = "id, person, name, link_key, approval_key, pass_hash, may_run, paired_at, \
-     last_seen_at, removed_at";
+     last_seen_at";
 
 const OFFER: &str = "id, person, offer_key, pass_hash, expires_at";
 
@@ -101,12 +114,16 @@ fn bytes<const N: usize>(kept: &[u8]) -> Result<[u8; N]> {
         .with_context(|| format!("{} bytes kept where {N} belong", kept.len()))
 }
 
+fn link_key_of(r: &Row) -> Result<PublicKey> {
+    Ok(bytes::<32>(r.try_get("link_key")?)?.try_into()?)
+}
+
 fn phone_of(r: &Row) -> Result<Phone> {
     Ok(Phone {
         id: r.try_get("id")?,
         person: r.try_get("person")?,
         name: r.try_get("name")?,
-        link_key: bytes::<32>(r.try_get("link_key")?)?.try_into()?,
+        link_key: link_key_of(r)?,
         approval_key: r
             .try_get::<_, Option<&[u8]>>("approval_key")?
             .map(|kept| ApprovalKey::try_from(bytes::<65>(kept)?).map_err(|why| eyre!(why)))
@@ -115,7 +132,6 @@ fn phone_of(r: &Row) -> Result<Phone> {
         may_run: r.try_get("may_run")?,
         paired_at: r.try_get("paired_at")?,
         last_seen_at: r.try_get("last_seen_at")?,
-        removed_at: r.try_get("removed_at")?,
     })
 }
 
@@ -246,7 +262,8 @@ impl DeskStore {
     /// Keeps `new` as a phone of `person`, whose claimed offer `offer` is,
     /// once and within [`ALLOW_SECS`] of the claim. None when no claim on it
     /// waits on them. A link key is one phone, and whoever pairs it last has
-    /// it: an earlier pairing of it ends, another person's too.
+    /// it: an earlier pairing of it ends, another person's too, and is never
+    /// told it was removed, as the phone is paired.
     pub async fn phone_pair(
         &self,
         person: &str,
@@ -276,9 +293,14 @@ impl DeskStore {
             return Ok(None);
         }
         tx.execute(
-            "UPDATE desk_phones SET removed_at = now(), approval_key = NULL \
-             WHERE link_key = $1 AND removed_at IS NULL",
-            &[&new.link_key.as_bytes().as_slice()],
+            "UPDATE desk_phones \
+             SET removed_at = coalesce(removed_at, now()), told_at = coalesce(told_at, now()), \
+               approval_key = NULL, may_run = false, pass_hash = nullif(pass_hash, $2) \
+             WHERE link_key = $1 AND (told_at IS NULL OR pass_hash = $2)",
+            &[
+                &new.link_key.as_bytes().as_slice(),
+                &new.pass.hash().as_slice(),
+            ],
         )
         .await
         .context("ending a phone's earlier pairing")?;
@@ -306,18 +328,29 @@ impl DeskStore {
         Ok(Some(phone))
     }
 
-    /// Phone `id`, whoever's it is, removed or not.
-    pub async fn phone(&self, id: Uuid) -> Result<Option<Phone>> {
+    /// Phone `id`, whoever's it is. None for one never paired, removed and
+    /// told, or paired anew as another.
+    pub async fn phone(&self, id: Uuid) -> Result<Option<Known>> {
         let client = self.pool().get().await?;
         client
             .query_opt(
-                &format!("SELECT {PHONE} FROM desk_phones WHERE id = $1"),
+                &format!(
+                    "SELECT {PHONE}, removed_at IS NOT NULL AS removed FROM desk_phones \
+                     WHERE id = $1 AND told_at IS NULL"
+                ),
                 &[&id],
             )
             .await
             .context("reading a phone")?
-            .as_ref()
-            .map(phone_of)
+            .map(|r| {
+                Ok(match r.try_get("removed")? {
+                    true => Known::Removed {
+                        person: r.try_get("person")?,
+                        link_key: link_key_of(&r)?,
+                    },
+                    false => Known::Paired(phone_of(&r)?),
+                })
+            })
             .transpose()
     }
 
@@ -339,8 +372,7 @@ impl DeskStore {
             .collect()
     }
 
-    /// What phone `id`, whoever's it is, may do now; None for one never
-    /// paired.
+    /// What phone `id` may do now; None as [`Self::phone`] says it.
     pub async fn phone_standing(&self, id: Uuid) -> Result<Option<Standing>> {
         let client = self.pool().get().await?;
         client
@@ -348,7 +380,7 @@ impl DeskStore {
                 "SELECT p.person, p.removed_at IS NOT NULL, \
                    p.may_run AND coalesce(s.may_run, true) \
                  FROM desk_phones p LEFT JOIN desk_phone_switches s USING (person) \
-                 WHERE p.id = $1",
+                 WHERE p.id = $1 AND p.told_at IS NULL",
                 &[&id],
             )
             .await
@@ -407,19 +439,67 @@ impl DeskStore {
             .transpose()
     }
 
-    /// Removes `person`'s phone `id`, and its approval key with it: whether
-    /// it was paired with them.
+    /// Removes `person`'s phone `id`, and with it its approval key and all it
+    /// may do: whether it was paired with them.
     pub async fn phone_remove(&self, person: &str, id: Uuid) -> Result<bool> {
         let client = self.pool().get().await?;
         let removed = client
             .execute(
-                "UPDATE desk_phones SET removed_at = now(), approval_key = NULL \
+                "UPDATE desk_phones \
+                 SET removed_at = now(), approval_key = NULL, may_run = false \
                  WHERE id = $1 AND person = $2 AND removed_at IS NULL",
                 &[&id, &person],
             )
             .await
             .context("removing a phone")?;
         Ok(removed == 1)
+    }
+
+    /// Keeps that removed phone `id` has been told it was.
+    pub async fn phone_told(&self, id: Uuid) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE desk_phones SET told_at = now() \
+                 WHERE id = $1 AND removed_at IS NOT NULL AND told_at IS NULL",
+                &[&id],
+            )
+            .await
+            .context("keeping that a phone was told it was removed")?;
+        Ok(())
+    }
+
+    /// The passes the relay may forget now, by phone: of those removed and
+    /// told, and of those that weren't back to be told in [`UNTOLD_DAYS`].
+    pub async fn phone_passes_over(&self) -> Result<Vec<(Uuid, [u8; 32])>> {
+        let client = self.pool().get().await?;
+        client
+            .query(
+                "SELECT id, pass_hash FROM desk_phones \
+                 WHERE pass_hash IS NOT NULL \
+                   AND (told_at IS NOT NULL OR removed_at < now() - make_interval(days => $1)) \
+                 ORDER BY removed_at, id",
+                &[&UNTOLD_DAYS],
+            )
+            .await
+            .context("reading the passes of phones removed")?
+            .iter()
+            .map(|r| Ok((r.try_get(0)?, bytes(r.try_get(1)?)?)))
+            .collect()
+    }
+
+    /// Clears the pass of removed phone `id`, once the relay has forgotten
+    /// it.
+    pub async fn phone_pass_forgotten(&self, id: Uuid) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE desk_phones SET pass_hash = NULL WHERE id = $1 AND removed_at IS NOT NULL",
+                &[&id],
+            )
+            .await
+            .context("forgetting a removed phone's pass")?;
+        Ok(())
     }
 
     /// Whether any phone of `person` may run things, by their one switch
@@ -592,6 +672,13 @@ mod tests {
     async fn paired(store: &DeskStore, person: &str, new: &NewPhone) -> Phone {
         let offer = claimed(store, person).await;
         store.phone_pair(person, offer, new).await.unwrap().unwrap()
+    }
+
+    async fn known(store: &DeskStore, id: Uuid) -> Option<Phone> {
+        match store.phone(id).await.unwrap() {
+            Some(Known::Paired(phone)) => Some(phone),
+            _ => None,
+        }
     }
 
     fn standing(may_run: bool) -> Option<Standing> {
@@ -804,7 +891,7 @@ mod tests {
                 (phone.link_key, phone.approval_key, phone.pass_hash),
                 (new.link_key, new.approval_key, new.pass.hash())
             );
-            assert_eq!(store.phone(phone.id).await.unwrap().as_ref(), Some(phone));
+            assert_eq!(known(&store, phone.id).await.as_ref(), Some(phone));
 
             let stale = claimed(&store, PERSON).await;
             run(
@@ -833,20 +920,23 @@ mod tests {
             let new = new_phone(true);
             let bystander = paired(&store, PERSON, &new_phone(true)).await;
             let first = paired(&store, PERSON, &new).await;
-            let again = paired(&store, PERSON, &new).await;
-            assert_eq!(
-                store.phone_standing(first.id).await.unwrap(),
-                Some(Standing::Removed)
-            );
+            let fresh = NewPhone {
+                link_key: new.link_key,
+                ..new_phone(true)
+            };
+            let again = paired(&store, PERSON, &fresh).await;
+            assert_eq!(store.phone_standing(first.id).await.unwrap(), None);
             let theirs = paired(&store, OTHER, &new).await;
             assert_eq!(
-                store.phone_standing(again.id).await.unwrap(),
-                Some(Standing::Removed),
+                store.phone(again.id).await.unwrap(),
+                None,
                 "paired by a second person, it is the first one's no more"
             );
+            let over = store.phone_passes_over().await.unwrap();
             assert_eq!(
-                store.phone(again.id).await.unwrap().unwrap().approval_key,
-                None
+                over.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                [again.id],
+                "an earlier pass goes, unless it is the one it has now"
             );
             assert_eq!(
                 store.phones(PERSON).await.unwrap(),
@@ -862,13 +952,10 @@ mod tests {
             let made = [a.unwrap().unwrap(), b.unwrap().unwrap()];
             let mut standings = Vec::new();
             for phone in &made {
-                standings.push(store.phone_standing(phone.id).await.unwrap().unwrap());
+                standings.push(store.phone_standing(phone.id).await.unwrap());
             }
             assert_eq!(
-                standings
-                    .iter()
-                    .filter(|s| **s == Standing::Removed)
-                    .count(),
+                standings.iter().filter(|s| s.is_none()).count(),
                 1,
                 "paired twice at once, the second ends the first: {standings:?}"
             );
@@ -892,7 +979,7 @@ mod tests {
             assert!(!store.phones_may_run(PERSON).await.unwrap());
             assert_eq!(store.phone_standing(on).await.unwrap(), standing(false));
             assert!(
-                store.phone(on).await.unwrap().unwrap().may_run,
+                known(&store, on).await.unwrap().may_run,
                 "its own switch stays as it was set"
             );
             assert!(store.phones_may_run(OTHER).await.unwrap());
@@ -937,13 +1024,15 @@ mod tests {
             let refused = store.phone_change(OTHER, phone.id, Some("Mine"), Some(true));
             assert_eq!(refused.await.unwrap(), None);
             assert!(!store.phone_remove(OTHER, phone.id).await.unwrap());
-            assert_eq!(store.phone(phone.id).await.unwrap(), Some(held));
+            assert_eq!(known(&store, phone.id).await, Some(held));
 
             assert!(store.phone_remove(PERSON, phone.id).await.unwrap());
             assert!(!store.phone_remove(PERSON, phone.id).await.unwrap());
-            let kept = store.phone(phone.id).await.unwrap().unwrap();
-            assert!(kept.removed_at.is_some());
-            assert_eq!((kept.link_key, kept.approval_key), (phone.link_key, None));
+            let kept = Some(Known::Removed {
+                person: PERSON.into(),
+                link_key: phone.link_key,
+            });
+            assert_eq!(store.phone(phone.id).await.unwrap(), kept);
             assert_eq!(
                 store.phone_standing(phone.id).await.unwrap(),
                 Some(Standing::Removed)
@@ -951,20 +1040,79 @@ mod tests {
             let back = store.phone_change(PERSON, phone.id, Some("Back"), Some(true));
             assert_eq!(back.await.unwrap(), None);
             store.phone_seen(phone.id).await.unwrap();
-            assert_eq!(store.phone(phone.id).await.unwrap(), Some(kept));
-            assert!(
-                run(
-                    &store,
-                    "UPDATE desk_phones SET approval_key = '\\x04'::bytea || \
-                       decode(repeat('07', 64), 'hex')"
-                )
-                .await
-                .is_err(),
-                "a removed phone never holds an approval key"
-            );
+            assert_eq!(store.phone(phone.id).await.unwrap(), kept);
+            for given_back in [
+                "approval_key = '\\x04'::bytea || decode(repeat('07', 64), 'hex')",
+                "may_run = true",
+            ] {
+                let sql =
+                    format!("UPDATE desk_phones SET {given_back} WHERE removed_at IS NOT NULL");
+                assert!(run(&store, &sql).await.is_err(), "{given_back}");
+            }
             assert_eq!(store.phones(PERSON).await.unwrap(), [second]);
             assert_eq!(store.phones(OTHER).await.unwrap(), [theirs]);
             assert_eq!(store.phone_standing(Uuid::new_v4()).await.unwrap(), None);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_removed_phone_keeps_its_pass_until_it_is_told_or_a_month_goes_by() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let paired_still = paired(&store, PERSON, &new_phone(true)).await;
+            let told = paired(&store, PERSON, &new_phone(true)).await;
+            let lost = paired(&store, PERSON, &new_phone(true)).await;
+            let over = async || {
+                let over = store.phone_passes_over().await.unwrap();
+                over.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+            };
+            for phone in [&told, &lost] {
+                assert!(store.phone_remove(PERSON, phone.id).await.unwrap());
+            }
+            for id in [paired_still.id, Uuid::new_v4()] {
+                store.phone_told(id).await.unwrap();
+                store.phone_pass_forgotten(id).await.unwrap();
+            }
+            assert_eq!(
+                known(&store, paired_still.id).await.as_ref(),
+                Some(&paired_still),
+                "one still paired is neither told nor forgotten"
+            );
+            assert!(over().await.is_empty(), "both may still be told");
+
+            store.phone_told(told.id).await.unwrap();
+            assert_eq!(store.phone(told.id).await.unwrap(), None);
+            assert_eq!(
+                store.phone_passes_over().await.unwrap(),
+                [(told.id, told.pass_hash)]
+            );
+            store.phone_pass_forgotten(told.id).await.unwrap();
+            assert!(over().await.is_empty());
+
+            run(
+                &store,
+                "UPDATE desk_phones SET removed_at = now() - interval '31 days' \
+                 WHERE told_at IS NULL AND removed_at IS NOT NULL",
+            )
+            .await
+            .unwrap();
+            assert_eq!(over().await, [lost.id]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_removed_phone_paired_again_is_never_told_it_was_removed() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let new = new_phone(true);
+            let old = paired(&store, PERSON, &new).await;
+            assert!(store.phone_remove(PERSON, old.id).await.unwrap());
+            let back = paired(&store, PERSON, &new).await;
+            assert_eq!(store.phone(old.id).await.unwrap(), None);
+            assert_eq!(store.phone_standing(old.id).await.unwrap(), None);
+            assert_eq!(known(&store, back.id).await, Some(back));
         })
         .await;
     }
@@ -1010,8 +1158,11 @@ mod tests {
             assert_eq!(moved.iter().map(|p| p.id).collect::<Vec<_>>(), [phone.id]);
             assert_eq!(moved[0].approval_key, phone.approval_key);
             assert_eq!(
-                store.phone(gone.id).await.unwrap().unwrap().person,
-                "person-3"
+                store.phone(gone.id).await.unwrap(),
+                Some(Known::Removed {
+                    person: "person-3".into(),
+                    link_key: gone.link_key
+                })
             );
 
             store.phones_forget("person-3").await.unwrap();
@@ -1064,7 +1215,7 @@ mod tests {
                 let made = made.unwrap().unwrap();
                 assert!(store.phones(PERSON).await.unwrap().is_empty());
                 assert_eq!(
-                    store.phone(made.id).await.unwrap().map(|p| p.person),
+                    known(&store, made.id).await.map(|p| p.person),
                     merged.then(|| "person-3".to_string())
                 );
             }

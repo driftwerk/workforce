@@ -1705,7 +1705,7 @@ async fn a_delete_erases_desks_activity_and_its_screenshots_at_once() {
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn a_merge_moves_a_persons_phones_and_a_delete_erases_them() {
-    use workforce_desk::phone_store::NewPhone;
+    use workforce_desk::phone_store::{Known, NewPhone};
     use workforce_phone_link::{LinkKeys, Secret};
     workforce_postgres::test_support::with_test_pool(
         workforce_desk::store::build_pool,
@@ -1755,13 +1755,21 @@ async fn a_merge_moves_a_persons_phones_and_a_delete_erases_them() {
                 .unwrap();
             assert!(merged.complete, "{merged:#?}");
             assert_eq!(phones(&merged), 1, "only the phone still paired is counted");
-            for id in [phone.id, removed.id] {
-                let moved = store.phone(id).await.unwrap().unwrap();
-                assert_eq!(moved.person, bob.id.to_string());
-            }
+            let person = bob.id.to_string();
             assert_eq!(
-                store.phone(phone.id).await.unwrap().unwrap().link_key,
-                phone.link_key
+                store.phone(removed.id).await.unwrap(),
+                Some(Known::Removed {
+                    person: person.clone(),
+                    link_key: removed.link_key
+                })
+            );
+            let moved = workforce_desk::phone_store::Phone {
+                person,
+                ..phone.clone()
+            };
+            assert_eq!(
+                store.phone(phone.id).await.unwrap(),
+                Some(Known::Paired(moved))
             );
 
             for (dry_run, left) in [(true, true), (false, false)] {
@@ -1775,7 +1783,10 @@ async fn a_merge_moves_a_persons_phones_and_a_delete_erases_them() {
                     assert_eq!(store.phone(id).await.unwrap().is_some(), left);
                 }
             }
-            assert_eq!(store.phone(carols.id).await.unwrap(), Some(carols));
+            assert_eq!(
+                store.phone(carols.id).await.unwrap(),
+                Some(Known::Paired(carols))
+            );
         },
     )
     .await;
