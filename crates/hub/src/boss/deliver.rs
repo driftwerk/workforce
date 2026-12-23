@@ -400,20 +400,17 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<()>>,
 {
-    let saying = card_saying(store, c).await;
-    weigh_card(store, c, (cadence, tz), card, saying, post).await
+    weigh_card(store, c, (cadence, tz), card, card_saying(Utc::now()), post).await
 }
 
-/// How a card of `c`'s is weighed: as the boss's answer when the turn in
-/// scope was given the person's words, else as what needs them.
-async fn card_saying(store: &dyn BossStore, c: &Conversation) -> Saying {
-    match super::work::asks::answers_person(store, c).await {
-        Ok(true) => Saying::Answer,
-        Ok(false) => Saying::NeedsYou,
-        Err(e) => {
-            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether a boss's card answers the person couldn't be read: it is weighed as what needs them");
-            Saying::NeedsYou
-        }
+/// How a card made at `now` is weighed: as the boss's answer when the turn
+/// in scope was given the person's words while they are likely still
+/// there, else as what needs them.
+fn card_saying(now: DateTime<Utc>) -> Saying {
+    let heard = super::hands::boss_turn().and_then(|t| t.heard_at());
+    match answering(heard, now) {
+        Saying::Answer => Saying::Answer,
+        _ => Saying::NeedsYou,
     }
 }
 
@@ -783,7 +780,7 @@ mod tests {
         assert_eq!((d, posted.into_inner()), (Delivered::Now, true));
         assert!(store.held(c.id).await.unwrap().is_empty());
         assert_eq!(
-            card_saying(&store, &c).await,
+            card_saying(Utc::now()),
             Saying::NeedsYou,
             "no turn in scope"
         );
