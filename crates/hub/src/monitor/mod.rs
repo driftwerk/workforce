@@ -11,7 +11,7 @@ pub mod runtime;
 pub(crate) mod scope;
 pub mod sort_rule;
 pub mod tool;
-mod wire;
+pub(crate) mod wire;
 
 pub use binding_access::{
     linked_platform_ids, BindingAccess, BindingCaller, BindingDenied, PlatformIdFn,

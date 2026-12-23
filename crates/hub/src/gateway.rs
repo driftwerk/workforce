@@ -15696,7 +15696,7 @@ async fn schedule_history(
     Query(query): Query<ScheduleQuery>,
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<(StatusCode, Json<serde_json::Value>), StatusCode> {
     let caller = resolve_caller_context(&state, &headers, query.token.as_deref()).await;
     if !caller.is_authenticated() {
         return Err(StatusCode::UNAUTHORIZED);
@@ -15707,13 +15707,9 @@ async fn schedule_history(
     if !schedule_visible(&job, &caller) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let history: Vec<_> = scheduler
-        .job_run_history(&id)
-        .await
-        .iter()
-        .map(crate::api::serialize_run_record)
-        .collect();
-    Ok(Json(serde_json::json!({ "history": history })))
+    Ok(crate::api::run_history_answer(
+        scheduler.job_run_history(&id).await,
+    ))
 }
 
 #[cfg(test)]

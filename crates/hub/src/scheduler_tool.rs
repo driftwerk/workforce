@@ -22,6 +22,9 @@ use workforce_core::alarm::Alarm;
 /// curious member) can't probe another user's job IDs for existence.
 const NOT_YOURS: &str = "Job not found or you can only manage your own scheduled jobs";
 
+/// The most runs `history` answers.
+const HISTORY_SHOWN: usize = 20;
+
 /// Tool that lets agents create, list, remove, and run scheduled jobs.
 pub struct SchedulerTool {
     scheduler: Arc<Scheduler>,
@@ -956,33 +959,37 @@ impl SchedulerTool {
             if let Err(denied) = self.job_if_mutable(job_id).await {
                 return Ok(denied);
             }
-            self.scheduler.job_run_history(job_id).await
-        } else {
-            // Cross-job history: keep only records whose underlying job the
-            // caller may see. Records for jobs that no longer exist are dropped
-            // for non-admins (fail-closed); admins keep everything.
-            let all = self.scheduler.run_history().await;
-            let mut visible = Vec::with_capacity(all.len());
-            for r in all {
-                let keep = if is_admin {
-                    true
-                } else {
-                    match self.scheduler.get_job(&r.job_id).await {
-                        Some(job) => schedule_visible_to(&job, caller.as_deref(), is_admin),
-                        None => false,
-                    }
-                };
-                if keep {
-                    visible.push(r);
-                }
+            match self.scheduler.job_run_history(job_id).await {
+                Ok(runs) => runs,
+                Err(e) => return Ok(unread_history(&e, start)),
             }
-            visible
+        } else {
+            // Cross-job history: an admin reads every run the store holds,
+            // anyone else only those of the jobs they may see, so the runs of
+            // one they can't see neither show nor crowd theirs out.
+            let read = if is_admin {
+                self.scheduler.run_history().await
+            } else {
+                let visible: Vec<String> = self
+                    .scheduler
+                    .list_jobs()
+                    .await
+                    .into_iter()
+                    .filter(|job| schedule_visible_to(job, caller.as_deref(), is_admin))
+                    .map(|job| job.id)
+                    .collect();
+                self.scheduler.latest_runs(&visible, HISTORY_SHOWN).await
+            };
+            match read {
+                Ok(runs) => runs,
+                Err(e) => return Ok(unread_history(&e, start)),
+            }
         };
 
         let history: Vec<serde_json::Value> = records
             .iter()
             .rev()
-            .take(20)
+            .take(HISTORY_SHOWN)
             .map(|r| {
                 serde_json::json!({
                     "job_id": r.job_id,
@@ -1005,6 +1012,16 @@ impl SchedulerTool {
             start.elapsed().as_millis() as u64,
         ))
     }
+}
+
+/// The answer when the run history can't be read: said, so it is never taken
+/// for a job that hasn't run.
+fn unread_history(e: &eyre::Report, start: Instant) -> ToolResult {
+    tracing::warn!(error = %format!("{e:#}"), "Reading the scheduler's run history failed");
+    ToolResult::failure(
+        "The run history can't be read right now. Try again in a moment.",
+        start.elapsed().as_millis() as u64,
+    )
 }
 
 #[cfg(test)]
@@ -1681,8 +1698,7 @@ mod tests {
 
     // The cross-job (no-id) `history` view is filtered to records whose
     // underlying job the caller may see — a member never sees another user's
-    // private job's run records. Reminder runs fail delivery in tests (no Slack
-    // surface) but are still recorded, which is all this filter test needs.
+    // private job's run records.
     #[tokio::test]
     async fn member_history_excludes_another_users_job_records() {
         let sched = test_scheduler().await;
@@ -1708,9 +1724,21 @@ mod tests {
             },
         )
         .await;
-        // Generate a run record for each job.
-        sched.run_job_now(&aid).await;
-        sched.run_job_now(&bid).await;
+        for id in [&aid, &bid] {
+            sched
+                .push_history(crate::scheduler::JobRunRecord {
+                    job_id: id.clone(),
+                    job_name: "job".into(),
+                    started_at: Utc::now(),
+                    finished_at: Utc::now(),
+                    duration_ms: 1,
+                    success: true,
+                    output: "done".into(),
+                    delivered: true,
+                    note: None,
+                })
+                .await;
+        }
 
         let tool = SchedulerTool::new(Arc::clone(&sched)).with_admin_policy(never_admin());
         let res = CURRENT_USER_ID
@@ -1724,7 +1752,7 @@ mod tests {
         assert!(res.success);
         let runs = res.output["runs"].as_array().unwrap();
         assert!(
-            runs.iter().all(|r| r["job_id"] == aid),
+            runs.len() == 1 && runs[0]["job_id"] == aid,
             "A's history must contain only A's own job records, got: {runs:?}"
         );
     }

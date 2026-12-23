@@ -7925,9 +7925,9 @@ rules:
                 }
                 CronCommand::History { job_id } => {
                     let records = if let Some(ref id) = job_id {
-                        scheduler.job_run_history(id).await
+                        scheduler.job_run_history(id).await?
                     } else {
-                        scheduler.run_history().await
+                        scheduler.run_history().await?
                     };
 
                     if records.is_empty() {
