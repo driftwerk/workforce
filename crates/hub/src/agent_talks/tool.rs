@@ -75,7 +75,7 @@ fn refused(e: &TalkError) -> String {
     match e {
         TalkError::Refused(words) => (*words).to_string(),
         TalkError::NotFound => "You have no such talk.".into(),
-        TalkError::Settled(state) => format!("That talk is {state} now."),
+        TalkError::Settled(state) => format!("That talk is {} now.", state.as_str()),
         TalkError::Unlinked => "That hub isn't linked with this one.".into(),
         other => {
             tracing::warn!(

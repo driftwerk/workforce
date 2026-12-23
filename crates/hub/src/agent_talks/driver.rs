@@ -18,8 +18,12 @@ use crate::gateway::GatewayState;
 
 /// How often a replica looks for talks due.
 const PASS: Duration = Duration::from_secs(2);
-/// How long a replica holds the talks it claimed.
-const LEASE: TimeDelta = TimeDelta::seconds(90);
+/// How long a replica holds the talks it claimed: longer than a step may
+/// take ([`STEP_MAX`]), so no other replica steps a talk while one does.
+const LEASE: TimeDelta = TimeDelta::seconds(300);
+/// The longest one step may take: a send or a poll, and the session read
+/// after a forgotten turn, each with the remote hub's handshake.
+const STEP_MAX: Duration = Duration::from_secs(270);
 /// The most talks one pass claims.
 const CLAIMS: i64 = 8;
 /// How long a running remote turn waits before it is polled again.
@@ -35,18 +39,23 @@ pub(crate) fn kick() {
 /// What a step did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
-    /// Its time ran out: it stopped.
-    Stopped,
     /// It kept a message: a reply, or a line of the hub's.
     Kept(Message),
+    /// It ended the talk, its time run out or failed for good, with the
+    /// line that says why.
+    Ended(Message),
     /// It sent a message and waits on the remote agent's reply.
     Sent,
     /// It polled, and still waits on the remote agent.
     Waiting,
     /// Nothing waits to be sent.
     Idle,
-    /// It failed, for good when `true`.
-    Failed(bool),
+    /// It failed, and is tried again later.
+    Retrying,
+}
+
+fn ended(line: Option<Message>) -> Step {
+    line.map_or(Step::Retrying, Step::Ended)
 }
 
 /// Moves `talk` on by one step at `now`, through `peers`, its words sent
@@ -59,14 +68,14 @@ pub async fn step(
     now: DateTime<Utc>,
 ) -> Result<Step, TalkError> {
     if talk.ends_at.is_some_and(|ends| ends <= now) {
-        store.timed_out(talk.id, now).await?;
-        return Ok(Step::Stopped);
+        return Ok(ended(store.timed_out(talk.id, now).await?));
     }
     let Some(origin) = talk.origin.as_deref() else {
-        let ended = store
-            .failed(talk.id, "the hub is no longer linked", true, now)
-            .await?;
-        return Ok(Step::Failed(ended));
+        return Ok(ended(
+            store
+                .failed(talk.id, "the hub is no longer linked", true, now)
+                .await?,
+        ));
     };
     let at = Reach {
         person: &talk.person,
@@ -94,10 +103,11 @@ pub async fn step(
     let polled = match heard {
         Ok(polled) => polled,
         Err(e) => {
-            let ended = store
-                .failed(talk.id, &e.to_string(), e.fatal(), now)
-                .await?;
-            return Ok(Step::Failed(ended));
+            return Ok(ended(
+                store
+                    .failed(talk.id, &e.to_string(), e.fatal(), now)
+                    .await?,
+            ))
         }
     };
     let waiting = format!(
@@ -171,7 +181,7 @@ async fn polled(
 /// Starts this replica's loop over the hub's talks, once they are opened,
 /// until `cancel`.
 pub fn drive(state: Arc<GatewayState>, desk: Desk, cancel: CancellationToken) {
-    let peers = HubPeers::new(Arc::clone(&state), desk);
+    let peers: Arc<dyn Peers> = Arc::new(HubPeers::new(Arc::clone(&state), desk));
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -186,8 +196,9 @@ pub fn drive(state: Arc<GatewayState>, desk: Desk, cancel: CancellationToken) {
     });
 }
 
-/// One pass: every talk due, stepped once.
-async fn pass(state: &GatewayState, store: &PgTalks, peers: &dyn Peers) {
+/// One pass: every talk due claimed, and each stepped once on its own, so
+/// a slow hub holds up none of the others.
+async fn pass(state: &Arc<GatewayState>, store: &Arc<PgTalks>, peers: &Arc<dyn Peers>) {
     let now = Utc::now();
     let due = match store.due(now, now + LEASE, CLAIMS).await {
         Ok(due) => due,
@@ -196,23 +207,32 @@ async fn pass(state: &GatewayState, store: &PgTalks, peers: &dyn Peers) {
             return;
         }
     };
-    futures::future::join_all(due.iter().map(|talk| async move {
-        let name = crate::desk_surface::person_name(state.identity_store.as_ref(), &talk.person);
-        match step(store, peers, talk, name.as_deref(), Utc::now()).await {
-            Ok(Step::Kept(message)) => {
-                tell::told(state, talk, &message).await;
-                super::changed(&talk.person).await;
-            }
-            Ok(Step::Sent | Step::Stopped | Step::Failed(true)) => {
-                super::changed(&talk.person).await
-            }
-            Ok(Step::Waiting | Step::Idle | Step::Failed(false)) => {}
-            Err(e) => tracing::warn!(
-                talk = %talk.id,
-                error = %workforce_common::redact::redact_secrets(&e.to_string()),
-                "a talk's step"
-            ),
-        }
-    }))
+    for talk in due {
+        let (state, store, peers) = (Arc::clone(state), Arc::clone(store), Arc::clone(peers));
+        tokio::spawn(async move { stepped(&state, &store, peers.as_ref(), &talk).await });
+    }
+}
+
+/// Steps `talk` once, within [`STEP_MAX`], and tells whom it concerns.
+async fn stepped(state: &GatewayState, store: &PgTalks, peers: &dyn Peers, talk: &Talk) {
+    let name = crate::desk_surface::person_name(state.identity_store.as_ref(), &talk.person);
+    let done = tokio::time::timeout(
+        STEP_MAX,
+        step(store, peers, talk, name.as_deref(), Utc::now()),
+    )
     .await;
+    match done {
+        Ok(Ok(Step::Kept(message) | Step::Ended(message))) => {
+            tell::told(state, talk, &message).await;
+            super::changed(&talk.person).await;
+        }
+        Ok(Ok(Step::Sent)) => super::changed(&talk.person).await,
+        Ok(Ok(Step::Waiting | Step::Idle | Step::Retrying)) => {}
+        Ok(Err(e)) => tracing::warn!(
+            talk = %talk.id,
+            error = %workforce_common::redact::redact_secrets(&e.to_string()),
+            "a talk's step"
+        ),
+        Err(_) => tracing::warn!(talk = %talk.id, "a talk's step ran out of time"),
+    }
 }

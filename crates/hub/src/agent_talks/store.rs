@@ -936,14 +936,14 @@ impl PgTalks {
 
     /// A step of open talk `id` failed at `now` for `why`: tried again
     /// after a [`backoff`], or failed for good when `fatal` or after
-    /// [`FAILURES_MAX`] in a row. Whether it failed for good.
+    /// [`FAILURES_MAX`] in a row, with the line kept that says so.
     pub async fn failed(
         &self,
         id: Uuid,
         why: &str,
         fatal: bool,
         now: DateTime<Utc>,
-    ) -> Result<bool> {
+    ) -> Result<Option<Message>> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         let Some(row) = tx
@@ -953,11 +953,10 @@ impl PgTalks {
             )
             .await?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let failures = row.try_get::<_, i32>(0)? + 1;
-        let ends = fatal || failures >= FAILURES_MAX;
-        match ends {
+        let line = match fatal || failures >= FAILURES_MAX {
             true => {
                 tx.execute(
                     "UPDATE talks SET state = 'failed', why = $2, failures = $3, next_at = NULL, \
@@ -966,6 +965,8 @@ impl PgTalks {
                 )
                 .await?;
                 drop_queued(&tx, &[id]).await?;
+                let line = format!("The talk failed: {why}.");
+                Some(append(&tx, id, Speaker::Hub, &line, Passing::Kept, now).await?)
             }
             false => {
                 tx.execute(
@@ -974,10 +975,11 @@ impl PgTalks {
                     &[&id, &failures, &(now + backoff(failures))],
                 )
                 .await?;
+                None
             }
-        }
+        };
         tx.commit().await?;
-        Ok(ends)
+        Ok(line)
     }
 
     /// Open talk `id` waits on nothing: it isn't looked at again till
@@ -1001,8 +1003,9 @@ impl PgTalks {
         Ok(())
     }
 
-    /// Stops open talk `id` when its time ran out by `now`. Whether it did.
-    pub async fn timed_out(&self, id: Uuid, now: DateTime<Utc>) -> Result<bool> {
+    /// Stops open talk `id` when its time ran out by `now`, with the line
+    /// kept that says so.
+    pub async fn timed_out(&self, id: Uuid, now: DateTime<Utc>) -> Result<Option<Message>> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         let stopped = tx
@@ -1013,11 +1016,16 @@ impl PgTalks {
                 &[&id, &Stop::Time.as_str(), &now],
             )
             .await?;
-        if stopped > 0 {
-            drop_queued(&tx, &[id]).await?;
-        }
+        let line = match stopped {
+            0 => None,
+            _ => {
+                drop_queued(&tx, &[id]).await?;
+                let line = "The talk stopped: its time ran out.";
+                Some(append(&tx, id, Speaker::Hub, line, Passing::Kept, now).await?)
+            }
+        };
         tx.commit().await?;
-        Ok(stopped > 0)
+        Ok(line)
     }
 
     pub async fn settings(&self, person: &str) -> Result<Settings> {

@@ -42,16 +42,6 @@ pub enum Turn {
     },
 }
 
-impl Turn {
-    pub fn session(&self) -> &str {
-        match self {
-            Self::Done { session, .. }
-            | Self::Running { session, .. }
-            | Self::Waiting { session, .. } => session,
-        }
-    }
-}
-
 /// Why a step reached no answer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PeerError {

@@ -1085,7 +1085,7 @@ mod driving {
             for _ in 1..FAILURES_MAX {
                 assert_eq!(
                     step(&s, &flaky, &talk, None, at(0)).await.unwrap(),
-                    Step::Failed(false)
+                    Step::Retrying
                 );
             }
             assert!(s
@@ -1093,16 +1093,21 @@ mod driving {
                 .await
                 .unwrap()
                 .is_empty());
+            let line = match step(&s, &flaky, &talk, None, at(0)).await.unwrap() {
+                Step::Ended(line) => line,
+                other => panic!("not ended: {other:?}"),
+            };
             assert_eq!(
-                step(&s, &flaky, &talk, None, at(0)).await.unwrap(),
-                Step::Failed(true)
+                (line.speaker, line.text.as_str()),
+                (Speaker::Hub, "The talk failed: down.")
             );
             let (failed, messages) = now_of(&s, talk.id).await;
             assert_eq!(
                 (failed.state, failed.why.as_deref()),
                 (TalkState::Failed, Some("down"))
             );
-            assert!(messages.iter().all(|m| m.passing == Passing::Dropped));
+            assert_eq!(messages[0].passing, Passing::Dropped);
+            assert_eq!(messages.last(), Some(&line));
 
             let other = s
                 .start(new("p", "atlas"), Some(ORIGIN), at(0))
@@ -1117,10 +1122,10 @@ mod driving {
                 peer: "lattice".into(),
                 ..other
             };
-            assert_eq!(
+            assert!(matches!(
                 step(&s, &refused, &other, None, at(0)).await.unwrap(),
-                Step::Failed(true)
-            );
+                Step::Ended(_)
+            ));
         })
         .await;
     }
@@ -1131,10 +1136,10 @@ mod driving {
             let s = store(pool).await;
             let talk = opened(&s).await;
             let fake = Fake::default();
-            assert_eq!(
+            assert!(matches!(
                 step(&s, &fake, &talk, None, at(1)).await.unwrap(),
-                Step::Stopped
-            );
+                Step::Ended(line) if line.speaker == Speaker::Hub
+            ));
             let (stopped, _) = now_of(&s, talk.id).await;
             assert_eq!(
                 (stopped.state, stopped.why.as_deref()),
