@@ -19,6 +19,7 @@ workforce-core = { workspace = true }
 workforce-common = { workspace = true }
 workforce-nats = { workspace = true }
 workforce-policy = { workspace = true }
+workforce-postgres = { workspace = true, features = ["postgres"] }
 workforce-sift = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -112,6 +113,7 @@ pdf-extract = "0.12"
 
 [dev-dependencies]
 tokio = { workspace = true }
+workforce-postgres = { workspace = true, features = ["test-support"] }
 aws-runtime = { version = "1", default-features = false }
 rcgen = "0.13"
 wiremock = { workspace = true }

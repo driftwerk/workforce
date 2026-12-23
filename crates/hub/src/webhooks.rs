@@ -428,7 +428,7 @@ fn held_secrets(
                     .filter(|secret| !secret.is_empty())
                     .collect()
             } else {
-                vault_secrets(stores, marker.owner.as_deref(), &marker.marker).collect()
+                vault_secrets(stores, marker.owner.as_deref(), &marker.marker)
             };
             HeldSecret { marker, secrets }
         })

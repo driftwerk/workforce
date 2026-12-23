@@ -34,6 +34,37 @@ static VAULT_MARKER_REGEX: LazyLock<Regex> =
 static SAFE_KEY_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_.\-/]+$").expect("safe key regex"));
 
+/// Why a marker did not resolve. For operator logs only: a caller answers
+/// with [`GENERIC_RESOLUTION_ERROR`] whichever it is.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VaultRefRejection {
+    MalformedKey { key: String, vault_prefix: String },
+    Reserved,
+    NotFound { path: String },
+}
+
+impl VaultRefRejection {
+    pub fn audit(&self) {
+        match self {
+            Self::MalformedKey { key, vault_prefix } => warn!(
+                target: "sentinel.audit",
+                key = %key,
+                vault_prefix = %vault_prefix,
+                "vault marker rejected: malformed key"
+            ),
+            Self::Reserved => warn!(
+                target: "sentinel.audit",
+                "vault marker rejected: a Desk link or a personal key"
+            ),
+            Self::NotFound { path } => warn!(
+                target: "sentinel.audit",
+                path = %path,
+                "vault marker rejected: entry not found"
+            ),
+        }
+    }
+}
+
 /// Resolve every `[[vault:<key>]]` marker in `text` to the cleartext stored
 /// at `<vault_prefix><key>` in `store`. Returns the input unchanged when no
 /// markers are present. Every failure mode returns the same generic error.
@@ -42,6 +73,17 @@ pub fn resolve_vault_refs(
     store: &Arc<dyn SecretStore>,
     vault_prefix: &str,
 ) -> Result<String> {
+    try_resolve_vault_refs(text, store, vault_prefix).map_err(audited)
+}
+
+/// [`resolve_vault_refs`] without the audit line, for a caller that tries
+/// several scopes and calls [`VaultRefRejection::audit`] only once all of
+/// them have failed.
+pub fn try_resolve_vault_refs(
+    text: &str,
+    store: &Arc<dyn SecretStore>,
+    vault_prefix: &str,
+) -> Result<String, VaultRefRejection> {
     if !text.contains("[[vault:") {
         return Ok(text.to_string());
     }
@@ -49,7 +91,7 @@ pub fn resolve_vault_refs(
     for caps in VAULT_MARKER_REGEX.captures_iter(text) {
         let whole = caps.get(0).expect("regex match").as_str();
         let key = caps.get(1).expect("regex group").as_str();
-        let value = lookup_vault_key(key, store, vault_prefix)?;
+        let value = try_lookup_vault_key(key, store, vault_prefix)?;
         out = out.replace(whole, &value);
     }
     Ok(out)
@@ -81,30 +123,32 @@ pub(crate) fn lookup_vault_key(
     store: &Arc<dyn SecretStore>,
     vault_prefix: &str,
 ) -> Result<String> {
+    try_lookup_vault_key(key, store, vault_prefix).map_err(audited)
+}
+
+fn try_lookup_vault_key(
+    key: &str,
+    store: &Arc<dyn SecretStore>,
+    vault_prefix: &str,
+) -> Result<String, VaultRefRejection> {
     if !is_safe_key(key) {
-        warn!(
-            target: "sentinel.audit",
-            key = %key,
-            vault_prefix = %vault_prefix,
-            "vault marker rejected: malformed key"
-        );
-        return Err(eyre!("{GENERIC_RESOLUTION_ERROR}"));
+        return Err(VaultRefRejection::MalformedKey {
+            key: key.to_string(),
+            vault_prefix: vault_prefix.to_string(),
+        });
     }
     let path = format!("{vault_prefix}{key}");
     if workforce_common::vault_scope::is_desk_link(&path)
         || workforce_common::connector_binding::is_personal_secret(&path)
     {
-        warn!(target: "sentinel.audit", "vault marker rejected: a Desk link or a personal key");
-        return Err(eyre!("{GENERIC_RESOLUTION_ERROR}"));
+        return Err(VaultRefRejection::Reserved);
     }
-    store.get(&path).ok_or_else(|| {
-        warn!(
-            target: "sentinel.audit",
-            path = %path,
-            "vault marker rejected: entry not found"
-        );
-        eyre!("{GENERIC_RESOLUTION_ERROR}")
-    })
+    store.get(&path).ok_or(VaultRefRejection::NotFound { path })
+}
+
+fn audited(rejection: VaultRefRejection) -> eyre::Report {
+    rejection.audit();
+    eyre!("{GENERIC_RESOLUTION_ERROR}")
 }
 
 /// Whether `text` contains at least one `[[vault:…]]` marker. Lets a caller
@@ -316,6 +360,64 @@ mod tests {
             resolve_vault_refs("[[vault:nope]]", &store, "browser_creds/").expect_err("missing")
         );
         assert_eq!(malformed, missing);
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_the_quiet_resolver_leaves_a_rejection_unaudited() {
+        let log = Log::default();
+        let writer = log.clone();
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        // A second dispatcher keeps another test's thread from caching the
+        // audit callsites as uninteresting.
+        let _others = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let _logging = tracing::dispatcher::set_default(&dispatch);
+        let text = || String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let store = StubStore::with(&[]);
+        let rejected = [
+            ("[[vault:nope]]", "browser_creds/", "entry not found"),
+            ("[[vault:../x]]", "browser_creds/", "malformed key"),
+            (
+                "[[vault:api_key]]",
+                "skills/bank/",
+                "a Desk link or a personal key",
+            ),
+        ];
+
+        for (marker, prefix, _) in rejected {
+            assert!(try_resolve_vault_refs(marker, &store, prefix).is_err());
+        }
+        assert_eq!(text(), "");
+
+        for (marker, prefix, _) in rejected {
+            assert!(resolve_vault_refs(marker, &store, prefix).is_err());
+        }
+        let logged = text();
+        assert_eq!(logged.lines().count(), rejected.len(), "{logged}");
+        for (line, (_, _, reason)) in logged.lines().zip(rejected) {
+            assert!(line.contains("WARN sentinel.audit"), "{line}");
+            assert!(
+                line.contains(&format!("vault marker rejected: {reason}")),
+                "{line}"
+            );
+        }
     }
 
     #[test]
