@@ -502,7 +502,7 @@ trait Collector {
   - `Found { key, kind, title, what, source, options, about, at }` is one thing that asks something of the person. `source` says who it is from, in words ("Email from Ann Lee").
   - `Settled { item, how }` is an open item of the source whose thing is over. `how` is `Outside(words)` when the person did it themselves (replied, archived, accepted), or `Gone(words)` when it ended without them (the event was cancelled, the ticket was reassigned).
 
-`CrewHub::collect_needs(items, sources)` runs in every minute's look, after `close_past` and before `nudge_needs` and `settle_alerts`, so what a read settled has its popups settled in the same look. For each collector whose source is on and live:
+`CrewHub::collect_needs(items, sources)` runs in every minute's look, after `close_past` and before `nudge_needs` and `settle_alerts`, so what a read settled has its popups settled in the same look. For each collector whose source is on:
 
 1. **Take.** `poll_take(source, now, now + COLLECT_LEASE)` claims the source's row in `needs_you_polls`, first-wins, only when its `next_at` has come and no other replica holds a lease that hasn't lapsed. Only the taker goes on, so however many replicas look, a source is read once a turn.
 2. **Look.** The collector reads its provider and returns what it found and what settled.
@@ -528,7 +528,7 @@ Only the sender, the subject (or channel) and a short gist go to the model: neve
 
 `CrewHub::open_found(boss, found, boards)`:
 
-1. **What it is about.** `about_key(found, boards)` maps a found thing to the one real thing it is about, so one real thing is one item across sources. A ticket key (`ACM-12`) in its title or gist whose prefix is a board in the tickets scope makes it `ticket:ACM-12`; otherwise its own key stands. The item then takes the tickets source's loudness and is settled by the tickets source.
+1. **What it is about.** `about_key(found, keys)` maps a mail or message to the one real thing it is about, so one real thing is one item across sources. If its title or gist names the key of an open ticket on a board in the tickets scope (`ACM-12`, in any case), it becomes `ticket:ACM-12`; otherwise its own key stands. The item then takes the tickets source's loudness and is settled by the tickets source.
 2. **Open.** `item_open` with `needs` set to the found kind, `source`, the options and their notes, `said: true`. The text is masked as every item is (`NewItem::masked`, DW-974).
 3. **Say.** Only a new item's card is posted, with `post_item`, so its popup follows the source's loudness (PR 2); `Again` posts nothing.
 
@@ -579,48 +579,57 @@ Each look makes two searches, both by time, newest first, 100 a page:
 
 ### 5.7 Calendar (3b)
 
-Read through `CalendarReader`, a seam with one method, `invites(account, from, to)`. Its first implementation reads `google.calendar.events` of each Google account in `scope.accounts` (every one when empty). When the Calendars feature (DW-981) is merged, its `calendar.*` read path implements the same trait and the Google one goes.
+Read through `CalendarReader`, a seam with two methods: `accounts()` and `events(account, from, to)`, which gives normalised events (id, title, start, organiser, location, cancelled, the person's own answer) and whether the read was whole. Its implementation is `Google`: `google.workspaces` for the accounts, and `google.calendar.events` (single events, at most 250) for each one in `scope.accounts` (every one when empty). The Calendars feature (DW-981) reads only the calendars the person added to it, and its read keeps neither the person's own answer nor the organiser, and drops cancelled events, so it can't tell an invite that waits. The source reuses its parsing of when an event happens (`calendars::sources::google_when`, `When`), so times and all-day events are read the same way and said in the person's timezone.
 
 - **An invite waits** when the person's own attendee row (`self`) says `needsAction`, the event isn't cancelled and it starts within the next 14 days.
 - `Found { key: calendar:<account>:<event id>, kind: invite, title: "<event> on <day> at <time>", what: who invited them and where, source: "Invitation from <organiser>", options: "Accept", "Decline", "Maybe" }`.
-- **Settled**: answered (accepted, declined or maybe) is `Outside("you answered it.")`; cancelled, started or gone is `Gone`.
+- **Seen.** The cursor keeps the keys of the invites that wait now (`Seen`), and those of an account that failed or was read only in part as they were. An invite is found only once while it waits, so one the person set aside isn't found again. Tickets and stalled work keep the same cursor.
+- **Settled**: answered (accepted, declined or maybe) is `Outside("you answered it.")`. Cancelled or started is `Gone`. Gone from a whole read of its account is `Gone` too. An account that failed, or was read only in part, settles nothing. Only when every account fails is the read a failure.
 - Events about to start are not items: the design gives no preparation rule, so nothing is guessed.
 
 ### 5.8 Promises (3b)
 
-**A boss tool action**, `crew.work {needs: {kind, title, what, why, options: [{label, then}], suggested, check_in, source}}`. It extends `crew.work`, so no new tool name is added.
-- It is for follow-ups and promises (things the person said they'd do or asked for) and for emails.
-- It opens an item of that kind, keyed `follow:<normalised title>` or `email:<message id>`.
-- `check_in` (ISO time) sets `snoozed_until`. The item waits hidden until its check-in, then pops or joins the roundup as its kind says.
-- **Prompt line** in `boss/prompt.rs` `LOOP`: when the person says they'll do something by a time, or asks for something not done now, keep it as a follow-up with a check-in time. The boss is told never to add one for what it can do itself.
+**A kind of the boss's ask**, `crew.ask_person {kind: "promise", text, check_in}`. It extends the existing tool, so no new tool name is added. `crew.work` is the boss's own list in the boss store, not the person's.
+- A promise is what the person said they'd do by a time, or asked for that isn't done now. It is a `todo` item keyed `follow:<normalised text>`, with `needs` set to `promise`, so the promises source governs it and saying it again is the same item.
+- `check_in` (ISO time, for a todo or a promise only) snoozes the new item until then, before its card is posted. It waits out of sight until its check-in, then pops or joins the roundup as its source's loudness says.
+- **Prompt line** in `boss/prompt.rs` `LOOP`, rule 6: when the person says they'll do something by a time, or asks for something that isn't done now, keep it with `crew.ask_person`, kind promise, with a check-in at that time. The boss is told never to add one for what it can do itself.
 
 ### 5.9 Stalled work (3b)
 
-Found by the hub from Desk's own state, no model involved, as a collector with no provider.
-- A session the person drives qualifies when:
-  - the wheel is the person's and it is not boss-run;
-  - its last turn ended with work left, or it has an open PR or a ticket in Doing;
-  - the person hasn't been in it for `stalled_after` (default 3h, in the cadence, `stalled_after = "3h"`, read and written like `needs_you_roundup`).
-- It becomes a `stalled` item keyed `left:<session>`, holding up nothing. `left:` joins `SESSION_KEYS`, so the sessions setting governs it. It is not `stalled:`, which is the loop guard's own key, closed on every restart. Options: "Carry on with it" (Desk resumes it), "Hand it to Desk", "Drop it".
-- It closes by itself when the person returns to the session (`Outside`) or the session ends (`Gone`).
+Found by the hub from Desk's own state, with no provider and no model, as a collector with no provider (`Stalled(&Desk)`).
+- A session qualifies when all of these hold:
+  - it is in the main boss's scope (a group's own boss has its group's, and its items are the main boss's);
+  - no boss drives it (no wheel, or the person's);
+  - it waits on an answer (`asking` or `blocked`), or it holds a ticket in Doing while it isn't working;
+  - nothing of it is in the person's list already (an open item with `needs` about the session);
+  - nothing has happened in it, by the person or by it, for `STALLED_AFTER = 3 hours`.
+- It becomes a `stalled` item keyed `left:<session>`, about that session. `left:` joins `SESSION_KEYS`, so the sessions setting governs it. It is not `stalled:`, which is the loop guard's own key, closed on every restart. Options: "Carry on with it" (Desk resumes it), "Hand it to Desk", "Drop it".
+- It settles by itself. The person taking part in the session after the item opened is `Outside("you went back to it.")`. The session carrying on, a boss taking it over, the session closing or a group's own boss taking it is `Gone`.
 - Plans waiting on the person are PR 4's (`plan:<id>:<revision>`).
 
 ### 5.10 Tickets (3b)
 
 Read from Desk's own boards, so no provider is called: a board synced with Linear or Jira already carries each issue's assignee, state and due date.
-- **A ticket waits on the person** when it is assigned to them, it is on a board in `scope.boards` (every board when empty), it isn't Done or Dropped, and it is blocked on them (its state on Jira or Linear says blocked or waiting, or another open ticket needs it) or due by tomorrow.
-- `Found { key: ticket:<key>, kind: ticket, title: "<key> <title>", what: why it waits ("Due tomorrow", "Three tickets wait on it"), source: the board's name, options: "Start it", "Hand it to Desk", "Not now" }`.
-- **Settled**: done or dropped is `Outside("it's done.")`; reassigned, moved off a board in scope, or no longer blocked or due is `Gone`.
+- **A ticket waits on the person** when all of these hold:
+  - it is assigned to them;
+  - it is on a board the main boss sees, and in `scope.boards`, matched by the board's name or prefix (every board when empty);
+  - it isn't Done or Dropped;
+  - it is blocked on them (its state there says blocked, waiting or on hold, or open tickets need it) or it is due by tomorrow.
+- `Found { key: ticket:<key>, kind: ticket, title: "<key> <title>", what: why it waits ("Due tomorrow.", "3 tickets wait on it."), source: the board's name, options: "Start it", "Hand it to Desk", "Not now" }`.
+- **Settled**: done or dropped is `Outside("it's done.")`. Gone from the boards is `Gone`. Reassigned, off the boards in scope, or no longer waiting is `Gone` only for the tickets source's own items (`needs = ticket`). A mail or message that was about the ticket (§5.3) waits until the ticket is done.
+- **About a ticket** (§5.3): only what people send (mail and Slack) maps to `ticket:<key>`, and only to the keys of open tickets on the boards in scope while the tickets source is on.
 
 ### 5.11 Store (`V115__needs_you_collect.sql`)
 
-Desk migration V115 (V114 is held by DW-983), additive:
+Desk migration V115 (after DW-983's V114), additive:
 
 | Table | Columns | Holds |
 |---|---|---|
 | `needs_you_polls` | `source TEXT PRIMARY KEY, next_at TIMESTAMPTZ NOT NULL, lease_until TIMESTAMPTZ, failures INT NOT NULL DEFAULT 0, cursor JSONB NOT NULL DEFAULT '{}', looked_at TIMESTAMPTZ` | Each source's next look, the replica holding it, its failures in a row and its cursor. A missing row is due now. |
 
-`NeedsKind` gains `message` ("Slack message"), `invite` ("Invitation") and `ticket` ("Ticket"); an older Desk shows them without a pill.
+`NeedsKind` gains `message` ("Slack message"), `invite` ("Invitation") and `ticket` ("Ticket"); an older Desk shows them without a pill. The poll row of each collector is named by its key family: `email`, `slack`, `calendar`, `ticket` and `left`.
+
+Once every source makes items (3b), `SourceSetting.live` and Desk's "Desk doesn't collect from here yet" note go.
 
 ## 6. Approvals and plans (PR 4, after DW-970 merges)
 
@@ -638,7 +647,7 @@ Stacked PRs. Each comes as a hub and Desk pair, with Desk's `hub.ref` pinned to 
 | 1 | V111, `needs_you` model, store functions, `needs_you`/`settle_alerts`, notices V004 and `needs`, routes, thread opening brief, `crew.work` settle, feature flag | Sidebar section, item view with the decision card, popup with Answer and Snooze 1h, History tag |
 | 2 | V113, nudges, the morning roundup, cadence `needs_you_roundup`, source settings and their routes, `needs_you_from` in the cadence tool | Roundup rows, Snoozed fold wake, Settings → Needs you, the roundup time in the boss's update settings |
 | 3a | V115, the collector, the reading's kinds, email and Slack, their adapter additions, private items | Email and Slack live, the Slack message pill |
-| 3b | Calendar, `crew.work needs` and its prompt line, stalled work and cadence `stalled_after`, tickets | Every source live, the note gone, the invite and ticket pills, `stalled_after` in the boss's update settings |
+| 3b | Calendar, `crew.ask_person` kind promise and its prompt line, stalled work (`STALLED_AFTER`), tickets | Every source live, the note gone, the invite and ticket pills |
 | 4 | Approval cards and plans as items | Approval and plan choices on the card |
 
 ## 8. Tests
@@ -699,14 +708,14 @@ Stacked PRs. Each comes as a hub and Desk pair, with Desk's `hub.ref` pinned to 
 
 **Hub, PR 3**:
 - the collector: one taker of a source across two replicas; a lapsed lease is retaken; a stale lease's mark changes nothing; failures back off and a success clears them; a source off isn't read and its items close;
-- `about_key`: a ticket key on a board in scope, one on a board out of scope, none;
+- `about_key`: a mail naming an open ticket's key in scope, one naming another key, and a stalled session naming one (none);
 - an item found twice is one item and one card; one about a ticket found by email and by tickets is one item;
 - `Outside` reads as done with no Undo; `Gone` as resolved;
 - the reading: each kind's prompt, no answer leaves the thing for the next look, three tries pass it over;
 - email: each rule that passes a mail over, the first look's 24 hours, a renumbered folder, the cursor moving only past what was read, at most 15 reads a look, replied and archived settling, an item outside the window looked up by uid, accounts and people scope, the private popup with no Slack copy;
 - Slack: DMs, mentions, channels and people each on and off, the person's own messages passed over, a reply in the DM or thread settling, no token failing in words;
-- calendar: `needsAction` within 14 days, answered, cancelled, started and gone;
-- `crew.work needs` makes one item per title and per email; `check_in` hides it until due; the email item's draft path never sends;
+- calendar: `needsAction` within 14 days, found once while it waits, accounts scope, answered, cancelled, started and gone, and a part read settling nothing;
+- `crew.ask_person` kind promise makes one item per normalised text, from the promises source; `check_in` hides it until due and is refused on a question;
 - stalled work: every condition, `left:` under the sessions setting, its own close on return and on end;
 - tickets: assigned, scope, blocked, due, and each way it settles.
 

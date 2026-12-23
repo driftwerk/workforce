@@ -450,6 +450,14 @@ pub const WAITING_KEY: &str = "waiting:";
 /// What every stalled session's item's key starts with.
 pub const STALLED_KEY: &str = "stalled:";
 
+/// What the key of a promise of the person's starts with:
+/// `follow:{normalised words}`.
+pub const FOLLOW_KEY: &str = "follow:";
+
+/// What the key of a session the person left with work waiting starts
+/// with: `left:{session}`, not the loop guard's own [`STALLED_KEY`].
+pub const LEFT_KEY: &str = "left:";
+
 /// The key of a session the line's loop guard stopped: one item a stall.
 pub fn stalled_key(session: Uuid) -> String {
     format!("{STALLED_KEY}{session}")

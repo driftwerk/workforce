@@ -1,7 +1,8 @@
-//! Needs you reads the person's mail and Slack itself (DW-972 §5.1): each
-//! source is a [`Collector`], read by one replica at a time when its turn
-//! comes, backing off when it fails. What it finds that asks something of
-//! the person opens an item of their list; what of it is over settles.
+//! Needs you reads the person's sources itself (DW-972 §5.1): their mail,
+//! Slack, calendar and tickets, and the sessions they left. Each is a
+//! [`Collector`], read by one replica at a time when its turn comes,
+//! backing off when it fails. What it finds that asks something of the
+//! person opens an item of their list; what of it is over settles.
 
 use std::sync::Arc;
 
@@ -9,7 +10,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use workforce_desk::needs_you::{default_setting, Found, NeedsFrom, Settled, SourceSetting};
+use workforce_desk::needs_you::{
+    default_setting, Found, NeedsFrom, NeedsKind, Settled, SourceSetting,
+};
 use workforce_desk::needs_you_store::Poll;
 use workforce_desk::open_item::OpenItem;
 use workforce_desk::open_item_store::Opened;
@@ -19,9 +22,13 @@ use super::items::needs_you;
 use super::reading::Reading;
 use super::{backoff, CrewHub};
 use crate::monitor::{GovernedInvoker, ToolCall, ToolInvoke};
+use workforce_desk::Desk;
 
+mod calendar;
 pub(super) mod email;
 mod slack;
+mod stalled;
+mod tickets;
 
 /// How long the replica that took a source's read holds it.
 const COLLECT_LEASE: Duration = Duration::minutes(10);
@@ -108,9 +115,70 @@ fn polled(collector: &dyn Collector) -> &'static str {
     collector.key().trim_end_matches(':')
 }
 
-/// Every source the hub reads.
-fn collectors() -> [&'static dyn Collector; 2] {
-    [&email::Email, &slack::Slack]
+/// Every source the hub reads, those of Desk's own state reading `desk`.
+fn collectors(desk: &Desk) -> [Box<dyn Collector + '_>; 5] {
+    [
+        Box::new(email::Email),
+        Box::new(slack::Slack),
+        Box::new(calendar::Calendar(
+            &calendar::Google,
+            crate::calendars::when::Zone(desk.timezone()),
+        )),
+        Box::new(tickets::Tickets(desk)),
+        Box::new(stalled::Stalled(desk)),
+    ]
+}
+
+/// What a source keeps of the things it finds again on every read (an
+/// invitation, a ticket, a session): those it found already, so one the
+/// person set aside isn't found again while it still waits.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Seen {
+    #[serde(default)]
+    keys: std::collections::BTreeSet<String>,
+}
+
+impl Seen {
+    pub(super) fn of(cursor: &Value) -> Self {
+        serde_json::from_value(cursor.clone()).unwrap_or_default()
+    }
+
+    /// Of everything that waits now, what wasn't found before, and the
+    /// cursor that remembers it all: what was found before and couldn't be
+    /// read now (`unread`) is remembered still.
+    pub(super) fn fresh(
+        &self,
+        waiting: Vec<Found>,
+        unread: impl Fn(&str) -> bool,
+    ) -> (Vec<Found>, Value) {
+        let keys = waiting
+            .iter()
+            .map(|f| f.key.clone())
+            .chain(self.keys.iter().filter(|k| unread(k)).cloned())
+            .collect();
+        let fresh = waiting
+            .into_iter()
+            .filter(|f| !self.keys.contains(&f.key))
+            .collect();
+        (
+            fresh,
+            serde_json::to_value(Seen { keys }).unwrap_or(Value::Null),
+        )
+    }
+}
+
+/// A ticket key (`ACM-12`) that a mail or message names and that is one
+/// of `keys`: the real thing it is about, keyed as the tickets source keys
+/// it, so it is one item however many ask about it.
+fn about_key(found: &Found, keys: &std::collections::BTreeSet<String>) -> Option<String> {
+    if !matches!(found.kind, NeedsKind::Email | NeedsKind::Message) {
+        return None;
+    }
+    format!("{} {}", found.title, found.what)
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .map(|w| w.trim_matches('-'))
+        .find(|w| keys.contains(&w.to_ascii_uppercase()))
+        .map(|w| format!("{}{}", tickets::KEY, w.to_ascii_uppercase()))
 }
 
 /// A thing a source may give the reading: its key, and what is read of it,
@@ -207,9 +275,11 @@ impl CrewHub {
             invoke: &invoke,
             owner: &owner,
         };
+        let collectors = collectors(&self.desk);
+        let collectors: Vec<&dyn Collector> = collectors.iter().map(AsRef::as_ref).collect();
         self.collect_with(
             service.agent_id.as_str(),
-            &collectors(),
+            &collectors,
             tools,
             self,
             items,
@@ -232,13 +302,17 @@ impl CrewHub {
         now: DateTime<Utc>,
     ) -> usize {
         let mut opened = 0;
-        for collector in collectors {
-            let from = collector.source();
-            let setting = sources
+        let setting_of = |from: NeedsFrom| {
+            sources
                 .iter()
                 .find(|s| s.from == from)
                 .cloned()
-                .unwrap_or_else(|| default_setting(from));
+                .unwrap_or_else(|| default_setting(from))
+        };
+        let tickets = setting_of(NeedsFrom::Tickets);
+        for collector in collectors {
+            let from = collector.source();
+            let setting = setting_of(from);
             let open: Vec<&OpenItem> = items
                 .iter()
                 .filter(|i| i.boss == boss && i.dedupe_key.starts_with(collector.key()))
@@ -253,7 +327,7 @@ impl CrewHub {
                         reads,
                         now,
                     };
-                    opened += self.collect_one(boss, *collector, looking).await;
+                    opened += self.collect_one(boss, *collector, looking, &tickets).await;
                 }
                 false => self.close_unlooked(from, &open).await,
             }
@@ -269,6 +343,7 @@ impl CrewHub {
         boss: &str,
         collector: &dyn Collector,
         looking: Looking<'_>,
+        tickets: &SourceSetting,
     ) -> usize {
         let from = polled(collector);
         let store = self.desk.store();
@@ -292,10 +367,21 @@ impl CrewHub {
         .unwrap_or_else(|_| Err(format!("it took longer than {LOOK_MOST:?}")));
         let kept = match looked {
             Ok(looked) => {
+                let keys = match looked.found.is_empty() || !tickets.enabled {
+                    true => Default::default(),
+                    false => tickets::keys_in_scope(&self.desk, &tickets.scope).await,
+                };
                 let mut opened = 0;
                 let mut unkept = None;
                 for found in &looked.found {
-                    match self.open_found(boss, found).await {
+                    let found = match about_key(found, &keys) {
+                        Some(key) => Found {
+                            key,
+                            ..found.clone()
+                        },
+                        None => found.clone(),
+                    };
+                    match self.open_found(boss, &found).await {
                         Ok(new) => opened += usize::from(new),
                         Err(why) => unkept = Some(why),
                     }
@@ -563,6 +649,63 @@ mod tests {
             (over.asks, over.passed, over.stuck),
             (vec!["ask-4".to_string()], 2, None)
         );
+    }
+
+    #[test]
+    fn a_mail_about_a_ticket_in_scope_is_that_ticket_s_item() {
+        let keys = ["WEB-12".to_string()].into_iter().collect();
+        let mail = |what: &str, kind| Found {
+            key: "email:work:7:1".into(),
+            kind,
+            title: "Quick question".into(),
+            what: what.into(),
+            source: "Email from Ann".into(),
+            offers: &[],
+            session: None,
+        };
+        assert_eq!(
+            about_key(
+                &mail("Is web-12 still on for Friday?", NeedsKind::Email),
+                &keys
+            ),
+            Some("ticket:WEB-12".into())
+        );
+        assert_eq!(
+            about_key(&mail("Is WEB-13 on?", NeedsKind::Email), &keys),
+            None
+        );
+        assert_eq!(
+            about_key(&mail("Is WEB-12 on?", NeedsKind::Stalled), &keys),
+            None,
+            "only what people send is about a ticket"
+        );
+    }
+
+    #[test]
+    fn what_was_seen_is_not_found_again_while_it_waits() {
+        let thing = |key: &str| Found {
+            key: key.into(),
+            kind: NeedsKind::Invite,
+            title: key.into(),
+            what: key.into(),
+            source: "Invitation from Ann".into(),
+            offers: &[],
+            session: None,
+        };
+        let none = |_: &str| false;
+        let (fresh, cursor) = Seen::default().fresh(vec![thing("a"), thing("b")], none);
+        assert_eq!(fresh.len(), 2);
+        let (fresh, cursor) = Seen::of(&cursor).fresh(vec![thing("b"), thing("c")], none);
+        assert_eq!(fresh, [thing("c")]);
+        let (fresh, cursor) = Seen::of(&cursor).fresh(vec![thing("a")], none);
+        assert_eq!(
+            fresh,
+            [thing("a")],
+            "one that stopped waiting and waits again is new"
+        );
+        let (_, cursor) = Seen::of(&cursor).fresh(Vec::new(), |k| k == "a");
+        let (fresh, _) = Seen::of(&cursor).fresh(vec![thing("a")], none);
+        assert!(fresh.is_empty(), "one that couldn't be read is remembered");
     }
 
     #[tokio::test]
