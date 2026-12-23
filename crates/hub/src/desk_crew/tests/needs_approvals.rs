@@ -367,14 +367,19 @@ async fn with_agents_switched_off_no_card_is_an_item() {
             None,
             "with no item to carry it, a card alerts as it always did"
         );
-        assert!(
-            d.store()
-                .items_keyed_from(CARD_KEY)
-                .await
-                .unwrap()
-                .is_empty(),
-            "nothing opens while agents are off"
-        );
+        eventually(
+            "nothing open while agents are off, once a look begun before they went off is done",
+            async || {
+                crew.sync_approvals().await;
+                d.store()
+                    .items_keyed_from(CARD_KEY)
+                    .await
+                    .unwrap()
+                    .is_empty()
+                    .then_some(())
+            },
+        )
+        .await;
     })
     .await;
 }
