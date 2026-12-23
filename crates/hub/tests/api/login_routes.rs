@@ -9,7 +9,7 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 use workforce_hub::agent_registry::AgentRegistry;
-use workforce_hub::rate_limit::{BackoffConfig, LoginLimits, RateLimitConfig};
+use workforce_hub::rate_limit::{BackoffConfig, LimitStore, LoginLimits, LoginLimitsConfig};
 use workforce_identity::sqlite::SqliteIdentityStore;
 use workforce_identity::store::IdentityStore;
 use workforce_identity::types::{Identity, IdentityRole};
@@ -35,18 +35,15 @@ async fn hub() -> Hub {
         )
         .unwrap();
     let limits = LoginLimits::new(
-        BackoffConfig {
-            first: Duration::from_secs(60),
-            max: Duration::from_secs(900),
-            forgive_every: Duration::from_secs(300),
+        &Arc::new(LimitStore::in_memory()),
+        LoginLimitsConfig {
+            accounts: BackoffConfig {
+                first: Duration::from_secs(60),
+                max: Duration::from_secs(900),
+                forgive_every: Duration::from_secs(300),
+            },
+            ..Default::default()
         },
-        RateLimitConfig {
-            max_attempts: 30,
-            window: Duration::from_secs(900),
-            lockout: Duration::from_secs(900),
-            exempt_loopback: true,
-        },
-        Duration::from_secs(3600),
     );
     let state = GatewayParts {
         login_limits: Some(Arc::new(limits)),

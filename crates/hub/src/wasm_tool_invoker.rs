@@ -189,7 +189,7 @@ fn urls_in(value: &Value, out: &mut Vec<String>) {
 fn cannot_prompt(tool: &str, reason: &str) -> String {
     format!(
         "Policy requires approval for {tool} ({reason}), which a skill cannot prompt for here. \
-         An admin can allow it in the hub's policy file."
+         An admin can let it go ahead."
     )
 }
 
@@ -444,9 +444,42 @@ impl HubSkillToolInvoker {
                     actor = %actor, tool = %tool, reason = %reason,
                     "skill tool invocation denied: policy requires approval and nothing here can ask"
                 );
+                #[cfg(feature = "postgres")]
+                self.tell_of_refusal(ctx, tool, reason);
                 Err(cannot_prompt(tool, reason))
             }
         }
+    }
+
+    /// Give the person a needs-you item for a call refused with nothing to
+    /// resume it (a workflow's tool step), where the hub runs Desk; a
+    /// server hub's signal is the step's failure card and the audit line.
+    #[cfg(feature = "postgres")]
+    fn tell_of_refusal(&self, ctx: &SkillCallContext, tool: &str, reason: &str) {
+        if workforce_agent::runner::routing_scope().is_some() {
+            return;
+        }
+        let Some(service) = self
+            .approvals
+            .as_ref()
+            .and_then(|approvals| approvals.registry.get())
+            .and_then(std::sync::Weak::upgrade)
+            .and_then(|registry| registry.get(&ctx.agent_id))
+        else {
+            return;
+        };
+        let key = format!("skill-refused:{}:{}:{tool}", ctx.agent_id, ctx.skill_name);
+        let headline = format!("{tool} didn't run: it needs your approval");
+        let text = format!(
+            "The skill “{}” called {tool} from work that can't wait for your answer, such as a \
+             workflow's tool step, and this hub asks before that ({reason}), so it was refused. \
+             Run it from the agent's chat or an agent step, where it can ask you, or have an \
+             admin let it go ahead.",
+            ctx.skill_name
+        );
+        self.handle.spawn(async move {
+            crate::desk_crew::skill_call_refused(&service, &key, headline, text).await;
+        });
     }
 
     /// Hand a routed ask to delivery, which tells its approvers where they
@@ -666,6 +699,13 @@ mod tests {
     const ALLOW_ALL: &str =
         "rules:\n  - name: allow-all\n    scope: global\n    tool: \"*\"\n    action: allow\n";
 
+    fn asking_before_writes() -> PolicyEngine {
+        PolicyEngine::from_yaml(&format!(
+            "{ALLOW_ALL}defaults:\n  - {{ name: ask-writes, scope: global, tool: \"@connector_write\", action: ask }}\n"
+        ))
+        .unwrap()
+    }
+
     fn invoker_with(registry: Arc<ToolRegistry>) -> HubSkillToolInvoker {
         invoker_under(registry, PolicyEngine::from_yaml(ALLOW_ALL).unwrap())
     }
@@ -729,26 +769,40 @@ mod tests {
         );
     }
 
-    /// On a hub without Desk a skill can't ask, so its connector write is
-    /// refused with the hub's reason, and its read runs.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_skills_connector_write_on_a_team_hub_is_refused_with_the_hubs_reason() {
+    /// What a skill's `linear.issue_create` and `linear.issue_get` calls
+    /// come to under `policy`, with nothing to route an ask to.
+    async fn write_and_read_under(
+        policy: PolicyEngine,
+    ) -> (Result<Value, String>, Result<Value, String>) {
         let registry = Arc::new(ToolRegistry::new());
         registry.register(Arc::new(Named("linear.issue_create")));
         registry.register(Arc::new(Named("linear.issue_get")));
-        let mut config = workforce_common::settings::WorkforceConfig::default();
-        config.hub.policy_path = None;
-        let invoker = Arc::new(invoker_under(
-            registry,
-            crate::serve::load_policy(&config).unwrap(),
-        ));
-        let (write, read) = tokio::task::spawn_blocking(move || {
+        let invoker = Arc::new(invoker_under(registry, policy));
+        tokio::task::spawn_blocking(move || {
             let args = serde_json::json!({});
             let call = |tool: &str| invoker.invoke(&ctx(), &permission(tool, &[]), &args);
             (call("linear.issue_create"), call("linear.issue_get"))
         })
         .await
-        .unwrap();
+        .unwrap()
+    }
+
+    /// A hub whose admin hasn't turned the ask on runs a skill's
+    /// connector write as before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skills_connector_write_runs_where_the_ask_is_off() {
+        let mut config = workforce_common::settings::WorkforceConfig::default();
+        config.hub.policy_path = None;
+        let (write, read) = write_and_read_under(crate::serve::load_policy(&config).unwrap()).await;
+        assert_eq!(write.unwrap()["success"], serde_json::json!(true));
+        assert_eq!(read.unwrap()["success"], serde_json::json!(true));
+    }
+
+    /// Where the ask is on and nothing can ask, a skill's connector write
+    /// is refused with the hub's reason, and its read runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skills_connector_write_with_nothing_to_ask_is_refused_with_the_hubs_reason() {
+        let (write, read) = write_and_read_under(asking_before_writes()).await;
         let refused = write.unwrap_err();
         assert!(
             refused.contains(workforce_policy::engine::DEFAULT_ASK)
@@ -758,7 +812,7 @@ mod tests {
         assert_eq!(read.unwrap()["success"], serde_json::json!(true));
     }
 
-    /// In an agent's turn on a hub without Desk, a skill's connector write
+    /// In an agent's turn on a hub that asks before writes, a skill's connector write
     /// is asked of the agent's owner as a job's would be: a durable request
     /// that runs on the agent's resumed turn once approved, the skill told
     /// it waits.
@@ -792,15 +846,18 @@ mod tests {
             refused.contains("which a skill cannot prompt for"),
             "{refused}"
         );
-        assert!(refused.contains("policy file"), "{refused}");
+        assert!(
+            refused.contains("An admin can let it go ahead"),
+            "{refused}"
+        );
         assert!(pending
             .pending_for(&owner, chrono::Utc::now())
             .unwrap()
             .is_empty());
     }
 
-    /// An invoker on a hub with no policy file whose asks route to the
-    /// returned owner through the returned store.
+    /// An invoker on a hub that asks before connector writes, whose asks
+    /// route to the returned owner through the returned store.
     fn routed_invoker() -> (
         Arc<HubSkillToolInvoker>,
         Arc<dyn crate::hub_core::approvals::PendingApprovalStore>,
@@ -808,8 +865,6 @@ mod tests {
     ) {
         let registry = Arc::new(ToolRegistry::new());
         registry.register(Arc::new(Named("linear.issue_create")));
-        let mut config = workforce_common::settings::WorkforceConfig::default();
-        config.hub.policy_path = None;
         let pending: Arc<dyn crate::hub_core::approvals::PendingApprovalStore> =
             Arc::new(crate::approvals::SqlitePendingApprovalStore::in_memory().unwrap());
         let owner = uuid::Uuid::new_v4().to_string();
@@ -825,12 +880,10 @@ mod tests {
             .routing_unattended_runs(true),
         );
         let invoker = Arc::new(
-            invoker_under(registry, crate::serve::load_policy(&config).unwrap()).with_approvals(
-                Approvals {
-                    router: Arc::new(parking_lot::RwLock::new(Some(router))),
-                    registry: Arc::default(),
-                },
-            ),
+            invoker_under(registry, asking_before_writes()).with_approvals(Approvals {
+                router: Arc::new(parking_lot::RwLock::new(Some(router))),
+                registry: Arc::default(),
+            }),
         );
         (invoker, pending, owner)
     }

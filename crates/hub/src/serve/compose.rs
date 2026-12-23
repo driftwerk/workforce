@@ -4900,49 +4900,50 @@ pub fn load_policy(config: &WorkforceConfig) -> Result<PolicyEngine> {
         info!("No policy file found, using built-in allow-all");
         PolicyEngine::from_yaml(BUILTIN_ALLOW_ALL)?
     };
+    let holds = skill_holds(base.defaults());
     Ok(base
         .with_constitutional_rules(builtin_constitutional_rules(config))
-        .with_defaults(hub_defaults(config)))
+        .with_defaults(holds))
 }
 
-/// The policy defaults of a hub without `[desk]`, where no rule names a
-/// call: what each compiled-in adapter suggests holding, and every
-/// connector write asking first. A Desk hub has none: Desk's own gate and
-/// each agent's access level decide its connector calls.
-pub(super) fn hub_defaults(config: &WorkforceConfig) -> Vec<workforce_policy::rules::PolicyRule> {
-    use workforce_policy::rules::{PolicyRule, PolicyScope, RuleAction, CONNECTOR_WRITE_PATTERN};
-    let rule = |name: String, tool: String, action: RuleAction| PolicyRule {
-        name,
-        scope: PolicyScope::Global,
-        tool,
-        action,
-        conditions: Vec::new(),
-        priority: 0,
-        constitutional: false,
-    };
-    match config.desk.enabled {
-        true => Vec::new(),
-        false => workforce_skills::adapters::definitions()
-            .into_iter()
-            .flat_map(|skill| {
-                let name = skill.name;
+/// What each compiled-in adapter suggests holding, as further defaults for
+/// every agent and connector the policy file's defaults ask about writes
+/// to (`@connector_write`, `@connector_write:<name>`): none unless an
+/// admin turned the ask on.
+pub(super) fn skill_holds(
+    defaults: &[workforce_policy::rules::PolicyRule],
+) -> Vec<workforce_policy::rules::PolicyRule> {
+    use workforce_policy::rules::{connector_writes, PolicyRule, RuleAction};
+    let skills = workforce_skills::adapters::definitions();
+    defaults
+        .iter()
+        .filter(|default| default.action != RuleAction::Allow)
+        .filter_map(|default| connector_writes(&default.tool).map(|connector| (default, connector)))
+        .flat_map(|(default, connector)| {
+            skills.iter().flat_map(move |skill| {
                 skill
                     .default_policies
-                    .into_iter()
+                    .iter()
+                    .filter(move |policy| {
+                        connector.is_none_or(|name| {
+                            workforce_core::connector::prefix(&policy.tool) == name
+                        })
+                    })
                     .filter_map(move |policy| {
                         let action = skill_action(&policy.action)?;
-                        (action != RuleAction::Allow).then(|| {
-                            rule(format!("skill:{name}:{}", policy.tool), policy.tool, action)
+                        (action != RuleAction::Allow).then(|| PolicyRule {
+                            name: format!("skill:{}:{}", skill.name, policy.tool),
+                            scope: default.scope.clone(),
+                            tool: policy.tool.clone(),
+                            action,
+                            conditions: Vec::new(),
+                            priority: 0,
+                            constitutional: false,
                         })
                     })
             })
-            .chain(std::iter::once(rule(
-                "connector-writes-ask".to_string(),
-                CONNECTOR_WRITE_PATTERN.to_string(),
-                RuleAction::Ask,
-            )))
-            .collect(),
-    }
+        })
+        .collect()
 }
 
 /// The action a skill's default policy names, if it names one.

@@ -1846,15 +1846,16 @@ mod tests {
         }
     }
 
-    /// A team hub's defaults never hold a board's own change made through
-    /// a paired device's token, and still hold the same change from a plain
-    /// token carrying the board sync's mark: the mark is no credential.
+    /// A hub's ask before writes never holds a board's own change made
+    /// through a paired device's token, and still holds the same change
+    /// from a plain token carrying the board sync's mark: the mark is no
+    /// credential.
     #[tokio::test]
     async fn only_a_paired_devices_token_lifts_the_defaults_for_a_boards_sync() {
         use crate::remote_mcp::testing::{fixture_with_devices, pair_device};
         let tmp = tempfile::tempdir().unwrap();
         let (fx, devices) = fixture_with_devices(true);
-        let service = crate::serve::testing::plain_service(tmp.path()).await;
+        let service = crate::serve::testing::service_asking_before_writes(tmp.path()).await;
         service
             .tools
             .register(Arc::new(Named("linear.issue_create")));

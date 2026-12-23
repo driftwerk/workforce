@@ -110,6 +110,19 @@ On the first write, macOS will prompt you to allow the binary to access
 the keychain — click **Always Allow** so subsequent updates don't
 re-prompt.
 
+Some connector calls are ones a tool holds for a person, such as a
+Linear delete or a bulk label change. They run like any other call
+unless you turn asks on, and then the client asks you first:
+
+```bash
+workforce-local-mcp config asks                        # every connector
+workforce-local-mcp config asks --connector linear     # only Linear (repeatable)
+workforce-local-mcp config asks --off
+```
+
+The server reads the setting when it starts. A client that can't ask
+is told so, with the `--off` command, and the call doesn't run.
+
 ### 3. (Optional) Connect remote workforce hubs
 
 The `wf.*` tools let Claude Code act on a workforce install as you:

@@ -16,6 +16,7 @@ workforce-memory = { path = "../memory" }
 workforce-common = { path = "../common" }
 workforce-core = { path = "../core" }
 workforce-agent = { path = "../agent-runtime" }
+workforce-policy = { workspace = true }
 workforce-mcp-client = { workspace = true }
 workforce-skills = { path = "../skills", features = ["jira", "linear", "datadog", "metabase", "grafana", "postmark", "sendgrid", "xero"] }
 

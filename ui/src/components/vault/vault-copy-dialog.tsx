@@ -15,7 +15,8 @@ import {
   type VaultCopyStatus,
   type VaultEntryView,
 } from "@/lib/api/vault";
-import { useIdentities } from "@/hooks/use-identities";
+import { usePeople } from "@/hooks/use-identities";
+import { optionText, personOptions, selfFirst } from "@/lib/people";
 import { useAuthStore } from "@/stores/auth-store";
 
 interface VaultCopyDialogProps {
@@ -47,7 +48,7 @@ export function VaultCopyDialog({
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [overwrite, setOverwrite] = useState(false);
 
-  const { data: identitiesData } = useIdentities();
+  const { data: people } = usePeople();
   const currentUser = useAuthStore((s) => s.identity);
 
   const open = !!entry;
@@ -59,16 +60,12 @@ export function VaultCopyDialog({
     setOverwrite(false);
   }, [open, entry?.path, entry?.tier]);
 
-  const identities = identitiesData?.identities ?? [];
-  const candidates = useMemo(
-    () =>
-      identities
-        .filter((u) => u.id !== sourceOwner)
-        .sort((a, b) => a.display_name.localeCompare(b.display_name)),
-    [identities, sourceOwner],
-  );
-  const nameOf = (uid: string) =>
-    identities.find((u) => u.id === uid)?.display_name ?? uid;
+  const options = useMemo(() => selfFirst(personOptions(people ?? [])), [people]);
+  const candidates = options.filter((u) => u.value !== sourceOwner);
+  const nameOf = (uid: string) => {
+    const option = options.find((u) => u.value === uid);
+    return option ? optionText(option) : uid;
+  };
 
   function toggle(uid: string) {
     setSelected((prev) => {
@@ -115,16 +112,16 @@ export function VaultCopyDialog({
               <div className="max-h-56 space-y-1 overflow-y-auto rounded-md border p-2">
                 {candidates.map((u) => (
                   <label
-                    key={u.id}
+                    key={u.value}
                     className="flex items-center gap-2 rounded px-2 py-1 text-sm hover:bg-muted/40"
                   >
                     <input
                       type="checkbox"
-                      checked={selected.has(u.id)}
-                      onChange={() => toggle(u.id)}
+                      checked={selected.has(u.value)}
+                      onChange={() => toggle(u.value)}
                     />
-                    {u.display_name}
-                    {u.id === currentUser?.id ? " (you)" : ""}
+                    {optionText(u)}
+                    {u.value === currentUser?.id ? " (you)" : ""}
                   </label>
                 ))}
               </div>

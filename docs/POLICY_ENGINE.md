@@ -63,40 +63,74 @@ Tool names follow a `category.action` convention. Patterns support:
 | `filesystem.*` | Any tool starting with `filesystem.` (read, write, edit, list) |
 | `@destructive` | Any tool whose name deletes, removes or destroys |
 | `@connector_write` | Any call that writes to a connected service (Linear, Jira, FreeAgent, HubSpot, GitHub, Slack, email, …): what the call's tool says it does, else what its name reads as. Browsing, reads and the agent's own setup never match |
+| `@connector_write:freeagent` | The same, narrowed to one connector, named as its tools begin (`freeagent`, `email`, `linear`, …). A rule naming a connector the hub doesn't know is left out, said in the hub's log and on its Policy page with the names it knows, and the rest of the file holds |
 | `*` | All tools |
 
-## Hub Defaults
+## Asking Before Connector Writes (off by default)
 
-A hub without `[desk]` (a team or server hub) adds defaults beneath the rules above: every `@connector_write` asks first, and each built-in connector's own suggested approvals are held. A default only decides a call that no rule names: when the first rule a call matches is the catch-all `*`, the stricter of that rule and the defaults decides. A default never opens a call that no rule allows. Any rule naming the call, an `allow` included, overrides the defaults. On a Desk hub there are no defaults, because Desk's own gate and each agent's access level decide its connector calls.
+Out of the box, no hub asks before an agent writes to a connected service. Agents create Linear issues, send email or raise FreeAgent invoices exactly as their rules and access levels allow. Nothing changes for any hub or agent until an admin turns the ask on.
 
-The ask reaches the person on the usual routes: the agent's chat, the boss chat for work with no chat behind it, Slack, or the web UI. An agent that acts on its own is asked too.
+### Turning it on
 
-**Unattended work asks a person, never refuses on the spot.** A job, monitor, workflow, heartbeat or other run nobody sits in on asks durably: the person it runs as, else the agent's owner, else the hub's active admins. The ask shows on the grouped approval card in their boss chat, in Slack and on Desk's floor, is kept reminded, and waits `[sentinel] ask_ttl_minutes` (240 by default) before it is declined and the run told so. "Don't ask again today" is offered to the one person asked, the owner of a system job included, for calls whose connector declares them undoable. On a hub without Desk this holds for every ask of unattended work, not only the defaults' asks. A Desk hub routes unattended work as before (its own unattended Desk runs go to their person; an agent acting on its own asks its person or owner).
-
-**WASM skills.** A skill's connector write that policy asks about is asked the same way, as from "the skill “name”" when no job or monitor runs it, and the skill is told it waits. Once approved, the agent's turn resumes and runs that one call; the rest of the skill's logic does not run again. A workflow's tool step has no turn to resume, so there the call is refused in plain words, logged, and the step fails with them on the workflow's failure card; an admin's rule lifts it.
-
-**Work that already carries a person's say isn't asked again.** The hub's rules still decide these calls; only the defaults are lifted, and each call so lifted is kept in the audit log:
-
-- Desk's board sync calling its board's own tools under a paired device's token. The `caller=desk-board-sync` query mark is no credential and lifts nothing; a board linked with a pasted personal token is asked like any client, and Desk says the change is held for the person's approval.
-- A scheduled job set up before the hub began asking first: its creator approved what it writes when they set it up. Jobs set up since, and a job whose tools are changed, ask. A cadence the hub's own code registers runs on the code's say.
-- Monitors, workflows and heartbeat checks carry no creator's say: they ask as above until an admin names them in the policy file.
-
-An admin lets writes go ahead without asking by naming them in the policy file (`hub.policy_path` or `policies/default.yaml`), which every replica reads:
+An admin turns it on in the hub's policy file, under `defaults:`. The file is the one `hub.policy_path` names, or `policies/default.yaml` from the hub's working directory, and every replica reads it. Each default is an ordinary rule. Scope it to the whole hub or to one agent, and pick every connector or one:
 
 ```yaml
 rules:
   - { name: allow-all, scope: global, tool: "*", action: allow }
-  # One connector
-  - { name: linear-free, scope: global, tool: "linear.*", action: allow }
-  # One tool
-  - { name: comments-free, scope: global, tool: "jira.add_comment", action: allow }
-  # One agent
-  - { name: bot-free, scope: { agent: "bot" }, tool: "@connector_write", action: allow }
-  # The whole hub
-  - { name: hub-free, scope: global, tool: "@connector_write", action: allow }
+defaults:
+  # The whole hub: every agent, every connector
+  - { name: ask-writes, scope: global, tool: "@connector_write", action: ask }
+  # One agent, every connector
+  - { name: bookkeeper-asks, scope: { agent: "bookkeeper" }, tool: "@connector_write", action: ask }
+  # Only FreeAgent and email, for every agent
+  - { name: books-ask, scope: global, tool: "@connector_write:freeagent", action: ask }
+  - { name: mail-asks, scope: global, tool: "@connector_write:email", action: ask }
+  # One agent, one connector
+  - { name: bot-books, scope: { agent: "bot" }, tool: "@connector_write:freeagent", action: ask }
 ```
 
-A rule added through `/api/policy/rules` (or an approved proposal) names the call too, but it holds only on the default agent of the hub process that took it, and only until that process restarts; the answer says so in `reach`. Use a policy file for any rule meant to last: set `hub.policy_path` to it (without one, the hub reads `policies/default.yaml` from its working directory if present, else allows everything bar its built-in rules).
+A hub with no policy file allows everything except its built-in rules. To turn the ask on there, create a file like the one above, keeping the `allow-all` rule, and point `hub.policy_path` at it. Remove the defaults to turn the ask off again. The file is read when the hub starts.
+
+### What it does
+
+- **Asks before writes only.** Reads, browsing and the agent's own setup (`connections.*`, `vault.*`, a connector's setup tools) never ask.
+- **Holds each connector's own suggested approvals.** Every built-in connector a default covers also holds the calls it suggests a person approve, for the same agents.
+- **A default is a fallback.** It decides only a call that no rule names: when the first rule a call matches is the catch-all `*`, the stricter of that rule and the defaults decides. A default never opens a call that no rule allows. Any rule that names the call, an `allow` included, overrides the defaults, so an admin can still let one connector, tool or agent go ahead:
+
+  ```yaml
+  rules:
+    - { name: allow-all, scope: global, tool: "*", action: allow }
+    - { name: linear-free, scope: global, tool: "linear.*", action: allow }
+    - { name: bot-free, scope: { agent: "bot" }, tool: "@connector_write", action: allow }
+  ```
+
+- **Says why in plain words.** The person reads: "This hub asks before an agent changes anything in a connected service. An admin can let it go ahead without asking." "Always allow" isn't offered, because the policy file decides.
+- **Reaches the person on the usual routes:** the agent's chat, the boss chat for work with no chat behind it, Slack, or the web UI. An agent that acts on its own is asked too.
+- **Leaves Desk's board sync alone.** Desk's board sync, calling its board's own tools under a paired device's token, is never held by the defaults. The `caller=desk-board-sync` query mark is no credential and lifts nothing. A board linked with a pasted personal token is asked like any other client, and Desk says the change is held for the person's approval.
+
+## local-mcp Asks (off by default)
+
+`workforce-local-mcp`, the Claude Code and Codex plugin server, runs every connector call it is given, as it always has. Nothing is asked and nothing is refused until the person running it turns its asks on:
+
+```bash
+workforce-local-mcp config asks                                        # every connector
+workforce-local-mcp config asks --connector linear --connector xero    # only these
+workforce-local-mcp config asks --off                                  # stop asking
+```
+
+The setting is kept with local-mcp's credentials, in the hub's own patterns (`@connector_write`, `@connector_write:linear`). `config show` says what it is, and the server reads it when it starts. It asks only about the calls a connector's tool holds for a person, such as a Linear delete, a bulk label change or some email-manage tools, not before every write the way the hub's `@connector_write` default does.
+
+Once on, a held call is asked through MCP elicitation and runs only on a ticked yes within ten minutes. A client that can't ask is told so, with the command that turns the asks off, and the call doesn't run.
+
+## Asks From Unattended Work and Skills
+
+These hold for every ask, whether it comes from the defaults above or from any other rule, and whatever the defaults say.
+
+**Unattended work asks a person, never refuses on the spot.** On a hub without `[desk]`, a job, monitor, workflow, heartbeat or other run nobody sits in on asks durably. It asks the person it runs as, else the agent's owner, else the hub's active admins. The ask shows on the grouped approval card in their boss chat, in Slack and on Desk's floor. It is kept reminded, and waits `[sentinel] ask_ttl_minutes` (240 by default) before it is declined and the run is told so. "Don't ask again today" is offered to the one person asked, including the owner of a system job, for calls whose connector declares them undoable. A Desk hub routes unattended work as before: its own unattended Desk runs go to their person, and an agent acting on its own asks its person or owner.
+
+**WASM skills ask too.** When policy asks about a skill's call, it is asked the same way, as from "the skill “name”" when no job or monitor runs it, and the skill is told it waits. Once approved, the agent's turn resumes and runs that one call; the rest of the skill's logic does not run again. A workflow's tool step has no turn to resume, so there the call is refused in plain words and logged. The step fails with those words on the workflow's failure card, and where the hub runs Desk the person also gets a Needs you item saying what didn't run and how to let it. An admin's rule lifts it.
+
+**Runtime rules.** A rule added through `/api/policy/rules` (or an approved proposal) holds only on the default agent of the hub process that took it, and only until that process restarts; the answer says so in `reach`. Use a policy file for any rule meant to last.
 
 ### Built-in Tools
 

@@ -33,7 +33,7 @@ env:
   # re-pushed tag can't change what is tested. Docker Hub turns away
   # runners' anonymous pulls, so the job keeps the image it pulled in the
   # Actions cache under this name, and pulls it only when that has none.
-  VELLEV_IMAGE: kingsleyh/vellev:sha-530092e0f0129ffab0aca89be8f006e6d00eee3f@sha256:f9ad670f00f07e2d73497bed07af54e1c8baa49a08ade3a778368035855710bc
+  VELLEV_IMAGE: kingsleyh/vellev:sha-fbc81520f9303b70554a08fcb0bfc63619734110@sha256:0b1b176477170b52bc2c0407fe2cca62b81f8a11fd745a4d44305d5ae1564571
   # The Weaviate the `vellev-node` job runs the memory shadow's end-to-end
   # test against, as Weaviate's release archive for linux-amd64, pinned by
   # the sha256 Weaviate publishes beside it. Moving it is these two lines.

@@ -2,11 +2,12 @@ use parking_lot::RwLock;
 use std::time::Instant;
 
 use eyre::Result;
-use tracing::info;
+use tracing::{error, info};
 use workforce_core::policy::{PolicyDecision, PolicyRequest, PolicyResponse};
 
 use crate::rules::{
-    tool_matches, ConditionOperator, PolicyConfig, PolicyRule, PolicyScope, CONNECTOR_WRITE_PATTERN,
+    connector_writes, tool_matches, writes_to, ConditionOperator, PolicyConfig, PolicyRule,
+    PolicyScope,
 };
 
 /// Sort rules by priority descending, then by specificity descending.
@@ -25,21 +26,30 @@ fn sort_rules(rules: &mut [PolicyRule]) {
 ///
 /// Constitutional rules (loaded from config at startup) are immutable and always
 /// checked first. Mutable rules can be added at runtime via `add_rules()`.
-/// Defaults are the hub's fallbacks: they only tighten a catch-all `*`, for a
-/// call no rule names ([`PolicyEngine::with_defaults`]).
+/// Defaults are the hub's fallbacks, none unless an admin turns one on: they
+/// only tighten a catch-all `*`, for a call no rule names
+/// ([`PolicyEngine::with_defaults`]).
 pub struct PolicyEngine {
     /// Immutable rules loaded from config — cannot be modified by agent proposals.
     constitutional_rules: Vec<PolicyRule>,
     /// Mutable rules added at runtime (e.g., approved policy proposals).
     mutable_rules: RwLock<Vec<PolicyRule>>,
     defaults: Vec<PolicyRule>,
+    /// Why each rule its config gave that it can't hold was left out.
+    refused: Vec<String>,
 }
 
 impl PolicyEngine {
     /// Create a new policy engine from a configuration.
     ///
-    /// All rules from config are marked constitutional (immutable).
+    /// All rules from config are marked constitutional (immutable); its
+    /// defaults are the engine's ([`Self::with_defaults`]). A rule it can't
+    /// hold is left out and said ([`Self::refused`]), and the rest hold.
     pub fn new(config: PolicyConfig) -> Self {
+        let (config, refused) = config.sifted();
+        refused
+            .iter()
+            .for_each(|why| error!(target: "sentinel.audit", "{why}"));
         let mut rules = config.rules;
         for r in &mut rules {
             r.constitutional = true;
@@ -48,13 +58,14 @@ impl PolicyEngine {
         Self {
             constitutional_rules: rules,
             mutable_rules: RwLock::new(vec![]),
-            defaults: Vec::new(),
+            defaults: config.defaults,
+            refused,
         }
     }
 
     /// Create an empty policy engine (denies everything by default).
     pub fn empty() -> Self {
-        Self::new(PolicyConfig { rules: Vec::new() })
+        Self::new(PolicyConfig::default())
     }
 
     /// Load rules from a YAML string.
@@ -92,7 +103,7 @@ impl PolicyEngine {
         self
     }
 
-    /// Set the hub's defaults: where the first rule a call matches is the
+    /// Add to the hub's defaults: where the first rule a call matches is the
     /// catch-all `*` and no rule names the call, the most restrictive of
     /// that rule and every matching default decides. A call that already
     /// carries a person's say
@@ -102,8 +113,18 @@ impl PolicyEngine {
     /// overrides it. An ask from a default reads [`DEFAULT_ASK`] and offers
     /// no "always".
     pub fn with_defaults(mut self, rules: Vec<PolicyRule>) -> Self {
-        self.defaults = rules;
+        self.defaults.extend(rules);
         self
+    }
+
+    /// The hub's defaults ([`Self::with_defaults`]).
+    pub fn defaults(&self) -> &[PolicyRule] {
+        &self.defaults
+    }
+
+    /// Why each rule of the config this engine was made from was left out.
+    pub fn refused(&self) -> &[String] {
+        &self.refused
     }
 
     /// Evaluate a policy request and return a decision.
@@ -258,13 +279,13 @@ impl PolicyEngine {
 pub const DEFAULT_ASK: &str = "This hub asks before an agent changes anything in a connected \
      service. An admin can let it go ahead without asking.";
 
-/// Whether `rule` applies to `request`: its tool pattern, with
-/// [`CONNECTOR_WRITE_PATTERN`] read per call, and its scope.
+/// Whether `rule` applies to `request`: its tool pattern, with a
+/// connector-write pattern read per call, and its scope.
 fn matches(rule: &PolicyRule, request: &PolicyRequest) -> bool {
     let tool = request.tool_name.as_str();
-    let tool_matched = match rule.tool.as_str() {
-        CONNECTOR_WRITE_PATTERN => workforce_core::connector::writes(tool, request.context.writes),
-        pattern => tool_matches(pattern, tool),
+    let tool_matched = match connector_writes(&rule.tool) {
+        Some(connector) => writes_to(connector, tool, request.context.writes),
+        None => tool_matches(&rule.tool, tool),
     };
     tool_matched
         && match &rule.scope {
@@ -866,6 +887,60 @@ rules:
     }
 
     #[test]
+    fn an_engine_has_no_defaults_unless_its_file_turns_one_on() {
+        let off = PolicyEngine::from_yaml(ALLOW_ALL).unwrap();
+        assert!(off.defaults().is_empty());
+        assert!(off
+            .evaluate(&make_request("dev", "linear.issue_create"))
+            .decision
+            .is_allowed());
+        let on = PolicyEngine::from_yaml(&format!(
+            "{ALLOW_ALL}defaults:\n  - {{ name: books, scope: {{ agent: bookkeeper }}, tool: \"@connector_write:freeagent\", action: ask }}\n"
+        ))
+        .unwrap();
+        assert!(asks_by_default(&on.evaluate(&make_request(
+            "bookkeeper",
+            "freeagent.invoice_create"
+        ))));
+        for (agent, tool) in [
+            ("bookkeeper", "linear.issue_create"),
+            ("bookkeeper", "freeagent.invoice_list"),
+            ("dev", "freeagent.invoice_create"),
+        ] {
+            assert!(
+                on.evaluate(&make_request(agent, tool))
+                    .decision
+                    .is_allowed(),
+                "{agent} {tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rule_naming_an_unknown_connector_is_left_out_and_the_rest_hold() {
+        let engine = PolicyEngine::from_yaml(&format!(
+            "{ALLOW_ALL}defaults:\n  - {{ name: books, scope: global, tool: \"@connector_write:freeagent\", action: ask }}\n  - {{ name: typo, scope: global, tool: \"@connector_write:linaer\", action: ask }}\n"
+        ))
+        .unwrap();
+        let [why] = engine.refused() else {
+            panic!("the typo alone is refused: {:?}", engine.refused());
+        };
+        assert!(why.contains("“typo”") && why.contains("linaer"), "{why}");
+        assert_eq!(engine.defaults().len(), 1);
+        assert!(asks_by_default(
+            &engine.evaluate(&make_request("dev", "freeagent.invoice_create"))
+        ));
+        assert!(engine
+            .evaluate(&make_request("dev", "linear.issue_create"))
+            .decision
+            .is_allowed());
+        assert!(PolicyEngine::from_yaml(ALLOW_ALL)
+            .unwrap()
+            .refused()
+            .is_empty());
+    }
+
+    #[test]
     fn a_default_tightens_the_catch_all_for_a_call_no_rule_names() {
         let engine = PolicyEngine::from_yaml(ALLOW_ALL)
             .unwrap()
@@ -1023,7 +1098,7 @@ rules:
     }
 
     #[test]
-    fn a_call_carrying_a_persons_say_is_never_held_by_the_defaults_and_still_by_a_rule() {
+    fn a_board_sync_is_never_held_by_the_defaults_and_still_by_a_rule() {
         use workforce_core::policy::DefaultsLifted;
         let carrying = |lifted: DefaultsLifted, tool: &str| PolicyRequest {
             context: PolicyContext {
@@ -1036,14 +1111,9 @@ rules:
         let defaults = PolicyEngine::from_yaml(ALLOW_ALL)
             .unwrap()
             .with_defaults(connector_writes_ask());
-        for lifted in [
-            DefaultsLifted::BoardSync,
-            DefaultsLifted::ApprovedBy("scheduler".into()),
-        ] {
-            let response = defaults.evaluate(&carrying(lifted, "linear.issue_create"));
-            assert!(response.decision.is_allowed(), "{response:?}");
-            assert_eq!(response.matched_rule.as_deref(), Some("allow-all"));
-        }
+        let response = defaults.evaluate(&syncing("linear.issue_create"));
+        assert!(response.decision.is_allowed(), "{response:?}");
+        assert_eq!(response.matched_rule.as_deref(), Some("allow-all"));
         let ruled = PolicyEngine::from_yaml(
             "rules:\n  - name: jira-asks\n    scope: global\n    tool: \"jira.*\"\n    action: ask\n  - name: allow-all\n    scope: global\n    tool: \"*\"\n    action: allow\n",
         )

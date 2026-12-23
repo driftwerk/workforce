@@ -1,6 +1,8 @@
 //! What agents' tools and Desk's routes both do with the Library, each in
 //! one place, said in plain words.
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -44,7 +46,7 @@ impl From<Refusal> for String {
     }
 }
 
-fn unreadable(e: &eyre::Report) -> Refusal {
+pub(super) fn unreadable(e: &eyre::Report) -> Refusal {
     Refusal::Broken(feed::library_unread(e))
 }
 
@@ -124,12 +126,18 @@ fn feed_wire(id: Uuid, feeds: &[(Entry, Value)]) -> Value {
     if let Some(stream) = Stream::of(id) {
         wire["stream"] = json!(stream.key());
     }
+    if let Some(link) = found.and_then(|(_, spec)| feed::linked(spec)) {
+        wire["linked"] = json!(link);
+    }
     wire
 }
 
-/// What `entry` reads with: a feed's tool and its inputs, or the hub's own
-/// stream; a widget's feeds.
+/// What `entry` reads with: a feed's tool and its inputs, the hub's own
+/// stream, or the feed of another hub's it's linked to; a widget's feeds.
 fn wired(entry: &Entry, spec: &Value, feeds: &[(Entry, Value)]) -> Vec<Value> {
+    if let (Kind::Feed, Some(link)) = (entry.kind, feed::linked(spec)) {
+        return vec![json!({ "kind": "linked", "hub": link.hub, "feed": link.feed })];
+    }
     match (entry.kind, Stream::of(entry.id)) {
         (Kind::Feed, Some(stream)) => vec![json!({ "kind": "stream", "stream": stream.key() })],
         (Kind::Feed, None) => feed::parse(spec)
@@ -258,13 +266,15 @@ pub async fn list(
 }
 
 /// `reader`'s view of entry `id`: what it is, what it's wired to and what
-/// uses it, its live spec, its latest draft when that is newer, and a
-/// feed's data as it is kept now, or as `streams` reads a built-in one.
+/// uses it, its live spec, its latest draft when that is newer, a feed's
+/// data as it is kept now or as `streams` reads a built-in one, and when
+/// `asked` names a version, the one of it they're shown.
 pub async fn view(
     store: &dyn LibraryStore,
     streams: &dyn Streams,
     reader: &str,
     id: Uuid,
+    asked: Option<i32>,
 ) -> Result<Value, Refusal> {
     let entry = readable(store, reader, id).await?;
     let spec = |version| async move {
@@ -278,6 +288,12 @@ pub async fn view(
     let draft = match entry.head != entry.live() && entry.owner == reader {
         true => spec(entry.head).await?,
         false => None,
+    };
+    let shown = match asked.map(|v| entry.shown_version(reader, v)) {
+        Some(version) => spec(version)
+            .await?
+            .map(|spec| json!({ "version": version, "spec": spec })),
+        None => None,
     };
     let at = Utc::now();
     let data = match (entry.kind, Stream::of(id)) {
@@ -312,11 +328,16 @@ pub async fn view(
         "entry": listed.json(false),
         "spec": live,
         "draft": draft,
+        "shown": shown,
         "data": data,
     }))
 }
 
-async fn readable(store: &dyn LibraryStore, reader: &str, id: Uuid) -> Result<Entry, Refusal> {
+pub(super) async fn readable(
+    store: &dyn LibraryStore,
+    reader: &str,
+    id: Uuid,
+) -> Result<Entry, Refusal> {
     store
         .entry(id)
         .await
@@ -496,10 +517,12 @@ pub async fn publish(
             .map_err(|e| unreadable(&e))?
             .ok_or_else(|| Refusal::Missing(NOT_YOURS.into()))?
             .spec;
-        let spec = feed::parse(&spec).map_err(Refusal::Invalid)?;
-        feed::inputs_ok(store, owner, Some(id), &spec.source.inputs)
-            .await
-            .map_err(Refusal::Invalid)?;
+        if feed::linked(&spec).is_none() {
+            let spec = feed::parse(&spec).map_err(Refusal::Invalid)?;
+            feed::inputs_ok(store, owner, Some(id), &spec.source.inputs)
+                .await
+                .map_err(Refusal::Invalid)?;
+        }
     }
     let entry = store
         .publish(owner, id, version, Utc::now())
@@ -535,6 +558,10 @@ pub async fn delete(
     if let Some(said) = builtin::fixed(id) {
         return Err(Refusal::Invalid(said));
     }
+    let entry = store.entry(id).await.map_err(|e| unreadable(&e))?;
+    if entry.is_none_or(|e| e.owner != owner) {
+        return Err(Refusal::Missing(NOT_YOURS.into()));
+    }
     let placed = match force {
         true => Vec::new(),
         false => store.placing(&[id]).await.map_err(|e| unreadable(&e))?,
@@ -558,8 +585,14 @@ pub async fn delete(
 fn on_dashboards(owner: &str, placed: &[Placed]) -> String {
     let (theirs, others): (Vec<&Placed>, Vec<&Placed>) =
         placed.iter().partition(|p| p.owner == owner);
-    let mut named: Vec<String> = theirs.iter().map(|p| format!("\"{}\"", p.name)).collect();
-    named.dedup();
+    let named: Vec<String> = theirs
+        .iter()
+        .map(|p| (&p.name, p.dashboard))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|(name, _)| format!("\"{name}\""))
+        .collect();
+    let others = others.iter().map(|p| p.dashboard).collect::<BTreeSet<_>>();
     let whose = match (named.is_empty(), others.len()) {
         (false, 0) => format!("your dashboards {}", named.join(", ")),
         (true, n) => format!("{n} of other people's dashboards"),
@@ -645,27 +678,28 @@ pub async fn placeable(
     owner: &str,
     p: &Placement,
 ) -> Result<(), Refusal> {
-    let entry = store
-        .entry(p.item)
-        .await
-        .map_err(|e| unreadable(&e))?
-        .filter(|e| e.readable_by(owner))
-        .ok_or_else(|| Refusal::Missing(MISSING.into()))?;
+    let entry = readable(store, owner, p.item).await?;
     if entry.kind == Kind::Feed {
         return Err(Refusal::Invalid(format!(
             "\"{}\" is a feed; a dashboard shows widgets and apps. Make a widget that shows it.",
             entry.name
         )));
     }
-    let newest = match entry.owner == owner {
-        true => entry.head,
-        false => entry.live(),
-    };
     match p.follow {
-        Follow::Version(v) if v > newest => Err(Refusal::Invalid(format!(
-            "\"{}\" has versions 1 to {newest} you can show; there's no version {v}.",
-            entry.name
-        ))),
+        Follow::Version(v) if entry.shown_version(owner, v) != v => {
+            Err(Refusal::Invalid(match entry.owner == owner {
+                true => format!(
+                    "\"{}\" has versions 1 to {}; there's no version {v}.",
+                    entry.name, entry.head
+                ),
+                false => format!(
+                    "\"{}\" is someone else's: you can show its published version, {}, not \
+                     version {v}.",
+                    entry.name,
+                    entry.live()
+                ),
+            }))
+        }
         _ => Ok(()),
     }
 }
@@ -725,6 +759,17 @@ where
 
 const CHANGE_TRIES: usize = 3;
 
+/// `plan` kept as a new dashboard of the owner's.
+pub async fn create_dashboard(
+    store: &dyn LibraryStore,
+    owner: &str,
+    plan: Plan,
+) -> Result<Dashboard, Refusal> {
+    match save_dashboard(store, owner, None, plan).await? {
+        Kept::Saved(saved) | Kept::Stale(saved) => Ok(saved),
+    }
+}
+
 /// A new dashboard of the owner's called `name`, laid out as `preset`.
 pub async fn new_dashboard(
     store: &dyn LibraryStore,
@@ -732,9 +777,7 @@ pub async fn new_dashboard(
     name: &str,
     preset: &Preset,
 ) -> Result<Dashboard, Refusal> {
-    match save_dashboard(store, owner, None, super::dashboard::blank(name, preset)).await? {
-        Kept::Saved(saved) | Kept::Stale(saved) => Ok(saved),
-    }
+    create_dashboard(store, owner, super::dashboard::blank(name, preset)).await
 }
 
 pub async fn delete_dashboard(
@@ -753,31 +796,4 @@ pub async fn delete_dashboard(
         }
         false => Err(Refusal::Missing(super::dashboard::MISSING.into())),
     }
-}
-
-/// Version `version` of entry `id`'s spec, when `reader` may see it: its
-/// owner any, others the published one and those before it.
-pub async fn version_spec(
-    store: &dyn LibraryStore,
-    reader: &str,
-    id: Uuid,
-    version: i32,
-) -> Result<Value, Refusal> {
-    let entry = readable(store, reader, id).await?;
-    let newest = match entry.owner == reader {
-        true => entry.head,
-        false => entry.published.unwrap_or(0),
-    };
-    if version < 1 || version > newest {
-        return Err(Refusal::Missing(format!(
-            "There's no version {version} of \"{}\" that you can see.",
-            entry.name
-        )));
-    }
-    let kept = store
-        .version(id, version)
-        .await
-        .map_err(|e| unreadable(&e))?
-        .ok_or_else(|| Refusal::Missing(MISSING.into()))?;
-    Ok(json!({ "id": id, "version": version, "spec": kept.spec }))
 }

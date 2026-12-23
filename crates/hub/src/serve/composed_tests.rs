@@ -5908,20 +5908,76 @@ fn held_by_their_skills() -> Vec<String> {
         .collect()
 }
 
+/// The engine `load_policy` builds from a policy file of `yaml`.
+fn engine_of(yaml: &str) -> workforce_policy::engine::PolicyEngine {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("policy.yaml");
+    std::fs::write(&path, yaml).unwrap();
+    let mut config = WorkforceConfig::default();
+    config.hub.policy_path = Some(path.to_string_lossy().into_owned());
+    load_policy(&config).expect("load_policy")
+}
+
+const ALLOW_ALL_RULES: &str =
+    "rules:\n  - { name: allow-all, scope: global, tool: \"*\", action: allow }\n";
+
+const WRITES: [&str; 9] = [
+    "linear.issue_create",
+    "freeagent.invoice_create",
+    "freeagent.api",
+    "slack.post_message",
+    "jira.add_comment",
+    "hubspot.contact_update",
+    "email.send",
+    "google.gmail.send",
+    "github.pr_merge",
+];
+
+const NEVER_ASKED: [&str; 13] = [
+    "linear.issue_get",
+    "jira.search",
+    "slack.history",
+    "freeagent.invoice_list",
+    "browser.click",
+    "connections.connect",
+    "slack.connect",
+    "google.setup",
+    "vault.set",
+    "mcp.install",
+    "memory.recall",
+    "messaging.send",
+    "projects.list",
+];
+
 #[test]
-fn a_hub_without_desk_asks_before_every_connector_write_and_never_before_a_read() {
-    let engine = load_policy(&WorkforceConfig::default()).expect("load_policy");
-    for tool in [
-        "linear.issue_create",
-        "freeagent.invoice_create",
-        "freeagent.api",
-        "slack.post_message",
-        "jira.add_comment",
-        "hubspot.contact_update",
-        "email.send",
-        "google.gmail.send",
-        "github.pr_merge",
-    ] {
+fn a_hub_runs_connector_writes_without_asking_unless_an_admin_turns_the_ask_on() {
+    for desk in [false, true] {
+        let mut config = WorkforceConfig::default();
+        config.hub.policy_path = None;
+        config.desk.enabled = desk;
+        let engine = load_policy(&config).expect("load_policy");
+        assert!(engine.defaults().is_empty(), "desk {desk}");
+        for tool in held_by_their_skills()
+            .iter()
+            .map(String::as_str)
+            .chain(WRITES)
+            .chain(NEVER_ASKED)
+        {
+            let decision = policy_decision(&engine, "dev", tool);
+            assert!(decision.is_allowed(), "desk {desk} {tool}: {decision:?}");
+        }
+    }
+    let file = engine_of(ALLOW_ALL_RULES);
+    assert!(file.defaults().is_empty());
+    assert!(policy_decision(&file, "dev", "linear.issue_create").is_allowed());
+}
+
+#[test]
+fn a_hub_turned_on_asks_before_every_connector_write_and_never_before_a_read() {
+    let engine = engine_of(&format!(
+        "{ALLOW_ALL_RULES}defaults:\n  - {{ name: ask-writes, scope: global, tool: \"@connector_write\", action: ask }}\n"
+    ));
+    for tool in WRITES {
         let decision = policy_decision(&engine, "dev", tool);
         assert!(asks_by_default(&decision), "{tool}: {decision:?}");
     }
@@ -5931,69 +5987,76 @@ fn a_hub_without_desk_asks_before_every_connector_write_and_never_before_a_read(
         let decision = policy_decision(&engine, "dev", tool);
         assert!(decision.requires_approval(), "{tool}: {decision:?}");
     }
-    for tool in [
-        "linear.issue_get",
-        "jira.search",
-        "slack.history",
-        "freeagent.invoice_list",
-        "browser.click",
-        "connections.connect",
-        "slack.connect",
-        "google.setup",
-        "vault.set",
-        "mcp.install",
-        "memory.recall",
-        "messaging.send",
-        "projects.list",
-    ] {
+    for tool in NEVER_ASKED {
         let decision = policy_decision(&engine, "dev", tool);
         assert!(decision.is_allowed(), "{tool}: {decision:?}");
     }
 }
 
 #[test]
-fn a_desk_hub_decides_connector_calls_as_it_did_before_the_defaults() {
-    let mut config = WorkforceConfig::default();
-    config.desk.enabled = true;
-    let engine = load_policy(&config).expect("load_policy");
-    let before = workforce_policy::engine::PolicyEngine::from_yaml(BUILTIN_ALLOW_ALL)
-        .unwrap()
-        .with_constitutional_rules(super::compose::builtin_constitutional_rules(&config));
-    let sample = [
+fn an_ask_turned_on_for_an_agent_asks_that_agent_alone() {
+    let engine = engine_of(&format!(
+        "{ALLOW_ALL_RULES}defaults:\n  - {{ name: books-asks, scope: {{ agent: bookkeeper }}, tool: \"@connector_write\", action: ask }}\n"
+    ));
+    for tool in WRITES {
+        assert!(
+            asks_by_default(&policy_decision(&engine, "bookkeeper", tool)),
+            "{tool}"
+        );
+        assert!(policy_decision(&engine, "dev", tool).is_allowed(), "{tool}");
+    }
+    for tool in &held_by_their_skills() {
+        assert!(
+            policy_decision(&engine, "bookkeeper", tool).requires_approval(),
+            "{tool}"
+        );
+        assert!(policy_decision(&engine, "dev", tool).is_allowed(), "{tool}");
+    }
+}
+
+#[test]
+fn an_ask_turned_on_for_connectors_asks_before_their_writes_alone() {
+    let engine = engine_of(&format!(
+        "{ALLOW_ALL_RULES}defaults:\n  - {{ name: books, scope: global, tool: \"@connector_write:freeagent\", action: ask }}\n  - {{ name: mail, scope: global, tool: \"@connector_write:email\", action: ask }}\n"
+    ));
+    for tool in ["freeagent.invoice_create", "freeagent.api", "email.send"] {
+        assert!(
+            asks_by_default(&policy_decision(&engine, "dev", tool)),
+            "{tool}"
+        );
+    }
+    for tool in [
         "linear.issue_create",
-        "linear.issue_delete",
-        "freeagent.invoice_create",
         "slack.post_message",
-        "email.send",
-    ];
+        "freeagent.invoice_list",
+    ] {
+        assert!(policy_decision(&engine, "dev", tool).is_allowed(), "{tool}");
+    }
     for tool in held_by_their_skills()
         .iter()
-        .map(String::as_str)
-        .chain(sample)
+        .filter(|tool| !tool.starts_with("freeagent.") && !tool.starts_with("email."))
     {
-        let decision = policy_decision(&engine, "dev", tool);
-        assert_eq!(decision, policy_decision(&before, "dev", tool), "{tool}");
-        assert!(decision.is_allowed(), "{tool}: {decision:?}");
+        assert!(policy_decision(&engine, "dev", tool).is_allowed(), "{tool}");
     }
+    assert!(engine
+        .defaults()
+        .iter()
+        .filter(|rule| rule.name.starts_with("skill:"))
+        .all(|rule| rule.tool.starts_with("freeagent.") || rule.tool.starts_with("email.")));
 }
 
 #[test]
 fn an_admins_rule_naming_a_connector_a_tool_or_an_agent_lifts_the_ask() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("policy.yaml");
-    std::fs::write(
-        &path,
+    let engine = engine_of(
         r#"rules:
   - { name: allow-all, scope: global, tool: "*", action: allow }
   - { name: linear-free, scope: global, tool: "linear.*", action: allow }
   - { name: comments-free, scope: global, tool: "jira.add_comment", action: allow }
   - { name: bot-free, scope: { agent: "bot" }, tool: "@connector_write", action: allow }
+defaults:
+  - { name: ask-writes, scope: global, tool: "@connector_write", action: ask }
 "#,
-    )
-    .unwrap();
-    let mut config = WorkforceConfig::default();
-    config.hub.policy_path = Some(path.to_string_lossy().into_owned());
-    let engine = load_policy(&config).expect("load_policy");
+    );
     for (agent, tool) in [
         ("dev", "linear.issue_create"),
         ("dev", "jira.add_comment"),
@@ -6024,9 +6087,71 @@ fn every_adapters_default_policy_names_an_action_the_policy_engine_knows() {
             );
         }
     }
-    assert!(super::compose::hub_defaults(&WorkforceConfig::default())
-        .iter()
-        .any(|rule| rule.tool == workforce_policy::rules::CONNECTOR_WRITE_PATTERN));
+}
+
+struct InvoiceCreate;
+
+#[async_trait::async_trait]
+impl workforce_agent::tools::Tool for InvoiceCreate {
+    fn name(&self) -> &str {
+        "freeagent.invoice_create"
+    }
+    fn description(&self) -> &str {
+        "Create an invoice"
+    }
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+    fn effect(&self, _input: &serde_json::Value) -> workforce_agent::tools::CallEffect {
+        workforce_agent::tools::CallEffect::Connector {
+            connector: "freeagent".into(),
+            write: true,
+        }
+    }
+    async fn execute(
+        &self,
+        input: serde_json::Value,
+    ) -> Result<workforce_agent::tools::ToolResult> {
+        Ok(workforce_agent::tools::ToolResult::success(input, 1))
+    }
+}
+
+/// Through the dispatch gate an agent's own call faces, a hub on its
+/// default config runs a connector write whether a person sits in on the
+/// turn or not; the same hub with the ask turned on asks.
+#[tokio::test]
+async fn a_default_hubs_gate_runs_a_connector_write_whoever_is_in_the_turn() {
+    use workforce_agent::tools::dispatch::{gate_tool_call, GateOutcome, ToolGates};
+    let gated = |service: &Arc<AgentService>, on_its_own: bool| {
+        service.tools.register(Arc::new(InvoiceCreate));
+        let gates = ToolGates {
+            on_its_own,
+            ..service.tool_gates(None)
+        };
+        gate_tool_call(
+            &gates,
+            &service.policy,
+            &service.tools,
+            "freeagent.invoice_create",
+            &serde_json::json!({}),
+        )
+    };
+    let off = tempfile::tempdir().unwrap();
+    let default = plain_service(off.path()).await;
+    let on = tempfile::tempdir().unwrap();
+    let asking = service_asking_before_writes(on.path()).await;
+    for on_its_own in [false, true] {
+        let outcome = gated(&default, on_its_own);
+        assert!(
+            matches!(outcome, GateOutcome::Execute { .. }),
+            "on its own {on_its_own}: {outcome:?}"
+        );
+        let outcome = gated(&asking, on_its_own);
+        assert!(
+            matches!(outcome, GateOutcome::RequireApproval { .. }),
+            "on its own {on_its_own}: {outcome:?}"
+        );
+    }
 }
 
 /// A message starting the thread on itself: kept in the DM under its own id

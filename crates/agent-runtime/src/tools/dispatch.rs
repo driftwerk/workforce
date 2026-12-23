@@ -220,8 +220,7 @@ fn gate_with(
     let request = PolicyRequest {
         context: PolicyContext {
             defaults_lifted: (gates.board_sync && workforce_core::desk::syncs_a_board(tool_name))
-                .then_some(workforce_core::policy::DefaultsLifted::BoardSync)
-                .or(request.context.defaults_lifted),
+                .then_some(workforce_core::policy::DefaultsLifted::BoardSync),
             ..request.context
         },
         ..request
@@ -364,8 +363,7 @@ fn gate_with(
 }
 
 /// The policy request for `agent_id`'s call of `tool_name` with `input`,
-/// saying whether the call writes as its live tool says of it, and who
-/// approved its writes when the run it is part of was set up.
+/// saying whether the call writes as its live tool says of it.
 pub fn policy_request(
     agent_id: AgentId,
     team_id: Option<String>,
@@ -382,9 +380,6 @@ pub fn policy_request(
             team_id,
             role,
             writes: said_writes(tools, tool_name, input),
-            defaults_lifted: crate::runner::current_run_source()
-                .and_then(|source| source.writes_approved_by)
-                .map(workforce_core::policy::DefaultsLifted::ApprovedBy),
             ..PolicyContext::empty()
         },
     }
@@ -967,6 +962,15 @@ pub fn guard_hold(
         gates, tools, tool_name, input, &effect, &here,
     ))?;
     Some((Arc::clone(guard), held))
+}
+
+/// A call the content guard held was refused where nobody could be asked:
+/// the guard keeps it ([`ContentGuard::refused`]), as a refusing scope does,
+/// for the turn's owner to be told and a workflow's step to fail on.
+pub fn tell_guard_refused(gates: &ToolGates, tools: &ToolRegistry, tool_name: &str, input: &Value) {
+    if let Some((guard, held)) = guard_hold(gates, tools, tool_name, input) {
+        guard.refused(&held.signal);
+    }
 }
 
 /// The longest stretch of what a held write would say that its prompt shows.
@@ -3119,14 +3123,12 @@ mod tests {
             }
         }
 
-        /// On a hub without Desk, the hub's default asks an agent that acts
-        /// on its own before a connector write, and a call its tool says
-        /// only reads runs. Desk's board sync is never asked about its
-        /// board's calls, and is about any other; a job set up before the
-        /// hub asked first runs on its creator's say, and one set up since
-        /// asks.
+        /// Where an admin turns the ask on, it asks an agent that acts on
+        /// its own before a connector write, and a call its tool says only
+        /// reads runs. Desk's board sync is never asked about its board's
+        /// calls, and is about any other; without the ask, a write runs.
         #[test]
-        fn a_team_hubs_default_asks_an_agent_on_its_own_before_a_connector_write() {
+        fn a_hubs_ask_before_writes_asks_an_agent_on_its_own_before_a_connector_write() {
             let tools = registry();
             tools.register(Arc::new(ByMethod));
             let policy =
@@ -3177,25 +3179,17 @@ mod tests {
                 synced("freeagent.api", serde_json::json!({"method": "POST"})),
                 GateOutcome::RequireApproval { .. }
             ));
-            let in_a_job = |approved_by: Option<&str>| {
-                let source = crate::runner::RunSource::new(
-                    crate::runner::RunKind::Job,
-                    "nightly",
-                    "Nightly triage",
-                )
-                .writes_approved_by(approved_by.map(str::to_string));
-                crate::runner::CURRENT_RUN_SOURCE.sync_scope(Some(source), || {
-                    outcome("linear.issue_create", serde_json::json!({}))
-                })
-            };
-            assert!(
-                matches!(in_a_job(Some("scheduler")), GateOutcome::Execute { .. }),
-                "a job set up before the hub asked runs on its creator's say"
-            );
-            assert!(
-                matches!(in_a_job(None), GateOutcome::RequireApproval { .. }),
-                "a job set up since asks"
-            );
+            let off = permissive_policy();
+            assert!(matches!(
+                as_user(|| gate_tool_call(
+                    &acting(true),
+                    &off,
+                    &tools,
+                    "linear.issue_create",
+                    &serde_json::json!({})
+                )),
+                GateOutcome::Execute { .. }
+            ));
         }
 
         struct Kinded(&'static str, Requirement);

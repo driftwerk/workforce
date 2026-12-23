@@ -18,6 +18,7 @@ pub mod manager;
 pub mod manager_tools;
 pub mod oauth_bridge;
 pub mod presets;
+mod private_hosts;
 mod refresh;
 mod registry;
 mod server;
@@ -33,6 +34,7 @@ pub use manager::{
 };
 pub use manager_tools::register_manager_tools;
 pub use presets::SetupStep;
+pub use private_hosts::Installer;
 pub use registry::{McpServerRegistry, ServerSummary};
 pub use server::{spawn_all, McpServer, ShadowPlan, TokenProbe};
 pub use tool::McpTool;

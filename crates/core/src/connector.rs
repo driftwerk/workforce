@@ -46,11 +46,28 @@ const OWN: &[&str] = &[
     "spotify.setup",
 ];
 
+/// Whether `name` is a connected service's adapter: one that doesn't
+/// browse.
+pub fn is_connector(name: &str) -> bool {
+    ADAPTERS.contains(&name) && !BROWSING.contains(&name)
+}
+
+/// Every connected service's adapter ([`is_connector`]).
+pub fn connectors() -> impl Iterator<Item = &'static str> {
+    ADAPTERS.iter().copied().filter(|name| is_connector(name))
+}
+
+/// The namespace `tool` (`linear.issue_create`) is in: the part before its
+/// first dot, or the whole name when it has none.
+pub fn prefix(tool: &str) -> &str {
+    tool.split_once('.').map_or(tool, |(prefix, _)| prefix)
+}
+
 /// Whether `tool` acts on a connected service: an adapter's tool other
 /// than a browser's or one that sets the agent up ([`OWN`]).
 pub fn reaches_a_service(tool: &str) -> bool {
     tool.split_once('.')
-        .is_some_and(|(prefix, _)| ADAPTERS.contains(&prefix) && !BROWSING.contains(&prefix))
+        .is_some_and(|(prefix, _)| is_connector(prefix))
         && !OWN.contains(&tool)
 }
 
@@ -258,6 +275,13 @@ mod tests {
         ] {
             assert!(!writes(tool, None), "{tool}");
         }
+    }
+
+    #[test]
+    fn a_connector_is_an_adapter_that_does_not_browse() {
+        assert!(is_connector("freeagent") && is_connector("email"));
+        assert!(!is_connector("browser") && !is_connector("obscura") && !is_connector("vault"));
+        assert_eq!(connectors().count(), ADAPTERS.len() - BROWSING.len());
     }
 
     #[test]

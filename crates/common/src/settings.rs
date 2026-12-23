@@ -10117,6 +10117,13 @@ pub struct McpServerConfig {
     /// reads it is guarded as one that read mail is. Default `false`.
     #[serde(default)]
     pub external: bool,
+    /// The private hosts this server's requests may reach, sign-in and
+    /// redirects included, besides any public address. Settled when the
+    /// server is installed, from the addresses it was given and any listed
+    /// here in `workforce.toml`. `None` for one installed before they were
+    /// recorded, until a start can settle it.
+    #[serde(default)]
+    pub private_hosts: Option<Vec<String>>,
 }
 
 fn default_mcp_server_transport() -> String {

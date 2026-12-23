@@ -18,11 +18,6 @@ pub struct RunSource {
     pub kind: RunKind,
     pub id: String,
     pub name: String,
-    /// Who approved what the run writes to a connected service when they
-    /// set it up: a scheduled job's, set up before the hub asked first, so
-    /// the hub's defaults don't ask again (`DefaultsLifted::ApprovedBy`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub writes_approved_by: Option<String>,
 }
 
 /// The kind of work that starts an unattended run.
@@ -48,15 +43,6 @@ impl RunSource {
             kind,
             id: id.into(),
             name: name.into(),
-            writes_approved_by: None,
-        }
-    }
-
-    /// This source, its writes approved by `who` when they set it up.
-    pub fn writes_approved_by(self, who: Option<String>) -> Self {
-        Self {
-            writes_approved_by: who,
-            ..self
         }
     }
 

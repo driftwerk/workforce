@@ -1,7 +1,8 @@
 //! Desk's routes for the person's Library on this hub: what it holds, one
-//! item and its versions, the data of the feeds on their screen (which they
-//! so watch), publishing or removing their own items, and their dashboards,
-//! each saved only over the revision it was read at.
+//! item, the data of the feeds on their screen (which they so watch),
+//! publishing or removing their own items, copying an item Desk was shown on
+//! another hub into it, and their dashboards, each saved only over the
+//! revision it was read at.
 
 use std::sync::Arc;
 
@@ -17,6 +18,7 @@ use uuid::Uuid;
 use workforce_desk::conversations::ConversationError;
 
 use super::dashboard::{self, Plan};
+use super::inline::{self, CopyAsk};
 use super::ops::{self, Ask, Refusal};
 use super::streams::HubStreams;
 use super::{Filter, Kind, LibraryStore, Status};
@@ -27,9 +29,9 @@ pub fn router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .route("/api/desk/library", get(list))
         .route("/api/desk/library/feeds/read", post(read))
+        .route("/api/desk/library/copy", post(copy))
         .route("/api/desk/library/{id}", get(one).delete(remove))
         .route("/api/desk/library/{id}/publish", post(publish))
-        .route("/api/desk/library/{id}/versions/{version}", get(version))
         .route("/api/desk/dashboards", get(dashboards).post(new_dashboard))
         .route(
             "/api/desk/dashboards/{id}",
@@ -43,6 +45,12 @@ pub fn router(state: Arc<GatewayState>) -> Router {
 #[derive(Debug, Default, Deserialize)]
 struct TokenQuery {
     token: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OneQuery {
+    token: Option<String>,
+    v: Option<i32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -142,7 +150,7 @@ async fn one(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<OneQuery>,
 ) -> Response {
     async {
         let Caller {
@@ -150,7 +158,7 @@ async fn one(
             store,
             streams,
         } = caller(&state, &headers, q.token.as_deref()).await?;
-        let view = ops::view(store.as_ref(), &streams, &person, id)
+        let view = ops::view(store.as_ref(), &streams, &person, id, q.v)
             .await
             .map_err(refused)?;
         Ok::<_, ConversationError>(Json(view))
@@ -175,6 +183,26 @@ async fn read(
             .await
             .map_err(refused)?;
         Ok::<_, ConversationError>(Json(read))
+    }
+    .await
+    .into_response()
+}
+
+async fn copy(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<CopyAsk>,
+) -> Response {
+    async {
+        let Caller { person, store, .. } = caller(&state, &headers, q.token.as_deref()).await?;
+        let hub = body.hub.clone();
+        let entry = inline::copy(store.as_ref(), &person, body)
+            .await
+            .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(
+            json!({ "item": ops::summary(&entry), "said": inline::copied_said(&entry, &hub) }),
+        ))
     }
     .await
     .into_response()
@@ -212,23 +240,6 @@ async fn remove(
             .await
             .map_err(refused)?;
         Ok::<_, ConversationError>(Json(json!({ "removed": true })))
-    }
-    .await
-    .into_response()
-}
-
-async fn version(
-    State(state): State<Arc<GatewayState>>,
-    headers: HeaderMap,
-    Path((id, version)): Path<(Uuid, i32)>,
-    Query(q): Query<TokenQuery>,
-) -> Response {
-    async {
-        let Caller { person, store, .. } = caller(&state, &headers, q.token.as_deref()).await?;
-        let spec = ops::version_spec(store.as_ref(), &person, id, version)
-            .await
-            .map_err(refused)?;
-        Ok::<_, ConversationError>(Json(spec))
     }
     .await
     .into_response()

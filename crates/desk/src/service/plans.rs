@@ -21,6 +21,7 @@ use uuid::Uuid;
 use super::{Desk, DeskError};
 use super::{Move, NewBoard};
 use crate::board::{self, Board, Link, Ticket, TicketState, RANK_STEP};
+use crate::board_store::TicketWrite;
 use crate::crew::{self, By, Kind, Party, PartyKind};
 use crate::engine::{Engine, View};
 use crate::floor::{Answer, DecideRef, Need, NeedKind, Place, Who};
@@ -334,6 +335,11 @@ fn started_of(rows: &[PlanTicket]) -> HashSet<Uuid> {
         })
         .map(|t| t.id)
         .collect()
+}
+
+/// Whether a ticket in `s` waits for its plan's approval.
+fn waiting(s: TicketState) -> bool {
+    s == TicketState::Backlog
 }
 
 /// The branch a ticket's own worktree is on.
@@ -1956,13 +1962,8 @@ impl Desk {
             // it says is its board's.
             if t.adopted {
                 let row = self.ticket_of(t.id).await?;
-                if column == TicketState::Todo && row.state == TicketState::Backlog {
-                    let mv = Move {
-                        state: TicketState::Todo,
-                        before: None,
-                        after: None,
-                    };
-                    self.move_read(row, mv, by).await?;
+                if column == TicketState::Todo {
+                    self.move_while(row, TicketState::Todo, waiting, by).await?;
                 }
                 continue;
             }
@@ -1996,7 +1997,15 @@ impl Desk {
             self.0.store.add_ticket(&mut row).await.map_err(internal)?;
             self.put_runs(p, t, None).await?;
         }
-        for id in after.dropped(before) {
+        let dropped = after.dropped(before);
+        // No start of this hub's is under way while one is dropped, as when
+        // the plan is: one begun here finished first, so its session, when
+        // it runs on this computer, is told.
+        let _one = match p.approved_revision.is_some() && !dropped.is_empty() {
+            true => Some(self.0.plan_starting.lock().await),
+            false => None,
+        };
+        for id in dropped {
             let Ok(t) = self.ticket_of(id).await else {
                 continue;
             };
@@ -2010,14 +2019,10 @@ impl Desk {
                     self.0.store.delete_ticket(id).await.map_err(internal)?;
                     self.announce(DeskEvent::TicketRemoved { id });
                 }
-                Some(_) if matches!(t.state, TicketState::Done | TicketState::Dropped) => {}
                 Some(_) => {
-                    let mv = Move {
-                        state: TicketState::Dropped,
-                        before: None,
-                        after: None,
-                    };
-                    self.move_read(t, mv, by).await?;
+                    let open =
+                        |s: TicketState| !matches!(s, TicketState::Done | TicketState::Dropped);
+                    self.move_while(t, TicketState::Dropped, open, by).await?;
                 }
             }
         }
@@ -2026,24 +2031,21 @@ impl Desk {
         for t in &after.tickets {
             // What one taken on says is its board's: never written here.
             let was = before.ticket(t.id).filter(|_| !t.adopted);
-            let mut row = self.ticket_of(t.id).await?;
-            let mut changed = false;
-            let mut replaced = false;
-            if was.is_some_and(|w| w.title != t.title) {
-                row.title.clone_from(&t.title);
-                changed = true;
-            }
-            if let Some(w) = was.filter(|w| w.body != t.body) {
-                replaced = super::board::rewrites(by, &w.body, &t.body);
-                row.body.clone_from(&t.body);
-                changed = true;
-            }
-            if changed {
-                row.updated_at = crew::now();
+            let row = self.ticket_of(t.id).await?;
+            let title = was.filter(|w| w.title != t.title).map(|_| t.title.as_str());
+            let body = was.filter(|w| w.body != t.body);
+            if title.is_some() || body.is_some() {
+                let replaced = body.is_some_and(|w| super::board::rewrites(by, &w.body, &t.body));
                 self.stamp_written(row.id, by, replaced)
                     .await
                     .map_err(internal)?;
-                self.save_ticket(&mut row).await?;
+                // Its words alone, which are the plan's to say: it may be
+                // starting, or be moved, now.
+                self.0
+                    .store
+                    .put_ticket_words(row.id, title, body.map(|_| t.body.as_str()), crew::now())
+                    .await
+                    .map_err(internal)?;
             }
             if let Some(w) = before.ticket(t.id).filter(|w| {
                 (w.engine, &w.folder, w.view, &w.machine, &w.model, &w.repo)
@@ -2080,6 +2082,67 @@ impl Desk {
                 self.announce(DeskEvent::Ticket {
                     ticket: Box::new(v),
                 });
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves `t` to `to` as `by`, while the column it is in is one that
+    /// `from` takes: one changed since it was read (it started, or someone
+    /// wrote it) is judged again as it is now, and left where it is once
+    /// it is elsewhere, or gone.
+    async fn move_while(
+        &self,
+        mut t: Ticket,
+        to: TicketState,
+        from: impl Fn(TicketState) -> bool,
+        by: &By,
+    ) -> Result<(), DeskError> {
+        let id = t.id;
+        let mv = Move {
+            state: to,
+            before: None,
+            after: None,
+        };
+        while from(t.state) {
+            let was = t.state;
+            if let Some((t, off)) = self.move_written(t, &mv, by, None).await? {
+                self.ticket_moved_off(t, was, by, off).await?;
+                break;
+            }
+            t = match self.ticket_of(id).await {
+                Ok(t) => t,
+                Err(DeskError::NotFound) => break,
+                Err(e) => return Err(e),
+            };
+        }
+        Ok(())
+    }
+
+    /// Queues `t`, one the plan made, in To do, as [`Self::move_while`]
+    /// moves one still waiting in Backlog, with nothing said of it.
+    async fn queue_made(&self, mut t: Ticket) -> Result<(), DeskError> {
+        let id = t.id;
+        while waiting(t.state) {
+            self.to_column(&mut t, TicketState::Todo, crew::now())
+                .await?;
+            match self.0.store.put_ticket(&mut t).await {
+                Ok(()) => {
+                    if let Ok(v) = self.view_ticket(t).await {
+                        self.announce(DeskEvent::Ticket {
+                            ticket: Box::new(v),
+                        });
+                    }
+                    break;
+                }
+                Err(TicketWrite::Stale) => {
+                    t = match self.ticket_of(id).await {
+                        Ok(t) => t,
+                        Err(DeskError::NotFound) => break,
+                        Err(e) => return Err(e),
+                    };
+                }
+                Err(TicketWrite::Other(e)) => return Err(internal(e)),
             }
         }
         Ok(())
@@ -2191,9 +2254,13 @@ impl Desk {
             queued.sort_by_key(|t| place.get(&t.id).copied().unwrap_or(usize::MAX));
             for (t, rank) in queued.into_iter().zip(ranks) {
                 if t.rank != rank {
-                    let mut row = t.clone();
-                    row.rank = rank;
-                    self.save_ticket(&mut row).await?;
+                    // Its place alone: one that started or was moved since
+                    // it was read isn't queued any more, and is left.
+                    self.0
+                        .store
+                        .rank_plan_ticket(t.id, p.id, column, rank)
+                        .await
+                        .map_err(internal)?;
                 }
             }
         }
@@ -2573,25 +2640,12 @@ impl Desk {
                         .filter(|t| t.state == TicketState::Backlog)
                         .collect();
                     queued.sort_by_key(|t| place.get(&t.id).copied().unwrap_or(usize::MAX));
-                    for mut t in queued {
+                    for t in queued {
                         // One taken on moves as any move of the person's would,
                         // so its issue moves too.
-                        if next.ticket(t.id).is_some_and(|x| x.adopted) {
-                            let mv = Move {
-                                state: TicketState::Todo,
-                                before: None,
-                                after: None,
-                            };
-                            self.move_read(t, mv, by).await?;
-                            continue;
-                        }
-                        let at = crew::now();
-                        self.to_column(&mut t, TicketState::Todo, at).await?;
-                        self.save_ticket(&mut t).await?;
-                        if let Ok(v) = self.view_ticket(t).await {
-                            self.announce(DeskEvent::Ticket {
-                                ticket: Box::new(v),
-                            });
+                        match next.ticket(t.id).is_some_and(|x| x.adopted) {
+                            true => self.move_while(t, TicketState::Todo, waiting, by).await?,
+                            false => self.queue_made(t).await?,
                         }
                     }
                     p.state = PlanState::Running;

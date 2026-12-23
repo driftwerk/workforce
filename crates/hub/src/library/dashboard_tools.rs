@@ -3,6 +3,7 @@
 //! in their areas. Every call is the turn's person's, about their own
 //! dashboards.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -127,27 +128,35 @@ fn preset(id: &str) -> Result<&'static dashboard::Preset, Refusal> {
     })
 }
 
-/// A dashboard as an agent is told it: what each area shows, named.
-async fn told(store: &dyn LibraryStore, d: &Dashboard) -> Result<Value, Refusal> {
-    let here: Vec<Uuid> = d
-        .placements
+/// The names of what `dashboards` show of this hub that `person` may see.
+async fn names(
+    store: &dyn LibraryStore,
+    person: &str,
+    dashboards: &[Dashboard],
+) -> Result<HashMap<Uuid, String>, Refusal> {
+    let here: Vec<Uuid> = dashboards
         .iter()
-        .filter(|p| p.here())
-        .map(|p| p.item)
+        .flat_map(|d| d.placements.iter().filter(|p| p.here()).map(|p| p.item))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
-    let named = store
+    Ok(store
         .live(&here)
         .await
-        .map_err(|e| Refusal::Broken(super::feed::library_unread(&e)))?;
+        .map_err(|e| Refusal::Broken(super::feed::library_unread(&e)))?
+        .into_iter()
+        .filter(|(e, _)| e.readable_by(person))
+        .map(|(e, _)| (e.id, e.name))
+        .collect())
+}
+
+/// A dashboard as an agent is told it: what each area shows, named.
+fn told(d: &Dashboard, names: &HashMap<Uuid, String>) -> Value {
     let shows: Vec<Value> = d
         .placements
         .iter()
         .map(|p| {
-            let name = p
-                .here()
-                .then(|| named.iter().find(|(e, _)| e.id == p.item))
-                .flatten()
-                .map(|(e, _)| e.name.clone());
+            let name = p.here().then(|| names.get(&p.item)).flatten();
             json!({ "area": p.area, "item": p.item, "hub": p.hub, "follow": p.follow, "name": name })
         })
         .collect();
@@ -156,29 +165,43 @@ async fn told(store: &dyn LibraryStore, d: &Dashboard) -> Result<Value, Refusal>
         .iter()
         .map(|a| json!({ "id": a.id, "rect": a.rect, "parked": a.rect.is_none() }))
         .collect();
-    Ok(json!({
+    json!({
         "id": d.id,
         "name": d.name,
         "theme": d.theme,
         "revision": d.revision,
         "areas": areas,
         "shows": shows,
-    }))
+    })
 }
 
-/// The dashboard `id` names, else the person's only one, else a new one
-/// when they have none.
+/// `d` as an agent is told it, its names read.
+async fn told_one(store: &dyn LibraryStore, person: &str, d: &Dashboard) -> Result<Value, Refusal> {
+    Ok(told(
+        d,
+        &names(store, person, std::slice::from_ref(d)).await?,
+    ))
+}
+
+/// The dashboard `id` names, else the person's only one; else, when they
+/// have none and `make`, a new one.
 async fn the_dashboard(
     store: &dyn LibraryStore,
     person: &str,
     id: Option<Uuid>,
+    make: bool,
 ) -> Result<Dashboard, Refusal> {
     if let Some(id) = id {
         return ops::dashboard(store, person, id).await;
     }
     let mut theirs = ops::dashboards(store, person).await?;
     match theirs.len() {
-        0 => ops::new_dashboard(store, person, FIRST_NAME, preset(dashboard::NEW_PRESET)?).await,
+        0 if make => {
+            ops::new_dashboard(store, person, FIRST_NAME, preset(dashboard::NEW_PRESET)?).await
+        }
+        0 => Err(Refusal::Missing(
+            "The person has no dashboards yet; dashboard.save makes one.".into(),
+        )),
         1 => Ok(theirs.remove(0)),
         _ => Err(Refusal::Invalid(format!(
             "The person has several dashboards; say which with `dashboard`: {}.",
@@ -201,11 +224,10 @@ impl DashboardTool {
         match self.op {
             Op::List => {
                 let found = ops::dashboards(store, person).await?;
-                let mut told_all = Vec::with_capacity(found.len());
-                for d in &found {
-                    told_all.push(told(store, d).await?);
-                }
-                Ok(json!({ "dashboards": told_all }))
+                let names = names(store, person, &found).await?;
+                Ok(
+                    json!({ "dashboards": found.iter().map(|d| told(d, &names)).collect::<Vec<_>>() }),
+                )
             }
             Op::Save => self.save(person, store, input(given)?).await,
             Op::Place => self.place(person, store, input(given)?).await,
@@ -225,25 +247,11 @@ impl DashboardTool {
                 let name = ask
                     .name
                     .ok_or("Give the new dashboard a `name` the person will recognise.")?;
-                let made = ops::new_dashboard(
-                    store,
-                    person,
-                    &name,
-                    layout.unwrap_or(preset(dashboard::NEW_PRESET)?),
-                )
-                .await?;
-                match ask.theme {
-                    Some(theme) => {
-                        ops::change_dashboard(store, person, made.id, |plan| {
-                            Ok(Plan {
-                                theme: theme.clone(),
-                                ..plan
-                            })
-                        })
-                        .await?
-                    }
-                    None => made,
-                }
+                let plan = Plan {
+                    theme: ask.theme.unwrap_or_else(|| dashboard::DESK_THEME.into()),
+                    ..dashboard::blank(&name, layout.unwrap_or(preset(dashboard::NEW_PRESET)?))
+                };
+                ops::create_dashboard(store, person, plan).await?
             }
             Some(id) => {
                 ops::change_dashboard(store, person, id, |plan| {
@@ -268,7 +276,7 @@ impl DashboardTool {
             ),
         };
         Ok(json!({
-            "dashboard": told(store, &saved).await?,
+            "dashboard": told_one(store, person, &saved).await?,
             "said": format!("Saved the dashboard \"{}\".{aside}", saved.name),
         }))
     }
@@ -287,7 +295,23 @@ impl DashboardTool {
             follow,
         };
         ops::placeable(store, person, &shown(String::new())).await?;
-        let on = the_dashboard(store, person, ask.dashboard).await?;
+        let on = the_dashboard(store, person, ask.dashboard, ask.area.is_none()).await?;
+        let name = store
+            .entry(ask.item)
+            .await
+            .map_err(|e| super::feed::library_unread(&e))?
+            .map_or_else(|| "It".to_string(), |e| format!("\"{}\"", e.name));
+        if ask.area.is_none()
+            && on
+                .placements
+                .iter()
+                .any(|p| p.here() && p.item == ask.item && p.follow == follow)
+        {
+            return Ok(json!({
+                "dashboard": told_one(store, person, &on).await?,
+                "said": format!("{name} is on the dashboard \"{}\" already.", on.name),
+            }));
+        }
         let saved = ops::change_dashboard(store, person, on.id, |plan| {
             let (plan, area) = match (&ask.area, ask.side) {
                 (None, _) => plan.free_area().ok_or_else(|| {
@@ -327,13 +351,8 @@ impl DashboardTool {
             Ok(plan.placing(shown(area)))
         })
         .await?;
-        let name = store
-            .entry(ask.item)
-            .await
-            .map_err(|e| super::feed::library_unread(&e))?
-            .map_or_else(|| "It".to_string(), |e| format!("\"{}\"", e.name));
         Ok(json!({
-            "dashboard": told(store, &saved).await?,
+            "dashboard": told_one(store, person, &saved).await?,
             "said": format!("{name} is on the dashboard \"{}\".", saved.name),
         }))
     }
@@ -344,7 +363,7 @@ impl DashboardTool {
         store: &dyn LibraryStore,
         ask: RemoveInput,
     ) -> Result<Value, String> {
-        let on = the_dashboard(store, person, ask.dashboard).await?;
+        let on = the_dashboard(store, person, ask.dashboard, false).await?;
         let area = match (&ask.area, ask.item) {
             (Some(area), _) => area.clone(),
             (None, Some(item)) => on
@@ -364,7 +383,7 @@ impl DashboardTool {
         let saved =
             ops::change_dashboard(store, person, on.id, |plan| Ok(plan.emptied(&area))).await?;
         Ok(json!({
-            "dashboard": told(store, &saved).await?,
+            "dashboard": told_one(store, person, &saved).await?,
             "said": format!("Taken off the dashboard \"{}\"; its area is empty.", saved.name),
         }))
     }
@@ -401,7 +420,7 @@ impl Tool for DashboardTool {
                 "dashboard": dashboard,
                 "area": area,
                 "side": { "type": "string", "enum": ["left", "right", "top", "bottom"], "description": "Split `area`, giving this side to the item" },
-                "version": { "type": "integer", "description": "Always show this version, not the published one" }
+                "version": { "type": "integer", "minimum": 1, "description": "Always show this version, not the published one" }
             }, "required": ["item"] }),
             Op::Remove => json!({ "type": "object", "properties": {
                 "dashboard": dashboard,

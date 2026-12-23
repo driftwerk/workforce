@@ -6,8 +6,11 @@ import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { PageSkeleton } from "@/components/loading-skeleton";
+import { useAuthStore } from "@/stores/auth-store";
+import { canManageTeam } from "@/lib/access";
 import { useIdentityTeam, useTeamMutation } from "@/hooks/use-teams";
-import { useIdentities } from "@/hooks/use-identities";
+import { usePeople } from "@/hooks/use-identities";
+import { personOptions } from "@/lib/people";
 import { useAgents } from "@/hooks/use-agents";
 import { CreateAgentDialog } from "@/components/agents/create-agent-dialog";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -39,29 +42,28 @@ function IdentityTeamDetail({
   onBack: () => void;
 }) {
   const mutations = useTeamMutation();
-  const { data: identitiesData } = useIdentities();
+  const manages = useAuthStore((s) => canManageTeam(s.identity, team.creator_id));
+  const { data: people } = usePeople();
   const [addSearch, setAddSearch] = useState("");
   const [showAddMember, setShowAddMember] = useState(false);
 
   const identityMap = useMemo(() => {
     const map: Record<string, string> = {};
-    for (const id of identitiesData?.identities ?? []) {
+    for (const id of people ?? []) {
       map[id.id] = id.display_name;
     }
     return map;
-  }, [identitiesData]);
+  }, [people]);
 
   const resolveName = (uuid: string) => identityMap[uuid] ?? uuid.slice(0, 8) + "...";
 
   const availableUsers = useMemo(() => {
     const memberSet = new Set(team.members);
-    return (identitiesData?.identities ?? [])
-      .filter((u) => !memberSet.has(u.id))
-      .filter((u) =>
-        !addSearch || u.display_name.toLowerCase().includes(addSearch.toLowerCase()) ||
-        u.email?.toLowerCase().includes(addSearch.toLowerCase())
-      );
-  }, [identitiesData, team.members, addSearch]);
+    const term = addSearch.toLowerCase();
+    return personOptions(people ?? [])
+      .filter((u) => !memberSet.has(u.value))
+      .filter((u) => [u.label, u.sub].some((text) => text?.toLowerCase().includes(term)));
+  }, [people, team.members, addSearch]);
 
   return (
     <div className="p-6 space-y-6">
@@ -111,15 +113,17 @@ function IdentityTeamDetail({
       <Card>
         <CardHeader className="flex flex-row items-center justify-between">
           <CardTitle className="text-base">Members</CardTitle>
-          <Button size="sm" variant="outline" onClick={() => setShowAddMember(!showAddMember)}>
-            <Plus className="mr-1 h-3.5 w-3.5" />Add Member
-          </Button>
+          {manages && (
+            <Button size="sm" variant="outline" onClick={() => setShowAddMember(!showAddMember)}>
+              <Plus className="mr-1 h-3.5 w-3.5" />Add Member
+            </Button>
+          )}
         </CardHeader>
         <CardContent className="space-y-3">
           {showAddMember && (
             <div className="rounded-md border p-3 space-y-2 bg-muted/30">
               <Input
-                placeholder="Search users by name or email..."
+                placeholder="Search people..."
                 value={addSearch}
                 onChange={(e) => setAddSearch(e.target.value)}
                 aria-label="Search users to add"
@@ -130,16 +134,16 @@ function IdentityTeamDetail({
                 ) : (
                   availableUsers.slice(0, 10).map((u) => (
                     <button
-                      key={u.id}
+                      key={u.value}
                       className="flex w-full items-center justify-between rounded px-2 py-1.5 text-sm hover:bg-accent"
                       onClick={() => {
-                        mutations.addMember.mutate({ teamId: team.id, identityId: u.id });
+                        mutations.addMember.mutate({ teamId: team.id, identityId: u.value });
                         setShowAddMember(false);
                         setAddSearch("");
                       }}
                     >
-                      <span>{u.display_name}</span>
-                      <span className="text-xs text-muted-foreground">{u.email ?? ""}</span>
+                      <span>{u.label}</span>
+                      <span className="text-xs text-muted-foreground">{u.sub}</span>
                     </button>
                   ))
                 )}
@@ -153,7 +157,7 @@ function IdentityTeamDetail({
                   <span className="text-sm font-medium">{resolveName(memberId)}</span>
                   <div className="flex items-center gap-1">
                     {memberId === team.creator_id && <Badge variant="secondary">Creator</Badge>}
-                    {memberId !== team.creator_id && (
+                    {manages && memberId !== team.creator_id && (
                       <Button
                         size="sm"
                         variant="ghost"
@@ -184,24 +188,26 @@ function IdentityTeamDetail({
                     <span className="text-sm font-medium">{resolveName(req.identity_id)}</span>
                     <p className="text-xs text-muted-foreground">{new Date(req.requested_at).toLocaleDateString()}</p>
                   </div>
-                  <div className="flex gap-1">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-7 text-xs"
-                      onClick={() => mutations.approveJoin.mutate({ teamId: team.id, applicantId: req.identity_id })}
-                    >
-                      <Check className="mr-1 h-3 w-3" />Approve
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-7 text-xs text-destructive"
-                      onClick={() => mutations.rejectJoin.mutate({ teamId: team.id, applicantId: req.identity_id })}
-                    >
-                      <X className="mr-1 h-3 w-3" />Reject
-                    </Button>
-                  </div>
+                  {manages && (
+                    <div className="flex gap-1">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-xs"
+                        onClick={() => mutations.approveJoin.mutate({ teamId: team.id, applicantId: req.identity_id })}
+                      >
+                        <Check className="mr-1 h-3 w-3" />Approve
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-7 text-xs text-destructive"
+                        onClick={() => mutations.rejectJoin.mutate({ teamId: team.id, applicantId: req.identity_id })}
+                      >
+                        <X className="mr-1 h-3 w-3" />Reject
+                      </Button>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

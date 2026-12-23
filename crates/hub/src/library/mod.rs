@@ -8,6 +8,7 @@ pub mod dashboard;
 pub mod dashboard_tools;
 pub mod feed;
 pub mod frame;
+pub mod inline;
 pub mod memory;
 pub mod ops;
 #[cfg(feature = "postgres")]
@@ -100,6 +101,15 @@ impl Entry {
 
     pub fn readable_by(&self, person: &str) -> bool {
         self.owner == person || self.shared
+    }
+
+    /// The version `reader` is shown when they ask for `asked`: its owner,
+    /// any of theirs; everyone else, the live one.
+    pub fn shown_version(&self, reader: &str, asked: i32) -> i32 {
+        match self.owner == reader && (1..=self.head).contains(&asked) {
+            true => asked,
+            false => self.live(),
+        }
     }
 }
 

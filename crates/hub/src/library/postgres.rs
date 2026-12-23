@@ -613,6 +613,11 @@ impl LibraryStore for PostgresLibrary {
                                AND (EXISTS (SELECT 1 FROM feed_watches w \
                                             WHERE w.feed = feed_snapshots.feed AND w.until > $1) \
                                     OR feed IN (SELECT feed FROM scheduled)) \
+                               AND NOT EXISTS (SELECT 1 FROM entries le \
+                                               JOIN versions lv ON lv.entry = le.id \
+                                                AND lv.version = COALESCE(le.published, le.head) \
+                                               WHERE le.id = feed_snapshots.feed \
+                                                 AND lv.spec #> '{{source,linked}}' IS NOT NULL) \
                              ORDER BY next_at LIMIT $3 FOR UPDATE SKIP LOCKED) picked \
                        WHERE s.feed = picked.feed RETURNING s.feed, s.failures) \
                      SELECT {ENTRY}, v.spec, due.failures FROM due \

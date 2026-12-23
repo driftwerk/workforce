@@ -746,7 +746,7 @@ mod tests {
         let probe = probe("jira.search", None);
         let invoker = invoker_with_policy(
             Arc::clone(&probe),
-            PolicyEngine::new(workforce_policy::rules::PolicyConfig { rules: Vec::new() }),
+            PolicyEngine::new(workforce_policy::rules::PolicyConfig::default()),
         );
         let err = invoker
             .invoke(call(Some("alice"), "jira.search", json!({})))

@@ -49,6 +49,17 @@ pub struct ProposalReviewBody {
 
 // ── Rules endpoints ───────────────────────────────────────────────────────
 
+/// The rule `body` gives, when it is one the engine can hold.
+fn held(body: serde_json::Value) -> Result<workforce_policy::rules::PolicyRule, ApiError> {
+    let rule: workforce_policy::rules::PolicyRule = serde_json::from_value(body).map_err(|e| {
+        ApiError::bad_request("invalid policy rule format").with_detail(e.to_string())
+    })?;
+    match workforce_policy::rules::refusal(&rule) {
+        Some(why) => Err(ApiError::bad_request(why)),
+        None => Ok(rule),
+    }
+}
+
 /// GET /api/policy/rules — List all policy rules.
 pub async fn policy_list_rules(
     Query(query): Query<crate::gateway::WsQuery>,
@@ -86,6 +97,7 @@ pub async fn policy_list_rules(
         "rules": rules_json,
         "total": rules.len(),
         "constitutional": service.policy.constitutional_count(),
+        "refused": service.policy.refused(),
     })))
 }
 
@@ -107,10 +119,7 @@ pub async fn policy_create_rule(
         .default_service()
         .ok_or_else(ApiError::service_unavailable)?;
 
-    let rule: workforce_policy::rules::PolicyRule = serde_json::from_value(body).map_err(|e| {
-        ApiError::bad_request("invalid policy rule format").with_detail(e.to_string())
-    })?;
-
+    let rule = held(body)?;
     let name = rule.name.clone();
     service.policy.add_rules(vec![rule]);
 
@@ -141,6 +150,10 @@ pub async fn policy_update_rule(
         .default_service()
         .ok_or_else(ApiError::service_unavailable)?;
 
+    let rule = workforce_policy::rules::PolicyRule {
+        name: name.clone(),
+        ..held(body)?
+    };
     // Remove old rule first — returns false if it was constitutional or didn't exist
     if !service.policy.remove_mutable_rule(&name) {
         return Err(ApiError::not_found(format!(
@@ -148,12 +161,6 @@ pub async fn policy_update_rule(
             name
         )));
     }
-
-    let mut rule: workforce_policy::rules::PolicyRule =
-        serde_json::from_value(body).map_err(|e| {
-            ApiError::bad_request("invalid policy rule format").with_detail(e.to_string())
-        })?;
-    rule.name = name.clone();
     service.policy.add_rules(vec![rule]);
 
     info!(rule = %name, "Policy rule updated via API");
@@ -304,6 +311,11 @@ pub async fn policy_approve_proposal(
             id, proposal.status
         )));
     }
+    let proposed =
+        serde_json::from_str::<workforce_policy::rules::PolicyRule>(&proposal.proposed_rule).ok();
+    if let Some(why) = proposed.as_ref().and_then(workforce_policy::rules::refusal) {
+        return Err(ApiError::bad_request(why));
+    }
 
     service
         .telemetry_store
@@ -319,9 +331,7 @@ pub async fn policy_approve_proposal(
     // PolicyEngine (so existing eval paths keep matching) and the new
     // permission_rules store (so the cascade evaluator picks it up too).
     let mut materialised = None;
-    if let Ok(rule) =
-        serde_json::from_str::<workforce_policy::rules::PolicyRule>(&proposal.proposed_rule)
-    {
+    if let Some(rule) = proposed {
         service.policy.add_rules(vec![rule.clone()]);
 
         if let Some(evaluator) = state.permission_evaluator.as_ref() {
@@ -383,6 +393,11 @@ pub async fn policy_reject_proposal(
             id, proposal.status
         )));
     }
+    let proposed =
+        serde_json::from_str::<workforce_policy::rules::PolicyRule>(&proposal.proposed_rule).ok();
+    if let Some(why) = proposed.as_ref().and_then(workforce_policy::rules::refusal) {
+        return Err(ApiError::bad_request(why));
+    }
 
     service
         .telemetry_store
@@ -396,4 +411,25 @@ pub async fn policy_reject_proposal(
 
     info!(proposal_id = id, "Policy proposal rejected via API");
     Ok(Json(serde_json::json!({ "rejected": id })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rule_naming_an_unknown_connector_is_refused_with_the_known_ones() {
+        let rule = |tool: &str| serde_json::json!({ "name": "books", "scope": "global", "tool": tool, "action": "ask" });
+        assert_eq!(
+            held(rule("@connector_write:freeagent")).unwrap().tool,
+            "@connector_write:freeagent"
+        );
+        let refused = held(rule("@connector_write:freagent")).unwrap_err();
+        assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            refused.error.contains("“freagent”") && refused.error.contains("freeagent"),
+            "{}",
+            refused.error
+        );
+    }
 }

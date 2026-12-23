@@ -54,7 +54,7 @@ mod github_seen;
 mod goal;
 mod goal_check;
 mod handed;
-pub(crate) use down::{data_volume_filling, data_volume_ok};
+pub(crate) use down::{data_volume_filling, data_volume_ok, skill_call_refused};
 pub(crate) use handed::delivering;
 pub(crate) use items::{goes_to_boss, needs_you};
 pub(crate) use plan_limit::at_time;
@@ -72,6 +72,7 @@ mod machines;
 mod measure;
 mod mind;
 pub(crate) mod monitors;
+mod needs_collect;
 mod needs_nudge;
 mod needs_roundup;
 mod needs_sources;
@@ -258,6 +259,8 @@ pub struct CrewHub {
     /// keys paid for, never the person's plans. Act fully holds only under
     /// its budget, and not before this is read.
     spent_today: Mutex<HashMap<String, f64>>,
+    /// Which read of today's spend each of [`Self::spent_today`] is from.
+    spent_order: Mutex<SpentOrder>,
     /// What a test says an overseer spent today, kept over each read.
     #[cfg(test)]
     spent_pinned: Mutex<HashMap<String, f64>>,
@@ -877,6 +880,50 @@ fn cleared_today(
         .filter(|c| *c > midnight)
 }
 
+/// The order today's spend is read in: reads can overlap (the sync's and
+/// the one after a decision), and one that began before a call was counted
+/// may end after one that counted it. What a read found is kept only while
+/// no read begun after it has been.
+#[derive(Default)]
+struct SpentOrder {
+    /// How many reads have begun.
+    begun: u64,
+    /// The latest begun read kept of this hub's own overseers.
+    own: u64,
+    /// The latest begun read kept of each boss served from a grant.
+    served: HashMap<String, u64>,
+}
+
+impl SpentOrder {
+    /// A read begins: its place in the order. Taken before anything the
+    /// read counts by.
+    fn begin(&mut self) -> u64 {
+        self.begun += 1;
+        self.begun
+    }
+
+    /// Whether read `n`, of `last`'s, is the latest begun to end: `last`
+    /// is it from now.
+    fn latest(last: &mut u64, n: u64) -> bool {
+        let latest = n > *last;
+        if latest {
+            *last = n;
+        }
+        latest
+    }
+}
+
+/// One read of what this hub's own overseers spent today
+/// ([`CrewHub::spent_read`]).
+pub(crate) struct SpentRead {
+    /// Its place in the [`SpentOrder`].
+    n: u64,
+    /// By agent; none for one that couldn't be read.
+    spent: HashMap<String, f64>,
+    /// What Desk shows of it, by agent.
+    shown: HashMap<String, workforce_desk::floor::FullBudget>,
+}
+
 /// The `[oversight]` the config.toml in `workspace` says: off when there is
 /// none, and why not when it is empty or can't be read as a config.
 fn oversight_in(workspace: &Path) -> Result<Oversight, String> {
@@ -977,6 +1024,7 @@ impl CrewHub {
             sent: Mutex::default(),
             reads: OversightReads::default(),
             spent_today: Mutex::default(),
+            spent_order: Mutex::default(),
             #[cfg(test)]
             spent_pinned: Mutex::default(),
             machine_spent: Mutex::default(),
@@ -1605,6 +1653,29 @@ impl CrewHub {
     /// so it never counts, however much it would cost at API prices. One
     /// that can't be read isn't in force until it can be.
     pub(crate) async fn read_spent_today(&self, overseers: &[(Arc<AgentService>, Oversight)]) {
+        let read = self.spent_read(overseers).await;
+        // Each boss served from a grant here is read too: a budget spent
+        // holds between its decisions, as a local boss's does.
+        let served: HashSet<String> = self
+            .desk
+            .grants_bossed()
+            .into_iter()
+            .filter(|(_, not_live)| not_live.is_none())
+            .filter_map(|(g, _)| g.boss.map(|b| b.party_id()))
+            .collect();
+        self.keep_spent(read, &served);
+        for boss in served {
+            self.read_served_spent(&boss).await;
+        }
+    }
+
+    /// Reads what each of `overseers` spent today, for
+    /// [`Self::keep_spent`].
+    pub(crate) async fn spent_read(
+        &self,
+        overseers: &[(Arc<AgentService>, Oversight)],
+    ) -> SpentRead {
+        let n = self.spent_order.lock().begin();
         let now = Utc::now();
         let midnight = self
             .desk
@@ -1612,7 +1683,10 @@ impl CrewHub {
         self.load_machines_spent().await;
         let mut spent = HashMap::new();
         let mut shown = HashMap::new();
-        for (s, o) in overseers {
+        for (s, _) in overseers {
+            // As its settings are since the read began: a read begun after
+            // the person cleared the budget never counts from before that.
+            let o = self.oversight_of(s);
             let Ok(full) = o.fully() else {
                 continue;
             };
@@ -1660,26 +1734,26 @@ impl CrewHub {
                 );
             }
         }
-        // Each boss served from a grant here is read too: a budget spent
-        // holds between its decisions, as a local boss's does.
-        let served: HashSet<String> = self
-            .desk
-            .grants_bossed()
-            .into_iter()
-            .filter(|(_, not_live)| not_live.is_none())
-            .filter_map(|(g, _)| g.boss.map(|b| b.party_id()))
-            .collect();
+        SpentRead { n, spent, shown }
+    }
+
+    /// Keeps what `read` found, of this hub's own overseers, unless one
+    /// begun after it was kept already ([`SpentOrder`]); `served` are the
+    /// bosses served from a live grant here, read on their own.
+    pub(crate) fn keep_spent(&self, read: SpentRead, served: &HashSet<String>) {
+        let mut order = self.spent_order.lock();
+        if !SpentOrder::latest(&mut order.own, read.n) {
+            return;
+        }
         {
             let mut today = self.spent_today.lock();
             today.retain(|agent, _| served.contains(agent));
-            today.extend(spent);
+            today.extend(read.spent);
             #[cfg(test)]
             today.extend(self.spent_pinned.lock().clone());
         }
-        self.desk.set_full_budgets(shown);
-        for boss in served {
-            self.read_served_spent(&boss).await;
-        }
+        // Still in order: Desk is told of no older read after a newer one.
+        self.desk.set_full_budgets(read.shown);
     }
 
     /// What the hub billed as metered to the agents `overseer`'s scope
@@ -2237,7 +2311,7 @@ impl Crew for CrewHub {
     }
 
     async fn asks(&self, reply: &str, group: Option<&str>) -> Option<bool> {
-        self.read_reply(reply, group).await
+        self.read(reading::Reading::Reply, reply, group).await
     }
 
     fn answers_lines(&self) -> bool {

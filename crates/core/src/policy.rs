@@ -191,14 +191,13 @@ pub struct PolicyContext {
     /// says nothing and its name decides.
     #[serde(default)]
     pub writes: Option<bool>,
-    /// Why the hub's defaults don't hold this call, when a person already
-    /// gave their say for it; the hub's rules still decide it.
+    /// Why the hub's defaults don't hold this call, when the person's own
+    /// program makes it; the hub's rules still decide it.
     #[serde(default)]
     pub defaults_lifted: Option<DefaultsLifted>,
 }
 
-/// A person's say a call already carries, so the hub's defaults don't ask
-/// for it again.
+/// Why a call the hub's defaults would hold goes ahead without asking.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DefaultsLifted {
@@ -206,10 +205,6 @@ pub enum DefaultsLifted {
     /// its board's ([`crate::desk::syncs_a_board`]): the person made the
     /// change it carries on their own board.
     BoardSync,
-    /// A scheduled job set up before the hub asked first runs it: whoever
-    /// scheduled it (this identity, or the code that registers it) approved
-    /// what it writes when they set it up.
-    ApprovedBy(String),
 }
 
 impl PolicyContext {

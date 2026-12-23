@@ -293,6 +293,15 @@ pub(crate) fn slack_error_hint(api_method: &str, error: &str, context: Option<&s
 /// Production Slack Web API base URL. `with_base_url` lets tests redirect.
 const DEFAULT_SLACK_BASE_URL: &str = "https://slack.com/api";
 
+/// Whether a file at `url` is fetched with the bot token: only from Slack's
+/// own hosts, over https.
+fn takes_bot_token(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| host == "slack.com" || host.ends_with(".slack.com"))
+}
+
 /// Default for [`SlackSurface::paragraph_spacing`]; the production value comes
 /// from `SlackSkillConfig::effective_paragraph_spacing`.
 const DEFAULT_PARAGRAPH_SPACING: bool = true;
@@ -344,6 +353,14 @@ pub struct SlackMessageMatch {
     pub ts: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permalink: Option<String>,
+    /// It is in a direct message.
+    pub dm: bool,
+    /// The users it @mentions, by id.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
+    /// The thread it is in, when it is a reply in one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_ts: Option<String>,
 }
 
 /// One reply in a Slack thread.
@@ -541,12 +558,27 @@ pub fn user_summary_from_json(json: &serde_json::Value) -> SlackUserSummary {
 
 pub fn message_match_from_json(json: &serde_json::Value) -> SlackMessageMatch {
     let channel = json.get("channel");
+    let channel_id = channel
+        .and_then(|c| c.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let text = super::inbound::compose_message_text(json);
+    let mut mentions = std::collections::HashSet::new();
+    super::formatting::collect_ref_ids(&text, &mut mentions, &mut std::collections::HashSet::new());
+    let mut mentions: Vec<String> = mentions.into_iter().collect();
+    mentions.sort();
+    let permalink = opt_nonempty_str(json, "permalink");
     SlackMessageMatch {
-        channel_id: channel
-            .and_then(|c| c.get("id"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
+        dm: json.get("type").and_then(|t| t.as_str()) == Some("im")
+            || channel
+                .and_then(|c| c.get("is_im"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || channel_id.starts_with('D'),
+        mentions,
+        thread_ts: permalink.as_deref().and_then(thread_of_permalink),
+        channel_id,
         channel_name: channel
             .and_then(|c| c.get("name"))
             .and_then(|v| v.as_str())
@@ -554,10 +586,20 @@ pub fn message_match_from_json(json: &serde_json::Value) -> SlackMessageMatch {
             .map(|s| s.to_string()),
         user_id: opt_nonempty_str(json, "user"),
         user_name: opt_nonempty_str(json, "username"),
-        text: super::inbound::compose_message_text(json),
+        text,
         ts: str_or(json, "ts", ""),
-        permalink: opt_nonempty_str(json, "permalink"),
+        permalink,
     }
+}
+
+/// The thread a message's permalink names (`…?thread_ts=1700.01&cid=C1`).
+fn thread_of_permalink(permalink: &str) -> Option<String> {
+    let (_, query) = permalink.split_once('?')?;
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("thread_ts="))
+        .filter(|ts| !ts.is_empty())
+        .map(str::to_string)
 }
 
 pub fn message_reply_from_json(json: &serde_json::Value) -> SlackMessageReply {
@@ -663,8 +705,8 @@ impl BidiCache {
 /// Slack channel surface — sends messages and reactions via the Slack Web API.
 pub struct SlackSurface {
     http: reqwest::Client,
-    /// Client with redirects disabled — used for file downloads where we need
-    /// to preserve the Authorization header across cross-host redirects.
+    /// Client with redirects disabled — file downloads follow them by hand, so
+    /// each hop is authorized on its own address.
     http_no_redirect: reqwest::Client,
     bot_token: String,
     /// Resolves per-user xoxp-… tokens via `get_user_override` on every
@@ -1311,10 +1353,6 @@ impl SlackSurface {
     /// delivered — oversized, no downloadable copy, download failed — comes
     /// back as a text note so the agent can say why nothing arrived rather
     /// than appearing to ignore the upload.
-    ///
-    /// Slack's `url_private_download` redirects to a pre-signed CDN URL. We must:
-    /// 1. Send `Authorization: Bearer` on the first request (to Slack's API)
-    /// 2. Follow the redirect WITHOUT auth (CDN URL is pre-signed, rejects Bearer)
     pub async fn download_file(&self, file: &SlackFile) -> SessionAttachment {
         if file.size > MAX_SLACK_FILE_BYTES {
             tracing::warn!(
@@ -1483,40 +1521,37 @@ impl SlackSurface {
     /// Issue the request behind a Slack `url_private(_download)` and return
     /// the ready-to-read response.
     ///
-    /// Slack's download URL redirects to a pre-signed CDN URL. We send
-    /// `Authorization: Bearer` on the first request and on any `*.slack.com`
-    /// redirect, but strip it for the external CDN (which rejects it).
+    /// Slack's download URL redirects to a pre-signed CDN URL, which rejects
+    /// an `Authorization` header, so each hop is authorized on its own
+    /// address ([`takes_bot_token`]).
     async fn fetch_private_url(
         &self,
         url: &str,
         name: &str,
         mimetype: &str,
     ) -> Option<reqwest::Response> {
-        let mut resp = self
-            .http_no_redirect
-            .get(url)
-            .bearer_auth(&self.bot_token)
-            .send()
-            .await
-            .ok()?;
+        let url = reqwest::Url::parse(url).ok()?;
+        let mut resp = self.private_file_request(url).send().await.ok()?;
 
         for _ in 0..5 {
             if !resp.status().is_redirection() {
                 break;
             }
-            let location = match resp.headers().get("location").and_then(|v| v.to_str().ok()) {
-                Some(loc) => loc.to_string(),
-                None => break,
+            let Some(next) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|location| resp.url().join(location).ok())
+            else {
+                break;
             };
-            let is_slack = location.contains(".slack.com");
-            tracing::debug!(file = %name, redirect = %location, with_auth = is_slack, "following redirect");
-            let req = self.http_no_redirect.get(&location);
-            let req = if is_slack {
-                req.bearer_auth(&self.bot_token)
-            } else {
-                req
-            };
-            resp = req.send().await.ok()?;
+            tracing::debug!(
+                file = %name,
+                host = next.host_str().unwrap_or("-"),
+                with_auth = takes_bot_token(&next),
+                "following redirect"
+            );
+            resp = self.private_file_request(next).send().await.ok()?;
         }
 
         if !resp.status().is_success() {
@@ -1534,6 +1569,16 @@ impl SlackSurface {
             return None;
         }
         Some(resp)
+    }
+
+    fn private_file_request(&self, url: reqwest::Url) -> reqwest::RequestBuilder {
+        let authorized = takes_bot_token(&url);
+        let request = self.http_no_redirect.get(url);
+        if authorized {
+            request.bearer_auth(&self.bot_token)
+        } else {
+            request
+        }
     }
 
     // ─── Agent-tool enumeration / management API ──────────────────────
@@ -1673,11 +1718,15 @@ impl SlackSurface {
         query_text: &str,
         count: u32,
         cursor: Option<&str>,
+        newest_first: bool,
     ) -> Result<MessageSearchPage> {
         let count_s = clamp_limit(count).to_string();
         let mut query: Vec<(&str, &str)> = vec![("query", query_text), ("count", count_s.as_str())];
         if let Some(c) = cursor {
             query.push(("cursor", c));
+        }
+        if newest_first {
+            query.extend([("sort", "timestamp"), ("sort_dir", "desc")]);
         }
         let resp = self
             .slack_api_get_as_user(&self.url("search.messages"), &query, "search.messages")
@@ -1700,6 +1749,19 @@ impl SlackSurface {
             total,
             next_cursor: parse_next_cursor(&resp),
         })
+    }
+
+    /// Whose the caller's own Slack token is: its user id (`auth.test`).
+    pub async fn token_owner(&self) -> Result<String> {
+        let resp = self
+            .slack_api_get_as_user(&self.url("auth.test"), &[], "auth.test")
+            .await?;
+        check_ok(&resp, "auth.test", None)?;
+        resp.get("user_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| eyre::eyre!("auth.test named no user"))
     }
 
     pub async fn get_message_replies(
@@ -3035,6 +3097,70 @@ pub(crate) mod tests {
         assert!(att.data.contains("downloading or staging it failed"));
     }
 
+    fn sends_token(url: &str) -> bool {
+        SlackSurface::new("xoxb-test")
+            .private_file_request(url.parse().unwrap())
+            .build()
+            .unwrap()
+            .headers()
+            .get(reqwest::header::AUTHORIZATION)
+            .is_some_and(|value| value == "Bearer xoxb-test")
+    }
+
+    #[test]
+    fn a_file_download_sends_the_bot_token_only_to_slack_over_https() {
+        for slack in [
+            "https://slack.com/files/x",
+            "https://files.slack.com/files-pri/T1-F1/download/a.png",
+            "https://FILES.Slack.com/files-pri/T1-F1/a.png",
+        ] {
+            assert!(sends_token(slack), "{slack}");
+        }
+        for other in [
+            "http://files.slack.com/files-pri/T1-F1/a.png",
+            "https://files.slack.com.example.net/a.png",
+            "https://notslack.com/a.png",
+            "https://files.slack.com@example.net/a.png",
+            "https://example.net/.slack.com/a.png",
+            "https://example.net/a.png?from=files.slack.com",
+            "https://example.net/a.png#.slack.com",
+        ] {
+            assert!(!sends_token(other), "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_follows_redirects_without_the_token_off_slack() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(path("/start"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("Location", "/cdn/.slack.com/small.txt"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/cdn/.slack.com/small.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("hello"))
+            .mount(&server)
+            .await;
+        let bytes = SlackSurface::new("xoxb-test")
+            .download_private_url(
+                &format!("{}/start", server.uri()),
+                "small.txt",
+                "text/plain",
+                5,
+            )
+            .await;
+        assert_eq!(bytes.as_deref(), Some(&b"hello"[..]));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests
+            .iter()
+            .all(|r| !r.headers.contains_key("authorization")));
+    }
+
     /// A file Slack reports no size for is read against the cap as it arrives,
     /// not after it is all in memory: the body past the cap is refused.
     #[tokio::test]
@@ -3283,7 +3409,7 @@ pub(crate) mod tests {
         workforce_agent::runner::CURRENT_USER_ID
             .scope("kingsley".to_string(), async move {
                 surface
-                    .search_messages("anything", 20, None)
+                    .search_messages("anything", 20, None, false)
                     .await
                     .expect("call should succeed for the registered user");
             })
@@ -3331,12 +3457,12 @@ pub(crate) mod tests {
         let s2 = std::sync::Arc::clone(&s1);
         workforce_agent::runner::CURRENT_USER_ID
             .scope("kingsley".to_string(), async {
-                s1.search_messages("a", 20, None).await.unwrap();
+                s1.search_messages("a", 20, None, false).await.unwrap();
             })
             .await;
         workforce_agent::runner::CURRENT_USER_ID
             .scope("brian".to_string(), async {
-                s2.search_messages("a", 20, None).await.unwrap();
+                s2.search_messages("a", 20, None, false).await.unwrap();
             })
             .await;
     }
@@ -3347,7 +3473,7 @@ pub(crate) mod tests {
         let surface =
             SlackSurface::with_store("xoxb-bot", store as _, "allan", "http://invalid.test");
         let err = surface
-            .search_messages("a", 20, None)
+            .search_messages("a", 20, None, false)
             .await
             .expect_err("must refuse without identity");
         let msg = err.to_string();
@@ -3365,7 +3491,7 @@ pub(crate) mod tests {
         let err = workforce_agent::runner::CURRENT_USER_ID
             .scope("brian".to_string(), async move {
                 surface
-                    .search_messages("a", 20, None)
+                    .search_messages("a", 20, None, false)
                     .await
                     .expect_err("must refuse without registered token")
             })
@@ -3386,7 +3512,7 @@ pub(crate) mod tests {
         let err = workforce_agent::runner::CURRENT_USER_ID
             .scope("brian".to_string(), async move {
                 surface
-                    .search_messages("a", 20, None)
+                    .search_messages("a", 20, None, false)
                     .await
                     .expect_err("must refuse — agent-shared fallback would leak identity")
             })
@@ -4077,7 +4203,10 @@ pub(crate) mod tests {
 
         let page = workforce_agent::runner::CURRENT_USER_ID
             .scope("kingsley".to_string(), async move {
-                surface.search_messages("anything", 20, None).await.unwrap()
+                surface
+                    .search_messages("anything", 20, None, false)
+                    .await
+                    .unwrap()
             })
             .await;
         assert_eq!(page.matches[0].text, "ask @Sam Carter about a < b");
@@ -4612,5 +4741,31 @@ pub(crate) mod tests {
         let surface = SlackSurface::with_base_url("xoxb-bot", server.uri());
         surface.set_home_team_id("T_HOME".into());
         assert!(surface.is_external_sender("U_GHOST").await.is_err());
+    }
+
+    #[test]
+    fn a_search_match_says_whether_it_is_a_dm_whom_it_mentions_and_its_thread() {
+        let dm = message_match_from_json(&serde_json::json!({
+            "type": "im",
+            "ts": "1700.02",
+            "user": "U_ANN",
+            "channel": {"id": "D123", "name": "U_ME"},
+            "text": "can you look at this?",
+            "permalink": "https://acme.slack.com/archives/D123/p170002",
+        }));
+        assert!(dm.dm);
+        assert!(dm.mentions.is_empty());
+        assert_eq!(dm.thread_ts, None);
+        let reply = message_match_from_json(&serde_json::json!({
+            "type": "message",
+            "ts": "1700.09",
+            "user": "U_ANN",
+            "channel": {"id": "C9", "name": "ops"},
+            "text": "<@U_ME> and <@U_BO|bo>, which fix?",
+            "permalink": "https://acme.slack.com/archives/C9/p170009?thread_ts=1700.01&cid=C9",
+        }));
+        assert!(!reply.dm);
+        assert_eq!(reply.mentions, ["U_BO", "U_ME"]);
+        assert_eq!(reply.thread_ts.as_deref(), Some("1700.01"));
     }
 }

@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
 use workforce_identity::store::IdentityFilter;
-use workforce_identity::team::TeamStore;
+use workforce_identity::team::{Team, TeamStore};
 use workforce_identity::types::{Identity, IdentityRole, IdentityStatus, ProvisioningSource};
 
 use crate::gateway::GatewayState;
@@ -202,6 +202,38 @@ pub(crate) fn require_self_or_admin(
     ))
 }
 
+/// Allow reading `target`'s identity in full: to that person, a manager or
+/// admin, or whoever may assign roles. A suspended caller reads only their own.
+async fn require_identity_reader(
+    state: &GatewayState,
+    headers: &axum::http::HeaderMap,
+    target: uuid::Uuid,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let caller = crate::gateway::resolve_caller_context(state, headers, None).await;
+    if !caller.is_authenticated() {
+        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    }
+    let principal = crate::gateway::gateway_principal(&caller, state.identity_store.as_ref());
+    let manages =
+        principal.status != IdentityStatus::Suspended && principal.role.can_manage_teams();
+    let assigns_roles = || {
+        crate::authz::enforce(
+            &principal,
+            crate::authz::Capability::RolesAssign,
+            &crate::authz::capability_matrix(),
+        )
+        .is_ok()
+    };
+    if caller.owns(&target.to_string()) || manages || assigns_roles() {
+        Ok(())
+    } else {
+        Err(err(
+            StatusCode::FORBIDDEN,
+            "You can only view your own details",
+        ))
+    }
+}
+
 fn require_store(
     state: &GatewayState,
 ) -> Result<&Arc<dyn workforce_identity::store::IdentityStore>, (StatusCode, Json<serde_json::Value>)>
@@ -223,6 +255,53 @@ fn require_team_store(
             "Team service not configured",
         )
     })
+}
+
+/// Allow acting for a team `creator` made: to a manager or an admin for
+/// anyone's, and to `creator` for their own. Anyone else is told `refusal`.
+fn require_team_rights(
+    state: &GatewayState,
+    claims: &crate::jwt::Claims,
+    creator: uuid::Uuid,
+    refusal: &str,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let caller = claims.identity_id.as_deref();
+    let suspended =
+        caller.and_then(|id| crate::standing::suspended(state.identity_store.as_ref(), id));
+    if suspended.is_some() {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "You are suspended, so you can't change teams",
+        ));
+    }
+    if claims.role.can_manage_teams() || caller == Some(creator.to_string().as_str()) {
+        Ok(())
+    } else {
+        Err(err(StatusCode::FORBIDDEN, refusal))
+    }
+}
+
+/// Team `id`, for a caller who may manage it, and the store that keeps it.
+fn require_managed_team<'a>(
+    state: &'a GatewayState,
+    headers: &axum::http::HeaderMap,
+    id: &str,
+) -> Result<(&'a Arc<dyn TeamStore>, Team), (StatusCode, Json<serde_json::Value>)> {
+    let claims = require_auth(state, headers)?;
+    let store = require_team_store(state)?;
+    let team_id =
+        uuid::Uuid::parse_str(id).map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid team ID"))?;
+    let team = store
+        .get_team(team_id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Team not found"))?;
+    require_team_rights(
+        state,
+        &claims,
+        team.creator_id,
+        "Only the team's creator, a manager or an admin can change this team",
+    )?;
+    Ok((store, team))
 }
 
 // ── Identity Endpoints ──────────────────────────────────────────────
@@ -264,7 +343,7 @@ pub async fn list_identities(
     Query(query): Query<IdentityListQuery>,
     State(state): State<Arc<GatewayState>>,
 ) -> ApiResult<serde_json::Value> {
-    require_auth(&state, &headers)?;
+    require_roles_assign(&state, &headers).await?;
     let store = require_store(&state)?;
     let filter = identity_filter_from_query(&query);
     let identities = store
@@ -298,15 +377,69 @@ pub async fn list_identities(
     })))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct DirectoryQuery {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+/// `person`'s name as everyone may see it. Pairing and some sign-ins name a
+/// person by their email, of which only the part before the `@` is shown.
+fn directory_name(person: &Identity) -> &str {
+    let name = person.display_name.trim();
+    match name.split_once('@') {
+        Some((local, _)) if !local.is_empty() && !name.contains(char::is_whitespace) => local,
+        _ => name,
+    }
+}
+
+/// `GET /api/identity/directory`: everyone's id and display name, for any
+/// signed-in person to pick from. It takes no search, since the store's also
+/// matches emails and would confirm one to whoever guesses it.
+pub async fn list_directory(
+    headers: axum::http::HeaderMap,
+    Query(query): Query<DirectoryQuery>,
+    State(state): State<Arc<GatewayState>>,
+) -> ApiResult<serde_json::Value> {
+    require_auth(&state, &headers)?;
+    let store = require_store(&state)?;
+    let filter = identity_filter_from_query(&IdentityListQuery {
+        limit: query.limit,
+        offset: query.offset,
+        search: None,
+    });
+    let people: Vec<serde_json::Value> = store
+        .list(&filter)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+        .iter()
+        .map(|person| {
+            serde_json::json!({
+                "id": person.id.to_string(),
+                "display_name": directory_name(person),
+            })
+        })
+        .collect();
+    let total = store
+        .count_filtered(&filter)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+
+    Ok(Json(serde_json::json!({
+        "people": people,
+        "total": total,
+        "limit": filter.limit,
+        "offset": filter.offset,
+    })))
+}
+
 pub async fn get_identity(
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
 ) -> ApiResult<serde_json::Value> {
-    require_auth(&state, &headers)?;
-    let store = require_store(&state)?;
     let uuid = uuid::Uuid::parse_str(&id)
         .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid identity ID"))?;
+    require_identity_reader(&state, &headers, uuid).await?;
+    let store = require_store(&state)?;
 
     let identity = store
         .get_by_id(uuid)
@@ -672,12 +805,18 @@ pub async fn create_team(
     State(state): State<Arc<GatewayState>>,
     Json(req): Json<CreateTeamRequest>,
 ) -> ApiResult<serde_json::Value> {
-    require_auth(&state, &headers)?;
+    let claims = require_auth(&state, &headers)?;
     let store = require_team_store(&state)?;
     let creator_id = uuid::Uuid::parse_str(&req.creator_id)
         .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid creator_id"))?;
+    require_team_rights(
+        &state,
+        &claims,
+        creator_id,
+        "You can only create a team as yourself",
+    )?;
 
-    let team = workforce_identity::team::Team::new(req.name, creator_id);
+    let team = Team::new(req.name, creator_id);
     store
         .create_team(&team)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
@@ -700,15 +839,7 @@ pub async fn update_team(
     State(state): State<Arc<GatewayState>>,
     Json(req): Json<UpdateTeamRequest>,
 ) -> ApiResult<serde_json::Value> {
-    require_auth(&state, &headers)?;
-    let store = require_team_store(&state)?;
-    let uuid =
-        uuid::Uuid::parse_str(&id).map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid team ID"))?;
-
-    let mut team = store
-        .get_team(uuid)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Team not found"))?;
+    let (store, mut team) = require_managed_team(&state, &headers, &id)?;
 
     if let Some(name) = req.name {
         team.name = name;
@@ -727,25 +858,17 @@ pub async fn delete_team(
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
 ) -> ApiResult<serde_json::Value> {
-    require_auth(&state, &headers)?;
-    let store = require_team_store(&state)?;
-    let uuid =
-        uuid::Uuid::parse_str(&id).map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid team ID"))?;
-
-    let team = store
-        .get_team(uuid)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Team not found"))?;
+    let (store, team) = require_managed_team(&state, &headers, &id)?;
 
     store
-        .delete_team(uuid)
+        .delete_team(team.id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
 
     tracing::info!(
-        team_id = %uuid,
+        team_id = %team.id,
         creator_id = %team.creator_id,
         "Team deleted — agents with owner_id={} should be reassigned via config",
-        uuid
+        team.id
     );
 
     Ok(Json(serde_json::json!({
@@ -765,17 +888,9 @@ pub async fn add_team_member(
     State(state): State<Arc<GatewayState>>,
     Json(req): Json<MemberRequest>,
 ) -> ApiResult<serde_json::Value> {
-    require_auth(&state, &headers)?;
-    let store = require_team_store(&state)?;
-    let team_id =
-        uuid::Uuid::parse_str(&id).map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid team ID"))?;
+    let (store, mut team) = require_managed_team(&state, &headers, &id)?;
     let member_id = uuid::Uuid::parse_str(&req.identity_id)
         .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid identity_id"))?;
-
-    let mut team = store
-        .get_team(team_id)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Team not found"))?;
 
     if !team.add_member(member_id) {
         return Err(err(StatusCode::CONFLICT, "Already a member"));
@@ -793,17 +908,9 @@ pub async fn remove_team_member(
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
 ) -> ApiResult<serde_json::Value> {
-    require_auth(&state, &headers)?;
-    let store = require_team_store(&state)?;
-    let team_id =
-        uuid::Uuid::parse_str(&id).map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid team ID"))?;
+    let (store, mut team) = require_managed_team(&state, &headers, &id)?;
     let member_uuid = uuid::Uuid::parse_str(&member_id)
         .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid member ID"))?;
-
-    let mut team = store
-        .get_team(team_id)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Team not found"))?;
 
     if !team.remove_member(member_uuid) {
         return Err(err(StatusCode::NOT_FOUND, "Not a member"));
@@ -816,25 +923,23 @@ pub async fn remove_team_member(
     Ok(Json(serde_json::json!({ "status": "member_removed" })))
 }
 
+/// `POST /api/identity/teams/{id}/join-requests`: the caller asks to join.
 pub async fn request_join_team(
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
-    Json(req): Json<MemberRequest>,
 ) -> ApiResult<serde_json::Value> {
-    require_auth(&state, &headers)?;
+    let (applicant, _) = require_person(&state, &headers)?;
     let store = require_team_store(&state)?;
     let team_id =
         uuid::Uuid::parse_str(&id).map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid team ID"))?;
-    let identity_id = uuid::Uuid::parse_str(&req.identity_id)
-        .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid identity_id"))?;
 
     let mut team = store
         .get_team(team_id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Team not found"))?;
 
-    if !team.request_join(identity_id) {
+    if !team.request_join(applicant) {
         return Err(err(
             StatusCode::CONFLICT,
             "Already a member or request pending",
@@ -853,18 +958,13 @@ pub async fn approve_join_request(
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
 ) -> ApiResult<serde_json::Value> {
-    require_auth(&state, &headers)?;
-    let store = require_team_store(&state)?;
-    let team_id =
-        uuid::Uuid::parse_str(&id).map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid team ID"))?;
+    let (store, mut team) = require_managed_team(&state, &headers, &id)?;
     let applicant = uuid::Uuid::parse_str(&applicant_id)
         .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid applicant ID"))?;
 
-    let mut team = store
-        .get_team(team_id)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Team not found"))?;
-
+    if !team.reject_join(applicant) {
+        return Err(err(StatusCode::NOT_FOUND, "No pending request"));
+    }
     team.add_member(applicant);
 
     store
@@ -879,17 +979,9 @@ pub async fn reject_join_request(
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
 ) -> ApiResult<serde_json::Value> {
-    require_auth(&state, &headers)?;
-    let store = require_team_store(&state)?;
-    let team_id =
-        uuid::Uuid::parse_str(&id).map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid team ID"))?;
+    let (store, mut team) = require_managed_team(&state, &headers, &id)?;
     let applicant = uuid::Uuid::parse_str(&applicant_id)
         .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid applicant ID"))?;
-
-    let mut team = store
-        .get_team(team_id)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Team not found"))?;
 
     if !team.reject_join(applicant) {
         return Err(err(StatusCode::NOT_FOUND, "No pending request"));

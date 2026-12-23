@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { Combobox, MultiCombobox, type ComboboxOption } from "./combobox";
-import { useIdentities } from "@/hooks/use-identities";
+import { usePeople } from "@/hooks/use-identities";
+import { personOptions } from "@/lib/people";
 import { useAgents } from "@/hooks/use-agents";
 import { useIdentityTeams } from "@/hooks/use-teams";
 import type { PermissionScope } from "@/lib/api/permissions";
@@ -23,20 +24,16 @@ function useEntityOptions(kind: EntityKind): {
   isLoading: boolean;
   isError: boolean;
 } {
-  const identities = useIdentities();
+  const people = usePeople();
   const agents = useAgents();
   const teams = useIdentityTeams();
 
   return useMemo(() => {
     if (kind === "user") {
       return {
-        isLoading: identities.isLoading,
-        isError: identities.isError,
-        options: (identities.data?.identities ?? []).map((i) => ({
-          value: i.id,
-          label: i.display_name || i.email || i.id,
-          sub: i.email ?? undefined,
-        })),
+        isLoading: people.isLoading,
+        isError: people.isError,
+        options: personOptions(people.data ?? []),
       };
     }
     if (kind === "agent") {
@@ -61,9 +58,9 @@ function useEntityOptions(kind: EntityKind): {
     };
   }, [
     kind,
-    identities.data,
-    identities.isLoading,
-    identities.isError,
+    people.data,
+    people.isLoading,
+    people.isError,
     agents.data,
     agents.isLoading,
     agents.isError,
@@ -150,12 +147,12 @@ export interface ScopeLabel {
  * cross-workspace id).
  */
 export function useScopeLabeler(): (scope: PermissionScope, scopeId: string) => ScopeLabel {
-  const identities = useIdentities();
+  const people = usePeople();
   const agents = useAgents();
   const teams = useIdentityTeams();
 
   return useMemo(() => {
-    const userMap = new Map((identities.data?.identities ?? []).map((i) => [i.id, i]));
+    const userMap = new Map((people.data ?? []).map((i) => [i.id, i]));
     const agentMap = new Map((agents.data?.agents ?? []).map((a) => [a.id, a]));
     const teamMap = new Map((teams.data?.teams ?? []).map((t) => [t.id, t]));
 
@@ -172,5 +169,5 @@ export function useScopeLabeler(): (scope: PermissionScope, scopeId: string) => 
       }
       return { label: scopeId, sub: null };
     };
-  }, [identities.data, agents.data, teams.data]);
+  }, [people.data, agents.data, teams.data]);
 }
