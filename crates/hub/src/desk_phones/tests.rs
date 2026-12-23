@@ -1,0 +1,387 @@
+//! A phone's routes as its link serves them: in memory, never on a port.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{to_bytes, Body};
+use axum::http::{Request, StatusCode};
+use futures::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::io::DuplexStream;
+use tokio_tungstenite::tungstenite::Message as Ws;
+use tokio_tungstenite::WebSocketStream;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+use uuid::Uuid;
+use workforce_common::channels::desk::DeskSignal;
+use workforce_desk::floor::DecideRef;
+use workforce_desk::phone_store::NewPhone;
+use workforce_desk::store::build_pool;
+use workforce_identity::types::{Identity, IdentityRole, IdentityStatus};
+use workforce_phone_link::{LinkKeys, Secret};
+use workforce_postgres::test_support::with_test_pool;
+use workforce_postgres::PostgresPool;
+
+use super::*;
+use crate::agent_registry::AgentRegistry;
+use crate::approvals::store::{PendingApprovalStore, SqlitePendingApprovalStore};
+use crate::approvals::trust::testing::{Books, EXPLAIN};
+use crate::broadcast::BroadcastMessage;
+use crate::desk_crew::tests::{agent, desk, hub_with};
+use crate::desk_floor::Choice;
+
+struct Hub {
+    phones: DeskPhones,
+    person: String,
+    /// Another copy of the hub's, on the same database.
+    other: Desk,
+}
+
+/// A hub running Desk with one agent, Scout, held by one person.
+async fn hub(pool: PostgresPool, dir: &std::path::Path) -> Hub {
+    let (scout, _llm) = agent(dir, "scout", "ok").await;
+    let state = hub_with(&[scout], None);
+    let person = Identity::new("Sam", IdentityRole::SystemAdmin);
+    state
+        .identity_store
+        .as_ref()
+        .unwrap()
+        .create(&person)
+        .unwrap();
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let other = desk(pool.clone(), &elsewhere).await;
+    let desk = desk(pool, dir).await;
+    let crew = crate::desk_crew::CrewHub::start(
+        Arc::clone(&state),
+        desk.clone(),
+        crate::desk_crew::Timing::default(),
+        CancellationToken::new(),
+    );
+    Hub {
+        phones: crate::desk_driver::served_with(&state, &Default::default(), desk, crew, None),
+        person: person.id.to_string(),
+        other,
+    }
+}
+
+impl Hub {
+    async fn paired(&self, may_run: bool) -> Uuid {
+        let store = self.other.store();
+        let offer = store.phone_offer_put(&self.person, &Secret::generate());
+        let offer = offer.await.unwrap().id;
+        store.phone_offer_claim(offer).await.unwrap();
+        let phone = NewPhone {
+            name: "Pocket".into(),
+            link_key: LinkKeys::generate().unwrap().public(),
+            approval_key: None,
+            pass: Secret::generate(),
+            may_run,
+        };
+        let paired = store.phone_pair(&self.person, offer, &phone).await.unwrap();
+        paired.unwrap().id
+    }
+}
+
+/// `app`'s answer to a request that carries the hub's own token every way
+/// one can be.
+async fn ask(app: &Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", "Bearer gateway-token")
+        .header("cookie", "token=gateway-token")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let answer = app.clone().oneshot(request).await.unwrap();
+    let status = answer.status();
+    let bytes = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_reaches_what_is_marked_for_it_as_its_person_and_nothing_else() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let id = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+
+        for path in [
+            "/api/desk/sessions",
+            "/api/desk/layout",
+            "/api/desk/needs-you",
+            "/api/desk/conversations",
+            "/api/desk/conversations?token=gateway-token",
+            "/api/desk/conversations/scout",
+        ] {
+            let (status, said) = ask(&app, "GET", path, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {said}");
+        }
+        let (status, agents) = ask(&app, "GET", "/api/agents", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(agents["agents"][0]["id"], "scout");
+        let (status, floor) = ask(&app, "GET", "/api/desk/floor", Value::Null).await;
+        assert_eq!(
+            (status, &floor["error"]),
+            (StatusCode::NOT_FOUND, &json!("no_floor")),
+            "let in: this hub keeps no floor"
+        );
+
+        let one = format!("/api/desk/phones/{id}");
+        for (method, path, body) in [
+            ("GET", "/api/desk/providers", Value::Null),
+            ("GET", "/api/desk/phones", Value::Null),
+            ("PATCH", one.as_str(), json!({ "mayRun": true })),
+            ("DELETE", one.as_str(), Value::Null),
+            ("PUT", "/api/desk/phones/may-run", json!({ "mayRun": true })),
+            ("POST", "/api/desk/run", json!({})),
+            ("GET", "/api/desk/none-such", Value::Null),
+            ("GET", "/api/desk//sessions", Value::Null),
+        ] {
+            let (status, said) = ask(&app, method, path, body).await;
+            assert_eq!(
+                (status, &said["code"]),
+                (StatusCode::FORBIDDEN, &json!("phone_not_allowed")),
+                "{method} {path}: {said}"
+            );
+        }
+        let start = json!({ "engine": "claude", "name": "s", "cwd": dir.path() });
+        let (status, said) = ask(&app, "POST", "/api/desk/sessions", start.clone()).await;
+        assert_eq!(
+            (status, &said["code"]),
+            (StatusCode::FORBIDDEN, &json!("phone_may_not_run"))
+        );
+
+        // Turned on through another copy of the hub: the next request goes by it.
+        hub.other
+            .store()
+            .phone_change(&hub.person, id, None, Some(true))
+            .await
+            .unwrap();
+        let (status, said) = ask(&app, "POST", "/api/desk/sessions", start).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+
+        let removed = hub.other.store().phone_remove(&hub.person, id);
+        assert!(removed.await.unwrap());
+        let (status, said) = ask(&app, "GET", "/api/desk/sessions", Value::Null).await;
+        assert_eq!(
+            (status, &said["code"]),
+            (StatusCode::FORBIDDEN, &json!("phone_removed"))
+        );
+        assert_eq!(
+            hub.phones.connect(id).await.err(),
+            Some(PhoneRefused::Removed)
+        );
+    })
+    .await;
+}
+
+/// The one end of a link the hub serves a phone's routes on.
+struct Link(Option<DuplexStream>);
+
+impl axum::serve::Listener for Link {
+    type Io = DuplexStream;
+    type Addr = ();
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.0.take() {
+            Some(io) => (io, ()),
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(())
+    }
+}
+
+impl Hub {
+    /// Phone `id`'s socket for what changed, over its link.
+    async fn linked(&self, id: Uuid) -> WebSocketStream<DuplexStream> {
+        let app = self.phones.router(&self.phones.connect(id).await.unwrap());
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move { axum::serve(Link(Some(ours)), app).await });
+        tokio_tungstenite::client_async("ws://phone/ws/desk", theirs)
+            .await
+            .unwrap()
+            .0
+    }
+}
+
+/// What the hub says next, None once it ends.
+async fn heard(ws: &mut WebSocketStream<DuplexStream>) -> Option<Value> {
+    let next = tokio::time::timeout(Duration::from_secs(10), ws.next()).await;
+    match next.expect("a frame in time") {
+        Some(Ok(Ws::Text(t))) => Some(serde_json::from_str(&t).unwrap()),
+        Some(Ok(Ws::Close(_)) | Err(_)) | None => None,
+        Some(Ok(other)) => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspended_persons_phone_is_refused_and_its_open_link_ends() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let id = hub.paired(true).await;
+        let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+        let mut link = hub.linked(id).await;
+        assert_eq!(heard(&mut link).await.unwrap()["type"], "hello");
+
+        let people = hub.phones.state.identity_store.as_ref().unwrap();
+        let mut person = people
+            .get_by_id(hub.person.parse().unwrap())
+            .unwrap()
+            .unwrap();
+        person.status = IdentityStatus::Suspended;
+        people.update(&person).unwrap();
+
+        let (status, said) = ask(&app, "GET", "/api/desk/sessions", Value::Null).await;
+        assert_eq!(
+            (status, &said["code"]),
+            (StatusCode::FORBIDDEN, &json!("phone_not_allowed"))
+        );
+        assert_eq!(
+            hub.phones.connect(id).await.err(),
+            Some(PhoneRefused::NotAllowed)
+        );
+        assert_eq!(heard(&mut link).await, None);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phones_hub_link_is_served_in_memory_says_what_changed_and_ends_with_it() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let id = hub.paired(false).await;
+        let mut ws = hub.linked(id).await;
+        let mut said = async || heard(&mut ws).await;
+        assert_eq!(said().await.unwrap()["type"], "hello");
+        for signal in [DeskSignal::Usage, DeskSignal::Read] {
+            let moved = match signal {
+                DeskSignal::Read => {
+                    BroadcastMessage::desk_changed_in(signal, &hub.person, "scout", "desk")
+                }
+                _ => BroadcastMessage::desk_signal(signal, Some(&hub.person)),
+            };
+            hub.phones.state.broadcast_tx.send(moved).unwrap();
+        }
+        assert_eq!(
+            said().await.unwrap()["type"],
+            "read_changed",
+            "nothing of its plans' usage, which a phone may not read"
+        );
+        let removed = hub.other.store().phone_remove(&hub.person, id);
+        assert!(removed.await.unwrap());
+        assert_eq!(said().await, None, "removed elsewhere, its link ends");
+        assert!(
+            ws.send(Ws::text(r#"{"type":"ping"}"#)).await.is_err() || ws.next().await.is_none()
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_allows_only_agents_asks_known_to_be_undoable_and_denies_any() {
+    use workforce_agent::tools::view::Undo;
+    let dir = tempfile::tempdir().unwrap();
+    let service = crate::serve::testing::plain_service(dir.path()).await;
+    for (name, undo) in [
+        (EXPLAIN, Undo::Undoable),
+        ("books.explanation_unexplain", Undo::Delete),
+        ("books.payment_note", Undo::Payment),
+    ] {
+        service.tools.register(Arc::new(Books { name, undo }));
+    }
+    let store: Arc<dyn PendingApprovalStore> =
+        Arc::new(SqlitePendingApprovalStore::in_memory().unwrap());
+    let ask = |agent: &str, tool: &str| {
+        let core = workforce_agent::runner::PendingApprovalCore {
+            request_id: Uuid::new_v4().to_string(),
+            agent_id: agent.into(),
+            tool_name: tool.into(),
+            tool_input: json!({ "workspace": "Acme" }),
+            ..crate::approvals::store::asked_on_its_own()
+        };
+        let until = chrono::Utc::now() + chrono::Duration::hours(1);
+        store.insert_core(&core, None, None, until).unwrap();
+        core.request_id
+    };
+    let me = service.agent_id.to_string();
+    let (undoable, delete, payment, unheard, elsewhere) = (
+        ask(&me, EXPLAIN),
+        ask(&me, "books.explanation_unexplain"),
+        ask(&me, "books.payment_note"),
+        ask(&me, "notes.page_create"),
+        ask("gone", EXPLAIN),
+    );
+    service.set_pending_approval_store(Arc::clone(&store));
+    let registry = AgentRegistry::single(service);
+    let routed = |id: &str| DecideRef::Routed {
+        request_id: id.into(),
+        chat: None,
+        from: None,
+    };
+    let batch = |ids: &[&String]| DecideRef::Batch {
+        batch: "b".into(),
+        request_ids: ids.iter().map(|id| id.to_string()).collect(),
+        chat: None,
+        from: None,
+    };
+    let allowed = async |at: &DecideRef, choice| {
+        approvals::may_decide(&registry, None, at, choice)
+            .await
+            .unwrap()
+    };
+    for at in [routed(&undoable), batch(&[&undoable, &undoable])] {
+        assert_eq!(allowed(&at, Choice::Allow).await, Ok(()), "{at:?}");
+    }
+    for at in [
+        routed(&delete),
+        routed(&payment),
+        routed(&unheard),
+        routed(&elsewhere),
+        routed("no-such-request"),
+        batch(&[]),
+        batch(&[&undoable, &delete]),
+        DecideRef::Prompt {
+            agent_id: me.clone(),
+            session_id: "s1".into(),
+            request_id: "r1".into(),
+        },
+        DecideRef::Config {
+            agent_id: me.clone(),
+            hash: "h".into(),
+        },
+        DecideRef::Breaker {
+            subject: "pool:desk".into(),
+        },
+        DecideRef::Plan {
+            plan: Uuid::new_v4(),
+            revision: 1,
+        },
+        DecideRef::Hand {
+            agent: "hub/scout".into(),
+        },
+        DecideRef::Session {
+            session_id: Uuid::new_v4(),
+            approval_id: Uuid::new_v4(),
+        },
+        DecideRef::Other,
+    ] {
+        for choice in [Choice::Allow, Choice::AllowForSession] {
+            assert_eq!(
+                allowed(&at, choice).await,
+                Err(PhoneRefused::NeedsFaceId),
+                "{at:?}"
+            );
+        }
+        for choice in [Choice::Deny, Choice::Cancel] {
+            assert_eq!(allowed(&at, choice).await, Ok(()), "{at:?}");
+        }
+    }
+}

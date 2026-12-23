@@ -135,6 +135,11 @@ pub(super) fn answers(item: &OpenItem, answer: &str) -> bool {
     answer_of(item, answer).is_some()
 }
 
+/// Whether `answer` to `item` raises the person's plan limit.
+pub(super) fn raises(item: &OpenItem, answer: &str) -> bool {
+    matches!(answer_of(item, answer), Some(Answer::Raise(_)))
+}
+
 /// "09:00" today, "Fri 09:00" within the week, else "Fri 4 Dec 09:00", in
 /// the person's time.
 pub(crate) fn at_time(t: DateTime<Utc>, now: DateTime<Utc>, tz: chrono_tz::Tz) -> String {
@@ -743,6 +748,8 @@ pub(super) mod tests {
             "not a plan-limit ask"
         );
         assert!(answers(&offers, "Keep"));
+        assert!(!raises(&offers, "Keep"));
+        assert!(raises(&offers, "Raise to 95%"));
     }
 
     #[test]

@@ -98,7 +98,7 @@ async fn caller(
     headers: &HeaderMap,
     token: Option<&str>,
 ) -> Result<(String, Arc<dyn LibraryStore>), ConversationError> {
-    let person = HubConversations(Arc::clone(state))
+    let person = HubConversations::new(Arc::clone(state))
         .person(headers, token)
         .await?;
     let store = super::installed()

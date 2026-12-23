@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
-use workforce_agent::tools::view::trustable_view;
+use workforce_agent::tools::view::{trustable_view, ApprovalView};
 use workforce_common::admin::AuditOutcome;
 use workforce_common::telemetry::TelemetryStore;
 
@@ -37,6 +37,16 @@ pub(crate) enum Refused {
     Failed(eyre::Report),
 }
 
+/// How `row`'s call is shown, when its agent's own tool declares it undoable
+/// ([`trustable_view`]); none for any other, or one that can't be told.
+pub(crate) fn undoable(registry: &AgentRegistry, row: &PendingApproval) -> Option<ApprovalView> {
+    if !super::resumes(row) {
+        return None;
+    }
+    let service = registry.get(&row.agent_id)?;
+    trustable_view(&service.tools, &row.tool_name, &row.tool_input)
+}
+
 /// The trust `person` may give for `rows`, the requests of one batch: its
 /// agent's calls of its tool on its connection, when every one is the
 /// person's own ask or a system job's, asked of them alone, and trustable
@@ -47,8 +57,7 @@ pub(crate) fn offered(
     person: &str,
     rows: &[PendingApproval],
 ) -> Option<Trust> {
-    let first = rows.first().filter(|_| rows.iter().all(super::resumes))?;
-    let service = registry.get(&first.agent_id)?;
+    let first = rows.first()?;
     let theirs_alone = |row: &PendingApproval| {
         store.targets(&row.request_id).is_ok_and(|targets| {
             !targets.is_empty() && targets.iter().all(|t| t.approver_id == person)
@@ -61,7 +70,7 @@ pub(crate) fn offered(
                 && row.agent_id == first.agent_id
                 && row.tool_name == first.tool_name
                 && theirs_alone(row))
-            .then(|| trustable_view(&service.tools, &row.tool_name, &row.tool_input))
+            .then(|| undoable(registry, row))
             .flatten()
             .map(|view| view.connection)
         })

@@ -24,6 +24,7 @@ use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 use workforce_common::channels::desk::{DeskDelivered, DeskSignal};
+use workforce_desk::phone::{gone, Phone};
 
 use crate::broadcast::{BroadcastMessage, DESK_DELIVERED};
 use crate::gateway::{authenticate_ws, desk_features, ws_token, GatewayState};
@@ -52,6 +53,24 @@ enum LinkFrame<'a> {
 }
 
 impl<'a> LinkFrame<'a> {
+    /// Whether a phone hears it: what it says changed is on a route a phone
+    /// may read ([`crate::desk_phones::routes`]).
+    fn for_phones(&self) -> bool {
+        match self {
+            Self::Hello { .. }
+            | Self::DeskDelivered(_)
+            | Self::FloorChanged
+            | Self::ReadChanged { .. }
+            | Self::ChannelsChanged { .. }
+            | Self::Pong => true,
+            Self::UsageChanged
+            | Self::NoticesChanged
+            | Self::LibraryChanged
+            | Self::CalendarsChanged
+            | Self::TalksChanged => false,
+        }
+    }
+
     /// The frame `signal`, as `msg` carries it, is sent as.
     fn signal(signal: DeskSignal, msg: &'a BroadcastMessage) -> Self {
         match signal {
@@ -144,9 +163,53 @@ pub(crate) async fn handler(
     bounded(ws, LINK_MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
-            run(socket, state, listener, token).await
+            run(socket, state, listener, By::Token(token)).await
         })
         .into_response()
+}
+
+/// [`handler`] on the routes built for a phone: its person's link, whatever
+/// the request carries, for as long as the phone is let in.
+pub(crate) async fn phone_handler(
+    ws: WebSocketUpgrade,
+    State((state, phone)): State<(Arc<GatewayState>, Phone)>,
+) -> Response {
+    let person = match phone.standing().await {
+        Ok(allowed) => allowed.person,
+        Err(refused) => return refused.into_response(),
+    };
+    let listener = Listener {
+        holds: holds(&state, &person),
+        identity: person,
+    };
+    bounded(ws, LINK_MAX_MESSAGE)
+        .on_upgrade(move |socket| run(socket, state, listener, By::Phone(phone)))
+        .into_response()
+}
+
+/// What a link was admitted with.
+enum By {
+    Token(String),
+    Phone(Phone),
+}
+
+impl By {
+    fn phone(&self) -> Option<&Phone> {
+        match self {
+            Self::Phone(phone) => Some(phone),
+            Self::Token(_) => None,
+        }
+    }
+
+    /// Whether it still names `person`.
+    async fn names(&self, state: &GatewayState, person: &str) -> bool {
+        match self {
+            Self::Token(token) => authenticate_ws(state, token)
+                .await
+                .is_ok_and(|caller| caller.identity_id.as_deref() == Some(person)),
+            Self::Phone(phone) => phone.standing().await.is_ok_and(|a| a.person == person),
+        }
+    }
 }
 
 /// The largest message a hub link takes: its client only pings.
@@ -161,12 +224,13 @@ fn holds(state: &GatewayState, identity: &str) -> bool {
     )
 }
 
-/// Whether `token` still names `listener`'s person, read again on each ping
-/// so a revoked device, an expired token or a suspension ends their link;
-/// and, when it does, whether they hold the hub now.
-async fn still_theirs(state: &GatewayState, token: &str, listener: &Listener) -> Option<bool> {
-    let caller = authenticate_ws(state, token).await.ok()?;
-    (caller.identity_id.as_deref() == Some(listener.identity.as_str()))
+/// Whether what the link was admitted `by` still names `listener`'s person,
+/// read again on each ping so a revoked device, an expired token or a
+/// suspension ends their link; and, when it does, whether they hold the hub
+/// now.
+async fn still_theirs(state: &GatewayState, by: &By, listener: &Listener) -> Option<bool> {
+    by.names(state, &listener.identity)
+        .await
         .then(|| holds(state, &listener.identity))
 }
 
@@ -186,7 +250,7 @@ async fn send(
 /// Serve one link until either side ends it. A link that falls behind the
 /// broadcast is closed rather than left silently short of signals: the Desk
 /// reconnects and drains what changed since.
-async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener, token: String) {
+async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener, by: By) {
     let (mut sender, mut receiver) = socket.split();
     let mut broadcasts = state.broadcast_tx.subscribe();
     let hello = LinkFrame::Hello {
@@ -197,9 +261,15 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
     }
     loop {
         tokio::select! {
+            () = gone(by.phone()) => {
+                let _ = sender.send(Message::Close(None)).await;
+                return;
+            }
             broadcast = broadcasts.recv() => match broadcast {
                 Ok(msg) => {
-                    if let Some(frame) = admitted(&msg, &listener) {
+                    let frame = admitted(&msg, &listener)
+                        .filter(|f| by.phone().is_none() || f.for_phones());
+                    if let Some(frame) = frame {
                         if !send(&mut sender, &frame).await {
                             return;
                         }
@@ -215,7 +285,7 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
             incoming = receiver.next() => match incoming {
                 Some(Ok(Message::Text(text))) => match serde_json::from_str::<LinkRequest>(&text) {
                     Ok(LinkRequest::Ping) => {
-                        let Some(holds) = still_theirs(&state, &token, &listener).await else {
+                        let Some(holds) = still_theirs(&state, &by, &listener).await else {
                             return;
                         };
                         listener.holds = holds;

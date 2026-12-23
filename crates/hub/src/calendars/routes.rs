@@ -154,7 +154,7 @@ async fn caller(
     headers: &HeaderMap,
     token: Option<&str>,
 ) -> Result<Caller, ConversationError> {
-    let person = HubConversations(Arc::clone(&routes.gateway))
+    let person = HubConversations::new(Arc::clone(&routes.gateway))
         .person(headers, token)
         .await?;
     let parts = routes

@@ -36,6 +36,7 @@ use workforce_desk::{
 use crate::agent_llm::vault_provider_name;
 use crate::credentials::{how_to_add, Caller, Legacy};
 use crate::desk_key_check::{refusal, Live, TestCall, Tried};
+use crate::desk_phones::DeskPhones;
 use crate::desk_tools::DeskTool;
 use crate::gateway::{resolve_caller_context, GatewayState};
 use crate::hub_core::logins::install_pool;
@@ -1190,11 +1191,12 @@ pub async fn mount(
     config: &WorkforceConfig,
     cancel: CancellationToken,
 ) -> Result<Router> {
+    let floor_sources = crate::desk_floor::Sources::installed()
+        .map(|sources| sources.reading_plans(state, cancel.clone()));
     let app = app.merge(crate::gateway::hardened(
         crate::surface_allows::routes(Arc::clone(state)).merge(crate::desk_floor::router(
             Arc::clone(state),
-            crate::desk_floor::Sources::installed()
-                .map(|sources| sources.reading_plans(state, cancel.clone())),
+            floor_sources.clone(),
         )),
     ));
     if let Some(floor) = crate::floor::installed() {
@@ -1341,7 +1343,6 @@ pub async fn mount(
         Arc::clone(state),
         Some(Arc::clone(&crew)),
     )));
-    let voice = Realtime::new(Arc::new(VaultKeys::new(state.vault.clone())));
     let app = app.merge(crate::gateway::hardened(crate::desk_connections::install(
         state,
         config,
@@ -1402,12 +1403,34 @@ pub async fn mount(
     knows_sync.start(cancel_sync);
     let app = app.merge(crate::gateway::hardened(knows_routes));
     let native = Arc::clone(&crew.native);
-    let app = app.merge(desk_api(workforce_desk::router(
+    let phones = served_with(state, config, desk, crew, floor_sources);
+    let app = app.merge(desk_api(
+        phones.desk_routes(Arc::new(SystemAdmins(Arc::clone(state)))),
+    ));
+    crate::desk_phones::install(phones);
+    // On a machine, Desk's native side reaching it by any route is seen,
+    // so a Desk that never asks for its sessions' issue calls is known to
+    // be older.
+    Ok(match is_machine(&config.desk) {
+        true => crate::desk_crew::relay::noting_native(app, state.auth_token.clone(), native),
+        false => app,
+    })
+}
+
+/// What this hub serves its Desk with, on its own port and to its phones.
+pub(crate) fn served_with(
+    state: &Arc<GatewayState>,
+    config: &WorkforceConfig,
+    desk: Desk,
+    crew: Arc<dyn workforce_desk::crew::Crew>,
+    floor: Option<crate::desk_floor::Sources>,
+) -> DeskPhones {
+    DeskPhones {
+        state: Arc::clone(state),
         desk,
-        Arc::new(SystemAdmins(Arc::clone(state))),
-        Arc::new(voice),
-        Arc::new(VaultKeys::new(state.vault.clone())),
-        Arc::new(HubAccounts {
+        realtime: Arc::new(Realtime::new(Arc::new(VaultKeys::new(state.vault.clone())))),
+        speech: Arc::new(VaultKeys::new(state.vault.clone())),
+        accounts: Arc::new(HubAccounts {
             vault: state.vault.clone(),
             known: {
                 let state = Arc::clone(state);
@@ -1429,14 +1452,8 @@ pub async fn mount(
                 }),
         }),
         crew,
-    )));
-    // On a machine, Desk's native side reaching it by any route is seen,
-    // so a Desk that never asks for its sessions' issue calls is known to
-    // be older.
-    Ok(match is_machine(&config.desk) {
-        true => crate::desk_crew::relay::noting_native(app, state.auth_token.clone(), native),
-        false => app,
-    })
+        floor,
+    }
 }
 
 /// The largest request Desk's own routes take where one sets no limit of its
@@ -1445,7 +1462,7 @@ pub async fn mount(
 const DESK_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 /// Desk's own routes with the gateway's security headers and their body limit.
-fn desk_api(routes: Router) -> Router {
+pub(crate) fn desk_api(routes: Router) -> Router {
     crate::gateway::secured(routes, DESK_BODY_LIMIT)
 }
 

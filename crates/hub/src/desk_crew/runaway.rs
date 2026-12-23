@@ -67,6 +67,11 @@ pub(super) fn answers(item: &OpenItem, answer: &str) -> bool {
     answer_of(item, answer).is_some()
 }
 
+/// Whether `answer` to `item` resumes what was stopped.
+pub(super) fn resumes(item: &OpenItem, answer: &str) -> bool {
+    answer_of(item, answer) == Some(Answer::Resume)
+}
+
 /// The one line the person is asked when `work` is stopped.
 fn asked_line(work: &Work) -> String {
     format!(
@@ -205,6 +210,8 @@ mod tests {
         assert_eq!(answer_of(&item, "Resume"), None);
         assert_eq!(answer_of(&ask(&key, &[RESUME]), LEAVE), None);
         assert!(!answers(&ask("other", &[RESUME, LEAVE]), RESUME));
+        assert!(resumes(&item, RESUME));
+        assert!(!resumes(&item, LEAVE));
     }
 
     #[test]

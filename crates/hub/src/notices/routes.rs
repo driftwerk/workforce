@@ -93,7 +93,7 @@ async fn caller(
     headers: &HeaderMap,
     token: Option<&str>,
 ) -> Result<(String, Arc<dyn NoticeStore>), ConversationError> {
-    let owner = HubConversations(Arc::clone(state))
+    let owner = HubConversations::new(Arc::clone(state))
         .person(headers, token)
         .await?;
     let store = super::installed().ok_or_else(|| {
@@ -114,7 +114,7 @@ async fn prefs(
 ) -> Response {
     async {
         let (owner, store) = caller(&state, &headers, q.token.as_deref()).await?;
-        HubConversations(Arc::clone(&state)).agent(&agent)?;
+        HubConversations::new(Arc::clone(&state)).agent(&agent)?;
         let prefs = store.prefs(&owner, &agent).await.map_err(failed)?;
         Ok::<_, ConversationError>(Json(json!({ "prefs": prefs })))
     }
@@ -131,7 +131,7 @@ async fn set_prefs(
 ) -> Response {
     async {
         let (owner, store) = caller(&state, &headers, q.token.as_deref()).await?;
-        HubConversations(Arc::clone(&state)).agent(&agent)?;
+        HubConversations::new(Arc::clone(&state)).agent(&agent)?;
         if let Some(tz) = body
             .time_zone
             .as_deref()

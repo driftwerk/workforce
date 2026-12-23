@@ -254,7 +254,7 @@ fn session_of_key(key: &str) -> Option<Uuid> {
 }
 
 /// The request an approval key (`approval:{session}:{approval}`) names.
-fn approval_of_key(key: &str) -> Option<(Uuid, Uuid)> {
+pub(super) fn approval_of_key(key: &str) -> Option<(Uuid, Uuid)> {
     let mut parts = key.splitn(3, ':');
     (parts.next()? == "approval").then_some(())?;
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))

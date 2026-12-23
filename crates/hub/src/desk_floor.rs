@@ -28,17 +28,17 @@ use workforce_desk::floor::{
     self, Answer, DecideRef, Need, NeedKind, Place, Scope, Subject, Turn, Who,
 };
 use workforce_desk::model::Decision;
+use workforce_desk::phone::Phone;
 use workforce_desk::{Desk, DeskError};
 use workforce_identity::store::IdentityStore;
 
 use crate::approvals::resume::APPROVAL_DIRECTIVE;
 use crate::approvals::{PendingApproval, PendingApprovalStore};
 use crate::desk_crew::CHECK_IN;
+use crate::desk_phones::{approvals::may_decide, caller_of};
 use crate::floor::plan_reads::{PlanReads, Readings};
 use crate::floor::Installed;
-use crate::gateway::{
-    owns_session, resolve_caller_context, AuthFailure, CallerContext, GatewayState,
-};
+use crate::gateway::{owns_session, AuthFailure, CallerContext, GatewayState};
 use crate::hub_core::logins::resolve::held;
 use crate::slack_manager::RESUME_PROMPT;
 
@@ -726,19 +726,42 @@ pub(crate) async fn open_needs(
 struct Routes {
     state: Arc<GatewayState>,
     sources: Option<Sources>,
+    /// The phone every request is from, on the routes built for one.
+    phone: Option<Phone>,
 }
 
 type S = State<Arc<Routes>>;
 
 /// The floor's routes, answering 404 where the hub keeps no floor.
 pub fn router(state: Arc<GatewayState>, sources: Option<Sources>) -> Router {
+    routes(Routes {
+        state,
+        sources,
+        phone: None,
+    })
+}
+
+/// [`router`] for `phone`: its person's floor, whatever a request carries.
+pub(crate) fn phone_router(
+    state: Arc<GatewayState>,
+    sources: Option<Sources>,
+    phone: Phone,
+) -> Router {
+    routes(Routes {
+        state,
+        sources,
+        phone: Some(phone),
+    })
+}
+
+fn routes(routes: Routes) -> Router {
     Router::new()
         .route("/api/desk/floor", get(floor_view))
         .route("/api/desk/needs/decide", post(decide))
         .route("/api/desk/usage", get(usage))
         .route("/api/desk/usage/check", post(check_usage))
         .route("/api/desk/usage/work", get(work_usage))
-        .with_state(Arc::new(Routes { state, sources }))
+        .with_state(Arc::new(routes))
 }
 
 fn refusal(status: StatusCode, error: &str) -> Response {
@@ -756,7 +779,7 @@ async fn reader(
     headers: &HeaderMap,
     token: Option<&str>,
 ) -> Result<(FloorCaller, Sources), Response> {
-    let caller = resolve_caller_context(&routes.state, headers, token).await;
+    let caller = caller_of(&routes.state, routes.phone.as_ref(), headers, token).await;
     let sources = routes.sources.clone();
     let has_desk = sources.as_ref().is_some_and(|s| (s.desk)().is_some());
     let holds = holds_the_hub(
@@ -849,7 +872,7 @@ impl Choice {
         }
     }
 
-    fn decision(self) -> Decision {
+    pub(crate) fn decision(self) -> Decision {
         match self {
             Self::Allow => Decision::Allow,
             Self::Deny => Decision::Deny,
@@ -1117,6 +1140,14 @@ async fn decide(
         Ok(found) => found,
         Err(refused) => return refused,
     };
+    if r.phone.is_some() {
+        let desk = (sources.desk)();
+        match may_decide(&r.state.registry, desk.as_ref(), &body.at, body.choice).await {
+            Ok(Ok(())) => {}
+            Ok(Err(refused)) => return refused.into_response(),
+            Err(_) => return refusal(StatusCode::CONFLICT, "already_answered"),
+        }
+    }
     match answer(
         &r.state,
         &sources,

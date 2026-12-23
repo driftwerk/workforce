@@ -411,19 +411,28 @@ impl CrewHub {
         given.map(|()| "Sent.".into())
     }
 
+    /// Card `at`'s requests that still wait on the person.
+    pub(super) fn card_waiting(&self, at: &CardRef) -> Result<Vec<PendingApproval>, ItemRefused> {
+        let (Some(person), Some(store)) = (self.person(None), self.approvals()) else {
+            return Err(ItemRefused::Cant(NO_APPROVALS.into()));
+        };
+        let rows = store
+            .batch(&at.batch, &person, at.since, &at.card.to_string())
+            .map_err(|e| ItemRefused::Cant(Self::item_err(eyre::eyre!("{e}"))))?;
+        Ok(rows
+            .into_iter()
+            .filter(PendingApproval::is_pending)
+            .collect())
+    }
+
     /// Card `at`'s requests that still wait, each allowed once or denied,
     /// as the person; a skill's grant ask allowed, for everyone too, or not.
     /// Each answers only the card it is offered on.
     async fn decide_card(&self, at: &CardRef, verdict: Verdict) -> Result<(), ItemRefused> {
-        let (Some(person), Some(store)) = (self.person(None), self.approvals()) else {
+        let Some(person) = self.person(None) else {
             return Err(ItemRefused::Cant(NO_APPROVALS.into()));
         };
-        let rows: Vec<PendingApproval> = store
-            .batch(&at.batch, &person, at.since, &at.card.to_string())
-            .map_err(|e| ItemRefused::Cant(Self::item_err(eyre::eyre!("{e}"))))?
-            .into_iter()
-            .filter(PendingApproval::is_pending)
-            .collect();
+        let rows = self.card_waiting(at)?;
         let grant = |row: &PendingApproval| row.tool_name == crate::approvals::grant::TOOL;
         let decisions: Vec<(String, PermissionChoice)> = rows
             .iter()

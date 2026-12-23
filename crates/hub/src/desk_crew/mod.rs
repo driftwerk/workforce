@@ -75,6 +75,7 @@ pub(crate) mod monitors;
 mod needs_approvals;
 mod needs_collect;
 mod needs_nudge;
+mod needs_phone;
 mod needs_roundup;
 mod needs_sources;
 mod needs_you;
@@ -2256,6 +2257,14 @@ impl Crew for CrewHub {
         act: workforce_desk::crew::NeedsAct,
     ) -> Result<workforce_desk::needs_you::NeedsItem, workforce_desk::crew::ItemRefused> {
         self.me().needs_act(id, act).await
+    }
+
+    async fn phone_may_act(
+        &self,
+        id: uuid::Uuid,
+        act: &workforce_desk::crew::NeedsAct,
+    ) -> Result<(), workforce_desk::phone::PhoneRefused> {
+        self.me().phone_may(id, act).await
     }
 
     async fn needs_sources(&self) -> Result<Vec<workforce_desk::needs_you::SourceSetting>, String> {
