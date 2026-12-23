@@ -195,15 +195,41 @@ pub enum ConditionOperator {
 }
 
 /// A collection of policy rules loaded from configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PolicyConfig {
     pub rules: Vec<PolicyRule>,
+    /// The hub's fallbacks, which only tighten a catch-all `*` for a call
+    /// no rule names: none unless an admin turns one on.
+    #[serde(default)]
+    pub defaults: Vec<PolicyRule>,
 }
 
 impl PolicyConfig {
-    /// Load policy rules from a YAML file.
+    /// Load policy rules from a YAML file, refusing a connector-write
+    /// pattern that names no connector this hub knows.
     pub fn from_yaml(yaml: &str) -> eyre::Result<Self> {
-        serde_yaml::from_str(yaml).map_err(|e| eyre::eyre!("Failed to parse policy YAML: {}", e))
+        let config: Self = serde_yaml::from_str(yaml)
+            .map_err(|e| eyre::eyre!("Failed to parse policy YAML: {}", e))?;
+        let unknown = config
+            .rules
+            .iter()
+            .chain(&config.defaults)
+            .find_map(|rule| {
+                unknown_connector(rule).map(|connector| {
+                    format!(
+                        "The policy rule “{}” asks about writes to “{connector}”, which isn't a \
+                     connector this hub knows. The connectors are: {}.",
+                        rule.name,
+                        workforce_core::connector::connectors()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })
+            });
+        match unknown {
+            Some(why) => Err(eyre::eyre!(why)),
+            None => Ok(config),
+        }
     }
 
     /// Load policy rules from a YAML file path.
@@ -222,6 +248,9 @@ pub fn tool_matches(pattern: &str, tool_name: &str) -> bool {
     if pattern == DESTRUCTIVE_PATTERN {
         return is_destructive(tool_name);
     }
+    if let Some(connector) = connector_writes(pattern) {
+        return writes_to(connector, tool_name, None);
+    }
     if let Some(prefix) = pattern.strip_suffix(".*") {
         tool_name.starts_with(prefix)
             && tool_name.len() > prefix.len()
@@ -235,6 +264,40 @@ pub fn tool_matches(pattern: &str, tool_name: &str) -> bool {
 /// destructive — the target for an org-wide "confirm destructive actions"
 /// baseline rule.
 pub const DESTRUCTIVE_PATTERN: &str = "@destructive";
+
+/// Reserved tool pattern that matches a call that writes to a connected
+/// service ([`workforce_core::connector::writes`]): by name here, and by the
+/// call's own word where the policy engine has it. `@connector_write:<name>`
+/// narrows it to one connector, such as `@connector_write:freeagent`.
+pub const CONNECTOR_WRITE_PATTERN: &str = "@connector_write";
+
+/// The connector a [`CONNECTOR_WRITE_PATTERN`] narrows to: `Some(None)` for
+/// every connector, `Some(Some(name))` for one, `None` for any other pattern.
+pub fn connector_writes(pattern: &str) -> Option<Option<&str>> {
+    pattern
+        .strip_prefix(CONNECTOR_WRITE_PATTERN)
+        .and_then(|rest| match rest {
+            "" => Some(None),
+            narrowed => narrowed.strip_prefix(':').map(Some),
+        })
+}
+
+/// Whether a call of `tool`, which `said` whether it writes when it said,
+/// writes to `connector` (any connector when `None`).
+pub fn writes_to(connector: Option<&str>, tool: &str, said: Option<bool>) -> bool {
+    connector.is_none_or(|name| {
+        tool.split_once('.')
+            .is_some_and(|(prefix, _)| prefix == name)
+    }) && workforce_core::connector::writes(tool, said)
+}
+
+/// The connector `rule` asks about writes to, when this hub knows none by
+/// that name.
+fn unknown_connector(rule: &PolicyRule) -> Option<&str> {
+    connector_writes(&rule.tool)
+        .flatten()
+        .filter(|name| !workforce_core::connector::is_connector(name))
+}
 
 /// Best-effort classifier for destructive tool calls (delete / remove /
 /// destroy …) behind [`DESTRUCTIVE_PATTERN`], so one baseline rule can gate
@@ -320,6 +383,61 @@ mod tests {
             "exec.run",
         ] {
             assert!(!is_money(tool), "{tool}");
+        }
+    }
+
+    #[test]
+    fn the_connector_write_pattern_matches_writes_to_a_service_by_name() {
+        for tool in [
+            "linear.issue_create",
+            "slack.post_message",
+            "hubspot.deal_update",
+        ] {
+            assert!(tool_matches(CONNECTOR_WRITE_PATTERN, tool), "{tool}");
+        }
+        for tool in [
+            "linear.issue_get",
+            "browser.click",
+            "connections.connect",
+            "exec.run",
+        ] {
+            assert!(!tool_matches(CONNECTOR_WRITE_PATTERN, tool), "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_narrowed_connector_write_pattern_matches_that_connectors_writes_alone() {
+        let freeagent = format!("{CONNECTOR_WRITE_PATTERN}:freeagent");
+        assert!(tool_matches(&freeagent, "freeagent.invoice_create"));
+        assert!(!tool_matches(&freeagent, "freeagent.invoice_list"));
+        assert!(!tool_matches(&freeagent, "linear.issue_create"));
+        assert_eq!(connector_writes(CONNECTOR_WRITE_PATTERN), Some(None));
+        assert_eq!(connector_writes(&freeagent), Some(Some("freeagent")));
+        assert_eq!(connector_writes("@connector_writes"), None);
+        assert_eq!(connector_writes("linear.*"), None);
+    }
+
+    #[test]
+    fn a_policy_file_reads_its_defaults_and_refuses_an_unknown_connector() {
+        let read = PolicyConfig::from_yaml(
+            "rules: []\ndefaults:\n  - { name: books, scope: global, tool: \"@connector_write:freeagent\", action: ask }\n",
+        )
+        .unwrap();
+        assert_eq!(read.defaults.len(), 1);
+        assert!(PolicyConfig::from_yaml("rules: []\n")
+            .unwrap()
+            .defaults
+            .is_empty());
+        for tool in ["@connector_write:freagent", "@connector_write:browser"] {
+            let refused = PolicyConfig::from_yaml(&format!(
+                "rules:\n  - {{ name: typo, scope: global, tool: \"{tool}\", action: ask }}\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                refused.contains("“typo”") && refused.contains("freeagent"),
+                "{refused}"
+            );
         }
     }
 
