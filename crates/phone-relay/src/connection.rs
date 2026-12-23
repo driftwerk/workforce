@@ -132,14 +132,18 @@ async fn to_phone(
     Ok(())
 }
 
-/// Passes on what the phone sends, until something ends it.
+/// Passes on what the phone sends, until something ends it. `Away` is only
+/// ever this room's own reason: a copy that says so has lost the way here.
 async fn to_computer(
     reader: &mut Reader<WebSocket>,
     room: &Room,
     connection: ConnectionNo,
 ) -> Result<Infallible, Reason> {
     loop {
-        let message = reader.binary().await?;
+        let message = reader.binary().await.map_err(|reason| match reason {
+            Reason::Away => Reason::Lost,
+            reason => reason,
+        })?;
         if message.len() > MAX_MESSAGE {
             return Err(Reason::Broke);
         }

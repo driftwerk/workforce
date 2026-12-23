@@ -970,8 +970,12 @@ async fn a_running_relay_sweeps() {
 }
 
 /// Stands where a copy is dialed and passes everything on to the one that
-/// listens at `to`, keeping what was sent there first.
-async fn between(to: impl Future<Output = SocketAddr> + Send + 'static) -> (SocketAddr, Overheard) {
+/// listens at `to`, keeping what was sent there first. From `hush` on, nothing
+/// that copy says gets back.
+async fn between(
+    to: impl Future<Output = SocketAddr> + Send + 'static,
+    hush: CancellationToken,
+) -> (SocketAddr, Overheard) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
     let (hear, overheard) = tokio::sync::oneshot::channel();
@@ -987,7 +991,13 @@ async fn between(to: impl Future<Output = SocketAddr> + Send + 'static) -> (Sock
         let proof = from_dialer.next().await.unwrap().unwrap();
         hear.send(proof.clone()).unwrap();
         to_copy.send(proof).await.unwrap();
-        tokio::join!(from_copy.forward(to_dialer), from_dialer.forward(to_copy))
+        let back = async {
+            tokio::select! {
+                _ = from_copy.forward(to_dialer) => {}
+                () = hush.cancelled() => {}
+            }
+        };
+        tokio::join!(back, from_dialer.forward(to_copy))
     });
     (at, overheard)
 }
@@ -1019,7 +1029,8 @@ async fn a_copys_proof_is_of_no_use_again_or_at_another_copy() {
     with_database(|config, pool| async move {
         let there = Running::usual(&config).await;
         let (known, listens) = tokio::sync::oneshot::channel();
-        let (at, overheard) = between(async { listens.await.unwrap() }).await;
+        let (at, overheard) =
+            between(async { listens.await.unwrap() }, CancellationToken::new()).await;
         let setup = Setup {
             dialed_at: Some(at.to_string()),
             ..Setup::default()
@@ -1041,7 +1052,7 @@ async fn a_copys_proof_is_of_no_use_again_or_at_another_copy() {
         let paired = computer.pair().await;
         visit(&there, &mut computer, &paired).await;
         let to = honest.copies;
-        let (elsewhere, _overheard) = between(async move { to }).await;
+        let (elsewhere, _overheard) = between(async move { to }, CancellationToken::new()).await;
         let client = pool.get().await.unwrap();
         client
             .execute(
@@ -1055,6 +1066,39 @@ async fn a_copys_proof_is_of_no_use_again_or_at_another_copy() {
             Reason::Unavailable,
             "the proof was for the address that was dialed"
         );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computer_hears_that_the_way_between_copies_went_silent() {
+    with_database(|config, _| async move {
+        let timing = Timing {
+            ping_every: Duration::from_millis(200),
+            quiet_within: Duration::from_secs(1),
+            ..Timing::default()
+        };
+        let there = Running::start(&config, Limits::default(), timing).await;
+        let (known, listens) = tokio::sync::oneshot::channel();
+        let hush = CancellationToken::new();
+        let (at, _overheard) = between(async { listens.await.unwrap() }, hush.clone()).await;
+        let setup = Setup {
+            limits: Limits {
+                phones: 1,
+                ..Limits::default()
+            },
+            dialed_at: Some(at.to_string()),
+            ..Setup::default()
+        };
+        let here = Running::set_up(&config, setup).await;
+        known.send(here.copies).unwrap();
+        let mut computer = Computer::connect(&here, &Key::generate()).await;
+        let (paired, other) = (computer.pair().await, computer.pair().await);
+        let (mut phone, connection) = paired.come_back(&there, &mut computer).await;
+        hush.cancel();
+        assert_eq!(why_closed(&mut phone).await, Reason::Away);
+        assert_eq!(computer.closed(connection).await, Reason::Lost);
+        visit(&here, &mut computer, &other).await;
     })
     .await;
 }
