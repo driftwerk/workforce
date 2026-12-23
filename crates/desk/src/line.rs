@@ -3122,28 +3122,31 @@ mod tests {
     #[test]
     fn a_hold_names_the_boss_by_its_name_or_as_desk() {
         for held in [
-            "I'm changing nothing until Kat answers.",
-            "Wait for Kat\u{2019}s go-ahead.",
-            "Wait for Kat.",
+            "I'm changing nothing until Robin answers.",
+            "Wait for Robin\u{2019}s go-ahead.",
+            "Wait for Robin.",
             "Change nothing until Desk answers.",
         ] {
-            assert!(holds(held, "Kat"), "{held}");
+            assert!(holds(held, "Robin"), "{held}");
         }
         assert!(
-            !holds("Wait for Katalog to finish indexing.", "Kat"),
+            !holds("Wait for Robinson to finish indexing.", "Robin"),
             "another word"
         );
         assert!(
-            !holds("Change nothing until Kat answers.", "Mia"),
+            !holds("Change nothing until Robin answers.", "Mia"),
             "another's name"
         );
-        assert!(!holds("Change nothing until Kat answers.", "  "), "no name");
         assert!(
-            holds("Wait for Kat. Then merge.", "Kat"),
+            !holds("Change nothing until Robin answers.", "  "),
+            "no name"
+        );
+        assert!(
+            holds("Wait for Robin. Then merge.", "Robin"),
             "punctuation after"
         );
         assert!(
-            !holds("Pause until Bobkat answers.", "Kat"),
+            !holds("Pause until Bobrobin answers.", "Robin"),
             "a word ending in it"
         );
         assert_eq!(boss_words("Desk"), ["desk", "your boss"]);

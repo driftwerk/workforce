@@ -1,0 +1,322 @@
+//! The Library: feeds, widgets and apps agents make for a person, each kept
+//! as versions, a draft until published. A feed's latest data is kept
+//! beside it, fetched by one replica at a time and shared by all of them,
+//! and every Desk watching it is told when it changes.
+
+pub mod feed;
+pub mod frame;
+pub mod memory;
+pub mod ops;
+#[cfg(feature = "postgres")]
+pub mod postgres;
+pub mod refresh;
+#[cfg(feature = "postgres")]
+pub mod routes;
+pub mod tools;
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, TimeDelta, Utc};
+use eyre::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+use workforce_common::channels::desk::DeskSignal;
+use workforce_common::settings::WorkforceConfig;
+
+pub use frame::Frame;
+pub use memory::MemoryLibrary;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Feed,
+    Widget,
+    App,
+}
+
+impl Kind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Feed => "feed",
+            Self::Widget => "widget",
+            Self::App => "app",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Feed, Self::Widget, Self::App]
+            .into_iter()
+            .find(|k| k.as_str() == s)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Draft,
+    Published,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Entry {
+    pub id: Uuid,
+    pub owner: String,
+    pub kind: Kind,
+    pub name: String,
+    pub description: String,
+    pub shared: bool,
+    pub agent: String,
+    pub head: i32,
+    pub published: Option<i32>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Entry {
+    pub const fn status(&self) -> Status {
+        match self.published {
+            Some(_) => Status::Published,
+            None => Status::Draft,
+        }
+    }
+
+    /// The version others see and feeds run: the published one, else the
+    /// latest draft.
+    pub fn live(&self) -> i32 {
+        self.published.unwrap_or(self.head)
+    }
+
+    pub fn readable_by(&self, person: &str) -> bool {
+        self.owner == person || self.shared
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Version {
+    pub entry: Uuid,
+    pub version: i32,
+    pub spec: Value,
+    pub note: String,
+    pub agent: String,
+    pub made_at: DateTime<Utc>,
+}
+
+/// A save: a new entry when `id` is none, else a new version of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Draft {
+    pub id: Option<Uuid>,
+    pub owner: String,
+    pub kind: Kind,
+    pub name: String,
+    pub description: String,
+    pub shared: bool,
+    pub agent: String,
+    pub spec: Value,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    NameTaken(String),
+    Missing,
+}
+
+impl Refused {
+    pub fn said(&self, kind: Kind) -> String {
+        match self {
+            Self::NameTaken(name) => format!(
+                "There's already a {} called \"{name}\"; pass its id to change it, or choose another name.",
+                kind.as_str()
+            ),
+            Self::Missing => format!("There's no such {} of yours in the Library.", kind.as_str()),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Filter {
+    pub kind: Option<Kind>,
+    pub status: Option<Status>,
+    pub search: Option<String>,
+}
+
+impl Filter {
+    pub fn holds(&self, entry: &Entry, spec: &Value) -> bool {
+        self.kind.is_none_or(|k| k == entry.kind)
+            && self.status.is_none_or(|s| s == entry.status())
+            && self.search.as_deref().is_none_or(|q| {
+                let q = q.to_lowercase();
+                [entry.name.as_str(), entry.description.as_str()]
+                    .iter()
+                    .any(|text| text.to_lowercase().contains(&q))
+                    || spec.to_string().to_lowercase().contains(&q)
+            })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Snapshot {
+    pub feed: Uuid,
+    pub version: i32,
+    pub frame: Option<Frame>,
+    pub fingerprint: Option<String>,
+    pub error: Option<String>,
+    pub failures: i32,
+    pub sealed_scopes: Vec<String>,
+    pub fetched_at: Option<DateTime<Utc>>,
+    pub next_at: DateTime<Utc>,
+}
+
+impl Snapshot {
+    /// Whether a refresh is on its way: due, and someone watches it.
+    pub fn refreshing(&self, at: DateTime<Utc>, watched: bool) -> bool {
+        watched && self.next_at <= at
+    }
+}
+
+/// A feed taken to be refreshed: its entry and the spec of the version due.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Due {
+    pub entry: Entry,
+    pub spec: Value,
+    pub failures: i32,
+}
+
+/// How a refresh ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Settled {
+    Fetched {
+        frame: Frame,
+        sealed_scopes: Vec<String>,
+        fetched_at: DateTime<Utc>,
+        next_at: DateTime<Utc>,
+    },
+    Failed {
+        error: String,
+        next_at: DateTime<Utc>,
+    },
+    /// It couldn't run yet, through no fault of its own (its inputs have
+    /// no data, its owner is suspended): not counted as a failure.
+    Waiting {
+        error: String,
+        next_at: DateTime<Utc>,
+    },
+}
+
+#[async_trait]
+pub trait LibraryStore: Send + Sync {
+    /// Keeps `draft` as the entry's newest version at `at`: a new entry, or
+    /// the next version of the owner's entry `draft.id`. One saver at a time
+    /// per entry, on every replica. A feed's data is due again at once.
+    async fn save(&self, draft: &Draft, at: DateTime<Utc>) -> Result<Result<Entry, Refused>>;
+    async fn entry(&self, id: Uuid) -> Result<Option<Entry>>;
+    /// The entries of `ids` there are, each with its live version's spec.
+    async fn live(&self, ids: &[Uuid]) -> Result<Vec<(Entry, Value)>>;
+    async fn version(&self, id: Uuid, version: i32) -> Result<Option<Version>>;
+    /// The first `limit` entries `reader` may read that `filter` holds,
+    /// newest first.
+    async fn list(&self, reader: &str, filter: &Filter, limit: usize) -> Result<Vec<Entry>>;
+    /// Points the owner's entry `id` at `version` (`None`: back to draft).
+    async fn publish(
+        &self,
+        owner: &str,
+        id: Uuid,
+        version: Option<i32>,
+        at: DateTime<Utc>,
+    ) -> Result<Option<Entry>>;
+    /// Removes the owner's entry `id`; whether it was there.
+    async fn delete(&self, owner: &str, id: Uuid, at: DateTime<Utc>) -> Result<bool>;
+    async fn snapshots(&self, feeds: &[Uuid]) -> Result<Vec<Snapshot>>;
+    /// `person` watches `feeds` until `until`.
+    async fn watch(&self, feeds: &[Uuid], person: &str, until: DateTime<Utc>) -> Result<()>;
+    /// Who watches `feed` at `at`.
+    async fn watchers(&self, feed: Uuid, at: DateTime<Utc>) -> Result<Vec<String>>;
+    /// Takes up to `limit` watched feeds due at `at`, each kept from every
+    /// other taker for `lease`.
+    async fn take_due(&self, at: DateTime<Utc>, lease: TimeDelta, limit: usize)
+        -> Result<Vec<Due>>;
+    /// Keeps how the refresh of `feed`'s `version` ended, and lets it go;
+    /// whether its data changed. A refresh of a version since replaced
+    /// keeps nothing.
+    async fn settle(&self, feed: Uuid, version: i32, settled: &Settled) -> Result<bool>;
+    /// Deletes watches that ended before `before`; how many.
+    async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
+    /// Everyone with entries or watches, and how many rows each.
+    async fn people(&self) -> Result<Vec<(String, u64)>>;
+    async fn held(&self, owner: &str) -> Result<u64>;
+    /// Moves what `from` has to `into`, renaming entries whose names `into`
+    /// has taken.
+    async fn reassign(&self, from: &str, into: &str) -> Result<()>;
+    async fn forget(&self, owner: &str) -> Result<()>;
+}
+
+/// The name `name` takes when its owner already has it: "name (2)" and on.
+pub fn free_name(name: &str, taken: &[String]) -> String {
+    let lower: Vec<String> = taken.iter().map(|t| t.to_lowercase()).collect();
+    (1..)
+        .map(|n| match n {
+            1 => name.to_string(),
+            n => format!("{name} ({n})"),
+        })
+        .find(|candidate| !lower.contains(&candidate.to_lowercase()))
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// Tells every Desk of `people` that what they watch in the Library changed.
+pub(crate) async fn changed(people: &[String]) {
+    if let Some(push) = crate::session_push::installed() {
+        for person in people {
+            push.signal(DeskSignal::Library, Some(person)).await;
+        }
+    }
+}
+
+const PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+const WATCHES_KEPT: TimeDelta = TimeDelta::days(1);
+
+static INSTALLED: tokio::sync::OnceCell<Arc<dyn LibraryStore>> = tokio::sync::OnceCell::const_new();
+
+pub fn installed() -> Option<Arc<dyn LibraryStore>> {
+    INSTALLED.get().cloned()
+}
+
+/// Opens the hub's Library once: Postgres when it is on, else this
+/// process's memory. From then on it deletes old watches hourly on every
+/// replica alike (by age, so twice is harmless).
+pub async fn install(config: &WorkforceConfig) -> Option<Arc<dyn LibraryStore>> {
+    INSTALLED
+        .get_or_try_init(|| async {
+            let store = open(config).await?;
+            let pruned = Arc::clone(&store);
+            tokio::spawn(async move {
+                let mut every = tokio::time::interval(PRUNE_EVERY);
+                loop {
+                    every.tick().await;
+                    if let Err(e) = pruned.prune(Utc::now() - WATCHES_KEPT).await {
+                        tracing::warn!(target: "library", error = %format!("{e:#}"), "pruning old feed watches failed");
+                    }
+                }
+            });
+            Ok::<_, eyre::Report>(store)
+        })
+        .await
+        .inspect_err(|e| {
+            tracing::warn!(target: "library", error = %format!("{e:#}"), "the Library is unavailable; agents can't make feeds, widgets or apps");
+        })
+        .ok()
+        .cloned()
+}
+
+async fn open(config: &WorkforceConfig) -> Result<Arc<dyn LibraryStore>> {
+    #[cfg(feature = "postgres")]
+    if let Some(pg) = config.postgres.as_ref().filter(|p| p.enabled) {
+        return Ok(Arc::new(postgres::PostgresLibrary::new(pg).await?));
+    }
+    let _ = config;
+    Ok(Arc::new(MemoryLibrary::default()))
+}

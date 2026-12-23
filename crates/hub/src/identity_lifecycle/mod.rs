@@ -105,6 +105,9 @@ pub enum Category {
     /// What agents notified the person of, how they want each agent's
     /// notifications, and what agents promised to tell them.
     Notifications,
+    /// The feeds, widgets and apps agents made the person, and the feeds
+    /// they watch.
+    Library,
     CostLedger,
     ConfigReferences,
     AuditRecords,
@@ -112,7 +115,7 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 37] = [
+    pub const ALL: [Category; 38] = [
         Self::IdentityRecord,
         Self::RemoteMcpTokens,
         Self::Devices,
@@ -146,6 +149,7 @@ impl Category {
         Self::Signals,
         Self::DeskActivity,
         Self::Notifications,
+        Self::Library,
         Self::CostLedger,
         Self::ConfigReferences,
         Self::AuditRecords,
@@ -188,7 +192,9 @@ impl Category {
                 },
             ),
             Self::Skills => (M::Move, D::Transfer),
-            Self::Signals | Self::DeskActivity | Self::Notifications => (M::Move, D::Erase),
+            Self::Signals | Self::DeskActivity | Self::Notifications | Self::Library => {
+                (M::Move, D::Erase)
+            }
             Self::Pictures | Self::MailJobs => (M::Move, D::Erase),
             Self::CostLedger => (M::Move, D::Keep),
             Self::AuditRecords => (M::Keep, D::Keep),
@@ -209,6 +215,7 @@ impl Category {
             | Self::Signals
             | Self::DeskActivity
             | Self::Notifications
+            | Self::Library
             | Self::CostLedger => OrphanRule::Personal,
             Self::IdentityRecord
             | Self::RemoteMcpTokens
@@ -265,6 +272,7 @@ impl Category {
             | Self::Signals
             | Self::DeskActivity
             | Self::Notifications
+            | Self::Library
             | Self::CostLedger
             | Self::ConfigReferences
             | Self::AuditRecords
@@ -313,6 +321,7 @@ impl Category {
             Self::Signals => "signals",
             Self::DeskActivity => "desk_activity",
             Self::Notifications => "notifications",
+            Self::Library => "library",
             Self::CostLedger => "cost_ledger",
             Self::ConfigReferences => "config_references",
             Self::AuditRecords => "audit_records",
@@ -899,6 +908,7 @@ pub fn pausable(category: Category) -> Option<&'static dyn Pausable> {
         | Category::Signals
         | Category::DeskActivity
         | Category::Notifications
+        | Category::Library
         | Category::CostLedger
         | Category::ConfigReferences
         | Category::AuditRecords
@@ -936,6 +946,7 @@ pub fn holding(category: Category) -> &'static dyn Holding {
         Category::Signals => &conversations::Signals,
         Category::DeskActivity => &records::DeskActivity,
         Category::Notifications => &records::Notifications,
+        Category::Library => &records::Library,
         Category::CostLedger => &conversations::CostLedger,
         Category::Vault => &records::Vault,
         Category::KnowHow => &records::KnowHow,

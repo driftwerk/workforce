@@ -1,0 +1,418 @@
+//! The Library in this process's memory, for a hub without Postgres.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use chrono::{DateTime, TimeDelta, Utc};
+use eyre::Result;
+use serde_json::Value;
+use uuid::Uuid;
+
+use super::frame::fingerprint;
+use super::{
+    free_name, Draft, Due, Entry, Filter, Kind, LibraryStore, Refused, Settled, Snapshot, Version,
+};
+
+#[derive(Debug, Clone)]
+struct Row {
+    snapshot: Snapshot,
+    lease_until: Option<DateTime<Utc>>,
+}
+
+#[derive(Default)]
+struct Kept {
+    entries: Vec<Entry>,
+    versions: HashMap<(Uuid, i32), Version>,
+    snapshots: HashMap<Uuid, Row>,
+    watches: HashMap<(Uuid, String), DateTime<Utc>>,
+}
+
+impl Kept {
+    fn taken(&self, owner: &str, kind: Kind, name: &str, other_than: Option<Uuid>) -> bool {
+        self.entries.iter().any(|e| {
+            e.owner == owner
+                && e.kind == kind
+                && e.name.to_lowercase() == name.to_lowercase()
+                && Some(e.id) != other_than
+        })
+    }
+
+    fn due_again(&mut self, entry: &Entry, at: DateTime<Utc>) {
+        if entry.kind != Kind::Feed {
+            return;
+        }
+        let row = self.snapshots.entry(entry.id).or_insert_with(|| Row {
+            snapshot: Snapshot {
+                feed: entry.id,
+                version: entry.live(),
+                frame: None,
+                fingerprint: None,
+                error: None,
+                failures: 0,
+                sealed_scopes: Vec::new(),
+                fetched_at: None,
+                next_at: at,
+            },
+            lease_until: None,
+        });
+        let moved = row.snapshot.version != entry.live();
+        if moved || row.snapshot.fetched_at.is_none() {
+            row.snapshot.version = entry.live();
+            row.snapshot.next_at = at;
+            row.snapshot.failures = 0;
+            if moved {
+                row.lease_until = None;
+            }
+        }
+    }
+
+    fn remove(&mut self, ids: &[Uuid]) {
+        self.entries.retain(|e| !ids.contains(&e.id));
+        self.versions.retain(|(id, _), _| !ids.contains(id));
+        self.snapshots.retain(|id, _| !ids.contains(id));
+        self.watches.retain(|(id, _), _| !ids.contains(id));
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryLibrary(Mutex<Kept>);
+
+impl MemoryLibrary {
+    fn kept(&self) -> std::sync::MutexGuard<'_, Kept> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[async_trait]
+impl LibraryStore for MemoryLibrary {
+    async fn save(&self, draft: &Draft, at: DateTime<Utc>) -> Result<Result<Entry, Refused>> {
+        let mut kept = self.kept();
+        if kept.taken(&draft.owner, draft.kind, &draft.name, draft.id) {
+            return Ok(Err(Refused::NameTaken(draft.name.clone())));
+        }
+        let entry = match draft.id {
+            None => Entry {
+                id: Uuid::new_v4(),
+                owner: draft.owner.clone(),
+                kind: draft.kind,
+                name: draft.name.clone(),
+                description: draft.description.clone(),
+                shared: draft.shared,
+                agent: draft.agent.clone(),
+                head: 1,
+                published: None,
+                created_at: at,
+                updated_at: at,
+            },
+            Some(id) => {
+                let Some(was) = kept
+                    .entries
+                    .iter()
+                    .find(|e| e.id == id && e.owner == draft.owner && e.kind == draft.kind)
+                else {
+                    return Ok(Err(Refused::Missing));
+                };
+                Entry {
+                    name: draft.name.clone(),
+                    description: draft.description.clone(),
+                    shared: draft.shared,
+                    agent: draft.agent.clone(),
+                    head: was.head + 1,
+                    updated_at: at,
+                    ..was.clone()
+                }
+            }
+        };
+        kept.entries.retain(|e| e.id != entry.id);
+        kept.entries.push(entry.clone());
+        kept.versions.insert(
+            (entry.id, entry.head),
+            Version {
+                entry: entry.id,
+                version: entry.head,
+                spec: draft.spec.clone(),
+                note: draft.note.clone(),
+                agent: draft.agent.clone(),
+                made_at: at,
+            },
+        );
+        kept.due_again(&entry, at);
+        Ok(Ok(entry))
+    }
+
+    async fn entry(&self, id: Uuid) -> Result<Option<Entry>> {
+        Ok(self.kept().entries.iter().find(|e| e.id == id).cloned())
+    }
+
+    async fn live(&self, ids: &[Uuid]) -> Result<Vec<(Entry, Value)>> {
+        let kept = self.kept();
+        Ok(kept
+            .entries
+            .iter()
+            .filter(|e| ids.contains(&e.id))
+            .filter_map(|e| {
+                kept.versions
+                    .get(&(e.id, e.live()))
+                    .map(|v| (e.clone(), v.spec.clone()))
+            })
+            .collect())
+    }
+
+    async fn version(&self, id: Uuid, version: i32) -> Result<Option<Version>> {
+        Ok(self.kept().versions.get(&(id, version)).cloned())
+    }
+
+    async fn list(&self, reader: &str, filter: &Filter, limit: usize) -> Result<Vec<Entry>> {
+        let kept = self.kept();
+        let mut found: Vec<Entry> = kept
+            .entries
+            .iter()
+            .filter(|e| e.readable_by(reader))
+            .filter(|e| {
+                kept.versions
+                    .get(&(e.id, e.live()))
+                    .is_some_and(|v| filter.holds(e, &v.spec))
+            })
+            .cloned()
+            .collect();
+        found.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+        found.truncate(limit);
+        Ok(found)
+    }
+
+    async fn publish(
+        &self,
+        owner: &str,
+        id: Uuid,
+        version: Option<i32>,
+        at: DateTime<Utc>,
+    ) -> Result<Option<Entry>> {
+        let mut kept = self.kept();
+        let Some(entry) = kept
+            .entries
+            .iter_mut()
+            .find(|e| e.id == id && e.owner == owner)
+        else {
+            return Ok(None);
+        };
+        if version.is_some_and(|v| v < 1 || v > entry.head) {
+            return Ok(None);
+        }
+        entry.published = version;
+        entry.updated_at = at;
+        let entry = entry.clone();
+        kept.due_again(&entry, at);
+        Ok(Some(entry))
+    }
+
+    async fn delete(&self, owner: &str, id: Uuid, _at: DateTime<Utc>) -> Result<bool> {
+        let mut kept = self.kept();
+        let there = kept.entries.iter().any(|e| e.id == id && e.owner == owner);
+        if there {
+            kept.remove(&[id]);
+        }
+        Ok(there)
+    }
+
+    async fn snapshots(&self, feeds: &[Uuid]) -> Result<Vec<Snapshot>> {
+        let kept = self.kept();
+        Ok(feeds
+            .iter()
+            .filter_map(|id| kept.snapshots.get(id).map(|r| r.snapshot.clone()))
+            .collect())
+    }
+
+    async fn watch(&self, feeds: &[Uuid], person: &str, until: DateTime<Utc>) -> Result<()> {
+        let mut kept = self.kept();
+        let live: Vec<Uuid> = feeds
+            .iter()
+            .copied()
+            .filter(|id| kept.entries.iter().any(|e| e.id == *id))
+            .collect();
+        for id in live {
+            let was = kept
+                .watches
+                .entry((id, person.to_string()))
+                .or_insert(until);
+            *was = (*was).max(until);
+        }
+        Ok(())
+    }
+
+    async fn watchers(&self, feed: Uuid, at: DateTime<Utc>) -> Result<Vec<String>> {
+        let mut people: Vec<String> = self
+            .kept()
+            .watches
+            .iter()
+            .filter(|((id, _), until)| *id == feed && **until > at)
+            .map(|((_, person), _)| person.clone())
+            .collect();
+        people.sort();
+        Ok(people)
+    }
+
+    async fn take_due(
+        &self,
+        at: DateTime<Utc>,
+        lease: TimeDelta,
+        limit: usize,
+    ) -> Result<Vec<Due>> {
+        let mut kept = self.kept();
+        let watched = |kept: &Kept, id: Uuid| {
+            kept.watches
+                .iter()
+                .any(|((feed, _), until)| *feed == id && *until > at)
+        };
+        let mut due: Vec<(DateTime<Utc>, Uuid)> = kept
+            .snapshots
+            .values()
+            .filter(|r| r.snapshot.next_at <= at && r.lease_until.is_none_or(|l| l <= at))
+            .filter(|r| watched(&kept, r.snapshot.feed))
+            .map(|r| (r.snapshot.next_at, r.snapshot.feed))
+            .collect();
+        due.sort();
+        let taken: Vec<Due> = due
+            .into_iter()
+            .take(limit)
+            .filter_map(|(_, id)| {
+                let entry = kept.entries.iter().find(|e| e.id == id)?.clone();
+                let spec = kept.versions.get(&(id, entry.live()))?.spec.clone();
+                let failures = kept.snapshots.get(&id)?.snapshot.failures;
+                Some(Due {
+                    entry,
+                    spec,
+                    failures,
+                })
+            })
+            .collect();
+        for due in &taken {
+            if let Some(row) = kept.snapshots.get_mut(&due.entry.id) {
+                row.lease_until = Some(at + lease);
+            }
+        }
+        Ok(taken)
+    }
+
+    async fn settle(&self, feed: Uuid, version: i32, settled: &Settled) -> Result<bool> {
+        let mut kept = self.kept();
+        let Some(row) = kept
+            .snapshots
+            .get_mut(&feed)
+            .filter(|r| r.snapshot.version == version)
+        else {
+            return Ok(false);
+        };
+        row.lease_until = None;
+        let snapshot = &mut row.snapshot;
+        Ok(match settled {
+            Settled::Fetched {
+                frame,
+                sealed_scopes,
+                fetched_at,
+                next_at,
+            } => {
+                let print = fingerprint(frame);
+                let changed = snapshot.fingerprint.as_deref() != Some(print.as_str())
+                    || snapshot.error.is_some();
+                snapshot.frame = Some(frame.clone());
+                snapshot.fingerprint = Some(print);
+                snapshot.error = None;
+                snapshot.failures = 0;
+                snapshot.sealed_scopes.clone_from(sealed_scopes);
+                snapshot.fetched_at = Some(*fetched_at);
+                snapshot.next_at = *next_at;
+                changed
+            }
+            Settled::Failed { error, next_at } | Settled::Waiting { error, next_at } => {
+                let changed = snapshot.error.as_deref() != Some(error.as_str());
+                snapshot.error = Some(error.clone());
+                snapshot.failures += i32::from(matches!(settled, Settled::Failed { .. }));
+                snapshot.next_at = *next_at;
+                changed
+            }
+        })
+    }
+
+    async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {
+        let mut kept = self.kept();
+        let was = kept.watches.len();
+        kept.watches.retain(|_, until| *until >= before);
+        Ok(u64::try_from(was - kept.watches.len()).unwrap_or(u64::MAX))
+    }
+
+    async fn people(&self) -> Result<Vec<(String, u64)>> {
+        let kept = self.kept();
+        let mut held: HashMap<String, u64> = HashMap::new();
+        kept.entries
+            .iter()
+            .map(|e| &e.owner)
+            .chain(kept.watches.keys().map(|(_, person)| person))
+            .for_each(|person| *held.entry(person.clone()).or_default() += 1);
+        let mut people: Vec<(String, u64)> = held.into_iter().collect();
+        people.sort();
+        Ok(people)
+    }
+
+    async fn held(&self, owner: &str) -> Result<u64> {
+        let kept = self.kept();
+        let entries = kept.entries.iter().filter(|e| e.owner == owner).count();
+        let watches = kept.watches.keys().filter(|(_, p)| p == owner).count();
+        Ok(u64::try_from(entries + watches).unwrap_or(u64::MAX))
+    }
+
+    async fn reassign(&self, from: &str, into: &str) -> Result<()> {
+        let mut kept = self.kept();
+        let moving: Vec<Uuid> = kept
+            .entries
+            .iter()
+            .filter(|e| e.owner == from)
+            .map(|e| e.id)
+            .collect();
+        for id in moving {
+            let Some(at) = kept.entries.iter().position(|e| e.id == id) else {
+                continue;
+            };
+            let kind = kept.entries[at].kind;
+            let taken: Vec<String> = kept
+                .entries
+                .iter()
+                .filter(|e| e.owner == into && e.kind == kind)
+                .map(|e| e.name.clone())
+                .collect();
+            let entry = &mut kept.entries[at];
+            entry.name = free_name(&entry.name, &taken);
+            entry.owner = into.to_string();
+        }
+        let watches: Vec<((Uuid, String), DateTime<Utc>)> = kept
+            .watches
+            .iter()
+            .filter(|((_, p), _)| p == from)
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        for ((feed, _), until) in watches {
+            kept.watches.remove(&(feed, from.to_string()));
+            let was = kept
+                .watches
+                .entry((feed, into.to_string()))
+                .or_insert(until);
+            *was = (*was).max(until);
+        }
+        Ok(())
+    }
+
+    async fn forget(&self, owner: &str) -> Result<()> {
+        let mut kept = self.kept();
+        let theirs: Vec<Uuid> = kept
+            .entries
+            .iter()
+            .filter(|e| e.owner == owner)
+            .map(|e| e.id)
+            .collect();
+        kept.remove(&theirs);
+        kept.watches.retain(|(_, p), _| p != owner);
+        Ok(())
+    }
+}

@@ -118,8 +118,8 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
         Ok(Call::Act(super::super::super::cadence_tool::NAME, _))
     ));
     for input in [
-        json!({ "of": "approvals", "agent": "kat" }),
-        json!({ "of": "approvals", "agent": "kat", "asks_in": "agent" }),
+        json!({ "of": "approvals", "agent": "robin" }),
+        json!({ "of": "approvals", "agent": "robin", "asks_in": "agent" }),
     ] {
         assert!(
             matches!(

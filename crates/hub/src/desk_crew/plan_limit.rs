@@ -707,6 +707,8 @@ pub(super) mod tests {
             option_notes: Default::default(),
             snoozed_until: None,
             anchor: None,
+            nudges: 0,
+            next_nudge_at: None,
         }
     }
 

@@ -4438,7 +4438,7 @@ template = "x"
                 let runtime = Arc::new(MonitorRuntime::new(dir.to_path_buf()));
                 runtime.set_agents(crate::monitor::KnownAgents {
                     default_id: "desk".into(),
-                    ids: vec!["desk".into(), "kat".into()],
+                    ids: vec!["desk".into(), "robin".into()],
                 });
                 let engine = |who: EngineAgent, invoker: Arc<FakeInvoker>| {
                     MonitorEngine::new(
@@ -4453,40 +4453,41 @@ template = "x"
                 };
                 let desk_engine = Arc::new(engine(agent("desk", true), desks.clone()));
                 let desk: Arc<dyn crate::hosts::MonitorHost> = desk_engine.clone();
-                let kat =
-                    engine(agent("kat", false), kats.clone()).with_peers(Arc::new(move |name| {
+                let robin =
+                    engine(agent("robin", false), kats.clone()).with_peers(Arc::new(move |name| {
                         (name == "desk").then(|| Arc::clone(&desk))
                     }));
                 let unnamed = MonitorDefinition::from_toml(SOURCE_TOML).unwrap();
-                let refused = kat.preflight(&unnamed, None).await.unwrap_err();
+                let refused = robin.preflight(&unnamed, None).await.unwrap_err();
                 assert!(
                     refused.contains("no tool named 'jira.search'"),
                     "desk polls it, and desk has no jira: {refused}"
                 );
                 let kats_own = MonitorDefinition::from_toml(
-                    &SOURCE_TOML.replace("name = \"Src\"", "name = \"Src\"\nagent = \"kat\""),
+                    &SOURCE_TOML.replace("name = \"Src\"", "name = \"Src\"\nagent = \"robin\""),
                 )
                 .unwrap();
-                assert!(kat.preflight(&kats_own, None).await.is_ok());
+                assert!(robin.preflight(&kats_own, None).await.is_ok());
 
-                // Kat's own monitor is polled by kat, with kat's tools: a
-                // tool registered on kat alone, never on the default agent.
-                kat.runtime
+                // Robin's own monitor is polled by robin, with robin's tools: a
+                // tool registered on robin alone, never on the default agent.
+                robin
+                    .runtime
                     .save_definition_source(
                         "src",
-                        &SOURCE_TOML.replace("name = \"Src\"", "name = \"Src\"\nagent = \"kat\""),
+                        &SOURCE_TOML.replace("name = \"Src\"", "name = \"Src\"\nagent = \"robin\""),
                         None,
                         workforce_core::access::Visibility::Global,
-                        EditContext::new("agent_tool:kat", None),
+                        EditContext::new("agent_tool:robin", None),
                     )
                     .await
                     .unwrap();
                 kats.answer(Ok(issues(&[("A-1", "open")])));
                 desk_engine.poll_due().await;
-                kat.poll_due().await;
-                assert_eq!(kats.calls().len(), 1, "kat polled it");
+                robin.poll_due().await;
+                assert_eq!(kats.calls().len(), 1, "robin polled it");
                 assert!(desks.calls().is_empty(), "the default agent never did");
-                let summary = kat.summary_of("src", None).await.unwrap();
+                let summary = robin.summary_of("src", None).await.unwrap();
                 assert_eq!(summary.status, crate::monitor::MonitorStatus::Active);
             }
         })

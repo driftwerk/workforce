@@ -3488,6 +3488,7 @@ async fn spawn_and_wire_agent(
     // on every hub.
     workforce_hub::desk_themes::register(&service);
     workforce_hub::desk_voice::register(&service);
+    workforce_hub::library::tools::register(&service);
     workforce_hub::agent_registry::AgentRegistry::wire_coding_session_tools_for(
         &service,
         Arc::clone(&ctx.project_store),
@@ -5012,6 +5013,7 @@ rules:
                         );
                         router = router
                             .with_team_store(id_store.clone().as_team_store())
+                            .with_audit(Arc::clone(&hub_state_for_gateway.telemetry_store))
                             .with_ask_ttl(std::time::Duration::from_secs(
                                 wf_config.sentinel.ask_ttl_minutes.saturating_mul(60),
                             ))
@@ -5275,6 +5277,13 @@ rules:
                 workforce_hub::external_skills::ExternalSkills::shared(&skills_dir);
             let pictures = workforce_hub::pictures::open(&wf_config).await;
             let notices = workforce_hub::notices::install(&wf_config).await;
+            if let Some(library) = workforce_hub::library::install(&wf_config).await {
+                workforce_hub::library::refresh::start(
+                    library,
+                    Arc::clone(&registry),
+                    background_cancel.clone(),
+                );
+            }
             let boss = workforce_hub::boss::store::open(&wf_config)
                 .await
                 .inspect_err(|e| {
@@ -5836,6 +5845,7 @@ rules:
                 for agent_svc in registry_for_slack.all_services() {
                     workforce_hub::desk_themes::register(&agent_svc);
                     workforce_hub::desk_voice::register(&agent_svc);
+                    workforce_hub::library::tools::register(&agent_svc);
                 }
 
                 // Build the hub-wide knowledge maintenance runner first so

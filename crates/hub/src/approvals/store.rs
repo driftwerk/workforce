@@ -301,6 +301,63 @@ pub(crate) fn reminders_contract(store: &dyn PendingApprovalStore) {
     assert_eq!(pending(store), [(reminded, 4)]);
 }
 
+/// A trust stands until it lapses, for exactly its person, agent, tool and
+/// connection; a later grant extends it and an earlier one doesn't shorten
+/// it; dropping its person as an approver drops it.
+#[cfg(test)]
+pub(crate) fn trust_contract(store: &dyn PendingApprovalStore) {
+    use chrono::{SubsecRound, TimeZone};
+    let now = Utc::now().trunc_subsecs(0);
+    let trust = Trust {
+        person: "alice".into(),
+        agent: "robin".into(),
+        tool: "freeagent.bank_transaction_explanation_create".into(),
+        connection: Some("Acme".into()),
+    };
+    let until = now + chrono::Duration::hours(2);
+    assert_eq!(store.trusted_until(&trust, now).unwrap(), None);
+    store.grant_trust(&trust, until).unwrap();
+    assert_eq!(store.trusted_until(&trust, now).unwrap(), Some(until));
+    assert_eq!(
+        store.trusted_until(&trust, until).unwrap(),
+        None,
+        "it lapses when it ends"
+    );
+    store
+        .grant_trust(&trust, now + chrono::Duration::hours(1))
+        .unwrap();
+    assert_eq!(store.trusted_until(&trust, now).unwrap(), Some(until));
+    let later = Utc.with_ymd_and_hms(2100, 1, 1, 0, 0, 0).unwrap();
+    store.grant_trust(&trust, later).unwrap();
+    assert_eq!(store.trusted_until(&trust, until).unwrap(), Some(later));
+    for other in [
+        Trust {
+            person: "bob".into(),
+            ..trust.clone()
+        },
+        Trust {
+            agent: "sam".into(),
+            ..trust.clone()
+        },
+        Trust {
+            tool: "freeagent.bank_transaction_explanation_update".into(),
+            ..trust.clone()
+        },
+        Trust {
+            connection: Some("Other".into()),
+            ..trust.clone()
+        },
+        Trust {
+            connection: None,
+            ..trust.clone()
+        },
+    ] {
+        assert_eq!(store.trusted_until(&other, now).unwrap(), None, "{other:?}");
+    }
+    assert_eq!(store.drop_approver("alice").unwrap(), 1);
+    assert_eq!(store.trusted_until(&trust, now).unwrap(), None);
+}
+
 /// What every backend's prune must do alike.
 #[cfg(test)]
 pub(crate) fn prune_contract(store: &dyn PendingApprovalStore) {
@@ -387,6 +444,14 @@ const UNHELD_CARDS: &str = "DELETE FROM approval_cards WHERE NOT EXISTS \
 const HOLDER_ROWS: &str =
     "SELECT requester_id, COUNT(*) FROM pending_approvals GROUP BY requester_id \
      UNION ALL SELECT approver_id, COUNT(*) FROM pending_approval_targets GROUP BY approver_id";
+
+/// Keeps a trust given, or extends the one kept to the later `until`; both
+/// backends bind `(person, agent, tool, connection, until, created_at)`.
+const GRANT_TRUST: &str = "INSERT INTO approval_trust (person, agent, tool, connection, until, created_at) \
+     VALUES ($1, $2, $3, $4, $5, $6) \
+     ON CONFLICT (person, agent, tool, connection) DO UPDATE SET \
+     until = CASE WHEN excluded.until > approval_trust.until THEN excluded.until ELSE approval_trust.until END, \
+     created_at = excluded.created_at";
 
 /// What every backend's listing of an approver's requests must do alike:
 /// only pending, unexpired requests naming them, each one they may decide,
@@ -539,7 +604,7 @@ pub mod postgres_migrate;
 pub use sqlite::SqlitePendingApprovalStore;
 
 pub use crate::hub_core::approvals::{
-    ApprovalCard, ApprovalOutcome, Kept, PendingApproval, PendingApprovalStore, Target,
+    ApprovalCard, ApprovalOutcome, Kept, PendingApproval, PendingApprovalStore, Target, Trust,
 };
 
 /// How a request is kept, by its row's `redo`.

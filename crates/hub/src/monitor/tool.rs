@@ -1196,7 +1196,7 @@ input = { id = "{{id}}" }
         let runtime = Arc::new(MonitorRuntime::new(dir.clone()));
         runtime.set_agents(crate::monitor::KnownAgents {
             default_id: "desk".into(),
-            ids: vec!["desk".into(), "kat".into()],
+            ids: vec!["desk".into(), "robin".into()],
         });
         let as_agent = |id: &str, is_default: bool| {
             MonitorTool::new(Arc::clone(&runtime), None).with_agent(EngineAgent {
@@ -1205,10 +1205,10 @@ input = { id = "{{id}}" }
                 is_default,
             })
         };
-        let kat = as_agent("kat", false);
-        assert_eq!(kat.edited_via(), "agent_tool:kat");
+        let robin = as_agent("robin", false);
+        assert_eq!(robin.edited_via(), "agent_tool:robin");
 
-        let saved = kat
+        let saved = robin
             .execute(input("save", Some("invoices"), Some(SOURCE), None))
             .await
             .unwrap();
@@ -1216,17 +1216,17 @@ input = { id = "{{id}}" }
         assert!(
             saved.output["notes"][0]
                 .as_str()
-                .is_some_and(|n| n.contains("agent = \"kat\"")),
+                .is_some_and(|n| n.contains("agent = \"robin\"")),
             "{saved:?}"
         );
-        assert_eq!(saved.output["agent"], serde_json::json!("kat"));
-        let got = kat
+        assert_eq!(saved.output["agent"], serde_json::json!("robin"));
+        let got = robin
             .execute(input("get", Some("invoices"), None, None))
             .await
             .unwrap();
         let toml = got.output["toml"].as_str().unwrap();
         let def = MonitorDefinition::from_toml(toml).unwrap();
-        assert_eq!(def.monitor.watcher(), Some("kat"), "{toml}");
+        assert_eq!(def.monitor.watcher(), Some("robin"), "{toml}");
         assert!(
             toml.contains("tool = \"google.gmail.search\""),
             "the rest is kept: {toml}"
@@ -1240,7 +1240,7 @@ input = { id = "{{id}}" }
             "name = \"Invoices\"\nagent = \"desk\"",
         );
         let named_def = MonitorDefinition::from_toml(&named).unwrap();
-        assert_eq!(kat.own_monitor(&named, &named_def), None);
+        assert_eq!(robin.own_monitor(&named, &named_def), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

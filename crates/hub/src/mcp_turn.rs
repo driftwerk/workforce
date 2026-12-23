@@ -801,7 +801,7 @@ mod tests {
             use workforce_agent::trace::TraceWriter as _;
             let header: workforce_agent::trace::TraceHeader =
                 serde_json::from_value(serde_json::json!({
-                    "trace_id": "t", "agent_id": "kat", "session_id": "session-1",
+                    "trace_id": "t", "agent_id": "robin", "session_id": "session-1",
                     "workflow_id": null, "step_id": null, "task_type": null,
                     "model": "m", "system_prompt": "", "tools": [],
                     "started_at": "2026-11-22T09:00:00Z"
@@ -841,12 +841,12 @@ mod tests {
             .tools
             .register(Arc::new(crate::memory_tool::MemoryTool::new(
                 store,
-                workforce_core::types::AgentId::new("kat"),
+                workforce_core::types::AgentId::new("robin"),
                 dir.path().to_path_buf(),
             )));
         let traces = tempfile::tempdir().unwrap();
         let writer =
-            Arc::new(crate::trace_writer::JsonlTraceWriter::new(traces.path(), "kat").unwrap());
+            Arc::new(crate::trace_writer::JsonlTraceWriter::new(traces.path(), "robin").unwrap());
         service
             .tools
             .register(Arc::new(Traces(Arc::clone(&writer))));
@@ -2106,6 +2106,7 @@ mod tests {
                     TOOL,
                     "Approval required",
                     &figma,
+                    None,
                     None,
                 )
             })

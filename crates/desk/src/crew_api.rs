@@ -13,10 +13,11 @@
 
 use std::sync::Arc;
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -439,6 +440,47 @@ async fn needs_you_act(
     };
     match s.crew.needs_act(id, act).await {
         Ok(item) => Json(json!({ "item": item })).into_response(),
+        Err(e) => item_result(Err(e)),
+    }
+}
+
+/// Where the person's Needs you list looks, every source.
+async fn needs_sources(State(s): S, h: HeaderMap, Query(q): Query<TokenQuery>) -> Response {
+    if let Err(r) = guard(&s, &h, q.token.as_deref()).await {
+        return r;
+    }
+    match s.crew.needs_sources().await {
+        Ok(sources) => Json(json!({ "sources": sources })).into_response(),
+        Err(why) => error(StatusCode::SERVICE_UNAVAILABLE, why),
+    }
+}
+
+/// The person changes where their Needs you list looks for one source:
+/// the source as it is now.
+async fn needs_source_set(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Path(from): Path<String>,
+    body: Result<Json<crate::needs_you::SourceChange>, JsonRejection>,
+) -> Response {
+    if let Err(r) = guard(&s, &h, q.token.as_deref()).await {
+        return r;
+    }
+    let Ok(from) = crate::needs_you::NeedsFrom::parse(&from) else {
+        return error(StatusCode::NOT_FOUND, "There is no such source.");
+    };
+    let change = match body {
+        Ok(Json(change)) => change,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Say what changes: enabled, loudness, accounts, people, dms, mentions, channels or boards.",
+            )
+        }
+    };
+    match s.crew.needs_source_set(from, change).await {
+        Ok(source) => Json(json!({ "source": source })).into_response(),
         Err(e) => item_result(Err(e)),
     }
 }
@@ -1037,6 +1079,8 @@ pub(crate) fn crew_router(desk: Desk, auth: Arc<dyn Authorize>, crew: Arc<dyn Cr
         .route("/api/desk/items/{id}/always", post(item_always))
         .route("/api/desk/needs-you", get(needs_you))
         .route("/api/desk/needs-you/{id}/{act}", post(needs_you_act))
+        .route("/api/desk/needs-you/sources", get(needs_sources))
+        .route("/api/desk/needs-you/sources/{from}", put(needs_source_set))
         .route("/api/desk/handled", get(handled))
         .route("/api/desk/dm/{agent}/typing", post(dm_typing))
         .route("/api/desk/updates/{agent}", get(updates_of))
@@ -1172,6 +1216,21 @@ mod tests {
                 _ => Err(ItemRefused::NotFound),
             }
         }
+        async fn needs_sources(&self) -> Result<Vec<crate::needs_you::SourceSetting>, String> {
+            Ok(crate::needs_you::EVERY_SOURCE
+                .into_iter()
+                .map(crate::needs_you::default_setting)
+                .collect())
+        }
+        async fn needs_source_set(
+            &self,
+            from: crate::needs_you::NeedsFrom,
+            change: crate::needs_you::SourceChange,
+        ) -> Result<crate::needs_you::SourceSetting, ItemRefused> {
+            self.0.lock().push(format!("{from:?} {change:?}"));
+            crate::needs_you::changed(&crate::needs_you::default_setting(from), change)
+                .map_err(ItemRefused::Cant)
+        }
         fn dm_typing(&self, agent: &str) -> bool {
             self.0.lock().push(format!("typing {agent}"));
             agent == "desk"
@@ -1224,8 +1283,56 @@ mod tests {
             option_notes: BTreeMap::new(),
             snoozed_until: None,
             anchor: None,
+            nudges: 0,
+            next_nudge_at: None,
         };
         crate::needs_you::needs_item(&item, false, Utc::now()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_needs_you_sources_are_listed_and_changed_one_at_a_time() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let d = desk(pool, dir.path()).await;
+            let hub = Arc::new(Hub::default());
+            let app = crew_router(d, Arc::new(Bearer), hub.clone());
+            let (status, listed) = call(&app, "GET", "/api/desk/needs-you/sources").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(listed["sources"][0]["from"], "sessions");
+            assert_eq!(listed["sources"][0]["loudness"], "right_away");
+            assert_eq!(listed["sources"][3]["scope"]["dms"], true);
+            let set = |from: &str| format!("/api/desk/needs-you/sources/{from}");
+            let (status, slack) = send_json(
+                &app,
+                "PUT",
+                &set("slack"),
+                &json!({ "mentions": false, "people": ["Ann"], "loudness": "ask" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(slack["source"]["scope"]["people"], json!(["Ann"]));
+            assert_eq!(slack["source"]["loudness"], "ask");
+            let (status, why) =
+                send_json(&app, "PUT", &set("sessions"), &json!({ "boards": ["x"] })).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(why["error"], "Boards are for tickets only.");
+            assert_eq!(
+                send_json(&app, "PUT", &set("sessions"), &json!({ "volume": 3 }))
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                send_json(&app, "PUT", &set("fax"), &json!({})).await.0,
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                hub.0.lock().len(),
+                2,
+                "only what read reached the boss's hub"
+            );
+        })
+        .await;
     }
 
     #[tokio::test]

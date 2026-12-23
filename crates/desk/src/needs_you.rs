@@ -2,10 +2,23 @@
 //! open items that have a kind here, each with a popup and a channel of its
 //! own, blocking work first and then what has waited longest.
 
-use chrono::{DateTime, Datelike, Duration, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use serde::Serialize;
 use uuid::Uuid;
+
+mod nudge;
+mod roundup;
+mod sources;
+
+pub use nudge::{
+    nudge_at, nudge_step, out_of_quiet, planned, NudgeStep, NUDGE_GAPS, ROUNDUP_FOLDS,
+};
+pub use roundup::{roundup_at, roundup_due, roundup_words, Done, Roundup, ROUNDUP_GRACE};
+pub use sources::{
+    all_said, changed, changes_of, default_setting, follows, from_schema, loudness_of, said,
+    NeedsFrom, Part, Scope, SourceChange, SourceSetting, EVERY_SOURCE,
+};
 
 use crate::model::text_enum;
 use crate::open_item::{
@@ -40,6 +53,8 @@ text_enum!(Snooze {
 
 /// What a hub that keeps the person's Needs you list says it has.
 pub const FEATURE: &str = "desk.needs_you";
+/// What one whose list's sources the person can set says it has.
+pub const SOURCES_FEATURE: &str = "desk.needs_you.sources";
 
 /// When "tomorrow" and "next week" wake a snoozed item, in the person's time.
 pub const MORNING: NaiveTime = match NaiveTime::from_hms_opt(8, 30, 0) {
@@ -150,7 +165,13 @@ pub fn snoozed_till(snooze: Snooze, now: DateTime<Utc>, tz: &Tz) -> DateTime<Utc
             today + Duration::days(7 - i64::from(today.weekday().num_days_from_monday()))
         }
     };
-    let local = day.and_time(MORNING);
+    at_local(tz, day, MORNING)
+}
+
+/// `time` on `day`, local in `tz`: the earliest instant it names, or the
+/// one read as UTC when the clock skips it.
+pub(crate) fn at_local(tz: &Tz, day: NaiveDate, time: NaiveTime) -> DateTime<Utc> {
+    let local = day.and_time(time);
     tz.from_local_datetime(&local)
         .earliest()
         .unwrap_or_else(|| tz.from_utc_datetime(&local))
@@ -293,50 +314,54 @@ pub fn listed(mut items: Vec<NeedsItem>) -> Vec<NeedsItem> {
     items
 }
 
+/// An item asking the person something, of `needs`, for a test.
+#[cfg(test)]
+pub(crate) fn test_item(needs: Option<NeedsKind>) -> OpenItem {
+    let now = Utc::now();
+    OpenItem {
+        id: Uuid::new_v4(),
+        boss: "desk".into(),
+        owner: "you".into(),
+        kind: OpenKind::Ask,
+        session: None,
+        line_message: None,
+        text: "May the app erase a person's messages for good?".into(),
+        holding_up: None,
+        recommendation: None,
+        options: vec![],
+        generalizes: None,
+        done_when: None,
+        dedupe_key: "k".into(),
+        opened_at: now,
+        last_said_at: Some(now),
+        said_count: 1,
+        raised_at: None,
+        sessions: vec![],
+        prefer_scope: None,
+        changed_at: now,
+        state: OpenState::Open,
+        closed_at: None,
+        closed_by: None,
+        closed_why: None,
+        layout: Default::default(),
+        cant_decide: None,
+        due_at: None,
+        chased_at: None,
+        delivered_at: None,
+        needs,
+        source: None,
+        option_notes: std::collections::BTreeMap::new(),
+        snoozed_until: None,
+        anchor: None,
+        nudges: 0,
+        next_nudge_at: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-
-    fn item(needs: Option<NeedsKind>) -> OpenItem {
-        let now = Utc::now();
-        OpenItem {
-            id: Uuid::new_v4(),
-            boss: "desk".into(),
-            owner: "you".into(),
-            kind: OpenKind::Ask,
-            session: None,
-            line_message: None,
-            text: "May the app erase a person's messages for good?".into(),
-            holding_up: None,
-            recommendation: None,
-            options: vec![],
-            generalizes: None,
-            done_when: None,
-            dedupe_key: "k".into(),
-            opened_at: now,
-            last_said_at: Some(now),
-            said_count: 1,
-            raised_at: None,
-            sessions: vec![],
-            prefer_scope: None,
-            changed_at: now,
-            state: OpenState::Open,
-            closed_at: None,
-            closed_by: None,
-            closed_why: None,
-            layout: Default::default(),
-            cant_decide: None,
-            due_at: None,
-            chased_at: None,
-            delivered_at: None,
-            needs,
-            source: None,
-            option_notes: BTreeMap::new(),
-            snoozed_until: None,
-            anchor: None,
-        }
-    }
 
     fn new(kind: OpenKind, key: &str, said: bool) -> NewItem {
         NewItem {
@@ -385,12 +410,12 @@ mod tests {
 
     #[test]
     fn an_item_with_no_kind_is_not_listed() {
-        assert!(needs_item(&item(None), false, Utc::now()).is_none());
+        assert!(needs_item(&test_item(None), false, Utc::now()).is_none());
     }
 
     #[test]
     fn the_card_reads_each_part_of_the_item() {
-        let mut i = item(Some(NeedsKind::Decision));
+        let mut i = test_item(Some(NeedsKind::Decision));
         i.session = Some(Uuid::new_v4());
         i.cant_decide = Some("It's a privacy choice.".into());
         i.source = Some("the erasure session".into());
@@ -433,7 +458,7 @@ mod tests {
 
     #[test]
     fn a_suggestion_that_is_none_of_the_options_comes_first() {
-        let mut i = item(Some(NeedsKind::Decision));
+        let mut i = test_item(Some(NeedsKind::Decision));
         i.options = vec!["Wait".into()];
         i.recommendation = Some("Keep one warm runner".into());
         let labels: Vec<_> = choices_of(&i, false)
@@ -457,7 +482,7 @@ mod tests {
             closed_by: Some(by),
             closed_why: Some(why.into()),
             closed_at: Some(now),
-            ..item(Some(NeedsKind::Decision))
+            ..test_item(Some(NeedsKind::Decision))
         };
         for (i, state) in [
             (
@@ -522,7 +547,7 @@ mod tests {
             needs_item(&dropped_wait, false, now).unwrap().undo,
             "nothing went to the session"
         );
-        let mut snoozed = item(Some(NeedsKind::Followup));
+        let mut snoozed = test_item(Some(NeedsKind::Followup));
         snoozed.snoozed_until = Some(now + Duration::hours(1));
         assert_eq!(state_of(&snoozed, now), NeedsState::Snoozed);
         assert_eq!(
@@ -539,7 +564,7 @@ mod tests {
     fn the_list_puts_blocking_work_first_then_the_longest_waiting() {
         let now = Utc::now();
         let at = |mins: i64, blocking: bool, state: NeedsState| {
-            let mut n = needs_item(&item(Some(NeedsKind::Decision)), false, now).unwrap();
+            let mut n = needs_item(&test_item(Some(NeedsKind::Decision)), false, now).unwrap();
             n.since = now - Duration::minutes(mins);
             n.blocking = blocking;
             n.state = state;

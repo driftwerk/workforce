@@ -326,6 +326,15 @@ const MOST_DECISIONS: usize = 500;
 #[derive(Debug, Deserialize)]
 pub(crate) struct DecisionsBody {
     decisions: Vec<OneDecision>,
+    trust_today: Option<TrustToday>,
+}
+
+/// "Don't ask again today": trust the agent of `batch` with its action on
+/// its connection until the next midnight in `time_zone` (IANA).
+#[derive(Debug, Deserialize)]
+struct TrustToday {
+    batch: String,
+    time_zone: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -358,12 +367,16 @@ fn outcome_json(request_id: &str, decided: &Result<Decided, DecideError>) -> ser
     }
 }
 
-/// `POST /api/approvals/decisions {decisions: [{request_id, choice}]}`: the
-/// person decides several routed approvals at once, each claimed first-wins,
-/// and each run whose requests this resolved resumes once. Answers
-/// `{"results": [{"request_id", "status": "approved" | "denied" |
-/// "already_resolved" | "not_found" | "not_an_approver" | "not_offered" |
-/// "failed", "resolved_by"?, "error"?}]}`, in the order asked.
+/// `POST /api/approvals/decisions {decisions: [{request_id, choice}],
+/// trust_today?: {batch, time_zone}}`: the person decides several routed
+/// approvals at once, each claimed first-wins, and each run whose requests
+/// this resolved resumes once; with `trust_today`, they trust the batch's
+/// agent with its action on its connection until their next midnight
+/// ([`super::trust`]), refused with nothing decided when it isn't theirs to
+/// give. Answers `{"results": [{"request_id", "status": "approved" |
+/// "denied" | "already_resolved" | "not_found" | "not_an_approver" |
+/// "not_offered" | "failed", "resolved_by"?, "error"?}], "trusted_until"?}`,
+/// in the order asked.
 pub(crate) async fn decisions(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -380,21 +393,81 @@ pub(crate) async fn decisions(
             "too many decisions at once; send them in parts",
         );
     }
+    let Ok((svc, store)) = kept_in(&state.registry) else {
+        return refused(StatusCode::NOT_FOUND, "no approvals are kept on this hub");
+    };
+    let trust = match body.trust_today.as_ref().map(|t| {
+        super::trust::offer(
+            &state.registry,
+            store.as_ref(),
+            &person,
+            &t.batch,
+            &t.time_zone,
+        )
+    }) {
+        None => None,
+        Some(Ok(offered)) => Some(offered),
+        Some(Err(refusal)) => return trust_refused(refusal),
+    };
     let asked: Vec<(String, PermissionChoice)> = body
         .decisions
         .into_iter()
         .map(|d| (d.request_id, d.choice))
         .collect();
-    match decide_many(&state.registry, &asked, Decider::Person(&person)).await {
-        Ok(decided) => Json(json!({
-            "results": asked
-                .iter()
-                .zip(&decided)
-                .map(|((request_id, _), decided)| outcome_json(request_id, decided))
-                .collect::<Vec<_>>(),
-        }))
-        .into_response(),
-        Err(_) => refused(StatusCode::NOT_FOUND, "no approvals are kept on this hub"),
+    let decided = match decide_many(&state.registry, &asked, Decider::Person(&person)).await {
+        Ok(decided) => decided,
+        Err(_) => return refused(StatusCode::NOT_FOUND, "no approvals are kept on this hub"),
+    };
+    let trusted_until = match trust.map(|(trust, zone)| {
+        super::trust::grant(
+            store.as_ref(),
+            &svc.telemetry_store,
+            &trust,
+            zone,
+            Utc::now(),
+        )
+    }) {
+        None => None,
+        Some(Ok(until)) => Some(until),
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "keeping a trust for the day failed");
+            return refused(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the decisions were recorded, but not the trust for today; retry it",
+            );
+        }
+    };
+    Json(json!({
+        "results": asked
+            .iter()
+            .zip(&decided)
+            .map(|((request_id, _), decided)| outcome_json(request_id, decided))
+            .collect::<Vec<_>>(),
+        "trusted_until": trusted_until,
+    }))
+    .into_response()
+}
+
+/// The answer to a trust for the day that wasn't given, nothing decided.
+fn trust_refused(refusal: super::trust::Refused) -> Response {
+    use super::trust::Refused;
+    match refusal {
+        Refused::NotAnApprover => refused(StatusCode::NOT_FOUND, "no such batch"),
+        Refused::NotOffered => refused(
+            StatusCode::FORBIDDEN,
+            "this action can't be trusted for the day: it isn't one that can be undone, or isn't yours alone to allow",
+        ),
+        Refused::UnknownZone => refused(
+            StatusCode::BAD_REQUEST,
+            "time_zone isn't a known IANA time zone",
+        ),
+        Refused::Failed(e) => {
+            tracing::warn!(error = %e, "checking a trust for the day failed");
+            refused(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not check the trust for today; retry",
+            )
+        }
     }
 }
 
@@ -429,7 +502,15 @@ pub(crate) async fn batch(
         .unwrap_or_else(|| super::card::message_id(&batch, query.since));
     match store.batch(&batch, &person, query.since, &card) {
         Ok(rows) if rows.is_empty() => refused(StatusCode::NOT_FOUND, "no such batch"),
-        Ok(rows) => Json(batch_json(&state.registry, &batch, query.since, &rows)).into_response(),
+        Ok(rows) => Json(batch_json(
+            &state.registry,
+            store.as_ref(),
+            &person,
+            &batch,
+            query.since,
+            &rows,
+        ))
+        .into_response(),
         Err(e) => {
             tracing::warn!(error = %e, %batch, "reading a batch of approvals failed");
             refused(
@@ -440,14 +521,27 @@ pub(crate) async fn batch(
     }
 }
 
-/// A batch's card as `GET /api/approvals/batches/{batch}` answers it, from
-/// its `rows` (never empty).
+/// A batch's card as `GET /api/approvals/batches/{batch}` answers it for
+/// `person`, from its `rows` (never empty): with whether they may trust it
+/// for the day, and until when they do.
 fn batch_json(
     registry: &Arc<AgentRegistry>,
+    store: &dyn PendingApprovalStore,
+    person: &str,
     batch: &str,
     since: DateTime<Utc>,
     rows: &[PendingApproval],
 ) -> serde_json::Value {
+    let trust = super::trust::offered(registry, store, person, rows);
+    let trusted_until = trust.as_ref().and_then(|trust| {
+        store
+            .trusted_until(trust, Utc::now())
+            .inspect_err(
+                |e| tracing::warn!(error = %e, %batch, "reading a trust for the day failed"),
+            )
+            .ok()
+            .flatten()
+    });
     let first = &rows[0];
     let (name, view) = super::card::shown(registry, first);
     let requests: Vec<(ApprovalView, &PendingApproval)> = rows
@@ -486,8 +580,8 @@ fn batch_json(
             }))
             .collect::<Vec<_>>(),
         "pending": rows.iter().filter(|row| row.is_pending()).count(),
-        "trustable": false,
-        "trusted_until": null,
+        "trustable": trust.is_some(),
+        "trusted_until": trusted_until,
         "place": rows.iter().find_map(|row| row.card.as_ref()).map(|card| json!({
             "agent": card.agent,
             "channel": card.channel,

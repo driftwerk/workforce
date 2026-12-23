@@ -1132,10 +1132,13 @@ impl CrewHub {
             oversight: &b.oversight,
             editor: c.map(|c| c.key.person.as_str()),
         };
-        crate::boss::updates::set(bosses, &kept, c, input, by)
-            .await
-            .map(|cadence| crate::boss::updates::changed(&cadence))
-            .map_err(String::from)
+        self.with_needs_from(input, || async {
+            crate::boss::updates::set(bosses, &kept, c, input, by)
+                .await
+                .map(|cadence| crate::boss::updates::changed(&cadence))
+                .map_err(String::from)
+        })
+        .await
     }
 
     /// The person asks the conversation boss `agent` for its roundup now:

@@ -62,7 +62,7 @@ pub const READ_EVERY: Duration = Duration::from_secs(30);
 const WRITE_EVERY: Duration = Duration::from_secs(60);
 
 /// How long a runaway that nothing else turns off stays stopped.
-const RUNAWAY_HOLD: chrono::Duration = chrono::Duration::hours(1);
+pub const RUNAWAY_HOLD: chrono::Duration = chrono::Duration::hours(1);
 
 /// The usual is read over this many hours before the last one.
 const USUAL_HOURS: i64 = 7 * 24;

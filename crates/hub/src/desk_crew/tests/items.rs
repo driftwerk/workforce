@@ -391,8 +391,8 @@ async fn each_way_an_item_closes_says_who_and_why() {
     .await;
 }
 
-/// Unanswered, an ask is said again once it is 30 minutes old, then every
-/// reminder, and parked by the third restatement.
+/// Unanswered, an ask outside Needs you is said again once it is 30
+/// minutes old, then every reminder, and parked by the third restatement.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unanswered_ask_is_restated_on_its_cadence_and_parked_after_three() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -408,6 +408,8 @@ async fn an_unanswered_ask_is_restated_on_its_cadence_and_parked_after_three() {
             &[],
         )
         .await;
+        super::needs_follow::outside_needs_you(&crew, workforce_desk::needs_you::NeedsFrom::Agents)
+            .await;
         let mut ids = Vec::new();
         for n in 0..5 {
             let new = NewItem::ask("desk", OpenKind::Ask, None, &format!("Question {n}?"));

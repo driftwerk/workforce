@@ -410,6 +410,29 @@ async fn a_routed_approval_needs_its_approver_alone_and_is_decided_once_and_a_ne
             batched.iter().map(|id| json!(id)).collect::<Vec<_>>()
         );
         assert_eq!(read(token_for(&bob)).await.0, 404, "nobody else's to read");
+        assert_eq!(card["trustable"], json!(false), "a post is never trusted for the day");
+        assert_eq!(card["trusted_until"], Value::Null);
+        let trusting = |token: String, time_zone: &str| {
+            let body = json!({
+                "decisions": [{"request_id": batched[0], "choice": "allow_once"}],
+                "trust_today": {"batch": "b-ops", "time_zone": time_zone},
+            });
+            async move {
+                reqwest::Client::new()
+                    .post(format!("http://{addr}/api/approvals/decisions"))
+                    .bearer_auth(token)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16()
+            }
+        };
+        assert_eq!(trusting(token_for(&alice), "Europe/London").await, 403);
+        assert_eq!(trusting(token_for(&alice), "Mars/Olympus_Mons").await, 400);
+        assert_eq!(trusting(token_for(&bob), "Europe/London").await, 404);
+        assert_eq!(read(token_for(&alice)).await.1["pending"], json!(3), "a refused trust decides nothing");
         let decisions = |requests: &[&String]| {
             let body = json!({
                 "decisions": requests

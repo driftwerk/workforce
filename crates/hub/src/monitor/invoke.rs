@@ -156,6 +156,8 @@ pub struct GovernedInvoker {
     refusals: SkillLoads,
     /// The hub's config: which of a skill's tools it registers.
     config: Arc<WorkforceConfig>,
+    /// What the tools it calls are told they descend from.
+    origin: &'static str,
 }
 
 impl GovernedInvoker {
@@ -175,7 +177,26 @@ impl GovernedInvoker {
             loads: Arc::default(),
             refusals: SkillLoads::default(),
             config: Arc::default(),
+            origin: MONITOR_ORIGIN,
         }
+    }
+
+    /// This invoker, the tools it calls told they descend from `origin`.
+    pub fn from_origin(self, origin: &'static str) -> Self {
+        Self { origin, ..self }
+    }
+
+    /// Puts a call to a tool [`Self::resolve_for`] found through the rest
+    /// of the gauntlet and runs it, as `call.owner`: for a caller that
+    /// keeps its own list of the tools it never calls in place of a
+    /// monitor's.
+    pub async fn run_resolved(&self, call: ToolCall<'_>) -> Result<Value, InvokeError> {
+        let principal = TurnPrincipal {
+            run_as: call.owner.map(str::to_string),
+            bill_to: None,
+        };
+        crate::user_config::as_principal(&principal, self.run(call.actor, call.tool, call.input))
+            .await
     }
 
     /// How long what a load came to, or a refusal, is answered from memory.
@@ -220,9 +241,14 @@ impl GovernedInvoker {
         Self { loads, ..self }
     }
 
+    /// The registry it calls into.
+    pub fn tools(&self) -> &ToolRegistry {
+        &self.tools
+    }
+
     /// The agent's `tool`, loading the skill that names it as `owner` when
     /// the agent has not loaded it; why not, with the fix.
-    async fn resolve_for(
+    pub(crate) async fn resolve_for(
         &self,
         tool: &str,
         owner: Option<&str>,
@@ -399,7 +425,7 @@ impl GovernedInvoker {
             .scope(
                 gates.agent_id.as_str().to_string(),
                 CURRENT_AUTOMATED_ORIGIN.scope(
-                    MONITOR_ORIGIN.to_string(),
+                    self.origin.to_string(),
                     execute_gated(&self.tools, &(self.access)(), tool, &input, exec_input),
                 ),
             )
@@ -453,12 +479,7 @@ impl ToolInvoke for GovernedInvoker {
         self.resolve_for(call.tool, call.owner, call.actor)
             .await
             .map_err(InvokeError::Unavailable)?;
-        let principal = TurnPrincipal {
-            run_as: call.owner.map(str::to_string),
-            bill_to: None,
-        };
-        crate::user_config::as_principal(&principal, self.run(call.actor, call.tool, call.input))
-            .await
+        self.run_resolved(call).await
     }
 }
 
@@ -813,13 +834,13 @@ mod tests {
         }
     }
 
-    /// An invoker for agent kat with no email loaded yet; only `allowed`
+    /// An invoker for agent robin with no email loaded yet; only `allowed`
     /// may call `system.enable_skill`.
     fn enabling_invoker(allowed: &'static str) -> (GovernedInvoker, Loads) {
         let tools = Arc::new(ToolRegistry::new());
         let ran_as = Arc::new(Mutex::new(Vec::new()));
         let load = email_loader(&tools, &ran_as);
-        let agent = AgentId::new("kat");
+        let agent = AgentId::new("robin");
         let invoker = GovernedInvoker::new(
             tools,
             Arc::new(PolicyEngine::from_yaml(ALLOW_ALL).expect("policy")),
@@ -892,7 +913,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            why.starts_with("email.inbox isn't loaded for agent 'kat', and enabling the email skill as user bob failed: bob may not call system.enable_skill"),
+            why.starts_with("email.inbox isn't loaded for agent 'robin', and enabling the email skill as user bob failed: bob may not call system.enable_skill"),
             "{why}"
         );
         assert!(why.contains("system.enable_skill email"), "{why}");
@@ -938,7 +959,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             why,
-            "email.inbox isn't loaded for agent 'kat': enabling the email skill as user carol \
+            "email.inbox isn't loaded for agent 'robin': enabling the email skill as user carol \
              didn't add it (No email accounts configured. Use email.setup to add one.)"
         );
         let err = invoker

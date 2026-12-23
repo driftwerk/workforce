@@ -1103,6 +1103,66 @@ impl Holding for Notifications {
     }
 }
 
+/// The feeds, widgets and apps agents made the person, and the feeds they
+/// watch: a merge hands them to the one merged into, renaming any whose
+/// name that one has taken, a delete erases them.
+pub struct Library;
+
+#[async_trait]
+impl Holding for Library {
+    async fn owners(&self, _cx: &Context<'_>) -> Result<Owners> {
+        let Some(store) = crate::library::installed() else {
+            return Ok(Owners::default());
+        };
+        Ok(Owners::counted(store.people().await?.into_iter().map(
+            |(name, held)| (name, usize::try_from(held).unwrap_or(usize::MAX)),
+        )))
+    }
+
+    async fn held(&self, _cx: &Context<'_>, who: &Person) -> Result<Tally> {
+        let Some(store) = crate::library::installed() else {
+            return Ok(Tally::default());
+        };
+        let mut held = 0u64;
+        for name in &who.names {
+            held += store.held(name).await?;
+        }
+        Ok(Tally::counted(usize::try_from(held).unwrap_or(usize::MAX)))
+    }
+
+    async fn merge(
+        &self,
+        cx: &Context<'_>,
+        from: &Person,
+        into: &Person,
+        apply: bool,
+    ) -> Result<Tally> {
+        let tally = self.held(cx, from).await?;
+        if let (true, Some(store)) = (apply, crate::library::installed()) {
+            for name in &from.names {
+                store.reassign(name, &into.key()).await?;
+            }
+        }
+        Ok(tally)
+    }
+
+    async fn delete(
+        &self,
+        cx: &Context<'_>,
+        who: &Person,
+        _: Option<&Person>,
+        apply: bool,
+    ) -> Result<Tally> {
+        let tally = self.held(cx, who).await?;
+        if let (true, Some(store)) = (apply, crate::library::installed()) {
+            for name in &who.names {
+                store.forget(name).await?;
+            }
+        }
+        Ok(tally)
+    }
+}
+
 /// The bulk mail jobs kept so they can be carried on and undone (two weeks
 /// after they last changed): a merge hands them to the one merged into, a
 /// delete erases them.
