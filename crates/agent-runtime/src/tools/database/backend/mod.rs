@@ -302,8 +302,11 @@ struct Scanned {
     /// quote. [`COMMENT`] stands for a comment the servers don't all read
     /// alike, when nothing comes before it.
     tokens: Vec<String>,
-    /// Whether the text has such a comment anywhere.
+    /// Whether the text has such a comment anywhere, or a `--` without a
+    /// space after it.
     unclear: bool,
+    /// How many tokens come before each of those.
+    unclear_at: Vec<usize>,
     /// Whether MySQL may read more of the text as statement than is scanned
     /// here: an executable comment, or `--` without a space after it, which
     /// MySQL doesn't take as a comment.
@@ -313,6 +316,7 @@ struct Scanned {
 fn scan(sql: &str) -> Scanned {
     let mut tokens = Vec::new();
     let mut unclear = false;
+    let mut unclear_at = Vec::new();
     let mut runs_more = false;
     let mut rest = sql;
     while let Some(c) = rest.chars().next() {
@@ -326,8 +330,13 @@ fn scan(sql: &str) -> Scanned {
             // `--` as a comment only before a space.
             let spaced = !comment.starts_with("--")
                 || comment[2..].chars().next().is_none_or(char::is_whitespace);
-            if comment.trim_end().contains('\r') || !spaced {
-                found_unclear(&mut tokens, &mut unclear);
+            if comment.trim_end().contains('\r') {
+                found_unclear(&mut tokens, &mut unclear, &mut unclear_at);
+            } else if !spaced {
+                // At the start of a statement MySQL can only refuse it, so it
+                // doesn't stand for the first word.
+                unclear = true;
+                unclear_at.push(tokens.len());
             }
             runs_more |= !spaced;
             rest = after;
@@ -337,7 +346,7 @@ fn scan(sql: &str) -> Scanned {
             // and only Postgres nests comments.
             let runs = ["!", "M!"].iter().any(|c| comment.starts_with(c));
             if runs || comment.contains("/*") {
-                found_unclear(&mut tokens, &mut unclear);
+                found_unclear(&mut tokens, &mut unclear, &mut unclear_at);
             }
             runs_more |= runs;
             rest = after;
@@ -373,12 +382,14 @@ fn scan(sql: &str) -> Scanned {
     Scanned {
         tokens,
         unclear,
+        unclear_at,
         runs_more,
     }
 }
 
-fn found_unclear(tokens: &mut Vec<String>, unclear: &mut bool) {
+fn found_unclear(tokens: &mut Vec<String>, unclear: &mut bool, at: &mut Vec<usize>) {
     *unclear = true;
+    at.push(tokens.len());
     // Opening parentheses don't make a statement's first word.
     if tokens.iter().all(|t| t == "(") {
         tokens.push(COMMENT.to_string());
@@ -510,12 +521,27 @@ pub fn refuse_session_statement(sql: &str) -> Result<()> {
         return Err(eyre!(UNCLEAR_COMMENT));
     }
     let Scanned {
-        tokens, unclear, ..
+        tokens,
+        unclear,
+        unclear_at,
+        ..
     } = scan(sql);
     let start = tokens.iter().position(|t| *t == word).unwrap_or(0) + 1;
     let rest = &tokens[start..];
     // A temporary table lasts only as long as its session, which ends with
-    // the call.
+    // the call. What kind of object it is comes before the first word that
+    // isn't one of these, and a comment before that may hide one.
+    if matches!(word.as_str(), "create" | "drop") {
+        let modifiers = ["or", "replace", "global", "local", "temp", "temporary"];
+        let kind = start
+            + rest
+                .iter()
+                .take_while(|w| modifiers.contains(&w.as_str()))
+                .count();
+        if unclear_at.iter().any(|at| (start..=kind).contains(at)) {
+            return Err(eyre!(UNCLEAR_COMMENT));
+        }
+    }
     let temporary = match word.as_str() {
         "create" => rest
             .iter()
@@ -696,6 +722,9 @@ mod tests {
         assert!(classify_read_only("/*! SELECT 1 */ SELECT 1").is_err());
         assert!(classify_read_only("/* c */ /*M! SELECT 1 */ SELECT 1").is_err());
         assert!(classify_read_only("(/*! SELECT 1 */ SELECT 1)").is_err());
+        assert!(classify_read_only("--note\nSELECT 1").is_ok());
+        assert!(classify_read_only("(--x\nSELECT 1)").is_ok());
+        assert!(classify_read_only("-----\nSELECT 1").is_ok());
         assert!(classify_read_only("   ").is_err());
     }
 
@@ -759,6 +788,10 @@ mod tests {
             "CREATE GLOBAL TEMPORARY TABLE t (v int)",
             "DROP TEMPORARY TABLE t",
             "SET --global\n autocommit = 0",
+            "CREATE /*! TEMPORARY */ TABLE t (v int)",
+            "CREATE /* /* */ */ TEMPORARY TABLE t (v int)",
+            "DROP /*! TEMPORARY */ TABLE t",
+            "--x\nCREATE /*! TEMPORARY */ TABLE t (v int)",
         ] {
             assert!(refuse_session_statement(sql).is_err(), "{sql}");
         }
@@ -783,6 +816,10 @@ mod tests {
             "SET STATEMENT max_statement_time=5 FOR LOAD DATA INFILE 'f' INTO TABLE t",
             "CREATE TABLE temporary_things (v int)",
             "DROP TABLE t",
+            "--fix prices\nUPDATE t SET p = 1",
+            "--------\n-- Migration\n--------\nCREATE TABLE x (v int)",
+            "CREATE TABLE t (v int) /*!50100 PARTITION BY HASH (v) */",
+            "INSERT INTO t VALUES ('--x', '#y', '/*! z */', 'a\\\\b') --note",
         ] {
             assert!(refuse_session_statement(sql).is_ok(), "{sql}");
         }
