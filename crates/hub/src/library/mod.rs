@@ -98,6 +98,15 @@ impl Entry {
     pub fn readable_by(&self, person: &str) -> bool {
         self.owner == person || self.shared
     }
+
+    /// The newest version `reader` may see: any of its owner's, else the
+    /// live one.
+    pub fn newest_for(&self, reader: &str) -> i32 {
+        match self.owner == reader {
+            true => self.head,
+            false => self.live(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

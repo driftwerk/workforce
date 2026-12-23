@@ -1,6 +1,8 @@
 //! What agents' tools and Desk's routes both do with the Library, each in
 //! one place, said in plain words.
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -485,6 +487,10 @@ pub async fn delete(
     id: Uuid,
     force: bool,
 ) -> Result<(), Refusal> {
+    let entry = store.entry(id).await.map_err(|e| unreadable(&e))?;
+    if !entry.is_some_and(|e| e.owner == owner) {
+        return Err(Refusal::Missing(NOT_YOURS.into()));
+    }
     let placed = match force {
         true => Vec::new(),
         false => store.placing(&[id]).await.map_err(|e| unreadable(&e))?,
@@ -508,8 +514,14 @@ pub async fn delete(
 fn on_dashboards(owner: &str, placed: &[Placed]) -> String {
     let (theirs, others): (Vec<&Placed>, Vec<&Placed>) =
         placed.iter().partition(|p| p.owner == owner);
-    let mut named: Vec<String> = theirs.iter().map(|p| format!("\"{}\"", p.name)).collect();
-    named.dedup();
+    let named: Vec<String> = theirs
+        .iter()
+        .map(|p| (&p.name, p.dashboard))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|(name, _)| format!("\"{name}\""))
+        .collect();
+    let others = others.iter().map(|p| p.dashboard).collect::<BTreeSet<_>>();
     let whose = match (named.is_empty(), others.len()) {
         (false, 0) => format!("your dashboards {}", named.join(", ")),
         (true, n) => format!("{n} of other people's dashboards"),
@@ -572,24 +584,16 @@ pub async fn placeable(
     owner: &str,
     p: &Placement,
 ) -> Result<(), Refusal> {
-    let entry = store
-        .entry(p.item)
-        .await
-        .map_err(|e| unreadable(&e))?
-        .filter(|e| e.readable_by(owner))
-        .ok_or_else(|| Refusal::Missing(MISSING.into()))?;
+    let entry = readable(store, owner, p.item).await?;
     if entry.kind == Kind::Feed {
         return Err(Refusal::Invalid(format!(
             "\"{}\" is a feed; a dashboard shows widgets and apps. Make a widget that shows it.",
             entry.name
         )));
     }
-    let newest = match entry.owner == owner {
-        true => entry.head,
-        false => entry.live(),
-    };
+    let newest = entry.newest_for(owner);
     match p.follow {
-        Follow::Version(v) if v > newest => Err(Refusal::Invalid(format!(
+        Follow::Version(v) if !(1..=newest).contains(&v) => Err(Refusal::Invalid(format!(
             "\"{}\" has versions 1 to {newest} you can show; there's no version {v}.",
             entry.name
         ))),
@@ -652,6 +656,17 @@ where
 
 const CHANGE_TRIES: usize = 3;
 
+/// `plan` kept as a new dashboard of the owner's.
+pub async fn create_dashboard(
+    store: &dyn LibraryStore,
+    owner: &str,
+    plan: Plan,
+) -> Result<Dashboard, Refusal> {
+    match save_dashboard(store, owner, None, plan).await? {
+        Kept::Saved(saved) | Kept::Stale(saved) => Ok(saved),
+    }
+}
+
 /// A new dashboard of the owner's called `name`, laid out as `preset`.
 pub async fn new_dashboard(
     store: &dyn LibraryStore,
@@ -659,9 +674,7 @@ pub async fn new_dashboard(
     name: &str,
     preset: &Preset,
 ) -> Result<Dashboard, Refusal> {
-    match save_dashboard(store, owner, None, super::dashboard::blank(name, preset)).await? {
-        Kept::Saved(saved) | Kept::Stale(saved) => Ok(saved),
-    }
+    create_dashboard(store, owner, super::dashboard::blank(name, preset)).await
 }
 
 pub async fn delete_dashboard(
@@ -683,7 +696,7 @@ pub async fn delete_dashboard(
 }
 
 /// Version `version` of entry `id`'s spec, when `reader` may see it: its
-/// owner any, others the published one and those before it.
+/// owner any, others the live one and those before it.
 pub async fn version_spec(
     store: &dyn LibraryStore,
     reader: &str,
@@ -691,11 +704,7 @@ pub async fn version_spec(
     version: i32,
 ) -> Result<Value, Refusal> {
     let entry = readable(store, reader, id).await?;
-    let newest = match entry.owner == reader {
-        true => entry.head,
-        false => entry.published.unwrap_or(0),
-    };
-    if version < 1 || version > newest {
+    if !(1..=entry.newest_for(reader)).contains(&version) {
         return Err(Refusal::Missing(format!(
             "There's no version {version} of \"{}\" that you can see.",
             entry.name

@@ -2050,6 +2050,24 @@ async fn an_agent_lays_out_a_dashboard_and_places_widgets_on_it() {
 
     let a_feed = dash(&fx, ANN, "dashboard.place", json!({ "item": base.id })).await;
     assert!(a_feed.error.unwrap().contains("is a feed"));
+    let no_version = dash(
+        &fx,
+        ANN,
+        "dashboard.place",
+        json!({ "item": chart.id, "version": 0 }),
+    )
+    .await;
+    assert!(no_version.error.unwrap().contains("no version 0"));
+    let off_nothing = dash(&fx, ANN, "dashboard.remove", json!({ "item": chart.id })).await;
+    assert!(off_nothing.error.unwrap().contains("no dashboards yet"));
+    let in_no_area = dash(
+        &fx,
+        ANN,
+        "dashboard.place",
+        json!({ "item": chart.id, "area": "a-1" }),
+    )
+    .await;
+    assert!(in_no_area.error.unwrap().contains("no dashboards yet"));
     assert!(store.dashboards(ANN).await.unwrap().is_empty());
 
     let first = dash(&fx, ANN, "dashboard.place", json!({ "item": chart.id })).await;
@@ -2067,6 +2085,15 @@ async fn an_agent_lays_out_a_dashboard_and_places_widgets_on_it() {
         .unwrap()
         .to_string();
     assert_eq!(first.output["dashboard"]["shows"][0]["name"], "Chart");
+    let again = dash(&fx, ANN, "dashboard.place", json!({ "item": chart.id })).await;
+    assert_eq!(
+        said(&again),
+        "\"Chart\" is on the dashboard \"My dashboard\" already."
+    );
+    assert_eq!(
+        again.output["dashboard"]["revision"],
+        first.output["dashboard"]["revision"]
+    );
 
     let second = dash(
         &fx,
@@ -2151,8 +2178,25 @@ async fn an_agent_lays_out_a_dashboard_and_places_widgets_on_it() {
     let listed = dash(&fx, BOB, "dashboard.list", json!({})).await;
     assert_eq!(listed.output["dashboards"], json!([]));
 
-    let another = dash(&fx, ANN, "dashboard.save", json!({ "name": "Second" })).await;
+    let badly = dash(
+        &fx,
+        ANN,
+        "dashboard.save",
+        json!({ "name": "Second", "theme": "Not A Theme" }),
+    )
+    .await;
+    assert!(badly.error.unwrap().contains("A theme is"));
+    assert_eq!(store.dashboards(ANN).await.unwrap().len(), 1);
+    let another = dash(
+        &fx,
+        ANN,
+        "dashboard.save",
+        json!({ "name": "Second", "theme": "harbour" }),
+    )
+    .await;
     assert!(another.success, "{:?}", another.error);
+    assert_eq!(another.output["dashboard"]["theme"], "harbour");
+    assert_eq!(another.output["dashboard"]["revision"], 1);
     let which = dash(&fx, ANN, "dashboard.place", json!({ "item": chart.id })).await;
     assert!(which.error.unwrap().contains("several dashboards"));
     let listed = dash(&fx, ANN, "dashboard.list", json!({})).await;
@@ -2237,6 +2281,11 @@ async fn a_shown_item_says_where_and_is_deleted_only_when_asked_anyway() {
         json!([{ "id": board, "kind": "dashboard", "name": "My dashboard" }])
     );
 
+    let theirs = fx
+        .call(BOB, "library.delete", json!({ "id": chart.id }))
+        .await;
+    let why = theirs.error.unwrap();
+    assert!(why.contains("no such item of yours"), "{why}");
     let refused = fx
         .call(ANN, "library.delete", json!({ "id": chart.id }))
         .await;
@@ -2256,7 +2305,7 @@ async fn a_shown_item_says_where_and_is_deleted_only_when_asked_anyway() {
 }
 
 #[tokio::test]
-async fn a_version_is_shown_to_its_owner_and_published_ones_to_others() {
+async fn a_version_is_shown_to_its_owner_and_live_ones_to_others() {
     let fx = fixture();
     let store = fx.store.as_ref();
     let base = saved(store, &draft(ANN, "Base", counted()), 0).await;
@@ -2278,7 +2327,11 @@ async fn a_version_is_shown_to_its_owner_and_published_ones_to_others() {
         ops::version_spec(store, ANN, first.id, 2).await.unwrap()["version"],
         2
     );
-    assert!(ops::version_spec(store, BOB, first.id, 1).await.is_err());
+    assert_eq!(
+        ops::version_spec(store, BOB, first.id, 2).await.unwrap()["version"],
+        2
+    );
+    assert!(ops::version_spec(store, BOB, first.id, 0).await.is_err());
     store.publish(ANN, first.id, Some(1), at(2)).await.unwrap();
     assert_eq!(
         ops::version_spec(store, BOB, first.id, 1).await.unwrap()["spec"],
