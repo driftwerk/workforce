@@ -275,18 +275,7 @@ impl Tally {
     fn add(&mut self, result: &ClaudeCodeResult) {
         self.spend(result.usage());
         self.rounds += result.num_turns;
-        self.read = Reading {
-            context_tokens: result.context_tokens,
-            opened_tokens: match self.read.opened_tokens {
-                0 => result.opened_tokens,
-                opened => opened,
-            },
-            window: match result.context_window {
-                0 => self.read.window,
-                said => said,
-            },
-            compacted: self.read.compacted || result.compacted,
-        };
+        self.read = self.read.then(Reading::of(result));
     }
 }
 
@@ -720,6 +709,7 @@ impl AgentTurnRig {
         let mut tally = Tally::default();
         let mut pending = Vec::new();
         let (follow_ups, mut stopping) = drain(inbox.as_mut(), &mut pending);
+        took(turn.progress.as_ref(), &follow_ups).await;
         tally.injected.extend(follow_ups);
         let opening_of = |transcript: &Transcript, tally: &Tally, stopping: bool| {
             RoundInput::of(
@@ -763,9 +753,9 @@ impl AgentTurnRig {
             stopping |= seen.stopped;
             tally.injected.append(&mut seen.answered);
             let result = match end {
-                RoundEnd::Stopped { spent, compacted } => {
+                RoundEnd::Stopped { spent, read } => {
                     tally.spend(spent);
-                    tally.read.compacted |= compacted;
+                    tally.read = tally.read.then(read);
                     produced = true;
                     transcript.resume |= transcript.keeps();
                     input = RoundInput::of(
@@ -780,9 +770,9 @@ impl AgentTurnRig {
                 RoundEnd::Finished(result) => *result,
             };
             if !result.completion.is_usable() {
-                if result.completion == Completion::SessionNotFound && !recovered {
+                if !recovered && result.lost_transcript(transcript.resume) {
                     recovered = true;
-                    tracing::warn!(agent = %service.agent_id, route = %route, "the turn's transcript is gone; starting a fresh one");
+                    tracing::warn!(agent = %service.agent_id, route = %route, "the turn's transcript is gone or past its model's window; starting a fresh one");
                     transcript = Transcript::fresh();
                     input = opening_of(&transcript, &tally, stopping);
                     continue;
@@ -814,6 +804,7 @@ impl AgentTurnRig {
                     })
                     .await;
             }
+            took(turn.progress.as_ref(), &follow_ups).await;
             stopping |= stop;
             tally.injected.extend(follow_ups.iter().cloned());
             input = RoundInput::of(
@@ -830,6 +821,7 @@ impl AgentTurnRig {
                 slot,
                 conversation.is_some_and(|c| keeps_passages(c.session)),
                 &turn.task,
+                &model,
                 tally.read,
             )
         });
@@ -870,7 +862,7 @@ impl AgentTurnRig {
         tracing::info!(
             agent = %service.agent_id,
             route = %route,
-            resumed,
+            resumed = resumed && !recovered,
             rounds = served_turn.rounds,
             calls = served_turn.invocations.len(),
             opened_tokens = tally.read.opened_tokens,
@@ -929,6 +921,18 @@ fn queued_detail(ahead: u32) -> String {
     match ahead {
         0 => "queued for the coding worker · next in line".to_string(),
         ahead => format!("queued for the coding worker · {ahead} ahead"),
+    }
+}
+
+/// Tells `progress` that the turn took `follow_ups` into a round's input,
+/// as the CLI says of those it takes mid-run.
+async fn took(progress: Option<&mpsc::Sender<ProgressEvent>>, follow_ups: &[InjectedUserMessage]) {
+    if let Some(progress) = progress.filter(|_| !follow_ups.is_empty()) {
+        let _ = progress
+            .send(ProgressEvent::InjectedMessage {
+                count: u32::try_from(follow_ups.len()).unwrap_or(u32::MAX),
+            })
+            .await;
     }
 }
 

@@ -582,6 +582,21 @@ impl ClaudeCodeResult {
         }
     }
 
+    /// Whether a fresh transcript must take the round's place: `--resume`
+    /// found none, or the CLI said a `resumed` one is past its model's
+    /// window.
+    pub fn lost_transcript(&self, resumed: bool) -> bool {
+        match self.completion {
+            Completion::SessionNotFound => true,
+            Completion::Failed => {
+                resumed
+                    && workforce_agent::llm::failover::classify_error(&self.notice)
+                        == workforce_agent::llm::failover::ErrorKind::ContextOverflow
+            }
+            _ => false,
+        }
+    }
+
     /// The last non-blank line of a failed round's account of itself (the
     /// refusal, the API error, or where its narration stopped), else the error
     /// its stderr names, else how the process ended: the text a retry or a
@@ -1102,28 +1117,20 @@ impl StreamCapture {
         self.calls.first().map_or(0, |(_, usage)| read_by(usage))
     }
 
-    /// The context window the result says the served model ran in, else the
-    /// largest it names; 0 when it names none.
+    /// The context window the result says the served model ran in; 0 when
+    /// it says none for it.
     fn context_window(&self) -> u32 {
-        let usage = self
-            .result
-            .as_ref()
-            .and_then(|result| result.get("modelUsage"))
-            .and_then(|usage| usage.as_object());
-        let window = |entry: &serde_json::Value| {
-            entry
-                .get("contextWindow")
-                .and_then(|w| w.as_u64())
-                .and_then(|w| u32::try_from(w).ok())
-        };
-        usage
-            .and_then(|models| {
-                self.served_model
-                    .as_deref()
-                    .and_then(|served| models.get(served))
-                    .and_then(window)
-                    .or_else(|| models.values().filter_map(window).max())
+        self.served_model
+            .as_deref()
+            .and_then(|served| {
+                self.result
+                    .as_ref()?
+                    .get("modelUsage")?
+                    .get(served)?
+                    .get("contextWindow")?
+                    .as_u64()
             })
+            .and_then(|window| u32::try_from(window).ok())
             .unwrap_or(0)
     }
 
@@ -4479,9 +4486,14 @@ pub(crate) mod tests {
             "the served model's"
         );
         assert_eq!(
-            capture_of(&[assistant("…"), result(both)]).context_window(),
-            1_000_000,
-            "no model named: the largest"
+            capture_of(&[assistant("…"), result(both.clone())]).context_window(),
+            0,
+            "no model named: none said for it, though a helper's is"
+        );
+        assert_eq!(
+            capture_of(&[served("claude-sonnet-5-5"), result(both)]).context_window(),
+            0,
+            "none said for the served model"
         );
         assert_eq!(
             capture_of(&[served("claude-opus-5-6"), result(serde_json::json!({}))])
@@ -4491,6 +4503,34 @@ pub(crate) mod tests {
         assert_eq!(
             capture_of(&[result_event("success", 1)]).context_window(),
             0
+        );
+    }
+
+    #[test]
+    fn a_transcript_is_lost_when_gone_or_when_a_resumed_one_is_past_its_window() {
+        let failed = |notice: &str| ClaudeCodeResult {
+            completion: Completion::Failed,
+            notice: notice.into(),
+            ..ClaudeCodeResult::default()
+        };
+        assert!(failed("Prompt is too long").lost_transcript(true));
+        assert!(
+            !failed("Prompt is too long").lost_transcript(false),
+            "a fresh one past it is no transcript's fault"
+        );
+        assert!(!failed("API Error: 500 overloaded").lost_transcript(true));
+        let gone = ClaudeCodeResult {
+            completion: Completion::SessionNotFound,
+            ..ClaudeCodeResult::default()
+        };
+        assert!(gone.lost_transcript(false));
+        let served = ClaudeCodeResult {
+            notice: "Prompt is too long".into(),
+            ..ClaudeCodeResult::default()
+        };
+        assert!(
+            !served.lost_transcript(true),
+            "a served round is never lost"
         );
     }
 

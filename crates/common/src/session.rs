@@ -39,6 +39,9 @@ pub struct EngineSlot {
     /// The context window the CLI last said it runs it in; 0 when unsaid.
     #[serde(default)]
     pub window: u32,
+    /// The model the turn that said `window` asked the CLI for.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub window_model: String,
 }
 
 impl EngineSlot {
@@ -55,6 +58,7 @@ impl EngineSlot {
             compactions: 0,
             opened_tokens: 0,
             window: 0,
+            window_model: String::new(),
         }
     }
 }

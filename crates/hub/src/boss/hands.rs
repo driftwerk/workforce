@@ -40,7 +40,7 @@ use super::store::{Conversation, Notice};
 use super::transcript::KeptTranscripts;
 use super::{conversation, BossKey, Bosses};
 use crate::agent_turn::AgentTurnRig;
-use crate::cli_session::transcript_window;
+use crate::cli_session::{ran_in, resumable};
 use crate::coding_session_tool::InFlightGuard;
 use crate::desk_crew::conversing::cards::has_row;
 use crate::desk_crew::CrewHub;
@@ -273,11 +273,13 @@ fn outgrown(session: &Session, model: &str, share: f32) -> Vec<Uuid> {
 }
 
 /// The context past which transcript `slot` on `model` starts afresh:
-/// `share` of the window its CLI runs it in, and never below twice what it
-/// opened at, so a restart always frees at least half of it.
+/// `share` of the window it ran in, never below twice what it opened at,
+/// so a restart frees at least half of it, and never past resuming.
 fn restart_at(slot: &EngineSlot, model: &str, share: f32) -> u64 {
-    let most = (f64::from(transcript_window(slot, model)) * f64::from(share)) as u64;
+    let window = ran_in(slot, model);
+    let most = (f64::from(window) * f64::from(share)) as u64;
     most.max(slot.opened_tokens.saturating_mul(2))
+        .min(resumable(window))
 }
 
 /// Keeps the transcripts of `service`'s conversations in `bosses`' store
@@ -1140,6 +1142,18 @@ mod tests {
         assert!(
             outgrown(&session, model, 0.6).is_empty(),
             "starting afresh at 75k would free less than half of it"
+        );
+        let high = slot(161_000, 110_000, 0);
+        session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &high);
+        assert_eq!(
+            outgrown(&session, model, 0.6),
+            [high.id],
+            "a floor past 200k's resuming is never waited for"
+        );
+        assert_eq!(
+            outgrown(&session, model, 0.9),
+            [high.id],
+            "nor a share past it"
         );
         let doubled = slot(151_000, 75_000, 0);
         session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &doubled);

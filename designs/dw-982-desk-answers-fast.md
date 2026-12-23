@@ -62,16 +62,22 @@ On a fresh transcript, the boss sweeps the crew before it answers.
   - a fresh transcript is given everything.
 
 ### 2. The window a transcript runs in is the one the CLI reports
-- `ClaudeCodeResult::context_window` is read from the result's `modelUsage`: the served model's `contextWindow`, else the largest one reported. It is 0 when there is none, as with Codex or an older CLI.
-- `EngineSlot::window` (`#[serde(default)]`, 0 = unknown) keeps the last non-zero report.
-- `cli_session::transcript_window(slot, model)` gives `slot.window`, or `cli_window(model)` when that is unknown.
-- Both size checks use it: the boss's `outgrown` and the crew's rotation in `Transcript::of`.
+- `ClaudeCodeResult::context_window` is read from the result's `modelUsage`: the served model's `contextWindow` only (its keys are the served model ids, checked with `claude -p --output-format stream-json`). It is 0 when the served model has none, as with Codex or an older CLI; a helper model's window is never taken for it.
+- `EngineSlot::window` (`#[serde(default)]`, 0 = unknown) keeps the last non-zero report, and `EngineSlot::window_model` the model the turn that said it asked the CLI for.
+- `cli_session::ran_in(slot, model)` is the window the transcript last ran in: `slot.window`, or `cli_window(model)` when unknown. The boss's `outgrown`, which runs right after a turn, uses it.
+- `cli_session::transcript_window(slot, model)` is the window for a turn about to ask for `model`: `ran_in` while `model` is the one that said it, else `cli_window(model)`. The crew's rotation in `Transcript::of` uses it, and so does the switch guard (below).
 - No config grammar changes. `compact_percent` keeps its meaning: a share of the model's real window.
+- Crew channels' size rotation now also sees the real window: their cap is `min(crew_rotate_after_context_tokens (200k), 60% of the window)`, so on a 1M model they rotate at 200k instead of 120k, which a fresh crew transcript (~70k) no longer crosses within a turn or two.
+
+### 2b. A model or login switch never resumes a transcript past its window
+- `cli_session::outruns(slot, model)`: the window for `model` is smaller than the one the transcript ran in, and its size is past `resumable` (80%) of it. A boss's `Transcript::of` starts a fresh one then, before the CLI is asked to resume it.
+- A switch that can't be seen ahead (same model name, a login whose plan runs it in less) is caught as it happens: a resumed round the CLI fails with a context overflow (`ClaudeCodeResult::lost_transcript`, the CLI's own error read by `failover::classify_error`) starts a fresh transcript once, as `--resume` finding none already did.
 
 ### 3. A restart must free at least half the transcript
 - `EngineSlot::opened_tokens` (`#[serde(default)]`) records what the transcript's first model call read. It is set once, on the slot's first turn, from `ClaudeCodeResult::opened_tokens` (the first call of the round).
-- `outgrown` restarts only past `max(share × window, 2 × opened_tokens)`.
-- This keeps a model with a genuinely small window from storming, because the floor a fresh transcript opens at can't trigger its own restart.
+- `outgrown` restarts past `min(max(share × window, 2 × opened_tokens), 80% × window)`.
+- This keeps a model with a genuinely small window from storming, because the floor a fresh transcript opens at can't trigger its own restart, and the cap keeps the restart short of where the CLI compacts the transcript itself (which would drop passages a turn had left out) or errors.
+- `opened_tokens` comes from the turn's first round that said a call, a round the person stopped included (`RoundEnd::Stopped` carries its `Reading`).
 
 ### 4. The restart's summary is one summary
 - `CompactionEngine::summarise(session)` runs one full compaction when at least `min_messages_to_compact` messages can be summarised. It never prunes and never falls through to emergency. It returns whether it summarised.
@@ -84,7 +90,9 @@ On a fresh transcript, the boss sweeps the crew before it answers.
 ### 5. The person first
 - Rule 1 of `boss::prompt::LOOP` says: when the person's own words are among the notices or reach you mid-turn, answer them first with `crew.tell_person`, before acting on any other notice. Give the answer, or say what you are checking and when they will hear.
 - Rule 7 already asks for the answer "as soon as you have it". Rule 1's "act on each notice now… to the end of the work", over oldest-first notices, sent the boss sweeping first.
-- Cutting a busy turn for the person's words is DW-979's liveness work (#746) and is not duplicated here. Follow-ups already reach a busy CLI between its steps, where this rule applies.
+- Follow-ups already reach a busy Claude Code turn between its steps (mid-run input), where this rule applies.
+- A busy turn that steps on without taking them is cut (`boss::liveness`): once a step begins `ANSWER_QUIET` (60 s) after the person's words were given and they are still untaken, the turn is cut at that step boundary (never while a tool runs or it compacts), and the next turn answers them with DW-979's hand-over. This is what a Codex boss, which takes no input mid-run, did for a whole run before.
+- So that this never cuts a turn that has the words, `agent_turn::cli` says `InjectedMessage` when it takes follow-ups into a round's opening input (the first round's, or the next round's), as the CLI's replay already says of those it takes mid-run.
 
 ### 6. Timing in the log
 - `agent_turn::cli` logs each served CLI turn at info, `a CLI turn was served`, with:
@@ -106,7 +114,8 @@ On a fresh transcript, the boss sweeps the crew before it answers.
 - **A round that reports no `modelUsage`** keeps the slot's last window.
 - **A CLI compaction mid-turn** drops holds as today. `opened_tokens` is not reset, because the floor belongs to the transcript.
 - **A fresh slot made on `SessionNotFound` recovery or `Kept::Outgrown`** starts at zero and records its own opening.
-- **Two or more replicas:** all new state is on the session's engine slot, saved with the turn as today. Nothing is held in memory.
+- **Two or more replicas:** all new state is on the session's engine slot, saved with the turn as today. Nothing is held in memory; the liveness reading is per live turn, on the replica running it, as in DW-979.
+- **A model switch** with a different name for the same model (an alias) starts one fresh transcript at most, if it is past 160k, then records the window under the new name.
 - **No migration:** session metadata is JSON.
 
 ## Tests
@@ -115,13 +124,17 @@ On a fresh transcript, the boss sweeps the crew before it answers.
   - the person's own web chat still doesn't;
   - existing holds tests are kept on the new signature;
   - the crew rotation uses the learned window.
-- `cli_session`: `transcript_window` prefers the slot's reported window.
+- `cli_session`: `transcript_window` prefers the slot's reported window only for the model that said it; `outruns` only for a smaller window.
+- `conversation`: a boss transcript past resuming in a switched model's window starts afresh; `Reading::then` opens at the first round and ends at the last.
+- `agent_turn::tests`: a resumed transcript the CLI says is too long starts afresh once, caught up.
+- `liveness`: a busy turn stepping on without taking the words is cut at its next step; taken words, or a step before them, never cut it.
 - `hands`:
   - `outgrown` uses the reported window and the opening floor (120k/200k storms before, and not with 1M or a high floor);
   - the summary pass makes exactly one summary, with no emergency, even when it barely shrinks the session.
 - `compaction`: `summarise` summarises once, never runs emergency, and declines too few messages.
 - `claude_code`:
-  - `context_window` reads the served model's `contextWindow`, falling back to the largest, and 0 when absent;
+  - `context_window` reads the served model's `contextWindow`, and 0 when it has none;
+  - `lost_transcript` for a gone transcript or a resumed one past its window;
   - `opened_tokens` is the first call's read.
 - `prompt`: the loop tells the boss to answer the person first.
 
