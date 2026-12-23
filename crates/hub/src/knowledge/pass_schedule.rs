@@ -94,6 +94,9 @@ pub enum Tick {
     Busy,
     /// The slot could not be read or claimed.
     SlotError(String),
+    /// The hub is draining: the pass was stopped and the slot freed, so the
+    /// next leader need not wait out the lease. Not counted as completed.
+    Stopped,
 }
 
 /// The clock the schedule reads: given, so that a test can say.
@@ -154,6 +157,18 @@ impl PassSchedule {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<PassRunOutcome>>,
     {
+        self.tick_until(is_leader, std::future::pending::<()>(), pass)
+            .await
+    }
+
+    /// [`Self::tick`], stopping the pass and freeing the slot when `stop`
+    /// finishes first (the hub draining).
+    pub async fn tick_until<S, F, Fut>(&self, is_leader: bool, stop: S, pass: F) -> Tick
+    where
+        S: Future<Output = ()>,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<PassRunOutcome>>,
+    {
         if !is_leader {
             return Tick::NotLeader;
         }
@@ -183,9 +198,18 @@ impl PassSchedule {
             tokio::time::interval_at(tokio::time::Instant::now() + renew_every, renew_every);
         let pass = pass();
         tokio::pin!(pass);
+        tokio::pin!(stop);
+        // The renewal shares this task with the pass, so it relies on the
+        // pass yielding at least once a lease; indexing awaits its I/O and
+        // runs parsing on blocking threads, well inside that.
         let outcome = loop {
             tokio::select! {
                 out = &mut pass => break out,
+                _ = &mut stop => {
+                    self.release(&token, (self.clock)()).await;
+                    info!("knowledge maintenance pass stopped — hub draining; slot freed");
+                    return Tick::Stopped;
+                }
                 _ = renew.tick() => {
                     let until = (self.clock)() + chrono_dur(LEASE);
                     match self.slot.renew(&token, until).await {
@@ -227,7 +251,10 @@ impl PassSchedule {
 }
 
 fn chrono_dur(d: Duration) -> chrono::Duration {
-    chrono::Duration::from_std(d).unwrap_or(chrono::Duration::MAX)
+    // Clamped so that adding it to a time cannot overflow.
+    chrono::Duration::from_std(d)
+        .unwrap_or(chrono::Duration::MAX)
+        .min(chrono::Duration::days(100 * 365))
 }
 
 /// The slot as one row of the telemetry schema, shared by the replicas.

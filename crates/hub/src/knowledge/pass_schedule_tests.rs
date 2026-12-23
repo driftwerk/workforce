@@ -348,3 +348,30 @@ async fn a_hub_without_postgres_backs_off_after_a_failed_pass() {
     ));
     assert_eq!(runs.load(Ordering::SeqCst), 2);
 }
+
+/// A draining hub stops its pass and frees the slot: the next leader runs
+/// one at once rather than waiting out the lease, and nothing is counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draining_hub_frees_the_slot_for_the_next_leader() {
+    with_postgres(|slot_a, slot_b| async move {
+        let clock = TestClock::at(t0());
+        let runs = AtomicUsize::new(0);
+        let a = replica(slot_a, &clock);
+        let b = replica(slot_b, &clock);
+        let tick = a
+            .tick_until(true, std::future::ready(()), || {
+                std::future::pending::<Result<PassRunOutcome>>()
+            })
+            .await;
+        assert!(matches!(tick, Tick::Stopped));
+        assert_eq!(a.slot.state().await.unwrap().last_completed_at, None);
+
+        clock.set(t0() + mins(1));
+        assert!(matches!(
+            b.tick(true, || completes(&runs)).await,
+            Tick::Completed(_)
+        ));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    })
+    .await;
+}

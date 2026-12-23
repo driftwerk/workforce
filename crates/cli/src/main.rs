@@ -6098,7 +6098,7 @@ rules:
                                 continue;
                             };
                             match sched
-                                .tick(lead, || {
+                                .tick_until(lead, drain.cancelled(), || {
                                     bg_runner.run_pass(
                                         workforce_hub::knowledge::IndexMode::Incremental,
                                     )
@@ -6127,6 +6127,7 @@ rules:
                                     %error,
                                     "knowledge maintenance schedule unreadable; retrying",
                                 ),
+                                Tick::Stopped => break,
                                 Tick::NotLeader | Tick::NotDue => {}
                             }
                         }
