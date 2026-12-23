@@ -1282,7 +1282,7 @@ mod tests {
         );
         let ask = |routing| ProgressEvent::ApprovalRequired {
             request_id: "r1".into(),
-            agent_id: "kat".into(),
+            agent_id: "robin".into(),
             tool_name: "ledger.entry_update".into(),
             detail: "entry".into(),
             reason: "Changes your books".into(),

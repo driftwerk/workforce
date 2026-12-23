@@ -213,6 +213,12 @@ pub struct OpenItem {
     /// is the thread on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>,
+    /// The reminders the person was sent of it.
+    #[serde(default)]
+    pub nudges: i32,
+    /// When it is looked at next, to remind the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_nudge_at: Option<DateTime<Utc>>,
 }
 
 /// An item to open (or, when one with its key is open, to update).
@@ -971,6 +977,8 @@ mod tests {
             option_notes: BTreeMap::new(),
             snoozed_until: None,
             anchor: None,
+            nudges: 0,
+            next_nudge_at: None,
         }
     }
 

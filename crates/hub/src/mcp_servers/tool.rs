@@ -333,7 +333,7 @@ mod tests {
         mark(true);
         assert!(is_external("scout", "mcp-test-forum"));
         assert!(
-            !is_external("kat", "mcp-test-forum"),
+            !is_external("robin", "mcp-test-forum"),
             "another agent's server of the same id is its own"
         );
         mark(true);

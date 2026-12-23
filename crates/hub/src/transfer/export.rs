@@ -251,7 +251,7 @@ mod masking_tests {
         let memory = Memory::new(
             "card 4111 1111 1111 1111",
             MemoryLayer::Episodic,
-            AgentId::new("kat"),
+            AgentId::new("robin"),
         );
         assert_eq!(exported_memory(memory).content, "card •••• 1111");
     }

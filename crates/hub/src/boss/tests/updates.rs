@@ -18,20 +18,28 @@ fn written(c: &Cadence) -> String {
     let quiet = c.quiet_hours.map_or(String::new(), |((fh, fm), (uh, um))| {
         format!("{fh:02}:{fm:02}-{uh:02}:{um:02}")
     });
+    let roundup = c
+        .needs_you_roundup
+        .map_or(String::new(), workforce_common::oversight::clock_text);
     let keys = c
         .preset_keys()
         .map(|(k, v)| format!("{k} = \"{v}\""))
-        .chain([format!("quiet_hours = \"{quiet}\"")])
+        .chain([
+            format!("quiet_hours = \"{quiet}\""),
+            format!("needs_you_roundup = \"{roundup}\""),
+        ])
         .collect::<Vec<_>>()
         .join(", ");
     conversing(&format!("updates = {{ {keys} }}\n"))
 }
 
-/// `c` with no quiet hours, so what it lets through never hangs on the
-/// time of day.
+/// `c` with no quiet hours and no morning roundup of what needs the
+/// person, so what it lets through and posts never hangs on the time of
+/// day.
 fn all_day(c: Cadence) -> Cadence {
     Cadence {
         quiet_hours: None,
+        needs_you_roundup: None,
         ..c
     }
 }
@@ -408,6 +416,7 @@ async fn every_preset_needs_you_off_and_each_working_notes_setting_oversees() {
         let dir = tempfile::tempdir().unwrap();
         let quiet_off = Cadence {
             needs_you: Route::Ask,
+            needs_you_roundup: None,
             ..Cadence::preset("very_quiet").unwrap()
         };
         let hub = Hub::start(dir.path(), pool, &kept, &written(&quiet_off)).await;
