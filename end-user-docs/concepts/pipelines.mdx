@@ -213,7 +213,7 @@ op follows, and both exist only on a hub that runs workflows.
   Workers are what this hub process has heard since it started. Schedule runs
   come from the [run history](/docs/concepts/schedules#run-history), and
   `last_12.considered` says how many were counted. Unless you are an
-  administrator, they are the runs made since the schedule got its current owner.
+  administrator, they are the runs that started under the schedule's current owner.
   `last_12` is `null` when the history can't be read, or for a schedule you can't
   see.
 

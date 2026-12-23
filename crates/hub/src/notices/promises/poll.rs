@@ -238,9 +238,8 @@ pub(crate) async fn seen(
 }
 
 /// When the latest run of `job` under its owner finished, and whether it
-/// succeeded. "Its
-/// run finished" is still true without it, so a history that can't be read
-/// ends no promise.
+/// succeeded. "Its run finished" is still true without it, so a history that
+/// can't be read ends no promise.
 async fn latest_run(jobs: &dyn SchedulerHost, job: &ScheduledJob) -> Option<(DateTime<Utc>, bool)> {
     match jobs.latest_runs(&[job.runs_shown(false)], 1).await {
         Ok(runs) => runs.last().map(|run| (run.finished_at, run.success)),

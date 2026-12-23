@@ -96,10 +96,20 @@ impl PostgresJobStore {
         let log = super::run_log_path(&super::jobs_file_path(workspace));
         if log.exists() {
             let held: HashSet<String> = store.load_all().await?.into_iter().map(|j| j.id).collect();
-            super::rewrite_run_log(&log, |id| held.contains(id));
+            super::drop_jobs_from_run_log(&log, |id| !held.contains(id));
         }
         store.old_run_log = Some(Mutex::new(log));
         Ok(store)
+    }
+
+    async fn rewrite_old_run_log(
+        &self,
+        keep: impl FnMut(&mut JobRunRecord) -> bool + Send,
+    ) -> Result<()> {
+        match &self.old_run_log {
+            Some(log) => super::rewrite_run_log(&log.lock().await, keep),
+            None => Ok(()),
+        }
     }
 
     async fn upsert<C: deadpool_postgres::GenericClient>(
@@ -250,7 +260,29 @@ impl JobStore for PostgresJobStore {
                 )
                 .await?;
                 tx.commit().await?;
-                Ok(())
+                self.rewrite_old_run_log(|run| {
+                    super::rename_owner(run, names, to);
+                    true
+                })
+                .await
+            }
+            JobChange::Erased { jobs, names } => {
+                let tx = conn.transaction().await?;
+                tx.execute(
+                    "DELETE FROM jobs WHERE agent_id = $1 AND id = ANY($2)",
+                    &[&self.agent_id, &jobs],
+                )
+                .await?;
+                tx.execute(
+                    "DELETE FROM job_runs WHERE agent_id = $1 AND owner = ANY($2)",
+                    &[&self.agent_id, &names],
+                )
+                .await?;
+                tx.commit().await?;
+                self.rewrite_old_run_log(|run| {
+                    !jobs.contains(&run.job_id) && !super::owned_by_any(run, names)
+                })
+                .await
             }
             JobChange::Removed(ids) => {
                 conn.execute(
@@ -362,10 +394,22 @@ impl JobStore for PostgresJobStore {
         rows.iter().map(run_of).collect()
     }
 
+    async fn count_runs_owned(&self, names: &[String], besides: &[String]) -> Result<usize> {
+        let conn = self.pool.get().await?;
+        let row = conn
+            .query_one(
+                "SELECT count(*) FROM job_runs
+                 WHERE agent_id = $1 AND owner = ANY($2) AND job_id <> ALL($3)",
+                &[&self.agent_id, &names, &besides],
+            )
+            .await?;
+        Ok(usize::try_from(row.try_get::<_, i64>(0)?)?)
+    }
+
     /// The kept runs went with their jobs' rows; what is left is the old log.
     async fn forget_runs(&self, jobs: &[String]) {
         if let Some(log) = &self.old_run_log {
-            super::rewrite_run_log(&log.lock().await, |id| !jobs.iter().any(|job| job == id));
+            super::drop_jobs_from_run_log(&log.lock().await, |id| jobs.iter().any(|job| job == id));
         }
     }
 }

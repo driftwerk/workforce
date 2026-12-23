@@ -771,7 +771,7 @@ pub struct RunsOf {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MadeUnder {
     Anyone,
-    /// This owner, or nobody recorded.
+    /// Exactly this owner; `None` for the runs with no recorded owner.
     Owner(Option<String>),
 }
 

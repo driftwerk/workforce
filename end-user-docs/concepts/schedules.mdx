@@ -51,7 +51,10 @@ its jobs:
   agent's jobs, and starts again when it restarts.
 
 When an administrator passes a job to someone else, its earlier runs are not shown to
-the new owner, only the runs made since. Administrators see both.
+the new owner, only the runs that started while the job was theirs. Administrators see
+them all, including runs made before the hub recorded whose job it was: on a job that has
+an owner, only administrators see those. Deleting a person without handing their jobs to
+someone else also deletes their runs of jobs that had already passed on.
 
 A run you start yourself with `run` gives you its result there and then, and isn't added
 to the history.

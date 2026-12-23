@@ -893,6 +893,9 @@ impl Scheduler {
     ) -> Result<String, String> {
         let now = Utc::now();
         let mut jobs = self.jobs.write().await;
+        // A refresh writes the whole definition, so from an older copy it
+        // would undo what a peer changed since, such as who owns the job.
+        self.reload_from_shared_store(&mut jobs).await;
         if let Some(existing) = jobs.iter_mut().find(|j| j.name == name) {
             if is_owned(existing.creator_identity_id.as_deref()) {
                 validate_schedule(&schedule, self.min_interval_secs(), &now, self.default_tz)?;
@@ -1353,17 +1356,18 @@ impl Scheduler {
     /// that names anyone in `names` name `to`. With `editor`, an
     /// administrator moved the job to someone else and it counts as saved by
     /// them ([`ScheduledJob::edited_by`]), and the runs made so far stay the
-    /// earlier owner's; without, the same person now goes by `to`, so an edit
-    /// and the runs of theirs stay theirs. Reloads from the shared
-    /// store and writes only the fields it changes, so a peer's bookkeeping
-    /// is never overwritten. Returns the ids changed.
+    /// earlier owner's; without, the same person now goes by `to`, so their
+    /// edits and their runs stay theirs. Reloads from the shared store and
+    /// writes only the fields it changes, so a peer's bookkeeping is never
+    /// overwritten. Returns the ids changed, or an error when that couldn't
+    /// be stored.
     pub async fn reassign_jobs(
         &self,
         ids: Option<&[String]>,
         names: &[String],
         to: &str,
         editor: Option<&str>,
-    ) -> Vec<String> {
+    ) -> eyre::Result<Vec<String>> {
         let mut jobs = self.jobs.write().await;
         self.reload_from_shared_store(&mut jobs).await;
         let mut changed = Vec::new();
@@ -1386,18 +1390,18 @@ impl Scheduler {
                 names,
                 to,
             };
-            self.persist_change(&jobs, merged).await;
+            self.store_change(&jobs, merged).await?;
         } else {
             for (job, fields) in &changed {
-                self.persist_change(
+                self.store_change(
                     &jobs,
                     crate::scheduler_store::JobChange::Fields(job, fields),
                 )
-                .await;
+                .await?;
             }
         }
         drop(jobs);
-        changed.into_iter().map(|(job, _)| job.id).collect()
+        Ok(changed.into_iter().map(|(job, _)| job.id).collect())
     }
 
     /// Point the Desk delivery of every job `owner` owns that `retarget`
@@ -1550,6 +1554,20 @@ impl Scheduler {
             Err(e) => warn!(error = %e, "Scheduler job store unavailable — runs not forgotten"),
         }
         removed
+    }
+
+    /// Remove the jobs `ids` of someone who went by `names`, and every run
+    /// they owned of any job: a run's output is the person's, whoever has the
+    /// job now. An error leaves it to be asked again.
+    pub async fn erase_person(&self, names: &[String], ids: &[String]) -> eyre::Result<()> {
+        let mut jobs = self.jobs.write().await;
+        self.reload_from_shared_store(&mut jobs).await;
+        jobs.retain(|job| !ids.contains(&job.id));
+        self.store_change(
+            &jobs,
+            crate::scheduler_store::JobChange::Erased { jobs: ids, names },
+        )
+        .await
     }
 
     /// Set the creator identity on a job (for per-user scheduled tasks).
@@ -3046,7 +3064,7 @@ impl Scheduler {
             output: workforce_common::text::truncate_str(&output, 500).to_string(),
             delivered,
             note: None,
-            // As the job was when the run started: `job` is that copy.
+            // As the job was handed to this run: `job` is that copy.
             owner: job.owner().map(str::to_string),
         }
     }
@@ -3092,16 +3110,18 @@ impl Scheduler {
         all: &[ScheduledJob],
         change: crate::scheduler_store::JobChange<'_>,
     ) {
-        let store = match self.job_store().await {
-            Ok(store) => store,
-            Err(e) => {
-                warn!(error = %e, "Scheduler job store unavailable — jobs not persisted");
-                return;
-            }
-        };
-        if let Err(e) = store.persist(all, change).await {
-            warn!(error = %e, "Failed to persist scheduler jobs");
+        if let Err(e) = self.store_change(all, change).await {
+            warn!(error = %format!("{e:#}"), "Failed to persist scheduler jobs");
         }
+    }
+
+    /// [`Self::persist_change`], for a caller that must know it was stored.
+    async fn store_change(
+        &self,
+        all: &[ScheduledJob],
+        change: crate::scheduler_store::JobChange<'_>,
+    ) -> eyre::Result<()> {
+        self.job_store().await?.persist(all, change).await
     }
 
     /// On a shared (Postgres) backend, refresh the in-memory list so edits
@@ -3309,6 +3329,17 @@ impl crate::hosts::SchedulerHost for Scheduler {
         Scheduler::forget_jobs(self, ids).await
     }
 
+    async fn count_runs_owned(&self, names: &[String], besides: &[String]) -> eyre::Result<usize> {
+        self.job_store()
+            .await?
+            .count_runs_owned(names, besides)
+            .await
+    }
+
+    async fn erase_person(&self, names: &[String], ids: &[String]) -> eyre::Result<()> {
+        Scheduler::erase_person(self, names, ids).await
+    }
+
     async fn release_jobs(&self, names: &[String]) -> Vec<String> {
         Scheduler::release_jobs(self, names).await
     }
@@ -3331,7 +3362,7 @@ impl crate::hosts::SchedulerHost for Scheduler {
         names: &[String],
         to: &str,
         editor: Option<&str>,
-    ) -> Vec<String> {
+    ) -> eyre::Result<Vec<String>> {
         Scheduler::reassign_jobs(self, ids, names, to, editor).await
     }
 
@@ -4276,7 +4307,10 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(sched.jobs_naming(&alice()).await.len(), 2);
 
-        let mut changed = sched.reassign_jobs(None, &alice(), "bob", None).await;
+        let mut changed = sched
+            .reassign_jobs(None, &alice(), "bob", None)
+            .await
+            .unwrap();
         changed.sort();
         let mut expected = vec![job.clone(), reminder.clone()];
         expected.sort();
@@ -4304,6 +4338,7 @@ pub(crate) mod tests {
         assert!(sched
             .reassign_jobs(None, &alice(), "bob", None)
             .await
+            .unwrap()
             .is_empty());
     }
 
@@ -4315,7 +4350,8 @@ pub(crate) mod tests {
         assert_eq!(
             sched
                 .reassign_jobs(Some(&ids), &alice(), "carol", Some("admin-1"))
-                .await,
+                .await
+                .unwrap(),
             ids
         );
         let moved = sched.get_job(&job).await.unwrap();
@@ -4335,18 +4371,7 @@ pub(crate) mod tests {
     async fn forgetting_jobs_removes_them_with_their_run_history() {
         let sched = test_scheduler().await;
         let (job, reminder) = owned_jobs(&sched, "alice").await;
-        let run = |job_id: &str| JobRunRecord {
-            job_id: job_id.into(),
-            job_name: "n".into(),
-            started_at: Utc::now(),
-            finished_at: Utc::now(),
-            duration_ms: 1,
-            success: true,
-            output: "private output".into(),
-            delivered: true,
-            note: None,
-            owner: Some("alice".into()),
-        };
+        let run = |job_id: &str| run_under(Some("alice"), job_id, "private output");
         sched.push_history(run(&job)).await;
         sched.push_history(run(&reminder)).await;
 
@@ -4371,6 +4396,22 @@ pub(crate) mod tests {
         assert!(!persisted.contains(&job), "{persisted}");
         assert!(persisted.contains(&reminder));
         assert_eq!(sched.forget_jobs(&[job]).await, 0);
+    }
+
+    /// A run of `job_id` that went well, made while `owner` had the job.
+    pub(crate) fn run_under(owner: Option<&str>, job_id: &str, output: &str) -> JobRunRecord {
+        JobRunRecord {
+            job_id: job_id.into(),
+            job_name: "nightly".into(),
+            started_at: Utc::now(),
+            finished_at: Utc::now(),
+            duration_ms: 7,
+            success: true,
+            output: output.into(),
+            delivered: true,
+            note: None,
+            owner: owner.map(str::to_string),
+        }
     }
 
     pub(super) fn turn_payload() -> JobPayload {
@@ -5260,9 +5301,11 @@ pub(crate) mod tests {
                     for (job, fields) in jobs {
                         self.merge(job, fields);
                     }
-                    let mut runs = self.1.lock().unwrap();
-                    crate::scheduler_store::rename_owner(runs.iter_mut(), names, to);
+                    for run in self.1.lock().unwrap().iter_mut() {
+                        crate::scheduler_store::rename_owner(run, names, to);
+                    }
                 }
+                JobChange::Erased { .. } => eyre::bail!("no test here erases a person"),
                 JobChange::Removed(ids) => {
                     let gone = |id: &serde_json::Value| ids.iter().any(|gone| *id == gone.as_str());
                     self.0.lock().unwrap().retain(|row| !gone(&row["id"]));
@@ -5297,6 +5340,10 @@ pub(crate) mod tests {
                 asked,
                 n,
             ))
+        }
+
+        async fn count_runs_owned(&self, _: &[String], _: &[String]) -> eyre::Result<usize> {
+            eyre::bail!("no test here counts a person's runs")
         }
 
         async fn forget_runs(&self, _: &[String]) {}
@@ -6860,12 +6907,14 @@ pub(crate) mod tests {
             output: "All clear".to_string(),
             delivered: true,
             note: None,
+            owner: Some("ann".to_string()),
         };
 
         let json = serde_json::to_string(&record).unwrap();
         let deserialized: JobRunRecord = serde_json::from_str(&json).unwrap();
         assert!(deserialized.success);
         assert_eq!(deserialized.duration_ms, 1500);
+        assert_eq!(deserialized.owner.as_deref(), Some("ann"));
     }
 
     #[test]

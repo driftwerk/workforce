@@ -16,6 +16,7 @@ use crate::hub_core::schedules::{JobPayload, Schedule};
 pub(super) struct Hub {
     pub(super) lifecycle: Arc<Lifecycle>,
     pub(super) service: Arc<AgentService>,
+    jobs: Arc<crate::scheduler::Scheduler>,
     pub(super) identities: Arc<SqliteIdentityStore>,
     pub(super) _dir: tempfile::TempDir,
 }
@@ -26,7 +27,7 @@ pub(super) async fn hub() -> Hub {
     config.hub.data_dir = dir.path().to_string_lossy().to_string();
     config.memory.db_path = dir.path().join("memory.db").to_string_lossy().into_owned();
     config.llm.api_key = Some("test-key".into());
-    let (service, _) = AgentService::from_config_with_scheduler(config, None)
+    let (service, jobs) = AgentService::from_config_with_scheduler(config, None)
         .await
         .unwrap();
     let identities = Arc::new(SqliteIdentityStore::in_memory().unwrap());
@@ -47,6 +48,7 @@ pub(super) async fn hub() -> Hub {
     Hub {
         lifecycle,
         service,
+        jobs,
         identities,
         _dir: dir,
     }
@@ -929,6 +931,79 @@ async fn a_delete_moves_only_the_persons_own_jobs_and_releases_others_that_name_
         "a job naming nobody deleted is not stamped"
     );
     assert!(crate::scheduler::is_own(&untouched));
+}
+
+/// A run is its owner's: moving the job deletes none, and deleting the person
+/// takes theirs with them unless their jobs go to a recipient.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_without_a_recipient_takes_the_persons_runs_of_jobs_that_moved_on() {
+    use crate::scheduler::{tests::run_under, RunsOf};
+    for handed_over in [false, true] {
+        let hub = hub().await;
+        let (alice, bob, carol) = (
+            hub.person("Alice", "U-A"),
+            hub.person("Bob", "U-B"),
+            hub.person("Carol", "U-C"),
+        );
+        let admin = hub.admin();
+        let job = hub.job_for(&alice).await;
+        let history = || async {
+            let runs = hub.jobs.job_run_history(&RunsOf::every(&job)).await;
+            runs.unwrap()
+                .into_iter()
+                .map(|run| run.output)
+                .collect::<Vec<_>>()
+        };
+        hub.jobs
+            .push_history(run_under(None, &job, "an earlier build's"))
+            .await;
+        hub.jobs
+            .push_history(run_under(Some(&alice.id.to_string()), &job, "alice's"))
+            .await;
+        let item = Item::Job {
+            agent: hub.service.agent_id.to_string(),
+            id: job.clone(),
+        };
+        hub.lifecycle
+            .transfer(alice.id, &item, bob.id, &admin)
+            .await
+            .unwrap();
+        hub.jobs
+            .push_history(run_under(Some(&bob.id.to_string()), &job, "bob's"))
+            .await;
+        let all = ["an earlier build's", "alice's", "bob's"];
+        assert_eq!(history().await, all, "a transfer deletes none");
+
+        let plan = match handed_over {
+            true => DeletePlan {
+                recipient: Some(carol.id),
+                choices: BTreeMap::from([(Category::ScheduledJobs, Choice::Transfer)]),
+            },
+            false => DeletePlan::default(),
+        };
+        let preview = hub
+            .lifecycle
+            .delete(alice.id, &plan, &admin, true)
+            .await
+            .unwrap();
+        let counted = Hub::category(&preview, Category::ScheduledJobs).tally.count;
+        assert_eq!(counted, usize::from(!handed_over));
+        assert_eq!(history().await, all, "a dry run deletes none");
+
+        let report = hub
+            .lifecycle
+            .delete(alice.id, &plan, &admin, false)
+            .await
+            .unwrap();
+        assert!(report.complete, "{report:#?}");
+        let left: &[&str] = match handed_over {
+            true => &all,
+            false => &["an earlier build's", "bob's"],
+        };
+        assert_eq!(history().await, left);
+        let kept = hub.scheduler().get_job(&job).await.unwrap();
+        assert_eq!(kept.creator_identity_id, Some(bob.id.to_string()));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

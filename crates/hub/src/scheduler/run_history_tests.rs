@@ -7,7 +7,7 @@ use workforce_agent::tools::Tool;
 use workforce_postgres::test_support::with_test_pool;
 use workforce_postgres::PostgresPool;
 
-use super::tests::{hourly, reminder_payload, test_service, turn_payload};
+use super::tests::{hourly, reminder_payload, run_under, test_service, turn_payload};
 use super::*;
 use crate::monitor::wire::register_sweep;
 use crate::notices::promises;
@@ -100,21 +100,6 @@ fn run(job_id: &str, output: &str) -> JobRunRecord {
     run_under(None, job_id, output)
 }
 
-fn run_under(owner: Option<&str>, job_id: &str, output: &str) -> JobRunRecord {
-    JobRunRecord {
-        job_id: job_id.into(),
-        job_name: "nightly".into(),
-        started_at: Utc::now(),
-        finished_at: Utc::now(),
-        duration_ms: 7,
-        success: true,
-        output: output.into(),
-        delivered: true,
-        note: None,
-        owner: owner.map(str::to_string),
-    }
-}
-
 fn outputs(runs: &[JobRunRecord]) -> Vec<&str> {
     runs.iter().map(|run| run.output.as_str()).collect()
 }
@@ -186,7 +171,7 @@ async fn each_job_keeps_its_own_latest_runs() {
         let own = b.job_run_history(&RunsOf::every(&quiet)).await.unwrap();
         assert_eq!(outputs(&own), ["quiet"], "a busy job never pushes it out");
         assert_eq!(b.run_history().await.unwrap().len(), RUNS_KEPT);
-        let ids = [quiet.clone(), busy.clone()];
+        let ids = [&quiet, &busy].map(RunsOf::every);
         let outcomes = b.recent_outcomes(&ids, 12).await.unwrap();
         assert_eq!(
             (outcomes[&quiet].considered, outcomes[&busy].considered),
@@ -517,9 +502,10 @@ async fn a_new_owner_is_shown_only_what_ran_since(a: Arc<Scheduler>, b: Arc<Sche
     let ids = names(&id);
     let moved = b
         .reassign_jobs(Some(&ids), &names("ann"), "bob", Some("root"))
-        .await;
+        .await
+        .unwrap();
     assert_eq!(moved, ids);
-    let midway = a.execute_job(&started).await;
+    let midway = Box::pin(a.execute_job(&started)).await;
     assert_eq!(midway.owner.as_deref(), Some("ann"), "as it started");
     a.push_history(midway).await;
     a.current_jobs().await;
@@ -559,7 +545,9 @@ async fn a_merged_person_keeps_their_runs(a: Arc<Scheduler>, b: Arc<Scheduler>) 
         .await;
 
     assert_eq!(
-        b.reassign_jobs(None, &names("ann"), "anna", None).await,
+        b.reassign_jobs(None, &names("ann"), "anna", None)
+            .await
+            .unwrap(),
         names(&id)
     );
     a.current_jobs().await;
@@ -595,13 +583,47 @@ async fn a_shared_job_shows_everyone_its_owners_runs(sched: Arc<Scheduler>) {
 
     sched
         .reassign_jobs(Some(&names(&shared)), &names("ann"), "bob", Some("root"))
-        .await;
+        .await
+        .unwrap();
     assert_eq!(shown(&sched, Some("cat"), None).await, ["swept"]);
     sched
         .push_history(run_under(Some("bob"), &shared, "bob's"))
         .await;
     for person in ["ann", "bob", "cat"] {
         assert_eq!(shown(&sched, Some(person), None).await, ["bob's", "swept"]);
+    }
+}
+
+/// Someone deleted leaves none of their runs, on a job that passed to someone
+/// else either; that job, and the runs not known to be theirs, stay.
+async fn a_deleted_persons_runs_go_from_every_job(a: Arc<Scheduler>, b: Arc<Scheduler>) {
+    let own = add_job(&a, "own", "ann").await;
+    let moved = add_job(&a, "moved", "ann").await;
+    a.push_history(run_under(Some("ann"), &own, "ann's")).await;
+    a.push_history(run(&moved, "an earlier build's")).await;
+    a.push_history(run_under(Some("ann"), &moved, "ann's too"))
+        .await;
+    b.reassign_jobs(Some(&names(&moved)), &names("ann"), "bob", Some("root"))
+        .await
+        .unwrap();
+    a.push_history(run_under(Some("bob"), &moved, "bob's"))
+        .await;
+    assert_eq!(shown(&b, None, None).await.len(), 4, "a move deletes none");
+
+    let host: &dyn crate::hosts::SchedulerHost = &*b;
+    let (ann, owns) = (names("ann"), names(&own));
+    assert_eq!(host.count_runs_owned(&ann, &owns).await.unwrap(), 1);
+    for _ in 0..2 {
+        host.erase_person(&ann, &owns).await.unwrap();
+        assert_eq!(host.count_runs_owned(&ann, &[]).await.unwrap(), 0);
+    }
+    for hub in [&a, &b] {
+        assert_eq!(
+            shown(hub, None, None).await,
+            ["bob's", "an earlier build's"]
+        );
+        let jobs = hub.current_jobs().await;
+        assert!(jobs.len() == 1 && jobs[0].owner() == Some("bob"));
     }
 }
 
@@ -619,6 +641,53 @@ async fn runs_go_by_owner_in_postgres() {
         a_shared_job_shows_everyone_its_owners_runs(hub(&pool).await).await;
     })
     .await;
+    with_pool(|pool| async move {
+        a_deleted_persons_runs_go_from_every_job(hub(&pool).await, hub(&pool).await).await;
+    })
+    .await;
+}
+
+/// What can't be stored whole is an error and changes nothing, so a merge or
+/// a delete is run again rather than finished.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_or_delete_that_fails_changes_nothing_and_says_so() {
+    with_pool(|pool| async move {
+        let a = hub(&pool).await;
+        let id = add_job(&a, "nightly", "ann").await;
+        let conn = pool.get().await.unwrap();
+        conn.batch_execute("DROP TABLE job_runs").await.unwrap();
+        drop(conn);
+
+        let merged = a.reassign_jobs(None, &names("ann"), "anna", None).await;
+        assert!(merged.is_err());
+        assert!(a.erase_person(&names("ann"), &names(&id)).await.is_err());
+        let kept = hub(&pool).await.get_job(&id).await.unwrap();
+        assert_eq!(kept.owner(), Some("ann"));
+    })
+    .await;
+}
+
+/// A hub that syncs a workflow's schedule from the list it loaded earlier
+/// doesn't give the job back to who had it then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_synced_from_an_older_copy_keeps_its_new_owner() {
+    with_pool(|pool| async move {
+        let a = hub(&pool).await;
+        let id = add_job(&a, "synced", "ann").await;
+        let b = hub(&pool).await;
+        a.reassign_jobs(Some(&names(&id)), &names("ann"), "bob", Some("root"))
+            .await
+            .unwrap();
+        let synced = b
+            .upsert_job("synced", Some("synced"), hourly(), reminder_payload())
+            .await
+            .unwrap();
+        assert_eq!(synced, id);
+        let job = hub(&pool).await.get_job(&id).await.unwrap();
+        assert_eq!(job.description.as_deref(), Some("synced"));
+        assert_eq!(job.owner(), Some("bob"));
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -627,8 +696,20 @@ async fn runs_go_by_owner_in_files() {
     let a = hub().await;
     a_new_owner_is_shown_only_what_ran_since(Arc::clone(&a), a).await;
     let a = hub().await;
-    a_merged_person_keeps_their_runs(Arc::clone(&a), a).await;
+    let logged = |sched: &Scheduler| {
+        std::fs::read_to_string(run_log_path(&jobs_file_path(&sched.data_dir))).unwrap()
+    };
+    a_merged_person_keeps_their_runs(Arc::clone(&a), Arc::clone(&a)).await;
+    let log = logged(&a);
+    assert!(
+        log.contains(r#""anna""#) && !log.contains(r#""ann""#),
+        "{log}"
+    );
     a_shared_job_shows_everyone_its_owners_runs(hub().await).await;
+    let a = hub().await;
+    a_deleted_persons_runs_go_from_every_job(Arc::clone(&a), Arc::clone(&a)).await;
+    let log = logged(&a);
+    assert!(log.contains("bob's") && !log.contains("ann's"), "{log}");
 }
 
 /// A promise on a job that changed hands still sees that it ran, and says
@@ -640,7 +721,8 @@ async fn a_promise_is_told_how_only_its_persons_run_went() {
         let id = add_job(&a, "nightly", "ann").await;
         fire(&a, &id).await;
         a.reassign_jobs(Some(&names(&id)), &names("ann"), "bob", Some("root"))
-            .await;
+            .await
+            .unwrap();
         for person in ["ann", "bob"] {
             let job = promises::poll::seen(a.as_ref(), person, &id, 0)
                 .await

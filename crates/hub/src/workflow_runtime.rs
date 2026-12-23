@@ -10753,6 +10753,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_schedules_latest_runs_are_counted_for_who_may_see_them() {
+        use crate::hub_core::pipelines::Caller;
+        use crate::pipeline::HubReads;
+        use crate::scheduler::tests::{hourly, run_under};
+        let (runtime, scheduler) = super::testing::scheduling_runtime().await;
+        let def = WorkflowDefinition::from_toml(
+            "[workflow]\nid = \"order-intake\"\nname = \"Order intake\"\nagent = \"example\"\n\n\
+             [[step]]\nid = \"pick\"\nname = \"Pick\"\ntool = \"item-picker.claim_next\"\ntask = \"{}\"\nexit = true\n",
+        )
+        .unwrap();
+        runtime
+            .definitions
+            .write()
+            .await
+            .insert("order-intake".into(), system_def(def));
+        let payload = crate::scheduler::JobPayload::WorkflowStart {
+            workflow_id: "order-intake".into(),
+            payload: serde_json::json!({}),
+        };
+        let id = scheduler
+            .add_job_owned(
+                "intake",
+                None,
+                hourly(),
+                payload,
+                Some("ann".into()),
+                Some("private".into()),
+            )
+            .await
+            .unwrap();
+        for owner in [None, Some("ann")] {
+            scheduler.push_history(run_under(owner, &id, "ran")).await;
+        }
+        let person = |identity: &str, admin| Caller {
+            identity: Some(identity.into()),
+            admin,
+            ..Default::default()
+        };
+        for (caller, considered) in [
+            (person("ann", false), Some(1)),
+            (person("bob", false), None),
+            (person("root", true), Some(2)),
+        ] {
+            let facts = runtime.facts(Some("example"), &[], &caller).await.unwrap();
+            let last = facts.workflows[0].schedules[0].last_12;
+            assert_eq!(last.map(|last| last.considered), considered, "{caller:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_tool_step_reads_pipeline_runs_and_facts_as_a_member_under_the_pipeline_agent() {
         let runtime = test_runtime().await;
         let def = WorkflowDefinition::from_toml(
@@ -14531,6 +14581,28 @@ pub(crate) mod testing {
     use workforce_orchestrator::workflow::instance::Actor;
 
     pub(crate) async fn runtime() -> Arc<WorkflowRuntime> {
+        let (cfg, workflows_dir) = config();
+        let service = crate::serve::AgentService::from_config(cfg, None)
+            .await
+            .expect("test service");
+        let telemetry = Arc::clone(&service.telemetry_store);
+        Arc::new(WorkflowRuntime::new(service, telemetry, workflows_dir))
+    }
+
+    /// [`runtime`], on an agent that keeps scheduled jobs.
+    pub(crate) async fn scheduling_runtime(
+    ) -> (Arc<WorkflowRuntime>, Arc<crate::scheduler::Scheduler>) {
+        let (cfg, workflows_dir) = config();
+        let (service, scheduler) =
+            crate::serve::AgentService::from_config_with_scheduler(cfg, None)
+                .await
+                .expect("test service");
+        let telemetry = Arc::clone(&service.telemetry_store);
+        let runtime = Arc::new(WorkflowRuntime::new(service, telemetry, workflows_dir));
+        (runtime, scheduler)
+    }
+
+    fn config() -> (workforce_common::settings::WorkforceConfig, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = workforce_common::settings::WorkforceConfig::default();
         cfg.hub.data_dir = tmp.path().to_string_lossy().to_string();
@@ -14541,11 +14613,7 @@ pub(crate) mod testing {
         cfg.llm.api_key = Some("test-key".into());
         let workflows_dir = tmp.path().join("workflows");
         std::mem::forget(tmp);
-        let service = crate::serve::AgentService::from_config(cfg, None)
-            .await
-            .expect("test service");
-        let telemetry = Arc::clone(&service.telemetry_store);
-        Arc::new(WorkflowRuntime::new(service, telemetry, workflows_dir))
+        (cfg, workflows_dir)
     }
 
     /// Alice owns the workflow and starts runs of it, Bob is another member,

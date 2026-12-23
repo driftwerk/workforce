@@ -495,6 +495,11 @@ pub trait SchedulerHost: Send + Sync {
     ) -> Result<HashMap<String, Outcomes>>;
     async fn current_jobs(&self) -> Vec<ScheduledJob>;
     async fn forget_jobs(&self, ids: &[String]) -> usize;
+    /// How many runs anyone in `names` owned of jobs other than `besides`.
+    async fn count_runs_owned(&self, names: &[String], besides: &[String]) -> Result<usize>;
+    /// Remove the jobs `ids` of someone who went by `names`, and every run
+    /// they owned of any job.
+    async fn erase_person(&self, names: &[String], ids: &[String]) -> Result<()>;
     async fn release_jobs(&self, names: &[String]) -> Vec<String>;
     async fn hold_for_suspension(&self, names: &[String], apply: bool) -> Vec<ScheduledJob>;
     async fn reassign_jobs(
@@ -503,7 +508,7 @@ pub trait SchedulerHost: Send + Sync {
         names: &[String],
         to: &str,
         editor: Option<&str>,
-    ) -> Vec<String>;
+    ) -> Result<Vec<String>>;
     /// Point the Desk delivery of each job `owner` owns that `retarget`
     /// moves elsewhere; the ids changed.
     async fn retarget_desk(

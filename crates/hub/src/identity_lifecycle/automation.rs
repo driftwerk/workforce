@@ -62,6 +62,25 @@ impl ScheduledJobs {
         }
         found
     }
+
+    /// The runs the person owned of jobs that have passed to someone else.
+    async fn runs_elsewhere(cx: &Context<'_>, who: &Person) -> Result<Tally> {
+        let mut tally = Tally::default();
+        for (service, scheduler, owned, _) in Self::split(cx, who).await {
+            let ids: Vec<String> = owned.into_iter().map(|job| job.id).collect();
+            let runs = scheduler.count_runs_owned(&who.names, &ids).await?;
+            if runs > 0 {
+                tally.absorb(Tally {
+                    items: vec![format!(
+                        "{}: their runs of jobs now someone else's ({runs})",
+                        service.agent_id
+                    )],
+                    ..Tally::counted(runs)
+                });
+            }
+        }
+        Ok(tally)
+    }
 }
 
 /// Who a delete acts on in `job`: its owner, who loses it, and anyone else
@@ -145,17 +164,19 @@ impl Holding for ScheduledJobs {
             for scheduler in cx.services().iter().filter_map(|s| s.scheduler.clone()) {
                 scheduler
                     .reassign_jobs(None, &from.names, &into.key(), None)
-                    .await;
+                    .await?;
             }
             release_held_jobs(cx, true).await;
         }
         Ok(tally)
     }
 
-    /// Their own jobs stop and are deleted with their run history, or go to
-    /// the recipient as the administrator's edit, so a job runs without the
-    /// recipient's private context until they save it themselves. Jobs other
-    /// people own stay theirs and stop running as or billing the person.
+    /// Their own jobs stop and are deleted with their run history, and so are
+    /// the runs they owned of jobs that have passed to someone else; or the
+    /// jobs go to the recipient as the administrator's edit, so a job runs
+    /// without the recipient's private context until they save it themselves,
+    /// and every run stays. Jobs other people own stay theirs and stop
+    /// running as or billing the person.
     async fn delete(
         &self,
         cx: &Context<'_>,
@@ -163,7 +184,10 @@ impl Holding for ScheduledJobs {
         to: Option<&Person>,
         apply: bool,
     ) -> Result<Tally> {
-        let tally = self.held(cx, who).await?;
+        let mut tally = self.held(cx, who).await?;
+        if to.is_none() {
+            tally.absorb(Self::runs_elsewhere(cx, who).await?);
+        }
         if !apply {
             return Ok(tally);
         }
@@ -173,10 +197,10 @@ impl Holding for ScheduledJobs {
                 Some(to) => {
                     scheduler
                         .reassign_jobs(Some(&ids), &who.names, &to.key(), Some(&cx.actor.name()))
-                        .await;
+                        .await?;
                 }
                 None => {
-                    scheduler.forget_jobs(&ids).await;
+                    scheduler.erase_person(&who.names, &ids).await?;
                 }
             }
             scheduler.release_jobs(&who.names).await;
@@ -518,7 +542,7 @@ pub(super) async fn transfer_item(
                     &to.key(),
                     Some(&cx.actor.name()),
                 )
-                .await;
+                .await?;
             return Ok(Tally::of([format!("{agent}: {}", job.name)]));
         }
         Item::Workflow { id } => (KIND_WORKFLOW, id),
