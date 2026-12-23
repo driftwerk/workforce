@@ -5624,13 +5624,21 @@ mod board {
             assert_eq!(r.output["done"], "moved ACM-2 to Doing", "{r:?}");
             assert_eq!(state_of(&d, "ACM-2").await.0, TicketState::Doing);
 
-            // It is the overseer's doing in Activity, with its reason.
-            let page = d.activity(Filter::All, None, 50).await.unwrap();
-            assert!(page.events.iter().any(|e| e.kind == Kind::TicketMoved
-                && e.actor.kind == PartyKind::Manager
-                && e.reason.as_deref() == Some("Work began.")));
-            assert!(page.events.iter().any(|e| e.kind == Kind::TicketAssigned
-                && e.actor.kind == PartyKind::Manager));
+            // It is the overseer's doing in Activity, with its reason,
+            // written there once the ticket is.
+            eventually("both in Activity as the overseer's", async || {
+                let page = d.activity(Filter::All, None, 50).await.unwrap();
+                let moved = page.events.iter().any(|e| {
+                    e.kind == Kind::TicketMoved
+                        && e.actor.kind == PartyKind::Manager
+                        && e.reason.as_deref() == Some("Work began.")
+                });
+                let given = page.events.iter().any(|e| {
+                    e.kind == Kind::TicketAssigned && e.actor.kind == PartyKind::Manager
+                });
+                (moved && given).then_some(())
+            })
+            .await;
 
             // A ticket's key must be one, and a ticket must be there.
             let r = tool("crew.move_ticket").execute(mv("ACM-99", "doing")).await.unwrap();
@@ -5689,12 +5697,14 @@ mod board {
             let kept = d.store().suggestions(10).await.unwrap().remove(0);
             crew.accept(&kept).await.unwrap();
             assert_eq!(state_of(&d, "ACM-1").await.0, TicketState::Dropped);
-            let page = d.activity(Filter::All, None, 50).await.unwrap();
-            let moved = page
-                .events
-                .iter()
-                .find(|e| e.kind == Kind::TicketMoved && e.text.contains("Dropped"))
-                .unwrap();
+            // Activity has it once it is written there, after the ticket is.
+            let moved = eventually("the drop in Activity", async || {
+                let page = d.activity(Filter::All, None, 50).await.unwrap();
+                page.events
+                    .into_iter()
+                    .find(|e| e.kind == Kind::TicketMoved && e.text.contains("Dropped"))
+            })
+            .await;
             assert_eq!(moved.actor.kind, PartyKind::You);
         })
         .await;
