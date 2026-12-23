@@ -187,6 +187,24 @@ pub struct PolicyContext {
     /// The agent's role (e.g. "developer", "reviewer").
     #[serde(default)]
     pub role: Option<String>,
+    /// Whether this call writes, as its tool says of it; `None` when it
+    /// says nothing and its name decides.
+    #[serde(default)]
+    pub writes: Option<bool>,
+    /// Why the hub's defaults don't hold this call, when the person's own
+    /// program makes it; the hub's rules still decide it.
+    #[serde(default)]
+    pub defaults_lifted: Option<DefaultsLifted>,
+}
+
+/// Why a call the hub's defaults would hold goes ahead without asking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultsLifted {
+    /// Desk's board sync, under a paired device's token, makes a call of
+    /// its board's ([`crate::desk::syncs_a_board`]): the person made the
+    /// change it carries on their own board.
+    BoardSync,
 }
 
 impl PolicyContext {
@@ -196,6 +214,8 @@ impl PolicyContext {
             team_id: None,
             task_id: None,
             role: None,
+            writes: None,
+            defaults_lifted: None,
         }
     }
 }

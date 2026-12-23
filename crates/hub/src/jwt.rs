@@ -493,6 +493,7 @@ pub(crate) fn record_failed_login(
     client: std::net::IpAddr,
 ) {
     use workforce_memory::access_audit::{emit, AccessAuditEvent, AuditDecision, AuditOperation};
+    crate::refusals::Refusal::SignIn.count();
     tracing::warn!(
         target: "sentinel.audit",
         account = %account,
@@ -1143,7 +1144,9 @@ mod tests {
     fn a_failed_sign_in_is_logged_by_account_digest_and_address_only() {
         let (lines, _logging, _others) = crate::log_testing::Lines::capture();
         let account = crate::rate_limit::AccountDigest::of(&[7; 32], "Member@Example.com");
+        let counted = crate::refusals::Refusal::SignIn.counted();
         record_failed_login(&account, "203.0.113.9".parse().unwrap());
+        assert!(crate::refusals::Refusal::SignIn.counted() > counted);
 
         let warned = lines.at("WARN", "Password sign-in failed");
         assert_eq!(warned.len(), 1, "{}", lines.text());

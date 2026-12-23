@@ -221,7 +221,7 @@ mod tests {
     }
 
     fn engine_with(rules: Vec<PolicyRule>) -> PolicyEngine {
-        let base = PolicyEngine::new(PolicyConfig { rules: Vec::new() });
+        let base = PolicyEngine::new(PolicyConfig::default());
         base.with_constitutional_rules(rules)
     }
 

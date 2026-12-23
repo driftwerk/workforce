@@ -23,7 +23,10 @@ export interface PolicyProposal {
 }
 
 export const policyApi = {
-  listRules: () => gateway.get<{ rules: PolicyRule[] }>("/api/policy/rules"),
+  listRules: () =>
+    gateway.get<{ rules: PolicyRule[]; refused?: string[] }>(
+      "/api/policy/rules",
+    ),
   createRule: (rule: PolicyRule) =>
     gateway.post<{ status: string }>("/api/policy/rules", rule),
   updateRule: (name: string, rule: Partial<PolicyRule>) =>

@@ -430,6 +430,7 @@ async fn metrics(
         nats_connected,
         backlog.as_ref(),
     ));
+    body.push_str(&crate::refusals::render());
     (
         StatusCode::OK,
         [("content-type", "text/plain; version=0.0.4")],

@@ -248,19 +248,6 @@ fn profile_provider(profile: &str) -> SharedCredentialsProvider {
     )
 }
 
-/// Every message along `error`'s chain of causes: the SDK puts what went
-/// wrong in a source, not in the top-level message.
-fn causes(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut out = error.to_string();
-    let mut next = error.source();
-    while let Some(cause) = next {
-        out.push_str(": ");
-        out.push_str(&cause.to_string());
-        next = cause.source();
-    }
-    out
-}
-
 /// Whether a failure to load `profile` is its SSO sign-in having run out:
 /// the cached token expired or gone, or AWS refusing it.
 fn sso_expired(causes: &str) -> bool {
@@ -284,7 +271,7 @@ fn profile_failure(
     profile: &str,
     error: &aws_credential_types::provider::error::CredentialsError,
 ) -> String {
-    let said = causes(error);
+    let said = workforce_common::errors::causes(error);
     let causes = said.to_lowercase();
     if sso_expired(&causes) {
         return sso_expired_message(profile);

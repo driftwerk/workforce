@@ -2863,6 +2863,7 @@ impl AgentService {
             on_its_own: workforce_agent::runner::acting_on_its_own(),
             computer_gate: self.computer_gate(),
             arguments: self.config.tools.validation.mode,
+            board_sync: false,
             // The turn's guard when a guarded turn (a monitor's, a
             // workflow step's, a resumed one) binds them.
             content_guard: workforce_agent::runner::caller_content_guard(),

@@ -159,14 +159,15 @@ pub fn tool_matches(pattern: &str, tool_name: &str) -> bool {
 }
 
 /// Specificity score for tie-breaking when multiple patterns match
-/// the same tool. Exact > prefix.* > * / @destructive. Higher is more specific.
+/// the same tool. Exact > prefix.* / @connector_write:<name> > * /
+/// @destructive / @connector_write. Higher is more specific.
 pub fn pattern_specificity(pattern: &str) -> u32 {
-    if pattern == "*" || pattern == workforce_policy::rules::DESTRUCTIVE_PATTERN {
-        0
-    } else if pattern.ends_with(".*") {
-        1
-    } else {
-        2
+    match workforce_policy::rules::connector_writes(pattern) {
+        Some(None) => 0,
+        Some(Some(_)) => 1,
+        None if pattern == "*" || pattern == workforce_policy::rules::DESTRUCTIVE_PATTERN => 0,
+        None if pattern.ends_with(".*") => 1,
+        None => 2,
     }
 }
 
@@ -357,6 +358,14 @@ mod tests {
     fn pattern_specificity_orders_exact_over_prefix_over_wildcard() {
         assert!(pattern_specificity("vault.delete") > pattern_specificity("vault.*"));
         assert!(pattern_specificity("vault.*") > pattern_specificity("*"));
+        assert_eq!(
+            pattern_specificity("@connector_write:freeagent"),
+            pattern_specificity("freeagent.*")
+        );
+        assert_eq!(
+            pattern_specificity("@connector_write"),
+            pattern_specificity("*")
+        );
     }
 
     // ── full evaluate path ──
