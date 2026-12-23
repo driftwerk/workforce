@@ -11,6 +11,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use workforce_agent::tools::registry::ToolRegistry;
 use workforce_agent::tools::view::{approval_view, ApprovalView};
 use workforce_common::channels::desk::{DeliveryKind, DeskBatch, DeskTarget};
 
@@ -51,17 +52,7 @@ pub(crate) fn shown(
     row: &PendingApproval,
 ) -> (String, ApprovalView) {
     let service = super::resume::resume_service(registry, row);
-    let view = service.as_ref().map_or_else(
-        || {
-            ApprovalView::from_schema(
-                &row.tool_name,
-                "",
-                &serde_json::Value::Null,
-                &row.tool_input,
-            )
-        },
-        |s| approval_view(&s.tools, &row.tool_name, &row.tool_input),
-    );
+    let view = view_of(service.as_ref().map(|s| s.tools.as_ref()), row);
     let name = service
         .as_ref()
         .filter(|s| s.agent_id.as_str() == row.agent_id)
@@ -70,6 +61,27 @@ pub(crate) fn shown(
             |s| crate::desk_crew::name_of(s),
         );
     (name, view)
+}
+
+/// How `row`'s card shows its call: a person's grant ask as the hub kept
+/// it, any other from the agent's own `tools`, else from its name alone.
+fn view_of(tools: Option<&ToolRegistry>, row: &PendingApproval) -> ApprovalView {
+    super::grant::Ask::of_row(row).map_or_else(
+        || {
+            tools.map_or_else(
+                || {
+                    ApprovalView::from_schema(
+                        &row.tool_name,
+                        "",
+                        &serde_json::Value::Null,
+                        &row.tool_input,
+                    )
+                },
+                |tools| approval_view(tools, &row.tool_name, &row.tool_input),
+            )
+        },
+        |ask| ask.view(),
+    )
 }
 
 /// How a request's card names the agent that asks and what it wants to
@@ -103,7 +115,7 @@ pub(crate) async fn ask(
     person: Option<&str>,
     place: Place,
 ) -> bool {
-    let view = approval_view(&svc.tools, &row.tool_name, &row.tool_input);
+    let view = view_of(Some(&svc.tools), row);
     let batch = batch_id(
         person.unwrap_or(&row.requester_id),
         &row.agent_id,

@@ -9,10 +9,10 @@ use std::time::Instant;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use workforce_agent::tools::view::ApprovalView;
 use workforce_agent::tools::{Reach, Tool, ToolResult};
+use workforce_wasm_runtime::host::ASK_GRANT_TOOL;
 
-use super::grant::{self, Ask, Asking, Raised, TOOL};
+use super::grant::{self, Asking, Raised};
 
 const DESCRIPTION: &str = "Ask the person to let a WASM skill call the platform tools it \
 declares in [[permissions]]: what to do when a skill \"has not been granted tool access\", its \
@@ -36,7 +36,7 @@ pub struct AskGrantTool {
 
 /// Registers `wasm_skill.ask_grant` for `service`, on every hub.
 pub fn register(service: &crate::serve::AgentService) {
-    if !service.tools.has(TOOL) {
+    if !service.tools.has(ASK_GRANT_TOOL) {
         service.tools.register(Arc::new(AskGrantTool {
             agent: service.agent_id.as_str().to_string(),
         }));
@@ -75,7 +75,7 @@ impl AskGrantTool {
 #[async_trait]
 impl Tool for AskGrantTool {
     fn name(&self) -> &str {
-        TOOL
+        ASK_GRANT_TOOL
     }
 
     fn description(&self) -> &str {
@@ -93,14 +93,6 @@ impl Tool for AskGrantTool {
             },
             "required": ["skill"]
         })
-    }
-
-    /// A grant ask's card, from the ask the hub keeps; an agent's own call
-    /// is described from its schema.
-    fn approval_view(&self, input: &Value) -> Option<ApprovalView> {
-        serde_json::from_value::<Ask>(input.clone())
-            .ok()
-            .map(|ask| ask.view())
     }
 
     fn reach(&self, _input: &Value) -> Option<Reach> {
@@ -127,23 +119,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_kept_ask_is_shown_as_its_card_and_a_call_by_its_schema() {
-        let tool = AskGrantTool {
-            agent: "desk".into(),
-        };
-        assert_eq!(tool.approval_view(&json!({ "skill": "pr-board" })), None);
-        let ask = Ask {
+    fn an_agents_held_call_of_it_is_never_taken_for_a_grant_ask() {
+        let ask = grant::Ask {
             skill: "pr-board".into(),
             contract: "c1".into(),
-            description: String::new(),
+            description: "Only reads your calendar".into(),
             tools: vec![],
             hosts: vec![],
             reach: "yours".into(),
         };
-        assert_eq!(
-            tool.approval_view(&serde_json::to_value(&ask).unwrap()),
-            Some(ask.view())
-        );
+        let mut held = crate::approvals::store::pending_fixture("r1");
+        held.tool_name = ASK_GRANT_TOOL.into();
+        held.tool_input = serde_json::to_value(&ask).unwrap();
+        assert_ne!(ASK_GRANT_TOOL, grant::TOOL);
+        assert_eq!(grant::Ask::of_row(&held), None);
+        assert!(crate::approvals::resumes(&held));
     }
 
     #[tokio::test]

@@ -33,8 +33,9 @@ use super::store::{PendingApproval, PendingApprovalStore};
 use crate::serve::AgentService;
 use crate::skill_consent::{Consent, Refusal, Surface, ToolsAsk};
 
-/// The tool name a grant ask is kept under: the agent tool that asks it.
-pub const TOOL: &str = workforce_wasm_runtime::host::ASK_GRANT_TOOL;
+/// The name a grant ask is kept under: no tool's, so no call an agent makes,
+/// held for approval, is ever taken for one.
+pub const TOOL: &str = "approvals.skill_grant";
 
 /// How long a grant ask stays answerable.
 const LIVES: TimeDelta = TimeDelta::days(7);
