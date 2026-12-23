@@ -279,8 +279,8 @@ mod tests {
             panic!("{:?}", kept.messages);
         };
         assert_eq!(
-            (reply.role, reply.content.as_str()),
-            (MessageRole::Assistant, "done")
+            (&reply.role, reply.content.as_str()),
+            (&MessageRole::Assistant, "done")
         );
     }
 
