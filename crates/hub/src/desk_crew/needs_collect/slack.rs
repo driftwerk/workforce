@@ -1,8 +1,10 @@
 //! Slack messages that ask something of the person (DW-972 §5.6): their
 //! DMs, the messages that mention them, and the channels they chose, read
-//! as them with their own Slack token (the bot sees none of their DMs),
-//! one search a read. The reading reads each by who wrote it, where, and
-//! its text; their reply in the DM or thread settles its item.
+//! as them with their own Slack token (the bot sees none of their DMs):
+//! what came since the last read, newest first a few pages back, and the
+//! person's own messages since their oldest open item. The reading reads
+//! each by who wrote it, where, and its text; their reply in the DM or
+//! thread settles its item.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -13,11 +15,13 @@ use workforce_agent::security::external_content::unfenced;
 use workforce_desk::needs_you::{Found, How, NeedsFrom, NeedsKind, Offer, Scope, Settled};
 use workforce_desk::open_item::OpenItem;
 
-use super::{read_in_order, Collector, Looked, Looking, Stuck, Thing};
+use super::{read_in_order, Collector, Looked, Looking, Stuck, Thing, Tools};
 use crate::desk_crew::reading::Reading;
 
-/// The most messages one search gives.
+/// The most messages one page of a search gives.
 const SEARCHED: u32 = 100;
+/// The most pages a read searches back for what came since the last.
+const PAGES: usize = 5;
 /// How far back the first read looks.
 const FIRST_LOOK: Duration = Duration::hours(24);
 /// How far back a read searches at most, for the replies to old items.
@@ -176,23 +180,77 @@ fn found(m: &Message) -> Found {
         key: key_of(m),
         kind: NeedsKind::Message,
         title: format!("{} in {}", m.who(), m.place()),
-        what: format!("{} wrote in {}: {}", m.who(), m.place(), m.text.trim()),
+        what: format!(
+            "{} wrote in {} (channel {}, message {}{}): {}",
+            m.who(),
+            m.place(),
+            m.channel_id,
+            m.ts,
+            m.thread_ts
+                .as_deref()
+                .map_or(String::new(), |t| format!(", thread {t}")),
+            m.text.trim()
+        ),
         source: format!("Slack message from {}", m.who()),
         offers: OFFERS,
     }
 }
 
-/// The day a search starts after: the day before the earliest of the
-/// cursor and the open items, no further back than [`LONGEST_LOOK`], and
-/// the day before [`FIRST_LOOK`] on the first read.
-fn after(cursor: Option<&str>, open: &[Keyed], now: DateTime<Utc>) -> NaiveDate {
-    let earliest = cursor
-        .into_iter()
-        .chain(open.iter().map(|k| k.ts.as_str()))
-        .filter_map(ts_at)
-        .min()
-        .unwrap_or(now - FIRST_LOOK);
+/// The day a search starts after: the day before `earliest` (the first
+/// read's, [`FIRST_LOOK`] ago, when none), no further back than
+/// [`LONGEST_LOOK`].
+fn after<'a>(earliest: impl Iterator<Item = &'a str>, now: DateTime<Utc>) -> NaiveDate {
+    let earliest = earliest.filter_map(ts_at).min().unwrap_or(now - FIRST_LOOK);
     (earliest.max(now - LONGEST_LOOK) - Duration::days(1)).date_naive()
+}
+
+/// The messages of one page of a search, as the person reads them, and
+/// whose token searched.
+fn page_of(output: &Value) -> Result<(Vec<Message>, Option<String>), String> {
+    let mut messages: Vec<Message> = serde_json::from_value(output["matches"].clone())
+        .map_err(|e| format!("slack.search_messages gave matches that don't read: {e}"))?;
+    for m in &mut messages {
+        m.text = unfenced(&m.text);
+    }
+    let me = output["me"]
+        .as_str()
+        .filter(|m| !m.is_empty())
+        .map(str::to_string);
+    Ok((messages, me))
+}
+
+/// The messages `query` finds, newest first, at most `pages` pages back,
+/// stopping at one no newer than `back_to`; and whose token searched.
+async fn search(
+    tools: Tools<'_>,
+    query: &str,
+    pages: usize,
+    back_to: Option<(u64, u64)>,
+) -> Result<(Vec<Message>, Option<String>), String> {
+    let mut found = Vec::new();
+    let mut me = None;
+    let mut page: Option<String> = None;
+    for _ in 0..pages {
+        let output = tools
+            .call(
+                "slack.search_messages",
+                json!({"query": query, "count": SEARCHED, "newest_first": true, "cursor": page}),
+            )
+            .await
+            .map_err(failed)?;
+        let (messages, owner) = page_of(&output)?;
+        me = me.or(owner);
+        let reached = back_to.is_some_and(|b| messages.iter().any(|m| ts_key(&m.ts) <= b));
+        found.extend(messages);
+        page = output["next_cursor"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .map(str::to_string);
+        if reached || page.is_none() {
+            break;
+        }
+    }
+    Ok((found, me))
 }
 
 /// The search's words when it failed: what to do about a missing token.
@@ -224,27 +282,25 @@ impl Collector for Slack {
             .iter()
             .filter_map(|i: &&OpenItem| keyed(&i.dedupe_key).map(|k| (i.id, k)))
             .collect();
-        let keys: Vec<Keyed> = open.iter().map(|(_, k)| k.clone()).collect();
-        let since = after(cursor.ts.as_deref(), &keys, looking.now);
-        let output = looking
-            .tools
-            .call(
-                "slack.search_messages",
-                json!({"query": format!("after:{since}"), "count": SEARCHED, "newest_first": true}),
+        let first = (looking.now - FIRST_LOOK).timestamp().max(0).unsigned_abs();
+        let from = cursor.ts.as_deref().map_or((first, 0), ts_key);
+        let since = after(cursor.ts.as_deref().into_iter(), looking.now);
+        let (mut messages, me) =
+            search(looking.tools, &format!("after:{since}"), PAGES, Some(from)).await?;
+        let me = me.ok_or("Slack couldn't say whose token searched.")?;
+        if !open.is_empty() {
+            let since = after(open.iter().map(|(_, k)| k.ts.as_str()), looking.now);
+            let (replies, _) = search(
+                looking.tools,
+                &format!("from:<@{me}> after:{since}"),
+                1,
+                None,
             )
-            .await
-            .map_err(failed)?;
-        let me = output["me"]
-            .as_str()
-            .filter(|m| !m.is_empty())
-            .ok_or("Slack couldn't say whose token searched.")?
-            .to_string();
-        let mut messages: Vec<Message> = serde_json::from_value(output["matches"].clone())
-            .map_err(|e| format!("slack.search_messages gave matches that don't read: {e}"))?;
-        for m in &mut messages {
-            m.text = unfenced(&m.text);
+            .await?;
+            messages.extend(replies.into_iter().filter(|r| r.by(&me)));
         }
         messages.sort_by_key(|m| ts_key(&m.ts));
+        messages.dedup_by(|a, b| a.channel_id == b.channel_id && a.ts == b.ts);
         let mine: Vec<&Message> = messages.iter().filter(|m| m.by(&me)).collect();
         let settled: Vec<Settled> = open
             .iter()
@@ -260,8 +316,6 @@ impl Collector for Slack {
                 how: How::Outside("you replied.".into()),
             })
             .collect();
-        let first = (looking.now - FIRST_LOOK).timestamp().max(0).unsigned_abs();
-        let from = cursor.ts.as_deref().map_or((first, 0), ts_key);
         let new: Vec<&Message> = messages
             .iter()
             .filter(|m| {
@@ -473,11 +527,54 @@ mod tests {
             .settled
             .iter()
             .all(|s| s.how == How::Outside("you replied.".into())));
+        let searched: Vec<Value> = t
+            .called("slack.search_messages")
+            .iter()
+            .map(|c| c["query"].clone())
+            .collect();
         assert_eq!(
-            t.called("slack.search_messages")[0]["query"],
-            json!("after:2026-12-22"),
-            "the search reaches back to the oldest open item"
+            searched,
+            [
+                json!("after:2026-12-22"),
+                json!("from:<@U_ME> after:2026-12-22")
+            ],
+            "the person's replies are searched back to the oldest open item"
         );
+    }
+
+    #[tokio::test]
+    async fn a_read_pages_back_to_where_the_last_one_stopped() {
+        let t = FakeTools::default();
+        t.says(
+            "slack.search_messages",
+            json!({}),
+            Ok(json!({"matches": [msg("U_ANN", "D1", true, 100, "thanks")], "me": "U_ME", "next_cursor": "p2"})),
+        );
+        t.says(
+            "slack.search_messages",
+            json!({"cursor": "p2"}),
+            Ok(json!({"matches": [
+                msg("U_BO", "D2", true, 900, "can you review?"),
+                msg("U_CY", "D3", true, 1100, "can you review too?"),
+            ], "next_cursor": "p3"})),
+        );
+        let looked = look(
+            &t,
+            &FakeReads::yes_to(&["review"]),
+            &default_setting(NeedsFrom::Slack),
+            &json!({"ts": ts(1000)}),
+            &[],
+        )
+        .await
+        .unwrap();
+        let sources: Vec<&str> = looked.found.iter().map(|f| f.source.as_str()).collect();
+        assert_eq!(sources, ["Slack message from u_bo"]);
+        assert_eq!(
+            t.called("slack.search_messages").len(),
+            2,
+            "it stops at the page that reaches the last read"
+        );
+        assert_eq!(looked.cursor["ts"], json!(ts(100)));
     }
 
     #[tokio::test]

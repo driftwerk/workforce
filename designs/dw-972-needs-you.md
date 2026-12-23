@@ -549,28 +549,30 @@ Read with the hub's email adapter (`email.*`, IMAP, every account the person con
 Each look, for each account in scope (`scope.accounts`, empty for every one, matched on the account's name or address):
 
 1. `email.inbox {account, limit: 50}` gives the newest window.
-2. **New mail** is mail with a uid above the cursor's for that account and folder validity. On the first look, or after the folder was renumbered, it is the last 24 hours' mail.
+2. **New mail** is mail with a uid above the cursor's for that account and folder validity. On the first look, or after the folder was renumbered, it is the last 24 hours' mail. When more came since the cursor than the window holds (a long back-off), the 100 uids past the cursor are looked up with `email.inbox {uids}` in its place. The cursor then moves to the last of them, so nothing between is skipped.
 3. **Rules first, no model.** It is passed over when it is from the person, `bulk`, already answered, from a no-reply or notification sender, a calendar invitation or reply (the calendar source has it), or not from `scope.people` when that is set.
 4. **The reading** reads what remains (§5.2), with sender, subject and the adapter's 100-character preview.
-5. YES is `Found { key: email:<account>:<validity>:<uid>, kind: email, title: subject, what: preview, source: "Email from <sender>", options: "Draft a reply", "Research it first", "I'll handle it myself" }`.
+5. YES is `Found { key: email:<account>:<validity>:<uid>, kind: email, title: subject, what: "<sender> wrote to <account> (message <validity>:<uid>): <preview>", source: "Email from <sender>", options: "Draft a reply", "Research it first", "I'll handle it myself" }`. The account and message key are in what the boss reads of the answer, so it can open the mail and act.
 6. **Settled:** an open email item whose message is in the window with `answered` is `Outside("you replied.")`. One not in the window is looked up with `email.inbox {uids}`: answered is the same, gone from the inbox is `Outside("it left your inbox.")`. A renumbered folder can't tell, so the item stays.
 
 Picking "Draft a reply" makes a draft only: the answer goes to the boss, and sending stays behind the existing approval gate.
 
 ### 5.6 Slack (3a)
 
-The bot token can't see the person's DMs, so Slack is read as the person: `slack.search_messages` with their own Slack token (`slack.user_token_set`). Without one, the look fails in words ("Slack needs your own Slack token to look at your messages") and backs off; the source makes nothing. The search uses only Slack's documented `after:` modifier and its `sort` argument.
+The bot token can't see the person's DMs, so Slack is read as the person: `slack.search_messages` with their own Slack token (`slack.user_token_set`). Without one, the look fails in words ("Slack needs your own Slack token to look at your messages") and backs off; the source makes nothing. The searches use only Slack's documented `after:` and `from:` modifiers and its `sort` argument.
 
 The adapter gains, read-only:
 - `slack.search_messages` takes `newest_first`, Slack's `sort=timestamp` and `sort_dir=desc`;
 - each match says `dm` (an IM result), `mentions` (the user ids it @mentions, read before names are filled in) and `thread_ts` (from its permalink);
 - the result says `me`: the token's own user id (`auth.test`).
 
-Each look, one search per workspace: `after:<day before the oldest of the cursor and the open Slack items>`, by time, newest first, at most 100.
+Each look makes two searches, both by time, newest first, 100 a page:
+- `after:<day before the cursor>`, paged back until a page reaches the cursor, at most 5 pages. More than 500 since the last read leaves out only the oldest.
+- with open Slack items, `from:<@me> after:<day before the oldest of them>`, one page: the person's own messages, for settling.
 
 1. **Asks of the person**: not from them, and a DM (`scope.dms`), a message that mentions them (`scope.mentions`), or one in a channel of `scope.channels`; from `scope.people` when that is set; newer than the cursor.
 2. **The reading** reads each with who wrote it, where, and its text cut to 300 characters.
-3. YES is `Found { key: slack:<team>:<channel>:<ts>, kind: message, title: "<who> in #channel" or "<who> in a DM", what: the text, options: "Draft a reply", "I'll handle it myself" }`.
+3. YES is `Found { key: slack:<channel>:<thread>:<ts>, kind: message, title: "<who> in #channel" or "<who> in a DM", what: "<who> wrote in <place> (channel <id>, message <ts>, thread <ts>): <text>", options: "Draft a reply", "I'll handle it myself" }`. The ids are in what the boss reads of the answer, so it can reply in the right place.
 4. **Settled**: a message by the person in the same DM, or in the item's thread, after it, is `Outside("you replied.")`.
 
 ### 5.7 Calendar (3b)
