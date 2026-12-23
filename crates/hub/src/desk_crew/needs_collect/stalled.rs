@@ -2,6 +2,7 @@
 //! from Desk's own state, no provider and no model: a session no boss
 //! runs that waits on their answer, or holds a ticket in Doing while it
 //! sits stopped, and that they haven't been in for [`STALLED_AFTER`].
+//! Only the main boss's sessions: a group's own boss has its group's.
 //! Going back to it settles its item; it carrying on, a boss taking it,
 //! or it closing lets the item go.
 
@@ -153,9 +154,16 @@ impl Stalled<'_> {
                 Some((holder.id.clone(), t.key(b)?))
             })
             .collect();
+        let seen = desk.seen_by(&workforce_desk::scope::Scope::Ungrouped);
         Ok(desk
             .list()
             .into_iter()
+            .filter(|v| {
+                seen.sees(
+                    desk.group_of_member(&workforce_desk::session_item(v.id))
+                        .as_deref(),
+                )
+            })
             .map(|v| Session {
                 id: v.id,
                 name: v.label().to_string(),

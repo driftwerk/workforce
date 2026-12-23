@@ -395,9 +395,10 @@ async fn a_promise_waits_out_of_sight_until_its_check_in() {
         )
         .await;
         let at = chrono::Utc::now() + chrono::Duration::hours(20);
+        let ask = tool(&crew, super::super::items::ASK);
         let promise = |check_in: &str| {
             workforce_agent::tools::Tool::execute(
-                &tool(&crew, super::super::items::ASK),
+                &ask,
                 json!({"text": "Send the contract to the landlord", "kind": "promise", "check_in": check_in}),
             )
         };
@@ -422,7 +423,7 @@ async fn a_promise_waits_out_of_sight_until_its_check_in() {
         assert_eq!(popups(items[0].id).await, 0, "nothing pops before its check-in");
 
         let refused = workforce_agent::tools::Tool::execute(
-            &tool(&crew, super::super::items::ASK),
+            &ask,
             json!({"text": "Which plan?", "check_in": at.to_rfc3339()}),
         )
         .await

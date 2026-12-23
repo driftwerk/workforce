@@ -151,14 +151,18 @@ fn settled_of(item: &OpenItem, cards: &[Card], today: NaiveDate) -> Option<How> 
     }
 }
 
-/// Every board with its tickets.
+/// Every board the main boss sees, with its tickets: a group's own boss
+/// has its group's.
 pub(super) async fn boards(desk: &Desk) -> Result<Vec<(Board, Vec<Ticket>)>, String> {
     let store = desk.store();
+    let seen = desk.seen_by(&workforce_desk::scope::Scope::Ungrouped);
     let mut out = Vec::new();
     for b in store
         .boards()
         .await
         .map_err(|e| format!("the boards couldn't be read: {e:#}"))?
+        .into_iter()
+        .filter(|b| seen.sees(b.group.as_deref()))
     {
         let tickets = store
             .board_tickets(b.id)

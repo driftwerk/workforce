@@ -211,10 +211,11 @@ fn found(account: &str, event: &Event) -> Found {
         kind: NeedsKind::Invite,
         title: format!("{} on {}", event.title, event.start.words()),
         what: format!(
-            "{} invited you to {} on {}{place}.",
+            "{} invited you to {} on {}{place} (calendar {account}, event {}).",
             event.organiser,
             event.title,
-            event.start.words()
+            event.start.words(),
+            event.id
         ),
         source: format!("Invitation from {}", event.organiser),
         offers: OFFERS,
@@ -394,7 +395,7 @@ mod tests {
         assert_eq!(f.title, "Review e1 on Thu 24 Dec at 09:30");
         assert_eq!(
             f.what,
-            "Ann Lee invited you to Review e1 on Thu 24 Dec at 09:30, at Room 2."
+            "Ann Lee invited you to Review e1 on Thu 24 Dec at 09:30, at Room 2 (calendar work, event e1)."
         );
         assert_eq!(f.source, "Invitation from Ann Lee");
         let read = t.called("google.calendar.events");
