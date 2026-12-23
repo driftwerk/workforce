@@ -594,7 +594,10 @@ impl DbTool for ExecuteTool {
         "database.execute"
     }
     fn tool_description(&self) -> &'static str {
-        "Run a writing statement (INSERT/UPDATE/DELETE/DDL) against a WRITABLE database instance. \
+        "Run one writing statement (INSERT/UPDATE/DELETE/DDL) against a WRITABLE database instance, \
+         in a transaction that is committed for you. Several statements in one call are refused and \
+         none of them runs: send one per call. On MySQL a schema change, or a procedure that \
+         commits, can't be rolled back. \
          Requires the SystemAdmin role, an instance with writes enabled, and per-call approval. \
          Use database.query for reads."
     }
@@ -602,7 +605,7 @@ impl DbTool for ExecuteTool {
         json!({
             "type": "object",
             "properties": {
-                "sql": { "type": "string", "description": "The writing statement to run." },
+                "sql": { "type": "string", "description": "The one writing statement to run." },
                 "instance": instance_schema_prop()
             },
             "required": ["sql"]
@@ -646,7 +649,6 @@ impl DbTool for ExecuteTool {
         Ok(json!({
             "instance": cfg.name,
             "rows_affected": outcome.rows_affected,
-            "statements": outcome.statements,
         }))
     }
 }

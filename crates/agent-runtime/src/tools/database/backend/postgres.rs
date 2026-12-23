@@ -16,11 +16,14 @@ use async_trait::async_trait;
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
 use eyre::{eyre, Result};
 use tokio_postgres::config::SslMode;
-use tokio_postgres::error::Severity;
+use tokio_postgres::error::{Severity, SqlState};
 use tokio_postgres::{NoTls, SimpleQueryMessage};
 use workforce_postgres::HeldTransaction;
 
-use super::{text_to_json, Backend, Engine, ExecOutcome, Flow, QueryResult, RowSink};
+use super::{
+    refuse_session_statement, text_to_json, Backend, Engine, ExecOutcome, Flow, QueryResult,
+    RowSink, ONE_STATEMENT,
+};
 
 const POOL_SIZE: usize = 4;
 const CURSOR: &str = "wf_db_cursor";
@@ -160,10 +163,15 @@ async fn end_read(tx: HeldTransaction) {
 /// leaves the connection sound, so it is rolled back and kept; otherwise the
 /// connection is closed.
 async fn failed(tx: HeldTransaction, e: tokio_postgres::Error) -> eyre::Report {
-    if e.as_db_error().is_some() {
-        let _ = tokio::time::timeout(CLEANUP_TIMEOUT, tx.rollback()).await;
+    let Some(db) = e.as_db_error() else {
+        return e.into();
+    };
+    let _ = tokio::time::timeout(CLEANUP_TIMEOUT, tx.rollback()).await;
+    // The server's answer to several statements, whose words it translates.
+    match e.code() == Some(&SqlState::SYNTAX_ERROR) {
+        true => eyre!("{db}. {ONE_STATEMENT}"),
+        false => eyre!("{db}"),
     }
-    e.into()
 }
 
 /// Why a write whose commit failed can't be reported as done.
@@ -270,22 +278,15 @@ impl Backend for PgBackend {
     }
 
     async fn execute(&self, sql: &str, timeout: Duration) -> Result<ExecOutcome> {
+        refuse_session_statement(sql)?;
         let client = connect(&self.pool).await?;
         let drive = async {
             let tx = HeldTransaction::begin(client, "BEGIN").await?;
             tx.batch_execute(&timeout_stmt(timeout)).await?;
-            let msgs = match tx.simple_query(sql).await {
-                Ok(msgs) => msgs,
-                Err(e) => return Err(failed(tx, e).await),
-            };
-            let mut outcome = ExecOutcome::default();
-            for msg in msgs {
-                if let SimpleQueryMessage::CommandComplete(n) = msg {
-                    outcome.rows_affected += n;
-                    outcome.statements += 1;
-                }
+            match tx.execute_typed(sql, &[]).await {
+                Ok(rows_affected) => Ok((tx, ExecOutcome { rows_affected })),
+                Err(e) => Err(failed(tx, e).await),
             }
-            Ok::<_, eyre::Report>((tx, outcome))
         };
         // Failed or given up, the transaction is dropped, and so rolled back.
         let (tx, outcome) = match tokio::time::timeout(timeout + CLEANUP_TIMEOUT, drive).await {
@@ -363,11 +364,11 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_secs(30);
 
-    /// Runs `test` with a writing backend on a database of its own, and a
+    /// Runs `test` with the connection string of a database of its own, and a
     /// pool that sees the database from other connections.
-    async fn with_backend<F, Fut>(test: F)
+    async fn with_database<F, Fut>(test: F)
     where
-        F: FnOnce(PgBackend, PostgresPool) -> Fut,
+        F: FnOnce(String, PostgresPool) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
         let dsn = Arc::new(OnceLock::new());
@@ -377,13 +378,22 @@ mod tests {
                 set.set(config.url.clone().unwrap()).unwrap();
                 PostgresPool::from_config(config)
             },
-            |other| async move {
-                let backend =
-                    PgBackend::new(dsn.get().unwrap(), Engine::Postgres, true, true).unwrap();
-                test(backend, other).await;
-            },
+            |other| async move { test(dsn.get().unwrap().clone(), other).await },
         )
         .await;
+    }
+
+    fn writing(dsn: &str) -> PgBackend {
+        PgBackend::new(dsn, Engine::Postgres, true, true).unwrap()
+    }
+
+    /// [`with_database`], with a writing backend on it.
+    async fn with_backend<F, Fut>(test: F)
+    where
+        F: FnOnce(PgBackend, PostgresPool) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        with_database(|dsn, other| async move { test(writing(&dsn), other).await }).await;
     }
 
     async fn saved(other: &PostgresPool) -> Vec<String> {
@@ -398,7 +408,7 @@ mod tests {
     async fn a_write_given_up_part_way_is_not_saved_by_the_next() {
         with_backend(|db, other| async move {
             db.execute("CREATE TABLE t (v text)", LIMIT).await.unwrap();
-            let given_up = db.execute("INSERT INTO t VALUES ('a'); SELECT pg_sleep(5)", LIMIT);
+            let given_up = db.execute("INSERT INTO t SELECT 'a' FROM pg_sleep(5)", LIMIT);
             tokio::time::timeout(Duration::from_millis(300), given_up)
                 .await
                 .expect_err("given up while it runs");
@@ -485,6 +495,42 @@ mod tests {
                 db.explain("ANALYZE SELECT 1", LIMIT).await.is_err(),
                 "a statement that would run"
             );
+        })
+        .await;
+    }
+
+    /// A write is exactly one statement, and says what it did.
+    #[tokio::test]
+    async fn a_write_is_reported_as_it_was_saved() {
+        with_backend(|db, other| async move {
+            db.execute("CREATE TABLE t (v text)", LIMIT).await.unwrap();
+            let done = db.execute("INSERT INTO t VALUES ('a'), ('b')", LIMIT).await;
+            assert_eq!(done.unwrap().rows_affected, 2);
+
+            let two = "INSERT INTO t VALUES ('c'); INSERT INTO t VALUES ('d')";
+            let refused = db.execute(two, LIMIT).await.unwrap_err().to_string();
+            assert!(refused.contains(super::super::ONE_STATEMENT), "{refused}");
+            for nothing in ["ROLLBACK", "COMMIT", "BEGIN"] {
+                assert!(db.execute(nothing, LIMIT).await.is_err(), "{nothing}");
+            }
+            assert_eq!(saved(&other).await, ["a", "b"]);
+        })
+        .await;
+    }
+
+    /// A commit whose answer is lost is reported as neither done nor undone.
+    #[tokio::test]
+    async fn a_commit_without_an_answer_is_not_known() {
+        with_database(|dsn, _| async move {
+            let (user, rest) = dsn.split_once('@').unwrap();
+            let (server, name) = rest.split_once('/').unwrap();
+            let cut = super::super::tests::cut_at_commit(server.to_string()).await;
+            // Nothing before the write sends a commit.
+            let lost = writing(&format!("{user}@{cut}/{name}"))
+                .execute("CREATE TABLE t (v text)", LIMIT)
+                .await;
+            let lost = lost.unwrap_err().to_string();
+            assert!(lost.contains("is not known"), "{lost}");
         })
         .await;
     }

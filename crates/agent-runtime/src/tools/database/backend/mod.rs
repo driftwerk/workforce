@@ -80,7 +80,6 @@ pub struct QueryResult {
 #[derive(Debug, Default, Clone)]
 pub struct ExecOutcome {
     pub rows_affected: u64,
-    pub statements: usize,
 }
 
 pub use crate::artifacts::stream::{Flow, RowSink};
@@ -171,8 +170,11 @@ pub trait Backend: Send + Sync {
         Ok(sink.finish())
     }
 
-    /// Run a write statement (DDL/DML). Only reachable when [`allow_writes`]
-    /// is set and the caller cleared the admin + approval gates.
+    /// Run one write statement (DDL/DML) in a transaction of its own, and
+    /// commit it: `Ok` means the database confirmed the commit, and an error
+    /// claims nothing about what was saved unless that is certain. Only
+    /// reachable when [`allow_writes`] is set and the caller cleared the admin
+    /// + approval gates.
     async fn execute(&self, sql: &str, timeout: Duration) -> Result<ExecOutcome>;
 
     /// System schemas to exclude from introspection listings.
@@ -281,9 +283,18 @@ pub fn text_to_json(cell: Option<&str>) -> Value {
 }
 
 /// Strip leading SQL comments/whitespace and return the first keyword lowercased.
-/// MySQL and MariaDB run what is inside `/*! … */` and `/*M! … */`, so those are
-/// statement text, not comments.
 fn leading_keyword(sql: &str) -> Option<String> {
+    first_words(sql).next()
+}
+
+fn second_word(sql: &str) -> Option<String> {
+    first_words(sql).nth(1)
+}
+
+/// The words of `sql` after any leading comments, lowercased. MySQL and MariaDB
+/// run what is inside `/*! … */` and `/*M! … */`, so those are statement text,
+/// not comments.
+fn first_words(sql: &str) -> impl Iterator<Item = String> + '_ {
     let mut rest = sql.trim_start();
     loop {
         if let Some(after) = rest.strip_prefix("--") {
@@ -297,7 +308,7 @@ fn leading_keyword(sql: &str) -> Option<String> {
         }
     }
     rest.split(|c: char| c.is_whitespace() || c == '(')
-        .find(|w| !w.is_empty())
+        .filter(|w| !w.is_empty())
         .map(|w| w.to_ascii_lowercase())
 }
 
@@ -320,9 +331,92 @@ pub fn classify_read_only(sql: &str) -> Result<()> {
     }
 }
 
+/// What a caller is told when the database can't parse its SQL as one statement.
+pub const ONE_STATEMENT: &str =
+    "Nothing was saved. Each call takes one statement: if this was several, none of them ran, so \
+     send one per call.";
+
+/// Statements that only steer the session or the transaction.
+const SESSION_KEYWORDS: &[&str] = &[
+    "begin",
+    "start",
+    "commit",
+    "end",
+    "rollback",
+    "abort",
+    "savepoint",
+    "release",
+    "xa",
+    "set",
+    "reset",
+    "use",
+    "lock",
+    "unlock",
+];
+
+/// Refuse a statement that saves nothing by itself, so that it is never
+/// reported as a change: `database.execute` runs one statement in a
+/// transaction it commits. MySQL's `SET` of a server-wide value or a password
+/// is a change.
+pub fn refuse_session_statement(sql: &str) -> Result<()> {
+    let keyword = leading_keyword(sql).ok_or_else(|| eyre!("empty SQL statement"))?;
+    if keyword.starts_with("/*") {
+        return Err(eyre!(
+            "nothing ran: a statement can't start with an executable comment. Send it without one."
+        ));
+    }
+    let word = keyword.trim_end_matches(';');
+    let saves = word == "set"
+        && SAVING_SET
+            .iter()
+            .any(|what| second_word(sql).is_some_and(|w| w.starts_with(what)));
+    if SESSION_KEYWORDS.contains(&word) && !saves {
+        return Err(eyre!(
+            "nothing ran: '{word}' saves nothing by itself. Each call runs one statement in a \
+             transaction of its own, which is committed for you, so send only the statement that \
+             makes the change."
+        ));
+    }
+    Ok(())
+}
+
+/// What a `SET` that outlives its session names first.
+const SAVING_SET: &[&str] = &["global", "@@global", "persist", "@@persist", "password"];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A way to `server` that closes both ends when a client sends its
+    /// `COMMIT`, which the server never sees.
+    pub(super) async fn cut_at_commit(server: String) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let server = tokio::net::TcpStream::connect(&server).await.unwrap();
+                tokio::spawn(async move {
+                    let (mut from_client, mut to_client) = client.into_split();
+                    let (mut from_server, mut to_server) = server.into_split();
+                    let forward = async {
+                        let mut sent = vec![0; 64 * 1024];
+                        while let Ok(n @ 1..) = from_client.read(&mut sent).await {
+                            if sent[..n].windows(6).any(|w| w == b"COMMIT") {
+                                break;
+                            }
+                            to_server.write_all(&sent[..n]).await.unwrap();
+                        }
+                    };
+                    tokio::select! {
+                        () = forward => {}
+                        _ = tokio::io::copy(&mut from_server, &mut to_client) => {}
+                    }
+                });
+            }
+        });
+        address
+    }
 
     #[test]
     fn engine_parse_and_infer() {
@@ -381,6 +475,31 @@ mod tests {
         assert!(classify_read_only("/*! SELECT 1 */ SELECT 1").is_err());
         assert!(classify_read_only("/* c */ /*M! SELECT 1 */ SELECT 1").is_err());
         assert!(classify_read_only("   ").is_err());
+    }
+
+    #[test]
+    fn a_statement_that_saves_nothing_by_itself_is_refused() {
+        for sql in [
+            "COMMIT",
+            "rollback;",
+            "START TRANSACTION",
+            "/* c */ BEGIN",
+            "SET autocommit = 0",
+            "SET SESSION sql_mode = ''",
+            "/*! COMMIT */",
+            "",
+        ] {
+            assert!(refuse_session_statement(sql).is_err(), "{sql}");
+        }
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "WITH a AS (SELECT 1) DELETE FROM t",
+            "CREATE TABLE commits (v int)",
+            "SET GLOBAL max_connections = 9",
+            "SET PASSWORD FOR u = 'x'",
+        ] {
+            assert!(refuse_session_statement(sql).is_ok(), "{sql}");
+        }
     }
 
     #[test]
