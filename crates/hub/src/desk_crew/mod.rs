@@ -100,6 +100,7 @@ mod runaway;
 mod scope;
 pub(crate) mod served;
 pub(crate) mod shared_budget;
+mod skill_grants;
 mod spend;
 mod stalls;
 mod standing;

@@ -168,6 +168,8 @@ pub struct Snapshot {
     pub frame: Option<Frame>,
     pub fingerprint: Option<String>,
     pub error: Option<String>,
+    /// The wasm skill whose tools grant its last run waited for.
+    pub needs_grant: Option<String>,
     pub failures: i32,
     pub sealed_scopes: Vec<String>,
     pub fetched_at: Option<DateTime<Utc>>,
@@ -178,6 +180,16 @@ impl Snapshot {
     /// Whether a refresh is on its way: due, and someone watches it.
     pub fn refreshing(&self, at: DateTime<Utc>, watched: bool) -> bool {
         watched && self.next_at <= at
+    }
+}
+
+impl Settled {
+    /// The wasm skill whose tools grant it waits for, when it does.
+    pub fn needs_grant(&self) -> Option<&str> {
+        match self {
+            Self::Failed { needs_grant, .. } => needs_grant.as_deref(),
+            Self::Fetched { .. } | Self::Waiting { .. } => None,
+        }
     }
 }
 
@@ -200,6 +212,9 @@ pub enum Settled {
     },
     Failed {
         error: String,
+        /// The wasm skill whose tools grant from the feed's owner it waits
+        /// for, when that is why.
+        needs_grant: Option<String>,
         next_at: DateTime<Utc>,
     },
     /// It couldn't run yet, through no fault of its own (its inputs have
@@ -248,6 +263,9 @@ pub trait LibraryStore: crate::identity_lifecycle::OwnedRows {
     async fn settle(&self, feed: Uuid, version: i32, settled: &Settled) -> Result<bool>;
     /// Deletes watches that ended before `before`; how many.
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
+    /// The feeds waiting for `skill`'s tools grant, `owner`'s alone when
+    /// named, are due at `at`, their backoff forgotten; how many.
+    async fn granted(&self, skill: &str, owner: Option<&str>, at: DateTime<Utc>) -> Result<u64>;
 }
 
 /// The name `name` takes when its owner already has it: "name (2)" and on.
@@ -269,6 +287,17 @@ pub(crate) async fn changed(people: &[String]) {
         for person in people {
             push.signal(DeskSignal::Library, Some(person)).await;
         }
+    }
+}
+
+/// `skill` may now call its tools for `owner` (for everyone, when none): the
+/// feeds that waited for that are fetched again at once.
+pub(crate) async fn granted(skill: &str, owner: Option<&str>) {
+    let Some(store) = installed() else {
+        return;
+    };
+    if let Err(e) = store.granted(skill, owner, Utc::now()).await {
+        tracing::warn!(target: "library", %skill, error = %format!("{e:#}"), "the feeds waiting for a skill's grant weren't made due; they're fetched on their own schedule");
     }
 }
 

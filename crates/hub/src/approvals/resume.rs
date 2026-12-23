@@ -104,8 +104,7 @@ async fn resume_turn(
     mut decided: Vec<(PendingApproval, ApprovalOutcome)>,
     resolver_display: &str,
 ) {
-    // A linked engine's ask: nothing here asked it, so nothing resumes.
-    decided.retain(|(row, _)| row.tool_name != crate::boss_links::asks::TOOL);
+    decided.retain(|(row, _)| super::resumes(row));
     let Some(row) = decided.first().map(|(row, _)| row.clone()) else {
         return;
     };

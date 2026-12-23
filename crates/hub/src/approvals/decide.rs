@@ -109,7 +109,7 @@ pub(crate) async fn decide(
     choice: PermissionChoice,
 ) -> Result<Decided, DecideError> {
     let (svc, store) = kept_in(registry)?;
-    let decided = claim_decision(&svc, &store, request_id, decider, choice)?;
+    let decided = claim_decision(registry, &svc, &store, request_id, decider, choice)?;
     if let Decided::Resolved(row) = &decided {
         settle(registry, svc, store, vec![(row.clone(), choice)], decider);
     }
@@ -127,7 +127,9 @@ pub(crate) async fn decide_many(
     let (svc, store) = kept_in(registry)?;
     let decided: Vec<_> = decisions
         .iter()
-        .map(|(request_id, choice)| claim_decision(&svc, &store, request_id, decider, *choice))
+        .map(|(request_id, choice)| {
+            claim_decision(registry, &svc, &store, request_id, decider, *choice)
+        })
         .collect();
     let resolved = decided
         .iter()
@@ -146,6 +148,7 @@ pub(crate) async fn decide_many(
 /// Claim `request_id` for `decider`'s `choice`, first-wins across replicas:
 /// whether this decision resolved it.
 fn claim_decision(
+    registry: &Arc<AgentRegistry>,
     svc: &AgentService,
     store: &Arc<dyn PendingApprovalStore>,
     request_id: &str,
@@ -165,6 +168,15 @@ fn claim_decision(
         if let Some(why) = crate::boss_links::asks::refuses(&row, choice) {
             return Err(DecideError::NotOffered(why));
         }
+    }
+    // A grant of a skill's tools: made by the person, before the decision
+    // is claimed, only as they answer it in Desk.
+    if row.tool_name == super::grant::TOOL {
+        let Decider::Person(person) = decider else {
+            return Err(DecideError::NotOffered("Decide this in Desk."));
+        };
+        let asker = super::resume::resume_service(registry, &row).ok_or(DecideError::Unknown)?;
+        super::grant::grant(&asker, &row, person, choice)?;
     }
     let won = store
         .claim(request_id, outcome_of(choice), &decider.resolver_id(svc))
@@ -196,6 +208,9 @@ fn settle(
     decider: Decider<'_>,
 ) {
     let resolver_id = decider.resolver_id(&svc);
+    let (grants, resolved): (Vec<_>, Vec<_>) = resolved
+        .into_iter()
+        .partition(|(row, _)| row.tool_name == super::grant::TOOL);
     let (asks, runs): (Vec<_>, Vec<_>) = resolved
         .into_iter()
         .partition(|(row, _)| row.tool_name == crate::boss_links::asks::TOOL);
@@ -214,6 +229,9 @@ fn settle(
     let registry = Arc::clone(registry);
     let display = decider.display(&svc);
     tokio::spawn(async move {
+        for (row, choice) in &grants {
+            super::grant::settled(&svc, row, Some(*choice)).await;
+        }
         for (row, choice, went) in &asks {
             crate::boss_links::asks::rewrite_decided(&svc, &store, row, *choice, *went).await;
         }
@@ -580,6 +598,10 @@ fn batch_json(
             }))
             .collect::<Vec<_>>(),
         "pending": rows.iter().filter(|row| row.is_pending()).count(),
+        "grant": (first.tool_name == super::grant::TOOL)
+            .then(|| super::resume::resume_service(registry, first))
+            .flatten()
+            .map(|service| super::grant::offered(&service, person)),
         "trustable": trust.is_some(),
         "trusted_until": trusted_until,
         "place": rows.iter().find_map(|row| row.card.as_ref()).map(|card| json!({

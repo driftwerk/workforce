@@ -1645,6 +1645,9 @@ impl CrewHub {
         if let Some(said) = self.ending_answer(&closed, answer).await {
             return said.map_err(ItemRefused::Cant);
         }
+        if let Some(said) = self.grant_answer(&closed, answer).await {
+            return said.map_err(ItemRefused::Cant);
+        }
         // "You undid … Should I change that preference?": keeping or
         // forgetting it is done here; changing it goes to the boss.
         if let Some(done) = self.overrule_answered(&closed, answer).await {
@@ -2640,14 +2643,15 @@ fn answer_said(item: &OpenItem, answer: &str) -> String {
 }
 
 /// Whether an item keyed `key` is the person's alone to settle, never its
-/// boss's: a runaway stop, a plan-limit pause, a plan's ending, or a
-/// conversation boss's go-on or move card.
+/// boss's: a runaway stop, a plan-limit pause, a plan's ending, a
+/// conversation boss's go-on or move card, or a skill's grant ask.
 pub(super) fn persons_own(key: &str) -> bool {
     super::runaway::asks_of(key)
         || crate::boss::limit::card_of(key).is_some()
         || crate::boss::channels::move_card_of(key).is_some()
         || workforce_desk::plan::limit_plan(key).is_some()
         || workforce_desk::plan::ending_of(key).is_some()
+        || super::skill_grants::request_of(key).is_some()
 }
 
 /// Whether the person's `answer` to `item` is for its boss: not a session's
@@ -2661,6 +2665,7 @@ pub(crate) fn goes_to_boss(item: &OpenItem, answer: &str) -> bool {
         && crate::boss::limit::go_on_of(&item.dedupe_key, &item.options, answer).is_none()
         && crate::boss::channels::move_card_of(&item.dedupe_key).is_none()
         && super::plan::ending_answered(item, answer).is_none()
+        && super::skill_grants::choice_of(item, answer).is_none()
 }
 
 /// The id the person's answer to `item` is said to its boss under: the

@@ -38,7 +38,8 @@ const ENTRY: &str = "e.id, e.owner, e.kind, e.name, e.description, e.shared, e.a
      e.published, e.created_at, e.updated_at";
 
 const SNAPSHOT: &str =
-    "feed, version, frame, fingerprint, error, failures, sealed_scopes, fetched_at, next_at";
+    "feed, version, frame, fingerprint, error, needs_grant, failures, sealed_scopes, fetched_at, \
+     next_at";
 
 pub struct PostgresLibrary {
     pool: PostgresPool,
@@ -72,6 +73,7 @@ fn snapshot(row: &tokio_postgres::Row) -> Result<Snapshot> {
             .context("reading a feed's kept data")?,
         fingerprint: row.get("fingerprint"),
         error: row.get("error"),
+        needs_grant: row.get("needs_grant"),
         failures: row.get("failures"),
         sealed_scopes: row.get("sealed_scopes"),
         fetched_at: row.get("fetched_at"),
@@ -477,8 +479,8 @@ impl LibraryStore for PostgresLibrary {
                     "WITH was AS (SELECT fingerprint, error FROM feed_snapshots \
                                   WHERE feed = $1 AND version = $2 FOR UPDATE) \
                      UPDATE feed_snapshots s SET frame = $3, fingerprint = $4, error = NULL, \
-                       failures = 0, sealed_scopes = $5, fetched_at = $6, next_at = $7, \
-                       lease_until = NULL \
+                       needs_grant = NULL, failures = 0, sealed_scopes = $5, fetched_at = $6, \
+                       next_at = $7, lease_until = NULL \
                      FROM was WHERE s.feed = $1 AND s.version = $2 \
                      RETURNING (was.fingerprint IS DISTINCT FROM $4 OR was.error IS NOT NULL) AS changed",
                     &[
@@ -493,16 +495,18 @@ impl LibraryStore for PostgresLibrary {
                 )
                 .await?
             }
-            Settled::Failed { error, next_at } | Settled::Waiting { error, next_at } => {
+            Settled::Failed { error, next_at, .. } | Settled::Waiting { error, next_at } => {
                 let failed = i32::from(matches!(settled, Settled::Failed { .. }));
+                let needs_grant = settled.needs_grant();
                 conn.query_opt(
-                    "WITH was AS (SELECT error FROM feed_snapshots \
+                    "WITH was AS (SELECT error, needs_grant FROM feed_snapshots \
                                   WHERE feed = $1 AND version = $2 FOR UPDATE) \
-                     UPDATE feed_snapshots s SET error = $3, failures = s.failures + $5, \
-                       next_at = $4, lease_until = NULL \
+                     UPDATE feed_snapshots s SET error = $3, needs_grant = $6, \
+                       failures = s.failures + $5, next_at = $4, lease_until = NULL \
                      FROM was WHERE s.feed = $1 AND s.version = $2 \
-                     RETURNING (was.error IS DISTINCT FROM $3) AS changed",
-                    &[&feed, &version, error, next_at, &failed],
+                     RETURNING (was.error IS DISTINCT FROM $3 \
+                                OR was.needs_grant IS DISTINCT FROM $6) AS changed",
+                    &[&feed, &version, error, next_at, &failed, &needs_grant],
                 )
                 .await?
             }
@@ -516,6 +520,19 @@ impl LibraryStore for PostgresLibrary {
             .get()
             .await?
             .execute("DELETE FROM feed_watches WHERE until < $1", &[&before])
+            .await?)
+    }
+
+    async fn granted(&self, skill: &str, owner: Option<&str>, at: DateTime<Utc>) -> Result<u64> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE feed_snapshots s SET next_at = $3, failures = 0 FROM entries e \
+                 WHERE e.id = s.feed AND s.needs_grant = $1 AND ($2::text IS NULL OR e.owner = $2)",
+                &[&skill, &owner, &at],
+            )
             .await?)
     }
 }

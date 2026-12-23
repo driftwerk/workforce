@@ -476,26 +476,12 @@ fn set_visibility(
     })
 }
 
-/// Who a skill belongs to and who can reach it, from the reader's point of view
-/// — the header each skill's grant lines hang under.
+/// The header each skill's grant lines hang under.
 fn ownership_line(skill: &InstalledWasmSkill, uid: &str) -> String {
-    let mine = skill.owner.as_deref() == Some(uid);
-    let belongs = match (&skill.owner, mine) {
-        (None, _) => "installed for the org",
-        (Some(_), true) => "yours",
-        (Some(_), false) => "another user's",
-    };
-    let shared = match skill.shares.len() {
-        0 => String::new(),
-        n => format!(", shared with {n} user(s)"),
-    };
-    let reach = match skill.owner.is_none() {
-        true => "everyone",
-        false => skill.visibility.word(),
-    };
     format!(
-        "**`{}`** — {belongs}, visible to {reach}{shared}",
-        skill.manifest.name
+        "**`{}`** — {}",
+        skill.manifest.name,
+        crate::skill_consent::reach_words(skill, uid)
     )
 }
 

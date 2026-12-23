@@ -47,7 +47,7 @@ pub(crate) fn offered(
     person: &str,
     rows: &[PendingApproval],
 ) -> Option<Trust> {
-    let first = rows.first()?;
+    let first = rows.first().filter(|_| rows.iter().all(super::resumes))?;
     let service = registry.get(&first.agent_id)?;
     let theirs_alone = |row: &PendingApproval| {
         store.targets(&row.request_id).is_ok_and(|targets| {

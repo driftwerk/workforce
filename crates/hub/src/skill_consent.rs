@@ -51,6 +51,9 @@ pub enum Surface {
     Chat,
     RemoteMcp,
     Web,
+    /// An Allow on the person's own routed approval
+    /// ([`crate::approvals::grant`]).
+    Approval,
 }
 
 impl Surface {
@@ -59,6 +62,7 @@ impl Surface {
             Surface::Chat => "chat",
             Surface::RemoteMcp => "remote_mcp",
             Surface::Web => "web",
+            Surface::Approval => "approval",
         }
     }
 }
@@ -82,6 +86,9 @@ pub enum Refusal {
     /// [`Refusal::Denied`] because it is the request that is wrong, not the
     /// requester's standing.
     NoSuchTarget(String),
+    /// The skill's consent contract is no longer the one the person was
+    /// shown, so their approval of it grants nothing.
+    Changed(String),
     Denied(String),
 }
 
@@ -98,6 +105,11 @@ impl fmt::Display for Refusal {
                     "No value to grant for `{credential}` of skill `{skill}`."
                 )
             }
+            Refusal::Changed(skill) => write!(
+                f,
+                "Skill `{skill}` changed what it may do since it was asked about, so it has to \
+                 be asked again."
+            ),
             Refusal::AdminOnly(why) | Refusal::NoSuchTarget(why) | Refusal::Denied(why) => {
                 f.write_str(why)
             }
@@ -162,6 +174,30 @@ pub struct ToolsStatus {
     pub declared: usize,
     pub own: GrantStatus,
     pub shared: GrantStatus,
+}
+
+impl ToolsStatus {
+    /// Whether the skill may call its declared tools for this person now:
+    /// their own grant or the org-wide one covers its contract.
+    pub fn held(&self) -> bool {
+        self.own == GrantStatus::Valid || self.shared == GrantStatus::Valid
+    }
+}
+
+/// What a person is shown when asked to let a skill call the tools it
+/// declares: the skill, the contract their approval pins, the tools, how it
+/// stands for them now, who can use it, and whether they may allow it for
+/// everyone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolsAsk {
+    pub skill: String,
+    pub description: String,
+    pub contract: String,
+    pub permissions: Vec<GrantedPermission>,
+    pub hosts: Vec<String>,
+    pub standing: ToolsStatus,
+    pub reach: String,
+    pub everyone: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -495,14 +531,58 @@ impl Consent {
     /// Approve the skill's declared `[[permissions]]` for the caller alone,
     /// or (admin only) for every user at once.
     pub fn grant_tools(&self, skill_name: &str, shared: bool) -> Result<ToolsGrant, Refusal> {
+        self.grant_tools_as(skill_name, shared, None)
+    }
+
+    /// [`Self::grant_tools`], only while the skill's consent contract is
+    /// still `contract`, the one the person was shown when asked.
+    pub fn grant_tools_pinned(
+        &self,
+        skill_name: &str,
+        shared: bool,
+        contract: &str,
+    ) -> Result<ToolsGrant, Refusal> {
+        self.grant_tools_as(skill_name, shared, Some(contract))
+    }
+
+    /// What the caller is shown when asked to let `skill_name` call the
+    /// tools it declares.
+    pub fn tools_ask(&self, skill_name: &str) -> Result<ToolsAsk, Refusal> {
+        let installed = self.declares_tools(skill_name)?;
+        let SkillGrants { skill, tools, .. } = self.skill_grants(self.vault()?, installed);
+        let standing = tools.ok_or_else(|| no_permissions(skill_name))?;
+        Ok(ToolsAsk {
+            skill: skill.manifest.name.clone(),
+            description: skill.manifest.description.clone(),
+            contract: skill.contract_fingerprint(),
+            permissions: permissions_of(&skill),
+            hosts: skill.manifest.allowed_hosts.clone(),
+            standing,
+            reach: reach_words(&skill, &self.uid),
+            everyone: self.caller.is_admin,
+        })
+    }
+
+    /// A skill the caller may run that declares `[[permissions]]`.
+    fn declares_tools(&self, skill_name: &str) -> Result<InstalledWasmSkill, Refusal> {
         let installed = self
             .caller
             .require(self.wasm()?, skill_name, AccessLevel::Run)?;
-        if installed.manifest.permissions.is_empty() {
-            return Err(Refusal::Denied(format!(
-                "Skill `{skill_name}` declares no [[permissions]] — there is no tool access \
-                 to grant."
-            )));
+        match installed.manifest.permissions.is_empty() {
+            true => Err(no_permissions(skill_name)),
+            false => Ok(installed),
+        }
+    }
+
+    fn grant_tools_as(
+        &self,
+        skill_name: &str,
+        shared: bool,
+        contract: Option<&str>,
+    ) -> Result<ToolsGrant, Refusal> {
+        let installed = self.declares_tools(skill_name)?;
+        if contract.is_some_and(|shown| shown != installed.contract_fingerprint()) {
+            return Err(Refusal::Changed(skill_name.to_string()));
         }
         if shared {
             self.require_admin(
@@ -528,6 +608,12 @@ impl Consent {
             surface = %self.surface.as_str(),
             "wasm skill tools grant recorded"
         );
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (skill, owner) = (skill_name.to_string(), self.uid.clone());
+            runtime.spawn(async move {
+                crate::library::granted(&skill, (!shared).then_some(owner.as_str())).await;
+            });
+        }
         let shared_stale = !shared
             && grant_status(
                 vault,
@@ -538,16 +624,7 @@ impl Consent {
         Ok(ToolsGrant {
             skill: skill_name.to_string(),
             shared,
-            permissions: installed
-                .manifest
-                .permissions
-                .iter()
-                .map(|p| GrantedPermission {
-                    tool: p.tool.clone(),
-                    description: p.description.clone(),
-                    allowed_hosts: p.allowed_hosts.clone(),
-                })
-                .collect(),
+            permissions: permissions_of(&installed),
             shared_stale,
         })
     }
@@ -1072,6 +1149,44 @@ pub(crate) fn shared_credentials(store: &WasmSkillStore, skill_name: &str) -> Ve
         .filter(|cred| cred.scope == CredentialScope::Shared)
         .map(|cred| cred.name)
         .collect()
+}
+
+fn no_permissions(skill_name: &str) -> Refusal {
+    Refusal::Denied(format!(
+        "Skill `{skill_name}` declares no [[permissions]] — there is no tool access to grant."
+    ))
+}
+
+fn permissions_of(skill: &InstalledWasmSkill) -> Vec<GrantedPermission> {
+    skill
+        .manifest
+        .permissions
+        .iter()
+        .map(|p| GrantedPermission {
+            tool: p.tool.clone(),
+            description: p.description.clone(),
+            allowed_hosts: p.allowed_hosts.clone(),
+        })
+        .collect()
+}
+
+/// Who a skill belongs to and who can reach it, from `uid`'s point of view:
+/// "yours, visible to everyone, shared with 2 user(s)".
+pub fn reach_words(skill: &InstalledWasmSkill, uid: &str) -> String {
+    let belongs = match (&skill.owner, skill.owner.as_deref() == Some(uid)) {
+        (None, _) => "installed for the org",
+        (Some(_), true) => "yours",
+        (Some(_), false) => "another user's",
+    };
+    let reach = match skill.owner.is_none() {
+        true => "everyone",
+        false => skill.visibility.word(),
+    };
+    let shared = match skill.shares.len() {
+        0 => String::new(),
+        n => format!(", shared with {n} user(s)"),
+    };
+    format!("{belongs}, visible to {reach}{shared}")
 }
 
 fn user_path(uid: &str, path: &str) -> String {
