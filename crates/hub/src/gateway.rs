@@ -1882,7 +1882,15 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         .chain((deliveries && crate::sealed::installed().is_some()).then_some(crate::sealed::FEATURE))
         .chain(
             (deliveries && crate::library::installed().is_some())
-                .then(|| workforce_common::channels::desk::DeskSignal::Library.feature()),
+                .then_some(
+                    [
+                        workforce_common::channels::desk::DeskSignal::Library,
+                        workforce_common::channels::desk::DeskSignal::Pipelines,
+                    ]
+                    .map(workforce_common::channels::desk::DeskSignal::feature),
+                )
+                .into_iter()
+                .flatten(),
         )
         .chain(
             (deliveries && crate::calendars::installed().is_some())
@@ -9125,13 +9133,24 @@ pub(crate) async fn require_capability_read(
     cap: crate::authz::Capability,
 ) -> Result<CallerContext, (StatusCode, Json<serde_json::Value>)> {
     let caller = resolve_caller_context(state, headers, query_token).await;
+    require_capability(state, &caller, cap)?;
+    Ok(caller)
+}
+
+/// Whether `caller` is signed in and may exercise `cap`, as
+/// [`require_capability_read`] checks it; a refusal is audited.
+pub(crate) fn require_capability(
+    state: &GatewayState,
+    caller: &CallerContext,
+    cap: crate::authz::Capability,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     if !caller.is_authenticated() {
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({"error": "unauthorized"})),
         ));
     }
-    if !caller_holds(state, &caller, cap) {
+    if !caller_holds(state, caller, cap) {
         crate::permissions_audit::emit_capability_deny(
             caller.identity_id.as_deref(),
             cap.key(),
@@ -9142,7 +9161,7 @@ pub(crate) async fn require_capability_read(
             Json(serde_json::json!({"error": "forbidden"})),
         ));
     }
-    Ok(caller)
+    Ok(())
 }
 
 /// Whether the capability engine lets `caller` exercise `cap`: anything but

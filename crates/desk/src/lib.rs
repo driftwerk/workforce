@@ -50,6 +50,7 @@ pub mod decision_store;
 pub mod deps;
 mod devin;
 mod devin_config;
+pub mod dialog;
 pub mod directive;
 pub mod directive_store;
 pub mod engine;

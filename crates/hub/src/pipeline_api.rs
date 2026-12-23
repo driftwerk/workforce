@@ -48,7 +48,9 @@ use serde_json::{json, Value};
 use workforce_common::telemetry::TelemetryStore;
 
 use crate::authz::{is_effective_admin, is_effective_manager, Capability, Principal};
-use crate::gateway::{require_capability_read, AgentViewer, GatewayState};
+use crate::gateway::{
+    require_capability, require_capability_read, AgentViewer, CallerContext, GatewayState,
+};
 use crate::hub_core::pipelines::{Access, Caller, Run, Scope, StoreError};
 use crate::pipeline::runs::{agent_of, runs_by_id, runs_named};
 use crate::pipeline::{self, board, costs, notices, timings, PipelineDefinition, Rule};
@@ -239,14 +241,22 @@ fn summary_of(
     })
 }
 
-/// Every pipeline in a scope the caller may read; the other scopes are left
+/// A pipeline someone may read, with where its items stand.
+pub(crate) struct Readable {
+    pub(crate) scope: Scope,
+    pub(crate) id: String,
+    pub(crate) def: PipelineDefinition,
+    pub(crate) version: i64,
+    pub(crate) counts: pipeline::Counts,
+}
+
+/// Every pipeline in a scope `reader` may read; the other scopes are left
 /// out, not refused.
-pub(crate) async fn catalogue(
-    Query(p): Query<Params>,
-    headers: axum::http::HeaderMap,
-    State(state): State<Arc<GatewayState>>,
-) -> ApiResult {
-    let (reader, store) = admit(&state, &headers, p.token.as_deref()).await?;
+async fn readable_pipelines(
+    state: &GatewayState,
+    reader: &Reader<'_>,
+    store: &dyn DocumentStore,
+) -> Result<Vec<Readable>, ApiError> {
     let scopes = catalogue_scopes(
         &reader.caller,
         state.registry.agent_ids().into_iter().map(|id| id.0),
@@ -254,7 +264,7 @@ pub(crate) async fn catalogue(
     );
     let mut out = Vec::new();
     for scope in scopes {
-        let defs = pipeline::list_definitions(store.as_ref(), &scope)
+        let defs = pipeline::list_definitions(store, &scope)
             .await
             .map_err(store_error)?;
         for (id, def, doc) in defs {
@@ -270,16 +280,60 @@ pub(crate) async fn catalogue(
                 .await
                 .map_err(backend)?
                 .documents;
-            out.push(summary_of(
-                &scope,
-                &id,
-                &def,
-                doc.version,
-                pipeline::count(&def, &items),
-            ));
+            let counts = pipeline::count(&def, &items);
+            out.push(Readable {
+                scope: scope.clone(),
+                id,
+                def,
+                version: doc.version,
+                counts,
+            });
         }
     }
+    Ok(out)
+}
+
+pub(crate) async fn catalogue(
+    Query(p): Query<Params>,
+    headers: axum::http::HeaderMap,
+    State(state): State<Arc<GatewayState>>,
+) -> ApiResult {
+    let (reader, store) = admit(&state, &headers, p.token.as_deref()).await?;
+    let out: Vec<Value> = readable_pipelines(&state, &reader, store.as_ref())
+        .await?
+        .into_iter()
+        .map(|found| {
+            summary_of(
+                &found.scope,
+                &found.id,
+                &found.def,
+                found.version,
+                found.counts,
+            )
+        })
+        .collect();
     Ok(Json(json!({ "count": out.len(), "pipelines": out })))
+}
+
+/// Every pipeline `caller` may read, as `GET /api/pipelines` lists them for
+/// them: what the Library's built-in pipelines feed shows.
+pub(crate) async fn readable_by(
+    state: &GatewayState,
+    caller: CallerContext,
+) -> Result<Vec<Readable>, String> {
+    require_capability(state, &caller, Capability::OwnDataRw)
+        .map_err(|_| "You can't read the pipelines on this hub.".to_string())?;
+    let store = store().map_err(|_| "This hub keeps no pipelines.".to_string())?;
+    let reader = Reader {
+        caller: caller_from_request(&caller),
+        viewer: AgentViewer::new(state, caller),
+    };
+    readable_pipelines(state, &reader, store.as_ref())
+        .await
+        .map_err(|(status, Json(body))| {
+            tracing::warn!(target: "library", %status, %body, "reading the pipelines for a built-in feed failed");
+            "The hub couldn't read its pipelines just now.".to_string()
+        })
 }
 
 pub(crate) async fn get_definition(

@@ -86,7 +86,8 @@ struct Core {
     /// ([`Pty::spawn_unseen`]), kept across a reset.
     unseen: bool,
     active: Option<u64>,
-    /// Attached viewers that may become active, oldest first, with the size each last asked for.
+    /// Attached viewers that may become active, oldest first, with the size
+    /// each last asked for.
     viewers: Vec<(u64, Option<(u16, u16)>)>,
     next_viewer: u64,
     exited: bool,
@@ -256,6 +257,10 @@ impl Screen {
 
     fn text(&self) -> String {
         self.core.lock().term.text()
+    }
+
+    fn visible(&self) -> String {
+        self.core.lock().term.visible()
     }
 
     fn primary_text(&self) -> Option<String> {
@@ -710,6 +715,11 @@ impl Pty {
     /// screen while a program has it.
     pub fn text(&self) -> String {
         self.screen.text()
+    }
+
+    /// The rows it shows now as plain text, without its history.
+    pub fn visible(&self) -> String {
+        self.screen.visible()
     }
 
     /// The same, only while no program has the alternate screen.

@@ -124,6 +124,9 @@ pub struct NeedsItem {
     /// The plan revision it is decided on, for a plan's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<approvals::PlanRef>,
+    /// The session it is about, when one waits on it: what its Open shows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<Uuid>,
 }
 
 impl NeedsKind {
@@ -329,6 +332,7 @@ pub fn needs_item(item: &OpenItem, full: bool, now: DateTime<Utc>) -> Option<Nee
         title,
         approval,
         plan,
+        session: item.session,
     })
 }
 

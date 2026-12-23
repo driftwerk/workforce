@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
@@ -1420,6 +1420,18 @@ impl IntoResponse for crate::folders::FolderError {
 
 /// The folders under the hub user's home or a live session's folder, for
 /// choosing where a session runs.
+/// A folder as New session reads it: its listing, and whether Claude Code
+/// trusts it yet.
+#[derive(Serialize)]
+struct Listed {
+    #[serde(flatten)]
+    listing: crate::folders::Listing,
+    /// A Claude Code session started there waits for the person to trust
+    /// it, in its terminal.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    untrusted: bool,
+}
+
 async fn folders(State(s): S, h: HeaderMap, Query(q): Query<FolderParams>) -> Response {
     guarded!(s, h, q_token(&q));
     let (home, live) = (s.desk.home_folder(), s.desk.live_folders());
@@ -1428,7 +1440,13 @@ async fn folders(State(s): S, h: HeaderMap, Query(q): Query<FolderParams>) -> Re
     })
     .await;
     match listing {
-        Ok(Ok(l)) => Json(l).into_response(),
+        Ok(Ok(listing)) => {
+            let untrusted = s
+                .desk
+                .claude_untrusted(std::path::Path::new(&listing.path))
+                .await;
+            Json(Listed { listing, untrusted }).into_response()
+        }
         Ok(Err(e)) => e.into_response(),
         Err(_) => crate::folders::FolderError::Unreadable.into_response(),
     }
@@ -3348,6 +3366,22 @@ mod tests {
             assert_eq!(status, 200, "{l}");
             assert_eq!(l["folders"].as_array().unwrap().len(), 1);
             assert_eq!(l["folders"][0]["git"], true);
+            assert_eq!(l.get("untrusted"), None, "no Claude Code config to read");
+            // Whether Claude Code trusts it yet, before a session starts there.
+            let trusted = home.join("app").canonicalize().unwrap();
+            let config = json!({ "projects": {
+                trusted.to_string_lossy(): { "hasTrustDialogAccepted": true }
+            }});
+            std::fs::write(home.join(".claude.json"), config.to_string()).unwrap();
+            let (_, l) = call(&app, "GET", "/api/desk/folders", None).await;
+            assert_eq!(l["untrusted"], true, "{l}");
+            let (_, l) = call(&app, "GET", "/api/desk/folders?path=~/app", None).await;
+            assert_eq!(l.get("untrusted"), None, "{l}");
+            assert_eq!(
+                std::fs::read_to_string(home.join(".claude.json")).unwrap(),
+                config.to_string(),
+                "only read"
+            );
             for path in ["..", "/etc"] {
                 let (status, _) =
                     call(&app, "GET", &format!("/api/desk/folders?path={path}"), None).await;

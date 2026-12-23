@@ -366,7 +366,10 @@ impl Desk {
             return Some("You're driving it.".into());
         }
         if !p.answerable {
-            return Some("Only its terminal can answer this.".into());
+            return Some(match (p.cli_dialog(), &p.why) {
+                (true, Some(why)) => why.clone(),
+                _ => "Only its terminal can answer this.".into(),
+            });
         }
         // Desk wasn't sent it whole, so its boss is never given it.
         if p.request.is_none() {

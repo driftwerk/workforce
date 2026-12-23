@@ -535,7 +535,7 @@ impl Desk {
 
     /// The boss that has `id` now: its charge's while one runs it, else
     /// its scope's.
-    fn boss_of_session(&self, id: Uuid) -> Option<String> {
+    pub(super) fn boss_of_session(&self, id: Uuid) -> Option<String> {
         if let Some(boss) = self.running_boss(id) {
             return Some(boss);
         }
@@ -3251,8 +3251,9 @@ impl Desk {
 
     /// The person's draft for `id`, put in its prompt without sending it:
     /// typed in as a paste, with no Enter, for them to add to and send
-    /// themselves. Refused while a dialog (a permission) has the terminal,
-    /// where it would answer the dialog instead.
+    /// themselves. Refused while a dialog (a permission, or its CLI's own
+    /// before it starts) has the terminal, where it would answer the dialog
+    /// instead.
     pub fn line_draft(&self, id: Uuid, text: &str) -> Result<SessionView, DeskError> {
         let text = line::typable(text);
         if text.trim().is_empty() {
@@ -3264,6 +3265,7 @@ impl Desk {
                 "It's showing a dialog in its terminal; answer that first.".into(),
             ));
         }
+        self.keys_reach(id)?;
         let pty = self.attach(id)?;
         pty.write(&draft_bytes(&text))?;
         // Theirs, waiting in the prompt: nothing is typed in over it.
