@@ -340,8 +340,21 @@ fn read<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
     })
 }
 
+/// The Mac's calendars as Desk.app lists them, what it said logged.
 async fn listed(link: &Link) -> Result<Listed, String> {
-    read(link.ask(Ask::Calendars, ASK_FOR).await?)
+    let listed = link
+        .ask(Ask::Calendars, ASK_FOR)
+        .await
+        .and_then(read::<Listed>);
+    match &listed {
+        Ok(l) => {
+            tracing::info!(target: "calendars", access = ?l.access, calendars = l.calendars.len(), "the Mac's calendars were listed");
+        }
+        Err(said) => {
+            tracing::warn!(target: "calendars", said, carried = link.carried(), "the Mac's calendars couldn't be listed");
+        }
+    }
+    listed
 }
 
 /// What the Mac offers the owner to add.
