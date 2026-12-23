@@ -754,7 +754,7 @@ impl PgTalks {
         let ended: Vec<Uuid> = tx
             .query(
                 "UPDATE talks SET state = CASE state WHEN 'open' THEN 'stopped' ELSE 'lapsed' END, \
-                     why = CASE state WHEN 'open' THEN $2 END, updated_at = $3 \
+                     why = CASE state WHEN 'open' THEN $2::text END, updated_at = $3 \
                  WHERE agent = $1 AND state IN ('open', 'asking') RETURNING id",
                 &[&agent, &Stop::Revoked.as_str(), &now],
             )

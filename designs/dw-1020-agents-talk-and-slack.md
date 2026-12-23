@@ -98,13 +98,7 @@ CREATE TABLE talks.talks (
                       'stopped', 'ended', 'failed')),
     why           TEXT,
     grant_id      UUID,
-    boss          UUID,
-    remote_session TEXT,
-    remote_turn   TEXT,
     ends_at       TIMESTAMPTZ,
-    next_at       TIMESTAMPTZ,
-    lease_until   TIMESTAMPTZ,
-    failures      INT NOT NULL DEFAULT 0,
     created_at    TIMESTAMPTZ NOT NULL,
     updated_at    TIMESTAMPTZ NOT NULL
 );
@@ -127,7 +121,18 @@ CREATE TABLE talks.settings (
 );
 ```
 
-Plus the indexes the queries need: talks by (person, state), talks due (`next_at` where state is `open`), messages by talk.
+The driver's columns come with it in `V002__driver.sql` (phase 1b), all additive:
+
+```sql
+ALTER TABLE talks.talks ADD COLUMN IF NOT EXISTS boss UUID;
+ALTER TABLE talks.talks ADD COLUMN IF NOT EXISTS remote_session TEXT;
+ALTER TABLE talks.talks ADD COLUMN IF NOT EXISTS remote_turn TEXT;
+ALTER TABLE talks.talks ADD COLUMN IF NOT EXISTS next_at TIMESTAMPTZ;
+ALTER TABLE talks.talks ADD COLUMN IF NOT EXISTS lease_until TIMESTAMPTZ;
+ALTER TABLE talks.talks ADD COLUMN IF NOT EXISTS failures INT NOT NULL DEFAULT 0;
+```
+
+Plus the indexes the queries need: talks by person, by pair and by grant (V001), and talks due (`next_at` where state is `open`, V002).
 
 - `boss` is the boss conversation the talk was asked from, when it was a conversing boss's turn (`boss::this_turns`). Replies wake it (§1.8).
 - `remote_session` is the remote `agent.chat` session the talk continues; `remote_turn` the remote turn still running, if any.
