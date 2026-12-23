@@ -12478,6 +12478,7 @@ dependencies = [
  "workforce-knowledge-service",
  "workforce-mcp-client",
  "workforce-memory",
+ "workforce-policy",
  "workforce-skills",
 ]
 

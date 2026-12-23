@@ -10,7 +10,7 @@
 
 ## History
 
-#747 made every hub without `[desk]` ask before every connector write, by default. That was too strict for users, and #759 reverts it. This design keeps #747's machinery but **turns it off by default**: nothing changes for any hub or agent until an admin turns it on. The pieces of #747 that fix real problems whatever the default (unattended asks, WASM skill asks, local-mcp asks) stay on.
+#747 made every hub without `[desk]` ask before every connector write, by default. That was too strict for users, and #759 reverts it. This design keeps #747's machinery but **turns it off by default**: nothing changes for any hub or agent until an admin turns it on. The pieces of #747 that fix real problems whatever the default (unattended asks, WASM skill asks) stay on. local-mcp's asks, which would refuse calls from clients that can't ask, are opt-in too (§6).
 
 ## The decision
 
@@ -78,7 +78,6 @@
   - Not silent: where the hub runs Desk, the person also gets a Needs you item (`desk_crew::skill_call_refused`, deduped per agent, skill and tool) saying what didn't run and how to let it.
   - A server hub has no Needs you, so the failure card and audit line are the signal there, as for `data_volume`.
 - **Board sync.** Desk's board sync lifts only the defaults, and only for its board's own tools under a paired device's token (`ToolGates.board_sync` → `DefaultsLifted::BoardSync`). The query mark lifts nothing. It only matters when the setting is on.
-- **local-mcp** honours a tool's `approval_requirement` through MCP elicitation, with a ten-minute give-up and a plain refusal for clients that can't ask.
 - **One `PolicyRequest` builder** (`dispatch::policy_request`) carries the call's own `writes` hint for every runtime path.
 
 ### 5. Dropped from #747
@@ -86,6 +85,13 @@
 - **`approved_writes` and its machinery are gone:** the scheduler field, `RunSource.writes_approved_by` and `DefaultsLifted::ApprovedBy`.
   - Turning the setting on doesn't need them to be safe. An existing job that then writes parks a durable, reminded request to its person or owner, so nothing fails unseen.
   - This also removes the rolling-deploy hole, where a missing field read as approved.
+
+### 6. local-mcp, off unless its person turns it on
+
+- **Off by default.** local-mcp runs every call as before #747: nothing is asked and nothing is refused.
+- **Turned on with `workforce-local-mcp config asks`,** for every connector, or `--connector <name>` (repeatable) for some; `--off` turns it off. The setting is stored with local-mcp's credentials as the hub's own patterns (`@connector_write`, `@connector_write:<name>`) and read through `connector_writes`, so there is one grammar and one parser. local-mcp has no agents, so the scope axis doesn't carry over. A name local-mcp has no adapter for is refused with the names it knows. `config show` says the setting; the server reads it at start.
+- **Once on,** a call the tool holds for a person (its `approval_requirement`), on a covered connector, is asked through MCP elicitation, with a ten-minute give-up. A client that can't ask gets a plain refusal that names `config asks --off`. Only held calls are asked about, not every write.
+- `config clear` removes credentials only, so it leaves the setting alone.
 
 ## Edge cases
 
@@ -128,4 +134,9 @@
   - no turn: refused, with no row.
 - **router:** unattended asks reach the person, owner or admins (from #747, unchanged).
 - **remote MCP:** with the ask on, a paired device's token lifts the defaults for a board's write, and a marked plain token is asked.
-- **local-mcp:** `held` and the elicitation answer table (from #747).
+- **local-mcp:**
+  - by default, and where asks cover another connector, a held call runs without asking;
+  - on, a held call is asked and runs only on a yes;
+  - on, a client that can't ask is refused with the off command, and the call doesn't run;
+  - the setting reads `@connector_write` as every connector and narrowed patterns as theirs; an unreadable one asks about every connector; the CLI refuses an unknown connector and `--off` with `--connector`;
+  - `held` and the elicitation answer table (from #747).

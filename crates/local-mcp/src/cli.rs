@@ -35,6 +35,7 @@ use eyre::{Result, WrapErr};
 use workforce_common::settings::SecretStore;
 use workforce_skills::adapters::grafana::client::site_address;
 
+use crate::asks::Asks;
 use crate::hubs::{self, HubEntry};
 use crate::paths;
 use crate::secret_store::{EntryStatus, LocalSecretStore};
@@ -296,6 +297,19 @@ pub enum ConfigCommand {
     #[command(subcommand)]
     Workforce(WorkforceCommand),
 
+    /// Ask through the client before a call a connector's tool holds for a
+    /// person, such as a Linear delete. Off unless turned on here; a running
+    /// server picks the change up when it restarts.
+    Asks {
+        /// Ask only about this connector's held calls; repeat for more.
+        /// Every connector when omitted.
+        #[arg(long, value_name = "NAME", conflicts_with = "off")]
+        connector: Vec<String>,
+        /// Stop asking.
+        #[arg(long)]
+        off: bool,
+    },
+
     /// Show which credentials are configured, grouped by adapter and
     /// workspace, plus the registered workforce hubs. Secrets are
     /// redacted as `****`.
@@ -449,9 +463,40 @@ fn run_config(store: &LocalSecretStore, command: ConfigCommand) -> Result<()> {
             set_default,
         } => configure_xero(store, workspace, set_default, tenant_id),
         ConfigCommand::Workforce(cmd) => configure_workforce(store, cmd),
+        ConfigCommand::Asks { connector, off } => configure_asks(store, &connector, off),
         ConfigCommand::Show => show_config(store),
         ConfigCommand::Clear { target, workspace } => clear_config(store, target, workspace),
     }
+}
+
+// ── Asks ────────────────────────────────────────────────────────────────────
+
+fn configure_asks(store: &LocalSecretStore, connectors: &[String], off: bool) -> Result<()> {
+    let asks = asks_for(connectors, off)?;
+    asks.save(store)?;
+    println!("Asks before held calls are {asks}. Restart the MCP server to apply it.");
+    Ok(())
+}
+
+fn asks_for(connectors: &[String], off: bool) -> Result<Asks> {
+    if let Some(unknown) = connectors
+        .iter()
+        .find(|name| !ADAPTERS.iter().any(|spec| spec.name == name.as_str()))
+    {
+        eyre::bail!(
+            "“{unknown}” isn't a connector local-mcp knows. The connectors are: {}.",
+            ADAPTERS
+                .iter()
+                .map(|spec| spec.name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(match (off, connectors.is_empty()) {
+        (true, _) => Asks::default(),
+        (false, true) => Asks::every(),
+        (false, false) => Asks::only(connectors.iter().map(String::as_str)),
+    })
 }
 
 // ── Workforce hubs ──────────────────────────────────────────────────────────
@@ -1003,6 +1048,9 @@ fn show_config(store: &LocalSecretStore) -> Result<()> {
         println!();
     }
 
+    println!("Asks before held calls: {}", Asks::load(store));
+    println!();
+
     print_hubs(store)
 }
 
@@ -1345,6 +1393,43 @@ mod tests {
             .collect();
         let adapters: Vec<&str> = ADAPTERS.iter().map(|spec| spec.name).collect();
         assert_eq!(targets, adapters);
+    }
+
+    #[test]
+    fn asks_are_turned_on_for_every_connector_or_the_named_ones_and_off_again() {
+        assert_eq!(asks_for(&[], false).unwrap(), Asks::every());
+        assert_eq!(
+            asks_for(&["linear".to_string(), "xero".to_string()], false).unwrap(),
+            Asks::only(["linear", "xero"])
+        );
+        assert_eq!(asks_for(&[], true).unwrap(), Asks::default());
+        let refused = asks_for(&["freeagent".to_string()], false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("“freeagent” isn't a connector"),
+            "{refused}"
+        );
+        assert!(refused.contains("jira, linear"), "{refused}");
+    }
+
+    #[test]
+    fn asks_cant_be_turned_off_and_narrowed_at_once() {
+        assert!(Cli::try_parse_from([
+            "workforce-local-mcp",
+            "config",
+            "asks",
+            "--off",
+            "--connector",
+            "linear"
+        ])
+        .is_err());
+        assert!(matches!(
+            Cli::try_parse_from(["workforce-local-mcp", "config", "asks"])
+                .unwrap()
+                .command,
+            Some(Command::Config(ConfigCommand::Asks { ref connector, off: false })) if connector.is_empty()
+        ));
     }
 
     #[test]
