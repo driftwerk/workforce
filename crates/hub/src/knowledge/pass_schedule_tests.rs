@@ -355,10 +355,19 @@ async fn a_draining_hub_frees_the_slot_for_the_next_leader() {
         let runs = AtomicUsize::new(0);
         let a = replica(slot_a, &clock);
         let b = replica(slot_b, &clock);
+        // The drain begins once the pass is running.
+        let (drain, drained) = tokio::sync::oneshot::channel::<()>();
         let tick = a
-            .tick_until(true, std::future::ready(()), || {
-                std::future::pending::<Result<PassRunOutcome>>()
-            })
+            .tick_until(
+                true,
+                async move {
+                    let _ = drained.await;
+                },
+                move || async move {
+                    let _ = drain.send(());
+                    std::future::pending::<Result<PassRunOutcome>>().await
+                },
+            )
             .await;
         assert!(matches!(tick, Tick::Stopped));
         assert_eq!(a.slot.state().await.unwrap().last_completed_at, None);
@@ -377,4 +386,22 @@ async fn a_draining_hub_frees_the_slot_for_the_next_leader() {
         assert_eq!(runs.load(Ordering::SeqCst), 1);
     })
     .await;
+}
+
+/// A hub already draining when its check comes claims nothing and starts
+/// no pass, so the next leader is not put off.
+#[tokio::test]
+async fn a_hub_already_draining_claims_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let slot: Arc<dyn PassSlot> =
+        Arc::new(LocalPassSlot::open(dir.path().join("pass_slot.json")).unwrap());
+    let clock = TestClock::at(t0());
+    let runs = AtomicUsize::new(0);
+    let hub = replica(Arc::clone(&slot), &clock);
+    let tick = hub
+        .tick_until(true, std::future::ready(()), || completes(&runs))
+        .await;
+    assert!(matches!(tick, Tick::Stopped));
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    assert_eq!(slot.state().await.unwrap(), SlotState::default());
 }

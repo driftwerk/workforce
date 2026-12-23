@@ -179,6 +179,11 @@ impl PassSchedule {
         if !is_leader {
             return Tick::NotLeader;
         }
+        tokio::pin!(stop);
+        // Already draining: claim nothing, start nothing.
+        if futures::FutureExt::now_or_never(&mut stop).is_some() {
+            return Tick::Stopped;
+        }
         let token = uuid::Uuid::new_v4().simple().to_string();
         let now = (self.clock)();
         match self
@@ -203,23 +208,15 @@ impl PassSchedule {
         let renew_every = LEASE / 5;
         let mut renew =
             tokio::time::interval_at(tokio::time::Instant::now() + renew_every, renew_every);
-        let pass = pass();
-        tokio::pin!(pass);
-        tokio::pin!(stop);
+        let mut pass = Box::pin(pass());
         // The renewal shares this task with the pass, so it relies on the
         // pass yielding at least once a lease; indexing awaits its I/O and
         // runs parsing on blocking threads, well inside that.
-        let outcome = loop {
+        let ended = loop {
             tokio::select! {
-                out = &mut pass => break out,
-                _ = &mut stop => {
-                    // Not at once: the repo this pass was indexing keeps its
-                    // lease fresh for STALE_THRESHOLD, and a pass reaching it
-                    // sooner would skip it and still count as completed.
-                    self.release(&token, (self.clock)() + chrono_dur(DRAIN_HANDOFF)).await;
-                    info!("knowledge maintenance pass stopped — hub draining; slot freed");
-                    return Tick::Stopped;
-                }
+                biased;
+                _ = &mut stop => break None,
+                out = &mut pass => break Some(out),
                 _ = renew.tick() => {
                     let until = (self.clock)() + chrono_dur(LEASE);
                     match self.slot.renew(&token, until).await {
@@ -231,6 +228,17 @@ impl PassSchedule {
                     }
                 }
             }
+        };
+        let Some(outcome) = ended else {
+            // Dropped first, so the repo lease's heartbeat stops before the
+            // hand-off is counted from now. Not at once: that repo's lease
+            // stays fresh for STALE_THRESHOLD, and a pass reaching it sooner
+            // would skip it and still count as completed.
+            drop(pass);
+            self.release(&token, (self.clock)() + chrono_dur(DRAIN_HANDOFF))
+                .await;
+            info!("knowledge maintenance pass stopped — hub draining; slot freed");
+            return Tick::Stopped;
         };
 
         let at = (self.clock)();
