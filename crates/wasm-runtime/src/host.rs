@@ -280,34 +280,32 @@ impl HostState {
             return None;
         }
         let skill = &self.skill_name;
+        let ask = format!("call `{ASK_GRANT_TOOL}` with {{\"skill\": \"{skill}\"}}");
+        let changed = "the skill's consent contract (capabilities, network hosts, credentials, \
+                       or permissions) changed after";
         Some(match (user.is_some(), shared.is_some()) {
             (true, true) => format!(
                 "Both this user's tools grant and the org-wide shared grant for skill \
-                 '{skill}' are stale: the skill's consent contract (capabilities, network \
-                 hosts, credentials, or permissions) changed after they were approved. \
-                 The user re-approves themselves with `cmd: skill grant {skill} tools`; \
-                 an admin re-approves every user at once with `cmd: skill grant {skill} \
-                 tools shared`."
+                 '{skill}' are stale: {changed} they were approved. To ask again, {ask}: \
+                 its Allow card lets the person re-approve themselves, or an admin every \
+                 user at once. Never ask them to type a command."
             ),
             (true, false) => format!(
-                "This user's tools grant for skill '{skill}' is stale: the skill's \
-                 consent contract (capabilities, network hosts, credentials, or \
-                 permissions) changed after it was approved. Ask the user to re-approve \
-                 with `cmd: skill grant {skill} tools`."
+                "This user's tools grant for skill '{skill}' is stale: {changed} it was \
+                 approved. To ask them again, {ask}: they re-approve with one click on its \
+                 Allow card. Never ask them to type a command."
             ),
             (false, true) => format!(
-                "The org-wide shared tools grant for skill '{skill}' is stale: the \
-                 skill's consent contract (capabilities, network hosts, credentials, or \
-                 permissions) changed after it was approved. An admin re-approves every \
-                 user at once with `cmd: skill grant {skill} tools shared`, or this user \
-                 can approve just themselves with `cmd: skill grant {skill} tools`."
+                "The org-wide shared tools grant for skill '{skill}' is stale: {changed} it \
+                 was approved. To ask again, {ask}: its Allow card lets this user approve \
+                 themselves, or an admin every user at once. Never ask them to type a command."
             ),
             (false, false) => format!(
-                "Skill '{skill}' has not been granted tool access. The user approves it by \
-                 typing `cmd: skill grant {skill} tools` in chat, or an admin approves it \
-                 for every user with `cmd: skill grant {skill} tools shared` — either shows \
-                 every declared tool and stays valid until the skill's consent contract \
-                 changes (pure code rebuilds keep it)."
+                "Skill '{skill}' has not been granted tool access. To ask the person, {ask}: \
+                 its Allow card shows every declared tool, and the approval stays valid until \
+                 the skill's consent contract changes (pure code rebuilds keep it); an admin \
+                 can allow it for every user from the same card. Never ask them to type a \
+                 command."
             ),
         })
     }
@@ -382,6 +380,10 @@ pub const MAX_HTTP_FETCHES: u32 = 64;
 /// credential literally named `tools` so `cmd: skill grant <skill> tools`
 /// stays unambiguous.
 pub const TOOLS_GRANT_KEY: &str = "_tools";
+
+/// The agent tool that asks the person, on an Allow card, to approve a
+/// skill's declared `[[permissions]]`: what every tools-grant remedy names.
+pub const ASK_GRANT_TOOL: &str = "wasm_skill.ask_grant";
 
 /// Validate a length parameter from the WASM guest. Returns false if the
 /// length is negative or exceeds the safety bound.
@@ -1183,7 +1185,7 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
                     caller.data_mut().policy_notice = Some(format!(
                         "Tool '{name}' is not declared in this skill's [[permissions]]. \
                          Declared: [{}]. Add a [[permissions]] entry to Skill.toml, \
-                         rebuild, and have the user re-run `cmd: skill grant`.",
+                         rebuild, and ask the person again with `{ASK_GRANT_TOOL}`.",
                         declared.join(", ")
                     ));
                     return -4;
@@ -1978,17 +1980,17 @@ mod tests {
         let user_only = MapStore::with(&[(user_path, &stale)]);
         let msg = state.tool_grant_error(&user_only).unwrap();
         assert!(msg.starts_with("This user's tools grant"), "{msg}");
-        assert!(!msg.contains("tools shared"), "{msg}");
+        assert!(!msg.contains("every user"), "{msg}");
 
         let shared_only = MapStore::with(&[(shared_path, &stale)]);
         let msg = state.tool_grant_error(&shared_only).unwrap();
         assert!(msg.starts_with("The org-wide shared tools grant"), "{msg}");
-        assert!(msg.contains("tools shared"), "{msg}");
+        assert!(msg.contains("every user"), "{msg}");
 
         let both = MapStore::with(&[(user_path, &stale), (shared_path, &stale)]);
         let msg = state.tool_grant_error(&both).unwrap();
         assert!(msg.starts_with("Both this user's tools grant"), "{msg}");
-        assert!(msg.contains("tools shared"), "{msg}");
+        assert!(msg.contains("every user"), "{msg}");
     }
 
     #[test]
@@ -2062,7 +2064,11 @@ mod tests {
         let state = host_state(Some("alice"), &[]);
         let store = MapStore::with(&[]);
         let msg = state.tool_grant_error(&store).unwrap();
-        assert!(msg.contains("cmd: skill grant skill tools"));
+        assert!(
+            msg.contains(r#"call `wasm_skill.ask_grant` with {"skill": "skill"}"#),
+            "{msg}"
+        );
+        assert!(!msg.contains("cmd:"), "{msg}");
 
         store
             .set(
@@ -2117,7 +2123,7 @@ mod tests {
         )]);
         let msg = state.tool_grant_error(&store).unwrap();
         assert!(msg.contains("stale"));
-        assert!(msg.contains("tools shared"));
+        assert!(msg.contains("every user"));
     }
 
     #[test]
