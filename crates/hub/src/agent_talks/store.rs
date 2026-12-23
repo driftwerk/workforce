@@ -2,9 +2,10 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
+use deadpool_postgres::{GenericClient, Transaction};
 use eyre::Context;
 use tokio_postgres::types::Json;
-use tokio_postgres::{GenericClient, Row, Transaction};
+use tokio_postgres::Row;
 use tracing::warn;
 use uuid::Uuid;
 use workforce_common::settings::WorkforceConfig;
@@ -158,7 +159,7 @@ async fn lock(tx: &Transaction<'_>, person: &str) -> Result<()> {
     Ok(())
 }
 
-async fn settings_in(client: &(impl GenericClient + Sync), person: &str) -> Result<Settings> {
+async fn settings_in(client: &impl GenericClient, person: &str) -> Result<Settings> {
     client
         .query_opt("SELECT * FROM settings WHERE person = $1", &[&person])
         .await?
@@ -166,7 +167,7 @@ async fn settings_in(client: &(impl GenericClient + Sync), person: &str) -> Resu
         .map_or(Ok(Settings::default()), settings_of)
 }
 
-async fn talk_in(client: &(impl GenericClient + Sync), person: &str, id: Uuid) -> Result<Talk> {
+async fn talk_in(client: &impl GenericClient, person: &str, id: Uuid) -> Result<Talk> {
     client
         .query_opt(
             &format!("{TALK} WHERE t.id = $1 AND t.person = $2"),
@@ -189,11 +190,7 @@ async fn held(tx: &Transaction<'_>, person: &str, id: Uuid) -> Result<Talk> {
 }
 
 /// Lapses `person`'s requests unanswered for [`ASKING_LASTS`] by `now`.
-async fn lapse(
-    client: &(impl GenericClient + Sync),
-    person: &str,
-    now: DateTime<Utc>,
-) -> Result<()> {
+async fn lapse(client: &impl GenericClient, person: &str, now: DateTime<Utc>) -> Result<()> {
     let lapsed: Vec<Uuid> = client
         .query(
             "UPDATE talks SET state = 'lapsed', updated_at = $2 \
@@ -207,7 +204,7 @@ async fn lapse(
     drop_queued(client, &lapsed).await
 }
 
-async fn drop_queued(client: &(impl GenericClient + Sync), talks: &[Uuid]) -> Result<()> {
+async fn drop_queued(client: &impl GenericClient, talks: &[Uuid]) -> Result<()> {
     if !talks.is_empty() {
         client
             .execute(
@@ -645,7 +642,7 @@ impl PgTalks {
         now: DateTime<Utc>,
     ) -> Result<Vec<TalkView>> {
         let client = self.pool.get().await?;
-        lapse(&**client, person, now).await?;
+        lapse(&*client, person, now).await?;
         client
             .query(
                 &format!(
@@ -669,8 +666,8 @@ impl PgTalks {
         now: DateTime<Utc>,
     ) -> Result<(Talk, Vec<Message>)> {
         let client = self.pool.get().await?;
-        lapse(&**client, person, now).await?;
-        let talk = talk_in(&**client, person, id).await?;
+        lapse(&*client, person, now).await?;
+        let talk = talk_in(&*client, person, id).await?;
         let messages = client
             .query(
                 "SELECT * FROM messages WHERE talk = $1 AND seq > $2 ORDER BY seq",
@@ -768,7 +765,7 @@ impl PgTalks {
     }
 
     pub async fn settings(&self, person: &str) -> Result<Settings> {
-        settings_in(&**self.pool.get().await?, person).await
+        settings_in(&*self.pool.get().await?, person).await
     }
 
     /// Keeps `settings` as `person`'s, checked.
