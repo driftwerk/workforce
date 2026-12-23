@@ -317,7 +317,7 @@ impl Desk {
         }
         self.grants_loaded().await?;
         let not_held = |why: Option<String>| {
-            let held = "This machine doesn't hold its plan's grant for that boss yet";
+            let held = grant::NOT_HELD_YET;
             DeskError::NotHeld(match why {
                 Some(why) => format!("{held}: {why}"),
                 None => format!("{held}."),
