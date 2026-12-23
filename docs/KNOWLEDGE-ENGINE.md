@@ -573,6 +573,8 @@ each one logs a warning naming that key.
 Pushes are coalesced across the hub's replicas. Whichever replica receives one
 counts it in the pass's shared slot, and the leader, which checks every minute,
 runs one pass for every push counted so far. A push that arrives while a pass
-runs gets one more pass. A requested pass starts at least five minutes after
+runs gets one more pass, as does one whose pass skipped a repo another run was
+indexing or failed to pull or index a repo; a repo that fails twice in a row for
+the same pushes waits for the scheduled pass. A requested pass starts at least five minutes after
 the last one completed, and after a failed pass it waits out the same 30-minute
 backoff.

@@ -18,7 +18,7 @@
 //! ([`PassSchedule::request`], DW-774): the leader's next check finds it due,
 //! at most once every [`REQUEST_SPACING`], and one pass serves every push
 //! made before it was claimed, unless it left a repo unindexed
-//! ([`PassSchedule::serves_requests`]).
+//! ([`PassSchedule::served`]).
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -128,8 +128,9 @@ pub struct PassSchedule {
     slot: Arc<dyn PassSlot>,
     interval: Duration,
     clock: Clock,
-    /// The repos that failed in this hub's last completed pass.
-    failed: parking_lot::Mutex<BTreeSet<String>>,
+    /// The requests this hub's last completed pass had seen, and the repos
+    /// that failed in it.
+    last_failed: parking_lot::Mutex<(i64, BTreeSet<String>)>,
 }
 
 impl PassSchedule {
@@ -142,7 +143,7 @@ impl PassSchedule {
             slot,
             interval,
             clock,
-            failed: parking_lot::Mutex::default(),
+            last_failed: parking_lot::Mutex::default(),
         }
     }
 
@@ -192,25 +193,32 @@ impl PassSchedule {
         Ok(self.slot.state().await?.requested)
     }
 
-    /// Whether a completed pass serves the requests made before it. Not when
-    /// it skipped a repo another run was indexing, or a repo failed that
-    /// hadn't in the pass before: the next pass tries those again. A repo
-    /// that keeps failing is left to the scheduled passes.
-    fn serves_requests(&self, report: &PassReport) -> bool {
+    /// How many of the `requests` made before a completed pass it serves: all
+    /// of them, or none when it skipped a repo another run was indexing, or a
+    /// repo failed that hadn't in the last pass for the same requests. The
+    /// next pass tries those again; a repo that fails twice for them is left
+    /// to the scheduled passes.
+    fn served(&self, report: &PassReport, requests: i64) -> i64 {
         let failed = report
             .targets
             .iter()
             .filter(|t| t.outcome.is_failure())
             .map(|t| t.id.clone())
             .collect();
-        let before = std::mem::replace(&mut *self.failed.lock(), failed);
-        report.targets.iter().all(|t| match t.outcome {
+        let (last_requests, last_failed) =
+            std::mem::replace(&mut *self.last_failed.lock(), (requests, failed));
+        let serves = report.targets.iter().all(|t| match t.outcome {
             TargetOutcome::Indexed { .. } => true,
             TargetOutcome::AlreadyIndexing => false,
             TargetOutcome::PullFailed { .. } | TargetOutcome::IndexFailed { .. } => {
-                before.contains(&t.id)
+                last_requests == requests && last_failed.contains(&t.id)
             }
-        })
+        });
+        if serves {
+            requests
+        } else {
+            0
+        }
     }
 
     /// One check: when leader and a pass is due, claim the slot, run `pass`
@@ -290,11 +298,7 @@ impl PassSchedule {
         let at = (self.clock)();
         match outcome {
             Ok(PassRunOutcome::Completed(report)) => {
-                let served = if self.serves_requests(&report) {
-                    requests
-                } else {
-                    0
-                };
+                let served = self.served(&report, requests);
                 if let Err(e) = self.slot.completed(&token, at, served).await {
                     warn!(error = %e, "recording the completed knowledge maintenance pass failed");
                 }

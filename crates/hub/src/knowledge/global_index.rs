@@ -534,27 +534,27 @@ impl MaintenanceRunner {
         // `NextAction::ResumeSummaries` — deterministically, no LLM in the loop.
         // `Full` forces a complete reindex.
         let result: Result<IndexResult> = match mode {
-            IndexMode::Incremental => {
-                let outcome = self.knowledge.trigger_for(&target.dest).await;
-                if matches!(outcome, Ok(TriggerOutcome::AlreadyIndexing(_))) {
+            IndexMode::Incremental => match self.knowledge.trigger_for(&target.dest).await {
+                Ok(TriggerOutcome::AlreadyIndexing(_)) => {
                     return TargetReport {
                         id: target.id.clone(),
                         outcome: TargetOutcome::AlreadyIndexing,
-                    };
+                    }
                 }
-                outcome.map(|outcome| match outcome {
+                Ok(TriggerOutcome::Complete) => Ok(IndexResult {
+                    files_indexed: 0,
+                    entities_created: 0,
+                    relationships_created: 0,
+                    summaries_generated: 0,
+                    duration_ms: 0,
+                }),
+                Ok(
                     TriggerOutcome::Full(r)
                     | TriggerOutcome::Incremental(r)
-                    | TriggerOutcome::ResumeSummaries(r) => r,
-                    TriggerOutcome::Complete | TriggerOutcome::AlreadyIndexing(_) => IndexResult {
-                        files_indexed: 0,
-                        entities_created: 0,
-                        relationships_created: 0,
-                        summaries_generated: 0,
-                        duration_ms: 0,
-                    },
-                })
-            }
+                    | TriggerOutcome::ResumeSummaries(r),
+                ) => Ok(r),
+                Err(e) => Err(e),
+            },
             IndexMode::Full => self.knowledge.trigger_full_index_for(&target.dest).await,
         };
         match result {
@@ -989,7 +989,7 @@ fn empty_snapshot_fallback() -> PassStateSnapshot {
 }
 
 /// One flattened entry returned by `MaintenanceRunner::recent_failures`:
-/// a target that did not reach `Indexed` in some recent pass.
+/// a target that failed in some recent pass.
 #[derive(Debug, Clone, Serialize)]
 pub struct RecentFailure {
     pub pass_mode: &'static str,
@@ -1532,7 +1532,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recent_failures_filters_to_non_indexed_outcomes() {
+    async fn recent_failures_filters_to_failed_outcomes() {
         let tmp = TempDir::new().unwrap();
         let store: Arc<dyn ProjectStore> = Arc::new(SqliteProjectStore::in_memory().unwrap());
         let runner = make_runner(&tmp, store);

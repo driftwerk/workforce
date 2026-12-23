@@ -95,8 +95,8 @@ impl Tool for KnowledgeRefreshIndexTool {
 
 /// Project the `PassRunOutcome` into the documented response shape.
 /// The `Completed` branch returns flattened pass-report fields plus
-/// a convenience `failures` array (subset of `targets` that failed) so the agent gets the "indexed N / failed M"
-/// answer in one read.
+/// a convenience `failures` array (subset of `targets` that failed) so
+/// the agent gets the "indexed N / failed M" answer in one read.
 fn outcome_to_json(outcome: &PassRunOutcome) -> serde_json::Value {
     match outcome {
         PassRunOutcome::Completed(report) => {

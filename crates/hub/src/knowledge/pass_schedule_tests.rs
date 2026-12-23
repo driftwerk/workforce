@@ -593,21 +593,27 @@ async fn completes_with(outcome: TargetOutcome) -> Result<PassRunOutcome> {
 }
 
 /// A completed pass that left the pushed repo unindexed keeps the request
-/// for the next; a repo that failed twice running no longer does.
+/// for the next; a repo that failed twice running for it no longer does, and
+/// a failure before the push doesn't count.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_outlives_a_skipped_repo_and_its_first_failure() {
     with_each_slot(|slot_a, slot_b| async move {
         let clock = TestClock::at(t0());
         let leader = replica(slot_a, &clock);
         let other = replica(slot_b, &clock);
-        other.request().await.unwrap();
         let pull_failed = || TargetOutcome::PullFailed {
             error: "timed out".into(),
         };
+        assert!(matches!(
+            leader.tick(true, || completes_with(pull_failed())).await,
+            Tick::Completed(_)
+        ));
+        other.request().await.unwrap();
         for (at, outcome, still_requested) in [
-            (0, TargetOutcome::AlreadyIndexing, true),
             (6, pull_failed(), true),
-            (12, pull_failed(), false),
+            (12, TargetOutcome::AlreadyIndexing, true),
+            (18, pull_failed(), true),
+            (24, pull_failed(), false),
         ] {
             clock.set(t0() + mins(at));
             assert!(matches!(
@@ -621,7 +627,7 @@ async fn a_request_outlives_a_skipped_repo_and_its_first_failure() {
             );
         }
 
-        clock.set(t0() + mins(20));
+        clock.set(t0() + mins(30));
         assert!(matches!(
             leader.tick(true, || completes_with(pull_failed())).await,
             Tick::NotDue

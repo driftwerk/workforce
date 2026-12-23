@@ -30,8 +30,8 @@ it. Telemetry migration V040 adds two counts to `knowledge_pass_slot`:
   push made during the pass stays requested. A failed, drained or killed pass
   serves none. Nor does a completed one that skipped a repo another run was
   indexing (a drained pass leaves its repo's lease fresh for up to 90 s), or in
-  which a repo failed that hadn't in the pass before: one more pass tries
-  again. A repo that keeps failing is left to the scheduled passes, so it
+  which a repo failed that hadn't in the last pass for the same requests: one
+  more pass tries again. A repo that keeps failing is left to the scheduled passes, so it
   can't cause a pass every 5 minutes.
 
 Counts, not times: neither clock skew between replicas nor two pushes in one
