@@ -28,7 +28,7 @@ use crate::pty::{Pty, Spawn};
 const SIGN_IN_FOR: Duration = Duration::from_secs(10 * 60);
 /// How often its screen is read.
 const SIGN_IN_EVERY: Duration = Duration::from_millis(250);
-/// Wide enough that a token is never wrapped.
+/// Wide enough that neither the page's address nor a token is ever wrapped.
 const SIGN_IN_COLS: u16 = 1000;
 
 /// The id a Desk account's plan readings are known by.
@@ -1278,6 +1278,8 @@ impl Desk {
             env.remove(k);
         }
         env.remove(accounts::CLAUDE_TOKEN_ENV);
+        let (full_link, on) = accounts::CLAUDE_FULL_LINK;
+        env.insert(full_link.into(), on.into());
         // Without one, the sign-in goes on with its page and a code.
         let relay = match remote {
             true => match Relay::new(&self.0.opts.run_dir) {
@@ -1376,7 +1378,7 @@ impl Desk {
         mut exit: tokio::sync::oneshot::Receiver<crate::pty::Exit>,
     ) {
         let started = tokio::time::Instant::now();
-        let mut tried: Vec<String> = Vec::new();
+        let mut tried: Option<AccountToken> = None;
         // Why the last token read was refused, said if the run ends on it.
         let mut refused: Option<String> = None;
         let mut exited = false;
@@ -1400,51 +1402,41 @@ impl Desk {
                 self.sign_in_direct_found(id, direct);
             }
             let said = accounts::setup_said(&pty.text());
-            let fresh: Vec<String> = said
-                .candidates
-                .into_iter()
-                .filter(|c| !tried.contains(c))
-                .collect();
-            let mut ended = None;
-            for candidate in fresh {
-                tried.push(candidate.clone());
-                let Ok(token) = AccountToken::new(&candidate) else {
-                    continue;
-                };
+            // Read only once drawn whole: the check isn't what tells a token
+            // cut short from a whole one.
+            if let Some(token) = said.token.filter(|t| tried.as_ref() != Some(t)) {
+                tried = Some(token.clone());
                 self.sign_in_moved(id, SignInState::Checking);
-                // A token drawn only in part fails the check: the run goes on,
-                // and the rest of it is read next time.
-                if let Err(why) = self.check_claude_token(&token).await {
-                    refused = Some(why);
-                    continue;
-                }
-                let kept = match self.keys() {
-                    Ok(keys) => {
-                        let keys = Arc::clone(keys);
-                        match again {
-                            Some(account) => self.renew_account(keys, account, &token).await,
-                            None => {
-                                self.keep_account(keys, engine, name.clone(), make_default, &token)
-                                    .await
+                match self.check_claude_token(&token).await {
+                    Err(why) => refused = Some(why),
+                    Ok(()) => {
+                        let kept = match self.keys() {
+                            Ok(keys) => {
+                                let keys = Arc::clone(keys);
+                                match again {
+                                    Some(account) => {
+                                        self.renew_account(keys, account, &token).await
+                                    }
+                                    None => {
+                                        self.keep_account(keys, engine, name, make_default, &token)
+                                            .await
+                                    }
+                                }
                             }
-                        }
+                            Err(e) => Err(e),
+                        };
+                        pty.kill();
+                        break match kept {
+                            Ok(a) => SignInState::Done { account: a.id },
+                            Err(e) => {
+                                tracing::warn!(error = %format!("{e:#}"), "couldn't keep an engine account");
+                                SignInState::Failed {
+                                    why: "Desk couldn't keep the sign-in: try again".into(),
+                                }
+                            }
+                        };
                     }
-                    Err(e) => Err(e),
-                };
-                pty.kill();
-                ended = Some(match kept {
-                    Ok(a) => SignInState::Done { account: a.id },
-                    Err(e) => {
-                        tracing::warn!(error = %format!("{e:#}"), "couldn't keep an engine account");
-                        SignInState::Failed {
-                            why: "Desk couldn't keep the sign-in: try again".into(),
-                        }
-                    }
-                });
-                break;
-            }
-            if let Some(ended) = ended {
-                break ended;
+                }
             }
             if exited {
                 break SignInState::Failed {
