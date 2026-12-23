@@ -6,6 +6,8 @@ import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { PageSkeleton } from "@/components/loading-skeleton";
+import { useAuthStore } from "@/stores/auth-store";
+import { canManageTeam } from "@/lib/access";
 import { useIdentityTeam, useTeamMutation } from "@/hooks/use-teams";
 import { useIdentities } from "@/hooks/use-identities";
 import { useAgents } from "@/hooks/use-agents";
@@ -39,6 +41,7 @@ function IdentityTeamDetail({
   onBack: () => void;
 }) {
   const mutations = useTeamMutation();
+  const manages = useAuthStore((s) => canManageTeam(s.identity, team.creator_id));
   const { data: identitiesData } = useIdentities();
   const [addSearch, setAddSearch] = useState("");
   const [showAddMember, setShowAddMember] = useState(false);
@@ -111,9 +114,11 @@ function IdentityTeamDetail({
       <Card>
         <CardHeader className="flex flex-row items-center justify-between">
           <CardTitle className="text-base">Members</CardTitle>
-          <Button size="sm" variant="outline" onClick={() => setShowAddMember(!showAddMember)}>
-            <Plus className="mr-1 h-3.5 w-3.5" />Add Member
-          </Button>
+          {manages && (
+            <Button size="sm" variant="outline" onClick={() => setShowAddMember(!showAddMember)}>
+              <Plus className="mr-1 h-3.5 w-3.5" />Add Member
+            </Button>
+          )}
         </CardHeader>
         <CardContent className="space-y-3">
           {showAddMember && (
@@ -153,7 +158,7 @@ function IdentityTeamDetail({
                   <span className="text-sm font-medium">{resolveName(memberId)}</span>
                   <div className="flex items-center gap-1">
                     {memberId === team.creator_id && <Badge variant="secondary">Creator</Badge>}
-                    {memberId !== team.creator_id && (
+                    {manages && memberId !== team.creator_id && (
                       <Button
                         size="sm"
                         variant="ghost"
@@ -184,24 +189,26 @@ function IdentityTeamDetail({
                     <span className="text-sm font-medium">{resolveName(req.identity_id)}</span>
                     <p className="text-xs text-muted-foreground">{new Date(req.requested_at).toLocaleDateString()}</p>
                   </div>
-                  <div className="flex gap-1">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-7 text-xs"
-                      onClick={() => mutations.approveJoin.mutate({ teamId: team.id, applicantId: req.identity_id })}
-                    >
-                      <Check className="mr-1 h-3 w-3" />Approve
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-7 text-xs text-destructive"
-                      onClick={() => mutations.rejectJoin.mutate({ teamId: team.id, applicantId: req.identity_id })}
-                    >
-                      <X className="mr-1 h-3 w-3" />Reject
-                    </Button>
-                  </div>
+                  {manages && (
+                    <div className="flex gap-1">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-xs"
+                        onClick={() => mutations.approveJoin.mutate({ teamId: team.id, applicantId: req.identity_id })}
+                      >
+                        <Check className="mr-1 h-3 w-3" />Approve
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-7 text-xs text-destructive"
+                        onClick={() => mutations.rejectJoin.mutate({ teamId: team.id, applicantId: req.identity_id })}
+                      >
+                        <X className="mr-1 h-3 w-3" />Reject
+                      </Button>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
