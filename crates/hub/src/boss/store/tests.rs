@@ -296,6 +296,118 @@ pub(super) async fn heard(store: &dyn BossStore) {
         "given to a follow-up of it"
     );
     assert!(!store.heard(c, "c:31").await.unwrap());
+    for turn in ["c:1", "c:3:1"] {
+        store.settle(c, turn).await.unwrap();
+    }
+
+    let words = record(c, NoticeKind::Person, "words 4").await;
+    let ended = record(c, NoticeKind::TurnEnd, "ended 4").await;
+    store.give(c, &[words], "c:4").await.unwrap();
+    store.give(c, &[ended], "c:4:1").await.unwrap();
+    assert!(
+        !store.heard(c, "c:4").await.unwrap(),
+        "a follow-up of it wasn't theirs"
+    );
+    store.withdraw(c, "c:4:1").await.unwrap();
+    assert!(
+        store.heard(c, "c:4").await.unwrap(),
+        "theirs alone: the follow-up never reached it"
+    );
+    store.give(c, &[ended], "c:4:1").await.unwrap();
+    for turn in ["c:4", "c:4:1"] {
+        store.settle(c, turn).await.unwrap();
+    }
+    assert!(!store.heard(c, "c:4").await.unwrap(), "nor once done");
+    store.regive(c, "c:4", "c:5:answering").await.unwrap();
+    assert!(
+        !store.heard(c, "c:5").await.unwrap(),
+        "nor the turn that answers for it"
+    );
+
+    assert_eq!(
+        store.release(c, None).await.unwrap(),
+        2,
+        "both go back when that turn is lost"
+    );
+    store.give(c, &[words, ended], "c:55").await.unwrap();
+    assert!(!store.heard(c, "c:55").await.unwrap(), "nor the next");
+    store.settle(c, "c:55").await.unwrap();
+    let late = record(c, NoticeKind::Person, "late").await;
+    store.give(c, &[late], "c:55").await.unwrap();
+    assert_eq!(
+        store.release(c, None).await.unwrap(),
+        1,
+        "what a turn settled itself stays done"
+    );
+
+    let ended = record(c, NoticeKind::TurnEnd, "ended 6").await;
+    let words = record(c, NoticeKind::Person, "words 6").await;
+    store.give(c, &[ended, words], "c:6").await.unwrap();
+    assert!(!store.heard(c, "c:6").await.unwrap(), "given both at once");
+
+    let ended = record(c, NoticeKind::TurnEnd, "ended 7").await;
+    let words = record(c, NoticeKind::Person, "words 7").await;
+    store.give(c, &[ended], "c:7").await.unwrap();
+    store.give(c, &[words], "c:7:1").await.unwrap();
+    assert!(
+        !store.heard(c, "c:7").await.unwrap(),
+        "whichever came first"
+    );
+
+    let words = record(c, NoticeKind::Person, "words 8").await;
+    store.give(c, &[words], "c:8").await.unwrap();
+    store.settle(c, "c:8").await.unwrap();
+    store.regive(c, "c:8", "c:9:answering").await.unwrap();
+    assert!(
+        store.heard(c, "c:9").await.unwrap(),
+        "answering for a turn given theirs alone"
+    );
+
+    let words = record(c, NoticeKind::Person, "words 10").await;
+    store.give(c, &[words], "c:10").await.unwrap();
+    store.release(c, Some("c:10")).await.unwrap();
+    store.give(c, &[words], "c:11").await.unwrap();
+    assert!(
+        store.heard(c, "c:11").await.unwrap(),
+        "given again, still theirs alone"
+    );
+
+    let ended = record(c, NoticeKind::TurnEnd, "ended 12").await;
+    let words = record(c, NoticeKind::Person, "words 12").await;
+    store.give(c, &[ended, words], "c:12").await.unwrap();
+    store.release(c, Some("c:12")).await.unwrap();
+    store.give(c, &[words], "c:13").await.unwrap();
+    assert!(
+        !store.heard(c, "c:13").await.unwrap(),
+        "what went back with them still waits"
+    );
+    store.release(c, Some("c:13")).await.unwrap();
+    store.give(c, &[ended], "c:14").await.unwrap();
+    store.settle(c, "c:14").await.unwrap();
+    store.give(c, &[words], "c:15").await.unwrap();
+    assert!(
+        !store.heard(c, "c:15").await.unwrap(),
+        "nor once another turn was given it"
+    );
+
+    let at = exact(store.now().await.unwrap());
+    let slot = roundup_notice(c, "noon");
+    assert!(store
+        .open_roundup(c, "noon", at, Some(&slot))
+        .await
+        .unwrap());
+    let due = store.noticed(c, &slot.dedupe).await.unwrap().unwrap().seq;
+    let words = record(c, NoticeKind::Person, "words 16").await;
+    store.give(c, &[due, words], "c:16").await.unwrap();
+    store.release(c, Some("c:16")).await.unwrap();
+    let id = store.roundup_at(c, "noon").await.unwrap().unwrap().id;
+    let claim = store.claim_roundup(id).await.unwrap().unwrap();
+    assert!(store.tell_roundup(id, claim, "row", &[]).await.unwrap());
+    store.give(c, &[words], "c:17").await.unwrap();
+    assert!(
+        !store.heard(c, "c:17").await.unwrap(),
+        "nor once the hub was done with it"
+    );
 }
 
 pub(super) async fn asks(store: &dyn BossStore) {
