@@ -490,7 +490,7 @@ pub(super) const APPLIED: &str = "That answer of the person's was applied alread
 /// Said when a change to a plan's goal waits on the person.
 const ASK_TO_APPLY: &str = "Put it to the person (crew.ask_person with plan_id, and proposal when it changes the goal or how it's measured), then pass their words (person_said) to apply it.";
 /// Said when a change to a plan's tickets waits on the person.
-const ASK_TO_APPLY_TICKETS: &str = "Tell the person what it changes in your DM; when they agree, pass their words as agreed_change ({person_said}), alone, and it applies. Or they approve it on the plan's card.";
+const ASK_TO_APPLY_TICKETS: &str = "Tell the person what it changes in your DM; when they agree, pass their words as agreed_change ({person_said}), alone, and it applies.";
 
 impl CrewHub {
     /// What `input` does to the goal of `detail`, plan of the boss `b`'s:

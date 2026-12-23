@@ -139,8 +139,9 @@ pub struct ScheduleFacts {
     pub enabled: bool,
     pub next_run: Option<DateTime<Utc>>,
     pub last_run: Option<DateTime<Utc>>,
-    /// The latest [`LAST_RUNS`] runs the job store holds, classified; `None`
-    /// when they can't be read.
+    /// The latest [`LAST_RUNS`] runs the job store holds that the caller may
+    /// see, classified; `None` when they can't be read, and for a schedule
+    /// the caller can't see.
     pub last_12: Option<Outcomes>,
 }
 

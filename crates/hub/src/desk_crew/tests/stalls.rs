@@ -1614,3 +1614,33 @@ async fn a_build_that_keeps_printing_is_never_said_stalled_whatever_else_says_it
     })
     .await;
 }
+
+/// A session held at its CLI's own dialog before it starts waits on the
+/// person alone: never a stall, so nothing flags or nudges it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_held_at_its_clis_own_dialog_is_never_a_stall() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let cli = base.join("trusting-claude");
+        workforce_common::executable::write(
+            &cli,
+            "#!/bin/sh\n\
+             printf 'Trust this repository?\\r\\n\\r\\n\\342\\235\\257 1. Yes, I trust this repository\\r\\n  2. No, exit\\r\\n'\n\
+             exec sleep 600\n",
+        )
+        .unwrap();
+        let d = desk_on(pool, options(&base, cli.clone(), cli), Default::default()).await;
+        let (overseer, crew, d, _llm) = overseeing_on(&base, d, "ok", ACT, &[], FAST).await;
+        let s = new_session(&d, &base, "infra fix").await;
+        let v = eventually("it waits on its dialog", async || {
+            d.view(s.id).ok().filter(|_| d.waits_on_dialog(s.id))
+        })
+        .await;
+        let (_, o) = crew.overseer_named(overseer.agent_id.as_str()).unwrap();
+        assert!(crew.stall_kept(&v, &o).is_none());
+        let (_, stall) = crew.seen_inside(&s.id.to_string(), &o).unwrap();
+        assert!(stall.is_none());
+    })
+    .await;
+}

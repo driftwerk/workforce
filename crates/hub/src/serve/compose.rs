@@ -2124,6 +2124,8 @@ impl Setup {
         #[cfg(feature = "postgres")]
         crate::skill_bank::install(config).await;
         #[cfg(feature = "postgres")]
+        crate::slack_reading::install(config).await;
+        #[cfg(feature = "postgres")]
         crate::agent_talks::install(config).await;
         #[cfg(feature = "postgres")]
         crate::email_journal::install(config).await;

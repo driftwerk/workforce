@@ -458,6 +458,16 @@ pub const FOLLOW_KEY: &str = "follow:";
 /// with: `left:{session}`, not the loop guard's own [`STALLED_KEY`].
 pub const LEFT_KEY: &str = "left:";
 
+/// What the key of a session waiting on its CLI's own dialog starts with
+/// ([`crate::dialog`]): `dialog:{session}`.
+pub const DIALOG_KEY: &str = "dialog:";
+
+/// The key of session `session` waiting on its CLI's own dialog: one item
+/// a session, whichever dialog it shows.
+pub fn dialog_key(session: Uuid) -> String {
+    format!("{DIALOG_KEY}{session}")
+}
+
 /// The key of a session the line's loop guard stopped: one item a stall.
 pub fn stalled_key(session: Uuid) -> String {
     format!("{STALLED_KEY}{session}")

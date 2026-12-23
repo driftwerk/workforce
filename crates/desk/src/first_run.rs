@@ -275,6 +275,22 @@ pub fn ready_claude(config: &Config, s: &Settle<'_>) -> Result<bool> {
     })
 }
 
+/// Whether Claude Code's `config` trusts `folder` (as the system resolves
+/// it), itself or by a folder above it, as the file says now: none when it
+/// can't be read. Only reads; what the person decides in the dialog is
+/// never written here.
+pub fn claude_trusts(config: &Config, folder: &Path) -> Option<bool> {
+    let doc: Value = serde_json::from_str(&fs::read_to_string(&config.path).ok()?).ok()?;
+    let projects = doc.get("projects");
+    let real = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    Some(real.ancestors().any(|f| {
+        projects
+            .and_then(|p| p.get(f.to_string_lossy().as_ref()))
+            .and_then(|p| p.get("hasTrustDialogAccepted"))
+            == Some(&Value::Bool(true))
+    }))
+}
+
 /// Trusts the folder for Codex in `config` as [`Settle`] allows.
 pub fn trust_codex(config: &Config, s: &Settle<'_>) -> Result<bool> {
     let (key, may) = trust_of(s);
@@ -1020,6 +1036,36 @@ mod tests {
         );
         let mode = fs::metadata(&config).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640, "its permissions are kept");
+    }
+
+    #[test]
+    fn whether_a_folder_is_trusted_is_read_from_it_and_the_folders_above_it() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join(".claude.json");
+        let repo = home.path().join("dev/repo");
+        let below = repo.join("crates/core");
+        let other = home.path().join("dev/other");
+        for f in [&below, &other] {
+            fs::create_dir_all(f).unwrap();
+        }
+        assert_eq!(
+            claude_trusts(&claude(&config), &repo),
+            None,
+            "no config to read"
+        );
+        let doc = json!({ "projects": {
+            real(&repo): { "hasTrustDialogAccepted": true },
+            real(&other): { "hasTrustDialogAccepted": false },
+        }});
+        fs::write(&config, doc.to_string()).unwrap();
+        let before = fs::read_to_string(&config).unwrap();
+        assert_eq!(claude_trusts(&claude(&config), &repo), Some(true));
+        assert_eq!(claude_trusts(&claude(&config), &below), Some(true));
+        assert_eq!(claude_trusts(&claude(&config), &other), Some(false));
+        assert_eq!(claude_trusts(&claude(&config), home.path()), Some(false));
+        assert_eq!(fs::read_to_string(&config).unwrap(), before, "only read");
+        fs::write(&config, "not json").unwrap();
+        assert_eq!(claude_trusts(&claude(&config), &repo), None);
     }
 
     #[test]

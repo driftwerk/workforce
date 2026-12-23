@@ -42,12 +42,14 @@ impl ScheduledJobs {
     async fn split(
         cx: &Context<'_>,
         who: &Person,
-    ) -> Vec<(
-        Arc<AgentService>,
-        Arc<dyn crate::hosts::SchedulerHost>,
-        Vec<ScheduledJob>,
-        Vec<ScheduledJob>,
-    )> {
+    ) -> Result<
+        Vec<(
+            Arc<AgentService>,
+            Arc<dyn crate::hosts::SchedulerHost>,
+            Vec<ScheduledJob>,
+            Vec<ScheduledJob>,
+        )>,
+    > {
         let mut found = Vec::new();
         for service in cx.services() {
             let Some(scheduler) = service.scheduler.clone() else {
@@ -55,12 +57,88 @@ impl ScheduledJobs {
             };
             let (owned, referenced) = scheduler
                 .jobs_naming(&who.names)
-                .await
+                .await?
                 .into_iter()
                 .partition(|job| job.owned_by(&who.names));
             found.push((service, scheduler, owned, referenced));
         }
-        found
+        Ok(found)
+    }
+
+    /// The jobs the person owns, and those that name them.
+    async fn jobs_held(cx: &Context<'_>, who: &Person) -> Result<Tally> {
+        let mut tally = Tally::default();
+        for (service, _, owned, referenced) in Self::split(cx, who).await? {
+            for job in owned {
+                let label = format!("{}: {}", service.agent_id, job.name);
+                tally.item(label.clone());
+                tally.transferable += 1;
+                tally.movable.push(Movable {
+                    label,
+                    item: Item::Job {
+                        agent: service.agent_id.to_string(),
+                        id: job.id,
+                    },
+                });
+            }
+            for job in referenced {
+                tally.item(format!(
+                    "{}: {} (another's, names them)",
+                    service.agent_id, job.name
+                ));
+            }
+        }
+        Ok(tally)
+    }
+
+    /// What a delete that hands their jobs over says of the person's runs,
+    /// which it leaves.
+    async fn runs_kept(cx: &Context<'_>, who: &Person) -> Result<Vec<String>> {
+        let mut kept = Vec::new();
+        for service in cx.services() {
+            let Some(scheduler) = service.scheduler.clone() else {
+                continue;
+            };
+            let runs: usize = scheduler
+                .runs_owned()
+                .await?
+                .into_iter()
+                .filter(|of| who.names.contains(&of.owner))
+                .map(|of| of.runs)
+                .sum();
+            if runs > 0 {
+                kept.push(format!(
+                    "{}: {runs} of their runs stay, shown to administrators only",
+                    service.agent_id
+                ));
+            }
+        }
+        Ok(kept)
+    }
+
+    /// The runs the person owned of jobs that aren't theirs now.
+    async fn runs_elsewhere(cx: &Context<'_>, who: &Person) -> Result<Tally> {
+        let mut tally = Tally::default();
+        for (service, scheduler, owned, _) in Self::split(cx, who).await? {
+            let runs: usize = scheduler
+                .runs_owned()
+                .await?
+                .into_iter()
+                .filter(|of| who.names.contains(&of.owner))
+                .filter(|of| !owned.iter().any(|job| job.id == of.job_id))
+                .map(|of| of.runs)
+                .sum();
+            if runs > 0 {
+                tally.absorb(Tally {
+                    items: vec![format!(
+                        "{}: {runs} of their runs, of jobs not theirs now",
+                        service.agent_id
+                    )],
+                    ..Tally::counted(runs)
+                });
+            }
+        }
+        Ok(tally)
     }
 }
 
@@ -89,7 +167,19 @@ impl Holding for ScheduledJobs {
     async fn owners(&self, cx: &Context<'_>) -> Result<Owners> {
         let mut owners = Owners::default();
         for scheduler in cx.services().iter().filter_map(|s| s.scheduler.clone()) {
-            for job in scheduler.current_jobs().await {
+            let jobs = scheduler.current_jobs().await;
+            let runs = scheduler.runs_owned().await?;
+            owners.absorb(Owners::proving(runs.iter().map(|of| of.owner.clone())));
+            owners.absorb(Owners::counted(
+                runs.into_iter()
+                    .filter(|of| {
+                        !jobs.iter().any(|job| {
+                            job.id == of.job_id && job.owner() == Some(of.owner.as_str())
+                        })
+                    })
+                    .map(|of| (of.owner, of.runs)),
+            ));
+            for job in jobs {
                 owners.absorb(Owners::of(job_names(&job)));
                 owners.absorb(Owners::proving(
                     [
@@ -107,27 +197,8 @@ impl Holding for ScheduledJobs {
     }
 
     async fn held(&self, cx: &Context<'_>, who: &Person) -> Result<Tally> {
-        let mut tally = Tally::default();
-        for (service, _, owned, referenced) in Self::split(cx, who).await {
-            for job in owned {
-                let label = format!("{}: {}", service.agent_id, job.name);
-                tally.item(label.clone());
-                tally.transferable += 1;
-                tally.movable.push(Movable {
-                    label,
-                    item: Item::Job {
-                        agent: service.agent_id.to_string(),
-                        id: job.id,
-                    },
-                });
-            }
-            for job in referenced {
-                tally.item(format!(
-                    "{}: {} (another's, names them)",
-                    service.agent_id, job.name
-                ));
-            }
-        }
+        let mut tally = Self::jobs_held(cx, who).await?;
+        tally.absorb(Self::runs_elsewhere(cx, who).await?);
         Ok(tally)
     }
 
@@ -145,17 +216,19 @@ impl Holding for ScheduledJobs {
             for scheduler in cx.services().iter().filter_map(|s| s.scheduler.clone()) {
                 scheduler
                     .reassign_jobs(None, &from.names, &into.key(), None)
-                    .await;
+                    .await?;
             }
             release_held_jobs(cx, true).await;
         }
         Ok(tally)
     }
 
-    /// Their own jobs stop and are deleted with their run history, or go to
-    /// the recipient as the administrator's edit, so a job runs without the
-    /// recipient's private context until they save it themselves. Jobs other
-    /// people own stay theirs and stop running as or billing the person.
+    /// Their own jobs stop and are deleted with their run history, and so are
+    /// the runs they owned of jobs that have passed to someone else; or the
+    /// jobs go to the recipient as the administrator's edit, so a job runs
+    /// without the recipient's private context until they save it themselves,
+    /// and every run stays. Jobs other people own stay theirs and stop
+    /// running as or billing the person.
     async fn delete(
         &self,
         cx: &Context<'_>,
@@ -163,23 +236,27 @@ impl Holding for ScheduledJobs {
         to: Option<&Person>,
         apply: bool,
     ) -> Result<Tally> {
-        let tally = self.held(cx, who).await?;
+        let mut tally = Self::jobs_held(cx, who).await?;
+        match to {
+            Some(_) => tally.notes = Self::runs_kept(cx, who).await?,
+            None => tally.absorb(Self::runs_elsewhere(cx, who).await?),
+        }
         if !apply {
             return Ok(tally);
         }
-        for (_, scheduler, owned, _) in Self::split(cx, who).await {
-            let ids: Vec<String> = owned.into_iter().map(|job| job.id).collect();
+        for (_, scheduler, owned, _) in Self::split(cx, who).await? {
             match to {
                 Some(to) => {
+                    let ids: Vec<String> = owned.into_iter().map(|job| job.id).collect();
                     scheduler
                         .reassign_jobs(Some(&ids), &who.names, &to.key(), Some(&cx.actor.name()))
-                        .await;
+                        .await?;
                 }
                 None => {
-                    scheduler.forget_jobs(&ids).await;
+                    scheduler.erase_person(&who.names).await?;
                 }
             }
-            scheduler.release_jobs(&who.names).await;
+            scheduler.release_jobs(&who.names).await?;
         }
         release_held_jobs(cx, true).await;
         Ok(tally)
@@ -511,14 +588,20 @@ pub(super) async fn transfer_item(
                 .ok_or_else(|| {
                     LifecycleError::NotFound(format!("{} has no job {id}", from.display))
                 })?;
-            scheduler
+            let moved = scheduler
                 .reassign_jobs(
                     Some(std::slice::from_ref(id)),
                     &from.names,
                     &to.key(),
                     Some(&cx.actor.name()),
                 )
-                .await;
+                .await?;
+            if moved.is_empty() {
+                return Err(LifecycleError::NotFound(format!(
+                    "{} no longer has the job {id}",
+                    from.display
+                )));
+            }
             return Ok(Tally::of([format!("{agent}: {}", job.name)]));
         }
         Item::Workflow { id } => (KIND_WORKFLOW, id),

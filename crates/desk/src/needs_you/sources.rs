@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use workforce_common::oversight::Route;
 
 use crate::model::text_enum;
-use crate::open_item::{OpenItem, FOLLOW_KEY, LEFT_KEY, STALLED_KEY, WAITING_KEY};
+use crate::open_item::{OpenItem, DIALOG_KEY, FOLLOW_KEY, LEFT_KEY, STALLED_KEY, WAITING_KEY};
 
 text_enum!(NeedsFrom {
     Sessions => "sessions",
@@ -31,8 +31,15 @@ pub const EVERY_SOURCE: [NeedsFrom; 7] = [
 ];
 
 /// What the keys of a session's items start with: its question on the
-/// line, its wait, its request and its stall.
-const SESSION_KEYS: [&str; 5] = ["line:", WAITING_KEY, "approval:", STALLED_KEY, LEFT_KEY];
+/// line, its wait, its request, its stall and its CLI's own dialog.
+const SESSION_KEYS: [&str; 6] = [
+    "line:",
+    WAITING_KEY,
+    "approval:",
+    STALLED_KEY,
+    LEFT_KEY,
+    DIALOG_KEY,
+];
 
 /// The most names a scope's list keeps, and the longest a name may be.
 const MOST_NAMES: usize = 50;
@@ -396,6 +403,7 @@ mod tests {
             ("approval:s:a", NeedsFrom::Sessions),
             ("stalled:s", NeedsFrom::Sessions),
             ("left:s", NeedsFrom::Sessions),
+            ("dialog:s", NeedsFrom::Sessions),
             ("ask:none:which fix", NeedsFrom::Agents),
             ("ask:s:which fix", NeedsFrom::Agents),
             ("todo:test the apps", NeedsFrom::Agents),

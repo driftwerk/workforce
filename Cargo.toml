@@ -19,6 +19,7 @@ members = [
     "crates/skills",
     "crates/distributed",
     "crates/pairing",
+    "crates/phone-link",
     "crates/identity",
     "crates/permissions",
     "crates/projects",

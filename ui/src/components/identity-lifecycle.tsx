@@ -71,7 +71,8 @@ export function RecipientSelect({
 /** What a dry run or a real run did, category by category. */
 export function ReportSummary({ report }: { report: LifecycleReport }) {
   const touched = report.categories.filter(
-    (c) => c.count > 0 || c.error || c.conflicts?.length || c.blocking?.length,
+    (c) =>
+      c.count > 0 || c.error || c.notes?.length || c.conflicts?.length || c.blocking?.length,
   );
   return (
     <div className="space-y-2 text-sm" role="status">
@@ -90,6 +91,11 @@ export function ReportSummary({ report }: { report: LifecycleReport }) {
             <span className="font-medium">{label(c.category)}</span>: {c.count}
             {c.orphan ? ` (${label(c.orphan)})` : c.choice ? ` (${c.choice})` : ""}
             {c.error && <span className="text-destructive"> — failed: {c.error}</span>}
+            {c.notes?.map((note) => (
+              <div key={note} className="pl-4 text-muted-foreground">
+                {note}
+              </div>
+            ))}
             {c.conflicts?.map((note) => (
               <div key={note} className="pl-4 text-muted-foreground">
                 {note}
