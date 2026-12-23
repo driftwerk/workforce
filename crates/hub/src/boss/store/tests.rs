@@ -389,6 +389,25 @@ pub(super) async fn heard(store: &dyn BossStore) {
         !store.heard(c, "c:15").await.unwrap(),
         "nor once another turn was given it"
     );
+
+    let at = exact(store.now().await.unwrap());
+    let slot = roundup_notice(c, "noon");
+    assert!(store
+        .open_roundup(c, "noon", at, Some(&slot))
+        .await
+        .unwrap());
+    let due = store.noticed(c, &slot.dedupe).await.unwrap().unwrap().seq;
+    let words = record(c, NoticeKind::Person, "words 16").await;
+    store.give(c, &[due, words], "c:16").await.unwrap();
+    store.release(c, Some("c:16")).await.unwrap();
+    let id = store.roundup_at(c, "noon").await.unwrap().unwrap().id;
+    let claim = store.claim_roundup(id).await.unwrap().unwrap();
+    assert!(store.tell_roundup(id, claim, "row", &[]).await.unwrap());
+    store.give(c, &[words], "c:17").await.unwrap();
+    assert!(
+        !store.heard(c, "c:17").await.unwrap(),
+        "nor once the hub was done with it"
+    );
 }
 
 pub(super) async fn asks(store: &dyn BossStore) {

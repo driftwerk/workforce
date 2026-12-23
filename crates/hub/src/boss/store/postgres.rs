@@ -1111,7 +1111,8 @@ impl BossStore for PostgresBossStore {
                 "SELECT COALESCE(bool_and(w.kind = 'person' AND (w.gives <= 1 OR NOT EXISTS \
                  (SELECT 1 FROM inbox n WHERE n.conversation = $1 AND n.kind <> 'person' \
                  AND ((n.state = 'pending' AND n.gives > 0) \
-                 OR (n.gives > 1 AND n.given_at >= w.recorded_at))))), false) \
+                 OR (n.gives > 1 AND n.given_at >= w.recorded_at) \
+                 OR (n.gives > 0 AND n.given_at IS NULL AND n.done_at >= w.recorded_at))))), false) \
                  FROM inbox w WHERE w.conversation = $1 \
                  AND (w.given_turn = $2 OR starts_with(w.given_turn, $2 || ':'))",
                 &[&conversation, &turn],

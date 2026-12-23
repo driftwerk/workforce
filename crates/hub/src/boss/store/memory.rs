@@ -909,12 +909,13 @@ impl BossStore for MemoryBossStore {
                 .filter(|n| n.notice.conversation == conversation)
         };
         let alone = |words: &Notice| {
+            let since = |at: Option<DateTime<Utc>>| at.is_some_and(|at| at >= words.recorded_at);
             words.gives <= 1
                 || !all().any(|n| {
                     n.notice.kind != NoticeKind::Person
                         && ((n.state == NoticeState::Pending && n.gives > 0)
-                            || (n.gives > 1
-                                && n.given_at.is_some_and(|at| at >= words.recorded_at)))
+                            || (n.gives > 1 && since(n.given_at))
+                            || (n.gives > 0 && n.given_at.is_none() && since(n.done_at)))
                 })
         };
         let mut given = all()
