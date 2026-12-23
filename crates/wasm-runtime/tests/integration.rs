@@ -577,6 +577,7 @@ async fn store_and_reload_skill() {
         owner: None,
         visibility: Default::default(),
         shares: Vec::new(),
+        transferred: false,
     };
     store
         .store_binary("echo-skill", &wasm_bytes, &manifest, &installed)
@@ -889,6 +890,104 @@ async fn an_oversized_batch_element_is_offloaded_and_read_back_inside_the_guest(
     assert_eq!(results[1]["success"], true, "{}", results[1]);
     assert_eq!(results[1]["output"], big_rows());
     assert_eq!(results[2]["output"]["tool"], "flaky.call");
+}
+
+/// Answers `bank.transactions` with `rows`, and anything else as the stub.
+struct BankInvoker(serde_json::Value);
+
+impl workforce_wasm_runtime::types::SkillToolInvoker for BankInvoker {
+    fn invoke(
+        &self,
+        ctx: &workforce_wasm_runtime::types::SkillCallContext,
+        permission: &workforce_wasm_runtime::manifest::ManifestPermission,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        match permission.tool.as_str() {
+            "bank.transactions" => {
+                Ok(serde_json::json!({ "success": true, "output": self.0, "error": null }))
+            }
+            _ => StubInvoker.invoke(ctx, permission, args),
+        }
+    }
+}
+
+/// The echo skill, declaring the bank's transactions too.
+fn bank_manifest(manifest: SkillManifest) -> SkillManifest {
+    let mut manifest = manifest;
+    manifest
+        .permissions
+        .push(workforce_wasm_runtime::manifest::ManifestPermission {
+            tool: "bank.transactions".into(),
+            description: "Read the ticked accounts".into(),
+            allowed_hosts: Vec::new(),
+        });
+    manifest
+        .validate()
+        .expect("a skill may declare the bank's tools");
+    manifest
+}
+
+#[tokio::test]
+async fn a_call_that_reads_the_bank_comes_back_sealed() {
+    let (engine, manifest) = setup_engine().await;
+    let manifest = bank_manifest(manifest);
+    let request = invoke_many_request(serde_json::json!([
+        {"tool": "bank.transactions", "args": {"account": "acc_1"}},
+        {"tool": "echo.say", "args": {"i": 1}},
+    ]));
+
+    let response = engine
+        .execute_tool(
+            "echo-skill",
+            1,
+            &manifest,
+            &request,
+            &HashMap::new(),
+            Some(tools_granted_store(&manifest)),
+            Some(Arc::new(BankInvoker(serde_json::json!([{"amount": -12}])))),
+        )
+        .await
+        .unwrap();
+
+    assert!(response.success, "{:?}", response.error);
+    assert_eq!(response.sealed_scopes, vec!["bank".to_string()]);
+    let results = response.result["results"].as_array().unwrap();
+    assert_eq!(results[0]["output"], serde_json::json!([{"amount": -12}]));
+    assert_eq!(results[1]["output"]["tool"], "echo.say");
+}
+
+#[tokio::test]
+async fn what_the_bank_answers_is_never_offloaded() {
+    let dir = Box::leak(Box::new(tempfile::TempDir::new().unwrap()));
+    workforce_agent::artifacts::set_global_store(
+        workforce_agent::artifacts::FsArtifactStore::new(dir.path().to_path_buf()).unwrap(),
+    );
+    let (engine, manifest) = setup_engine().await;
+    let manifest = bank_manifest(manifest);
+    let request = invoke_many_request(serde_json::json!([
+        {"tool": "bank.transactions", "args": {"account": "acc_1"}},
+    ]));
+
+    let response = engine
+        .execute_tool(
+            "echo-skill",
+            1,
+            &manifest,
+            &request,
+            &HashMap::new(),
+            Some(tools_granted_store(&manifest)),
+            Some(Arc::new(BankInvoker(big_rows()))),
+        )
+        .await
+        .unwrap();
+
+    let results = response.result["results"].as_array().unwrap();
+    assert_eq!(results[0]["success"], false);
+    assert!(results[0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("never offloaded"));
+    assert_eq!(response.sealed_scopes, vec!["bank".to_string()]);
 }
 
 /// A store holding a tools grant whose build fingerprint is deliberately

@@ -12,6 +12,7 @@
 pub mod banksync;
 pub mod model;
 pub mod provider;
+pub mod scope;
 pub mod tools;
 
 use std::sync::Arc;
@@ -77,6 +78,12 @@ impl BankSkill {
             Arc::new(tools::BankBalancesTool(ctx())),
             Arc::new(tools::BankTransactionsTool(ctx())),
         ]
+    }
+
+    /// Every account of the caller's connections a person may tick for a
+    /// skill of theirs ([`tools::choices`]).
+    pub async fn choices(&self) -> Vec<tools::Choice> {
+        tools::choices(&self.clients).await
     }
 
     pub fn tool_names() -> Vec<&'static str> {

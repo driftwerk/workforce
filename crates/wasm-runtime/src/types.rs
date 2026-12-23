@@ -435,6 +435,11 @@ pub struct InstalledWasmSkill {
     /// Explicit grantees, each a user or a team.
     #[serde(default)]
     pub shares: Vec<Grant>,
+    /// Whether its owner ever changed after it was installed (a transfer, or
+    /// an administrator giving it an owner): such a skill is never one the
+    /// person may let read their bank (DW-1084).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transferred: bool,
 }
 
 impl InstalledWasmSkill {
@@ -492,6 +497,10 @@ pub struct WasmToolResponse {
     /// the guest response, so guest code can never spoof a platform notice.
     #[serde(default)]
     pub policy_notice: Option<String>,
+    /// The scopes of what the call read from a person's private connector,
+    /// host-authoritative like `policy_notice`: they seal what it hands back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sealed_scopes: Vec<String>,
 }
 
 #[cfg(test)]
@@ -531,6 +540,7 @@ mod tests {
             result: serde_json::json!({"temp": 22}),
             error: None,
             policy_notice: None,
+            sealed_scopes: Vec::new(),
         };
         let json = serde_json::to_string(&resp).unwrap();
         let parsed: WasmToolResponse = serde_json::from_str(&json).unwrap();
@@ -545,6 +555,7 @@ mod tests {
             result: serde_json::Value::Null,
             error: Some("timeout".into()),
             policy_notice: None,
+            sealed_scopes: Vec::new(),
         };
         assert!(!resp.success);
         assert_eq!(resp.error.as_deref(), Some("timeout"));
@@ -839,6 +850,7 @@ mod tests {
             owner: Some("alice".into()),
             visibility: Visibility::Global,
             shares: vec![Grant::user("bob", GrantLevel::Manage)],
+            transferred: false,
         };
         let json = serde_json::to_string(&skill).unwrap();
         let parsed: InstalledWasmSkill = serde_json::from_str(&json).unwrap();
@@ -953,6 +965,7 @@ mod tests {
             owner: owner.map(str::to_string),
             visibility,
             shares: Vec::new(),
+            transferred: false,
         }
     }
 

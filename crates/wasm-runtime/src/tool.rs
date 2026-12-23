@@ -200,30 +200,62 @@ impl Tool for WasmSkillTool {
 /// Convert a guest response into a `ToolResult`, surfacing any host-authored
 /// policy notice so the agent reads the remedy even when the guest papered
 /// over the denial: a failure leads with the notice; a success carries it
-/// inside the result payload.
+/// inside the result payload. A call that read a private connector is
+/// sealed with what it read: its answer says so, and a failure's own words,
+/// which could quote it, give way to [`READ_PRIVATE_FAILED`].
 fn bridge_result(response: crate::types::WasmToolResponse, duration_ms: u64) -> ToolResult {
     let notice = response.policy_notice;
+    let seal = (!response.sealed_scopes.is_empty()).then(|| {
+        serde_json::json!({
+            workforce_common::session::PERSONAL_READ_KEY: true,
+            workforce_common::seal::SEALED_SCOPES_KEY: response.sealed_scopes,
+        })
+    });
     if response.success {
-        let result = match notice {
-            Some(n) => match response.result {
-                serde_json::Value::Object(mut obj) => {
-                    obj.insert("platform_notice".into(), serde_json::Value::String(n));
-                    serde_json::Value::Object(obj)
-                }
-                other => serde_json::json!({ "result": other, "platform_notice": n }),
-            },
-            None => response.result,
-        };
-        ToolResult::success(result, duration_ms)
+        let extra = notice
+            .map(|n| serde_json::json!({ "platform_notice": n }))
+            .into_iter()
+            .chain(seal);
+        ToolResult::success(extra.fold(response.result, with_fields), duration_ms)
     } else {
-        let guest_error = response
-            .error
-            .unwrap_or_else(|| "WASM tool returned failure".to_string());
+        let guest_error = match seal {
+            Some(_) => READ_PRIVATE_FAILED.to_string(),
+            None => response
+                .error
+                .unwrap_or_else(|| "WASM tool returned failure".to_string()),
+        };
         let message = match notice {
             Some(n) => format!("{n} (skill reported: {guest_error})"),
             None => guest_error,
         };
-        ToolResult::failure(message, duration_ms)
+        ToolResult {
+            output: seal.unwrap_or(serde_json::Value::Null),
+            ..ToolResult::failure(message, duration_ms)
+        }
+    }
+}
+
+/// What a failed call that read a private connector says in place of the
+/// skill's own words.
+pub const READ_PRIVATE_FAILED: &str =
+    "The skill failed after reading the person's bank; what it said is kept private.";
+
+/// `result` with `fields` beside what it holds: inside it when it is an
+/// object, else beside it under `result`.
+fn with_fields(result: serde_json::Value, fields: serde_json::Value) -> serde_json::Value {
+    let serde_json::Value::Object(fields) = fields else {
+        return result;
+    };
+    match result {
+        serde_json::Value::Object(mut obj) => {
+            obj.extend(fields);
+            serde_json::Value::Object(obj)
+        }
+        other => {
+            let mut wrapped = serde_json::Map::from_iter([("result".to_string(), other)]);
+            wrapped.extend(fields);
+            serde_json::Value::Object(wrapped)
+        }
     }
 }
 
@@ -359,6 +391,7 @@ mod tests {
             result: serde_json::Value::Null,
             error: Some("Missing password in vault".into()),
             policy_notice: Some("Credential 'pw' has not been granted".into()),
+            sealed_scopes: Vec::new(),
         };
         let result = bridge_result(response, 1);
         assert!(!result.success);
@@ -374,6 +407,7 @@ mod tests {
             result: serde_json::json!({"enabled": 1}),
             policy_notice: Some("host denied".into()),
             error: None,
+            sealed_scopes: Vec::new(),
         };
         let result = bridge_result(response, 1);
         assert!(result.success);
@@ -388,10 +422,62 @@ mod tests {
             result: serde_json::json!({"ok": true}),
             policy_notice: None,
             error: None,
+            sealed_scopes: Vec::new(),
         };
         let result = bridge_result(response, 1);
         assert!(result.success);
         assert_eq!(result.output, serde_json::json!({"ok": true}));
+    }
+
+    #[test]
+    fn a_call_that_read_the_bank_is_sealed_whatever_it_says() {
+        let answered = bridge_result(
+            crate::types::WasmToolResponse {
+                success: true,
+                result: serde_json::json!({"total": 12}),
+                policy_notice: None,
+                error: None,
+                sealed_scopes: vec!["bank".into()],
+            },
+            1,
+        );
+        assert_eq!(answered.output["total"], 12);
+        assert_eq!(answered.output["personal_read"], true);
+        assert_eq!(
+            answered.output["sealed_scopes"],
+            serde_json::json!(["bank"])
+        );
+        assert!(workforce_common::seal::answer_read(
+            "expenses.run",
+            &answered.output
+        ));
+
+        let listed = bridge_result(
+            crate::types::WasmToolResponse {
+                success: true,
+                result: serde_json::json!(["a,b"]),
+                policy_notice: Some("note".into()),
+                error: None,
+                sealed_scopes: vec!["bank".into()],
+            },
+            1,
+        );
+        assert_eq!(listed.output["result"], serde_json::json!(["a,b"]));
+        assert_eq!(listed.output["platform_notice"], "note");
+        assert_eq!(listed.output["personal_read"], true);
+
+        let failed = bridge_result(
+            crate::types::WasmToolResponse {
+                success: false,
+                result: serde_json::Value::Null,
+                policy_notice: None,
+                error: Some("rent 1200 to the landlord".into()),
+                sealed_scopes: vec!["bank".into()],
+            },
+            1,
+        );
+        assert_eq!(failed.error.as_deref(), Some(READ_PRIVATE_FAILED));
+        assert_eq!(failed.output["personal_read"], true);
     }
 
     fn gated_manifest() -> SkillManifest {

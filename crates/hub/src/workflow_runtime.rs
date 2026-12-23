@@ -10739,6 +10739,7 @@ mod tests {
             owner: None,
             visibility: Visibility::Global,
             shares: vec![],
+            transferred: false,
         };
         assert_eq!(
             approval_gated_tool_steps(&def, &[skill(true)]),

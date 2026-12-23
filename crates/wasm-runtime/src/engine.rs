@@ -363,6 +363,7 @@ fn execute_handler_sync(
         document_store: crate::types::skill_document_store(),
         host_response: None,
         policy_notice: None,
+        sealed: Default::default(),
         store_limits: wasmtime::StoreLimitsBuilder::new()
             .memory_size(MAX_GUEST_MEMORY_BYTES)
             .build(),
@@ -494,6 +495,9 @@ fn execute_handler_sync(
     // Host-authoritative: overwrite whatever the guest put there, so a skill
     // can never fabricate a platform notice.
     response.policy_notice = store.data_mut().policy_notice.take();
+    response.sealed_scopes = std::mem::take(&mut store.data_mut().sealed)
+        .into_iter()
+        .collect();
 
     Ok(response)
 }

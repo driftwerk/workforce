@@ -1387,6 +1387,7 @@ description = "ping"
             owner: owner.map(str::to_string),
             visibility: Visibility::Private,
             shares: Vec::new(),
+            transferred: false,
         }
     }
 
