@@ -28,7 +28,7 @@ mod words;
 
 pub use connection::{Connection, Event, Hello, Paired, Welcome};
 pub use frame::{Priority, ResetReason, StreamId, MAX_CHUNK};
-pub use handshake::{Access, Admission, Introduction};
+pub use handshake::{phone_name, Access, Admission, Introduction};
 pub use keys::{ApprovalKey, LinkKeys, OfferKey, PublicKey, RoomId, Secret, Who};
 pub use session::MAX_MESSAGE;
 pub use streams::{MAX_STREAMS, WINDOW};

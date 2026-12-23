@@ -345,7 +345,7 @@ CREATE TABLE feed_watches (feed uuid NOT NULL REFERENCES entries ON DELETE CASCA
 `shared` (rather than a `scope` column) keeps the identity schema guard's naming rule: only `entries.owner` and `feed_watches.person` name people, and both are claimed by a new `Library` identity category.
 
 - **Phase 3:** `V002__dashboards.sql` adds `dashboards(id, owner, name, layout jsonb, theme, revision, …)` and `placements(dashboard, area, hub, item, follow)`. The refresh loop's "or placed" clause then joins placements made on this hub.
-- **Phase 4:** `V003__actions.sql` adds `action_log(id, owner, app, version, action, call jsonb, undo jsonb, done_at, undone_at)`.
+- **Phase 4:** `V005__actions.sql` adds `action_log(id, owner, app, version, action, call jsonb, undo jsonb, done_at, undone_at)`.
 
 **Identity merge and delete.** A new `Library` category in the identity lifecycle calls `reassign(from, into)` and `forget(owner)`:
 - merge moves the items, renaming a clashing name to "Name (2)", with both people's save locks held;
@@ -473,7 +473,7 @@ The refresh loop and the preview tool reach it through one `Runner` trait, `HubR
    - `@workforce/rich`: `validateWidget`, `WfWidget`, `WfStat`, `WfBars` and `WfChips`.
    - Desk: the Library view, `useLibrary` and `useFeeds`, and the live `library_changed` signal.
 3. **Dashboards.** Hub V002 and the `dashboard.*` tools and routes. Desk: the sidebar section, `DashboardView`, layout presets, the edit drawer, drag and drop and the theme override.
-4. **Apps and actions.** Hub V003, `library.save_app`, the act and undo routes, and the click-as-go-ahead with Undo. Desk: the Apps section, `AppView` and the sandboxed custom view.
+4. **Apps and actions.** Hub V005, `library.save_app`, the act and undo routes, and the click-as-go-ahead with Undo. Desk: the Apps section, `AppView` and the sandboxed custom view.
 5. **Inline in chat.** `library.show`, the `widget` and `app` directives in Desk, remote resolution from the message's hub, the offline state, Add to a dashboard and Copy to my Library with linked feeds.
 6. **The Floor's pieces as built-in widgets, then the Floor retired.**
    - Built-in `stream` feeds, served by the hub itself rather than a tool: sessions right now, plans and usage, approvals and needs you, pipeline runs.

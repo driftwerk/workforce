@@ -156,7 +156,9 @@ impl Desk {
     }
 
     pub async fn list_state(&self, prefix: &str, values: bool) -> Result<Vec<Listed>, DeskError> {
-        Ok(self.store().list_state(prefix, values).await?)
+        let mut listed = self.store().list_state(prefix, values).await?;
+        listed.retain(|e| !e.key.starts_with(RESERVED));
+        Ok(listed)
     }
 }
 
@@ -380,6 +382,14 @@ mod tests {
             assert_eq!((status, &got["value"]), (StatusCode::OK, &layout));
             assert!(got["updatedAt"].is_string());
 
+            fresh
+                .put_state("desk.groups.bounded", &json!(true))
+                .await
+                .unwrap();
+            for all in ["/api/desk/state", "/api/desk/state?prefix=desk.groups."] {
+                let (_, listed) = call(&app, "GET", all, None).await;
+                assert!(!listed.to_string().contains("desk.groups."), "{listed}");
+            }
             let (_, listed) = call(&app, "GET", "/api/desk/state?prefix=layout/", None).await;
             let keys: Vec<_> = listed
                 .as_array()

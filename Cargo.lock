@@ -12348,6 +12348,7 @@ dependencies = [
  "workforce-build-support",
  "workforce-common",
  "workforce-core",
+ "workforce-phone-link",
  "workforce-postgres",
 ]
 
@@ -12520,6 +12521,7 @@ dependencies = [
  "workforce-orchestrator",
  "workforce-pairing",
  "workforce-permissions",
+ "workforce-phone-link",
  "workforce-policy",
  "workforce-postgres",
  "workforce-projects",

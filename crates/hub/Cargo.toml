@@ -210,6 +210,7 @@ curve25519-dalek = "4"
 workforce-hub-core = { path = "../hub-core", features = ["test-support"] }
 workforce-hub = { path = ".", features = ["test-support"] }
 workforce-agent = { path = "../agent-runtime", features = ["s3", "test-support"] }
+workforce-phone-link = { workspace = true }
 tempfile = "3"
 tower = "0.5"
 wiremock = "0.6"

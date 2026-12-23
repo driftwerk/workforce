@@ -7,16 +7,16 @@ use eyre::{eyre, Context, Result};
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{GenericClient, Row, Transaction};
 use uuid::Uuid;
-use workforce_common::session::reassigned_channel;
+use workforce_common::session::{reassigned_channel, SessionAttachment};
 use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
 
 use super::{
     owned_by, BossStore, ChannelState, Charge, Child, Conversation, Held, HeldKind, Holder,
-    ItemKind, ItemState, Keeping, NewNotice, Notice, NoticeKind, NoticeState, Opened, Pause,
-    PauseWhy, Pausing, RoundupSlot, RoundupState, SetBy, SlackThread, Tally, Transcript,
-    UpdateSettings, Watch, WatchKind, WorkItem,
+    ItemKind, ItemState, Keeping, LineWaits, NewNotice, NewSlackLine, Notice, NoticeKind,
+    NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot, RoundupState, SetBy, SlackDone,
+    SlackLine, SlackThread, Tally, Transcript, UpdateSettings, Watch, WatchKind, WorkItem,
 };
 use crate::boss::channels::MAX_OPEN;
 use crate::boss::BossKey;
@@ -399,6 +399,55 @@ fn slack_thread_of(row: &Row) -> Result<SlackThread> {
         ts: row.try_get("ts")?,
         claimed_at: row.try_get("claimed_at")?,
     })
+}
+
+fn slack_line_of(row: &Row) -> Result<SlackLine> {
+    Ok(SlackLine {
+        id: row.try_get("id")?,
+        line: NewSlackLine {
+            conversation: row.try_get("conversation")?,
+            key: row.try_get("key")?,
+            said_at: row.try_get("said_at")?,
+            workspace: row.try_get("workspace")?,
+            channel: row.try_get("channel")?,
+            thread: row.try_get("thread")?,
+            done: serde_json::from_value(row.try_get("done")?)?,
+        },
+        missed: row
+            .try_get::<_, Option<serde_json::Value>>("missed")?
+            .map(serde_json::from_value)
+            .transpose()?,
+        fetched: row
+            .try_get::<_, Option<serde_json::Value>>("fetched")?
+            .map(serde_json::from_value)
+            .transpose()?,
+        tries: row.try_get("tries")?,
+        taken_in_at: row.try_get("taken_in_at")?,
+        unfetched_since: row.try_get("unfetched_since")?,
+        holder: row.try_get("holder")?,
+    })
+}
+
+/// `done` as it is kept: the person's words with their identifiers masked,
+/// as the inbox keeps them ([`record_in`]).
+fn kept_done(done: &SlackDone) -> Result<serde_json::Value> {
+    let mut done = done.clone();
+    if let SlackDone::Wrote { text, .. } | SlackDone::Edited { text, .. } = &mut done {
+        *text = workforce_common::financial::masked_text(text);
+    }
+    Ok(serde_json::to_value(done)?)
+}
+
+/// Has every other writer of `conversation`'s Slack line wait for `tx`;
+/// whether there is such a conversation.
+async fn line_locked(tx: &Transaction<'_>, conversation: Uuid) -> Result<bool> {
+    Ok(tx
+        .query_opt(
+            "SELECT id FROM conversations WHERE id = $1 FOR NO KEY UPDATE",
+            &[&conversation],
+        )
+        .await?
+        .is_some())
 }
 
 fn update_settings_of(row: &Row) -> Result<UpdateSettings> {
@@ -1238,7 +1287,18 @@ impl BossStore for PostgresBossStore {
                 }
             }
         }
-        Ok(removed)
+        // The person's words, and nobody's to give in all that time.
+        let lost: Vec<Uuid> = self
+            .many(
+                "DELETE FROM slack_line WHERE taken_in_at < $1 RETURNING conversation",
+                &[&before],
+                |row| Ok(row.try_get(0)?),
+            )
+            .await?;
+        for conversation in &lost {
+            tracing::error!(%conversation, "something the person did in a boss's Slack thread was dropped: its boss was never back to be given it");
+        }
+        Ok(removed + lost.len() as u64)
     }
 
     async fn seen_running(&self, sessions: &[Uuid], holder: &str, holds: Duration) -> Result<()> {
@@ -2094,5 +2154,157 @@ impl BossStore for PostgresBossStore {
             )
             .await?
             == 1)
+    }
+
+    async fn put_line(&self, line: &NewSlackLine) -> Result<bool> {
+        let done = kept_done(&line.done)?;
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        if !line_locked(&tx, line.conversation).await? {
+            return Err(missing(line.conversation));
+        }
+        let kept = tx
+            .execute(
+                "INSERT INTO slack_line \
+                     (conversation, key, said_at, workspace, channel, thread, done) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (conversation, key) DO NOTHING",
+                &[
+                    &line.conversation,
+                    &line.key,
+                    &line.said_at,
+                    &line.workspace,
+                    &line.channel,
+                    &line.thread,
+                    &done,
+                ],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(kept == 1)
+    }
+
+    async fn take_line(
+        &self,
+        conversation: Uuid,
+        holder: Uuid,
+        lease: Duration,
+    ) -> Result<Option<SlackLine>> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        if !line_locked(&tx, conversation).await? {
+            return Ok(None);
+        }
+        // A statement of its own, so it reads what the lock waited for.
+        let taken = tx
+            .query_opt(
+                "UPDATE slack_line SET holder = $2, tries = tries + 1, \
+                     held_until = clock_timestamp() + make_interval(secs => $3::double precision) \
+                 WHERE id = (SELECT id FROM slack_line WHERE conversation = $1 \
+                             ORDER BY said_at, id LIMIT 1) \
+                   AND NOT EXISTS (SELECT 1 FROM slack_line WHERE conversation = $1 \
+                                   AND held_until > clock_timestamp()) \
+                 RETURNING *",
+                &[&conversation, &holder, &lease.as_secs_f64()],
+            )
+            .await?;
+        tx.commit().await?;
+        taken.as_ref().map(slack_line_of).transpose()
+    }
+
+    async fn renew_line(&self, id: i64, holder: Uuid, lease: Duration) -> Result<bool> {
+        Ok(self
+            .changed(
+                "UPDATE slack_line SET \
+                     held_until = clock_timestamp() + make_interval(secs => $3::double precision) \
+                 WHERE id = $1 AND holder = $2 AND held_until > clock_timestamp()",
+                &[&id, &holder, &lease.as_secs_f64()],
+            )
+            .await?
+            == 1)
+    }
+
+    async fn fetching_line(&self, id: i64, holder: Uuid) -> Result<Option<i32>> {
+        let begun = self
+            .pool
+            .get()
+            .await?
+            .query_opt(
+                "UPDATE slack_line SET fetches = fetches + 1, unfetched_since = NULL \
+                 WHERE id = $1 AND holder = $2 \
+                 RETURNING fetches",
+                &[&id, &holder],
+            )
+            .await?;
+        Ok(begun.map(|row| row.try_get(0)).transpose()?)
+    }
+
+    async fn note_line(
+        &self,
+        id: i64,
+        holder: Uuid,
+        missed: &[String],
+        fetched: Option<&[SessionAttachment]>,
+    ) -> Result<bool> {
+        let missed = serde_json::to_value(missed)?;
+        let fetched = fetched.map(serde_json::to_value).transpose()?;
+        Ok(self
+            .changed(
+                "UPDATE slack_line SET missed = $3, fetched = $4 WHERE id = $1 AND holder = $2",
+                &[&id, &holder, &missed, &fetched],
+            )
+            .await?
+            == 1)
+    }
+
+    async fn leave_line(&self, id: i64, holder: Uuid, unreached: bool) -> Result<bool> {
+        Ok(self
+            .changed(
+                "UPDATE slack_line SET holder = NULL, held_until = NULL, tries = tries - 1, \
+                     fetches = CASE WHEN $3 THEN fetches ELSE GREATEST(fetches - 1, 0) END, \
+                     unfetched_since = CASE WHEN $3 THEN COALESCE(unfetched_since, now()) \
+                                            ELSE unfetched_since END \
+                 WHERE id = $1 AND holder = $2",
+                &[&id, &holder, &unreached],
+            )
+            .await?
+            == 1)
+    }
+
+    async fn drop_line(&self, id: i64, holder: Uuid) -> Result<bool> {
+        Ok(self
+            .changed(
+                "DELETE FROM slack_line WHERE id = $1 AND holder = $2",
+                &[&id, &holder],
+            )
+            .await?
+            == 1)
+    }
+
+    async fn line_waits(&self, conversation: Uuid) -> Result<Option<LineWaits>> {
+        let row = self
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT COALESCE(bool_or(held_until > clock_timestamp()), FALSE), \
+                        min(taken_in_at) \
+                 FROM slack_line WHERE conversation = $1",
+                &[&conversation],
+            )
+            .await?;
+        let held = row.try_get(0)?;
+        let since: Option<DateTime<Utc>> = row.try_get(1)?;
+        Ok(since.map(|since| LineWaits { held, since }))
+    }
+
+    async fn lines_waiting(&self, before: DateTime<Utc>) -> Result<Vec<Uuid>> {
+        self.many(
+            "SELECT DISTINCT conversation FROM slack_line l WHERE taken_in_at < $1 \
+             AND NOT EXISTS (SELECT 1 FROM slack_line h WHERE h.conversation = l.conversation \
+                             AND h.held_until > clock_timestamp())",
+            &[&before],
+            |row| Ok(row.try_get(0)?),
+        )
+        .await
     }
 }
