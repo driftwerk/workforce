@@ -679,6 +679,48 @@ async fn an_agents_turns_are_activity_and_its_question_needs_you() {
     .await;
 }
 
+/// A turn whose message is a command is activity by the command's name
+/// alone: what follows it may be a secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_is_activity_by_its_name_alone() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (scout, _llm) = agent(dir.path(), "scout", "Done.").await;
+        let state = hub(std::slice::from_ref(&scout));
+        let d = desk(pool, dir.path()).await;
+        let _crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        scout
+            .process_message(
+                "scheduler:j1:1",
+                "scheduler",
+                "cmd: secret bank_key hunter2",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let events = eventually("the turn's events", async || {
+            let page = d.activity(Filter::All, None, 10).await.unwrap();
+            (page.events.len() >= 2).then_some(page.events)
+        })
+        .await;
+        assert_eq!(events[1].text, "started “cmd: secret”");
+        assert!(
+            events.iter().all(|e| !e.text.contains("hunter2")),
+            "{events:?}"
+        );
+    })
+    .await;
+}
+
 /// A turn run for a room (here a job answering to one, unattended) names
 /// the room on each of its events, so Activity opens it; a turn off Desk
 /// names none.
@@ -1123,12 +1165,26 @@ async fn overseeing_on(
     crew_agents: &[Arc<AgentService>],
     timing: Timing,
 ) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
+    let stop = CancellationToken::new();
+    overseeing_until(dir, d, reply, oversight, crew_agents, timing, stop).await
+}
+
+/// [`overseeing_on`], its crew's loops running until `stop`.
+async fn overseeing_until(
+    dir: &Path,
+    d: Desk,
+    reply: &str,
+    oversight: &str,
+    crew_agents: &[Arc<AgentService>],
+    timing: Timing,
+    stop: CancellationToken,
+) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
     let (overseer, llm) = agent(dir, "desk", reply).await;
     write_config(&overseer, oversight);
     let mut all = vec![Arc::clone(&overseer)];
     all.extend(crew_agents.iter().cloned());
     let state = hub(&all);
-    let crew = CrewHub::start(state, d.clone(), timing, CancellationToken::new());
+    let crew = CrewHub::start(state, d.clone(), timing, stop);
     crew.tooled(&overseer).await;
     let dm = overseer
         .sessions
@@ -2440,6 +2496,7 @@ mod items;
 mod learning;
 mod left_alone;
 mod logins;
+mod needs_approvals;
 mod needs_collect;
 mod needs_follow;
 mod needs_you;

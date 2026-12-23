@@ -175,7 +175,7 @@ impl AgentTurn {
             .unwrap_or_else(Uuid::new_v4);
         let session_id = session_id.unwrap_or_default().to_string();
         let turn = Turn {
-            task: crate::session_digest::first_sentence(origin.message),
+            task: crate::session_digest::first_sentence(&crate::commands::loggable(origin.message)),
             token: token.map(str::to_string),
             instance: Some(workforce_common::instance::process_instance_id().to_string()),
             ..opened(

@@ -89,7 +89,7 @@ pub(crate) enum DecideError {
 }
 
 /// The default service and the store routed approvals are kept in.
-fn kept_in(
+pub(crate) fn kept_in(
     registry: &AgentRegistry,
 ) -> Result<(Arc<AgentService>, Arc<dyn PendingApprovalStore>), DecideError> {
     let svc = registry.resolve(None).ok_or(DecideError::Unknown)?;
@@ -404,6 +404,7 @@ pub(crate) async fn decisions(
             &t.batch,
             &t.time_zone,
         )
+        .map(|offered| (offered, t.batch.as_str()))
     }) {
         None => None,
         Some(Ok(offered)) => Some(offered),
@@ -418,7 +419,7 @@ pub(crate) async fn decisions(
         Ok(decided) => decided,
         Err(_) => return refused(StatusCode::NOT_FOUND, "no approvals are kept on this hub"),
     };
-    let trusted_until = match trust.map(|(trust, zone)| {
+    let trusted_until = match trust.map(|((trust, zone), given)| {
         super::trust::grant(
             store.as_ref(),
             &svc.telemetry_store,
@@ -426,9 +427,24 @@ pub(crate) async fn decisions(
             zone,
             Utc::now(),
         )
+        .map(|until| (trust, given, until))
     }) {
         None => None,
-        Some(Ok(until)) => Some(until),
+        Some(Ok((trust, given, until))) => {
+            let covered: Vec<(String, PermissionChoice)> =
+                super::trust::covered(&state.registry, store.as_ref(), &trust, given, Utc::now())
+                    .into_iter()
+                    .map(|request_id| (request_id, PermissionChoice::AllowOnce))
+                    .collect();
+            if !covered.is_empty() {
+                if let Err(e) =
+                    decide_many(&state.registry, &covered, Decider::Person(&person)).await
+                {
+                    tracing::warn!(error = ?e, "the requests a trust for the day covers weren't allowed: they still wait on the person");
+                }
+            }
+            Some(until)
+        }
         Some(Err(e)) => {
             tracing::warn!(error = %e, "keeping a trust for the day failed");
             return refused(

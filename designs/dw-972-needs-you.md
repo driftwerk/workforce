@@ -605,7 +605,7 @@ Found by the hub from Desk's own state, with no provider and no model, as a coll
   - nothing has happened in it, by the person or by it, for `STALLED_AFTER = 3 hours`.
 - It becomes a `stalled` item keyed `left:<session>`, about that session. `left:` joins `SESSION_KEYS`, so the sessions setting governs it. It is not `stalled:`, which is the loop guard's own key, closed on every restart. Options: "Carry on with it" (Desk resumes it), "Hand it to Desk", "Drop it".
 - It settles by itself. The person taking part in the session after the item opened is `Outside("you went back to it.")`. The session carrying on, a boss taking it over, the session closing or a group's own boss taking it is `Gone`.
-- Plans waiting on the person are PR 4's (`plan:<id>:<revision>`).
+- Plans waiting on the person are PR 4's (`plan:_<id>_<revision>`).
 
 ### 5.10 Tickets (3b)
 
@@ -631,12 +631,65 @@ Desk migration V115 (after DW-983's V114), additive:
 
 Once every source makes items (3b), `SourceSetting.live` and Desk's "Desk doesn't collect from here yet" note go.
 
-## 6. Approvals and plans (PR 4, after DW-970 merges)
+## 6. Approvals and plans (PR 4)
 
-- **Approvals**: one item per DW-970 approval card, keyed `approval-card:<batch>`, kind `approval`. Its choices are the card's decisions. An answer goes through their decisions route, and their card's own state settles the item.
-- **Session requests**: the requests left to the person (`approval_left_open`) already arrive as kind `approval` in PR 1.
-- **Plans** waiting on the person (`Plan::awaiting`): an item keyed `plan:<id>:<revision>`, kind `approval`. It is answered with the plan decision, and it closes when the plan is approved, changed again or dropped.
-- **Ordering**: this PR waits for DW-970 because both touch `desk_floor.rs`, the plan decide path, `approvals/*` and `core/src/desk.rs`. It is built on main after their merge, so their files are never edited in parallel.
+Every pending approval the person can decide on their Desk hub is an item of their list: a grouped approval card (DW-970), so every unattended ask (DW-968) and every connector write ask, and a plan or a change of one waiting on their go-ahead. A session's own request a boss's turn left to them is already one (`approval:`, PR 1). The Floor's other asks (a settings file changed outside the hub, a breaker, an agent elsewhere handing work) are not approvals of an agent's call or plan, and stay as they are. The build rules of PR 1 to 3 hold: no TODOs or partial implementations, idiomatic functional code in the existing patterns, no comment that isn't strictly needed, no duplicated code, state only in Postgres, and tests for every rule (§8).
+
+### 6.1 One item per card, one per plan revision (`workforce_desk::needs_you::approvals`, pure)
+
+- **A card** is one epoch of a batch: the card that stands from its opener's `since` until none of it is pending. Its key is `approval-card:_<batch>_<card>_<since>`, `card` being the card's message id without hyphens and `since` in microseconds. Each key is one word after its family, so masking identifiers in stored text never touches the long hex and digit runs in it. A batch id outlives its cards, so keying by it would merge a new card into an item not yet settled; the card's own key never does.
+- **A plan** waits at one revision: `plan:_<id>_<revision>`, the id without hyphens. A change of it is a new revision and a new item.
+- `Decided::of(key) -> Option<Decided>` reads either key back (`Decided::Card { batch, card, since }` or `Decided::Plan { id, revision }`). An item with one is **decided only by its decisions**:
+  - its answer is a decision (§6.3), never words to the boss;
+  - it can't be dismissed, marked done, left to Desk or taken back (`undo` is false), and its boss can't settle or close it (`persons_own`), at any level, Act fully included; the nightly sweep leaves it, as it leaves the person's other own items;
+  - it can be snoozed and woken.
+- Both families come from **agents** (`NeedsFrom::of` already maps them there), so the agents setting governs them: on and off, and their loudness.
+- `NeedsItem` gains `approval: Option<CardRef { batch, since, card }>` and `plan: Option<PlanRef { id, revision }>`, from the key, so Desk draws the card the decision is made on (§6.6).
+- Choices: a card offers "Approve all" and "Deny all"; a plan's first revision "Approve and run"; a change "Approve the change" and "Keep the plan as it is". A first revision has no deny: turning one down leaves it proposed, still waiting (`decide_plan`), so the item would stay.
+
+### 6.2 The items (`desk_crew/needs_approvals.rs`)
+
+`CrewHub::sync_approvals()` keeps the items in step with what waits, from Postgres alone, so it is safe on any number of replicas and catches everything however it moved (a card's decisions, the Floor, Slack, an expiry, a trust, a plan approved in its card or in words, a newer revision, a drop):
+
+1. **Cards.** The person's pending requests (`pending_for(person, now)`) on a card, grouped by card. A card's boss is the card's agent when that is an overseer (it opened in that boss's chat), else the overseer the asking agent answers to (`answers_to`), else the main boss.
+2. **Plans.** The plans that await the person (`Plan::awaiting`), each kept by its own boss.
+3. **Open.** Each that has no open item gets one (`item_open`, first-wins on the unique key):
+   - `kind: Ask`, `needs: approval`, `said: true`;
+   - the title is the card's sentence for one call ("Robin wants to explain a bank transaction in FreeAgent"), or the Floor's line for the plan ("Approve Desk's plan: …", "Plan change: …"); the text is what the card says (where it came from and why);
+   - `source` is the asking agent, or the plan's boss;
+   - `holding_up` says what waits: "The Daily books job waits on your answer." (the run's source, else the agent), or "Desk's plan waits on your go-ahead.", so it is blocking and nudged;
+   - **its card**: a card that stands in its boss's DM is the item's card already, so nothing more is posted: the item is anchored to the card's message and its opening popup is sent (`opening` below, `send`, keyed `needs:<item>`). A plan whose card for that revision is in its boss's DM is anchored to that card the same way. A card elsewhere (the agent's own chat, or a live conversation the request was made in), and a plan with no card in the DM yet, get their own card in the boss's DM with `post_item`, as `approval_left_open` does, and the popup rides that card.
+   - **One alert**: the item's popup is the one alert of a card or a plan. While the agents setting is on, an approval card is posted quiet (`notify: false`, `approvals::card::weighed`, so its reposts match), and so is a plan's card while the plan waits on the person (`post_plan`). With the setting off there is no item, and each card notifies as before.
+4. **Settle.** Each open item of these families whose thing no longer waits is closed:
+   - a card with nothing pending: by the person, when they resolved any of it, with the fold's words ("You approved 10 and denied 2."); else as lapsed ("It was settled without you." or "It lapsed.");
+   - a plan no longer awaiting at that revision: by the person when it is approved at it ("You approved it."); else lapsed ("A newer version of the plan replaced it.", "The plan was dropped.").
+   - `settle_alerts` then settles their popups in the same pass.
+
+`pops_up` and the new path share one `CrewHub::opening(item)`: the opening popup's `Sending` when the item is open in the list and its source's loudness is `right_away`. `pops_up` rides it on a card being saved; `send_opening` sends it on its own for a card already in the DM.
+
+It runs in every minute's look, after `collect_needs` and before `nudge_needs`, and at once whenever approvals move: `approvals::approvers_changed`, which every claim, join and resolution already calls, also wakes it on every crew of the hub (`desk_crew::approvals_moved`). A Needs-you decision runs it before answering.
+
+### 6.3 The person's decision
+
+`answer_item` (the DM card's buttons and the Needs-you form both reach it) answers an item decided only by its decisions through them, before anything closes:
+- **A card**: the card's pending requests, read now, are decided with `decide_many(…, Decider::Person(person))`, the same first-wins claim, grouped resumes and audit as the card's own buttons. "Approve all" allows each once; "Deny all" denies each. Any other answer is refused in words ("Approve all or deny all here, or pick some on the card.").
+- **A plan**: `decide_plan(id, revision, allow, None, By::you())`, as the Floor and the plan card decide it. A newer revision is refused in words ("It changed since: answer the newer one.").
+- Then `sync_approvals` closes the item from what was decided. Nothing is said to the boss: a decision reaches the run, or the plan, by itself.
+
+### 6.4 "Don't ask again today" settles what it covers (a change to DW-970)
+
+Today a trust only stops asks that come after it. Granted from one card, the requests already waiting that it would have let through go on asking on other cards (the same agent, action and connection asked elsewhere). With approvals as items they would stay in the list after the person said not to ask. So `POST /api/approvals/decisions` with `trust_today`, once the trust is kept, also allows every other request of the person's that the same trust covers (`trust::covered`: pending, theirs alone, on a card other than the one the trust was given from, and `offered` gives exactly this trust for it), with the same `decide_many` as the person. The requests of the card the trust was given from are left as the person decided them there, so one they left unticked still waits. Their cards fold, and `sync_approvals` settles their items. A request the trust doesn't cover (another approver named, not undoable) is never touched.
+
+### 6.5 Act fully
+
+The boss gets no new way to decide: the only ways an approval or plan item ends are the person's decision (anywhere), the request lapsing, or the plan moving on. `decide` takes approvers only, and no crew or boss tool reaches it (DW-968 §5). `persons_own` keeps the boss's settle and close tools off these items, and Desk's form offers no "You decide, Desk" for them.
+
+### 6.6 Desk (PR 4)
+
+- `Need` gains `approval?: { batch, since, card }` and `plan?: { id, revision }`.
+- `DecisionCard` of an open item with `approval` draws the existing `BatchCard` (the live table, Approve selected, Approve all, Deny all and the trust box) in place of the choices and Answer; with `plan`, the existing `PlanCard` of that revision. `PlanCard` reads this computer's hub alone, so a plan item kept on another hub shows its own choices instead, and says plainly that the whole plan is on that hub. Snooze stays. There is no second table and no second plan view.
+- "Not needed any more", "You decide, Desk" and the box for an answer in other words are not shown for them.
+- `hub.ref` is pinned to the hub PR's head.
 
 ## 7. Delivery
 
@@ -648,7 +701,7 @@ Stacked PRs. Each comes as a hub and Desk pair, with Desk's `hub.ref` pinned to 
 | 2 | V113, nudges, the morning roundup, cadence `needs_you_roundup`, source settings and their routes, `needs_you_from` in the cadence tool | Roundup rows, Snoozed fold wake, Settings → Needs you, the roundup time in the boss's update settings |
 | 3a | V115, the collector, the reading's kinds, email and Slack, their adapter additions, private items | Email and Slack live, the Slack message pill |
 | 3b | Calendar, `crew.ask_person` kind promise and its prompt line, stalled work (`STALLED_AFTER`), tickets | Every source live, the note gone, the invite and ticket pills |
-| 4 | Approval cards and plans as items | Approval and plan choices on the card |
+| 4 | Approval cards and plans as items, their sync, decisions and trust | The batch and plan cards on the decision card |
 
 ## 8. Tests
 
@@ -720,9 +773,14 @@ Stacked PRs. Each comes as a hub and Desk pair, with Desk's `hub.ref` pinned to 
 - tickets: assigned, scope, blocked, due, and each way it settles.
 
 **Hub, PR 4**:
-- one item per approval card;
-- its answer decides every request on the card;
-- a plan's item closes on approval, on a new revision (replaced by the next one) and on drop.
+- `Decided::of` reads both keys back and refuses others; `NeedsFrom::of` maps both families to agents;
+- an item decided only by its decisions: no undo, no dismiss, no delegate, no boss settle; snooze works;
+- one item per card: requests that join add none; a card that folds and a new one that opens are two items; two replicas syncing at once make one item and one popup;
+- a card in the boss's DM is the item's anchor and posts nothing more; one elsewhere posts the item's card in the boss's DM;
+- the item's answer decides every pending request on the card, as the person, and the item closes with the fold's words; a card decided on its own buttons, on the Floor or lapsing settles the item and its popup;
+- a trust for the day allows the other pending requests it covers, and leaves those it doesn't;
+- a plan's item: one per revision, answered with the plan decision, closed on approval, on a new revision and on drop;
+- the agents source switched off makes no item.
 
 **Desk**, vitest beside the source, and an e2e in the style of `channels.e2e.test.tsx`:
 - the sidebar groups, order and count, and the count while the section is open;

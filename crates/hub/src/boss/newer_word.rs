@@ -49,6 +49,14 @@ pub fn turn_id(conversation: Uuid, n: i64) -> String {
     format!("{conversation}:{n}")
 }
 
+/// Ends the id what a turn answers for is given under ([`answering`]).
+pub const ANSWERING: &str = ":answering";
+
+/// The id `turn` is given what the turn it answers for was given under.
+pub fn answering(turn: &str) -> String {
+    format!("{turn}{ANSWERING}")
+}
+
 /// Whether notices given as `given` went to `turn` or one of its
 /// follow-ups.
 pub fn given_to_turn(given: &str, turn: &str) -> bool {

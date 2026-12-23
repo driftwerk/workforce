@@ -3305,7 +3305,7 @@ pub fn spawn_slack_dispatch_loop(
                         let trimmed = text.trim().to_lowercase();
                         let is_approve = trimmed.starts_with("approve ");
                         let is_reject = trimmed.starts_with("reject ");
-                        if is_approve || is_reject {
+                        if playbook_display.is_none() && (is_approve || is_reject) {
                             let request_id = text
                                 .trim()
                                 .split_once(' ')
@@ -3361,7 +3361,7 @@ pub fn spawn_slack_dispatch_loop(
                     // run. If this human has work in flight (here or elsewhere),
                     // answer from the live snapshot and bail before the
                     // hard-stop/spawn path. Idle → fall through to `/status`.
-                    if crate::commands::is_status_query(&text) {
+                    if playbook_display.is_none() && crate::commands::is_status_query(&text) {
                         if let Some(reply) = build_status_reply(&svc, &session_key, &user).await {
                             let reply_thread = thread_ts.clone().or_else(|| message_ts.clone());
                             send_to_surfaces(&surfaces, &channel, &reply_thread, &reply, None)
@@ -3381,7 +3381,7 @@ pub fn spawn_slack_dispatch_loop(
                     // re-spawns a turn that resumes the very work being stopped. Only
                     // intercepts when there is work in scope; otherwise falls through
                     // to a normal turn (a missed stop is the status quo).
-                    if crate::commands::is_stop_intent(&text) {
+                    if playbook_display.is_none() && crate::commands::is_stop_intent(&text) {
                         // A top-level stop is channel-wide; a stop inside a thread is
                         // scoped to that thread.
                         let scope_thread = thread_ts.clone();
