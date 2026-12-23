@@ -54,6 +54,7 @@ impl Kept {
                 frame: None,
                 fingerprint: None,
                 error: None,
+                needs_grant: None,
                 failures: 0,
                 sealed_scopes: Vec::new(),
                 fetched_at: None,
@@ -380,15 +381,19 @@ impl LibraryStore for MemoryLibrary {
                 snapshot.frame = Some(frame.clone());
                 snapshot.fingerprint = Some(print);
                 snapshot.error = None;
+                snapshot.needs_grant = None;
                 snapshot.failures = 0;
                 snapshot.sealed_scopes.clone_from(sealed_scopes);
                 snapshot.fetched_at = Some(*fetched_at);
                 snapshot.next_at = *next_at;
                 changed
             }
-            Settled::Failed { error, next_at } | Settled::Waiting { error, next_at } => {
-                let changed = snapshot.error.as_deref() != Some(error.as_str());
+            Settled::Failed { error, next_at, .. } | Settled::Waiting { error, next_at } => {
+                let needs_grant = settled.needs_grant().map(str::to_string);
+                let changed = snapshot.error.as_deref() != Some(error.as_str())
+                    || snapshot.needs_grant != needs_grant;
                 snapshot.error = Some(error.clone());
+                snapshot.needs_grant = needs_grant;
                 snapshot.failures += i32::from(matches!(settled, Settled::Failed { .. }));
                 snapshot.next_at = *next_at;
                 changed
@@ -401,6 +406,24 @@ impl LibraryStore for MemoryLibrary {
         let was = kept.watches.len();
         kept.watches.retain(|_, until| *until >= before);
         Ok(u64::try_from(was - kept.watches.len()).unwrap_or(u64::MAX))
+    }
+
+    async fn granted(&self, skill: &str, owner: Option<&str>, at: DateTime<Utc>) -> Result<u64> {
+        let mut kept = self.kept();
+        let Kept {
+            entries, snapshots, ..
+        } = &mut *kept;
+        let waiting = snapshots.values_mut().filter(|row| {
+            row.snapshot.needs_grant.as_deref() == Some(skill)
+                && entries.iter().any(|e| {
+                    e.id == row.snapshot.feed && owner.is_none_or(|owner| e.owner == owner)
+                })
+        });
+        Ok(waiting.fold(0, |made, row| {
+            row.snapshot.next_at = at;
+            row.snapshot.failures = 0;
+            made + 1
+        }))
     }
 
     async fn dashboards(&self, owner: &str) -> Result<Vec<Dashboard>> {

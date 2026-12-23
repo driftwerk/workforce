@@ -210,10 +210,10 @@ op follows, and both exist only on a hub that runs workflows.
     started, how many were skipped at the workflow's concurrency cap and how
     many could not start. A run that starts and then fails counts as started.
 
-  Workers and schedule runs are what this hub process has seen since it
-  started, and it keeps only the latest 100 scheduled runs across every
-  schedule. After a restart they begin again, and `last_12.considered` says
-  how many runs were counted.
+  Workers are what this hub process has heard since it started. Schedule runs
+  come from the [run history](/docs/concepts/schedules#run-history), and
+  `last_12.considered` says how many were counted. `last_12` is `null` when the
+  history can't be read.
 
 A skill declares each op it calls by its exact name in `[[permissions]]`,
 such as `pipeline.runs` and `pipeline.facts`.
