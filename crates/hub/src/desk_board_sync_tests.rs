@@ -419,7 +419,7 @@ pub(crate) async fn remote_hub(
     allow: &[&str],
     except: &[&str],
 ) -> RemoteHub {
-    let fx = fixture(true);
+    let (fx, devices) = crate::remote_mcp::testing::fixture_with_devices(true);
     with_agents(&fx, dir, &["default"]).await;
     let jira: Shared = Arc::default();
     let service = fx.state.registry.default_agent().unwrap();
@@ -427,7 +427,7 @@ pub(crate) async fn remote_hub(
     for name in workforce_desk::board_sync::LINEAR_TOOLS {
         service.tools.register(Arc::new(FakeLinearTool(name)));
     }
-    serve_remote(fx, allow, jira, None).await
+    serve_remote(fx, allow, jira, Some(devices)).await
 }
 
 /// A remote hub of two agents, each with tools of its own: the default
@@ -671,11 +671,13 @@ impl LocalHub {
     }
 
     /// Links the remote hub as `atlas`, with its member's token.
+    /// Link `remote` as Desk links a hub it signed in to: under the token
+    /// a Desk paired to it mints.
     pub(crate) async fn link_atlas(&self, remote: &RemoteHub) -> (StatusCode, Value) {
         self.send(
             "PUT",
             "/api/desk/sync-hubs/atlas",
-            json!({ "name": "Atlas", "url": remote.url, "token": remote.token }),
+            json!({ "name": "Atlas", "url": remote.url, "token": remote.device_token }),
         )
         .await
     }
