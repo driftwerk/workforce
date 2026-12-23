@@ -22,13 +22,13 @@ use std::sync::OnceLock;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use chrono::TimeDelta;
 use eyre::{eyre, Result};
 #[cfg(feature = "test-support")]
 use futures::future::BoxFuture;
 use workforce_agent::llm::responses::{CatalogModel, ChatGptAccess, ChatGptModel};
 use workforce_common::subscription::SubscriptionKind;
 
+use super::chatgpt_auth::REFRESH_HORIZON;
 use super::completion::Workdir;
 use super::llm::CredentialScope;
 use super::resolve::Login;
@@ -40,8 +40,6 @@ pub const FRESH_FOR: Duration = Duration::from_secs(3 * 60 * 60);
 pub const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 /// How long the Claude Code CLI gets to list its models.
 const CLAUDE_LIST_TIMEOUT: Duration = Duration::from_secs(10);
-/// A login is refreshed first when its access token expires this soon.
-const REFRESH_HORIZON: TimeDelta = TimeDelta::minutes(5);
 
 /// One model a plan lists.
 #[derive(Debug, Clone, PartialEq, Eq)]

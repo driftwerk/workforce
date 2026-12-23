@@ -38,6 +38,8 @@ const ABBREVIATED_HINT: &str = "(it was abbreviated on the way in); store auth.j
 const MAX_ERROR_BODY: usize = 300;
 /// A run of token characters this long is treated as a secret in errors.
 const MIN_SECRET_RUN: usize = 32;
+/// A login is refreshed first when its access token expires this soon.
+pub const REFRESH_HORIZON: TimeDelta = TimeDelta::minutes(5);
 /// The writes a refreshed login gets before it is kept in memory instead.
 const STORE_ATTEMPTS: u32 = 3;
 const STORE_BACKOFF: Duration = Duration::from_millis(200);

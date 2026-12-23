@@ -224,6 +224,20 @@ fn a_plan_closes_once_its_work_is_done_and_after_its_bosss_turn_while_its_goal_i
     assert_eq!(closing(running, None, true, false, &open), None);
     assert_eq!(closing(running, None, true, true, &open), Some(Now));
     assert_eq!(closing(running, None, true, true, &settled), Some(Now));
+    let waiting = Plan {
+        revision: 2,
+        ..plan(running, None, true, false)
+    };
+    assert_eq!(
+        plan::closing(&waiting, &settled),
+        None,
+        "the work its boss added waits on the person"
+    );
+    let no_goal = Plan {
+        revision: 2,
+        ..plan(running, None, false, false)
+    };
+    assert_eq!(plan::closing(&no_goal, &settled), Some(Now));
 }
 
 #[tokio::test]
