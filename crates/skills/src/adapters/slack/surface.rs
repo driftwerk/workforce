@@ -344,6 +344,14 @@ pub struct SlackMessageMatch {
     pub ts: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permalink: Option<String>,
+    /// It is in a direct message.
+    pub dm: bool,
+    /// The users it @mentions, by id.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
+    /// The thread it is in, when it is a reply in one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_ts: Option<String>,
 }
 
 /// One reply in a Slack thread.
@@ -541,12 +549,27 @@ pub fn user_summary_from_json(json: &serde_json::Value) -> SlackUserSummary {
 
 pub fn message_match_from_json(json: &serde_json::Value) -> SlackMessageMatch {
     let channel = json.get("channel");
+    let channel_id = channel
+        .and_then(|c| c.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let text = super::inbound::compose_message_text(json);
+    let mut mentions = std::collections::HashSet::new();
+    super::formatting::collect_ref_ids(&text, &mut mentions, &mut std::collections::HashSet::new());
+    let mut mentions: Vec<String> = mentions.into_iter().collect();
+    mentions.sort();
+    let permalink = opt_nonempty_str(json, "permalink");
     SlackMessageMatch {
-        channel_id: channel
-            .and_then(|c| c.get("id"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
+        dm: json.get("type").and_then(|t| t.as_str()) == Some("im")
+            || channel
+                .and_then(|c| c.get("is_im"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || channel_id.starts_with('D'),
+        mentions,
+        thread_ts: permalink.as_deref().and_then(thread_of_permalink),
+        channel_id,
         channel_name: channel
             .and_then(|c| c.get("name"))
             .and_then(|v| v.as_str())
@@ -554,10 +577,20 @@ pub fn message_match_from_json(json: &serde_json::Value) -> SlackMessageMatch {
             .map(|s| s.to_string()),
         user_id: opt_nonempty_str(json, "user"),
         user_name: opt_nonempty_str(json, "username"),
-        text: super::inbound::compose_message_text(json),
+        text,
         ts: str_or(json, "ts", ""),
-        permalink: opt_nonempty_str(json, "permalink"),
+        permalink,
     }
+}
+
+/// The thread a message's permalink names (`…?thread_ts=1700.01&cid=C1`).
+fn thread_of_permalink(permalink: &str) -> Option<String> {
+    let (_, query) = permalink.split_once('?')?;
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("thread_ts="))
+        .filter(|ts| !ts.is_empty())
+        .map(str::to_string)
 }
 
 pub fn message_reply_from_json(json: &serde_json::Value) -> SlackMessageReply {
@@ -1673,11 +1706,15 @@ impl SlackSurface {
         query_text: &str,
         count: u32,
         cursor: Option<&str>,
+        newest_first: bool,
     ) -> Result<MessageSearchPage> {
         let count_s = clamp_limit(count).to_string();
         let mut query: Vec<(&str, &str)> = vec![("query", query_text), ("count", count_s.as_str())];
         if let Some(c) = cursor {
             query.push(("cursor", c));
+        }
+        if newest_first {
+            query.extend([("sort", "timestamp"), ("sort_dir", "desc")]);
         }
         let resp = self
             .slack_api_get_as_user(&self.url("search.messages"), &query, "search.messages")
@@ -1700,6 +1737,19 @@ impl SlackSurface {
             total,
             next_cursor: parse_next_cursor(&resp),
         })
+    }
+
+    /// Whose the caller's own Slack token is: its user id (`auth.test`).
+    pub async fn token_owner(&self) -> Result<String> {
+        let resp = self
+            .slack_api_get_as_user(&self.url("auth.test"), &[], "auth.test")
+            .await?;
+        check_ok(&resp, "auth.test", None)?;
+        resp.get("user_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| eyre::eyre!("auth.test named no user"))
     }
 
     pub async fn get_message_replies(
@@ -3283,7 +3333,7 @@ pub(crate) mod tests {
         workforce_agent::runner::CURRENT_USER_ID
             .scope("kingsley".to_string(), async move {
                 surface
-                    .search_messages("anything", 20, None)
+                    .search_messages("anything", 20, None, false)
                     .await
                     .expect("call should succeed for the registered user");
             })
@@ -3331,12 +3381,12 @@ pub(crate) mod tests {
         let s2 = std::sync::Arc::clone(&s1);
         workforce_agent::runner::CURRENT_USER_ID
             .scope("kingsley".to_string(), async {
-                s1.search_messages("a", 20, None).await.unwrap();
+                s1.search_messages("a", 20, None, false).await.unwrap();
             })
             .await;
         workforce_agent::runner::CURRENT_USER_ID
             .scope("brian".to_string(), async {
-                s2.search_messages("a", 20, None).await.unwrap();
+                s2.search_messages("a", 20, None, false).await.unwrap();
             })
             .await;
     }
@@ -3347,7 +3397,7 @@ pub(crate) mod tests {
         let surface =
             SlackSurface::with_store("xoxb-bot", store as _, "allan", "http://invalid.test");
         let err = surface
-            .search_messages("a", 20, None)
+            .search_messages("a", 20, None, false)
             .await
             .expect_err("must refuse without identity");
         let msg = err.to_string();
@@ -3365,7 +3415,7 @@ pub(crate) mod tests {
         let err = workforce_agent::runner::CURRENT_USER_ID
             .scope("brian".to_string(), async move {
                 surface
-                    .search_messages("a", 20, None)
+                    .search_messages("a", 20, None, false)
                     .await
                     .expect_err("must refuse without registered token")
             })
@@ -3386,7 +3436,7 @@ pub(crate) mod tests {
         let err = workforce_agent::runner::CURRENT_USER_ID
             .scope("brian".to_string(), async move {
                 surface
-                    .search_messages("a", 20, None)
+                    .search_messages("a", 20, None, false)
                     .await
                     .expect_err("must refuse — agent-shared fallback would leak identity")
             })
@@ -4077,7 +4127,10 @@ pub(crate) mod tests {
 
         let page = workforce_agent::runner::CURRENT_USER_ID
             .scope("kingsley".to_string(), async move {
-                surface.search_messages("anything", 20, None).await.unwrap()
+                surface
+                    .search_messages("anything", 20, None, false)
+                    .await
+                    .unwrap()
             })
             .await;
         assert_eq!(page.matches[0].text, "ask @Sam Carter about a < b");
@@ -4612,5 +4665,31 @@ pub(crate) mod tests {
         let surface = SlackSurface::with_base_url("xoxb-bot", server.uri());
         surface.set_home_team_id("T_HOME".into());
         assert!(surface.is_external_sender("U_GHOST").await.is_err());
+    }
+
+    #[test]
+    fn a_search_match_says_whether_it_is_a_dm_whom_it_mentions_and_its_thread() {
+        let dm = message_match_from_json(&serde_json::json!({
+            "type": "im",
+            "ts": "1700.02",
+            "user": "U_ANN",
+            "channel": {"id": "D123", "name": "U_ME"},
+            "text": "can you look at this?",
+            "permalink": "https://acme.slack.com/archives/D123/p170002",
+        }));
+        assert!(dm.dm);
+        assert!(dm.mentions.is_empty());
+        assert_eq!(dm.thread_ts, None);
+        let reply = message_match_from_json(&serde_json::json!({
+            "type": "message",
+            "ts": "1700.09",
+            "user": "U_ANN",
+            "channel": {"id": "C9", "name": "ops"},
+            "text": "<@U_ME> and <@U_BO|bo>, which fix?",
+            "permalink": "https://acme.slack.com/archives/C9/p170009?thread_ts=1700.01&cid=C9",
+        }));
+        assert!(!reply.dm);
+        assert_eq!(reply.mentions, ["U_BO", "U_ME"]);
+        assert_eq!(reply.thread_ts.as_deref(), Some("1700.01"));
     }
 }

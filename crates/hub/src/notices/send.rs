@@ -211,10 +211,11 @@ pub(crate) async fn ride(
         super::changed(owner).await;
         return Ok(None);
     }
+    let shown = shown(*taken, needs);
     Ok(Some(Ride {
         store,
-        shown: shown(*taken, needs),
-        slack: prefs.slack_copy,
+        slack: prefs.slack_copy && !private(&shown),
+        shown,
     }))
 }
 
@@ -305,6 +306,16 @@ fn shown(taken: Notice, needs: Option<NeedsRef>) -> DeskNotification {
     }
 }
 
+/// Whether `shown` pops up an item whose words are the person's own (their
+/// mail): it is shown in Desk only, never copied to Slack or said aloud.
+fn private(shown: &DeskNotification) -> bool {
+    shown
+        .needs_kind
+        .as_deref()
+        .and_then(|k| workforce_desk::needs_you::NeedsKind::parse(k).ok())
+        .is_some_and(workforce_desk::needs_you::NeedsKind::private)
+}
+
 /// Delivers `shown` to `owner` everywhere `prefs` and the turn say.
 async fn deliver(
     store: &dyn NoticeStore,
@@ -341,7 +352,8 @@ async fn deliver(
         }
         None => false,
     };
-    let voice = match (prefs.voice_copy, voice_channel(), reach.voice) {
+    let private = private(shown);
+    let voice = match (prefs.voice_copy && !private, voice_channel(), reach.voice) {
         (true, Some(channel), Some(announcer)) => announcer
             .announce(
                 &channel,
@@ -353,7 +365,7 @@ async fn deliver(
             .is_ok(),
         _ => false,
     };
-    let slack = match prefs.slack_copy || !desk {
+    let slack = match (prefs.slack_copy || !desk) && !private {
         true => crate::scheduler::slack_dm(service, owner, slack_text(shown))
             .await
             .inspect_err(|e| tracing::info!(target: "notices", error = %format!("{e:#}"), "no Slack copy of a notification"))
@@ -422,5 +434,21 @@ mod tests {
             kept_text(" Card ", "Card 4111 1111 1111 1111 expires"),
             ("Card".to_string(), "Card •••• 1111 expires".to_string())
         );
+    }
+
+    #[test]
+    fn only_a_mail_s_popup_stays_in_desk() {
+        let popup = |kind: Option<&str>| DeskNotification {
+            id: Uuid::new_v4(),
+            title: "Can you sign the lease?".into(),
+            body: String::new(),
+            open: None,
+            importance: Importance::Normal,
+            needs: kind.map(|_| Uuid::new_v4()),
+            needs_kind: kind.map(str::to_string),
+        };
+        assert!(private(&popup(Some("email"))));
+        assert!(!private(&popup(Some("decision"))));
+        assert!(!private(&popup(None)));
     }
 }

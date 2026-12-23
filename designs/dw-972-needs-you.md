@@ -502,7 +502,7 @@ trait Collector {
   - `Found { key, kind, title, what, source, options, about, at }` is one thing that asks something of the person. `source` says who it is from, in words ("Email from Ann Lee").
   - `Settled { item, how }` is an open item of the source whose thing is over. `how` is `Outside(words)` when the person did it themselves (replied, archived, accepted), or `Gone(words)` when it ended without them (the event was cancelled, the ticket was reassigned).
 
-`CrewHub::collect_needs(items, sources)` runs in every minute's look, after `close_past` and before `nudge_needs`, so a new item is planned and settled in the same look. For each collector whose source is on and live:
+`CrewHub::collect_needs(items, sources)` runs in every minute's look, after `close_past` and before `nudge_needs` and `settle_alerts`, so what a read settled has its popups settled in the same look. For each collector whose source is on and live:
 
 1. **Take.** `poll_take(source, now, now + COLLECT_LEASE)` claims the source's row in `needs_you_polls`, first-wins, only when its `next_at` has come and no other replica holds a lease that hasn't lapsed. Only the taker goes on, so however many replicas look, a source is read once a turn.
 2. **Look.** The collector reads its provider and returns what it found and what settled.
@@ -559,10 +559,10 @@ Picking "Draft a reply" makes a draft only: the answer goes to the boss, and sen
 
 ### 5.6 Slack (3a)
 
-The bot token can't see the person's DMs, so Slack is read as the person: `slack.search_messages` with their own Slack token (`slack.user_token_set`). Without one, the look fails in words ("Slack needs your own Slack token to look at your messages") and backs off; the source makes nothing. The search is used only with documented modifiers: `after:` and `sort=timestamp`.
+The bot token can't see the person's DMs, so Slack is read as the person: `slack.search_messages` with their own Slack token (`slack.user_token_set`). Without one, the look fails in words ("Slack needs your own Slack token to look at your messages") and backs off; the source makes nothing. The search uses only Slack's documented `after:` modifier and its `sort` argument.
 
 The adapter gains, read-only:
-- `slack.search_messages` takes `sort` (`score` or `timestamp`) and `sort_dir`;
+- `slack.search_messages` takes `newest_first`, Slack's `sort=timestamp` and `sort_dir=desc`;
 - each match says `dm` (an IM result), `mentions` (the user ids it @mentions, read before names are filled in) and `thread_ts` (from its permalink);
 - the result says `me`: the token's own user id (`auth.test`).
 

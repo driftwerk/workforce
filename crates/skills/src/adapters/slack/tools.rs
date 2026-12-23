@@ -930,6 +930,8 @@ struct SearchMessagesInput {
     count: u32,
     #[serde(default)]
     cursor: Option<String>,
+    #[serde(default)]
+    newest_first: bool,
 }
 
 fn default_search_count() -> u32 {
@@ -969,7 +971,8 @@ impl Tool for SlackSearchMessagesTool {
             "properties": {
                 "query": {"type": "string"},
                 "count": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 20},
-                "cursor": {"type": "string"}
+                "cursor": {"type": "string"},
+                "newest_first": {"type": "boolean", "description": "Newest first, by time, instead of by relevance"}
             },
             "required": ["query"]
         })
@@ -980,23 +983,38 @@ impl Tool for SlackSearchMessagesTool {
             Ok(p) => p,
             Err(r) => return Ok(r),
         };
-        let outcome = self
+        let searched = self
             .surface
-            .search_messages(&params.query, params.count, params.cursor.as_deref())
-            .await
-            .map(|p| {
-                let count = p.matches.len();
-                fence_messages(
-                    serde_json::json!({
-                        "matches": p.matches,
-                        "total": p.total,
-                        "next_cursor": p.next_cursor,
-                        "count": count,
-                    }),
-                    "matches",
-                    "slack.search_messages",
-                )
-            });
+            .search_messages(
+                &params.query,
+                params.count,
+                params.cursor.as_deref(),
+                params.newest_first,
+            )
+            .await;
+        let me = match &searched {
+            Ok(_) => self
+                .surface
+                .token_owner()
+                .await
+                .inspect_err(|e| warn!(error = %e, "whose Slack token searched couldn't be read"))
+                .ok(),
+            Err(_) => None,
+        };
+        let outcome = searched.map(|p| {
+            let count = p.matches.len();
+            fence_messages(
+                serde_json::json!({
+                    "matches": p.matches,
+                    "total": p.total,
+                    "next_cursor": p.next_cursor,
+                    "count": count,
+                    "me": me,
+                }),
+                "matches",
+                "slack.search_messages",
+            )
+        });
         Ok(to_tool_result(outcome, start))
     }
 }
@@ -2926,6 +2944,39 @@ mod tests {
         assert_eq!(res.output["count"], 1);
         assert_eq!(res.output["total"], 5);
         assert_eq!(res.output["matches"][0]["channel_id"], "C0");
+    }
+
+    #[tokio::test]
+    async fn a_search_newest_first_says_whose_token_searched() {
+        let (server, surface) = fixture_with_user_token().await;
+        Mock::given(method("GET"))
+            .and(path("/search.messages"))
+            .and(query_param("sort", "timestamp"))
+            .and(query_param("sort_dir", "desc"))
+            .respond_with(ok(serde_json::json!({
+                "messages": {"matches": [], "total": 0},
+                "response_metadata": {"next_cursor": ""}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/auth.test"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer xoxp-test",
+            ))
+            .respond_with(ok(serde_json::json!({"user_id": "U_ME"})))
+            .mount(&server)
+            .await;
+        let tool = SlackSearchMessagesTool::new(surface);
+        let res = run_as_user(
+            "kingsley",
+            tool.execute(serde_json::json!({"query": "after:2026-12-20", "newest_first": true})),
+        )
+        .await
+        .unwrap();
+        assert!(res.success, "err: {:?}", res.error);
+        assert_eq!(res.output["me"], "U_ME");
     }
 
     #[tokio::test]

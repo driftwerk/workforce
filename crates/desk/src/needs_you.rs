@@ -7,10 +7,12 @@ use chrono_tz::Tz;
 use serde::Serialize;
 use uuid::Uuid;
 
+mod collect;
 mod nudge;
 mod roundup;
 mod sources;
 
+pub use collect::{Found, How, Offer, Settled, WHAT_CHARS};
 pub use nudge::{
     nudge_at, nudge_step, out_of_quiet, planned, NudgeStep, NUDGE_GAPS, ROUNDUP_FOLDS,
 };
@@ -23,7 +25,7 @@ pub use sources::{
 use crate::model::text_enum;
 use crate::open_item::{
     matching_option, ClosedBy, NewItem, OpenItem, OpenKind, OpenState, DELEGATED_WHY, DONE_WHY,
-    DROPPED_WHY, SET_ASIDE_WHY, WAITING_KEY,
+    DROPPED_WHY, OUTSIDE_WHY, SET_ASIDE_WHY, WAITING_KEY,
 };
 
 text_enum!(NeedsKind {
@@ -33,6 +35,7 @@ text_enum!(NeedsKind {
     Promise => "promise",
     Stalled => "stalled",
     Email => "email",
+    Message => "message",
 });
 
 text_enum!(NeedsState {
@@ -115,6 +118,12 @@ pub struct NeedsItem {
 }
 
 impl NeedsKind {
+    /// Whether its words are the person's own (their mail): never copied
+    /// out of Desk.
+    pub const fn private(self) -> bool {
+        matches!(self, Self::Email)
+    }
+
     /// The kind a new item has in Needs you when it doesn't say one: none
     /// for what doesn't wait on the person (the boss's own promises and
     /// orders, the watcher's marks, an offer to move words to a channel).
@@ -195,6 +204,9 @@ pub fn state_of(item: &OpenItem, now: DateTime<Utc>) -> NeedsState {
             NeedsState::Dismissed
         }
         (OpenState::Closed, Some(ClosedBy::Person), Some(DONE_WHY)) => NeedsState::Done,
+        (OpenState::Closed, Some(ClosedBy::Person), Some(w)) if w.starts_with(OUTSIDE_WHY) => {
+            NeedsState::Done
+        }
         (OpenState::Closed, Some(ClosedBy::Person), Some(w)) if w.starts_with(DELEGATED_WHY) => {
             NeedsState::Delegated
         }
@@ -227,7 +239,10 @@ pub fn sessions_own(item: &OpenItem) -> bool {
 fn undoable(item: &OpenItem, state: NeedsState) -> bool {
     match state {
         NeedsState::Dismissed => item.line_message.is_none(),
-        NeedsState::Done => true,
+        NeedsState::Done => !item
+            .closed_why
+            .as_deref()
+            .is_some_and(|w| w.starts_with(OUTSIDE_WHY)),
         NeedsState::Answered | NeedsState::Delegated => !sessions_own(item),
         NeedsState::Open | NeedsState::Snoozed | NeedsState::Resolved => false,
     }
@@ -288,6 +303,20 @@ pub fn needs_item(item: &OpenItem, full: bool, now: DateTime<Utc>) -> Option<Nee
         title,
     })
 }
+
+impl NeedsItem {
+    /// Its title where it may leave Desk (a popup's copy in Slack): who a
+    /// private one is from, never what it says.
+    pub fn outside_title(&self) -> &str {
+        match self.kind.private() {
+            true => self.source.as_deref().unwrap_or(PRIVATE_TITLE),
+            false => &self.title,
+        }
+    }
+}
+
+/// What a private item with no source is called outside Desk.
+const PRIVATE_TITLE: &str = "An email";
 
 /// Where an item falls in the list: open blocking work, open follow-ups,
 /// snoozed, then settled.
@@ -509,6 +538,21 @@ mod tests {
             assert!(n.result.is_some());
             assert_eq!(n.undo, state != NeedsState::Resolved, "{state:?}");
         }
+        let outside = needs_item(
+            &closed(ClosedBy::Person, &format!("{OUTSIDE_WHY}you replied.")),
+            false,
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            (outside.state, outside.undo, outside.result.as_deref()),
+            (
+                NeedsState::Done,
+                false,
+                Some("You settled it outside Desk: you replied.")
+            ),
+            "what the person did away from Desk can't be taken back here"
+        );
         let answered_session = OpenItem {
             line_message: Some(Uuid::new_v4()),
             ..closed(ClosedBy::Person, "You answered: Erase now")

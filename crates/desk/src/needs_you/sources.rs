@@ -168,7 +168,10 @@ impl NeedsFrom {
 
     /// Whether it makes items now.
     pub const fn live(self) -> bool {
-        matches!(self, Self::Sessions | Self::Agents)
+        matches!(
+            self,
+            Self::Sessions | Self::Agents | Self::Email | Self::Slack
+        )
     }
 
     /// Whether its scope has `part`.
@@ -446,16 +449,17 @@ mod tests {
                 (true, Route::RightAway, true)
             );
         }
-        for f in [
-            NeedsFrom::Email,
-            NeedsFrom::Slack,
-            NeedsFrom::Calendar,
-            NeedsFrom::Promises,
-            NeedsFrom::Tickets,
+        for (f, live) in [
+            (NeedsFrom::Email, true),
+            (NeedsFrom::Slack, true),
+            (NeedsFrom::Calendar, false),
+            (NeedsFrom::Promises, false),
+            (NeedsFrom::Tickets, false),
         ] {
             assert_eq!(
                 (d(f).enabled, d(f).loudness, d(f).live),
-                (true, Route::Roundup, false)
+                (true, Route::Roundup, live),
+                "{f:?}"
             );
         }
         let slack = d(NeedsFrom::Slack).scope;
