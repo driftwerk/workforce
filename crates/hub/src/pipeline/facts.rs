@@ -37,7 +37,7 @@ pub struct Inputs<'a> {
     pub workflows: Vec<Workflow<'a>>,
     /// The installed skills the reader may run.
     pub skills: Vec<InstalledWasmSkill>,
-    /// Every schedule with how its latest runs went, when they could be read.
+    /// Every schedule that starts a workflow, with how its latest runs went, when they could be read.
     pub schedules: Vec<(ScheduledJob, Option<Outcomes>)>,
     pub workers: Vec<WorkerFacts>,
     pub build: Value,
@@ -354,9 +354,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["hubspot-helper"]
         );
+        let schedule = serde_json::to_value(&facts.workflows[0].schedules[0]).unwrap();
         assert_eq!(
-            serde_json::to_value(&facts).unwrap()["workflows"][0]["schedules"][0]["last_12"],
-            Value::Null,
+            schedule.get("last_12"),
+            Some(&Value::Null),
             "runs that couldn't be read are not said to be none"
         );
 

@@ -8555,7 +8555,13 @@ impl crate::pipeline::HubReads for WorkflowRuntime {
         use crate::pipeline::facts;
         let schedules = match self.service.scheduler.as_deref() {
             Some(scheduler) => {
-                let jobs = scheduler.list_jobs().await;
+                let mut jobs = scheduler.list_jobs().await;
+                jobs.retain(|job| {
+                    matches!(
+                        job.payload,
+                        crate::hub_core::schedules::JobPayload::WorkflowStart { .. }
+                    )
+                });
                 let ids: Vec<String> = jobs.iter().map(|job| job.id.clone()).collect();
                 let latest = scheduler
                     .recent_outcomes(&ids, facts::LAST_RUNS)

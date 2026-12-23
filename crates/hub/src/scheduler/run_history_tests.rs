@@ -1,6 +1,7 @@
 //! Run history on the shared store: two hubs on one database, and a hub
 //! started afresh on it.
 
+use tower::ServiceExt;
 use workforce_agent::runner::CURRENT_USER_ID;
 use workforce_agent::tools::Tool;
 use workforce_postgres::test_support::with_test_pool;
@@ -11,15 +12,14 @@ use super::*;
 use crate::monitor::wire::register_sweep;
 use crate::notices::promises;
 use crate::scheduler_store::postgres::{build_pool, run_migrations, PostgresJobStore};
-use crate::scheduler_store::{run_log_path, JobChange, JobStore, RUNS_KEPT};
+use crate::scheduler_store::{jobs_file_path, run_log_path, JobChange, JobStore, RUNS_KEPT};
 use crate::scheduler_tool::SchedulerTool;
 
 /// A hub's scheduler for the agent every hub here shares, with a workspace of
 /// its own and the jobs loaded as at boot.
 async fn hub(pool: &PostgresPool) -> Arc<Scheduler> {
     let sched = Arc::new(Scheduler::new(test_service().await));
-    let store = PostgresJobStore::new(pool.clone(), "atlas".into())
-        .with_old_run_log(run_log_path(&sched.data_dir))
+    let store = PostgresJobStore::of_agent(pool.clone(), "atlas", &sched.data_dir)
         .await
         .unwrap();
     assert!(sched
@@ -71,6 +71,30 @@ async fn fire(sched: &Scheduler, id: &str) {
     sched.tick().await;
 }
 
+/// What the admin API of the hub `sched` is on answers an administrator.
+async fn over_http(sched: &Arc<Scheduler>, path: &str) -> serde_json::Value {
+    let config = workforce_common::settings::WorkforceConfig::default();
+    let mut state = crate::state::HubState::for_tests(config);
+    state.scheduler = Some(Arc::clone(sched));
+    let administrator = crate::gateway::CallerContext {
+        is_admin: true,
+        ..Default::default()
+    };
+    let request = axum::http::Request::get(path)
+        .extension(administrator)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let answer = crate::api::router(Arc::new(state))
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), axum::http::StatusCode::OK, "{path}");
+    let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
 fn run(job_id: &str, output: &str) -> JobRunRecord {
     JobRunRecord {
         job_id: job_id.into(),
@@ -119,9 +143,17 @@ async fn a_run_is_seen_by_the_other_hub_and_after_a_restart() {
             assert_eq!(serde_json::to_value(&all).unwrap(), ran);
             let outcomes = other.recent_outcomes(&ids, 12).await.unwrap();
             assert_eq!(outcomes[&id].considered, 2);
+            other.current_jobs().await;
+            for path in [
+                format!("/scheduler/{id}/history"),
+                "/scheduler/history".into(),
+            ] {
+                let answer = over_http(other, &path).await;
+                assert_eq!(answer["history"].as_array().unwrap().len(), 2, "{path}");
+            }
         }
         assert!(
-            !run_log_path(&a.data_dir).exists(),
+            !run_log_path(&jobs_file_path(&a.data_dir)).exists(),
             "a shared history is not also logged on the hub that ran it"
         );
     })
@@ -169,7 +201,7 @@ async fn a_forgotten_jobs_runs_go_and_a_late_one_is_not_kept() {
         let other = add_job(&a, "other", "bob").await;
         a.push_history(run(&id, "private")).await;
         a.push_history(run(&other, "kept")).await;
-        let log = run_log_path(&b.data_dir);
+        let log = run_log_path(&jobs_file_path(&b.data_dir));
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
         let logged = [run(&id, "private"), run(&other, "kept")]
             .map(|run| serde_json::to_string(&run).unwrap() + "\n")
@@ -194,26 +226,24 @@ async fn an_old_run_log_drops_the_runs_of_gone_jobs_at_boot() {
         let a = hub(&pool).await;
         let id = add_job(&a, "nightly", "ann").await;
         let tmp = tempfile::tempdir().unwrap();
-        let log = tmp.path().join("run-history.jsonl");
+        let log = run_log_path(&jobs_file_path(tmp.path()));
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
         let logged = [run(&id, "kept"), run("gone", "private")]
             .map(|run| serde_json::to_string(&run).unwrap() + "\n")
             .concat();
-        std::fs::write(&log, &logged).unwrap();
-        PostgresJobStore::new(pool.clone(), "borealis".into())
-            .with_old_run_log(log.clone())
-            .await
-            .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
-            logged,
-            "an agent with no jobs moved here yet keeps its log"
-        );
-        PostgresJobStore::new(pool, "atlas".into())
-            .with_old_run_log(log.clone())
+        std::fs::write(&log, logged).unwrap();
+
+        PostgresJobStore::of_agent(pool.clone(), "atlas", tmp.path())
             .await
             .unwrap();
         let left = std::fs::read_to_string(&log).unwrap();
         assert!(!left.contains("private") && left.contains("kept"), "{left}");
+
+        PostgresJobStore::of_agent(pool, "borealis", tmp.path())
+            .await
+            .unwrap();
+        let left = std::fs::read_to_string(&log).unwrap();
+        assert!(left.is_empty(), "every job of the agent's is gone: {left}");
     })
     .await;
 }
@@ -382,14 +412,19 @@ async fn a_history_that_cannot_be_read_is_said_never_shown_as_no_runs() {
     with_pool(|pool| async move {
         let a = hub(&pool).await;
         let id = add_job(&a, "nightly", "ann").await;
-        a.push_history(run(&id, "done")).await;
-        let latest = promises::poll::seen(a.as_ref(), &id).await.unwrap().latest;
-        assert!(latest.is_some_and(|(_, succeeded)| succeeded));
+        fire(&a, &id).await;
+        let waiting = promises::poll::seen(a.as_ref(), &id, 1).await.unwrap();
+        assert_eq!((waiting.runs, waiting.latest), (1, None), "not asked yet");
+        let latest = promises::poll::seen(a.as_ref(), &id, 0)
+            .await
+            .unwrap()
+            .latest;
+        assert!(latest.is_some());
         let conn = pool.get().await.unwrap();
         conn.batch_execute("DROP TABLE job_runs").await.unwrap();
         drop(conn);
 
-        let job = promises::poll::seen(a.as_ref(), &id).await;
+        let job = promises::poll::seen(a.as_ref(), &id, 0).await;
         assert_eq!(
             job.expect("a promise still sees its job").latest,
             None,

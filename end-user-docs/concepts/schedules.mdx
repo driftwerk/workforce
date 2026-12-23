@@ -40,8 +40,9 @@ owner's budget.
 
 ### Run history
 
-`history` answers the latest 20 runs, of one job or of every job you can see. How far
-back they go depends on where the hub keeps its jobs:
+`history` answers the latest 20 runs, of one job you own or of every job you can see
+(administrators can ask for any job). How far back they go depends on where the hub keeps
+its jobs:
 
 - **In Postgres:** each job keeps its newest 100 runs, the same on every copy of the hub
   and after a restart. They are deleted with the job; a one-time job is deleted a day

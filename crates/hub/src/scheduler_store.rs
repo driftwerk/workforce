@@ -96,16 +96,13 @@ impl FileJobStore {
     }
 
     fn run_log(&self) -> PathBuf {
-        self.path.with_file_name(RUN_LOG)
+        run_log_path(&self.path)
     }
 }
 
-/// The run log's name, beside `jobs.json`.
-const RUN_LOG: &str = "run-history.jsonl";
-
-/// Where the file backend logs an agent's runs.
-pub fn run_log_path(workspace: &Path) -> PathBuf {
-    jobs_file_path(workspace).with_file_name(RUN_LOG)
+/// Where the file backend logs an agent's runs: beside its `jobs_file`.
+pub fn run_log_path(jobs_file: &Path) -> PathBuf {
+    jobs_file.with_file_name("run-history.jsonl")
 }
 
 fn append_to_run_log(path: &Path, run: &JobRunRecord) -> Result<()> {
@@ -289,9 +286,7 @@ async fn build_postgres_job_store(
             )
         })?;
     let pool = postgres::shared_pool(pg).await?;
-    let store = postgres::PostgresJobStore::new(pool, agent_id.to_string())
-        .with_old_run_log(run_log_path(workspace))
-        .await?;
+    let store = postgres::PostgresJobStore::of_agent(pool, agent_id, workspace).await?;
     Ok(Arc::new(store))
 }
 
@@ -412,7 +407,7 @@ mod tests {
             ["98", "99"]
         );
 
-        let logged = std::fs::read_to_string(run_log_path(tmp.path())).unwrap();
+        let logged = std::fs::read_to_string(run_log_path(&jobs_file_path(tmp.path()))).unwrap();
         assert_eq!(logged.lines().count(), RUNS_KEPT + 1);
         let restarted = FileJobStore::new(jobs_file_path(tmp.path()));
         assert!(restarted.runs(None).await.unwrap().is_empty());

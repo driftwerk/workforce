@@ -5,12 +5,13 @@
 //! rows of their own (`job_runs`), deleted with the job.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use chrono::Utc;
 use eyre::{Context, Result};
 use tokio::sync::{Mutex, OnceCell};
+use tracing::debug;
 use workforce_common::pg_text::strip_nuls_str;
 use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
@@ -84,21 +85,20 @@ impl PostgresJobStore {
         }
     }
 
-    /// With the run log an earlier build, or the file backend, left on this
-    /// hub's disk. Nothing is added to it, and as in the table, a run goes
-    /// with its job: those of jobs that are gone (forgotten on another
-    /// instance, say) are dropped now, and those forgotten here as they are.
-    /// While the table holds no job of the agent's the log is left alone:
-    /// its jobs may not have been moved to Postgres yet.
-    pub async fn with_old_run_log(mut self, path: PathBuf) -> Result<Self> {
-        if path.exists() {
-            let held: HashSet<String> = self.load_all().await?.into_iter().map(|j| j.id).collect();
-            if !held.is_empty() {
-                super::rewrite_run_log(&path, |id| held.contains(id));
-            }
+    /// The store of the agent whose files are in `workspace`, with the run log
+    /// an earlier build, or the file backend, left there. Nothing is added to
+    /// that log, and as in the table, a run goes with its job: at once when it
+    /// is forgotten here, and now, as the store is made, when Postgres holds
+    /// no such job: it went on another instance, or was never moved there.
+    pub async fn of_agent(pool: PostgresPool, agent_id: &str, workspace: &Path) -> Result<Self> {
+        let mut store = Self::new(pool, agent_id.to_string());
+        let log = super::run_log_path(&super::jobs_file_path(workspace));
+        if log.exists() {
+            let held: HashSet<String> = store.load_all().await?.into_iter().map(|j| j.id).collect();
+            super::rewrite_run_log(&log, |id| held.contains(id));
         }
-        self.old_run_log = Some(Mutex::new(path));
-        Ok(self)
+        store.old_run_log = Some(Mutex::new(log));
+        Ok(store)
     }
 
     async fn upsert<C: deadpool_postgres::GenericClient>(
@@ -298,6 +298,8 @@ impl JobStore for PostgresJobStore {
                 &[&self.agent_id, &run.job_id, &(RUNS_KEPT as i64)],
             )
             .await?;
+        } else {
+            debug!(job_id = %run.job_id, "Run not kept: its job is gone");
         }
         tx.commit().await.context("keeping a job's run")
     }

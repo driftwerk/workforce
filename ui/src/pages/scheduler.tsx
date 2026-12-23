@@ -377,7 +377,7 @@ function EditScheduleDialog({ job, onDone }: { job: ScheduledJob; onDone: () => 
 function JobHistoryDialog({ jobId, jobName }: { jobId: string; jobName: string }) {
   const [open, setOpen] = useState(false);
   const { data, isLoading, error } = useJobHistory(open ? jobId : undefined);
-  const refusal = error ? updateRefusal(error) : null;
+  const refusal = error && !data ? updateRefusal(error) : null;
   const history = data?.history ?? [];
 
   return (
@@ -396,7 +396,7 @@ function JobHistoryDialog({ jobId, jobName }: { jobId: string; jobName: string }
         ) : refusal ? (
           <p role="alert" className="flex items-center justify-center gap-2 py-8 text-sm text-destructive">
             <AlertCircle className="h-4 w-4" />
-            Failed to load run history: {"message" in refusal ? refusal.message : refusal.confirmation.reason}
+            {("message" in refusal && refusal.message) || "The run history can't be loaded."}
           </p>
         ) : history.length === 0 ? (
           <p className="text-sm text-muted-foreground py-8 text-center">No runs yet.</p>
