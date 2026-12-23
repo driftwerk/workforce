@@ -615,8 +615,11 @@ pub struct ExecConfig {
 }
 
 /// `[exec.remote]` — where the remote runner is and how both sides prove who
-/// they are. The PEM fields usually arrive through `${VAR}` expansion from the
-/// task's secrets.
+/// they are. Each of the CA, certificate and key is given once: inline (usually
+/// through `${VAR}` expansion) or as the path of a file holding it.
+/// [`WorkforceConfig::load`] reads the files into the `*_pem` fields, so they
+/// are the only ones a loaded config carries. Files serve every process that
+/// loads the config; a variable, only those that inherit it.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteRunnerConfig {
     /// `host:port` of the daemon.
@@ -631,6 +634,16 @@ pub struct RemoteRunnerConfig {
     pub cert_pem: String,
     #[serde(default)]
     pub key_pem: String,
+    /// A file holding `ca_pem`. Relative paths are resolved against the config
+    /// file's directory, here and in the two below.
+    #[serde(default)]
+    pub ca_file: Option<String>,
+    /// A file holding `cert_pem`.
+    #[serde(default)]
+    pub cert_file: Option<String>,
+    /// A file holding `key_pem`.
+    #[serde(default)]
+    pub key_file: Option<String>,
 }
 
 impl std::fmt::Debug for RemoteRunnerConfig {
@@ -641,30 +654,88 @@ impl std::fmt::Debug for RemoteRunnerConfig {
             .field("ca_pem", &self.ca_pem.len())
             .field("cert_pem", &self.cert_pem.len())
             .field("key_pem", &"<redacted>")
+            .field("ca_file", &self.ca_file)
+            .field("cert_file", &self.cert_file)
+            .field("key_file", &self.key_file)
             .finish()
     }
 }
 
 impl RemoteRunnerConfig {
+    /// Checks what the config says without reading the files it names, so a
+    /// config that is only being checked needs none of them.
     fn validate(&self) -> eyre::Result<()> {
-        let fields = [
-            ("addr", &self.addr),
-            ("server_name", &self.server_name),
-            ("ca_pem", &self.ca_pem),
-            ("cert_pem", &self.cert_pem),
-            ("key_pem", &self.key_pem),
-        ];
-        if let Some((key, _)) = fields.iter().find(|(_, value)| value.trim().is_empty()) {
-            return Err(eyre::eyre!("[exec.remote] {key} must be set"));
+        for (key, value) in [("addr", &self.addr), ("server_name", &self.server_name)] {
+            if value.trim().is_empty() {
+                return Err(eyre::eyre!("[exec.remote] {key} must be set"));
+            }
         }
-        if let Some((key, _)) = fields[2..]
-            .iter()
-            .find(|(_, value)| !value.contains("-----BEGIN "))
-        {
-            return Err(eyre::eyre!("[exec.remote] {key} is not PEM-encoded"));
+        for (key, pem, file_key, file) in [
+            ("ca_pem", &self.ca_pem, "ca_file", &self.ca_file),
+            ("cert_pem", &self.cert_pem, "cert_file", &self.cert_file),
+            ("key_pem", &self.key_pem, "key_file", &self.key_file),
+        ] {
+            match (!pem.trim().is_empty(), named_file(file).is_some()) {
+                (true, true) => {
+                    return Err(eyre::eyre!(
+                        "[exec.remote] {key} and {file_key} are both set: keep one"
+                    ));
+                }
+                (false, false) => {
+                    return Err(eyre::eyre!(
+                        "[exec.remote] {key} must be set, or {file_key} to the path of a file holding it"
+                    ));
+                }
+                (true, false) if !is_pem(pem) => {
+                    return Err(eyre::eyre!("[exec.remote] {key} is not PEM-encoded"));
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
+
+    /// The `*_file` paths that are set.
+    fn files_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        [&mut self.ca_file, &mut self.cert_file, &mut self.key_file]
+            .into_iter()
+            .flatten()
+            .filter(|path| !path.trim().is_empty())
+    }
+
+    /// Moves each named file's contents into its `*_pem` field. Errors name
+    /// the setting and the path, never what the file holds.
+    fn read_files(&mut self) -> eyre::Result<()> {
+        for (pem, file_key, file) in [
+            (&mut self.ca_pem, "ca_file", &mut self.ca_file),
+            (&mut self.cert_pem, "cert_file", &mut self.cert_file),
+            (&mut self.key_pem, "key_file", &mut self.key_file),
+        ] {
+            let Some(path) = named_file(file) else {
+                continue;
+            };
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| eyre::eyre!("[exec.remote] {file_key}: cannot read {path}: {e}"))?;
+            if !is_pem(&text) {
+                return Err(eyre::eyre!(
+                    "[exec.remote] {file_key}: {path} is not PEM-encoded"
+                ));
+            }
+            *pem = text;
+            *file = None;
+        }
+        Ok(())
+    }
+}
+
+/// The path a `*_file` setting names; a blank one, as an unset `${VAR}`
+/// leaves it, names none.
+fn named_file(file: &Option<String>) -> Option<&str> {
+    file.as_deref().filter(|path| !path.trim().is_empty())
+}
+
+fn is_pem(text: &str) -> bool {
+    text.contains("-----BEGIN ")
 }
 
 /// `[games]` — team-building games site configuration.
@@ -12128,11 +12199,14 @@ impl WorkforceConfig {
             config.anchor_relative_paths(config_dir);
         }
         config.validate()?;
+        if let Some(remote) = config.exec.remote.as_mut() {
+            remote.read_files()?;
+        }
         Ok(config)
     }
 
     /// Resolve config paths that are meant to live beside the deployment
-    /// (`hub.data_dir` and the vault file/key) against the config file's own
+    /// (`hub.data_dir`, the vault file/key and the `[exec.remote]` files) against the config file's own
     /// directory when they are relative.
     ///
     /// A relative `data_dir = "./data"` otherwise resolves against the process
@@ -12157,6 +12231,9 @@ impl WorkforceConfig {
         }
         if let Some(key_file) = self.vault.key_file.as_mut() {
             anchor(key_file);
+        }
+        if let Some(remote) = self.exec.remote.as_mut() {
+            remote.files_mut().for_each(anchor);
         }
     }
 
@@ -13315,7 +13392,131 @@ oauth_system_prefix = ""
             ca_pem: "-----BEGIN CERTIFICATE-----\nca\n-----END CERTIFICATE-----".into(),
             cert_pem: "-----BEGIN CERTIFICATE-----\nhub\n-----END CERTIFICATE-----".into(),
             key_pem: "-----BEGIN PRIVATE KEY-----\nkey\n-----END PRIVATE KEY-----".into(),
+            ..RemoteRunnerConfig::default()
         }
+    }
+
+    /// `[exec.remote]` naming the worker, then `settings`.
+    fn remote_toml(settings: &str) -> String {
+        format!("[exec.remote]\naddr = \"worker:7444\"\nserver_name = \"worker\"\n{settings}")
+    }
+
+    const REMOTE_FILES: &str =
+        "ca_file = \"certs/ca.pem\"\ncert_file = \"certs/hub.pem\"\nkey_file = \"certs/key.pem\"\n";
+
+    /// A config directory whose `workforce.toml` has `settings` under
+    /// `[exec.remote]`, beside the three files [`REMOTE_FILES`] names.
+    fn remote_config_dir(settings: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let certs = dir.path().join("certs");
+        std::fs::create_dir(&certs).unwrap();
+        let pems = remote_runner();
+        std::fs::write(certs.join("ca.pem"), pems.ca_pem).unwrap();
+        std::fs::write(certs.join("hub.pem"), pems.cert_pem).unwrap();
+        std::fs::write(certs.join("key.pem"), pems.key_pem).unwrap();
+        std::fs::write(dir.path().join("workforce.toml"), remote_toml(settings)).unwrap();
+        dir
+    }
+
+    fn load_remote(dir: &tempfile::TempDir) -> eyre::Result<RemoteRunnerConfig> {
+        WorkforceConfig::load(&dir.path().join("workforce.toml"))
+            .map(|config| config.exec.remote.expect("[exec.remote] is kept"))
+    }
+
+    #[test]
+    fn load_reads_the_remote_runner_files_beside_the_config() {
+        let dir = remote_config_dir(REMOTE_FILES);
+        let config = WorkforceConfig::load(&dir.path().join("workforce.toml")).unwrap();
+        config.validate().expect("a loaded config still validates");
+        let remote = config.exec.remote.unwrap();
+        let expected = remote_runner();
+        assert_eq!(remote.ca_pem, expected.ca_pem);
+        assert_eq!(remote.cert_pem, expected.cert_pem);
+        assert_eq!(remote.key_pem, expected.key_pem);
+        assert!(!format!("{remote:?}").contains("PRIVATE KEY"));
+
+        // An absolute path is used as it is.
+        let elsewhere = remote_config_dir(&format!(
+            "ca_file = '{0}/ca.pem'\ncert_file = '{0}/hub.pem'\nkey_file = '{0}/key.pem'\n",
+            dir.path().join("certs").display()
+        ));
+        std::fs::remove_dir_all(elsewhere.path().join("certs")).unwrap();
+        assert_eq!(load_remote(&elsewhere).unwrap().key_pem, expected.key_pem);
+    }
+
+    #[test]
+    fn load_still_takes_remote_runner_pems_inline() {
+        let pems = remote_runner();
+        let dir = remote_config_dir(&format!(
+            "ca_pem = \"\"\"{}\"\"\"\ncert_pem = \"\"\"{}\"\"\"\nkey_pem = \"\"\"{}\"\"\"\n",
+            pems.ca_pem, pems.cert_pem, pems.key_pem
+        ));
+        let remote = load_remote(&dir).unwrap();
+        assert_eq!(remote.ca_pem, pems.ca_pem);
+        assert_eq!(remote.cert_pem, pems.cert_pem);
+        assert_eq!(remote.key_pem, pems.key_pem);
+    }
+
+    #[test]
+    fn a_remote_runner_pem_given_twice_or_not_at_all_is_refused() {
+        for (key, file_key) in [
+            ("ca_pem", "ca_file"),
+            ("cert_pem", "cert_file"),
+            ("key_pem", "key_file"),
+        ] {
+            let both = remote_config_dir(&format!(
+                "{REMOTE_FILES}{key} = \"-----BEGIN inline-text\"\n"
+            ));
+            let err = load_remote(&both).unwrap_err().to_string();
+            assert!(
+                err.contains(key) && err.contains(file_key) && err.contains("both"),
+                "{err}"
+            );
+            assert!(!err.contains("inline-text"), "{err}");
+
+            // Blank, as an unset variable leaves it, is not set.
+            let blank = REMOTE_FILES
+                .lines()
+                .map(|line| match line.starts_with(file_key) {
+                    true => format!("{file_key} = \"\"\n{key} = \"\"\n"),
+                    false => format!("{line}\n"),
+                })
+                .collect::<String>();
+            let err = load_remote(&remote_config_dir(&blank))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("{key} must be set")) && err.contains(file_key),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_remote_runner_file_that_cannot_be_used_is_named_without_its_contents() {
+        let dir = remote_config_dir(REMOTE_FILES);
+        let key = dir.path().join("certs/key.pem");
+        let unusable: [Option<&[u8]>; 3] = [Some(b"private-text"), Some(b"private-text \xff"), None];
+        for contents in unusable {
+            match contents {
+                Some(contents) => std::fs::write(&key, contents).unwrap(),
+                None => std::fs::remove_file(&key).unwrap(),
+            }
+            let err = format!("{:?}", load_remote(&dir).unwrap_err());
+            assert!(
+                err.contains("key_file") && err.contains(&key.display().to_string()),
+                "{err}"
+            );
+            assert!(!err.contains("private-text"), "{err}");
+        }
+    }
+
+    /// The overlay writer checks a merged config without loading it, from
+    /// wherever the hub runs.
+    #[test]
+    fn a_remote_runner_with_files_validates_without_reading_them() {
+        let config = WorkforceConfig::from_toml(&remote_toml(REMOTE_FILES)).unwrap();
+        config.validate().expect("the paths are enough");
     }
 
     #[test]

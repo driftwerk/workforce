@@ -880,6 +880,23 @@ enabled = true
 
 See [VAULT.md](VAULT.md) for full vault documentation.
 
+### `[exec.remote]` — Coding Worker
+
+The worker daemon coding rounds run on when `[coding_session.executor] kind = "remote"`, reached over mutual TLS.
+
+```toml
+[exec.remote]
+addr        = "worker.internal:7444"     # host:port of the daemon
+server_name = "worker.internal"          # the name its certificate must carry
+ca_file     = "/run/secrets/ca.pem"      # the CA both sides trust
+cert_file   = "/run/secrets/hub.pem"     # the hub's certificate
+key_file    = "/run/secrets/hub-key.pem" # the hub's private key
+```
+
+`ca_pem`, `cert_pem` and `key_pem` take the PEM text itself instead, usually through `${VAR}`. Set one of each pair: both, or neither, is refused, and a blank value counts as unset. Relative paths are resolved against the config file's directory.
+
+The certificates are read whenever the config is loaded, by the hub and by every `workforce` command given this file, and a missing or unreadable one stops either. Prefer the files: a variable exported by a container's entrypoint reaches the hub but not a command run with `docker exec`. The hub's user must be able to read them, and nobody else needs to.
+
 ### `[skills]` — Skills System
 
 ```toml
