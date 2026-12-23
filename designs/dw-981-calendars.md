@@ -359,8 +359,8 @@ The Google reads use `library::refresh::Runner`'s production `HubRunner` path, g
 
 ## Phase 4: moving and editing with ask-first and Undo
 
-- Drag to move and drag the bottom edge to resize in day and week; drag between days in month. Desk calendars save straight away; connected ones post `POST /api/desk/calendars/act` and show the real `BatchCard` in the popover when it asks.
-- Undo on every successful write for 10 minutes (`calendars.undo`).
+- Drag to move and drag the bottom edge to resize in day and week; drag between days in month. A focused event moves the same way from the keyboard: Alt+arrows move it (a quarter hour up or down, a day across, a week up or down in month), Alt+Shift+Up/Down make it shorter or longer. Every change posts `POST /api/desk/calendars/act`: Desk calendars save straight away; connected ones show the real `BatchCard` beside the grid while it asks.
+- Undo for 10 minutes (`calendars.undo`) on every change to a Desk or Google calendar, unless the event changed since (a Desk event's revision, a Google event's `updated`); a removed repeating Google event and Mac and iCloud changes offer none.
 - Recurring edits ask "This event / This and following / All events".
 - The quick-create popover offers every writable calendar.
 

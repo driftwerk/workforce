@@ -498,8 +498,8 @@ pub fn start(parts: &Parts, cancel: CancellationToken) {
     });
 }
 
-/// A change to a Mac event an agent asks for, once the person let it go
-/// ahead.
+/// A change to a Mac or iCloud event an agent asks for, once the person
+/// let it go ahead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     Create(Fields),

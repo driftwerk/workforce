@@ -21,16 +21,16 @@ use super::sources::READ_FOR;
 use super::when::{hub_zone, instant, When, Window, Zone};
 use super::{Calendar, Change, Source};
 
-const OPS: [(&str, Op); 9] = [
-    ("calendar.list", Op::List),
-    ("calendar.events", Op::Events),
-    ("calendar.free_time", Op::FreeTime),
-    ("calendar.connect", Op::Connect),
-    ("calendar.change", Op::Change),
-    ("calendar.save_view", Op::SaveView),
-    ("calendar.create_event", Op::Create),
-    ("calendar.update_event", Op::Update),
-    ("calendar.delete_event", Op::Delete),
+const OPS: [Op; 9] = [
+    Op::List,
+    Op::Events,
+    Op::FreeTime,
+    Op::Connect,
+    Op::Change,
+    Op::SaveView,
+    Op::Create,
+    Op::Update,
+    Op::Delete,
 ];
 
 const MAX_LISTED: usize = 300;
@@ -42,7 +42,7 @@ const REMOVING: &str =
     "Removing a calendar takes it off Desk, with every event of a Desk calendar.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Op {
+pub(super) enum Op {
     List,
     Events,
     FreeTime,
@@ -55,6 +55,20 @@ enum Op {
 }
 
 impl Op {
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::List => "calendar.list",
+            Self::Events => "calendar.events",
+            Self::FreeTime => "calendar.free_time",
+            Self::Connect => "calendar.connect",
+            Self::Change => "calendar.change",
+            Self::SaveView => "calendar.save_view",
+            Self::Create => "calendar.create_event",
+            Self::Update => "calendar.update_event",
+            Self::Delete => "calendar.delete_event",
+        }
+    }
+
     const fn reads(self) -> bool {
         matches!(self, Self::List | Self::Events | Self::FreeTime)
     }
@@ -82,7 +96,6 @@ fn of_desk(input: &Value) -> bool {
 }
 
 pub struct CalendarTool {
-    name: &'static str,
     op: Op,
     agent: String,
     parts: Option<Parts>,
@@ -91,26 +104,16 @@ pub struct CalendarTool {
 impl CalendarTool {
     pub fn all(agent: &str, parts: Option<Parts>) -> Vec<Self> {
         OPS.into_iter()
-            .map(|(name, op)| Self {
-                name,
-                op,
-                agent: agent.to_string(),
-                parts: parts.clone(),
-            })
+            .map(|op| Self::of(op, agent, parts.clone()))
             .collect()
     }
 
-    /// The tool `name` of `agent`, on `parts`.
-    pub(super) fn named(name: &'static str, agent: &str, parts: Parts) -> Self {
-        let op = OPS
-            .into_iter()
-            .find_map(|(n, op)| (n == name).then_some(op))
-            .unwrap_or(Op::List);
+    /// The tool doing `op` for `agent`, on `parts`.
+    pub(super) fn of(op: Op, agent: &str, parts: Option<Parts>) -> Self {
         Self {
-            name,
             op,
             agent: agent.to_string(),
-            parts: Some(parts),
+            parts,
         }
     }
 
@@ -125,7 +128,7 @@ impl CalendarTool {
 /// Registers `calendar.*` for `service`, on every hub.
 pub fn register(service: &crate::serve::AgentService) {
     for tool in CalendarTool::all(service.agent_id.as_str(), None) {
-        if !service.tools.has(tool.name) {
+        if !service.tools.has(tool.op.name()) {
             service.tools.register(Arc::new(tool));
         }
     }
@@ -634,14 +637,15 @@ impl CalendarTool {
             } => google_call(self.op, account, remote, &ask, scope).map(drop),
             Source::Mac {
                 calendar: on_mac, ..
-            } => super::mac::checked(on_mac, self.mac_change(ask)?),
-            _ => Ok(()),
+            } => super::mac::checked(on_mac, self.change(ask)?),
+            Source::Caldav { .. } => self.change(ask).map(drop),
+            Source::Desk | Source::Ics { .. } => Ok(()),
         }?;
         Ok(calendar)
     }
 
-    /// The change to a Mac event `ask` is.
-    fn mac_change(&self, ask: EventInput) -> Result<super::mac::Change, String> {
+    /// The change to a Mac or iCloud event `ask` is.
+    fn change(&self, ask: EventInput) -> Result<super::mac::Change, String> {
         invitable(&ask)?;
         let event = || {
             ask.event
@@ -670,36 +674,6 @@ impl CalendarTool {
         })
     }
 
-    /// The change to an iCloud event `ask` is.
-    fn icloud_change(&self, ask: EventInput) -> Result<super::icloud::Change, String> {
-        invitable(&ask)?;
-        let event = || {
-            ask.event
-                .clone()
-                .ok_or_else(|| "Say which event (`event`).".to_string())
-        };
-        let Edit {
-            fields,
-            scope,
-            occurrence,
-            ..
-        } = ask.edit.clone();
-        Ok(match self.op {
-            Op::Create => super::icloud::Change::Create(fields),
-            Op::Update => super::icloud::Change::Update {
-                event: event()?,
-                fields,
-                scope,
-                occurrence,
-            },
-            _ => super::icloud::Change::Delete {
-                event: event()?,
-                scope,
-                occurrence,
-            },
-        })
-    }
-
     /// A write to a Mac or iCloud calendar, which the person let go ahead.
     async fn write_elsewhere(
         &self,
@@ -708,10 +682,10 @@ impl CalendarTool {
         calendar: &Calendar,
         ask: EventInput,
     ) -> Result<Value, String> {
+        let change = self.change(ask)?;
         let said = match &calendar.source {
-            Source::Mac { .. } => super::mac::write(parts, calendar, self.mac_change(ask)?).await?,
+            Source::Mac { .. } => super::mac::write(parts, calendar, change).await?,
             _ => {
-                let change = self.icloud_change(ask)?;
                 super::icloud::write(&parts.icloud, parts.store.as_ref(), calendar, change).await?
             }
         };
@@ -911,7 +885,7 @@ async fn series_when(
 #[async_trait]
 impl Tool for CalendarTool {
     fn name(&self) -> &str {
-        self.name
+        self.op.name()
     }
 
     fn description(&self) -> &str {

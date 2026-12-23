@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::ops::{self, broken, Done, Edit, Fields, Parts, Refusal, Removal, Scope};
 use super::sources::{google_event, google_when, unread};
-use super::tools::CalendarTool;
+use super::tools::{CalendarTool, Op};
 use super::{changed, Calendar, CalendarStore, Kept, Refused, Source, Write};
 use crate::approvals::{ApprovalOutcome, PendingApproval};
 
@@ -27,7 +27,8 @@ pub const ORIGIN: &str = "calendars.act";
 
 const DENIED: &str = "You said no, so it wasn't changed.";
 const LAPSED: &str = "Nobody gave the go-ahead in time, so it wasn't changed.";
-const STOPPED: &str = "It wasn't made: the hub stopped before it could be. Try it again.";
+const STOPPED: &str = "The hub stopped before it finished, so it may not have been made. \
+     Look at the calendar, and try it again if it isn't there.";
 const GONE: &str = "That calendar isn't in Desk any more, so it wasn't changed.";
 const TOO_LATE: &str = "There's nothing to take back: it's more than ten minutes since it was \
      made, or it was taken back already.";
@@ -72,21 +73,38 @@ impl Act {
         }
     }
 
-    const fn tool(&self) -> &'static str {
+    const fn op(&self) -> Op {
         match self {
-            Self::Create { .. } => "calendar.create_event",
-            Self::Update { .. } => "calendar.update_event",
-            Self::Delete { .. } => "calendar.delete_event",
+            Self::Create { .. } => Op::Create,
+            Self::Update { .. } => Op::Update,
+            Self::Delete { .. } => Op::Delete,
         }
     }
 
     /// The `calendar.*` call that makes it on `calendar`.
     fn call(&self, calendar: &Calendar) -> Value {
-        let mut input = serde_json::to_value(self)
-            .ok()
-            .and_then(|v| v.as_object().and_then(|o| o.values().next().cloned()))
-            .unwrap_or_else(|| json!({}));
+        let (mut input, event, series) = match self {
+            Self::Create { fields, .. } => (json!(fields), None, None),
+            Self::Update {
+                event,
+                series,
+                edit,
+                ..
+            } => (json!(edit), Some(event), series.as_ref()),
+            Self::Delete {
+                event,
+                series,
+                removal,
+                ..
+            } => (json!(removal), Some(event), series.as_ref()),
+        };
         input["calendar"] = json!(ops::reference(calendar));
+        if let Some(event) = event {
+            input["event"] = json!(event);
+        }
+        if let Some(series) = series {
+            input["series"] = json!(series);
+        }
         input
     }
 
@@ -123,8 +141,14 @@ impl Act {
 pub enum Inverse {
     /// Writes to the Desk calendar, made at once.
     Desk(Vec<Write>),
-    /// Another change, asked of the person as the first one was.
-    Ask(Act),
+    /// Another change, asked of the person as the first one was, while
+    /// the Google event it takes back is still as the change left it
+    /// (`updated`, Google's stamp).
+    Ask {
+        act: Act,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        updated: Option<String>,
+    },
 }
 
 /// Where a change stands.
@@ -354,7 +378,7 @@ async fn calendar_of(store: &dyn CalendarStore, owner: &str, id: Uuid) -> Done<C
 }
 
 fn tool(act: &Act, agent: &str, parts: &Parts) -> CalendarTool {
-    CalendarTool::named(act.tool(), agent, parts.clone())
+    CalendarTool::of(act.op(), agent, Some(parts.clone()))
 }
 
 /// Makes `act`, the owner's, asked on the screen: at once on a Desk
@@ -375,11 +399,12 @@ pub async fn act(parts: &Parts, owner: &str, agent: &str, act: Act) -> Done<Answ
             at: now,
             done_at: Some(now),
         };
-        stored(store.keep_act(owner, &acted).await)?;
-        return Ok(Answer::Done {
-            act: id,
-            undo: true,
-        });
+        let undo = stored(store.keep_act(owner, &acted).await)
+            .inspect_err(|r| {
+                tracing::warn!(target: "calendars", act = %id, refused = ?r, "a change made couldn't be kept to take back");
+            })
+            .is_ok();
+        return Ok(Answer::Done { act: id, undo });
     }
     let input = act.call(&calendar);
     tool(&act, agent, parts)
@@ -399,7 +424,7 @@ pub async fn act(parts: &Parts, owner: &str, agent: &str, act: Act) -> Done<Answ
     let asked = Asked {
         request: id,
         agent: agent.to_string(),
-        tool: acted.act.tool().to_string(),
+        tool: acted.act.op().name().to_string(),
         input,
         reason: format!(
             "You asked for this in Calendars. It changes {} ({}).",
@@ -452,7 +477,13 @@ pub async fn undo(parts: &Parts, owner: &str, agent: &str, id: Uuid) -> Done<Ans
                 Err(e) => Err(broken(&e)),
             }
         }
-        Some(Inverse::Ask(back)) => act(parts, owner, agent, back).await,
+        Some(Inverse::Ask { act: back, updated }) => {
+            match unchanged(parts, owner, &back, updated.as_deref()).await {
+                Ok(true) => act(parts, owner, agent, back).await,
+                Ok(false) => return Err(Refusal::Changed(CHANGED_SINCE.into())),
+                Err(refused) => Err(refused),
+            }
+        }
         None => return Err(Refusal::Missing(TOO_LATE.into())),
     };
     if undone.is_err() {
@@ -461,6 +492,19 @@ pub async fn undo(parts: &Parts, owner: &str, agent: &str, id: Uuid) -> Done<Ans
         }
     }
     undone
+}
+
+/// Whether the Google event `back` takes back is still at `updated`, the
+/// stamp the change left it with; any is, when there is none to compare.
+async fn unchanged(parts: &Parts, owner: &str, back: &Act, updated: Option<&str>) -> Done<bool> {
+    let (Some(updated), Some(target)) = (updated, back.google_target()) else {
+        return Ok(true);
+    };
+    let calendar = calendar_of(parts.store.as_ref(), owner, back.calendar()).await?;
+    let now = google_event(parts.tools.as_ref(), &calendar, target)
+        .await
+        .map_err(Refusal::Broken)?;
+    Ok(text(&now, "updated").as_deref() == Some(updated))
 }
 
 /// The owner's change `id`, as Desk reads it.
@@ -483,8 +527,14 @@ pub fn of(row: &PendingApproval) -> Option<Uuid> {
 /// The changes whose approvals were just decided, or lapsed: each made on
 /// a go-ahead, and each ended so its owner's Desks see how.
 pub async fn decided(decided: Vec<(PendingApproval, ApprovalOutcome)>) {
-    if let Some(parts) = Parts::of_hub() {
-        decide(&parts, decided).await;
+    if decided.is_empty() {
+        return;
+    }
+    match Parts::of_hub() {
+        Some(parts) => decide(&parts, decided).await,
+        None => {
+            tracing::warn!(target: "calendars", changes = decided.len(), "changes were decided on a hub that keeps no calendars");
+        }
     }
 }
 
@@ -549,7 +599,12 @@ pub async fn made(parts: &Parts, owner: &str, agent: &str, id: Uuid) -> Ended {
                     && matches!(acted.act, Act::Delete { .. })
                     && matches!(calendar.source, Source::Google { .. }))
                 .then(|| REPEATS_STAY.to_string()),
-                inverse: inverse.map(|back| Box::new(Inverse::Ask(back))),
+                inverse: inverse.map(|act| {
+                    Box::new(Inverse::Ask {
+                        act,
+                        updated: text(&done["google"], "updated"),
+                    })
+                }),
             }
         }
         Err(said) => Ended::Failed(said),
@@ -586,10 +641,7 @@ fn back(act: &Act, before: Option<&Value>, done: &Value) -> Option<Act> {
                         location: was(fields.location.is_some(), "location"),
                         ..Fields::default()
                     },
-                    scope: match edit.scope {
-                        Scope::This => Scope::This,
-                        Scope::Following | Scope::All => Scope::All,
-                    },
+                    scope: edit.scope,
                     ..Edit::default()
                 },
             })

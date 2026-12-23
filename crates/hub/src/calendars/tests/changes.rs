@@ -376,7 +376,11 @@ async fn a_google_change_waits_for_the_card_and_is_made_by_the_go_ahead() {
     );
     let done = store.act(ANN, *id).await.unwrap().unwrap();
     assert_eq!(done.state, State::Done);
-    let Some(Inverse::Ask(Act::Update { event, edit, .. })) = &done.inverse else {
+    let Some(Inverse::Ask {
+        act: Act::Update { event, edit, .. },
+        ..
+    }) = &done.inverse
+    else {
         panic!(
             "a Google change is taken back by asking again: {:?}",
             done.inverse
@@ -445,8 +449,10 @@ async fn a_google_change_waits_for_the_card_and_is_made_by_the_go_ahead() {
         ),
         "the series moves as the occurrence moved, from its own start"
     );
-    let Some(Inverse::Ask(Act::Update { event, edit, .. })) =
-        store.act(ANN, all).await.unwrap().unwrap().inverse
+    let Some(Inverse::Ask {
+        act: Act::Update { event, edit, .. },
+        ..
+    }) = store.act(ANN, all).await.unwrap().unwrap().inverse
     else {
         panic!("taken back on the series");
     };
@@ -468,12 +474,84 @@ async fn a_google_change_waits_for_the_card_and_is_made_by_the_go_ahead() {
     .await;
     assert_eq!(
         store.act(ANN, made).await.unwrap().unwrap().inverse,
-        Some(Inverse::Ask(Act::Delete {
-            calendar: work.id,
-            event: "g9".into(),
-            series: None,
-            removal: Removal::default(),
-        }))
+        Some(Inverse::Ask {
+            act: Act::Delete {
+                calendar: work.id,
+                event: "g9".into(),
+                series: None,
+                removal: Removal::default(),
+            },
+            updated: None,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_google_change_is_taken_back_only_while_google_has_it_as_it_was_left() {
+    let stamped = |id: &str, updated: &str| {
+        let mut event = google_event(id, "2026-12-22T10:00:00Z", "2026-12-22T11:00:00Z");
+        event["updated"] = json!(updated);
+        event
+    };
+    let mut fake = FakeTools::with([(
+        "google.calendar.update",
+        Ok(json!({ "id": "g2", "updated": "2026-12-22T09:00:00.000Z" })),
+    )]);
+    fake.events = HashMap::from([
+        ("g2", stamped("g2", "2026-12-22T09:00:00.000Z")),
+        ("g3", stamped("g3", "2026-12-22T09:30:00.000Z")),
+    ]);
+    let (parts, tools) = parts(fake);
+    let store = parts.store.as_ref();
+    let work = added(store, new_calendar(ANN, google("work", "primary"), "Work")).await;
+    let moved = |event: &str| Act::Update {
+        calendar: work.id,
+        event: event.into(),
+        series: None,
+        edit: Edit {
+            fields: Fields {
+                when: Some(timed(utc(2026, 12, 22, 14, 0), 60)),
+                ..Fields::default()
+            },
+            ..Edit::default()
+        },
+    };
+    let made = |event: &'static str| {
+        let parts = parts.clone();
+        let act = moved(event);
+        async move {
+            let id = act_id(&acts::act(&parts, ANN, "atlas", act).await.unwrap());
+            acts::decide(
+                &parts,
+                approved(id, crate::approvals::ApprovalOutcome::Approved),
+            )
+            .await;
+            id
+        }
+    };
+
+    let kept = made("g2").await;
+    let back = acts::undo(&parts, ANN, "atlas", kept).await;
+    assert!(
+        matches!(back, Ok(Answer::Asking { .. })),
+        "Google has it as it was left: {back:?}"
+    );
+
+    let changed_since = made("g3").await;
+    let back = acts::undo(&parts, ANN, "atlas", changed_since).await;
+    assert!(
+        matches!(&back, Err(Refusal::Changed(_))),
+        "changed in Google meanwhile: {back:?}"
+    );
+    assert_eq!(
+        store.act(ANN, changed_since).await.unwrap().unwrap().state,
+        State::Undone,
+        "what changed since is not given back to be taken back again"
+    );
+    assert_eq!(
+        tools.asked.lock().unwrap().len(),
+        3,
+        "two changes and one taking back are asked"
     );
 }
 
@@ -687,7 +765,10 @@ async fn changes_contract(store: &dyn CalendarStore) {
         None,
         "not made yet"
     );
-    let back = Inverse::Ask(asking.act.clone());
+    let back = Inverse::Ask {
+        act: asking.act.clone(),
+        updated: Some("2026-12-22T10:00:00.000Z".into()),
+    };
     let ended = Ended::Done {
         inverse: Some(Box::new(back.clone())),
         said: None,
