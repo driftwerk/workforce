@@ -249,13 +249,14 @@ where
 {
     with_test_database(|config| async move {
         let pool = build_pool(&config).expect("build pool");
-        test(pool).await;
+        Box::pin(test(pool)).await;
     })
     .await;
 }
 
 /// [`with_test_pool`] for a test that builds its own pools, given how to
-/// reach its database.
+/// reach its database. The test is boxed: an unoptimized one can be most of
+/// its thread's stack.
 pub async fn with_test_database<F, Fut>(test: F)
 where
     F: FnOnce(PostgresConfig) -> Fut,
@@ -300,12 +301,12 @@ where
         name: db_name.clone(),
     };
     let test_url = format!("postgres://{username}:{password}@{host}:{port}/{db_name}");
-    test(PostgresConfig {
+    Box::pin(test(PostgresConfig {
         enabled: true,
         url: Some(test_url),
         pool_size: 4,
         ..Default::default()
-    })
+    }))
     .await;
 
     // Awaited on the test's runtime, not blocked on as a panic's unwinding
