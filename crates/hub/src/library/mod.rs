@@ -100,11 +100,11 @@ impl Entry {
         self.owner == person || self.shared
     }
 
-    /// The newest version `reader` may see: any of its owner's, else the
-    /// live one.
-    pub fn newest_for(&self, reader: &str) -> i32 {
-        match self.owner == reader {
-            true => self.head,
+    /// The version `reader` is shown when they ask for `asked`: its owner,
+    /// any of theirs; everyone else, the live one.
+    pub fn shown_version(&self, reader: &str, asked: i32) -> i32 {
+        match self.owner == reader && (1..=self.head).contains(&asked) {
+            true => asked,
             false => self.live(),
         }
     }

@@ -2319,7 +2319,7 @@ async fn a_shown_item_says_where_and_is_deleted_only_when_asked_anyway() {
 }
 
 #[tokio::test]
-async fn a_version_is_shown_to_its_owner_and_live_ones_to_others() {
+async fn a_version_is_placed_by_its_owner_and_the_live_one_by_others() {
     let fx = fixture();
     let store = fx.store.as_ref();
     let base = saved(store, &draft(ANN, "Base", counted()), 0).await;
@@ -2337,22 +2337,23 @@ async fn a_version_is_shown_to_its_owner_and_live_ones_to_others() {
         1,
     )
     .await;
-    assert_eq!(
-        ops::version_spec(store, ANN, first.id, 2).await.unwrap()["version"],
-        2
-    );
-    assert_eq!(
-        ops::version_spec(store, BOB, first.id, 2).await.unwrap()["version"],
-        2
-    );
-    assert!(ops::version_spec(store, BOB, first.id, 0).await.is_err());
     store.publish(ANN, first.id, Some(1), at(2)).await.unwrap();
-    assert_eq!(
-        ops::version_spec(store, BOB, first.id, 1).await.unwrap()["spec"],
-        widget.spec
+    let pinned = |v: i32| Placement {
+        follow: Follow::Version(v),
+        ..here("a", first.id)
+    };
+    assert!(ops::placeable(store, ANN, &pinned(2)).await.is_ok());
+    assert!(
+        String::from(ops::placeable(store, ANN, &pinned(3)).await.unwrap_err())
+            .contains("no version 3")
     );
-    assert!(ops::version_spec(store, BOB, first.id, 2).await.is_err());
-    assert!(ops::version_spec(store, ANN, first.id, 3).await.is_err());
+    assert!(ops::placeable(store, BOB, &pinned(1)).await.is_ok());
+    assert!(
+        String::from(ops::placeable(store, BOB, &pinned(2)).await.unwrap_err())
+            .contains("its published version, 1")
+    );
+    let shown = ops::view(store, BOB, first.id, Some(1)).await.unwrap();
+    assert_eq!(shown["shown"]["version"], 1);
 }
 
 #[test]

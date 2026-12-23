@@ -1,8 +1,8 @@
 //! Desk's routes for the person's Library on this hub: what it holds, one
-//! item and its versions, the data of the feeds on their screen (which they
-//! so watch), publishing or removing their own items, copying an item Desk
-//! was shown on another hub into it, and their dashboards, each saved only
-//! over the revision it was read at.
+//! item, the data of the feeds on their screen (which they so watch),
+//! publishing or removing their own items, copying an item Desk was shown on
+//! another hub into it, and their dashboards, each saved only over the
+//! revision it was read at.
 
 use std::sync::Arc;
 
@@ -31,7 +31,6 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/desk/library/copy", post(copy))
         .route("/api/desk/library/{id}", get(one).delete(remove))
         .route("/api/desk/library/{id}/publish", post(publish))
-        .route("/api/desk/library/{id}/versions/{version}", get(version))
         .route("/api/desk/dashboards", get(dashboards).post(new_dashboard))
         .route(
             "/api/desk/dashboards/{id}",
@@ -222,23 +221,6 @@ async fn remove(
             .await
             .map_err(refused)?;
         Ok::<_, ConversationError>(Json(json!({ "removed": true })))
-    }
-    .await
-    .into_response()
-}
-
-async fn version(
-    State(state): State<Arc<GatewayState>>,
-    headers: HeaderMap,
-    Path((id, version)): Path<(Uuid, i32)>,
-    Query(q): Query<TokenQuery>,
-) -> Response {
-    async {
-        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
-        let spec = ops::version_spec(store.as_ref(), &person, id, version)
-            .await
-            .map_err(refused)?;
-        Ok::<_, ConversationError>(Json(spec))
     }
     .await
     .into_response()

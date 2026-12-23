@@ -259,15 +259,6 @@ pub async fn list(
     wiring(store, reader, items).await
 }
 
-/// The version of `entry` `reader` is shown when they ask for `asked`: its
-/// owner, any of theirs; everyone else, the one published.
-fn shown_version(entry: &Entry, reader: &str, asked: i32) -> i32 {
-    match entry.owner == reader && (1..=entry.head).contains(&asked) {
-        true => asked,
-        false => entry.live(),
-    }
-}
-
 /// `reader`'s view of entry `id`: what it is, what it's wired to and what
 /// uses it, its live spec, its latest draft when that is newer, a feed's
 /// data as it is kept now, and when `asked` names a version, the one of it
@@ -291,7 +282,7 @@ pub async fn view(
         true => spec(entry.head).await?,
         false => None,
     };
-    let shown = match asked.map(|v| shown_version(&entry, reader, v)) {
+    let shown = match asked.map(|v| entry.shown_version(reader, v)) {
         Some(version) => spec(version)
             .await?
             .map(|spec| json!({ "version": version, "spec": spec })),
@@ -627,12 +618,21 @@ pub async fn placeable(
             entry.name
         )));
     }
-    let newest = entry.newest_for(owner);
     match p.follow {
-        Follow::Version(v) if !(1..=newest).contains(&v) => Err(Refusal::Invalid(format!(
-            "\"{}\" has versions 1 to {newest} you can show; there's no version {v}.",
-            entry.name
-        ))),
+        Follow::Version(v) if entry.shown_version(owner, v) != v => {
+            Err(Refusal::Invalid(match entry.owner == owner {
+                true => format!(
+                    "\"{}\" has versions 1 to {}; there's no version {v}.",
+                    entry.name, entry.head
+                ),
+                false => format!(
+                    "\"{}\" is someone else's: you can show its published version, {}, not \
+                     version {v}.",
+                    entry.name,
+                    entry.live()
+                ),
+            }))
+        }
         _ => Ok(()),
     }
 }
@@ -729,27 +729,4 @@ pub async fn delete_dashboard(
         }
         false => Err(Refusal::Missing(super::dashboard::MISSING.into())),
     }
-}
-
-/// Version `version` of entry `id`'s spec, when `reader` may see it: its
-/// owner any, others the live one and those before it.
-pub async fn version_spec(
-    store: &dyn LibraryStore,
-    reader: &str,
-    id: Uuid,
-    version: i32,
-) -> Result<Value, Refusal> {
-    let entry = readable(store, reader, id).await?;
-    if !(1..=entry.newest_for(reader)).contains(&version) {
-        return Err(Refusal::Missing(format!(
-            "There's no version {version} of \"{}\" that you can see.",
-            entry.name
-        )));
-    }
-    let kept = store
-        .version(id, version)
-        .await
-        .map_err(|e| unreadable(&e))?
-        .ok_or_else(|| Refusal::Missing(MISSING.into()))?;
-    Ok(json!({ "id": id, "version": version, "spec": kept.spec }))
 }
