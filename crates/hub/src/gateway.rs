@@ -1042,6 +1042,16 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             "/api/auth/spotify/callback",
             get(crate::spotify_oauth_callback::spotify_oauth_callback),
         )
+        // Slack's sign-in, sent on from the forwarding page any hub serves
+        // over `https` to the person's own hub's loopback.
+        .route(
+            "/api/auth/slack/forward/{port}",
+            get(crate::slack_sign_in::forward),
+        )
+        .route(
+            crate::slack_sign_in::CALLBACK,
+            get(crate::slack_sign_in::callback),
+        )
         // Identity & Team management (DW-472, DW-473)
         .route("/api/identities", get(crate::api_handlers::identity::list_identities).post(crate::api_handlers::identity::create_identity))
         .route("/api/identities/{id}", get(crate::api_handlers::identity::get_identity).put(crate::api_handlers::identity::update_identity).delete(crate::api_handlers::identity_lifecycle::delete_with_defaults))
