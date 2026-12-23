@@ -613,6 +613,15 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     ),
     ("hub", "summaries", "owner", By(C::Signals)),
     ("hub", "allows", "person", By(C::PermissionRules)),
+    ("hub", "grants", "person", By(C::PermissionRules)),
+    (
+        "hub",
+        "grants",
+        "scope",
+        NotPersonal("whether a pair's OK is for one talk, always or until a date"),
+    ),
+    ("hub", "talks", "person", By(C::PermissionRules)),
+    ("hub", "settings", "person", By(C::PermissionRules)),
     ("hub", "presence", "identity_id", By(C::Devices)),
     (
         "hub",
