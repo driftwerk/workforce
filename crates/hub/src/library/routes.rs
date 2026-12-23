@@ -409,7 +409,7 @@ async fn click(
     Json(body): Json<Click>,
 ) -> Response {
     async {
-        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let Caller { person, store, .. } = caller(&state, &headers, q.token.as_deref()).await?;
         let done = act::act(store.as_ref(), acting()?.as_ref(), &person, id, &body)
             .await
             .map_err(refused)?;
@@ -426,7 +426,7 @@ async fn undo(
     Query(q): Query<TokenQuery>,
 ) -> Response {
     async {
-        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let Caller { person, store, .. } = caller(&state, &headers, q.token.as_deref()).await?;
         let undone = act::undo(store.as_ref(), acting()?.as_ref(), &person, action)
             .await
             .map_err(refused)?;
