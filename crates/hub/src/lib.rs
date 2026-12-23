@@ -347,6 +347,9 @@ pub mod slack_connect;
 pub(crate) mod slack_held;
 pub mod slack_manager;
 pub mod slack_onboarding;
+#[cfg(feature = "postgres")]
+pub mod slack_reading;
+pub mod slack_sign_in;
 pub mod slack_tool;
 pub mod socket_limits;
 pub mod sqlite_memory_move;
