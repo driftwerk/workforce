@@ -34,6 +34,8 @@ On the machine, the home's boss is decided by `served_act`. Three of its rules e
   - It applies only to a plan's grant (`grant::plan_of`), live, more than Watch, naming a `local:` boss.
   - It goes through `take_on`, so it never takes a session that isn't chargeable, an unsafe engine, or one launched outside Desk's closed check.
 - `served_settle` releases lapsed charges with `release_lapsed`. It skips sessions still being placed, then takes every session a live plan grant holds where `plan_takes(.., false)` holds. It runs on every grant write, delete and stop.
+- **A grant going never ends a turn.** A release as `Grant` only un-charges the session: its turn finishes, and the grant that holds it next takes it on. A boss letting a session go, or the person taking it back, still ends the turn its served boss set going. The hand-over check in `charge_api` releases as `Grant` too.
+- **A plan proposed again hands its sessions over.** `grant::accept` lets a plan's grant take the members of another plan's grant naming the same boss, as it already takes born sessions; any other overlap is still refused. The charge stays live and moves to the new grant's group (`charge_regroup`), so nothing is released.
 
 ### Hub crate
 
@@ -41,7 +43,13 @@ On the machine, the home's boss is decided by `served_act`. Three of its rules e
 - `served_act`:
   - Before the "you don't run this session" check, a session in the call's plan grant is taken for its boss with `plan_take(.., true)`.
   - A `crew.take_on` of a session the boss now runs says it is done.
-- `gate_as`: once `own_full` holds (after `left_alone`, `mode_hold`, `close_not_its`, the mode rule and the hand-off rule), the gate returns `Run`, as `gate()` does for an unbound boss at home. `never_said` is still checked in `served_act` before the gate, the scope checks (`in_grant`, the grant naming the boss) are unchanged, and approvals still go through the decision call.
+- `gate_as`: once `own_full` holds (after `left_alone`, `denies_a_read`, `mode_hold`, `close_not_its` and the mode rule, before the hand-off rule), the gate returns `Run`, as `gate()` does for an unbound boss at home. Taking on again a session that was let go is still the person's. `never_said` is still checked in `served_act` before the gate, the scope checks (`in_grant`, the grant naming the boss) are unchanged, and approvals still go through the decision call.
+- A session its grant let go (`Grant`) isn't "released" to `crew.take_on`: any grant that holds it next may take it on.
+- `watch_machines` keeps what it read of a machine session (state, reply, misses) but takes its plan, ticket, boss and key from the plan that holds it now, so a session handed to a new plan is watched under it.
+
+### Desk app (native)
+
+- `local_bosses::plan`: a plan's grant no longer wanted whose sessions a wanted plan's grant names is deleted after the writes, not first, so the new grant takes them over on the machine. On an older engine that refuses the overlap, the new grant is written again once the old one is gone.
 
 ### Security
 
@@ -63,6 +71,8 @@ Every new fact lives in the machine's Desk store: charges, with `released_by`, a
 
 - Desk: `plan_takes` for each charge state.
 - Desk: `served_settle` takes a plan grant's lapsed members, and leaves one the person took back or one let go as done.
+- Desk: a plan's grant proposed again takes its sessions over with no release; another boss's plan grant or a group's is refused; a grant deleted leaves a working session working.
+- Desk app: a plan proposed again is written before the old plan's grant is deleted, on a new and an older engine.
 - Desk: a release for a lapsed grant is stored as `Grant` and read back.
 - Hub: a relayed home boss at Act fully resumes a stopped session it runs on a machine. While bound, the same call is still suggested.
 - Hub: a session of an earlier plan, released when that plan's grant went, is taken by the new plan's grant and runs the boss's resume. A session the person took back is still left alone.

@@ -971,6 +971,9 @@ impl CrewHub {
         if let Some(why) = self.left_alone(action) {
             return Gate::No(why.into());
         }
+        if let Some(why) = self.denies_a_read(action) {
+            return Gate::No(why.into());
+        }
         if let Some(held) = self.mode_hold(action, o, boss) {
             return held;
         }
@@ -991,10 +994,12 @@ impl CrewHub {
             }
         }
         // The person's own boss on their own machine (`home/<agent>`), at
-        // Act fully, is unbound there as at home ([`Self::gate`]).
+        // Act fully, is unbound there as at home ([`Self::gate`]), but for
+        // taking on again what was let go.
         if served
             && o.level == Level::Full
             && boss.is_some_and(|b| workforce_desk::grant::is_home(b) && self.unbound_given(b, o))
+            && !matches!(action, Action::TakeOn { session } if self.released(*session))
         {
             return Gate::Run;
         }
@@ -1510,9 +1515,12 @@ impl CrewHub {
     }
 
     /// Whether a boss ran `session` and it was let go: only the person
-    /// hands it to a boss again.
+    /// hands it to a boss again. One its grant let go is any grant's that
+    /// holds it next.
     fn released(&self, session: Uuid) -> bool {
-        self.desk.charge_of(session).is_some_and(|c| !c.live())
+        self.desk.charge_of(session).is_some_and(|c| {
+            !c.live() && c.released_by != Some(workforce_desk::charge::ReleasedBy::Grant)
+        })
     }
 
     /// Whether the person took `session` back from its boss: no boss acts

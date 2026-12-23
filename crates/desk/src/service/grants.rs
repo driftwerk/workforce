@@ -606,10 +606,9 @@ impl Desk {
             let mut from: HashMap<&str, Grant> = HashMap::new();
             for (other, s) in &accepted.taken {
                 if let Some(o) = run.grants.get(other) {
-                    from.entry(other.as_str())
-                        .or_insert_with(|| o.clone())
-                        .born
-                        .remove(s);
+                    let o = from.entry(other.as_str()).or_insert_with(|| o.clone());
+                    o.members.remove(s);
+                    o.born.remove(s);
                 }
             }
             writes.extend(from.into_values());
@@ -617,6 +616,11 @@ impl Desk {
         call.result = serde_json::json!({"change": accepted.change});
         let restamped = self.commit_grants(writes, None, call).await?;
         drop(_one);
+        for (_, id) in &accepted.taken {
+            if let Err(e) = self.charge_regroup(*id, group).await {
+                tracing::info!(%id, error = %e, "a session's charge wasn't moved to its grant's group");
+            }
+        }
         self.served_settle().await;
         let grant = self
             .grant_view(&Native::routes(), group)
