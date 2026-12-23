@@ -302,14 +302,18 @@ struct Scanned {
     /// quote. [`COMMENT`] stands for a comment the servers don't all read
     /// alike, when nothing comes before it.
     tokens: Vec<String>,
-    /// Whether the text has such a comment anywhere, or a backslash in quoted
-    /// text, which MySQL reads as an escape and Postgres need not.
+    /// Whether the text has such a comment anywhere.
     unclear: bool,
+    /// Whether MySQL may read more of the text as statement than is scanned
+    /// here: an executable comment, or `--` without a space after it, which
+    /// MySQL doesn't take as a comment.
+    runs_more: bool,
 }
 
 fn scan(sql: &str) -> Scanned {
     let mut tokens = Vec::new();
     let mut unclear = false;
+    let mut runs_more = false;
     let mut rest = sql;
     while let Some(c) = rest.chars().next() {
         if c.is_whitespace() {
@@ -318,25 +322,32 @@ fn scan(sql: &str) -> Scanned {
             // Only MySQL has `#` comments; elsewhere no statement starts with
             // one, and in Postgres it is an operator.
             let (comment, after) = rest.split_once('\n').unwrap_or((rest, ""));
-            // Postgres ends it at a lone carriage return too.
-            if comment.trim_end().contains('\r') {
+            // Postgres ends it at a lone carriage return too, and MySQL takes
+            // `--` as a comment only before a space.
+            let spaced = !comment.starts_with("--")
+                || comment[2..].chars().next().is_none_or(char::is_whitespace);
+            if comment.trim_end().contains('\r') || !spaced {
                 found_unclear(&mut tokens, &mut unclear);
             }
+            runs_more |= !spaced;
             rest = after;
         } else if let Some(after) = rest.strip_prefix("/*") {
             let (comment, after) = after.split_once("*/").unwrap_or((after, ""));
             // MySQL and MariaDB run what is inside `/*! … */` and `/*M! … */`,
             // and only Postgres nests comments.
-            if ["!", "M!"].iter().any(|c| comment.starts_with(c)) || comment.contains("/*") {
+            let runs = ["!", "M!"].iter().any(|c| comment.starts_with(c));
+            if runs || comment.contains("/*") {
                 found_unclear(&mut tokens, &mut unclear);
             }
+            runs_more |= runs;
             rest = after;
         } else if matches!(c, '\'' | '"' | '`') {
             let mut end = rest.len();
             let mut chars = rest.char_indices().skip(1).peekable();
             while let Some((i, d)) = chars.next() {
+                // MySQL's escape; Postgres reads it so only in `E'…'`, which
+                // matters to nothing checked here.
                 if d == '\\' {
-                    unclear = true;
                     chars.next();
                 } else if d == c {
                     // A doubled quote stands for itself.
@@ -359,12 +370,17 @@ fn scan(sql: &str) -> Scanned {
             rest = &rest[c.len_utf8()..];
         }
     }
-    Scanned { tokens, unclear }
+    Scanned {
+        tokens,
+        unclear,
+        runs_more,
+    }
 }
 
 fn found_unclear(tokens: &mut Vec<String>, unclear: &mut bool) {
     *unclear = true;
-    if tokens.is_empty() {
+    // Opening parentheses don't make a statement's first word.
+    if tokens.iter().all(|t| t == "(") {
         tokens.push(COMMENT.to_string());
     }
 }
@@ -404,12 +420,20 @@ pub fn classify_read_only(sql: &str) -> Result<()> {
 pub const ONE_STATEMENT: &str =
     "If this was several statements, none of them ran: each call takes exactly one.";
 
-/// Whether `sql` may hold more than one statement: a `;` outside quoted text
-/// and comments, or a comment that may be run. The servers decide that
-/// themselves; this is for the one path where a statement goes as it stands.
+/// Whether MySQL may read `sql` as more than one statement: a `;` before its
+/// end, outside quoted text and comments, or text this can't read as MySQL
+/// does. The server decides that itself; this is for the one path where a
+/// statement goes as it stands.
 pub fn may_be_several(sql: &str) -> bool {
-    let scanned = scan(sql);
-    scanned.unclear || scanned.tokens.iter().any(|t| t == ";")
+    let Scanned {
+        mut tokens,
+        runs_more,
+        ..
+    } = scan(sql);
+    while tokens.last().is_some_and(|t| t == ";") {
+        tokens.pop();
+    }
+    runs_more || tokens.iter().any(|t| t == ";")
 }
 
 /// Statements that save nothing by themselves (they steer the session or the
@@ -436,6 +460,13 @@ const SESSION_KEYWORDS: &[(&str, &[&str])] = &[
     ("listen", &[]),
     ("unlisten", &[]),
     ("show", &[]),
+    ("describe", &[]),
+    ("desc", &[]),
+    ("help", &[]),
+    ("handler", &[]),
+    ("get", &[]),
+    ("check", &[]),
+    ("checksum", &[]),
     ("load", &["data", "xml"]),
     (
         "set",
@@ -478,30 +509,44 @@ pub fn refuse_session_statement(sql: &str) -> Result<()> {
     if word == COMMENT {
         return Err(eyre!(UNCLEAR_COMMENT));
     }
-    let steers = |word: &str| SESSION_KEYWORDS.iter().find(|(kw, _)| *kw == word);
-    let Some((_, changes)) = steers(&word) else {
-        return Ok(());
+    let Scanned {
+        tokens, unclear, ..
+    } = scan(sql);
+    let start = tokens.iter().position(|t| *t == word).unwrap_or(0) + 1;
+    let rest = &tokens[start..];
+    // A temporary table lasts only as long as its session, which ends with
+    // the call.
+    let temporary = match word.as_str() {
+        "create" => rest
+            .iter()
+            .find(|w| !matches!(w.as_str(), "or" | "replace" | "global" | "local"))
+            .is_some_and(|w| w == "temp" || w == "temporary"),
+        "drop" => rest.first().is_some_and(|w| w == "temporary"),
+        _ => false,
     };
-    let Scanned { tokens, unclear } = scan(sql);
+    if temporary {
+        return Err(eyre!(
+            "nothing ran: a temporary table would end with this call's session, so \
+             database.execute doesn't take one."
+        ));
+    }
+    if !steers(&word) {
+        return Ok(());
+    }
     // A comment one server runs and another skips can turn it into a change,
     // or a change into what saves nothing.
     if unclear {
         return Err(eyre!(UNCLEAR_COMMENT));
     }
-    let start = tokens.iter().position(|t| *t == word).unwrap_or(0) + 1;
-    let rest = &tokens[start..];
-    let is_change = changes.iter().any(|change| {
-        change.split(' ').eq(rest
-            .iter()
-            .take(change.split(' ').count())
-            .map(String::as_str))
-    });
     // MariaDB's `SET STATEMENT … FOR` runs the statement after it. Any `FOR`
     // may be that one.
     let runs_steering = rest.first().is_some_and(|w| w == "statement")
-        && rest
-            .windows(2)
-            .any(|w| w[0] == "for" && steers(&w[1]).is_some());
+        && rest.iter().enumerate().any(|(i, w)| {
+            w == "for"
+                && rest
+                    .get(i + 1)
+                    .is_some_and(|next| steers(next) && !is_change(next, &rest[i + 2..]))
+        });
     // A server setting is set alone, so that nothing that only steers the
     // session can come with it (`SET GLOBAL x = 1, autocommit = 0`).
     if word == "set"
@@ -524,7 +569,7 @@ pub fn refuse_session_statement(sql: &str) -> Result<()> {
             }
         }
     }
-    if is_change && !runs_steering {
+    if is_change(&word, rest) && !runs_steering {
         return Ok(());
     }
     Err(eyre!(
@@ -532,6 +577,30 @@ pub fn refuse_session_statement(sql: &str) -> Result<()> {
          statement in a transaction that is committed for you, so send only the statement that \
          makes the change."
     ))
+}
+
+/// Whether `word` is one of [`SESSION_KEYWORDS`].
+fn steers(word: &str) -> bool {
+    SESSION_KEYWORDS.iter().any(|(kw, _)| *kw == word)
+}
+
+/// Whether the statement that starts with `word`, followed by `rest`, changes
+/// something though `word` is one of [`SESSION_KEYWORDS`].
+fn is_change(word: &str, rest: &[String]) -> bool {
+    let Some((_, changes)) = SESSION_KEYWORDS.iter().find(|(kw, _)| *kw == word) else {
+        return false;
+    };
+    changes.iter().any(|change| {
+        let words: Vec<&str> = change.split(' ').collect();
+        let matched = words
+            .iter()
+            .copied()
+            .eq(rest.iter().take(words.len()).map(String::as_str));
+        // `global.x` is a setting of Postgres's own, set for the session;
+        // MySQL's `@@global.x` is the server's.
+        let dotted = rest.get(words.len()).is_some_and(|t| t == ".");
+        matched && (!dotted || change.starts_with("@@"))
+    })
 }
 
 #[cfg(test)]
@@ -626,6 +695,7 @@ mod tests {
         // MySQL and MariaDB run what is in these.
         assert!(classify_read_only("/*! SELECT 1 */ SELECT 1").is_err());
         assert!(classify_read_only("/* c */ /*M! SELECT 1 */ SELECT 1").is_err());
+        assert!(classify_read_only("(/*! SELECT 1 */ SELECT 1)").is_err());
         assert!(classify_read_only("   ").is_err());
     }
 
@@ -676,6 +746,19 @@ mod tests {
             "FETCH c",
             "MOVE c",
             "CLOSE c",
+            "DESCRIBE t",
+            "DESC t",
+            "HANDLER t OPEN",
+            "GET DIAGNOSTICS @n = NUMBER",
+            "CHECK TABLE t",
+            "SET global.x = '1'",
+            "SET statement.x = 1",
+            "RESET master.x",
+            "CREATE TEMPORARY TABLE t (v int)",
+            "CREATE TEMP TABLE t (v int)",
+            "CREATE GLOBAL TEMPORARY TABLE t (v int)",
+            "DROP TEMPORARY TABLE t",
+            "SET --global\n autocommit = 0",
         ] {
             assert!(refuse_session_statement(sql).is_err(), "{sql}");
         }
@@ -695,6 +778,11 @@ mod tests {
             "SET GLOBAL sql_mode = 'A,B'",
             "SET GLOBAL max_connections = GREATEST(1, 2)",
             "SET PERSIST /* c */ max_connections = 9",
+            "LOAD DATA INFILE '/x.csv' INTO TABLE t FIELDS TERMINATED BY '\\t' ESCAPED BY '\\\\'",
+            "SET PASSWORD = 'a\\\\b'",
+            "SET STATEMENT max_statement_time=5 FOR LOAD DATA INFILE 'f' INTO TABLE t",
+            "CREATE TABLE temporary_things (v int)",
+            "DROP TABLE t",
         ] {
             assert!(refuse_session_statement(sql).is_ok(), "{sql}");
         }
@@ -704,8 +792,11 @@ mod tests {
     fn several_statements_are_seen_outside_quotes_and_comments() {
         assert!(may_be_several("SELECT 1; SELECT 2"));
         assert!(may_be_several("EXPLAIN SELECT 1 /*! ; SELECT 2 */"));
-        assert!(may_be_several("SELECT 'a\\'; SELECT 2 -- '"));
+        assert!(may_be_several("SELECT 1--1; SELECT 2"));
+        assert!(!may_be_several("SELECT 'a\\'; SELECT 2 -- '"));
         assert!(!may_be_several("SELECT 'a;b', `c;d` -- e;f"));
+        assert!(!may_be_several("DROP PROCEDURE IF EXISTS p;"));
+        assert!(!may_be_several("SELECT /* /* */ 1"));
         assert!(!may_be_several("EXPLAIN FOR CONNECTION 1"));
     }
 

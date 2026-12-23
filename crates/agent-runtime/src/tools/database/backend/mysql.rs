@@ -114,8 +114,8 @@ const MAY_BE_SAVED: &str = "MySQL can save this kind of statement without waitin
 /// What is added to the failure of a row change, which a table that doesn't
 /// support transactions keeps in part.
 const MAY_KEEP_ROWS: &str = "Nothing of it was committed, but a table that doesn't support \
-    transactions (MyISAM, MEMORY, Aria) keeps the rows written before it stopped: check before \
-    running it again.";
+    transactions (MyISAM, MEMORY, Aria) keeps the rows it wrote, and a statement given up on may \
+    still be running on the server: check before running it again.";
 
 /// Whether `sql` does no more than change rows, so that it is saved only by the
 /// tool's commit. Any other may be saved though it failed: a schema change

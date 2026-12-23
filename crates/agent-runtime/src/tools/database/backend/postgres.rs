@@ -559,10 +559,15 @@ mod tests {
             let path = "SELECT pg_catalog.current_setting('search_path')";
             let read = db.query(path, 10, LIMIT).await.unwrap();
             assert_ne!(read.rows, [["nowhere"]]);
+            // A closed connection's session ends a moment after it is let go.
             let other = other.get().await.unwrap();
             let free = "SELECT pg_catalog.pg_try_advisory_lock(7)";
-            let free: bool = other.query_one(free, &[]).await.unwrap().get(0);
-            assert!(free, "the lock outlived its call");
+            let mut tries = 0;
+            while !other.query_one(free, &[]).await.unwrap().get::<_, bool>(0) {
+                tries += 1;
+                assert!(tries < 50, "the lock outlived its call");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         })
         .await;
     }
