@@ -27,6 +27,8 @@ pub const HUBS_INDEX: &str = "hubs_index";
 
 pub const ACTIVE_HUB: &str = "hubs/active";
 
+pub const ASKS: &str = "asks";
+
 #[cfg(test)]
 mod tests {
     use super::*;
