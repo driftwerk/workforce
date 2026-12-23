@@ -217,6 +217,17 @@ pub(crate) fn given_this_turn(c: &Conversation, n: &Notice) -> bool {
     given_to(&answering(c), n)
 }
 
+/// Whether what the boss of `c` puts before the person now answers them:
+/// the turn in scope, a boss turn, was given their latest words.
+pub(crate) async fn answers_person(store: &dyn BossStore, c: &Conversation) -> Result<bool> {
+    if crate::boss::hands::boss_turn().is_none() {
+        return Ok(false);
+    }
+    Ok(crate::boss::dm::last_given(store, c.id, None)
+        .await?
+        .is_some_and(|n| given_this_turn(c, &n)))
+}
+
 /// Closes as answered the asks of the person's words given to `c`'s
 /// running turn, or to the turn it was given to answer, that the boss
 /// holds, said where it named `place` ([`Via::said_in`]) or anywhere when it

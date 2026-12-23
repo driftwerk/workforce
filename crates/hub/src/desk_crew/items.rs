@@ -54,7 +54,7 @@ use workforce_desk::Speaker;
 use super::tools::Bound;
 use super::waiting;
 use super::CrewHub;
-use crate::boss::deliver::{unsent_answer, Delivered};
+use crate::boss::deliver::{card_said, unsent_answer, Delivered, CARD_SHOWN};
 
 pub const ASK: &str = "crew.ask_person";
 pub const CLOSE: &str = "crew.close_item";
@@ -232,6 +232,17 @@ pub(crate) fn needs_you(i: &OpenItem) -> String {
     match i.kind {
         OpenKind::Todo => format!("**For you.** {}", i.headline()),
         _ => format!("**Needs you.** {}", i.headline()),
+    }
+}
+
+/// How the person answers item `i` on its card, its boss at Act fully
+/// (`full`) or not: by the buttons it shows them.
+fn answered_with(i: &OpenItem, full: bool) -> String {
+    let m = i.mention_at(full);
+    match (m.for_you, m.options.as_slice()) {
+        (true, _) => "with its Done button".into(),
+        (false, []) => "in a reply to you".into(),
+        (false, options) => format!("with its buttons: {}", options.join(", ")),
     }
 }
 
@@ -692,16 +703,23 @@ impl CrewHub {
                     .filter(|_| !classic)
                     .and_then(|d| d.card_unsent(tz))
                 {
-                    return Ok(unsent_answer(format!("Asked, as item {}. {unsent}", i.id)));
+                    let mut said = unsent_answer(format!("Asked, as item {}. {unsent}", i.id));
+                    said[CARD_SHOWN] = json!(false);
+                    return Ok(said);
                 }
-                let asked = format!("Asked: it is with the person now, as item {}.", i.id);
+                let (shown, on_card) =
+                    card_said(delivered, &answered_with(&i, self.acts_fully(boss)), tz);
+                let asked = format!("Asked, as item {}. {shown}", i.id);
                 let card = crate::boss::slack::Post::Card(&i);
                 let slack = match (classic, &asking) {
                     (true, _) => None,
                     (false, Some(c)) => crate::boss::slack::post(self, c, card).await,
                     (false, None) => crate::boss::slack::post_as(self, boss, card).await,
                 };
-                Ok(json!(crate::boss::slack::said_with(&asked, slack)))
+                Ok(json!({
+                    "said": crate::boss::slack::said_with(&asked, slack),
+                    CARD_SHOWN: on_card,
+                }))
             }
             Opened::Again(i) => Ok(unsent_answer(format!(
                 "You already asked this at {} (item {}), so nothing new was said; it is updated.",

@@ -461,6 +461,14 @@ async fn an_unbound_boss_starts_its_own_plan_only_when_the_person_said_to() {
         // Asked only for a plan: a draft, whatever its level.
         assert_eq!(r.output["proposed"]["state"], "proposed", "{r:?}");
         assert!(r.output["note"].as_str().unwrap().contains("ready for review"), "{r:?}");
+        let shown = r.output["card_shown"]
+            .as_bool()
+            .expect("it says whether its card is in the chat");
+        assert_eq!(
+            r.output["note"].as_str().unwrap().contains("Approve button"),
+            shown,
+            "the note points to a card only when one is shown: {r:?}"
+        );
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(started(&d).is_empty(), "nothing starts unasked");
         assert_eq!(d.plan_needs().len(), 1, "the person is asked to approve it");

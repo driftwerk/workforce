@@ -22,7 +22,7 @@ use workforce_desk::open_item::OpenState;
 use workforce_desk::update_store::HeldCard;
 
 use super::super::CrewHub;
-use crate::boss::deliver::{Carded, Delivered};
+use crate::boss::deliver::{card_said, Carded, Delivered, CARD_SHOWN};
 use crate::boss::store::Conversation;
 use crate::serve::AgentService;
 
@@ -81,6 +81,9 @@ pub(crate) fn made_in(s: &Suggestion) -> Option<MadeIn> {
             })
         })
 }
+
+/// How the person answers a boss's card in their chat: by its buttons.
+const ANSWERED_WITH: &str = "with its Do it and Dismiss buttons";
 
 /// What the boss is told of its card `id`, saying `text`, put before the
 /// person as `why` leaves it to them.
@@ -167,7 +170,8 @@ impl CrewHub {
     }
 
     /// Posts `s`, the card the boss `service` made in its conversation `c`
-    /// as `why` leaves it to the person, and says so to the boss.
+    /// as `why` leaves it to the person, and says to the boss what it is
+    /// and whether it is in their chat.
     pub(crate) async fn carded(
         &self,
         service: &AgentService,
@@ -175,14 +179,15 @@ impl CrewHub {
         s: &Suggestion,
         why: &str,
     ) -> Value {
-        let unsent = self
-            .post_card(service, c, s)
-            .await
-            .and_then(|d| d.card_unsent(self.desk.timezone()));
+        let posted = self.post_card(service, c, s).await;
+        let (shown, on_card) = card_said(posted, ANSWERED_WITH, self.desk.timezone());
         let mut said = said(&s.id, &s.text, why);
-        if let Some(unsent) = unsent {
-            said["kept"] = json!(unsent);
+        if !on_card {
+            said["said"] = json!(format!(
+                "Nothing done yet: {why}. {shown} Their accepting or dismissing it, once it reaches them, comes back to you here."
+            ));
         }
+        said[CARD_SHOWN] = json!(on_card);
         said
     }
 

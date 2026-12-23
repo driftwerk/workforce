@@ -344,7 +344,7 @@ impl CrewHub {
         if !reachable {
             return done(false).await;
         }
-        let request = card.id.to_string();
+        let request = held_request(&card);
         if self.in_dm(&card.boss, &request) {
             // Posted before a restart cut it short.
             return done(true).await;
@@ -367,7 +367,7 @@ impl CrewHub {
     }
 
     /// Whether `boss`'s DM already has the post made for `request`.
-    fn in_dm(&self, boss: &str, request: &str) -> bool {
+    pub(super) fn in_dm(&self, boss: &str, request: &str) -> bool {
         let Some((service, _)) = self.overseer_named(boss) else {
             return false;
         };
@@ -721,4 +721,14 @@ impl CrewHub {
 fn timed(d: &BossDecision, tz: chrono_tz::Tz) -> String {
     let at = d.at.with_timezone(&tz).format("%H:%M");
     format!("{at} {}", d.said())
+}
+
+/// What the post of the held `card` is kept under in the DM: a plan's card
+/// by the revision it shows, as however else it is posted; any other by
+/// its own id.
+fn held_request(card: &HeldCard) -> String {
+    card.extras.plan.as_ref().map_or_else(
+        || card.id.to_string(),
+        |p| super::plan::plan_request(p.id, p.revision),
+    )
 }
