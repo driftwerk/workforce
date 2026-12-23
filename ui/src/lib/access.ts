@@ -82,6 +82,17 @@ export function canTransfer(
   return !!owner && (actor?.id === owner || actor?.role === "system_admin");
 }
 
+/** Whether `actor` may change the team `creator` made: its creator, a manager
+ *  or an administrator. No actor is a token-only sign-in, the hub's own. */
+export function canManageTeam(actor: Actor | null, creator: string): boolean {
+  return (
+    !actor ||
+    actor.id === creator ||
+    actor.role === "manager" ||
+    actor.role === "system_admin"
+  );
+}
+
 /** The badge a definition's reach earns, or `undefined` when it is the private
  *  default — a listing marks what widens the default, not the default itself. */
 export function definitionReach(visibility: string | undefined): string | undefined {
