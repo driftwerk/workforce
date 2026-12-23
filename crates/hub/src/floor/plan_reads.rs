@@ -14,10 +14,10 @@ use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use workforce_agent::llm::responses::ResponsesError;
 use workforce_common::subscription::LoginOwner;
-use workforce_common::usage::{LoginRef, PlanKind, Reading, Window, SEVEN_DAY};
-use workforce_desk::usage::{CheckState, UsageCheck};
+use workforce_common::usage::{self, LoginRef, PlanKind, Reading, Window, SEVEN_DAY};
+use workforce_desk::usage::{CheckState, LimitWindow, UsageCheck};
 
-use super::plans::{limit_window, login_ref};
+use super::plans::login_ref;
 use super::postgres::PgFloorStore;
 use crate::hub_core::leader_gate::LeaderGate;
 use crate::hub_core::logins::chatgpt_auth::RefreshError;
@@ -29,12 +29,6 @@ use crate::hub_core::plan_guard::has_room;
 
 /// How often the leader looks for logins due a read.
 const TICK: Duration = Duration::from_secs(60);
-/// How long a login goes unread while nothing is heard of it.
-pub const READ_EVERY: TimeDelta = TimeDelta::minutes(15);
-/// How long after a window's reset its login is read.
-pub const RESET_GRACE: TimeDelta = TimeDelta::minutes(1);
-/// The longest a login waits after reads that failed.
-pub const BACKOFF_MOST: TimeDelta = TimeDelta::hours(4);
 /// How recent a reading Check now reports instead of reading again.
 const RECENT: TimeDelta = TimeDelta::minutes(1);
 /// How many logins are read at once.
@@ -90,27 +84,22 @@ pub struct PlanReads {
     round: tokio::sync::Mutex<()>,
 }
 
-/// Whether a login whose kept reading is `kept`, held back until
-/// `waits_until`, is due a read at `now`: nothing heard of it for
-/// [`READ_EVERY`], or a window it was waiting on reset over
-/// [`RESET_GRACE`] ago with nothing heard since.
-pub fn due(kept: Option<&Reading>, waits_until: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+/// Whether a login whose kept reading is `kept`, cooling until `cooling`
+/// and held back until `waits_until`, is due a read at `now`
+/// ([`usage::read_due`]).
+fn due(
+    kept: Option<&Reading>,
+    cooling: Option<DateTime<Utc>>,
+    waits_until: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
     waits_until.is_none_or(|until| until <= now)
-        && kept.is_none_or(|r| {
-            now - r.observed_at >= READ_EVERY
-                || r.windows.iter().any(|w| {
-                    w.resets_at
-                        .is_some_and(|reset| r.observed_at < reset && reset + RESET_GRACE <= now)
-                })
-        })
-}
-
-/// How long a login waits after its `failures`th failed read in a row:
-/// [`READ_EVERY`], doubled each time, at most [`BACKOFF_MOST`].
-pub fn backoff(failures: u32) -> TimeDelta {
-    READ_EVERY
-        .checked_mul(1 << failures.saturating_sub(1).min(5))
-        .map_or(BACKOFF_MOST, |wait| wait.min(BACKOFF_MOST))
+        && usage::read_due(
+            kept.map(|r| r.observed_at),
+            kept.map_or(&[], |r| &r.windows),
+            cooling,
+            now,
+        )
 }
 
 /// "ChatGPT plan · agents": a login as the person knows it.
@@ -128,7 +117,7 @@ fn name_of(login: &Login) -> String {
 
 /// "5-hour 12%, weekly 40%", as Desk says its own logins' windows.
 fn windows_said(windows: &[Window]) -> String {
-    let windows: Vec<_> = windows.iter().cloned().map(limit_window).collect();
+    let windows: Vec<LimitWindow> = windows.iter().cloned().map(LimitWindow::from).collect();
     workforce_desk::engine_accounts::windows_said(&windows)
 }
 
@@ -141,6 +130,10 @@ fn unread(error: &UsageError) -> Unread {
             "its sign-in couldn't be refreshed just now",
         ),
         UsageError::Refresh(_) | UsageError::Backend(ResponsesError::Unauthorized(_)) => REFUSED,
+        UsageError::Unusable(_) => (
+            CheckState::Unread,
+            "its sign-in carries nothing to read the plan with",
+        ),
         UsageError::Backend(_) => (
             CheckState::Unread,
             "ChatGPT didn't give a usable answer just now",
@@ -175,7 +168,7 @@ fn check(name: String, read: Result<Vec<Window>, Unread>) -> UsageCheck {
         windows: read
             .unwrap_or_default()
             .into_iter()
-            .map(limit_window)
+            .map(LimitWindow::from)
             .collect(),
         until,
     }
@@ -260,6 +253,9 @@ impl PlanReads {
                     signed_in(login, now)
                         && due(
                             kept_for(&kept, key),
+                            CooldownStore::global()
+                                .cooling_at(&login.key, now)
+                                .map(|(until, _)| until),
                             waits.get(&login.key).map(|w| w.until),
                             now,
                         )
@@ -308,7 +304,7 @@ impl PlanReads {
     /// Reads `login`'s plan and files what it says, as a call's headers are
     /// filed. Room in every plan window ends a cooldown heard before the
     /// read began. A read that fails waits longer each time; one that says
-    /// nothing waits [`READ_EVERY`].
+    /// nothing waits [`usage::READ_EVERY`].
     async fn read(&self, login: &Login, now: DateTime<Utc>) -> Result<Vec<Window>, Unread> {
         let began = Utc::now();
         let read = self.backend.usage(login).await.map(|snapshot| {
@@ -329,7 +325,7 @@ impl PlanReads {
                     login.key.clone(),
                     Wait {
                         failures: 0,
-                        until: now + READ_EVERY,
+                        until: now + usage::READ_EVERY,
                     },
                 );
                 Err(SAID_NOTHING)
@@ -337,7 +333,7 @@ impl PlanReads {
             Err(e) => {
                 let mut waits = self.waits.lock();
                 let failures = waits.get(&login.key).map_or(0, |w| w.failures) + 1;
-                let until = now + backoff(failures);
+                let until = now + usage::read_backoff(failures);
                 waits.insert(login.key.clone(), Wait { failures, until });
                 tracing::warn!(target: "floor", kind = login.kind.label(), error = %e, failures, %until, "a ChatGPT login's plan couldn't be read");
                 Err(unread(&e))
@@ -384,52 +380,32 @@ mod tests {
     }
 
     #[test]
-    fn a_login_is_due_when_unheard_for_a_while_or_a_reset_it_waited_on_has_passed() {
+    fn a_login_is_due_by_its_kept_reading_its_cooldown_and_its_wait() {
         let now = at("2026-12-22T12:00:00Z");
         let mins = TimeDelta::minutes;
-        let later = Some(now + mins(60));
-        assert!(due(None, None, now), "nothing heard");
+        let stale = reading(now - usage::READ_EVERY, Some(now + mins(60)));
+        assert!(due(None, None, None, now), "nothing heard");
         assert!(
-            !due(Some(&reading(now - mins(5), later)), None, now),
-            "heard recently"
+            due(Some(&stale), None, None, now),
+            "full, heard a while ago"
+        );
+        let roomy = Reading {
+            windows: vec![Window {
+                used_percent: 30.0,
+                ..stale.windows[0].clone()
+            }],
+            ..stale.clone()
+        };
+        assert!(!due(Some(&roomy), None, None, now), "room, left alone");
+        assert!(
+            due(Some(&roomy), Some(now + mins(60)), None, now),
+            "cooling on a call's refusal"
         );
         assert!(
-            due(Some(&reading(now - mins(15), later)), None, now),
-            "heard 15 minutes ago"
+            !due(Some(&stale), None, Some(now + mins(1)), now),
+            "inside its wait"
         );
-        assert!(
-            due(
-                Some(&reading(now - mins(5), Some(now - mins(2)))),
-                None,
-                now
-            ),
-            "a reset passed with nothing heard since"
-        );
-        assert!(
-            !due(
-                Some(&reading(now - mins(5), Some(now - TimeDelta::seconds(30)))),
-                None,
-                now
-            ),
-            "a reset passed under a minute ago"
-        );
-        assert!(
-            !due(
-                Some(&reading(now - mins(1), Some(now - mins(3)))),
-                None,
-                now
-            ),
-            "heard since the reset"
-        );
-        assert!(!due(None, Some(now + mins(1)), now), "inside its backoff");
-        assert!(due(None, Some(now), now), "past its backoff");
-    }
-
-    #[test]
-    fn a_failed_read_doubles_the_wait_from_fifteen_minutes_to_four_hours() {
-        let waits: Vec<i64> = (1..=8).map(|n| backoff(n).num_minutes()).collect();
-        assert_eq!(waits, [15, 30, 60, 120, 240, 240, 240, 240]);
-        assert_eq!(backoff(u32::MAX), BACKOFF_MOST);
+        assert!(due(Some(&stale), None, Some(now), now), "past its wait");
     }
 
     #[derive(Default)]

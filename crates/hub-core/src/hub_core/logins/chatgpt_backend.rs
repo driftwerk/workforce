@@ -25,6 +25,9 @@ pub enum UsageError {
     Refresh(#[from] RefreshError),
     #[error(transparent)]
     Backend(#[from] ResponsesError),
+    /// The login holds nothing the plan can be read with.
+    #[error("{0}")]
+    Unusable(&'static str),
 }
 
 impl ChatGptBackend {
@@ -61,7 +64,7 @@ impl ChatGptBackend {
     pub async fn usage(&self, login: &Login) -> Result<LimitSnapshot, UsageError> {
         let seen = login
             .auth()
-            .ok_or_else(|| RefreshError::Unusable("not a ChatGPT sign-in".into()))?;
+            .ok_or(UsageError::Unusable("not a ChatGPT sign-in"))?;
         let auth = settled(
             login,
             seen,
@@ -86,10 +89,9 @@ impl ChatGptBackend {
     async fn read(&self, auth: &AuthJson) -> Result<LimitSnapshot, UsageError> {
         let (Some(access_token), Some(account_id)) = (auth.access_token(), auth.account_id())
         else {
-            return Err(RefreshError::Unusable(
-                "the sign-in carries no access token or account".into(),
-            )
-            .into());
+            return Err(UsageError::Unusable(
+                "the sign-in carries no access token or account",
+            ));
         };
         Ok(self
             .client

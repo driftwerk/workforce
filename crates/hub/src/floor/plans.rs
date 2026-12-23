@@ -198,15 +198,6 @@ pub fn login_ref(login: &Login) -> Option<LoginRef> {
     Some(LoginRef::Hub { login: key, owner })
 }
 
-/// A plan's window as the desk says it.
-pub fn limit_window(w: Window) -> LimitWindow {
-    LimitWindow {
-        used_percent: w.used_percent,
-        resets_at: w.resets_at,
-        minutes: w.minutes,
-    }
-}
-
 impl PlanUsage for Plans {
     fn observe(&self, login: &Login, plan: Option<&str>, windows: Vec<Window>) {
         let kind = plan_kind(login.kind);
@@ -240,7 +231,7 @@ impl PlanSink for Plans {
             LocalPlan::Claude => claude_mod_usage(payload),
             LocalPlan::Codex => codex_usage(payload),
         };
-        windows.into_iter().map(limit_window).collect()
+        windows.into_iter().map(LimitWindow::from).collect()
     }
 
     fn account_key(&self, plan: LocalPlan, ids: &[String]) -> Option<String> {

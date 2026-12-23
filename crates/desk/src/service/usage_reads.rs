@@ -1,19 +1,21 @@
-//! Desk reads its logins' plans itself (DW-976): a login nothing has been
-//! heard of for a while, or whose reset has passed, is read with the probe a
-//! move makes ([`Desk::read_claude`]), which keeps its windows as any reading
-//! is and lifts a stop or refusal from before when it serves. This
+//! Desk reads its logins' plans itself (DW-976): an idle login that is full
+//! or nearly full and unheard of for a while, or whose reset has passed, is
+//! read with the probe a move makes ([`Desk::read_claude`]), which keeps its
+//! windows as any reading is and lifts a stop or refusal from before when it
+//! serves. A full login's probe is refused, so costs nothing. This
 //! computer's Codex is read through its own `account/rateLimits/read`.
 //! Reads that fail wait longer each time; Check now reads every login at
 //! once.
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
-use workforce_common::usage::PlanKind;
+use workforce_common::usage::{self, PlanKind};
 
-use super::failover::{when, Read};
+use super::failover::{when, Probing, Read};
 use super::{Desk, DeskError, State};
 use crate::engine::Engine;
 use crate::engine_accounts::{self as accounts, Probe, Standing};
+use crate::model::SessionState;
 use crate::usage::{CheckState, LimitWindow, LocalPlan, UsageCheck};
 
 /// How recently a login must have been heard of for Check now to report it
@@ -29,6 +31,23 @@ pub(super) enum ReadOf {
     /// A Claude account, or (`None`) this computer's Claude Code sign-in.
     Claude(Option<Uuid>),
     Codex,
+}
+
+impl ReadOf {
+    fn kind(self) -> PlanKind {
+        match self {
+            Self::Claude(_) => PlanKind::Claude,
+            Self::Codex => PlanKind::Chatgpt,
+        }
+    }
+}
+
+/// Desk's last read of a login: when, and how many reads in a row before
+/// it failed (none: it answered).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Tried {
+    pub at: DateTime<Utc>,
+    pub failures: u32,
 }
 
 /// "Work", with its first letter as a sentence begins.
@@ -88,6 +107,14 @@ fn standing_check(
     }
 }
 
+/// What is said of an account `name` that isn't signed in.
+fn signed_out_said(name: &str) -> String {
+    format!(
+        "{} isn't signed in: sign it in again in Settings → Engines",
+        opening(name)
+    )
+}
+
 /// A login that couldn't be read, and why, in plain words.
 fn unread(kind: PlanKind, name: &str, why: String) -> UsageCheck {
     UsageCheck {
@@ -135,61 +162,54 @@ impl Desk {
         }
     }
 
-    /// A login was just signed in: its plan is read at once.
-    pub(super) fn read_usage_soon(&self) {
+    /// Account `id` was just signed in: its plan is read at once, whatever
+    /// reads of its sign-in before did.
+    pub(super) fn read_usage_soon(&self, id: Uuid) {
+        self.0
+            .state
+            .lock()
+            .usage_tries
+            .remove(&ReadOf::Claude(Some(id)));
         self.0.usage_kick.notify_one();
     }
 
-    /// Reads every login's plan now, as the person asked: one heard of in
-    /// the last minute is said as it stands, the rest read at once, those
-    /// waiting after failed reads or turned away too. An account whose
-    /// sign-in can't be used is said so.
-    pub async fn check_usage(&self) -> Vec<UsageCheck> {
+    /// Reads every login's plan now (of `kind` alone when given), as the
+    /// person asked: one heard of in the last minute is said as it stands,
+    /// the rest read at once, those waiting after failed reads or turned
+    /// away too. An account whose sign-in can't be used is said so.
+    pub async fn check_usage(&self, kind: Option<PlanKind>) -> Vec<UsageCheck> {
         if self.0.plans.is_none() {
             return Vec::new();
         }
         let _round = self.0.usage_reads.lock().await;
         let (now, tz) = (Utc::now(), self.timezone());
+        let of_kind = |k: PlanKind| kind.is_none_or(|want| want == k);
         let (fresh, signed_out, stale) = {
             let st = self.0.state.lock();
             let signed_out: Vec<UsageCheck> = st
                 .accounts
                 .iter()
-                .filter(|a| a.engine == Engine::Claude)
+                .filter(|_| self.0.opts.account_keys.is_some() && of_kind(PlanKind::Claude))
                 .filter(|a| {
-                    !st.signed_in_accounts.contains(&a.id)
-                        || st
-                            .sign_in_problems
-                            .get(&a.id)
-                            .is_some_and(|p| *p != accounts::SignInProblem::Unreadable)
+                    a.engine == Engine::Claude
+                        && (!st.signed_in_accounts.contains(&a.id)
+                            || st
+                                .sign_in_problems
+                                .get(&a.id)
+                                .is_some_and(|p| *p != accounts::SignInProblem::Unreadable))
                 })
-                .filter(|_| self.0.opts.account_keys.is_some())
-                .map(|a| {
-                    unread(
-                        PlanKind::Claude,
-                        &a.name,
-                        format!(
-                            "{} isn't signed in: sign it in again in Settings → Engines",
-                            opening(&a.name)
-                        ),
-                    )
-                })
+                .map(|a| unread(PlanKind::Claude, &a.name, signed_out_said(&a.name)))
                 .collect();
-            let (fresh, stale): (Vec<_>, Vec<_>) =
-                self.usage_logins(&st)
-                    .into_iter()
-                    .partition(|(of, _)| match of {
-                        ReadOf::Claude(side) => Self::standing_of(&st, Self::canonical(&st, *side))
-                            .heard_at()
-                            .is_some_and(|heard| now - heard < CHECKED_WITHIN),
-                        ReadOf::Codex => false,
-                    });
+            let (fresh, stale): (Vec<_>, Vec<_>) = self
+                .usage_logins(&st)
+                .into_iter()
+                .filter(|(of, _)| of_kind(of.kind()))
+                .partition(|(of, _)| {
+                    Self::heard_of(&st, *of).is_some_and(|heard| now - heard < CHECKED_WITHIN)
+                });
             let fresh: Vec<UsageCheck> = fresh
                 .into_iter()
-                .filter_map(|(of, name)| match of {
-                    ReadOf::Claude(side) => Some(Self::claude_as_stands(&st, side, &name, now, tz)),
-                    ReadOf::Codex => None,
-                })
+                .map(|(of, name)| Self::as_stands(&st, of, &name, now, tz))
                 .collect();
             (fresh, signed_out, stale)
         };
@@ -224,23 +244,41 @@ impl Desk {
     }
 
     /// Whether login `of` is read now by the loop: due by what was last
-    /// heard of it, not turned away until a re-check yet, and not waiting
-    /// after failed reads.
+    /// heard of it ([`Standing::read_due`]), no session working on it, not
+    /// turned away until a re-check yet, and not waiting after failed reads.
     pub(super) fn read_due(st: &State, of: ReadOf, now: DateTime<Utc>) -> bool {
-        let waits = st
-            .usage_backoff
-            .get(&of)
-            .is_some_and(|(_, until)| *until > now);
+        let tried = st.usage_tries.get(&of);
+        let waits =
+            tried.is_some_and(|t| t.failures > 0 && now < t.at + usage::read_backoff(t.failures));
+        let answered = tried.filter(|t| t.failures == 0).map(|t| t.at);
         !waits
             && match of {
                 ReadOf::Claude(side) => {
                     side.is_none_or(|id| !Self::refused_now(st, id, now))
-                        && Self::standing_of(st, Self::canonical(st, side)).read_due(now)
+                        && !Self::working_on(st, side)
+                        && Self::standing_of(st, Self::canonical(st, side)).read_due(answered, now)
                 }
-                ReadOf::Codex => st
-                    .codex_read_at
-                    .is_none_or(|at| now - at >= accounts::READ_EVERY),
+                ReadOf::Codex => st.codex.read_due(answered, now),
             }
+    }
+
+    /// Whether a Claude session is working on `side` now: its turns report
+    /// the plan as they end.
+    fn working_on(st: &State, side: Option<Uuid>) -> bool {
+        st.records.values().any(|r| {
+            r.engine == Engine::Claude
+                && r.state == SessionState::Working
+                && st.live.contains_key(&r.id)
+                && Self::side_of_session(st, r.id) == Some(side)
+        })
+    }
+
+    /// When anything was last heard of login `of`.
+    fn heard_of(st: &State, of: ReadOf) -> Option<DateTime<Utc>> {
+        match of {
+            ReadOf::Claude(side) => Self::standing_of(st, Self::canonical(st, side)).heard_at(),
+            ReadOf::Codex => st.codex.heard_at(),
+        }
     }
 
     /// Reads each of `logins` at once.
@@ -253,32 +291,34 @@ impl Desk {
         .await
     }
 
-    /// Reads login `of`, called `name`, and keeps whether the read failed:
-    /// a failure waits longer each time, an answer ends the wait.
+    /// Reads login `of`, called `name`, and keeps when, and whether it
+    /// failed: a failure waits longer each time, an answer ends the wait.
     async fn read_one(&self, of: ReadOf, name: &str) -> UsageCheck {
         let check = match of {
             ReadOf::Claude(side) => self.read_claude_check(side, name).await,
             ReadOf::Codex => self.read_codex_check().await,
         };
-        let now = Utc::now();
         let mut st = self.0.state.lock();
-        match check.state {
-            CheckState::Unread => {
-                let failures = st.usage_backoff.get(&of).map_or(0, |(n, _)| *n) + 1;
-                st.usage_backoff
-                    .insert(of, (failures, now + accounts::read_backoff(failures)));
-                tracing::info!(login = %name, failures, said = %check.said, "a login's plan couldn't be read");
-            }
-            CheckState::Room | CheckState::Full | CheckState::Refused => {
-                st.usage_backoff.remove(&of);
-            }
+        let failures = match check.state {
+            CheckState::Unread => st.usage_tries.get(&of).map_or(0, |t| t.failures) + 1,
+            CheckState::Room | CheckState::Full | CheckState::Refused => 0,
+        };
+        st.usage_tries.insert(
+            of,
+            Tried {
+                at: Utc::now(),
+                failures,
+            },
+        );
+        if failures > 0 {
+            tracing::info!(login = %name, failures, said = %check.said, "a login's plan couldn't be read");
         }
         check
     }
 
     async fn read_claude_check(&self, side: Option<Uuid>, name: &str) -> UsageCheck {
         let tz = self.timezone();
-        match self.read_claude(side).await {
+        match self.read_claude(side, Probing::Usage).await {
             Ok(Read {
                 name,
                 said: Probe::Failed(why),
@@ -318,14 +358,11 @@ impl Desk {
                     self.0.state.lock().sign_in_problems.get(&id)
                         == Some(&accounts::SignInProblem::Gone)
                 });
-                let named = opening(name);
                 unread(
                     PlanKind::Claude,
                     name,
                     match gone {
-                        true => format!(
-                            "{named} isn't signed in: sign it in again in Settings → Engines"
-                        ),
+                        true => signed_out_said(name),
                         false => format!("Desk couldn't read {name}'s sign-in just now"),
                     },
                 )
@@ -338,21 +375,34 @@ impl Desk {
         }
     }
 
-    /// How Claude login `side`, called `name`, stands as last heard.
-    fn claude_as_stands(
+    /// How login `of`, called `name`, stands as last heard.
+    fn as_stands(
         st: &State,
-        side: Option<Uuid>,
+        of: ReadOf,
         name: &str,
         now: DateTime<Utc>,
         tz: chrono_tz::Tz,
     ) -> UsageCheck {
-        let standing = Self::standing_of(st, Self::canonical(st, side));
-        let refused = side
-            .filter(|id| Self::refused_now(st, *id, now))
-            .and_then(|id| st.refused.get(&id))
-            .map(|r| r.reason.as_str());
-        let windows = standing.windows.clone();
-        standing_check(PlanKind::Claude, name, &standing, refused, windows, now, tz)
+        match of {
+            ReadOf::Claude(side) => {
+                let standing = Self::standing_of(st, Self::canonical(st, side));
+                let refused = side
+                    .filter(|id| Self::refused_now(st, *id, now))
+                    .and_then(|id| st.refused.get(&id))
+                    .map(|r| r.reason.as_str());
+                let windows = standing.windows.clone();
+                standing_check(PlanKind::Claude, name, &standing, refused, windows, now, tz)
+            }
+            ReadOf::Codex => standing_check(
+                PlanKind::Chatgpt,
+                name,
+                &st.codex,
+                None,
+                st.codex.windows.clone(),
+                now,
+                tz,
+            ),
+        }
     }
 
     /// Reads this computer's Codex plan with a one-off app-server, and
@@ -385,12 +435,12 @@ impl Desk {
                     crate::codex::account_of(&snapshot),
                     now,
                 );
-                self.0.state.lock().codex_read_at = Some(now);
                 let standing = Standing {
                     windows: windows.clone(),
                     read_at: Some(now),
                     ..Default::default()
                 };
+                self.0.state.lock().codex = standing.clone();
                 standing_check(
                     PlanKind::Chatgpt,
                     OWN_CODEX,
@@ -420,6 +470,37 @@ mod tests {
             resets_at: resets,
             minutes,
         }
+    }
+
+    #[test]
+    fn codex_is_read_again_only_when_nearly_full_and_after_an_answer_waits() {
+        let now = Utc::now();
+        let mins = chrono::Duration::minutes;
+        let mut st = State::default();
+        assert!(Desk::read_due(&st, ReadOf::Codex, now), "never read");
+        st.codex = Standing {
+            windows: vec![window(90.0, 300, Some(now + mins(120)))],
+            read_at: Some(now),
+            ..Default::default()
+        };
+        assert!(!Desk::read_due(&st, ReadOf::Codex, now + mins(5)));
+        assert!(Desk::read_due(&st, ReadOf::Codex, now + mins(15)));
+        st.usage_tries.insert(
+            ReadOf::Codex,
+            Tried {
+                at: now + mins(10),
+                failures: 0,
+            },
+        );
+        assert!(
+            !Desk::read_due(&st, ReadOf::Codex, now + mins(15)),
+            "a read answered since"
+        );
+        st.codex.windows = vec![window(30.0, 300, Some(now + mins(120)))];
+        assert!(
+            !Desk::read_due(&st, ReadOf::Codex, now + mins(60)),
+            "room: left alone"
+        );
     }
 
     #[test]

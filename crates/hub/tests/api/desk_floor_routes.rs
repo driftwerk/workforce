@@ -623,8 +623,9 @@ async fn check_now_reads_the_callers_own_chatgpt_logins_and_refuses_anyone_unkno
             Some(Sources::new(installed, Arc::new(|| None)).with_reads(reads)),
         )
         .await;
-        let check = |bearer: Option<String>| async move {
-            let request = reqwest::Client::new().post(format!("http://{addr}/api/desk/usage/check"));
+        let check = |query: &'static str, bearer: Option<String>| async move {
+            let request =
+                reqwest::Client::new().post(format!("http://{addr}/api/desk/usage/check{query}"));
             let response = match bearer {
                 Some(b) => request.bearer_auth(b),
                 None => request,
@@ -635,7 +636,7 @@ async fn check_now_reads_the_callers_own_chatgpt_logins_and_refuses_anyone_unkno
             let status = response.status().as_u16();
             (status, response.json::<Value>().await.unwrap_or(Value::Null))
         };
-        let (status, body) = check(Some(token_for(&gateway.admin))).await;
+        let (status, body) = check("", Some(token_for(&gateway.admin))).await;
         assert_eq!(status, 200);
         assert_eq!(
             body["checks"],
@@ -652,8 +653,13 @@ async fn check_now_reads_the_callers_own_chatgpt_logins_and_refuses_anyone_unkno
             }]),
             "only the caller's own login, on a hub that isn't theirs"
         );
-        assert_eq!(check(None).await.0, 401);
-        assert_eq!(check(Some("not-a-token".into())).await.0, 401);
+        assert_eq!(
+            check("?kind=claude", Some(token_for(&gateway.admin))).await,
+            (200, json!({ "checks": [] })),
+            "asked of Claude's plans alone, no ChatGPT login is read"
+        );
+        assert_eq!(check("", None).await.0, 401);
+        assert_eq!(check("", Some("not-a-token".into())).await.0, 401);
     })
     .await;
 }

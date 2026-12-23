@@ -61,21 +61,21 @@ The hub's ChatGPT logins have the same gap. Their readings come only from the re
 
 All of these rules are pure functions over what is already kept, so they are tested without a clock.
 
-- **Due** (`engine_accounts::read_due`): a login is due when nothing has been heard from it in `READ_EVERY` (15 minutes). "Heard" means either:
-  - its last reading (`read_at`);
-  - its last successful call (`ok_at`).
+- **Due** (`common::usage::read_due`, shared by Desk and the hub): each read of a plan with room costs a real call, so only logins whose meters can be wrong are read. A login is due when:
+  - nothing has ever been heard of it (or nothing since it was signed in again);
+  - it is full, nearly full (a plan window at `NEARLY_FULL`, 80%, the plan guard's threshold), or stopped, and nothing has been heard of it for `READ_EVERY` (15 minutes). A full account's probe is refused, so costs nothing; this is what catches a provider resetting early;
+  - a reset it was waiting on (a full or nearly full window's `resets_at`, or the reset a stop said) passed `RESET_GRACE` (one minute) ago with nothing heard since.
 
-  So an account with sessions running is never probed: its hook readings keep it fresh.
-- **After a reset:** a login is also due once a reset it was waiting on has passed by `RESET_GRACE` (one minute) with nothing heard since. That reset is either:
-  - a plan window's `resets_at`;
-  - the reset a stop said (`hit_until`).
+  "Heard" means its last reading (`read_at`), its last successful call (`ok_at`), or Desk's own last read that answered. A login with room is left alone: the app already shows a window as empty once its reset passes.
+- **Idle only:** a Claude login with a session working on it is never probed; its turns report the plan as they end.
 - **At sign-in:** an account is read once as soon as it is added or signed in again.
-- **On Check now:** every login is read at once, and the backoff is ignored. A login heard within the last minute is not probed again; its last reading is reported.
+- **On Check now:** every login (of one kind, when the route is given `?kind=`) is read at once, and the backoff is ignored. A login heard within the last minute, Claude or Codex, is not read again; its last reading is reported.
 - **Not read:**
   - an account whose sign-in is gone;
   - an account the provider turned away, until its re-check time (`REFUSED_RECHECK`). Check now does try it.
   - an account whose backoff has not run out.
 - **Backoff:** each failed read (no answer, an unreadable sign-in, a CLI that couldn't run) doubles the wait: 15 minutes, 30 minutes, 1 hour, 2 hours, then capped at 4 hours. A read that answers resets it.
+- **A failed read hides nothing:** only a move's own probe holds a login back from moves when it doesn't answer, or marks a sign-in it couldn't read. A background read or Check now that fails only backs off; a real refusal still marks the account turned away.
 - **One read at a time:** a single `usage_reads` lock is held over each round. Inside a round, every due login is read at once, at most eight per engine. If Check now arrives while the loop is mid-round, it waits for that round to finish and then reads only what is still stale.
 
 ## What a read does
@@ -118,7 +118,7 @@ All of these rules are pure functions over what is already kept, so they are tes
 - **Where:** `hub/src/floor/plan_reads.rs`, which is `PlanReads`.
 - **Which logins:** the ChatGPT logins in the vaults `gateway::login_vaults` lists. These are the logins the plans board shows.
 - **One replica reads:** the loop runs only on the leader (`LeaderGate`), every minute, after the boot wait. It reads nothing while the install's direct ChatGPT calls are off.
-- **Due-ness:** whether a login is due is decided from the reading the floor store keeps (`observed_at`, shared), never from memory. So a failover or a restart reads nothing twice.
+- **Due-ness:** whether a login is due is decided by the same `read_due` rule from the reading the floor store keeps (`observed_at`, shared), never from memory, with the login's cooldown as its stop. So a failover or a restart reads nothing twice.
 - **Backoff:** kept in memory on the leader. A new leader starts with none, so at most one extra read happens after a failover.
 - **What a read does:**
   1. It calls `ChatGptBackend::usage(login)`, which takes the login rather than its auth because a refresh is stored back in the login's vault slot.

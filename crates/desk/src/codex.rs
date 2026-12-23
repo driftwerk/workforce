@@ -4275,4 +4275,58 @@ pub(crate) mod tests {
             .unwrap();
         assert!(seen.recv().await.is_none());
     }
+
+    /// A stand-in Codex whose app-server answers its rate-limit read with
+    /// `answer`, a line that isn't JSON and its greeting's answer first.
+    fn limits_server(dir: &Path, name: &str, answer: &serde_json::Value) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        let script = [
+            "#!/bin/sh".to_string(),
+            "[ \"$1\" = app-server ] || exit 2".to_string(),
+            "while read -r line; do".to_string(),
+            "  case \"$line\" in".to_string(),
+            "    *'\"initialize\"'*) echo '{\"id\":1,\"result\":{}}'; echo 'not json' ;;"
+                .to_string(),
+            format!("    *rateLimits/read*) echo '{answer}' ;;"),
+            "  esac".to_string(),
+            "done".to_string(),
+        ]
+        .join("\n");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn a_one_off_app_server_says_the_accounts_limits_with_no_model_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |program: PathBuf| {
+            let cwd = dir.path().to_path_buf();
+            async move { read_limits(&program, &BTreeMap::new(), &cwd).await }
+        };
+        let snapshot = read(limits_server(
+            dir.path(),
+            "codex",
+            &json!({ "id": LIMITS_READ, "result": { "accountId": "acct-1", "rateLimits": {
+                "primary": { "usedPercent": 42, "windowDurationMins": 300, "resetsAt": 4_102_444_800_i64 } } } }),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(snapshot["rateLimits"]["primary"]["usedPercent"], 42);
+        assert_eq!(snapshot["accountId"], "acct-1");
+        assert_eq!(
+            read(limits_server(
+                dir.path(),
+                "refusing",
+                &json!({ "id": LIMITS_READ, "error": { "code": -32600, "message": "not signed in" } }),
+            ))
+            .await,
+            Err("not signed in".to_string())
+        );
+        assert_eq!(
+            read(dir.path().join("missing")).await,
+            Err("Codex couldn't be run".to_string())
+        );
+    }
 }

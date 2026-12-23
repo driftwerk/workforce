@@ -999,11 +999,10 @@ struct State {
     /// Logins (`None`: the CLI's own sign-in) whose probe didn't answer, when
     /// and their names: left out of moves for a while.
     unchecked: HashMap<Option<Uuid>, (std::time::Instant, String)>,
-    /// Each login whose reads of its plan failed in a row: how many, and
-    /// until when it isn't read again ([`usage_reads`]).
-    usage_backoff: HashMap<usage_reads::ReadOf, (u32, DateTime<Utc>)>,
-    /// When this computer's Codex plan was last read here.
-    codex_read_at: Option<DateTime<Utc>>,
+    /// Desk's last read of each login's plan ([`usage_reads`]).
+    usage_tries: HashMap<usage_reads::ReadOf, usage_reads::Tried>,
+    /// This computer's Codex plan as Desk last read it.
+    codex: crate::engine_accounts::Standing,
     /// What the person was last told of no login having room (kept).
     no_room_told: Option<String>,
     /// Each turned-away account's refusal the person was told of: its

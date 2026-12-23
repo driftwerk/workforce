@@ -79,6 +79,26 @@ pub struct LimitWindow {
     pub minutes: u32,
 }
 
+impl From<&LimitWindow> for workforce_common::usage::Window {
+    fn from(w: &LimitWindow) -> Self {
+        Self {
+            used_percent: w.used_percent,
+            resets_at: w.resets_at,
+            minutes: w.minutes,
+        }
+    }
+}
+
+impl From<workforce_common::usage::Window> for LimitWindow {
+    fn from(w: workforce_common::usage::Window) -> Self {
+        Self {
+            used_percent: w.used_percent,
+            resets_at: w.resets_at,
+            minutes: w.minutes,
+        }
+    }
+}
+
 /// How a login stood when it was just read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]

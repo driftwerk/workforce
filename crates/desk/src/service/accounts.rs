@@ -12,6 +12,7 @@ use std::time::Duration;
 use chrono::Utc;
 use uuid::Uuid;
 
+use super::failover::Probing;
 use super::{Desk, DeskError, SIGN_IN_WAIT};
 use crate::crew::{self, By};
 use crate::engine::{self, Engine};
@@ -921,6 +922,17 @@ impl Desk {
     /// the state lock (a locked keychain or a prompt may block). A sign-in
     /// that can't be read is a Floor need until it can.
     pub(super) async fn read_token(&self, a: &Account) -> Result<AccountToken, DeskError> {
+        self.read_token_for(a, Probing::Move).await
+    }
+
+    /// [`Self::read_token`], for what `by` probes: a read of a plan alone
+    /// leaves a sign-in it couldn't read just now as it stood, so a blip
+    /// hides no account from moves.
+    pub(super) async fn read_token_for(
+        &self,
+        a: &Account,
+        by: Probing,
+    ) -> Result<AccountToken, DeskError> {
         let keys = Arc::clone(self.keys()?);
         let store = keys.name();
         let id = a.id;
@@ -939,7 +951,9 @@ impl Desk {
             }
             Err(e) => return Err(e),
         };
-        self.sign_in_read(id, Some(problem));
+        if by == Probing::Move || problem == accounts::SignInProblem::Gone {
+            self.sign_in_read(id, Some(problem));
+        }
         Err(DeskError::Conflict(match problem {
             accounts::SignInProblem::Gone => format!(
                 "{}'s sign-in is no longer in {store}: sign it in again in Settings → Engines",
@@ -1193,7 +1207,7 @@ impl Desk {
         self.keep_prints();
         self.keep_standing();
         self.announce_accounts();
-        self.read_usage_soon();
+        self.read_usage_soon(id);
         self.accounts_moved().await;
         tracing::info!(account = %id, "engine account signed in again");
         Ok(account)
@@ -1238,7 +1252,7 @@ impl Desk {
             st.signed_in_accounts.insert(account.id);
         }
         self.announce_accounts();
-        self.read_usage_soon();
+        self.read_usage_soon(account.id);
         tracing::info!(account = %account.id, engine = engine.as_str(), "engine account added");
         Ok(account)
     }

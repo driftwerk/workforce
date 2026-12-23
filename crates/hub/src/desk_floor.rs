@@ -1315,18 +1315,29 @@ async fn usage(State(r): S, headers: HeaderMap, Query(q): Query<TokenQuery>) -> 
     .into_response()
 }
 
+/// What Check now reads: the caller's plan logins, of one kind when said.
+#[derive(Debug, Deserialize)]
+struct CheckQuery {
+    token: Option<String>,
+    kind: Option<PlanKind>,
+}
+
 /// `POST /api/desk/usage/check`: every plan login of the caller's read now,
 /// each said in plain words.
-async fn check_usage(State(r): S, headers: HeaderMap, Query(q): Query<TokenQuery>) -> Response {
+async fn check_usage(State(r): S, headers: HeaderMap, Query(q): Query<CheckQuery>) -> Response {
     let (caller, sources) = match reader(&r, &headers, q.token.as_deref()).await {
         Ok(found) => found,
         Err(refused) => return refused,
     };
     let mut checks = Vec::new();
     if let Some(desk) = caller.personal.then(|| (sources.desk)()).flatten() {
-        checks.extend(desk.check_usage().await);
+        checks.extend(desk.check_usage(q.kind).await);
     }
-    if let Some(reads) = &sources.reads {
+    if let Some(reads) = sources
+        .reads
+        .as_ref()
+        .filter(|_| q.kind.is_none_or(|k| k == PlanKind::Chatgpt))
+    {
         checks.extend(reads.check_now(|login| plan_scope(login, &caller)).await);
     }
     Json(json!({ "checks": checks })).into_response()

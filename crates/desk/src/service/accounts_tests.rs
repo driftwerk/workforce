@@ -1352,7 +1352,12 @@ fn accounts_and_sign_ins_reach_desk_in_its_wire_shape() {
 
 /// Two sessions on Work, the default, both running.
 async fn two_on_work(d: &Desk, dir: &Path) -> (Uuid, Uuid, Uuid, Uuid) {
-    let work = paste(d, "Work", GOOD, true).await;
+    two_on(d, dir, GOOD).await
+}
+
+/// [`two_on_work`], Work signed in with `token`.
+async fn two_on(d: &Desk, dir: &Path, token: &str) -> (Uuid, Uuid, Uuid, Uuid) {
+    let work = paste(d, "Work", token, true).await;
     let personal = paste(d, "Personal", OTHER, false).await;
     let a = d.create(session(dir, None), None).await.unwrap();
     let b = d.create(session(dir, None), None).await.unwrap();
@@ -5395,7 +5400,7 @@ async fn a_read_with_room_ends_a_stop_whose_reset_never_moved_here_and_in_the_hu
             Some(until),
             "full until its old reset"
         );
-        let checks = d.check_usage().await;
+        let checks = d.check_usage(None).await;
         let c = checked(&checks, "Work");
         assert_eq!(
             (c.state, c.said.as_str()),
@@ -5434,7 +5439,7 @@ async fn a_read_at_the_limit_keeps_the_account_full_until_the_window_said() {
         )
         .await;
         let work = paste(&d, "Work", FULL_READ, true).await;
-        let checks = d.check_usage().await;
+        let checks = d.check_usage(None).await;
         let c = checked(&checks, "Work");
         assert_eq!(c.state, CheckState::Full, "{checks:?}");
         let until = c.until.expect("when it resets");
@@ -5465,7 +5470,7 @@ async fn a_read_that_fails_is_said_plainly_and_waits_longer_each_time() {
             .lock()
             .sign_in_problems
             .insert(gone, crate::engine_accounts::SignInProblem::Gone);
-        let checks = d.check_usage().await;
+        let checks = d.check_usage(None).await;
         let c = checked(&checks, "Work");
         assert_eq!(
             (c.state, c.said.as_str()),
@@ -5478,29 +5483,26 @@ async fn a_read_that_fails_is_said_plainly_and_waits_longer_each_time() {
             checked(&checks, "Old").said,
             "Old isn't signed in: sign it in again in Settings → Engines"
         );
-        let now = chrono::Utc::now();
-        let waits = |d: &Desk| d.0.state.lock().usage_backoff[&ReadOf::Claude(Some(work))];
-        let (failures, until) = waits(&d);
-        assert_eq!(failures, 1);
-        assert!(until > now + chrono::Duration::minutes(14));
-        assert!(!Desk::read_due(
-            &d.0.state.lock(),
-            ReadOf::Claude(Some(work)),
-            now
-        ));
-        d.check_usage().await;
-        let (failures, until) = waits(&d);
-        assert_eq!(failures, 2);
+        let tried = |d: &Desk| d.0.state.lock().usage_tries[&ReadOf::Claude(Some(work))];
+        let first = tried(&d);
+        assert_eq!(first.failures, 1);
+        let due = |at| Desk::read_due(&d.0.state.lock(), ReadOf::Claude(Some(work)), at);
+        assert!(!due(first.at + chrono::Duration::minutes(14)));
+        assert!(due(first.at + chrono::Duration::minutes(15)));
+        d.check_usage(None).await;
+        let second = tried(&d);
+        assert_eq!(second.failures, 2);
         assert!(
-            until > now + chrono::Duration::minutes(29),
+            !due(second.at + chrono::Duration::minutes(29)),
             "it waits longer"
         );
+        assert!(due(second.at + chrono::Duration::minutes(30)));
     })
     .await;
 }
 
 #[tokio::test]
-async fn desk_reads_a_login_once_signed_in_and_not_again_while_it_is_fresh() {
+async fn desk_reads_a_login_once_signed_in_and_leaves_it_alone_while_it_has_room() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut o = key_options(dir.path(), Arc::new(MemoryKeys::default()));
@@ -5520,7 +5522,134 @@ async fn desk_reads_a_login_once_signed_in_and_not_again_while_it_is_fresh() {
         assert_eq!(
             probes.lines().filter(|t| *t == USAGE).count(),
             1,
-            "read once, then fresh: {probes}"
+            "read once, then left alone: {probes}"
+        );
+    })
+    .await;
+}
+
+/// Work stopped on its weekly limit for `stopped_for`, its sessions moved to
+/// Personal: a read of Work with room asks to switch back, once, told to
+/// every Desk.
+async fn a_read_with_room_asks_to_switch_back(stopped_for: chrono::Duration) {
+    use crate::engine_accounts::AccountNeed;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            account_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        let (work, personal, a, b) = two_on(&d, dir.path(), USAGE).await;
+        stops_on_its_limit(&d, a);
+        {
+            let mut st = d.0.state.lock();
+            let s = st.standing.get_mut(&Some(work)).unwrap();
+            s.hit_until = Some(chrono::Utc::now() + stopped_for);
+            s.hit_window = Some(10_080);
+        }
+        until_need(&d).await;
+        d.switch_all(
+            Engine::Claude,
+            Some(work),
+            Some(personal),
+            crate::crew::By::you(),
+        )
+        .await
+        .unwrap();
+        until(|| d.view(a).ok().filter(|v| v.live).map(drop)).await;
+        until(|| d.view(b).ok().filter(|v| v.live).map(drop)).await;
+        for id in [a, b] {
+            d.change(id, |r, _| r.state = SessionState::Idle);
+        }
+        assert!(d.account_needs().is_empty(), "{:?}", d.account_needs());
+        let mut told = d.events();
+        let checks = d.check_usage(None).await;
+        assert_eq!(
+            checked(&checks, "Work").state,
+            crate::usage::CheckState::Room,
+            "{checks:?}"
+        );
+        let asked = |needs: &[AccountNeed]| {
+            needs
+                .iter()
+                .filter(|n| {
+                    matches!(n, AccountNeed::Reset { account, from, sessions, .. }
+                        if account.id == Some(work) && from.id == Some(personal) && sessions.len() == 2)
+                })
+                .count()
+        };
+        assert_eq!(asked(&d.account_needs()), 1, "{:?}", d.account_needs());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(crate::model::DeskEvent::Accounts { needs, .. }) = told.recv().await {
+                    if asked(&needs) == 1 {
+                        return;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("every Desk is told to ask");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_read_with_room_whose_reset_never_moved_asks_to_switch_back() {
+    a_read_with_room_asks_to_switch_back(chrono::Duration::days(5)).await;
+}
+
+#[tokio::test]
+async fn a_read_with_its_window_begun_again_asks_to_switch_back() {
+    a_read_with_room_asks_to_switch_back(chrono::Duration::days(2)).await;
+}
+
+#[tokio::test]
+async fn a_read_that_fails_never_holds_a_login_back_from_moves() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let work = paste(&d, "Work", MUTE, true).await;
+        let checks = d.check_usage(None).await;
+        assert_eq!(
+            checked(&checks, "Work").state,
+            crate::usage::CheckState::Unread
+        );
+        let st = d.0.state.lock();
+        assert!(!Desk::unchecked_now(&st, Some(work)));
+        assert!(!st.sign_in_problems.contains_key(&work));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn check_now_of_one_kind_reads_only_its_logins() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        paste(&d, "Work", USAGE, true).await;
+        assert!(d
+            .check_usage(Some(workforce_common::usage::PlanKind::Chatgpt))
+            .await
+            .is_empty());
+        let probes = std::fs::read_to_string(dir.path().join("probes")).unwrap_or_default();
+        assert!(!probes.contains(USAGE), "{probes}");
+        let checks = d
+            .check_usage(Some(workforce_common::usage::PlanKind::Claude))
+            .await;
+        assert_eq!(
+            checked(&checks, "Work").state,
+            crate::usage::CheckState::Room
         );
     })
     .await;

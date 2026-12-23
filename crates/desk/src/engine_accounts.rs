@@ -19,6 +19,7 @@ use chrono::{DateTime, Utc};
 use eyre::{Context, Result};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use workforce_common::usage;
 
 use crate::engine::Engine;
 
@@ -904,14 +905,6 @@ impl Standing {
 
 /// How often Desk looks for logins whose plans it should read itself.
 pub const READ_LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
-/// How long nothing may be heard of a login before Desk reads its plan
-/// itself.
-pub const READ_EVERY: chrono::Duration = chrono::Duration::minutes(15);
-/// How long after a reset a login is read: the provider has begun its
-/// window again by then.
-pub const RESET_GRACE: chrono::Duration = chrono::Duration::minutes(1);
-/// The longest a login whose reads keep failing waits for the next.
-pub const READ_BACKOFF_MAX: chrono::Duration = chrono::Duration::hours(4);
 
 impl Standing {
     /// When anything was last heard of the account: a reading, or a call on
@@ -920,28 +913,22 @@ impl Standing {
         self.read_at.max(self.ok_at)
     }
 
-    /// Whether Desk reads the account's plan itself `now`: nothing heard of
-    /// it for [`READ_EVERY`], or a reset it waited on (a window's, or the
-    /// one a stop said) passed [`RESET_GRACE`] ago with nothing heard since.
-    pub fn read_due(&self, now: DateTime<Utc>) -> bool {
-        self.heard_at().is_none_or(|heard| {
-            now - heard >= READ_EVERY
-                || self
-                    .windows
-                    .iter()
-                    .filter_map(|w| w.resets_at)
-                    .chain(self.hit_until)
-                    .any(|reset| reset > heard && reset + RESET_GRACE <= now)
-        })
+    /// Whether Desk reads the account's plan itself `now`, its last read
+    /// that answered at `answered` ([`usage::read_due`]): nothing heard
+    /// before its last sign-in counts, and a stop counts while the account
+    /// is full by it, and once its reset has passed.
+    pub fn read_due(&self, answered: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+        let stopped = self
+            .live_hit()
+            .map(|hit| self.hit_until.unwrap_or(hit + HIT_FOR))
+            .filter(|until| *until <= now || self.full_by(now).is_some());
+        let windows: Vec<usage::Window> = self.windows.iter().map(usage::Window::from).collect();
+        let heard = self.heard_at().max(answered).filter(|heard| {
+            self.signed_in_at
+                .is_none_or(|signed_in| *heard >= signed_in)
+        });
+        usage::read_due(heard, &windows, stopped, now)
     }
-}
-
-/// How long a login waits for its next read once `failures` reads of it in
-/// a row failed: [`READ_EVERY`], doubled for each failure after the first,
-/// at most [`READ_BACKOFF_MAX`].
-pub fn read_backoff(failures: u32) -> chrono::Duration {
-    let doublings = failures.saturating_sub(1).min(8);
-    (READ_EVERY * 2_i32.pow(doublings)).min(READ_BACKOFF_MAX)
 }
 
 /// "5-hour 12%, weekly 40%": each plan window as last read, in order.
@@ -1152,7 +1139,7 @@ pub fn side_key(id: Option<Uuid>) -> String {
 /// How far into a plan window a login is, in percent, past which a move
 /// takes it last: the plan-usage guard's threshold, where background work
 /// on a login is paused. A login past it is still better than none.
-pub const HEADROOM_GUARD: f64 = 80.0;
+pub const HEADROOM_GUARD: f64 = usage::NEARLY_FULL;
 
 /// Of the logins with room (`room`, in the order a switch takes them), the
 /// one a move takes: the first under [`HEADROOM_GUARD`] in every plan
@@ -1204,7 +1191,7 @@ pub fn claude_probe_said(out: &str) -> Probe {
     if crate::limit::says_plan_limit(&words) {
         return Probe::Full;
     }
-    if let Some(why) = workforce_common::usage::claude_account_refusal(&words) {
+    if let Some(why) = usage::claude_account_refusal(&words) {
         return Probe::Refused(why);
     }
     match (is_error, words.trim()) {
@@ -1221,7 +1208,7 @@ pub fn claude_probe_limits(out: &str) -> Option<serde_json::Value> {
     out.lines()
         .rev()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
-        .find_map(|event| workforce_common::usage::claude_event_limits(&event))
+        .find_map(|event| usage::claude_event_limits(&event))
 }
 
 /// The account needs, from what Desk read of each account's plan.
@@ -1357,58 +1344,73 @@ mod tests {
     }
 
     #[test]
-    fn a_login_is_read_when_nothing_was_heard_for_a_while_or_a_reset_it_waited_on_passed() {
+    fn an_account_is_read_by_what_was_heard_of_it_and_while_a_stop_holds() {
         let now = Utc::now();
-        let mins = |m: i64| chrono::Duration::minutes(m);
-        let window = |resets: DateTime<Utc>| crate::usage::LimitWindow {
-            used_percent: 100.0,
-            resets_at: Some(resets),
-            minutes: 300,
-        };
-        assert!(Standing::default().read_due(now), "nothing heard");
-        let heard = |at: DateTime<Utc>| Standing {
-            read_at: Some(at),
+        let mins = chrono::Duration::minutes;
+        let stale = now - usage::READ_EVERY;
+        let full = Standing {
+            read_at: Some(stale),
+            windows: vec![crate::usage::LimitWindow {
+                used_percent: 100.0,
+                resets_at: Some(now + mins(60)),
+                minutes: 300,
+            }],
             ..Default::default()
         };
-        assert!(!heard(now - mins(5)).read_due(now), "heard lately");
+        assert!(Standing::default().read_due(None, now), "nothing heard");
         assert!(
-            heard(now - READ_EVERY).read_due(now),
-            "a quarter of an hour on"
+            Standing {
+                read_at: Some(now - mins(5)),
+                signed_in_at: Some(now - mins(1)),
+                ..Default::default()
+            }
+            .read_due(None, now),
+            "nothing heard since it was signed in again"
         );
-        let served = Standing {
-            ok_at: Some(now - mins(2)),
-            read_at: Some(now - mins(40)),
+        assert!(full.read_due(None, now), "full, a quarter of an hour on");
+        assert!(
+            !Standing {
+                ok_at: Some(now - mins(2)),
+                ..full.clone()
+            }
+            .read_due(None, now),
+            "a call served on it lately"
+        );
+        assert!(
+            !full.read_due(Some(now - mins(2)), now),
+            "a read of it answered lately, its windows unsaid"
+        );
+        let stopped = Standing {
+            read_at: Some(stale),
+            hit_at: Some(now - mins(30)),
+            hit_until: Some(now + mins(60)),
             ..Default::default()
         };
-        assert!(!served.read_due(now), "a call served lately");
-        let waited = Standing {
-            windows: vec![window(now - mins(2))],
-            ..heard(now - mins(10))
+        assert!(stopped.read_due(None, now), "full by its stop");
+        let began_again = Standing {
+            hit_window: Some(300),
+            read_at: Some(now - mins(20)),
+            windows: vec![crate::usage::LimitWindow {
+                used_percent: 10.0,
+                resets_at: Some(now + mins(200)),
+                minutes: 300,
+            }],
+            ..stopped.clone()
         };
-        assert!(waited.read_due(now), "its window reset two minutes ago");
-        let just = Standing {
-            windows: vec![window(now - chrono::Duration::seconds(20))],
-            ..heard(now - mins(10))
-        };
-        assert!(!just.read_due(now), "a moment for the provider first");
-        let since = Standing {
-            windows: vec![window(now - mins(8))],
-            ..heard(now - mins(5))
-        };
-        assert!(!since.read_due(now), "heard since it reset");
-        let stopped = Standing {
-            hit_at: Some(now - mins(30)),
-            hit_until: Some(now - mins(3)),
-            ..heard(now - mins(10))
-        };
-        assert!(stopped.read_due(now), "the reset its stop said passed");
-    }
-
-    #[test]
-    fn a_login_whose_reads_fail_waits_twice_as_long_each_time_up_to_four_hours() {
-        let waits: Vec<i64> = (1..=7).map(|n| read_backoff(n).num_minutes()).collect();
-        assert_eq!(waits, [15, 30, 60, 120, 240, 240, 240]);
-        assert_eq!(read_backoff(u32::MAX), READ_BACKOFF_MAX);
+        assert!(began_again.full(now).is_none());
+        assert!(
+            !began_again.read_due(None, now),
+            "a stop a reading since shows over holds nothing"
+        );
+        assert!(
+            Standing {
+                hit_until: Some(now - mins(3)),
+                read_at: Some(now - mins(10)),
+                ..stopped
+            }
+            .read_due(None, now),
+            "the reset its stop said passed"
+        );
     }
 
     #[test]

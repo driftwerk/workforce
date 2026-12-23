@@ -66,6 +66,14 @@ enum Why {
     Refused { at: DateTime<Utc>, reason: String },
 }
 
+/// What a probe of a login is for: a move to it, which a probe that didn't
+/// answer holds back, or a read of its plan alone, which holds nothing back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Probing {
+    Move,
+    Usage,
+}
+
 /// What reading a Claude login found: its name, what its probe said, and
 /// the plan's windows it reported.
 pub(super) struct Read {
@@ -139,7 +147,7 @@ impl Desk {
                 return Ok(());
             }
         }
-        let Read { name, said, .. } = self.read_claude(side).await?;
+        let Read { name, said, .. } = self.read_claude(side, Probing::Move).await?;
         match said {
             Probe::Serves => Ok(()),
             Probe::Full => {
@@ -175,16 +183,21 @@ impl Desk {
     }
 
     /// Reads Claude login `side` (`None`: the CLI's own sign-in) with a
-    /// one-word probe, and keeps what it found: the plan's windows it
-    /// reported, as any reading is; a login that served has room (a stop
-    /// or refusal from before is over); one at its limit is marked full;
-    /// one turned away is marked so until it is re-checked; one that didn't
-    /// answer is left out of moves for a while.
-    pub(super) async fn read_claude(&self, side: Option<Uuid>) -> Result<Read, DeskError> {
+    /// one-word probe for what `by` says, and keeps what it found: the
+    /// plan's windows it reported, as any reading is; a login that served
+    /// has room (a stop or refusal from before is over); one at its limit
+    /// is marked full; one turned away is marked so until it is re-checked;
+    /// one that didn't answer before a move is left out of moves for a
+    /// while.
+    pub(super) async fn read_claude(
+        &self,
+        side: Option<Uuid>,
+        by: Probing,
+    ) -> Result<Read, DeskError> {
         let (name, token) = match side {
             Some(id) => {
                 let a = self.account_on(id, Engine::Claude)?;
-                let token = self.read_token(&a).await?;
+                let token = self.read_token_for(&a, by).await?;
                 (a.name, Some(token))
             }
             None => (accounts::OWN_SIGN_IN.to_string(), None),
@@ -196,23 +209,24 @@ impl Desk {
             |w| Probe::Failed(w.to_string()),
             accounts::claude_probe_said,
         );
-        let windows = match (
-            &said,
-            out.as_deref().ok().and_then(accounts::claude_probe_limits),
-        ) {
-            (Probe::Serves | Probe::Full, Some(limits)) => self.file_read(&raw, limits, now),
-            _ => Vec::new(),
+        let limits = out.as_deref().ok().and_then(accounts::claude_probe_limits);
+        let file = |limits: Option<serde_json::Value>| {
+            limits.map_or_else(Vec::new, |l| self.file_read(&raw, l, now))
         };
-        match &said {
+        let windows = match &said {
             Probe::Serves => {
                 {
                     let mut st = self.0.state.lock();
                     st.verified.insert(side, Instant::now());
                     st.unchecked.remove(&side);
                 }
+                // The stop ends before the reading is filed, so whatever the
+                // reading moves is asked of the accounts with it ended.
                 self.ok_seen(&raw, now);
+                file(limits)
             }
             Probe::Full => {
+                let windows = file(limits);
                 {
                     let mut st = self.0.state.lock();
                     st.verified.remove(&side);
@@ -225,6 +239,7 @@ impl Desk {
                     }
                 }
                 self.keep_standing();
+                windows
             }
             Probe::Refused(why) => {
                 self.0.state.lock().verified.remove(&side);
@@ -232,15 +247,19 @@ impl Desk {
                     let news = !Self::refused_now(&self.0.state.lock(), id, now);
                     self.hub_refused(id, why, now + REFUSED_RECHECK, news);
                 }
+                Vec::new()
             }
             Probe::Failed(_) => {
-                self.0
-                    .state
-                    .lock()
-                    .unchecked
-                    .insert(side, (Instant::now(), name.clone()));
+                if by == Probing::Move {
+                    self.0
+                        .state
+                        .lock()
+                        .unchecked
+                        .insert(side, (Instant::now(), name.clone()));
+                }
+                Vec::new()
             }
-        }
+        };
         Ok(Read {
             name,
             said,
