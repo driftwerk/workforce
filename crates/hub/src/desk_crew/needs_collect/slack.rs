@@ -311,8 +311,7 @@ impl Collector for Slack {
             .await?;
             messages.extend(replies.into_iter().filter(|r| r.by(&me)));
         }
-        messages
-            .sort_by(|a, b| (ts_key(&a.ts), &a.channel_id).cmp(&(ts_key(&b.ts), &b.channel_id)));
+        messages.sort_by_key(|m| (ts_key(&m.ts), m.channel_id.clone()));
         messages.dedup_by(|a, b| a.channel_id == b.channel_id && a.ts == b.ts);
         let mine: Vec<&Message> = messages.iter().filter(|m| m.by(&me)).collect();
         let settled: Vec<Settled> = open
