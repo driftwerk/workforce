@@ -175,7 +175,7 @@ fn widget_schema() -> Value {
             "feed": { "type": "string", "description": "The id of one of the person's feeds" },
             "title": { "type": "string", "description": "What this part is, when the widget has several" },
             "view": { "type": "object", "properties": {
-                "kind": { "type": "string", "enum": ["stat", "chart", "table", "bars", "chips", "text", "stages", "flow"] }
+                "kind": { "type": "string", "enum": widget::VIEW_KINDS.iter().filter(|k| **k != "custom").collect::<Vec<_>>() }
             }, "required": ["kind"], "description": "How the feed is shown, naming its columns by key" }
         }, "required": ["feed", "view"] } }
     });
