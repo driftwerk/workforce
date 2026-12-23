@@ -6042,8 +6042,11 @@ mod board {
                 said.author,
                 Some(json!({"kind": "overseer", "id": "desk", "name": "Desk"}))
             );
-            let events = d.activity(Filter::All, None, 50).await.unwrap().events;
-            let gave = events.iter().find(|e| e.kind == Kind::Assigned).expect("an assigned event");
+            let gave = eventually("an assigned event", async || {
+                let page = d.activity(Filter::All, None, 50).await.unwrap();
+                page.events.into_iter().find(|e| e.kind == Kind::Assigned)
+            })
+            .await;
             assert_eq!(gave.actor.kind, PartyKind::Manager);
             assert_eq!(gave.reason.as_deref(), Some("Next up."));
             assert_eq!(crew.sent.lock().len(), 1, "counted against the turn budget");
