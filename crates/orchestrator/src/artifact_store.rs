@@ -4206,6 +4206,14 @@ mod tests {
         noted.into_iter().map(|(id, _, _)| id).collect()
     }
 
+    /// Wait until nothing is pending, as [`until`] does: for a store whose
+    /// keeper runs in the background.
+    async fn until_none_pending(store: &KnowledgeStore) {
+        while !pending(store).await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     /// Whether the index holds exactly what is stored, by id and content.
     async fn agrees(store: &KnowledgeStore, index: &Held) -> bool {
         let conn = store.pool.get().await.unwrap();
