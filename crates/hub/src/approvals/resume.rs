@@ -104,8 +104,7 @@ async fn resume_turn(
     mut decided: Vec<(PendingApproval, ApprovalOutcome)>,
     resolver_display: &str,
 ) {
-    // A linked engine's ask: nothing here asked it, so nothing resumes.
-    decided.retain(|(row, _)| row.tool_name != crate::boss_links::asks::TOOL);
+    decided.retain(|(row, _)| super::resumes(row));
     // A change the person asked on Desk's calendars is made, or ended, by
     // the calendars; no turn asked it.
     let (acts, decided): (Vec<_>, Vec<_>) = decided
