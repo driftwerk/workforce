@@ -117,7 +117,7 @@ pub struct CopiedFeed {
 /// A widget, or an app's widget, that Desk was shown on hub `hub`, to be
 /// kept in the person's own Library.
 #[derive(Debug, Clone, Deserialize)]
-pub struct Copy {
+pub struct CopyAsk {
     pub hub: String,
     pub name: String,
     #[serde(default)]
@@ -212,7 +212,7 @@ async fn linked_feed(
 /// Copies `copy` into `owner`'s Library on this hub as a draft widget,
 /// each of its feeds a linked feed: Desk reads them on their own hub, and
 /// this hub never fetches them. A feed linked before is used again.
-pub async fn copy(store: &dyn LibraryStore, owner: &str, copy: Copy) -> Result<Entry, Refusal> {
+pub async fn copy(store: &dyn LibraryStore, owner: &str, copy: CopyAsk) -> Result<Entry, Refusal> {
     if copy.hub == LOCAL_HUB {
         return Err(Refusal::Invalid(
             "That's on this hub already, so it's in your Library as it is.".into(),

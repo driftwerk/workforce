@@ -16,7 +16,7 @@ use serde_json::json;
 use uuid::Uuid;
 use workforce_desk::conversations::ConversationError;
 
-use super::inline::{self, Copy};
+use super::inline::{self, CopyAsk};
 use super::ops::{self, Ask, Refusal};
 use super::{Filter, Kind, LibraryStore, Status};
 use crate::desk_conversations::HubConversations;
@@ -145,7 +145,7 @@ async fn copy(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
-    Json(body): Json<Copy>,
+    Json(body): Json<CopyAsk>,
 ) -> Response {
     async {
         let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;

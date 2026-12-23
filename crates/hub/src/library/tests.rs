@@ -1708,8 +1708,8 @@ async fn others_are_shown_what_is_published_and_its_owner_the_version_asked() {
     assert!(ops::view(store, ANN, widget.id, None).await.unwrap()["shown"].is_null());
 }
 
-fn a_copy(hub: &str, feed: Uuid) -> inline::Copy {
-    inline::Copy {
+fn a_copy(hub: &str, feed: Uuid) -> inline::CopyAsk {
+    inline::CopyAsk {
         hub: hub.into(),
         name: "Release pipeline".into(),
         description: "Each stage of the release".into(),
@@ -1808,7 +1808,7 @@ async fn a_copy_is_from_another_hub_and_of_a_widget() {
             Err(ops::Refusal::Invalid(s)) if s.contains(said)
         ));
     }
-    let not_a_widget = inline::Copy {
+    let not_a_widget = inline::CopyAsk {
         spec: json!({ "parts": [] }),
         ..a_copy("team-example-com", feed)
     };
