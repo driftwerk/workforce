@@ -271,7 +271,8 @@ async fn serve_agent(
 /// linked hub puts on every call. Any client could add it: it is no
 /// credential, and grants nothing the person can't already read (an
 /// attachment opens through `jira.get_attachment` too). It only keeps a
-/// program's chunked byte readers off a model's client that doesn't ask.
+/// program's chunked byte readers off a model's client that doesn't ask;
+/// what the hub's defaults hold is lifted by a paired device's token alone.
 fn marked_as_board_sync(query: Option<&str>) -> bool {
     query.is_some_and(|q| {
         q.split('&')
@@ -352,7 +353,7 @@ async fn serve(
         access = access.for_a_turn();
     }
     let mut gates = service.tool_gates(crate::desk_surface::allows());
-    gates.board_sync = program;
+    gates.board_sync = caller.as_member;
     if caller.as_member {
         held_to_member(&mut gates);
     }
@@ -1843,6 +1844,76 @@ mod tests {
                 assert!(offered.contains(&n.to_string()), "{plain}: {offered:?}");
             }
         }
+    }
+
+    /// A team hub's defaults never hold a board's own change made through
+    /// a paired device's token, and still hold the same change from a plain
+    /// token carrying the board sync's mark: the mark is no credential.
+    #[tokio::test]
+    async fn only_a_paired_devices_token_lifts_the_defaults_for_a_boards_sync() {
+        use crate::remote_mcp::testing::{fixture_with_devices, pair_device};
+        let tmp = tempfile::tempdir().unwrap();
+        let (fx, devices) = fixture_with_devices(true);
+        let service = crate::serve::testing::plain_service(tmp.path()).await;
+        service.tools.register(Arc::new(Named("linear.issue_create")));
+        fx.state.registry.insert("default", Arc::clone(&service));
+        let mut who = Identity::new("Member", IdentityRole::Member);
+        fx.identities.create(&who).unwrap();
+        let (device, _) = pair_device(&fx, &devices, &mut who, "Member's Mac");
+        let devices_token = issue(
+            &fx,
+            &who,
+            TokenShape {
+                scopes: vec![
+                    crate::remote_mcp::tokens::TOKEN_SCOPE.into(),
+                    format!("{}{}", crate::remote_mcp::tokens::DEVICE_SCOPE_PREFIX, device.id),
+                ],
+                ..TokenShape::default()
+            },
+        );
+        let plain_token = issue(&fx, &who, TokenShape::default());
+        let app = router(RemoteMcpState::new(Arc::clone(&fx.state)));
+        let create = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"linear_issue_create","arguments":{"title":"t"}}}"#;
+        let call = |token: String| {
+            let app = app.clone();
+            async move {
+                let mark = workforce_core::desk::BOARD_SYNC_CALLER;
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("/mcp?{mark}"))
+                            .header("authorization", format!("Bearer {token}"))
+                            .header("content-type", "application/json")
+                            .body(Body::from(create))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .map(|t| serde_json::from_str::<serde_json::Value>(t).unwrap_or_default())
+                    .unwrap_or_default()
+            }
+        };
+        assert_eq!(
+            call(devices_token).await["ran"],
+            "linear.issue_create",
+            "a paired device's board change runs"
+        );
+        let held = call(plain_token).await;
+        assert_eq!(held["status"], "approval_pending", "{held}");
+        assert!(
+            held["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains(workforce_policy::engine::DEFAULT_ASK)),
+            "{held}"
+        );
     }
 
     /// A person's offered adapters are looked at once a minute, per agent,

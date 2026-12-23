@@ -58,9 +58,10 @@ pub struct ToolGates {
     pub on_its_own: bool,
     pub arguments: ArgumentValidation,
     pub content_guard: Option<Arc<ContentGuard>>,
-    /// The caller is Desk's board sync, the person's own program: the
-    /// hub's defaults never ask about its board's calls
-    /// ([`workforce_core::desk::syncs_a_board`]); its rules still decide.
+    /// The caller is Desk's board sync under a paired device's token, the
+    /// person's own program: the hub's defaults never ask about its board's
+    /// calls ([`workforce_core::desk::syncs_a_board`]); its rules still
+    /// decide.
     pub board_sync: bool,
 }
 
@@ -218,7 +219,9 @@ fn gate_with(
     );
     let request = PolicyRequest {
         context: PolicyContext {
-            board_sync: gates.board_sync && workforce_core::desk::syncs_a_board(tool_name),
+            defaults_lifted: (gates.board_sync && workforce_core::desk::syncs_a_board(tool_name))
+                .then_some(workforce_core::policy::DefaultsLifted::BoardSync)
+                .or(request.context.defaults_lifted),
             ..request.context
         },
         ..request
@@ -361,7 +364,8 @@ fn gate_with(
 }
 
 /// The policy request for `agent_id`'s call of `tool_name` with `input`,
-/// saying whether the call writes as its live tool says of it.
+/// saying whether the call writes as its live tool says of it, and who
+/// approved its writes when the run it is part of was set up.
 pub fn policy_request(
     agent_id: AgentId,
     team_id: Option<String>,
@@ -378,6 +382,9 @@ pub fn policy_request(
             team_id,
             role,
             writes: said_writes(tools, tool_name, input),
+            defaults_lifted: crate::runner::current_run_source()
+                .and_then(|source| source.writes_approved_by)
+                .map(workforce_core::policy::DefaultsLifted::ApprovedBy),
             ..PolicyContext::empty()
         },
     }
@@ -3115,7 +3122,9 @@ mod tests {
         /// On a hub without Desk, the hub's default asks an agent that acts
         /// on its own before a connector write, and a call its tool says
         /// only reads runs. Desk's board sync is never asked about its
-        /// board's calls, and is about any other.
+        /// board's calls, and is about any other; a job set up before the
+        /// hub asked first runs on its creator's say, and one set up since
+        /// asks.
         #[test]
         fn a_team_hubs_default_asks_an_agent_on_its_own_before_a_connector_write() {
             let tools = registry();
@@ -3168,6 +3177,25 @@ mod tests {
                 synced("freeagent.api", serde_json::json!({"method": "POST"})),
                 GateOutcome::RequireApproval { .. }
             ));
+            let in_a_job = |approved_by: Option<&str>| {
+                let source = crate::runner::RunSource::new(
+                    crate::runner::RunKind::Job,
+                    "nightly",
+                    "Nightly triage",
+                )
+                .writes_approved_by(approved_by.map(str::to_string));
+                crate::runner::CURRENT_RUN_SOURCE.sync_scope(Some(source), || {
+                    outcome("linear.issue_create", serde_json::json!({}))
+                })
+            };
+            assert!(
+                matches!(in_a_job(Some("scheduler")), GateOutcome::Execute { .. }),
+                "a job set up before the hub asked runs on its creator's say"
+            );
+            assert!(
+                matches!(in_a_job(None), GateOutcome::RequireApproval { .. }),
+                "a job set up since asks"
+            );
         }
 
         struct Kinded(&'static str, Requirement);

@@ -699,6 +699,7 @@ pub(super) async fn build_inner(
     )
     .await?;
 
+    let approval_router = Arc::new(parking_lot::RwLock::new(None));
     let policy = install_policy(
         &config,
         &credentials,
@@ -706,6 +707,10 @@ pub(super) async fn build_inner(
         &admin,
         &skills,
         &setup.workspace,
+        crate::wasm_tool_invoker::Approvals {
+            router: Arc::clone(&approval_router),
+            registry: Arc::clone(&vaults.agent_registry),
+        },
     )?;
 
     register_telemetry_tools(
@@ -909,7 +914,7 @@ pub(super) async fn build_inner(
         permission_evaluator,
         permission_gate: Arc::new(parking_lot::RwLock::new(None)),
         capability_gate,
-        approval_router: Arc::new(parking_lot::RwLock::new(None)),
+        approval_router,
         pending_approval_store: Arc::new(parking_lot::RwLock::new(None)),
         maintenance_runner: crate::hub_core::slot::Slot::new(),
         tool_access: Arc::new(parking_lot::RwLock::new(None)),
@@ -4406,6 +4411,7 @@ fn install_policy(
     admin: &Admin,
     skills: &Skills,
     workspace: &std::path::Path,
+    approvals: crate::wasm_tool_invoker::Approvals,
 ) -> Result<Arc<PolicyEngine>> {
     let Credentials {
         vault,
@@ -4477,7 +4483,8 @@ fn install_policy(
                 Arc::clone(tools),
             )
         }))
-        .with_computer_gate(config.desk.enabled.then(|| workspace.to_path_buf())),
+        .with_computer_gate(config.desk.enabled.then(|| workspace.to_path_buf()))
+        .with_approvals(approvals),
     ));
     Ok(policy)
 }

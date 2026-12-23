@@ -94,10 +94,13 @@ impl PolicyEngine {
 
     /// Set the hub's defaults: where the first rule a call matches is the
     /// catch-all `*` and no rule names the call, the most restrictive of
-    /// that rule and every matching default decides. A board's own sync is
-    /// never held by them: the person made the change it carries. A default never opens
-    /// a call no rule matches, and any rule naming the call overrides it.
-    /// An ask from a default reads [`DEFAULT_ASK`] and offers no "always".
+    /// that rule and every matching default decides. A call that already
+    /// carries a person's say
+    /// ([`workforce_core::policy::PolicyContext::defaults_lifted`]) is never
+    /// held by them, and is kept in the audit log. A default
+    /// never opens a call no rule matches, and any rule naming the call
+    /// overrides it. An ask from a default reads [`DEFAULT_ASK`] and offers
+    /// no "always".
     pub fn with_defaults(mut self, rules: Vec<PolicyRule>) -> Self {
         self.defaults = rules;
         self
@@ -118,16 +121,27 @@ impl PolicyEngine {
         let named = || rules().any(|rule| names(rule) && matches(rule, request));
         let ruled = matched.map(|rule| (rule, self.decide(rule, &request.parameters)));
         let decided = match ruled {
-            Some((rule, decision)) if !names(rule) && !request.context.board_sync => {
-                match self.fallback(request) {
-                    Some((default, tighter))
-                        if restrictiveness(&tighter) > restrictiveness(&decision) && !named() =>
-                    {
-                        Some((default, tighter))
+            Some((rule, decision)) if !names(rule) => match self.fallback(request) {
+                Some((default, tighter))
+                    if restrictiveness(&tighter) > restrictiveness(&decision) && !named() =>
+                {
+                    match &request.context.defaults_lifted {
+                        None => Some((default, tighter)),
+                        Some(lifted) => {
+                            info!(
+                                target: "sentinel.audit",
+                                agent = agent_id,
+                                tool = tool,
+                                default = %default.name,
+                                lifted = ?lifted,
+                                "a call the hub's defaults would hold went ahead on the say it carries"
+                            );
+                            Some((rule, decision))
+                        }
                     }
-                    _ => Some((rule, decision)),
                 }
-            }
+                _ => Some((rule, decision)),
+            },
             ruled => ruled,
         };
         let elapsed_us = start.elapsed().as_micros() as u64;
@@ -1009,21 +1023,27 @@ rules:
     }
 
     #[test]
-    fn a_boards_own_sync_is_never_held_by_the_defaults_and_still_by_a_rule() {
-        let syncing = |tool: &str| PolicyRequest {
+    fn a_call_carrying_a_persons_say_is_never_held_by_the_defaults_and_still_by_a_rule() {
+        use workforce_core::policy::DefaultsLifted;
+        let carrying = |lifted: DefaultsLifted, tool: &str| PolicyRequest {
             context: PolicyContext {
-                board_sync: true,
+                defaults_lifted: Some(lifted),
                 ..PolicyContext::empty()
             },
             ..make_request("dev", tool)
         };
+        let syncing = |tool: &str| carrying(DefaultsLifted::BoardSync, tool);
         let defaults = PolicyEngine::from_yaml(ALLOW_ALL)
             .unwrap()
             .with_defaults(connector_writes_ask());
-        assert!(defaults
-            .evaluate(&syncing("linear.issue_create"))
-            .decision
-            .is_allowed());
+        for lifted in [
+            DefaultsLifted::BoardSync,
+            DefaultsLifted::ApprovedBy("scheduler".into()),
+        ] {
+            let response = defaults.evaluate(&carrying(lifted, "linear.issue_create"));
+            assert!(response.decision.is_allowed(), "{response:?}");
+            assert_eq!(response.matched_rule.as_deref(), Some("allow-all"));
+        }
         let ruled = PolicyEngine::from_yaml(
             "rules:\n  - name: jira-asks\n    scope: global\n    tool: \"jira.*\"\n    action: ask\n  - name: allow-all\n    scope: global\n    tool: \"*\"\n    action: allow\n",
         )

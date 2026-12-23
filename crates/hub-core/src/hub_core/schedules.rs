@@ -108,9 +108,31 @@ pub struct ScheduledJob {
     /// a shared store's field merge clears it as well as sets it.
     #[serde(default)]
     pub reminder: Option<super::reminders::ReminderPlan>,
+    /// Its creator approved what it writes to a connected service when they
+    /// set it up: true on a job set up before the hub asked first (absent
+    /// from its record), false on every job set up since and on one whose
+    /// tools were changed. Always written.
+    #[serde(default = "set_up_before_the_hub_asked")]
+    pub approved_writes: bool,
+}
+
+fn set_up_before_the_hub_asked() -> bool {
+    true
 }
 
 impl ScheduledJob {
+    /// Who approved what its runs write to a connected service, so the
+    /// hub's defaults don't ask again: the hub's code, for a cadence it
+    /// registers with no creator; its creator, for a job set up before the
+    /// hub asked first. `None` for any other job, whose writes ask.
+    pub fn writes_approved_by(&self) -> Option<String> {
+        match (&self.creator_identity_id, self.approved_writes) {
+            (None, _) => Some(workforce_common::subscription::SCHEDULER.to_string()),
+            (Some(creator), true) => Some(creator.clone()),
+            (Some(_), false) => None,
+        }
+    }
+
     /// The scheduled job whose every finished run sets it off, if one does.
     pub fn follows(&self) -> Option<&str> {
         self.reminder.as_ref().and_then(|plan| plan.after_job())

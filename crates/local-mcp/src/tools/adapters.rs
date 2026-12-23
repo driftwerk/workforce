@@ -109,10 +109,16 @@ struct Approval {
 
 rmcp::elicit_safe!(Approval);
 
+/// How long the person has to answer before a held call is refused.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Whether the person, asked `question` through the client, lets `tool`'s
-/// call go ahead.
+/// call go ahead within [`PATIENCE`].
 async fn approved(peer: &Peer<RoleServer>, tool: &str, question: String) -> Result<(), String> {
-    answered(tool, peer.elicit::<Approval>(question).await)
+    match tokio::time::timeout(PATIENCE, peer.elicit::<Approval>(question)).await {
+        Ok(answer) => answered(tool, answer),
+        Err(_) => Err(format!("Nobody answered in time, so {tool} did not run.")),
+    }
 }
 
 /// The person's `answer` to the ask before `tool`'s call: it goes ahead

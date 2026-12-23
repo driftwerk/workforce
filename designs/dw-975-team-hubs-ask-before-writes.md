@@ -108,10 +108,25 @@ A runtime `/api/policy/rules` allow also names the call and lifts the default, b
 - **Routes are unchanged.** A `RequireApproval` from policy already travels each existing route: the turn's prompt, mcp_gate's routed ask, the boss chat for unattended work (DW-968), Slack and the web UI. It is parked for a remote caller.
 - **An agent on its own is still asked,** because policy decisions aren't lifted by `on_its_own`.
 - **Act fully:** an agent at Act fully keeps its own rules. Act fully exists only with a computer gate, which only a Desk hub has, and a Desk hub has no defaults. Nothing more is needed.
-- **Desk's board sync is never held by the defaults.** It carries a change the person just made on their own board. `ToolGates.board_sync` is set for a remote MCP program caller: a paired device's token, or a linked hub's sync marked `BOARD_SYNC_CALLER`. `gate_with` turns it into `PolicyContext.board_sync`, but only for the board's own tools (`workforce_core::desk::syncs_a_board`, built over the `BOARD_SYNC_*` lists that also make the device surface). The engine skips its defaults for such a call, and the admin's rules still decide it. Because the mark is not a credential, its reach stops at those ticket tools.
-- **WASM skills and workflow tool steps can't ask.** Their connector writes are refused on a team hub, in the invoker's existing words ("…which a skill cannot prompt for"), and the reason says an admin can allow them. This is what any ask already does there. A test pins it.
+- **Desk's board sync is never held by the defaults.** It carries a change the person just made on their own board. `ToolGates.board_sync` is set only for a remote MCP caller under a **paired device's token** (`caller.as_member`, an authenticated fact: Desk mints its sync tokens through `/api/me/remote-mcp-tokens/desk`). The `BOARD_SYNC_CALLER` query mark is no credential: it still only offers a program the file-byte readers and lifts nothing. `gate_with` turns the flag into `PolicyContext.defaults_lifted = BoardSync`, only for the board's own tools (`workforce_core::desk::syncs_a_board`). A board linked with a pasted personal token is asked like any client; Desk already reads the parked answer as `RemoteError::Waiting` and says the change is held for the person's approval.
+- **Unattended work always reaches a person.** `HubApprovalRouter::route` treats a turn as unattended when the agent acts on its own *or* a run source is set (job, monitor, workflow, heartbeat, wake, resume, skill). Such a turn's self-serve ask, which before was an instant "Approval required" error nobody saw, is routed durably to the person it runs as, else the agent's owner, else the hub's active admins (logged when there is nobody), on `[sentinel] ask_ttl_minutes`, kept reminded and on the floor at once. Delivery is DW-968's: the boss chat through a boss link, Slack, Desk's floor. This applies to every unattended ask on every hub, deliberately: no ask of unattended work is refused unseen.
+- **Don't ask again today for a system job.** The router's trust lookup keys on the one person the decision asks (`asked_alone`), and `trust::offered` lets the sole approver trust a system requester's asks, so a job running as no one can be trusted by its owner.
+- **WASM skills ask through the same route.** The invoker's policy ask goes through `route_approval` under the turn's carried context (the WASM engine re-applies it across `spawn_blocking`), with a `RunKind::Skill` source when no job or monitor is in scope. A person's trust runs it; a routed ask is handed to delivery (`Approvals { router, registry }`) and the skill is told it waits; on approval the agent's turn resumes and pre-executes that one call (the skill's own remaining logic doesn't run again). A workflow's tool step has no session to resume, so `route_approval` self-serves and the call is refused in plain words with its remedy, logged in `sentinel.audit`, and shown on the workflow's failure card. A post off Desk the surface gate asks about stays refused as before.
 
-### 7. local-mcp applies `approval_requirement`
+#### Existing setups
+
+Rule: **work that already carries a person's say keeps running; anything set up after the hub began asking first asks.**
+
+- A scheduled job's record gains `approved_writes`, serde-defaulted to `true` when absent, so every job stored before this change reads as approved by its creator. Every job made since is written `false`; an edit to its tools sets it `false`. `ScheduledJob::writes_approved_by()` is the creator for an approved job, `scheduler` for a creator-less cadence the hub's code registers, else `None`. No migration and no date: the record itself says whether it predates the change, on every replica.
+- The scheduler carries it on the run's `RunSource.writes_approved_by` (also copied onto approval rows and resumes); `dispatch::policy_request` maps it to `PolicyContext.defaults_lifted = ApprovedBy(who)`.
+- The engine skips only its defaults for a lifted call and keeps an audit line; an admin's naming rule (an `@connector_write ask` included) still decides, so the standing is revocable.
+- Monitors, workflows and heartbeat checks record no creator: they ask the owner as above until an admin names them in the policy file.
+
+### Runtime rules
+
+Rules from `/api/policy/rules` and approved proposals reach only the default agent of the process that took them, until it restarts. Replicating them means a shared store and a per-service sync, out of scope; the answers carry `reach` saying so, and the docs send admins to the policy file.
+
+## 7. local-mcp applies `approval_requirement`
 
 local-mcp ran adapter tools straight through. Now:
 
@@ -160,7 +175,10 @@ local-mcp ran adapter tools straight through. Now:
 - **agent-runtime dispatch:**
   - on a team-hub engine, an agent acting on its own is asked before a connector write;
   - `freeagent.api`-style per-call reads run.
-- **wasm_tool_invoker:** a skill's connector write on a team hub is refused with the plain reason.
+- **wasm_tool_invoker:** in a turn, a skill's connector write is routed to the agent's owner as a durable row from the skill; where nothing can resume it, it is refused with the plain reason.
+- **approvals router:** a job's ask reaches its person, the agent's owner, else the active admins, whatever the agent asks about first; only with nobody is it asked as before; the runner writes the row kept reminded with the job as its source; an owner's trust stands in on a system job's call; `trust::offered` offers it for a system job's ask.
+- **remote MCP:** a paired device's token lifts the defaults for a board's own write; a plain token with the board-sync mark is still asked.
+- **scheduler:** a job record from before the change carries its creator's say, one made since doesn't, a code cadence carries the scheduler's, and a tools edit drops it; dispatch runs such a job's write and asks for a new job's.
 - **skills:** every `definitions()` policy parses into a `RuleAction`.
 - **local-mcp:**
   - `held` on stub tools;

@@ -7,9 +7,11 @@
 //! agent-originated call would face — the capability gate under the calling
 //! user's identity, the policy engine, sentinel audit — plus the two rules
 //! specific to skill callers: the denied-family recheck (including
-//! skill-to-skill calls) and the per-permission URL-host constraint. An
-//! `Ask`-tier decision denies: a synchronous WASM call cannot block on a
-//! human, so approval-gated tools need a matrix pre-allow instead.
+//! skill-to-skill calls) and the per-permission URL-host constraint. A
+//! synchronous WASM call cannot block on a human: a capability `Ask` needs a
+//! matrix pre-allow, and a policy ask is routed to its approvers like the
+//! agent's own call, run once approved on the agent's resumed turn, or
+//! refused in words where nothing resumes it.
 
 use std::sync::Arc;
 
@@ -65,6 +67,16 @@ pub struct HubSkillToolInvoker {
     connectors: Option<Arc<dyn workforce_agent::tools::access::ToolAccess>>,
     /// The agent's workspace, for its computer gate (a `[desk]` hub).
     workspace: Option<std::path::PathBuf>,
+    /// Where a policy ask is routed and its approvers told.
+    approvals: Option<Approvals>,
+}
+
+/// The agent's approval router, late-bound as the service's is, and the
+/// registry whose delivery tells a routed ask's approvers.
+#[derive(Clone)]
+pub struct Approvals {
+    pub router: Arc<parking_lot::RwLock<Option<Arc<dyn workforce_agent::runner::ApprovalRouter>>>>,
+    pub registry: crate::hosts::RegistryCell,
 }
 
 impl HubSkillToolInvoker {
@@ -85,7 +97,15 @@ impl HubSkillToolInvoker {
             adapter_loader: None,
             connectors: None,
             workspace: None,
+            approvals: None,
         }
+    }
+
+    /// Route a skill's inner call that policy asks about as the agent's own
+    /// call would be ([`Approvals`]).
+    pub fn with_approvals(mut self, approvals: Approvals) -> Self {
+        self.approvals = Some(approvals);
+        self
     }
 
     /// Refuses a skill's inner call to a connector the agent's `[skills]`
@@ -162,6 +182,15 @@ fn urls_in(value: &Value, out: &mut Vec<String>) {
         Value::Object(map) => map.values().for_each(|v| urls_in(v, out)),
         _ => {}
     }
+}
+
+/// Why a skill's inner call that needs a person's approval was refused,
+/// with what lifts it.
+fn cannot_prompt(tool: &str, reason: &str) -> String {
+    format!(
+        "Policy requires approval for {tool} ({reason}), which a skill cannot prompt for here. \
+         An admin can allow it in the hub's policy file."
+    )
 }
 
 /// The platform result envelope handed to the guest: tool-level failures are
@@ -289,16 +318,19 @@ impl HubSkillToolInvoker {
         // refused like any call that needs an approval.
         let effect =
             workforce_agent::tools::dispatch::surface_effect_of(&self.registry, tool, args);
+        let ruled = self
+            .policy
+            .evaluate(&workforce_agent::tools::dispatch::policy_request(
+                AgentId::new(&ctx.agent_id),
+                None,
+                None,
+                &self.registry,
+                tool,
+                args,
+            ));
+        let policy_asks = ruled.decision.requires_approval();
         let policy_response = workforce_agent::tools::dispatch::apply_surface_gate(
-            self.policy
-                .evaluate(&workforce_agent::tools::dispatch::policy_request(
-                    AgentId::new(&ctx.agent_id),
-                    None,
-                    None,
-                    &self.registry,
-                    tool,
-                    args,
-                )),
+            ruled,
             effect.as_ref(),
             workforce_agent::runner::current_desk().as_ref(),
             args,
@@ -323,19 +355,139 @@ impl HubSkillToolInvoker {
                 );
                 return Err(format!("Denied by policy: {reason}"));
             }
+            PolicyDecision::RequireApproval { reason, .. } if policy_asks => {
+                return self.ask(ctx, &actor, tool, args, &reason);
+            }
             PolicyDecision::RequireApproval { reason, .. } => {
                 tracing::warn!(
                     target: "sentinel.audit",
                     actor = %actor, tool = %tool, reason = %reason,
-                    "skill tool invocation denied: policy requires approval"
+                    "skill tool invocation denied: a post off Desk needs approval"
                 );
-                return Err(format!(
-                    "Policy requires approval for {tool} ({reason}), which a skill cannot \
-                     prompt for"
-                ));
+                return Err(cannot_prompt(tool, &reason));
             }
         }
         Ok(())
+    }
+
+    /// What a skill's inner call that policy asks about does: run where its
+    /// person trusts it today; else asked durably, as unattended work's ask
+    /// is, of the person whose turn it is, the agent's owner or its rule's
+    /// approvers, run on the agent's resumed turn once approved, the skill
+    /// told so; else, with nothing to resume it (a workflow's tool step),
+    /// refused in words.
+    fn ask(
+        &self,
+        ctx: &SkillCallContext,
+        actor: &str,
+        tool: &str,
+        args: &Value,
+        reason: &str,
+    ) -> Result<(), String> {
+        use workforce_agent::runner::RouteResolution;
+        let router = self
+            .approvals
+            .as_ref()
+            .and_then(|approvals| approvals.router.read().clone());
+        let source = workforce_agent::runner::current_run_source().unwrap_or_else(|| {
+            workforce_agent::runner::RunSource::new(
+                workforce_agent::runner::RunKind::Skill,
+                &ctx.skill_name,
+                &ctx.skill_name,
+            )
+        });
+        let routed = workforce_agent::runner::CURRENT_RUN_SOURCE.sync_scope(Some(source), || {
+            workforce_agent::runner::route_approval(
+                router.as_deref(),
+                &ctx.agent_id,
+                tool,
+                reason,
+                args,
+                None,
+                Some(&self.registry),
+            )
+        });
+        match routed {
+            RouteResolution::Trusted => Ok(()),
+            RouteResolution::Routed {
+                request_id,
+                approver_user_ids,
+                ..
+            } => {
+                tracing::info!(
+                    target: "sentinel.audit",
+                    actor = %actor, tool = %tool, request = %request_id, reason = %reason,
+                    "skill tool invocation held: routed to its approvers"
+                );
+                self.tell_approvers(ctx, tool, args, reason, &request_id, &approver_user_ids);
+                Err(format!(
+                    "{tool} waits for approval ({reason}). It was asked of {} as request \
+                     {request_id}, and runs once approved; the agent is told how it went. \
+                     Don't call it again.",
+                    match approver_user_ids.len() {
+                        1 => "its approver".to_string(),
+                        n => format!("{n} approvers"),
+                    }
+                ))
+            }
+            RouteResolution::DenyUnreachable => {
+                tracing::warn!(
+                    target: "sentinel.audit",
+                    actor = %actor, tool = %tool, reason = %reason,
+                    "skill tool invocation denied: no approver is reachable"
+                );
+                Err(workforce_agent::runner::UNREACHABLE_APPROVER.to_string())
+            }
+            RouteResolution::SelfServe => {
+                tracing::warn!(
+                    target: "sentinel.audit",
+                    actor = %actor, tool = %tool, reason = %reason,
+                    "skill tool invocation denied: policy requires approval and nothing here can ask"
+                );
+                Err(cannot_prompt(tool, reason))
+            }
+        }
+    }
+
+    /// Hand a routed ask to delivery, which tells its approvers where they
+    /// are (their boss's chat, Slack, Desk's floor).
+    fn tell_approvers(
+        &self,
+        ctx: &SkillCallContext,
+        tool: &str,
+        args: &Value,
+        reason: &str,
+        request_id: &str,
+        approvers: &[String],
+    ) {
+        let Some(registry) = self
+            .approvals
+            .as_ref()
+            .and_then(|approvals| approvals.registry.get())
+            .and_then(std::sync::Weak::upgrade)
+        else {
+            tracing::warn!(request = %request_id, "a skill's routed ask has no delivery; it waits on the floor");
+            return;
+        };
+        let local = |key: &'static tokio::task::LocalKey<String>| {
+            key.try_with(Clone::clone).ok().filter(|v| !v.is_empty())
+        };
+        crate::approvals::slack::hand_off(
+            &registry.routed_delivery(),
+            crate::hosts::RoutedApproval {
+                agent_id: ctx.agent_id.clone(),
+                request_id: request_id.to_string(),
+                tool_name: tool.to_string(),
+                detail: workforce_agent::runner::approval_detail(&self.registry, tool, args),
+                reason: reason.to_string(),
+                options: workforce_core::policy::PermissionPromptOptions::ask(false),
+                approver_user_ids: approvers.to_vec(),
+                requester_user_id: ctx.user_id.clone().unwrap_or_default(),
+                channel: local(&workforce_agent::runner::CURRENT_CHANNEL_ID),
+                thread: local(&workforce_agent::runner::CURRENT_THREAD_ID),
+                desk: workforce_agent::runner::current_desk(),
+            },
+        );
     }
 
     /// Execute a gated call and shape the platform envelope. Rate-limited
@@ -604,6 +756,71 @@ mod tests {
             "{refused}"
         );
         assert_eq!(read.unwrap()["success"], serde_json::json!(true));
+    }
+
+    /// In an agent's turn on a hub without Desk, a skill's connector write
+    /// is asked of the agent's owner as a job's would be: a durable request
+    /// that runs on the agent's resumed turn once approved, the skill told
+    /// it waits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skills_connector_write_in_a_turn_is_asked_of_the_agents_owner() {
+        use workforce_agent::runner::{CURRENT_SESSION_KEY, CURRENT_USER_ID};
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register(Arc::new(Named("linear.issue_create")));
+        let mut config = workforce_common::settings::WorkforceConfig::default();
+        config.hub.policy_path = None;
+        let pending: Arc<dyn crate::hub_core::approvals::PendingApprovalStore> =
+            Arc::new(crate::approvals::SqlitePendingApprovalStore::in_memory().unwrap());
+        let owner = uuid::Uuid::new_v4().to_string();
+        let known = owner.clone();
+        let router: Arc<dyn workforce_agent::runner::ApprovalRouter> = Arc::new(
+            crate::approvals::HubApprovalRouter::new(
+                None,
+                Arc::new(workforce_identity::sqlite::SqliteIdentityStore::in_memory().unwrap()),
+                Arc::clone(&pending),
+                std::time::Duration::from_secs(3600),
+            )
+            .with_owners(Arc::new(move |_| Some(known.clone()))),
+        );
+        let invoker = Arc::new(
+            invoker_under(registry, crate::serve::load_policy(&config).unwrap()).with_approvals(
+                Approvals {
+                    router: Arc::new(parking_lot::RwLock::new(Some(router))),
+                    registry: Arc::default(),
+                },
+            ),
+        );
+        let held = tokio::task::spawn_blocking(move || {
+            CURRENT_USER_ID.sync_scope("scheduler".into(), || {
+                CURRENT_SESSION_KEY.sync_scope("scheduler:nightly".into(), || {
+                    invoker.invoke(
+                        &ctx(),
+                        &permission("linear.issue_create", &[]),
+                        &serde_json::json!({ "title": "t" }),
+                    )
+                })
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(held.contains("waits for approval"), "{held}");
+        let request_id = held
+            .split("request ")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .unwrap();
+        let row = pending.get(request_id).unwrap().expect("the durable row");
+        assert_eq!(row.tool_name, "linear.issue_create");
+        assert_eq!(row.agent_id, "allan");
+        assert_eq!(row.session_key, "scheduler:nightly");
+        assert_eq!(
+            row.source.map(|s| (s.kind, s.name)),
+            Some((workforce_agent::runner::RunKind::Skill, "enabler".to_string()))
+        );
+        let targets = pending.targets(request_id).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].approver_id, owner);
     }
 
     struct Named(&'static str);
