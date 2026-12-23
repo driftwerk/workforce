@@ -1510,11 +1510,7 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
                     );
                     return -2;
                 }
-                let http_client = match reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .resolve_to_addrs(&host, &resolved)
-                    .build()
-                {
+                let http_client = match pinned_client(&host, &resolved) {
                     Ok(c) => c,
                     Err(e) => {
                         tracing::warn!(
@@ -1791,9 +1787,30 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
     Ok(())
 }
 
+/// The client for one skill request to `host`, connecting only to the vetted
+/// `addrs`. A proxy would look `host` up itself, so none is used.
+fn pinned_client(host: &str, addrs: &[std::net::SocketAddr]) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(host, addrs)
+        .no_proxy()
+        .build()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `reqwest` lists a client's proxies, the system's included, in its
+    /// `Debug` whenever it has any. Setting a proxy variable here would leak
+    /// into tests running alongside.
+    #[test]
+    fn a_skills_request_never_goes_through_a_proxy() {
+        let addrs = ["93.184.216.34:443".parse().unwrap()];
+        let client = pinned_client("example.com", &addrs).unwrap();
+        assert!(!format!("{client:?}").contains("proxies"), "{client:?}");
+        assert!(format!("{:?}", reqwest::Client::new()).contains("proxies"));
+    }
 
     fn host_state(user_id: Option<&str>, scopes: &[(&str, CredentialScope)]) -> HostState {
         HostState {
