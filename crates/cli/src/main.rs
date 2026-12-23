@@ -3522,6 +3522,7 @@ async fn spawn_and_wire_agent(
         Arc::clone(&manager),
         Arc::clone(&service.tools),
         config.hub.public_url.clone(),
+        workforce_hub::authz::make_admin_policy(Arc::clone(&service.identity_store)),
     );
     let access = Arc::new(workforce_hub::mcp_servers::McpToolAccess::new(
         manager.registry(),
@@ -4669,6 +4670,7 @@ rules:
                     Arc::clone(&manager),
                     Arc::clone(&service.tools),
                     wf_config.hub.public_url.clone(),
+                    workforce_hub::authz::make_admin_policy(Arc::clone(&service.identity_store)),
                 );
                 let access = Arc::new(workforce_hub::mcp_servers::McpToolAccess::new(
                     manager.registry(),

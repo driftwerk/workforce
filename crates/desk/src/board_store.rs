@@ -298,6 +298,50 @@ impl DeskStore {
         Ok(())
     }
 
+    /// Puts ticket `id` of plan `plan` at `rank` in `column`, while it is
+    /// there still, and writes nothing else of it: whatever changed of it
+    /// since it was read stays. Whether it was there.
+    pub async fn rank_plan_ticket(
+        &self,
+        id: Uuid,
+        plan: Uuid,
+        column: TicketState,
+        rank: f64,
+    ) -> Result<bool> {
+        let client = self.pool().get().await?;
+        let n = client
+            .execute(
+                "UPDATE tickets SET rank = $4, version = version + 1 \
+                 WHERE id = $1 AND plan = $2 AND state = $3",
+                &[&id, &plan, &column.as_str(), &rank],
+            )
+            .await
+            .context("ordering a plan's ticket")?;
+        Ok(n == 1)
+    }
+
+    /// Writes ticket `id`'s title and body, each when said, and nothing
+    /// else of it: whatever else changed of it since it was read stays.
+    pub async fn put_ticket_words(
+        &self,
+        id: Uuid,
+        title: Option<&str>,
+        body: Option<&str>,
+        at: DateTime<Utc>,
+    ) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE tickets SET title = COALESCE($2::text, title), \
+                 body = COALESCE($3::text, body), updated_at = $4, version = version + 1 \
+                 WHERE id = $1",
+                &[&id, &title, &body, &at],
+            )
+            .await
+            .context("writing a ticket's words")?;
+        Ok(())
+    }
+
     /// Moves ticket `id` to board `to` under that board's next number, in
     /// one step, out of any plan. What it waits on and what waits on it are
     /// kept, so nothing waiting on it is let go early: each side reads the
