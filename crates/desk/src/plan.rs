@@ -226,6 +226,10 @@ pub struct Plan {
     pub revision: i32,
     /// The revision the runner follows; none before the person approves.
     pub approved_revision: Option<i32>,
+    /// When the person last approved it, or its boss did on their words;
+    /// never moved by a change that applies without them.
+    #[serde(skip_serializing)]
+    pub approved_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// How done is measured, when it is a goal the person agreed: then only

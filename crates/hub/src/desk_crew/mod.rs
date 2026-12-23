@@ -72,6 +72,9 @@ mod machines;
 mod measure;
 mod mind;
 pub(crate) mod monitors;
+mod needs_nudge;
+mod needs_roundup;
+mod needs_sources;
 mod needs_you;
 mod notifications;
 mod observe;
@@ -397,9 +400,13 @@ pub struct CrewHub {
     /// asked ([`workforce_desk::Started::note`]), for its plan's next turn.
     plan_notes: Mutex<Vec<(uuid::Uuid, String)>>,
     /// The plan tickets waiting on something under way (a clone, their
-    /// plan's grant on a machine) to start, with what they wait on, and
-    /// whether they are ready to be tried again: their boss is told once.
-    plan_waiting: Mutex<HashMap<uuid::Uuid, (uuid::Uuid, String, bool)>>,
+    /// plan's grant on a machine) to start ([`plan::Waiting`]).
+    plan_waiting: Mutex<HashMap<uuid::Uuid, plan::Waiting>>,
+    /// The running plans of a conversing boss the runner leaves to it, as
+    /// this hub told their bosses.
+    plans_left: Mutex<std::collections::HashSet<uuid::Uuid>>,
+    /// The plans' grants this hub last said machines should hold.
+    plan_grants_said: Mutex<machine_grants::PlanGrants>,
     /// Plans' sessions on the person's machines, as last read there, by
     /// `<machine>/<id>`; and when each machine was last read.
     machine_seen: Mutex<HashMap<String, plan::MachineSeen>>,
@@ -1024,6 +1031,8 @@ impl CrewHub {
             limits: Mutex::default(),
             plan_notes: Mutex::default(),
             plan_waiting: Mutex::default(),
+            plans_left: Mutex::default(),
+            plan_grants_said: Mutex::default(),
             machine_seen: Mutex::default(),
             machine_plans: Mutex::default(),
             plans_watched: std::sync::atomic::AtomicBool::new(false),
@@ -2142,6 +2151,18 @@ impl Crew for CrewHub {
         act: workforce_desk::crew::NeedsAct,
     ) -> Result<workforce_desk::needs_you::NeedsItem, workforce_desk::crew::ItemRefused> {
         self.me().needs_act(id, act).await
+    }
+
+    async fn needs_sources(&self) -> Result<Vec<workforce_desk::needs_you::SourceSetting>, String> {
+        self.me().needs_sources().await
+    }
+
+    async fn needs_source_set(
+        &self,
+        from: workforce_desk::needs_you::NeedsFrom,
+        change: workforce_desk::needs_you::SourceChange,
+    ) -> Result<workforce_desk::needs_you::SourceSetting, workforce_desk::crew::ItemRefused> {
+        self.me().needs_source_set(from, change).await
     }
 
     async fn drop_item(&self, id: uuid::Uuid) -> Result<String, workforce_desk::crew::ItemRefused> {

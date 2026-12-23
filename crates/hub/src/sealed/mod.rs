@@ -538,7 +538,7 @@ mod tests {
     #[tokio::test]
     async fn an_item_is_kept_opened_and_its_rows_hold_no_plaintext() {
         let (memory, rows) = sealed();
-        let ann = owner("ann", "kat");
+        let ann = owner("ann", "robin");
         let kept = memory
             .keep(&ann, &scopes(&["bank"]), "rent is due on the 3rd")
             .await
@@ -559,18 +559,22 @@ mod tests {
     async fn each_person_and_agent_sees_only_their_own() {
         let (memory, _) = sealed();
         memory
-            .keep(&owner("ann", "kat"), &scopes(&["private"]), "ann's")
+            .keep(&owner("ann", "robin"), &scopes(&["private"]), "ann's")
             .await
             .unwrap();
-        assert!(memory.items(&owner("bob", "kat")).await.unwrap().is_empty());
+        assert!(memory
+            .items(&owner("bob", "robin"))
+            .await
+            .unwrap()
+            .is_empty());
         assert!(memory.items(&owner("ann", "lex")).await.unwrap().is_empty());
-        assert_eq!(memory.items(&owner("ann", "kat")).await.unwrap().len(), 1);
+        assert_eq!(memory.items(&owner("ann", "robin")).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
     async fn a_row_moved_or_resealed_does_not_open() {
         let (memory, rows) = sealed();
-        let ann = owner("ann", "kat");
+        let ann = owner("ann", "robin");
         memory
             .keep(&ann, &scopes(&["bank"]), "balance is low")
             .await
@@ -584,7 +588,7 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].content, "seeing a doctor");
 
-        let bob = owner("bob", "kat");
+        let bob = owner("bob", "robin");
         memory
             .keep(&bob, &scopes(&["private"]), "bob's")
             .await
@@ -601,7 +605,7 @@ mod tests {
     #[tokio::test]
     async fn forget_deletes_one_and_forget_all_shreds_the_key() {
         let (memory, rows) = sealed();
-        let ann = owner("ann", "kat");
+        let ann = owner("ann", "robin");
         let one = memory
             .keep(&ann, &scopes(&["private"]), "one")
             .await
@@ -620,7 +624,7 @@ mod tests {
             .await
             .unwrap());
         assert!(!memory
-            .forget(&owner("bob", "kat"), parse_id(&one.id).unwrap())
+            .forget(&owner("bob", "robin"), parse_id(&one.id).unwrap())
             .await
             .unwrap());
         assert_eq!(memory.items(&ann).await.unwrap().len(), 1);
@@ -637,7 +641,7 @@ mod tests {
     #[tokio::test]
     async fn a_merge_moves_every_item_sealed_afresh_and_counts_follow() {
         let (memory, _) = sealed();
-        let (old, new) = (owner("ann-slack", "kat"), owner("ann", "kat"));
+        let (old, new) = (owner("ann-slack", "robin"), owner("ann", "robin"));
         let kept = memory
             .keep(&old, &scopes(&["bank"]), "overdrawn")
             .await
@@ -648,7 +652,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            memory.identity_counts("kat").await.unwrap(),
+            memory.identity_counts("robin").await.unwrap(),
             BTreeMap::from([("ann".to_string(), 1), ("ann-slack".to_string(), 1)])
         );
         assert_eq!(memory.reassign(&old, &new).await.unwrap(), 1);
@@ -658,7 +662,7 @@ mod tests {
             && i.scopes == kept.scopes
             && i.kept_at == kept.kept_at));
         assert!(memory.items(&old).await.unwrap().is_empty());
-        assert_eq!(memory.identity_counts("kat").await.unwrap().len(), 1);
+        assert_eq!(memory.identity_counts("robin").await.unwrap().len(), 1);
     }
 
     #[test]

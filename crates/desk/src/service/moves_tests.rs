@@ -710,7 +710,7 @@ async fn the_main_boss_is_asked_for_its_note_and_named_by_its_name() {
         let (d, hub) = desk_with_hub(pool, dir.path()).await;
         let s = new_session(&d, dir.path()).await;
         d.set_bosses(vec![
-            boss("desk", "Kat", Scope::Ungrouped, "act"),
+            boss("desk", "Robin", Scope::Ungrouped, "act"),
             boss("mia", "Mia", atlas(), "act"),
         ]);
         let p = d
@@ -723,7 +723,7 @@ async fn the_main_boss_is_asked_for_its_note_and_named_by_its_name() {
         assert!(
             p.effects
                 .iter()
-                .any(|e| e.text == "Mia receives only the note below from Kat."),
+                .any(|e| e.text == "Mia receives only the note below from Robin."),
             "{:?}",
             p.effects
         );

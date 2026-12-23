@@ -7385,6 +7385,15 @@ pub(crate) async fn cancel_scoped_work(
 pub const INTERRUPTED_DIRECTIVE: &str =
     "[The assistant's previous response was interrupted by the user. Do not continue \
      that response — address the user's next message instead.]";
+/// A boss turn its hub cut for going silent while the person's words waited.
+pub const CUT_TO_ANSWER_DIRECTIVE: &str =
+    "[The assistant's previous response made no progress for a minute while the user \
+     waited, so it was stopped. Do not continue that response — answer the user's \
+     waiting message, given again next, once, then carry on with what still matters.]";
+/// A boss turn its hub cut for going silent too long.
+pub const STALLED_DIRECTIVE: &str = "[The assistant's previous response made no progress \
+     for three minutes, so it was stopped and a fresh turn begun. Pick the work up from \
+     what was done so far.]";
 const STOPPED_DIRECTIVE: &str = "[A user asked the assistant to stop this work. Do not \
      resume it unless explicitly asked again.]";
 const PAUSED_DIRECTIVE: &str = "[A user paused this run. Do not resume it unless \
@@ -7411,6 +7420,25 @@ pub async fn annotate_stopped_session(
     directive: &str,
     steps: &crate::serve::TurnSteps,
 ) {
+    hand_over(
+        svc,
+        session_id,
+        turn_token,
+        directive,
+        stopped_steps_note(steps),
+    )
+    .await;
+}
+
+/// [`annotate_stopped_session`] with `notes` of what the turn got through
+/// after its `directive`.
+pub(crate) async fn hand_over(
+    svc: &crate::serve::AgentService,
+    session_id: &str,
+    turn_token: Option<&str>,
+    directive: &str,
+    notes: impl IntoIterator<Item = String>,
+) {
     // FIRST, before the annotation: a user stop must not leave the turn record
     // behind — an `abort()`ed turn never runs the teardown that ends it, and a
     // leaked record makes the resume sweep resurrect the stopped turn as a
@@ -7434,7 +7462,7 @@ pub async fn annotate_stopped_session(
         return;
     }
     session.add_system_message(directive);
-    if let Some(note) = stopped_steps_note(steps) {
+    for note in notes {
         session.add_system_message(&note);
     }
     let _ = svc.sessions.save(&session);
@@ -7454,6 +7482,8 @@ pub(crate) fn already_handed_over(session: &workforce_common::session::Session) 
         .any(|m| {
             [
                 INTERRUPTED_DIRECTIVE,
+                CUT_TO_ANSWER_DIRECTIVE,
+                STALLED_DIRECTIVE,
                 STOPPED_DIRECTIVE,
                 PAUSED_DIRECTIVE,
                 EXITED_DIRECTIVE,
@@ -7463,7 +7493,7 @@ pub(crate) fn already_handed_over(session: &workforce_common::session::Session) 
 }
 
 /// The same account, addressed to the next turn rather than the human.
-fn stopped_steps_note(steps: &crate::serve::TurnSteps) -> Option<String> {
+pub(crate) fn stopped_steps_note(steps: &crate::serve::TurnSteps) -> Option<String> {
     if steps.is_empty() {
         return None;
     }
@@ -12239,7 +12269,7 @@ async fn resume_in_session(
     shown
         .say(&session_id, workforce_nats::chat::ChatProgress::Typing)
         .await;
-    let alive = shown.alive(&session_id, || None);
+    let alive = shown.alive(&session_id, crate::live_turns::Beat::default);
     let conducted =
         crate::live_turns::conduct(&mut live, svc, progress, shown.forward(&session_id)).await;
     drop(alive);

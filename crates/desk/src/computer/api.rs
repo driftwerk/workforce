@@ -714,14 +714,14 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let desk = crate::testing::desk_on(pool, dir.path()).await;
             let closed = computer_router(desk.clone(), deny_all());
-            let devbox = json!({"agent": "kat", "kind": "network", "scope": {"kind": "host", "value": "dev@DevBox"}, "level": "anywhere"});
+            let devbox = json!({"agent": "robin", "kind": "network", "scope": {"kind": "host", "value": "dev@DevBox"}, "level": "anywhere"});
             for (method, uri, body) in [
-                ("GET", "/api/desk/computer/on-its-own?agent=kat", None),
+                ("GET", "/api/desk/computer/on-its-own?agent=robin", None),
                 ("PUT", "/api/desk/computer/on-its-own", Some(devbox.clone())),
                 (
                     "POST",
                     "/api/desk/computer/on-its-own/ask-again",
-                    Some(json!({"agent": "kat"})),
+                    Some(json!({"agent": "robin"})),
                 ),
                 ("GET", "/api/desk/computer/activity?decided_by=on_its_own", None),
             ] {
@@ -729,7 +729,7 @@ mod tests {
             }
             assert!(desk
                 .store()
-                .on_its_own_rows("local", "kat")
+                .on_its_own_rows("local", "robin")
                 .await
                 .unwrap()
                 .is_empty());
@@ -741,19 +741,19 @@ mod tests {
             };
             assert_eq!(put(devbox.clone()).await.0, 204);
             assert_eq!(
-                put(json!({"agent": "kat", "kind": "files", "scope": {"kind": "folder", "value": "~/dev/acme-web"}, "level": "anywhere"}))
+                put(json!({"agent": "robin", "kind": "files", "scope": {"kind": "folder", "value": "~/dev/acme-web"}, "level": "anywhere"}))
                     .await
                     .0,
                 204
             );
             assert_eq!(
-                put(json!({"agent": "kat", "kind": "commands", "scope": {"kind": "whole"}, "level": "in_folders"}))
+                put(json!({"agent": "robin", "kind": "commands", "scope": {"kind": "whole"}, "level": "in_folders"}))
                     .await
                     .0,
                 204
             );
             let (status, listed) =
-                call(&app, "GET", "/api/desk/computer/on-its-own?agent=kat", None).await;
+                call(&app, "GET", "/api/desk/computer/on-its-own?agent=robin", None).await;
             assert_eq!(status, 200);
             let rows: Vec<(&str, &Value, &str)> = listed
                 .as_array()
@@ -771,12 +771,12 @@ mod tests {
             );
 
             for bad in [
-                json!({"agent": "kat", "kind": "network", "scope": {"kind": "host", "value": "devbox:22"}, "level": "anywhere"}),
-                json!({"agent": "kat", "kind": "network", "scope": {"kind": "host", "value": "dev box"}, "level": "anywhere"}),
-                json!({"agent": "kat", "kind": "network", "scope": {"kind": "whole"}, "level": "in_folders"}),
-                json!({"agent": "kat", "kind": "commands", "scope": {"kind": "host", "value": "devbox"}, "level": "anywhere"}),
-                json!({"agent": "kat", "kind": "files", "scope": {"kind": "folder", "value": "~/.ssh"}, "level": "anywhere"}),
-                json!({"agent": "kat", "kind": "browser", "scope": {"kind": "site", "value": "github.com"}, "level": "anywhere"}),
+                json!({"agent": "robin", "kind": "network", "scope": {"kind": "host", "value": "devbox:22"}, "level": "anywhere"}),
+                json!({"agent": "robin", "kind": "network", "scope": {"kind": "host", "value": "dev box"}, "level": "anywhere"}),
+                json!({"agent": "robin", "kind": "network", "scope": {"kind": "whole"}, "level": "in_folders"}),
+                json!({"agent": "robin", "kind": "commands", "scope": {"kind": "host", "value": "devbox"}, "level": "anywhere"}),
+                json!({"agent": "robin", "kind": "files", "scope": {"kind": "folder", "value": "~/.ssh"}, "level": "anywhere"}),
+                json!({"agent": "robin", "kind": "browser", "scope": {"kind": "site", "value": "github.com"}, "level": "anywhere"}),
             ] {
                 assert_eq!(put(bad.clone()).await.0, 400, "{bad}");
             }
@@ -791,7 +791,7 @@ mod tests {
                 400
             );
 
-            let removed = json!({"agent": "kat", "kind": "network", "scope": {"kind": "host", "value": "devbox"}, "level": null});
+            let removed = json!({"agent": "robin", "kind": "network", "scope": {"kind": "host", "value": "devbox"}, "level": null});
             assert_eq!(put(removed.clone()).await.0, 204);
             let (status, missing) = put(removed).await;
             assert_eq!(status, 404);
@@ -799,28 +799,28 @@ mod tests {
             // Asking again is never refused for how the scope is written:
             // one no level could be set for is simply not there.
             for odd in [
-                json!({"agent": "kat", "kind": "network", "scope": {"kind": "host", "value": "dev box"}, "level": null}),
-                json!({"agent": "kat", "kind": "commands", "scope": {"kind": "host", "value": "devbox"}, "level": null}),
-                json!({"agent": "kat", "kind": "files", "scope": {"kind": "folder", "value": "~/.ssh"}, "level": null}),
+                json!({"agent": "robin", "kind": "network", "scope": {"kind": "host", "value": "dev box"}, "level": null}),
+                json!({"agent": "robin", "kind": "commands", "scope": {"kind": "host", "value": "devbox"}, "level": null}),
+                json!({"agent": "robin", "kind": "files", "scope": {"kind": "folder", "value": "~/.ssh"}, "level": null}),
             ] {
                 assert_eq!(put(odd.clone()).await.0, 404, "{odd}");
             }
             // An IPv6 address, brackets dropped, as the card reads it.
-            let v6 = json!({"agent": "kat", "kind": "network", "scope": {"kind": "host", "value": "[FE80::1]"}, "level": "anywhere"});
+            let v6 = json!({"agent": "robin", "kind": "network", "scope": {"kind": "host", "value": "[FE80::1]"}, "level": "anywhere"});
             assert_eq!(put(v6).await.0, 204);
-            let gone = json!({"agent": "kat", "kind": "network", "scope": {"kind": "host", "value": "fe80::1"}, "level": null});
+            let gone = json!({"agent": "robin", "kind": "network", "scope": {"kind": "host", "value": "fe80::1"}, "level": null});
             assert_eq!(put(gone).await.0, 204);
             // Kept in its one standard form, as a command naming it is read.
-            let long = json!({"agent": "kat", "kind": "network", "scope": {"kind": "host", "value": "[FE80:0:0:0::0001]"}, "level": "anywhere"});
+            let long = json!({"agent": "robin", "kind": "network", "scope": {"kind": "host", "value": "[FE80:0:0:0::0001]"}, "level": "anywhere"});
             assert_eq!(put(long).await.0, 204);
-            let short = json!({"agent": "kat", "kind": "network", "scope": {"kind": "host", "value": "fe80::1"}, "level": null});
+            let short = json!({"agent": "robin", "kind": "network", "scope": {"kind": "host", "value": "fe80::1"}, "level": null});
             assert_eq!(put(short).await.0, 204);
 
             for decided_by in ["on_its_own", "person"] {
                 desk.store()
                     .record_activity(&Activity {
                         hub: "local".into(),
-                        agent: "kat".into(),
+                        agent: "robin".into(),
                         person: Some("sarah".into()),
                         session_id: None,
                         request_id: None,
@@ -844,7 +844,7 @@ mod tests {
             let (status, page) = call(
                 &app,
                 "GET",
-                "/api/desk/computer/activity?agent=kat&decided_by=on_its_own",
+                "/api/desk/computer/activity?agent=robin&decided_by=on_its_own",
                 None,
             )
             .await;
@@ -858,13 +858,13 @@ mod tests {
                     &app,
                     "POST",
                     "/api/desk/computer/on-its-own/ask-again",
-                    Some(json!({"agent": "kat"}))
+                    Some(json!({"agent": "robin"}))
                 )
                 .await,
                 (200, json!({"cleared": 2}))
             );
             assert_eq!(
-                call(&app, "GET", "/api/desk/computer/on-its-own?agent=kat", None)
+                call(&app, "GET", "/api/desk/computer/on-its-own?agent=robin", None)
                     .await
                     .1,
                 json!([])

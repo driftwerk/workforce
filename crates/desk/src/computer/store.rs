@@ -881,7 +881,7 @@ mod tests {
             store
                 .set_on_its_own(
                     "local",
-                    "kat",
+                    "robin",
                     ActionKind::Commands,
                     &Scope::Whole,
                     Some(Level::InFolders),
@@ -892,7 +892,7 @@ mod tests {
             store
                 .set_on_its_own(
                     "local",
-                    "kat",
+                    "robin",
                     ActionKind::Network,
                     &devbox,
                     Some(Level::Anywhere),
@@ -902,7 +902,7 @@ mod tests {
             store
                 .set_on_its_own(
                     "local",
-                    "kat",
+                    "robin",
                     ActionKind::Commands,
                     &Scope::Whole,
                     Some(Level::Anywhere),
@@ -919,15 +919,15 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let kat = store.on_its_own("local", "kat").await.unwrap();
+            let robin = store.on_its_own("local", "robin").await.unwrap();
             assert_eq!(
-                kat.levels.into_iter().collect::<Vec<_>>(),
+                robin.levels.into_iter().collect::<Vec<_>>(),
                 vec![(ActionKind::Commands, Level::Anywhere)]
             );
-            assert_eq!(kat.scoped, vec![(ActionKind::Network, devbox.clone())]);
+            assert_eq!(robin.scoped, vec![(ActionKind::Network, devbox.clone())]);
             assert_eq!(
                 store
-                    .on_its_own_rows("local", "kat")
+                    .on_its_own_rows("local", "robin")
                     .await
                     .unwrap()
                     .into_iter()
@@ -939,7 +939,7 @@ mod tests {
                 ]
             );
             assert_eq!(
-                store.on_its_own("acme", "kat").await.unwrap(),
+                store.on_its_own("acme", "robin").await.unwrap(),
                 OnItsOwn::default()
             );
 
@@ -958,35 +958,35 @@ mod tests {
                 ),
             ] {
                 assert!(store
-                    .set_on_its_own("local", "kat", kind, &scope, Some(level))
+                    .set_on_its_own("local", "robin", kind, &scope, Some(level))
                     .await
                     .is_err());
             }
 
             assert!(store
-                .set_on_its_own("local", "kat", ActionKind::Network, &devbox, None)
+                .set_on_its_own("local", "robin", ActionKind::Network, &devbox, None)
                 .await
                 .unwrap());
             assert!(
                 !store
-                    .set_on_its_own("local", "kat", ActionKind::Network, &devbox, None)
+                    .set_on_its_own("local", "robin", ActionKind::Network, &devbox, None)
                     .await
                     .unwrap(),
                 "a second removal finds nothing to remove"
             );
             assert!(store
-                .on_its_own("local", "kat")
+                .on_its_own("local", "robin")
                 .await
                 .unwrap()
                 .scoped
                 .is_empty());
 
             store
-                .add_grant(&new_grant("kat", None, None))
+                .add_grant(&new_grant("robin", None, None))
                 .await
                 .unwrap();
             store
-                .add_grant(&new_grant("kat", Some("s1"), None))
+                .add_grant(&new_grant("robin", Some("s1"), None))
                 .await
                 .unwrap();
             store
@@ -994,13 +994,17 @@ mod tests {
                 .await
                 .unwrap();
             let before = store.access_version();
-            assert_eq!(store.ask_again("local", "kat").await.unwrap(), 3);
+            assert_eq!(store.ask_again("local", "robin").await.unwrap(), 3);
             assert!(store.access_version() > before);
             assert_eq!(
-                store.on_its_own("local", "kat").await.unwrap(),
+                store.on_its_own("local", "robin").await.unwrap(),
                 OnItsOwn::default()
             );
-            assert!(store.live_grants("local", "kat").await.unwrap().is_empty());
+            assert!(store
+                .live_grants("local", "robin")
+                .await
+                .unwrap()
+                .is_empty());
             assert_eq!(store.live_grants("local", "ben").await.unwrap().len(), 1);
             assert_eq!(
                 store.on_its_own("local", "ben").await.unwrap().levels.len(),
@@ -1008,15 +1012,15 @@ mod tests {
             );
 
             store
-                .record_activity(&activity("kat", "exec", "sarah"))
+                .record_activity(&activity("robin", "exec", "sarah"))
                 .await
                 .unwrap();
-            let mut alone = activity("kat", "exec", "sarah");
+            let mut alone = activity("robin", "exec", "sarah");
             alone.decided_by = "on_its_own".into();
             let alone = store.record_activity(&alone).await.unwrap();
             let own = store
                 .activity(&ActivityFilter {
-                    agent: Some("kat".into()),
+                    agent: Some("robin".into()),
                     decided_by: Some("on_its_own".into()),
                     ..Default::default()
                 })

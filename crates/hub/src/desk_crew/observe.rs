@@ -957,7 +957,15 @@ mod tests {
         };
         Watch {
             track: None,
-            floor: AgentTurn::begin(log, "kat", "Kat".into(), &origin, None, None, crew::now()),
+            floor: AgentTurn::begin(
+                log,
+                "robin",
+                "Robin".into(),
+                &origin,
+                None,
+                None,
+                crew::now(),
+            ),
         }
     }
 

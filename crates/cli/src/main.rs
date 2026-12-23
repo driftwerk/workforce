@@ -5013,6 +5013,7 @@ rules:
                         );
                         router = router
                             .with_team_store(id_store.clone().as_team_store())
+                            .with_audit(Arc::clone(&hub_state_for_gateway.telemetry_store))
                             .with_ask_ttl(std::time::Duration::from_secs(
                                 wf_config.sentinel.ask_ttl_minutes.saturating_mul(60),
                             ))

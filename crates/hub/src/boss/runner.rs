@@ -51,6 +51,10 @@ const MOST_BACKOFF: Duration = Duration::from_secs(15 * 60);
 /// How much of each open watch's note is given again; crew.watches reads
 /// it whole.
 const NOTE_SHOWN: usize = 300;
+/// What the person is told when a silent turn is cut to answer them.
+pub(crate) const INTERRUPTED: &str = "Stopped what I was doing to answer you.";
+/// What a stalled turn is logged and counted as failing with.
+const STALLED: &str = "it went silent too long, so it was cut";
 
 /// The hub's side of a conversation's turns: who its boss is now, the
 /// claim that keeps its turns one at a time across the fleet, and the
@@ -159,6 +163,11 @@ pub(crate) enum Ended {
     /// conversation was paused, or the hub began shutting down first. What
     /// it was given is as never given.
     Unrun,
+    /// Cut for going silent while the person's words waited on it: a fresh
+    /// turn answers them at once.
+    Interrupted,
+    /// Cut for going silent too long: started again.
+    Stalled,
     Failed(String),
 }
 
@@ -553,8 +562,9 @@ impl Runner {
         }
     }
 
-    /// One turn of `c` on `pending`, within `work`; whether its notices
-    /// were kept.
+    /// One turn of `c` on `pending`, within `work`; whether the next goes
+    /// on at once: its notices were kept, or it was cut for going silent
+    /// and what it was given is answered afresh.
     async fn turn(
         &self,
         c: &Conversation,
@@ -618,7 +628,7 @@ impl Runner {
         let input = round(regiven.as_deref(), &batch, self.hands.timezone());
         let turn = BossTurn::new(turn, &batch);
         let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
-        match &ended {
+        Ok(match &ended {
             Ended::Kept { closing, .. } => {
                 let stopped = self.closed(c, &turn, closing, gives, work).await?;
                 let after = self.hands.context(c).await?;
@@ -645,17 +655,74 @@ impl Runner {
                 if !stopped {
                     self.carry_on(c).await;
                 }
+                true
             }
             Ended::Stopped => {
                 store.pause(c.id, PauseWhy::Stop, None).await?;
+                false
             }
-            Ended::Cut | Ended::Unrun => {}
+            Ended::Cut | Ended::Unrun => false,
+            Ended::Interrupted => {
+                self.interrupted(c, &turn).await;
+                true
+            }
+            Ended::Stalled => self.stalled(c, &turn).await?,
             // A turn refused for a spent plan pauses until its reset, said as
             // that, never as failing.
-            Ended::Failed(_) if matches!(self.hands.before_round(c).await, Ok(Round::Held)) => {}
-            Ended::Failed(error) => self.failed(c, error).await?,
+            Ended::Failed(_) if matches!(self.hands.before_round(c).await, Ok(Round::Held)) => {
+                false
+            }
+            Ended::Failed(error) => {
+                self.failed(c, error).await?;
+                false
+            }
+        })
+    }
+
+    /// Tells `c`'s person, where its `turn` answers them, that it was cut to
+    /// answer their words.
+    async fn interrupted(&self, c: &Conversation, turn: &BossTurn) {
+        tracing::info!(conversation = %c.id, turn = turn.id(), "a silent boss turn was cut to answer the person");
+        self.hands
+            .say(
+                c,
+                Word {
+                    text: INTERRUPTED.into(),
+                    thread: turn.thread(),
+                    saying: deliver::answering(turn.heard_at(), Utc::now()),
+                    event: format!("interrupted:{}", turn.id()),
+                },
+            )
+            .await;
+    }
+
+    /// `c`'s `turn` stalled: counted as failing, started again at once the
+    /// first time in a row, else backed off as failing turns are; the person
+    /// told which, until they are told it keeps failing. Whether it starts
+    /// again at once.
+    async fn stalled(&self, c: &Conversation, turn: &BossTurn) -> Result<bool> {
+        let failures = self.bosses.store.failed(c.id, STALLED).await?;
+        let until = match failures {
+            1 => None,
+            n => Some(self.back_off(c, STALLED, n, backoff(n - 1)).await?),
+        };
+        if failures < SAY_FAILING_AT {
+            let tz = self.hands.timezone();
+            self.hands
+                .say(
+                    c,
+                    Word {
+                        text: stalled_words(
+                            until.map(|at| crate::desk_crew::at_time(at, Utc::now(), tz)),
+                        ),
+                        thread: turn.thread(),
+                        saying: Saying::Stopped,
+                        event: format!("stalled:{}", turn.id()),
+                    },
+                )
+                .await;
         }
-        Ok(matches!(ended, Ended::Kept { .. }))
+        Ok(until.is_none())
     }
 
     /// Runs `turn` of `c` on `input` within `work`, given what comes for `c`
@@ -684,9 +751,11 @@ impl Runner {
                     work::asks::untaken(store, c, &turn.given_in(&given_as(id))).await?;
                     store.withdraw(c.id, id).await?
                 }
-                Ended::Stopped | Ended::Cut | Ended::Failed(_) => {
-                    store.release(c.id, Some(id)).await?
-                }
+                Ended::Stopped
+                | Ended::Cut
+                | Ended::Interrupted
+                | Ended::Stalled
+                | Ended::Failed(_) => store.release(c.id, Some(id)).await?,
             };
         }
         Ok(ended)
@@ -725,7 +794,8 @@ impl Runner {
                 closing: Closing::Unanswered(_),
                 ..
             } => self.unfinished(c, &again).await,
-            Ended::Kept { .. } | Ended::Cut | Ended::Unrun => {}
+            Ended::Kept { .. } | Ended::Cut | Ended::Unrun | Ended::Interrupted => {}
+            Ended::Stalled => self.unfinished(c, &again).await,
             Ended::Stopped => {
                 store.pause(c.id, PauseWhy::Stop, None).await?;
                 return Ok(true);
@@ -800,10 +870,25 @@ impl Runner {
     /// `c`'s turn failed with `error`: it waits longer each time, and the
     /// person is told once it keeps failing.
     async fn failed(&self, c: &Conversation, error: &str) -> Result<()> {
+        let failures = self.bosses.store.failed(c.id, error).await?;
+        self.back_off(c, error, failures, backoff(failures))
+            .await
+            .map(|_| ())
+    }
+
+    /// Pauses `c`, its turns failing `failures` times in a row, the last
+    /// with `error`, for `wait`, telling the person once it keeps failing:
+    /// when it tries again.
+    async fn back_off(
+        &self,
+        c: &Conversation,
+        error: &str,
+        failures: i32,
+        wait: Duration,
+    ) -> Result<DateTime<Utc>> {
         let store = self.bosses.store.as_ref();
-        tracing::warn!(conversation = %c.id, error, "a boss conversation's turn failed");
-        let failures = store.failed(c.id, error).await?;
-        let until = Utc::now() + chrono::Duration::from_std(backoff(failures))?;
+        tracing::warn!(conversation = %c.id, error, failures, "a boss conversation's turn failed");
+        let until = Utc::now() + chrono::Duration::from_std(wait)?;
         store.pause(c.id, PauseWhy::Failing, Some(until)).await?;
         if failures == SAY_FAILING_AT {
             if let Err(e) =
@@ -828,7 +913,7 @@ impl Runner {
                 )
                 .await;
         }
-        Ok(())
+        Ok(until)
     }
 
     /// Gives as many of `pending` as one round holds to `give`, the
@@ -1016,6 +1101,19 @@ fn regive(
             (said, digests)
         },
     )
+}
+
+/// What the person is told of a turn cut as stalled: started again at once,
+/// or tried again `at`.
+fn stalled_words(at: Option<String>) -> String {
+    let silent = format!(
+        "That turn went {} minutes without a word, so I stopped it",
+        super::liveness::STALL.as_secs() / 60
+    );
+    match at {
+        None => format!("{silent} and started again."),
+        Some(at) => format!("{silent}. I'll try again at {at}; Resume tries now."),
+    }
 }
 
 /// How long the conversation waits after `failures` turns failed in a row.

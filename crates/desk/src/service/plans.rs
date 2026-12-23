@@ -295,6 +295,21 @@ enum Stopping {
     End,
 }
 
+/// What a start of ticket `title` (`key`) waiting for `machine` to hold its
+/// plan's grant says, the machine having said `why`: only what it knows of
+/// that grant beyond its not having arrived is said on.
+fn waits_for_grant(key: &str, title: &str, machine: &str, why: &str) -> String {
+    let more = why
+        .strip_prefix(crate::grant::NOT_HELD_YET)
+        .and_then(|rest| rest.strip_prefix(": "))
+        .map(|more| format!(" {machine} says: {more}"))
+        .unwrap_or_default();
+    format!(
+        "“{}” ({key}) waits for {machine} to receive its plan's permission from Desk on this computer, which usually takes under a minute; it starts by itself then.{more}",
+        crew::one_line(title, 80)
+    )
+}
+
 fn internal(e: eyre::Report) -> DeskError {
     DeskError::Internal(e)
 }
@@ -949,6 +964,7 @@ impl Desk {
             parallel: new.parallel,
             revision: 1,
             approved_revision: None,
+            approved_at: None,
             created_at: at,
             updated_at: at,
             result: s.result.clone(),
@@ -2591,9 +2607,11 @@ impl Desk {
                     follow_goal(&mut p, &next);
                 }
             }
+            let at = crew::now();
             p.approved_revision = Some(revision);
+            p.approved_at = Some(at);
             p.parallel = next.parallel;
-            p.updated_at = crew::now();
+            p.updated_at = at;
             // What it may spend is what was approved.
             self.keep_plan_budget(&p, next.budget.as_ref(), by).await?;
             let text = match (revision, &next.budget) {
@@ -3736,7 +3754,7 @@ impl Desk {
         // machine can't hold for its boss yet waits, as the machine says.
         let refused = |e: crew::MachineRefused| match e {
             crew::MachineRefused::NotHeld(why) => (
-                StartRefused::Waits(format!("{key} waits on {machine}: {why}")),
+                StartRefused::Waits(waits_for_grant(&key, &t.title, machine, &why)),
                 false,
             ),
             crew::MachineRefused::Refused(why) => sure(DeskError::Invalid(format!(

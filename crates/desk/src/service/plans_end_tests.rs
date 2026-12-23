@@ -159,6 +159,7 @@ fn a_plan_closes_once_its_work_is_done_and_after_its_bosss_turn_while_its_goal_i
         parallel: None,
         revision: 1,
         approved_revision: Some(1),
+        approved_at: None,
         created_at: crew::now(),
         updated_at: crew::now(),
         result: result.then(|| GoalResult {

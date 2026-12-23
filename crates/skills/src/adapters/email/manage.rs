@@ -1030,7 +1030,7 @@ mod tests {
     fn a_job_is_carried_on_only_by_its_own_tool_and_never_as_a_dry_run() {
         let job = BulkJob {
             id: "j1".to_string(),
-            owner: "kat".to_string(),
+            owner: "robin".to_string(),
             account: "home".to_string(),
             tool: "email.move".to_string(),
             origin: Origin::Person,
@@ -1317,16 +1317,16 @@ mod tests {
         let config: EmailAccountConfig = serde_json::from_value(json!({
             "imap_host": "imap.invalid",
             "smtp_host": "smtp.invalid",
-            "username": "kat@home.example",
+            "username": "robin@home.example",
             "password": "not-used",
-            "display_name": "Kat",
+            "display_name": "Robin",
         }))
         .unwrap();
         let message = unsubscribe_message(&config, "leave@shop.com").unwrap();
         let raw = String::from_utf8(message.formatted()).unwrap();
         assert!(raw.contains("Subject: unsubscribe\r\n"), "{raw}");
         assert!(raw.contains("To: leave@shop.com"), "{raw}");
-        assert!(raw.contains("on behalf of Kat"), "{raw}");
+        assert!(raw.contains("on behalf of Robin"), "{raw}");
         assert!(unsubscribe_message(&config, "not an address").is_err());
     }
 
@@ -1334,7 +1334,7 @@ mod tests {
         let skill: super::super::EmailSkillConfig = serde_json::from_value(json!({
             "accounts": { "work": {
                 "imap_host": "imap.invalid", "smtp_host": "smtp.invalid",
-                "username": "kat@work.example", "password": "not-used"
+                "username": "robin@work.example", "password": "not-used"
             }}
         }))
         .unwrap();

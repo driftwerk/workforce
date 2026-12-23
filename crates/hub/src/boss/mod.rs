@@ -16,6 +16,8 @@ pub(crate) mod hands;
 pub mod inbox;
 #[cfg(feature = "postgres")]
 pub mod limit;
+#[cfg(feature = "postgres")]
+pub(crate) mod liveness;
 pub mod newer_word;
 #[cfg(feature = "postgres")]
 pub mod notices;
@@ -25,6 +27,8 @@ pub(crate) mod person;
 pub mod prompt;
 #[cfg(feature = "postgres")]
 pub mod remote;
+#[cfg(feature = "postgres")]
+pub(crate) mod resume;
 #[cfg(feature = "postgres")]
 pub(crate) mod roundup;
 #[cfg(feature = "postgres")]

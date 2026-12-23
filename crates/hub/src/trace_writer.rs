@@ -549,7 +549,7 @@ mod tests {
 
     fn header(session: &str) -> TraceHeader {
         serde_json::from_value(serde_json::json!({
-            "trace_id": session, "agent_id": "kat", "session_id": session,
+            "trace_id": session, "agent_id": "robin", "session_id": session,
             "workflow_id": null, "step_id": null, "task_type": null,
             "model": "m", "system_prompt": "", "tools": [],
             "started_at": "2026-11-22T09:00:00Z"
@@ -614,7 +614,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_run_that_read_the_person_s_bank_goes_untraced() {
         let base = tempfile::tempdir().unwrap();
-        let writer = JsonlTraceWriter::new(base.path(), "kat").unwrap();
+        let writer = JsonlTraceWriter::new(base.path(), "robin").unwrap();
         let linear = || ("linear.issue_get", serde_json::json!("DW-1"));
         let bank = || ("bank.transactions", serde_json::json!("£12.30 at Tesco"));
         let (ann, bob) = ([linear(), bank(), linear()], [linear(), linear()]);
@@ -651,7 +651,7 @@ mod tests {
     #[tokio::test]
     async fn a_run_that_errors_is_traced_as_far_as_it_got_unless_it_read_the_bank() {
         let base = tempfile::tempdir().unwrap();
-        let writer = JsonlTraceWriter::new(base.path(), "kat").unwrap();
+        let writer = JsonlTraceWriter::new(base.path(), "robin").unwrap();
         let held = &writer;
         let errs = move |session: &'static str, tool: &'static str| {
             let writer = held;
@@ -696,7 +696,7 @@ mod tests {
     #[tokio::test]
     async fn trace_rounds_are_masked() {
         let base = tempfile::tempdir().unwrap();
-        let writer = JsonlTraceWriter::new(base.path(), "kat").unwrap();
+        let writer = JsonlTraceWriter::new(base.path(), "robin").unwrap();
         run(
             &writer,
             "ann-pays",

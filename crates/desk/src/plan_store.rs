@@ -24,7 +24,7 @@ pub(crate) const PLAN: &str =
     "id, board, group_id, boss, goal, state, paused, parallel, revision, \
                     approved_revision, created_at, updated_at, paused_why, result, agreed, \
                     agreed_at, goal_ticket, read_back_at, met_at, met_by, met_why, paused_until, \
-                    paused_at, paused_for";
+                    paused_at, paused_for, approved_at";
 const REVISION: &str = "plan, revision, at, made_by, change, summary, snapshot";
 
 /// The `ticket_links` kind of a session about to start for a ticket.
@@ -60,6 +60,7 @@ pub(crate) fn plan(row: &Row) -> Result<Plan> {
         parallel: row.try_get("parallel")?,
         revision: row.try_get("revision")?,
         approved_revision: row.try_get("approved_revision")?,
+        approved_at: row.try_get("approved_at")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
         result: result
@@ -122,9 +123,9 @@ async fn put_plan_in<C: tokio_postgres::GenericClient>(client: &C, p: &Plan) -> 
         .execute(
             "INSERT INTO plans (id, board, group_id, boss, goal, state, paused, parallel, \
              revision, approved_revision, created_at, updated_at, paused_why, result, agreed, \
-             agreed_at, goal_ticket, paused_until, paused_at, paused_for) \
+             agreed_at, goal_ticket, paused_until, paused_at, paused_for, approved_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
-             $19, $20) \
+             $19, $20, $21) \
              ON CONFLICT (id) DO UPDATE SET board = EXCLUDED.board, group_id = EXCLUDED.group_id, \
              boss = EXCLUDED.boss, goal = EXCLUDED.goal, state = EXCLUDED.state, \
              paused = EXCLUDED.paused, paused_why = EXCLUDED.paused_why, \
@@ -132,6 +133,7 @@ async fn put_plan_in<C: tokio_postgres::GenericClient>(client: &C, p: &Plan) -> 
              paused_for = EXCLUDED.paused_for, \
              parallel = EXCLUDED.parallel, \
              revision = EXCLUDED.revision, approved_revision = EXCLUDED.approved_revision, \
+             approved_at = EXCLUDED.approved_at, \
              updated_at = EXCLUDED.updated_at, result = EXCLUDED.result, \
              agreed = EXCLUDED.agreed, agreed_at = EXCLUDED.agreed_at, \
              goal_ticket = EXCLUDED.goal_ticket",
@@ -156,6 +158,7 @@ async fn put_plan_in<C: tokio_postgres::GenericClient>(client: &C, p: &Plan) -> 
                 &p.paused_until,
                 &p.paused_at,
                 &p.paused_for,
+                &p.approved_at,
             ],
         )
         .await?;
@@ -961,6 +964,7 @@ pub(crate) mod tests {
             parallel: Some(2),
             revision: 1,
             approved_revision: None,
+            approved_at: None,
             created_at: now,
             updated_at: now,
             result: None,
@@ -987,6 +991,7 @@ pub(crate) mod tests {
             p.paused_at = Some(crate::crew::now());
             p.paused_for = Some(p.boss.clone());
             p.approved_revision = Some(1);
+            p.approved_at = Some(crate::crew::now());
             s.put_plan(&p).await.unwrap();
             assert_eq!(s.plan(p.id).await.unwrap().as_ref(), Some(&p));
             assert_eq!(

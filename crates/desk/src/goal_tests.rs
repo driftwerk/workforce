@@ -552,6 +552,7 @@ fn goal_plan(goal: &str, r: GoalResult) -> Plan {
         parallel: None,
         revision: 1,
         approved_revision: Some(1),
+        approved_at: None,
         created_at: at(0),
         updated_at: at(0),
         result: Some(r),

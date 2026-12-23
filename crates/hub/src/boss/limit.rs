@@ -147,18 +147,23 @@ fn hold(r: &Reading) -> Option<Hold> {
 /// any route can serve again (a reset, another login with room, a sign-in
 /// or a switch of provider), whatever reset it waited on; the person's
 /// limit once the governor lets the turn run; a budget once it is no longer
-/// spent. A runaway lifts only by the person's word.
-fn lifts(pause: &Pause, r: &Reading) -> bool {
+/// spent; a runaway once `hold` has passed since it paused, so no replica
+/// still holds the governor's stop in memory, and the governor no longer
+/// stops it (the rate it reads from the shared store is back down).
+fn lifts(pause: &Pause, r: &Reading, hold: chrono::Duration, now: DateTime<Utc>) -> bool {
     match pause.why {
         PauseWhy::Plan => r.spent_until.is_none(),
         PauseWhy::Limit => !matches!(r.admitted, Admission::Waits(_)),
         PauseWhy::Budget => !matches!(r.admitted, Admission::Deny(_) | Admission::Held(_)),
+        PauseWhy::Runaway => {
+            now - pause.at >= hold && !matches!(r.admitted, Admission::Stopped { .. })
+        }
         _ => false,
     }
 }
 
-/// The limits' pauses: those [`Limits::sweep`] lifts, and the person's
-/// word on a runaway.
+/// The limits' pauses: those [`Limits::sweep`] lifts once they are over,
+/// and the person's word lifts sooner.
 pub const PAUSES: [PauseWhy; 4] = [
     PauseWhy::Plan,
     PauseWhy::Limit,
@@ -251,12 +256,27 @@ fn paused_words(hold: &Hold, r: &Reading, watches: usize, now: DateTime<Utc>, tz
     }
 }
 
-/// What the person is told as `pause` lifts, by where the boss stands now.
-fn back_words(pause: &Pause, r: Option<&Reading>, now: DateTime<Utc>, tz: Tz) -> String {
+/// What lifted a pause: the person's go on, or its being over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiftedBy {
+    GoOn,
+    Over,
+}
+
+/// What the person is told as `pause` lifts, `by` the person's go on or
+/// its being over, by where the boss stands now.
+fn back_words(
+    pause: &Pause,
+    by: LiftedBy,
+    r: Option<&Reading>,
+    now: DateTime<Utc>,
+    tz: Tz,
+) -> String {
     let why = match pause.why {
         PauseWhy::Plan => "a login can take my turns again".to_string(),
         PauseWhy::Budget => "the budget allows my turns again".to_string(),
-        PauseWhy::Runaway => "going on, as you said".to_string(),
+        PauseWhy::Runaway if by == LiftedBy::GoOn => "going on, as you said".to_string(),
+        PauseWhy::Runaway => "my turns are back to their usual rate".to_string(),
         _ => match r.map(|r| (r.work.allowed.past_limit_until, r.held.is_some())) {
             Some((Some(until), _)) if until > now => format!(
                 "going on past your limit until {}, as you said",
@@ -424,6 +444,9 @@ pub fn says_go_on(words: &str) -> bool {
 pub struct Limits {
     store: Arc<dyn BossStore>,
     hub: Arc<dyn Hub>,
+    /// How long after it paused a runaway may lift by itself: no replica
+    /// holds the governor's stop longer.
+    runaway_hold: chrono::Duration,
 }
 
 impl Limits {
@@ -444,7 +467,26 @@ impl Limits {
     }
 
     pub fn new(store: Arc<dyn BossStore>, hub: Arc<dyn Hub>) -> Arc<Self> {
-        Arc::new(Self { store, hub })
+        Arc::new(Self {
+            store,
+            hub,
+            runaway_hold: crate::hub_core::plan_guard::RUNAWAY_HOLD,
+        })
+    }
+
+    /// [`Self::new`], a runaway's pause outliving any replica's stop after
+    /// `hold`.
+    #[cfg(test)]
+    pub(crate) fn holding_runaways(
+        store: Arc<dyn BossStore>,
+        hub: Arc<dyn Hub>,
+        hold: chrono::Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            hub,
+            runaway_hold: hold,
+        })
     }
 
     /// Before each round of `c`, unpaused: its turn runs within the work
@@ -524,10 +566,16 @@ impl Limits {
             .map(|held| refusal_words(&held, now, self.hub.timezone()))
     }
 
-    /// Lifts `c`'s pause when it is for one of `whys`: the person and the
-    /// boss are told it is back, by whichever replica lifted it. Whether it
-    /// did.
+    /// Lifts `c`'s pause when it is for one of `whys`, as over: the person
+    /// and the boss are told it is back, by whichever replica lifted it.
+    /// Whether it did.
     pub async fn lift(&self, c: &Conversation, whys: &[PauseWhy]) -> Result<bool> {
+        self.lift_by(c, whys, LiftedBy::Over).await
+    }
+
+    /// Lifts `c`'s pause when it is for one of `whys`, `by` the person's go
+    /// on or its being over, as [`Self::lift`].
+    async fn lift_by(&self, c: &Conversation, whys: &[PauseWhy], by: LiftedBy) -> Result<bool> {
         let Some(pause) = self.store.resume(c.id, whys).await? else {
             return Ok(false);
         };
@@ -536,8 +584,12 @@ impl Limits {
         let backed = back(c.id, &pause, now, tz);
         self.store.record(&backed).await?;
         let r = self.hub.reading(c).await;
-        self.say(c, back_words(&pause, r.as_ref(), now, tz), backed.dedupe)
-            .await;
+        self.say(
+            c,
+            back_words(&pause, by, r.as_ref(), now, tz),
+            backed.dedupe,
+        )
+        .await;
         Ok(true)
     }
 
@@ -576,7 +628,8 @@ impl Limits {
             self.hub.release(&c, &r.work);
         }
         let c = self.store.conversation(id).await?.unwrap_or(c);
-        let lifted = self.lift(&c, &[PauseWhy::Limit, PauseWhy::Runaway]).await?;
+        let going = [PauseWhy::Limit, PauseWhy::Runaway];
+        let lifted = self.lift_by(&c, &going, LiftedBy::GoOn).await?;
         for other in self.family_of(&c).await? {
             if let Some(until) = until {
                 self.store.go_on(other.id, Some(until)).await?;
@@ -588,8 +641,7 @@ impl Limits {
             {
                 self.hub.release(&other, &r.work);
             }
-            self.lift(&other, &[PauseWhy::Limit, PauseWhy::Runaway])
-                .await?;
+            self.lift_by(&other, &going, LiftedBy::GoOn).await?;
         }
         let going = until.map(|u| {
             format!(
@@ -612,7 +664,7 @@ impl Limits {
     }
 
     /// The rest of `c`'s family: its main and the children beside it.
-    async fn family_of(&self, c: &Conversation) -> Result<Vec<Conversation>> {
+    pub(crate) async fn family_of(&self, c: &Conversation) -> Result<Vec<Conversation>> {
         let root = c.root();
         let main = match root == c.id {
             true => None,
@@ -649,21 +701,33 @@ impl Limits {
     /// `c`, paused on a spent plan, weighed again now: back when any route
     /// can serve it, else its person is told why it stays paused.
     async fn recheck_spent(&self, c: &Conversation) -> Result<Option<Uuid>> {
-        let spent = self.hub.reading(c).await.map(|r| r.spent_until);
-        if spent.is_some_and(|until| until.is_none()) {
-            return Ok(self.lift(c, &[PauseWhy::Plan]).await?.then_some(c.id));
+        let Some(said) = self.recheck(c).await? else {
+            return Ok(Some(c.id));
+        };
+        let now = Utc::now();
+        self.say(c, said, format!("still-paused:{}", now.timestamp_micros()))
+            .await;
+        Ok(None)
+    }
+
+    /// `c`'s limit's pause read again now: lifted, or found lifted, when it
+    /// is over ([`lifts`]); else what still holds it, in words.
+    pub async fn recheck(&self, c: &Conversation) -> Result<Option<String>> {
+        let Some(pause) = &c.pause else {
+            return Ok(None);
+        };
+        let r = self.hub.reading(c).await;
+        if r.as_ref()
+            .is_some_and(|r| lifts(pause, r, self.runaway_hold, Utc::now()))
+        {
+            self.lift(c, &[pause.why]).await?;
+            return Ok(None);
         }
         let (now, tz) = (Utc::now(), self.hub.timezone());
-        let until = spent
-            .flatten()
-            .or_else(|| c.pause.as_ref().and_then(|p| p.until));
-        self.say(
-            c,
-            spent_words(until, now, tz),
-            format!("still-paused:{}", now.timestamp_micros()),
-        )
-        .await;
-        Ok(None)
+        Ok(Some(match pause.why {
+            PauseWhy::Plan => spent_words(r.and_then(|r| r.spent_until).or(pause.until), now, tz),
+            _ => format!("It stays paused: {}.", still_words(pause, now, tz)),
+        }))
     }
 
     /// Weighs every conversation not paused, so a crossing is told even
@@ -689,11 +753,13 @@ impl Limits {
                         weighed => weighed.map(|_| ()),
                     }
                 }
-                Some(p) if lifts(p, &r) => self.lift(&c, &[p.why]).await.map(|up| {
-                    if up {
-                        lifted.push(c.id);
-                    }
-                }),
+                Some(p) if lifts(p, &r, self.runaway_hold, Utc::now()) => {
+                    self.lift(&c, &[p.why]).await.map(|up| {
+                        if up {
+                            lifted.push(c.id);
+                        }
+                    })
+                }
                 Some(_) => Ok(()),
             };
             if let Err(e) = swept {
