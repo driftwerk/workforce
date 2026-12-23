@@ -157,7 +157,9 @@ pub async fn policy_update_rule(
     service.policy.add_rules(vec![rule]);
 
     info!(rule = %name, "Policy rule updated via API");
-    Ok(Json(serde_json::json!({ "updated": name, "reach": RUNTIME_RULE_REACH })))
+    Ok(Json(
+        serde_json::json!({ "updated": name, "reach": RUNTIME_RULE_REACH }),
+    ))
 }
 
 /// DELETE /api/policy/rules/{name} — Remove a mutable policy rule.

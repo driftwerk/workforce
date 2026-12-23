@@ -816,7 +816,10 @@ mod tests {
         assert_eq!(row.session_key, "scheduler:nightly");
         assert_eq!(
             row.source.map(|s| (s.kind, s.name)),
-            Some((workforce_agent::runner::RunKind::Skill, "enabler".to_string()))
+            Some((
+                workforce_agent::runner::RunKind::Skill,
+                "enabler".to_string()
+            ))
         );
         let targets = pending.targets(request_id).unwrap();
         assert_eq!(targets.len(), 1);

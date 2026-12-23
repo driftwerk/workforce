@@ -6126,13 +6126,19 @@ pub(crate) mod tests {
     /// none, and a cadence the hub's code registers has the code's.
     #[tokio::test]
     async fn only_a_job_set_up_before_the_hub_asked_carries_its_creators_say() {
-        let mut record = serde_json::to_value(job_fixture(Some("ann"), None, agent_turn())).unwrap();
+        let mut record =
+            serde_json::to_value(job_fixture(Some("ann"), None, agent_turn())).unwrap();
         record.as_object_mut().unwrap().remove("approved_writes");
         let legacy: ScheduledJob = serde_json::from_value(record).unwrap();
         assert_eq!(legacy.writes_approved_by().as_deref(), Some("ann"));
-        assert_eq!(job_fixture(Some("ann"), None, agent_turn()).writes_approved_by(), None);
         assert_eq!(
-            job_fixture(None, None, agent_turn()).writes_approved_by().as_deref(),
+            job_fixture(Some("ann"), None, agent_turn()).writes_approved_by(),
+            None
+        );
+        assert_eq!(
+            job_fixture(None, None, agent_turn())
+                .writes_approved_by()
+                .as_deref(),
             Some(workforce_common::subscription::SCHEDULER)
         );
         let sched = test_scheduler().await;
@@ -6141,14 +6147,22 @@ pub(crate) mod tests {
             name: Some("Morning triage".into()),
             ..JobEdit::default()
         };
-        let kept = sched.update_job("fixture", renamed, "ann").await.unwrap().unwrap();
+        let kept = sched
+            .update_job("fixture", renamed, "ann")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(kept.approved_writes, "a rename is the same work");
         let retooled = JobEdit {
             tools: Some(vec!["linear".into()]),
             confirmed: true,
             ..JobEdit::default()
         };
-        let changed = sched.update_job("fixture", retooled, "ann").await.unwrap().unwrap();
+        let changed = sched
+            .update_job("fixture", retooled, "ann")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(changed.writes_approved_by(), None);
     }
 

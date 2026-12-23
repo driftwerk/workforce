@@ -377,10 +377,10 @@ impl HubApprovalRouter {
         ctx: &ApprovalRouteCtx<'_>,
         decision: ApprovalDecision,
     ) -> ApprovalDecision {
-        let trust = ctx
-            .trust
-            .zip(asked_alone(&decision, ctx.user_id))
-            .and_then(|(tools, person)| {
+        let trust =
+            ctx.trust
+                .zip(asked_alone(&decision, ctx.user_id))
+                .and_then(|(tools, person)| {
                     workforce_agent::tools::view::trustable_view(tools, ctx.tool_name, ctx.input)
                         .map(|view| Trust {
                             person,
@@ -920,7 +920,11 @@ mod tests {
             _ => panic!("the rule's route stands"),
         }
         assert!(matches!(
-            for_unattended(ApprovalDecision::SelfServe, Vec::new, Duration::from_secs(60)),
+            for_unattended(
+                ApprovalDecision::SelfServe,
+                Vec::new,
+                Duration::from_secs(60)
+            ),
             ApprovalDecision::SelfServe
         ));
 
@@ -1016,7 +1020,9 @@ mod tests {
         let router = f
             .router
             .with_ask_ttl(Duration::from_secs(600))
-            .with_owners(Arc::new(move |agent| (agent == "atlas").then(|| known.clone())));
+            .with_owners(Arc::new(move |agent| {
+                (agent == "atlas").then(|| known.clone())
+            }));
         let in_a_job = |user: String, agent: &'static str| {
             let router = &router;
             workforce_agent::runner::with_run_source(a_job(), async move {
@@ -1031,8 +1037,14 @@ mod tests {
             other => panic!("routed durably: {other:?}"),
         };
         let system = || "system".to_string();
-        assert_eq!(asked(in_a_job(system(), "atlas").await), [owner.to_string()]);
-        assert_eq!(asked(in_a_job(system(), "orphan").await), [admin.to_string()]);
+        assert_eq!(
+            asked(in_a_job(system(), "atlas").await),
+            [owner.to_string()]
+        );
+        assert_eq!(
+            asked(in_a_job(system(), "orphan").await),
+            [admin.to_string()]
+        );
         let person = Uuid::new_v4().to_string();
         assert_eq!(asked(in_a_job(person.clone(), "atlas").await), [person]);
         assert!(matches!(
@@ -1130,8 +1142,7 @@ mod tests {
     #[tokio::test]
     async fn the_runner_routes_a_jobs_ask_to_the_agents_owner() {
         use workforce_agent::runner::{
-            route_approval, with_run_source, RouteResolution, CURRENT_SESSION_KEY,
-            CURRENT_USER_ID,
+            route_approval, with_run_source, RouteResolution, CURRENT_SESSION_KEY, CURRENT_USER_ID,
         };
         let owner = Uuid::new_v4().to_string();
         let known = owner.clone();
@@ -1165,12 +1176,18 @@ mod tests {
             panic!("routed durably, never refused on the spot");
         };
         assert_eq!(approver_user_ids, std::slice::from_ref(&owner));
-        assert_eq!(router.pending.kept(&request_id).unwrap(), Some(Kept::Reminded));
+        assert_eq!(
+            router.pending.kept(&request_id).unwrap(),
+            Some(Kept::Reminded)
+        );
         let targets = router.pending.targets(&request_id).unwrap();
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].approver_id, owner);
         let row = router.pending.get(&request_id).unwrap().unwrap();
-        assert_eq!(row.source.map(|s| s.name).as_deref(), Some("Nightly triage"));
+        assert_eq!(
+            row.source.map(|s| s.name).as_deref(),
+            Some("Nightly triage")
+        );
     }
 
     use crate::approvals::trust::testing::{books, EXPLAIN};

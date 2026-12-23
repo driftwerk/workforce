@@ -1855,7 +1855,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (fx, devices) = fixture_with_devices(true);
         let service = crate::serve::testing::plain_service(tmp.path()).await;
-        service.tools.register(Arc::new(Named("linear.issue_create")));
+        service
+            .tools
+            .register(Arc::new(Named("linear.issue_create")));
         fx.state.registry.insert("default", Arc::clone(&service));
         let mut who = Identity::new("Member", IdentityRole::Member);
         fx.identities.create(&who).unwrap();
@@ -1866,7 +1868,11 @@ mod tests {
             TokenShape {
                 scopes: vec![
                     crate::remote_mcp::tokens::TOKEN_SCOPE.into(),
-                    format!("{}{}", crate::remote_mcp::tokens::DEVICE_SCOPE_PREFIX, device.id),
+                    format!(
+                        "{}{}",
+                        crate::remote_mcp::tokens::DEVICE_SCOPE_PREFIX,
+                        device.id
+                    ),
                 ],
                 ..TokenShape::default()
             },
