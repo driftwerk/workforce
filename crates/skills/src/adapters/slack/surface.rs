@@ -293,6 +293,15 @@ pub(crate) fn slack_error_hint(api_method: &str, error: &str, context: Option<&s
 /// Production Slack Web API base URL. `with_base_url` lets tests redirect.
 const DEFAULT_SLACK_BASE_URL: &str = "https://slack.com/api";
 
+/// Whether a file at `url` is fetched with the bot token: only from Slack's
+/// own hosts, over https.
+fn takes_bot_token(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| host == "slack.com" || host.ends_with(".slack.com"))
+}
+
 /// Default for [`SlackSurface::paragraph_spacing`]; the production value comes
 /// from `SlackSkillConfig::effective_paragraph_spacing`.
 const DEFAULT_PARAGRAPH_SPACING: bool = true;
@@ -696,8 +705,8 @@ impl BidiCache {
 /// Slack channel surface — sends messages and reactions via the Slack Web API.
 pub struct SlackSurface {
     http: reqwest::Client,
-    /// Client with redirects disabled — used for file downloads where we need
-    /// to preserve the Authorization header across cross-host redirects.
+    /// Client with redirects disabled — file downloads follow them by hand, so
+    /// each hop is authorized on its own address.
     http_no_redirect: reqwest::Client,
     bot_token: String,
     /// Resolves per-user xoxp-… tokens via `get_user_override` on every
@@ -1344,10 +1353,6 @@ impl SlackSurface {
     /// delivered — oversized, no downloadable copy, download failed — comes
     /// back as a text note so the agent can say why nothing arrived rather
     /// than appearing to ignore the upload.
-    ///
-    /// Slack's `url_private_download` redirects to a pre-signed CDN URL. We must:
-    /// 1. Send `Authorization: Bearer` on the first request (to Slack's API)
-    /// 2. Follow the redirect WITHOUT auth (CDN URL is pre-signed, rejects Bearer)
     pub async fn download_file(&self, file: &SlackFile) -> SessionAttachment {
         if file.size > MAX_SLACK_FILE_BYTES {
             tracing::warn!(
@@ -1516,40 +1521,37 @@ impl SlackSurface {
     /// Issue the request behind a Slack `url_private(_download)` and return
     /// the ready-to-read response.
     ///
-    /// Slack's download URL redirects to a pre-signed CDN URL. We send
-    /// `Authorization: Bearer` on the first request and on any `*.slack.com`
-    /// redirect, but strip it for the external CDN (which rejects it).
+    /// Slack's download URL redirects to a pre-signed CDN URL, which rejects
+    /// an `Authorization` header, so each hop is authorized on its own
+    /// address ([`takes_bot_token`]).
     async fn fetch_private_url(
         &self,
         url: &str,
         name: &str,
         mimetype: &str,
     ) -> Option<reqwest::Response> {
-        let mut resp = self
-            .http_no_redirect
-            .get(url)
-            .bearer_auth(&self.bot_token)
-            .send()
-            .await
-            .ok()?;
+        let url = reqwest::Url::parse(url).ok()?;
+        let mut resp = self.private_file_request(url).send().await.ok()?;
 
         for _ in 0..5 {
             if !resp.status().is_redirection() {
                 break;
             }
-            let location = match resp.headers().get("location").and_then(|v| v.to_str().ok()) {
-                Some(loc) => loc.to_string(),
-                None => break,
+            let Some(next) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|location| resp.url().join(location).ok())
+            else {
+                break;
             };
-            let is_slack = location.contains(".slack.com");
-            tracing::debug!(file = %name, redirect = %location, with_auth = is_slack, "following redirect");
-            let req = self.http_no_redirect.get(&location);
-            let req = if is_slack {
-                req.bearer_auth(&self.bot_token)
-            } else {
-                req
-            };
-            resp = req.send().await.ok()?;
+            tracing::debug!(
+                file = %name,
+                host = next.host_str().unwrap_or("-"),
+                with_auth = takes_bot_token(&next),
+                "following redirect"
+            );
+            resp = self.private_file_request(next).send().await.ok()?;
         }
 
         if !resp.status().is_success() {
@@ -1567,6 +1569,16 @@ impl SlackSurface {
             return None;
         }
         Some(resp)
+    }
+
+    fn private_file_request(&self, url: reqwest::Url) -> reqwest::RequestBuilder {
+        let authorized = takes_bot_token(&url);
+        let request = self.http_no_redirect.get(url);
+        if authorized {
+            request.bearer_auth(&self.bot_token)
+        } else {
+            request
+        }
     }
 
     // ─── Agent-tool enumeration / management API ──────────────────────
@@ -3083,6 +3095,70 @@ pub(crate) mod tests {
         let att = surface.download_file(&file).await;
         assert_eq!(att.filename, ATTACHMENT_NOTE_FILENAME);
         assert!(att.data.contains("downloading or staging it failed"));
+    }
+
+    fn sends_token(url: &str) -> bool {
+        SlackSurface::new("xoxb-test")
+            .private_file_request(url.parse().unwrap())
+            .build()
+            .unwrap()
+            .headers()
+            .get(reqwest::header::AUTHORIZATION)
+            .is_some_and(|value| value == "Bearer xoxb-test")
+    }
+
+    #[test]
+    fn a_file_download_sends_the_bot_token_only_to_slack_over_https() {
+        for slack in [
+            "https://slack.com/files/x",
+            "https://files.slack.com/files-pri/T1-F1/download/a.png",
+            "https://FILES.Slack.com/files-pri/T1-F1/a.png",
+        ] {
+            assert!(sends_token(slack), "{slack}");
+        }
+        for other in [
+            "http://files.slack.com/files-pri/T1-F1/a.png",
+            "https://files.slack.com.example.net/a.png",
+            "https://notslack.com/a.png",
+            "https://files.slack.com@example.net/a.png",
+            "https://example.net/.slack.com/a.png",
+            "https://example.net/a.png?from=files.slack.com",
+            "https://example.net/a.png#.slack.com",
+        ] {
+            assert!(!sends_token(other), "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_follows_redirects_without_the_token_off_slack() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(path("/start"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("Location", "/cdn/.slack.com/small.txt"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/cdn/.slack.com/small.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("hello"))
+            .mount(&server)
+            .await;
+        let bytes = SlackSurface::new("xoxb-test")
+            .download_private_url(
+                &format!("{}/start", server.uri()),
+                "small.txt",
+                "text/plain",
+                5,
+            )
+            .await;
+        assert_eq!(bytes.as_deref(), Some(&b"hello"[..]));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests
+            .iter()
+            .all(|r| !r.headers.contains_key("authorization")));
     }
 
     /// A file Slack reports no size for is read against the cap as it arrives,

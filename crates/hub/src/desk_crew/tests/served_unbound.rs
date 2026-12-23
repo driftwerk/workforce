@@ -458,6 +458,53 @@ async fn a_remote_boss_at_act_fully_decides_each_request_on_its_own_hub_and_noth
     .await;
 }
 
+/// The read after a decision of its overlaps the sync's: the one begun
+/// before a call was counted ends last, and never puts it back at Act fully
+/// past its budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_read_of_a_remote_bosss_spend_never_undoes_a_newer_one() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_desk, crew, d, _llm) = overseeing_at(
+            dir.path(),
+            pool,
+            "ok",
+            "[oversight]\nenabled = true\nlevel = \"act\"\n",
+            &[],
+            HOURLY,
+        )
+        .await;
+        d.boss_bounds_with(workforce_desk::charge::Bounds {
+            home: dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        let acme_api = dir.path().join("acme-api");
+        std::fs::create_dir_all(&acme_api).unwrap();
+        let mine = new_session(&d, dir.path(), "acme-web").await;
+        let item = workforce_desk::session_item(mine.id);
+        d.change_layout(|l| l.create("acme", "Acme", std::slice::from_ref(&item), None))
+            .await
+            .unwrap();
+        let body = put_grant(&acme_api, 1, "full", "everything", act(Some(50.0)));
+        let (code, out) = native(&d, "PUT", "/api/desk/grants/acme", body).await;
+        assert_eq!(code, StatusCode::OK, "{out}");
+        crew.read_spent_today(&crew.overseers()).await;
+        assert!(crew.served_full(BOSS).is_some(), "nothing spent yet");
+
+        let late = crew.served_spent_read(BOSS).await;
+        super::act_fully_budget::spent(&d, mine.id, workforce_desk::ledger::Billing::Key, 60.0)
+            .await;
+        crew.read_served_spent(BOSS).await;
+        assert!(crew.served_full(BOSS).is_none(), "spent");
+        crew.keep_served_spent(BOSS, late);
+        assert!(
+            crew.served_full(BOSS).is_none(),
+            "still spent once the older read ends"
+        );
+    })
+    .await;
+}
+
 /// A request given to a remote boss below Act fully, still open past its
 /// time once the boss acts fully, isn't left to the person: its decision
 /// call has it now, and decides it.

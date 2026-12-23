@@ -971,6 +971,9 @@ impl CrewHub {
         if let Some(why) = self.left_alone(action) {
             return Gate::No(why.into());
         }
+        if let Some(why) = self.denies_a_read(action) {
+            return Gate::No(why.into());
+        }
         if let Some(held) = self.mode_hold(action, o, boss) {
             return held;
         }
@@ -990,18 +993,20 @@ impl CrewHub {
                 return Gate::Refuse;
             }
         }
+        // The person's own boss on their own machine (`home/<agent>`), at
+        // Act fully, is unbound there as at home ([`Self::gate`]), but for
+        // taking on again what was let go.
+        if served
+            && o.level == Level::Full
+            && boss.is_some_and(|b| workforce_desk::grant::is_home(b) && self.unbound_given(b, o))
+            && !matches!(action, Action::TakeOn { session } if self.released(*session))
+        {
+            return Gate::Run;
+        }
         // Continuing a session in another engine sends its brief to that
         // engine's vendor: the person's call, for a local boss below Act
         // fully and for a boss served from a grant at every level.
-        // At Act fully, the person's own boss on their own machine
-        // (`home/<agent>`) runs it, as their own boss does here.
-        let own_full = served
-            && o.level == Level::Full
-            && boss.is_some_and(|b| workforce_desk::grant::is_home(b) && self.unbound_given(b, o));
         if let Action::Handoff { .. } = action {
-            if own_full {
-                return Gate::Run;
-            }
             return match o.level {
                 Level::Watch => Gate::Refuse,
                 Level::Suggest | Level::Act | Level::Full => Gate::Suggest(
@@ -1022,7 +1027,7 @@ impl CrewHub {
             Level::Suggest => return Gate::Suggest("you suggest; the person decides".into()),
             Level::Act | Level::Full => {}
         }
-        if action.deletes_ticket() && !own_full {
+        if action.deletes_ticket() {
             return Gate::Suggest(super::tickets::DELETE_WHY.into());
         }
         // What no boss does at any level, said in words: in what it says,
@@ -1510,9 +1515,12 @@ impl CrewHub {
     }
 
     /// Whether a boss ran `session` and it was let go: only the person
-    /// hands it to a boss again.
+    /// hands it to a boss again. One its grant let go is any grant's that
+    /// holds it next.
     fn released(&self, session: Uuid) -> bool {
-        self.desk.charge_of(session).is_some_and(|c| !c.live())
+        self.desk.charge_of(session).is_some_and(|c| {
+            !c.live() && c.released_by != Some(workforce_desk::charge::ReleasedBy::Grant)
+        })
     }
 
     /// Whether the person took `session` back from its boss: no boss acts
