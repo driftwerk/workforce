@@ -26,17 +26,21 @@ A calendar comes from one of these places:
 - **This Mac**: any calendar the Mac's Calendar app has, whichever account it
   comes from (iCloud, Google, Exchange, a subscription). Only on the hub Desk
   runs on a Mac. macOS asks once, for Desk, the first time the person picks
-  This Mac; if access is off, Desk says how to turn it on in System Settings ›
-  Privacy & Security › Calendars. Desk sends what each calendar shows (30 days
+  This Mac; if access is off (or only lets Desk add events), Desk says how to
+  turn it on in System Settings › Privacy & Security › Calendars. Desk sends what each calendar shows (30 days
   back, 400 ahead) to the hub when it's added, whenever the Mac's calendars
   change, and at least daily, so agents read it while Desk's window is closed.
   Changes go back through Desk, so Desk must be open on the Mac to make them.
-- **iCloud**: the calendars of an Apple ID, for a hub that isn't on the Mac.
+- **iCloud**: the calendars of one or more Apple IDs, for a hub that isn't on
+  the Mac.
   The person makes an app-specific password for Desk at account.apple.com
   (Sign-In and Security › App-Specific Passwords) and gives it with their
   Apple ID in Desk's iCloud pane. It's kept in their own part of the hub's
-  vault, never shown to an agent. The hub reads each iCloud calendar every
-  15 minutes, only what changed, and only one replica reads it at a time.
+  vault, never shown to an agent. Connect as many Apple IDs as you have; each
+  can be disconnected alone. The hub reads each iCloud calendar every
+  15 minutes, only what changed, and only one replica reads it at a time. A
+  time zone it doesn't know is read as UTC and said beside the calendar, as
+  for links.
 
 When the same event shows on a Mac calendar and on a calendar Desk reads
 directly, such as the Google calendar the Mac also shows, it appears once,

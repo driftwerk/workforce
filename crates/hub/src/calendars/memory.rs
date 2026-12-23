@@ -519,6 +519,14 @@ impl CalendarStore for MemoryCalendars {
             .collect())
     }
 
+    async fn mirrored_at(&self, calendar: Uuid, key: &str) -> Result<Option<Mirrored>> {
+        Ok(self
+            .held()
+            .mirrored
+            .get(&calendar)
+            .and_then(|(_, events)| events.iter().find(|m| m.key() == key).cloned()))
+    }
+
     async fn synced(&self, calendars: &[Uuid]) -> Result<Vec<Synced>> {
         let held = self.held();
         Ok(calendars

@@ -7,9 +7,11 @@
 //! is kept here, so agents read it while Desk's window is closed.
 //!
 //! The asks wait in this process: the Mac source is only ever on the hub
-//! Desk runs on the Mac, which is one process; what is kept of each
-//! calendar is in the store, so nothing is lost on a restart.
+//! Desk runs on the Mac, which is one process, and every way in (Desk.app's
+//! routes, the agents' tools) is refused on any other hub; what is kept of
+//! each calendar is in the store, so nothing is lost on a restart.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,6 +44,7 @@ pub const MOST_ANSWER: usize = 16 * 1024 * 1024;
 
 const NOT_OPEN: &str = "Open Desk on your Mac: its calendars are reached through Desk while it's \
      open.";
+pub const NOT_HERE: &str = "This hub isn't the one Desk runs on a Mac, so it has no Mac calendars.";
 
 /// Which occurrences of a repeating event a change is for, as the Mac
 /// names them.
@@ -68,6 +71,9 @@ pub enum Ask {
         event: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         occurrence: Option<DateTime<Utc>>,
+        /// Where that occurrence starts now, when it was moved off its date.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        starts: Option<DateTime<Utc>>,
         span: Span,
         #[serde(skip_serializing_if = "Option::is_none")]
         title: Option<String>,
@@ -83,6 +89,8 @@ pub enum Ask {
         event: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         occurrence: Option<DateTime<Utc>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        starts: Option<DateTime<Utc>>,
         span: Span,
     },
 }
@@ -120,6 +128,8 @@ pub enum Answer {
 #[serde(rename_all = "camelCase")]
 pub enum Access {
     Granted,
+    /// macOS 14's "Add Events Only": Desk may add events but see none.
+    WriteOnly,
     Denied,
     Restricted,
     NotAsked,
@@ -130,6 +140,10 @@ impl Access {
     pub const fn said(self) -> Option<&'static str> {
         match self {
             Self::Granted => None,
+            Self::WriteOnly => Some(
+                "Desk may only add events on this Mac, not see them. Choose Full Access for Desk \
+                 in System Settings › Privacy & Security › Calendars.",
+            ),
             Self::Denied => Some(
                 "Calendar access is off for Desk. Turn it on in System Settings › Privacy & \
                  Security › Calendars.",
@@ -235,15 +249,25 @@ pub struct Offer {
     pub calendars: Vec<Offered>,
 }
 
-/// The asks waiting for Desk.app, and one resend of the Mac's calendars at
-/// a time.
+/// The asks waiting for Desk.app, one resend of the Mac's calendars at a
+/// time, and whether this hub may carry them at all.
 pub struct Link {
     asks: Pickup<Call, Answer>,
     sending: tokio::sync::Mutex<()>,
+    resending: AtomicBool,
+    again: AtomicBool,
+    here: fn() -> bool,
 }
 
 impl Default for Link {
     fn default() -> Self {
+        Self::of(offered_here)
+    }
+}
+
+impl Link {
+    /// A link this hub carries while `here` says it is the Mac's.
+    pub fn of(here: fn() -> bool) -> Self {
         Self {
             asks: Pickup::new(Limits {
                 most_queued: 64,
@@ -252,11 +276,25 @@ impl Default for Link {
                 poll_for: POLL_FOR,
             }),
             sending: tokio::sync::Mutex::new(()),
+            resending: AtomicBool::new(false),
+            again: AtomicBool::new(false),
+            here,
         }
     }
-}
 
-impl Link {
+    /// Whether this hub is the one Desk runs on a Mac: else nothing is
+    /// queued here, nor taken.
+    pub fn offered(&self) -> bool {
+        (self.here)()
+    }
+
+    fn checked(&self) -> Result<(), String> {
+        match self.offered() {
+            true => Ok(()),
+            false => Err(NOT_HERE.into()),
+        }
+    }
+
     /// Whether Desk.app is carrying asks now.
     pub fn carried(&self) -> bool {
         self.asks.polling()
@@ -273,6 +311,7 @@ impl Link {
     }
 
     async fn ask(&self, ask: Ask, wait: Duration) -> Result<Value, String> {
+        self.checked()?;
         let call = Call {
             id: Uuid::new_v4(),
             left_ms: 0,
@@ -434,11 +473,9 @@ async fn due(parts: &Parts, now: DateTime<Utc>) -> eyre::Result<Vec<Calendar>> {
 }
 
 /// Keeps every Mac calendar sent at least daily while Desk.app is there,
-/// until `cancel`, on the hub Desk runs on a Mac.
+/// until `cancel`, once this is the hub Desk runs on a Mac (which it may
+/// become after the calendars start).
 pub fn start(parts: &Parts, cancel: CancellationToken) {
-    if !offered_here() {
-        return;
-    }
     let parts = parts.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(KEEP_EVERY);
@@ -448,7 +485,7 @@ pub fn start(parts: &Parts, cancel: CancellationToken) {
                 () = cancel.cancelled() => return,
                 _ = tick.tick() => {}
             }
-            if !parts.mac.carried() {
+            if !(parts.mac.offered() && parts.mac.carried()) {
                 continue;
             }
             match due(&parts, Utc::now()).await {
@@ -489,7 +526,28 @@ fn span(scope: Scope, occurrence: Option<DateTime<Utc>>) -> (Option<DateTime<Utc
     }
 }
 
-fn ask_for(on_mac: &str, change: Change) -> Result<Ask, String> {
+/// Where the occurrence `occurrence` of `event` starts as last sent, when
+/// it was moved off its date: Desk.app looks for it there too.
+async fn starts(
+    parts: &Parts,
+    calendar: Uuid,
+    event: &str,
+    occurrence: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    let at = occurrence?;
+    let key = format!("{event}/{}", at.timestamp());
+    match parts.store.mirrored_at(calendar, &key).await {
+        Ok(kept) => kept
+            .map(|m| m.event.when.key())
+            .filter(|start| *start != at),
+        Err(e) => {
+            tracing::warn!(target: "calendars", %calendar, error = %format!("{e:#}"), "a Mac occurrence couldn't be looked up");
+            None
+        }
+    }
+}
+
+fn ask_for(on_mac: &str, change: Change, moved: Option<DateTime<Utc>>) -> Result<Ask, String> {
     let checked = |fields: &Fields| -> Result<(), String> {
         match fields.rrule {
             Some(_) => Err(
@@ -516,6 +574,7 @@ fn ask_for(on_mac: &str, change: Change) -> Result<Ask, String> {
                 calendar: on_mac.into(),
                 event: None,
                 occurrence: None,
+                starts: None,
                 span: Span::This,
                 title,
                 when: fields.when,
@@ -541,6 +600,7 @@ fn ask_for(on_mac: &str, change: Change) -> Result<Ask, String> {
             Ask::Save {
                 calendar: on_mac.into(),
                 event: Some(event),
+                starts: occurrence.and(moved),
                 occurrence,
                 span,
                 title: fields.title.map(|t| t.trim().to_string()),
@@ -558,6 +618,7 @@ fn ask_for(on_mac: &str, change: Change) -> Result<Ask, String> {
             Ask::Remove {
                 calendar: on_mac.into(),
                 event,
+                starts: occurrence.and(moved),
                 occurrence,
                 span,
             }
@@ -574,15 +635,29 @@ pub async fn write(parts: &Parts, calendar: &Calendar, change: Change) -> Result
     else {
         return Err("That isn't a Mac calendar.".into());
     };
+    parts.mac.checked()?;
     if !parts.mac.carried() {
         return Err("Open Desk on your Mac to change its calendars.".into());
     }
-    let said = match &change {
-        Change::Create(_) => "Put it on the Mac's calendar.",
-        Change::Update { .. } => "Changed it on the Mac's calendar.",
-        Change::Delete { .. } => "Removed it from the Mac's calendar.",
+    let (said, moved) = match &change {
+        Change::Create(_) => ("Put it on the Mac's calendar.", None),
+        Change::Update {
+            event, occurrence, ..
+        } => (
+            "Changed it on the Mac's calendar.",
+            starts(parts, calendar.id, event, *occurrence).await,
+        ),
+        Change::Delete {
+            event, occurrence, ..
+        } => (
+            "Removed it from the Mac's calendar.",
+            starts(parts, calendar.id, event, *occurrence).await,
+        ),
     };
-    parts.mac.ask(ask_for(on_mac, change)?, ASK_FOR).await?;
+    parts
+        .mac
+        .ask(ask_for(on_mac, change, moved)?, ASK_FOR)
+        .await?;
     send(parts, std::slice::from_ref(calendar)).await;
     Ok(said.into())
 }
@@ -593,10 +668,24 @@ pub fn offered_here() -> bool {
     cfg!(target_os = "macos") && crate::desk_driver::desk().is_some()
 }
 
-/// Desk.app said the Mac's calendars changed: has it send them all again.
+/// Desk.app said the Mac's calendars changed: has it send them all again,
+/// once more after a resend under way rather than beside it.
 pub fn resend(parts: &Parts) {
+    let link = &parts.mac;
+    link.again.store(true, Ordering::SeqCst);
+    if link.resending.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let parts = parts.clone();
-    tokio::spawn(async move { send_all(&parts).await });
+    tokio::spawn(async move {
+        while parts.mac.again.swap(false, Ordering::SeqCst) {
+            send_all(&parts).await;
+        }
+        parts.mac.resending.store(false, Ordering::SeqCst);
+        if parts.mac.again.load(Ordering::SeqCst) {
+            resend(&parts);
+        }
+    });
 }
 
 pub(super) fn link() -> Arc<Link> {

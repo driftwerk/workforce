@@ -935,21 +935,33 @@ fn google_events_are_read_with_free_declined_cancelled_and_repeats_as_google_say
     assert!(!read.cut);
 }
 
-/// Each person's Apple ID and app-specific password, as a test keeps them.
+/// Each person's Apple IDs and app-specific passwords, as a test keeps
+/// them.
 #[derive(Default)]
-struct HeldKeys(Mutex<HashMap<String, Login>>);
+struct HeldKeys(Mutex<Vec<(String, Login)>>);
 
 impl Keys for HeldKeys {
-    fn login(&self, owner: &str) -> Option<Login> {
-        self.0.lock().unwrap().get(owner).cloned()
+    fn logins(&self, owner: &str) -> Vec<Login> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(o, _)| o == owner)
+            .map(|(_, l)| l.clone())
+            .collect()
     }
 
-    fn keep(&self, owner: &str, login: Option<&Login>) -> Result<(), String> {
-        let mut held = self.0.lock().unwrap();
-        match login {
-            Some(l) => held.insert(owner.into(), l.clone()),
-            None => held.remove(owner),
-        };
+    fn keep(&self, owner: &str, login: &Login) -> Result<(), String> {
+        self.forget(owner, &login.apple_id)?;
+        self.0.lock().unwrap().push((owner.into(), login.clone()));
+        Ok(())
+    }
+
+    fn forget(&self, owner: &str, apple_id: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|(o, l)| !(o == owner && l.apple_id.eq_ignore_ascii_case(apple_id)));
         Ok(())
     }
 }
@@ -961,7 +973,7 @@ fn parts_at(tools: FakeTools, dav: Dav) -> (Parts, Arc<FakeTools>) {
         Parts {
             store: Arc::new(MemoryCalendars::default()),
             tools: Arc::clone(&tools) as Arc<dyn Tools>,
-            mac: Arc::new(super::mac::Link::default()),
+            mac: Arc::new(super::mac::Link::of(|| true)),
             icloud: Arc::new(Icloud {
                 dav,
                 keys: Arc::new(HeldKeys::default()),
@@ -2007,6 +2019,11 @@ async fn desk_reads_and_changes_its_own_persons_calendars_alone() {
     let (state, [(alice, alice_token), (_, bob_token)]) =
         crate::desk_attachments::tests::gateway(&scout);
     let (parts, _) = parts(FakeTools::default());
+    let parts = Parts {
+        mac: Arc::new(super::mac::Link::of(|| false)),
+        ..parts
+    };
+    let hub_token = state.auth_token.clone();
     let app = routes::with(state, Some(parts.clone()));
     let send = |token: &str, method: &str, uri: String, body: Option<Value>| {
         let request = Request::builder()
@@ -2185,7 +2202,7 @@ async fn desk_reads_and_changes_its_own_persons_calendars_alone() {
     .await;
     assert_eq!(
         (status, icloud),
-        (StatusCode::OK, json!({ "calendars": [] }))
+        (StatusCode::OK, json!({ "accounts": [] }))
     );
     let (status, refused) = send(
         &alice_token,
@@ -2213,6 +2230,12 @@ async fn desk_reads_and_changes_its_own_persons_calendars_alone() {
         assert!(
             status.is_client_error(),
             "{uri} is Desk.app's own, not a person's"
+        );
+        let (status, said) = send(&hub_token, method, uri.clone(), Some(json!({ "ok": {} }))).await;
+        assert_eq!(
+            (status, said["error"].as_str()),
+            (StatusCode::NOT_FOUND, Some(mac::NOT_HERE)),
+            "{uri} carries nothing on a hub that isn't Desk's on a Mac"
         );
     }
 }

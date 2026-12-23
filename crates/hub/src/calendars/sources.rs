@@ -148,9 +148,8 @@ fn expanded(calendar: &Calendar, events: &[Event], window: &Window, uids: bool) 
             read.problems.extend(ex.problem);
             read.occurrences
                 .extend(ex.occurrences.iter().map(|(e, key)| {
-                    Occurrence::of(calendar.id, e, *key, None, calendar.writable).with_uid(
-                        uids.then(|| e.id.split('/').next().unwrap_or_default().to_string()),
-                    )
+                    Occurrence::of(calendar.id, e, *key, None, calendar.writable)
+                        .with_uid(uids.then(|| super::ics::uid_of(&e.id).to_string()))
                 }));
             read
         })

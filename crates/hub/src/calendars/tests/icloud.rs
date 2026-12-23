@@ -2,7 +2,7 @@ use wiremock::matchers::{basic_auth, body_string_contains, header, method, path,
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::super::caldav::{self, Failed, REFUSED};
-use super::super::icloud::{self, Account};
+use super::super::icloud::{self, Accounts};
 use super::*;
 
 const APPLE_ID: &str = "ann@icloud.com";
@@ -146,8 +146,8 @@ async fn icloud_calendars_are_found_from_the_principal_and_a_wrong_password_is_s
     let (parts, _) = parts_at(FakeTools::default(), dav(&server));
     let store = parts.store.as_ref();
     assert_eq!(
-        icloud::account(&parts.icloud, store, ANN).await.unwrap(),
-        Account::default()
+        icloud::accounts(&parts.icloud, store, ANN).await.unwrap(),
+        Accounts::default()
     );
     let wrong = icloud::connect(
         &parts.icloud,
@@ -162,7 +162,7 @@ async fn icloud_calendars_are_found_from_the_principal_and_a_wrong_password_is_s
     .unwrap_err();
     assert_eq!(wrong.said(), REFUSED);
     assert!(
-        parts.icloud.keys.login(ANN).is_none(),
+        parts.icloud.keys.logins(ANN).is_empty(),
         "a refused password isn't kept"
     );
 
@@ -170,11 +170,20 @@ async fn icloud_calendars_are_found_from_the_principal_and_a_wrong_password_is_s
     assert_eq!(typed, login());
     assert!(icloud::login_of("ann", PASSWORD).is_err());
     assert!(icloud::login_of(APPLE_ID, " ").is_err());
+    assert!(icloud::login_of("ann/x@icloud.com", PASSWORD).is_err());
+    assert_eq!(
+        icloud::login_of("Ann@iCloud.com", PASSWORD).unwrap(),
+        login(),
+        "an Apple ID is kept as one, however it was typed"
+    );
 
-    let account = icloud::connect(&parts.icloud, store, ANN, typed)
+    let connected = icloud::connect(&parts.icloud, store, ANN, typed)
         .await
         .unwrap();
-    assert_eq!(account.account.as_deref(), Some(APPLE_ID));
+    let [account] = connected.accounts.as_slice() else {
+        panic!("one Apple ID: {connected:?}");
+    };
+    assert_eq!(account.account, APPLE_ID);
     let listed: Vec<(&str, i16, bool)> = account
         .calendars
         .iter()
@@ -189,6 +198,7 @@ async fn icloud_calendars_are_found_from_the_principal_and_a_wrong_password_is_s
         "atlas",
         Adding::Caldav {
             calendar: "home & family".into(),
+            account: None,
             name: Some("Family".into()),
             colour: None,
         },
@@ -206,8 +216,8 @@ async fn icloud_calendars_are_found_from_the_principal_and_a_wrong_password_is_s
         (home.name.as_str(), home.colour, home.writable),
         ("Family", 5, true)
     );
-    let again = icloud::account(&parts.icloud, store, ANN).await.unwrap();
-    assert_eq!(again.calendars[0].added, Some(home.id));
+    let again = icloud::accounts(&parts.icloud, store, ANN).await.unwrap();
+    assert_eq!(again.accounts[0].calendars[0].added, Some(home.id));
     assert!(
         !store
             .take_due(Utc::now(), TimeDelta::minutes(2), 8)
@@ -217,14 +227,15 @@ async fn icloud_calendars_are_found_from_the_principal_and_a_wrong_password_is_s
         "an iCloud calendar is fetched in turn, by one replica at a time, as links are"
     );
 
-    icloud::forget(&parts.icloud, ANN).unwrap();
-    assert!(parts.icloud.keys.login(ANN).is_none());
+    icloud::forget(&parts.icloud, ANN, APPLE_ID).unwrap();
+    assert!(parts.icloud.keys.logins(ANN).is_empty());
     let refused = ops::add(
         &parts,
         ANN,
         "atlas",
         Adding::Caldav {
             calendar: "Club".into(),
+            account: None,
             name: None,
             colour: None,
         },
@@ -268,7 +279,7 @@ async fn fetched(
 
 async fn icloud_home(server: &MockServer) -> (Parts, Calendar) {
     let (parts, _) = parts_at(FakeTools::default(), dav(server));
-    parts.icloud.keys.keep(ANN, Some(&login())).unwrap();
+    parts.icloud.keys.keep(ANN, &login()).unwrap();
     let home = added(
         parts.store.as_ref(),
         new_calendar(
@@ -692,4 +703,71 @@ async fn the_postgres_calendars_keep_an_icloud_calendars_resources() {
         },
     )
     .await;
+}
+
+#[tokio::test]
+async fn several_apple_ids_are_kept_side_by_side_and_each_calendar_reads_with_its_own() {
+    let server = MockServer::start().await;
+    discovery(&server).await;
+    let (parts, _) = parts_at(FakeTools::default(), dav(&server));
+    let store = parts.store.as_ref();
+    let other = Login {
+        apple_id: "ann.work@icloud.com".into(),
+        password: "zzzz-zzzz-zzzz-zzzz".into(),
+    };
+    parts.icloud.keys.keep(ANN, &login()).unwrap();
+    parts.icloud.keys.keep(ANN, &other).unwrap();
+    let listed = icloud::accounts(&parts.icloud, store, ANN).await.unwrap();
+    let said: Vec<(&str, bool)> = listed
+        .accounts
+        .iter()
+        .map(|a| (a.account.as_str(), a.problem.is_some()))
+        .collect();
+    assert_eq!(
+        said,
+        [(APPLE_ID, false), ("ann.work@icloud.com", true)],
+        "each Apple ID is listed with its own calendars or its own problem"
+    );
+    let refused = ops::add(
+        &parts,
+        ANN,
+        "atlas",
+        Adding::Caldav {
+            calendar: "Club".into(),
+            account: Some("someone@icloud.com".into()),
+            name: None,
+            colour: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refused.said().contains("isn't connected"),
+        "{}",
+        refused.said()
+    );
+    let club = ops::add(
+        &parts,
+        ANN,
+        "atlas",
+        Adding::Caldav {
+            calendar: "Club".into(),
+            account: Some(APPLE_ID.to_uppercase()),
+            name: None,
+            colour: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(&club.source, Source::Caldav { account, .. } if account == APPLE_ID));
+
+    icloud::forget(&parts.icloud, ANN, "ann.work@icloud.com").unwrap();
+    let left: Vec<String> = parts
+        .icloud
+        .keys
+        .logins(ANN)
+        .into_iter()
+        .map(|l| l.apple_id)
+        .collect();
+    assert_eq!(left, [APPLE_ID], "forgetting one Apple ID keeps the other");
 }

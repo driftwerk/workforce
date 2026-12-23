@@ -324,12 +324,15 @@ pub struct Synced {
 }
 
 /// One resource of a CalDAV calendar as last fetched: where it is, its
-/// version, and the UID of the event it holds.
+/// version, the UID of the event it holds, and the time zones it names
+/// that aren't known.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub href: String,
     pub etag: String,
     pub uid: String,
+    #[serde(default)]
+    pub unknown: Vec<String>,
 }
 
 #[async_trait]
@@ -409,6 +412,8 @@ pub trait CalendarStore: OwnedRows {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<Vec<(Uuid, Mirrored)>>;
+    /// The kept occurrence of a Mac calendar its [`Mirrored::key`] names.
+    async fn mirrored_at(&self, calendar: Uuid, key: &str) -> Result<Option<Mirrored>>;
     /// When each of `calendars` was last sent from the Mac.
     async fn synced(&self, calendars: &[Uuid]) -> Result<Vec<Synced>>;
 }

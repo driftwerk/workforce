@@ -424,20 +424,30 @@ struct Answer {
 }
 
 impl Answer {
-    async fn read(url: Url, response: reqwest::Response) -> Result<Self, Failed> {
+    async fn read(url: Url, mut response: reqwest::Response) -> Result<Self, Failed> {
         let status = response.status();
         let etag = response
             .headers()
             .get(ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let body = response.bytes().await.map_err(|e| {
-            Failed::Other(format!("iCloud stopped answering: {}.", e.without_url()))
-        })?;
-        if body.len() > MOST_BYTES {
-            return Err(Failed::Other(
-                "iCloud's answer was larger than Desk takes.".into(),
-            ));
+        let too_large = || Failed::Other("iCloud's answer was larger than Desk takes.".into());
+        if response
+            .content_length()
+            .is_some_and(|n| n > MOST_BYTES as u64)
+        {
+            return Err(too_large());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| Failed::Other(format!("iCloud stopped answering: {}.", e.without_url())))?
+        {
+            if body.len() + chunk.len() > MOST_BYTES {
+                return Err(too_large());
+            }
+            body.extend_from_slice(&chunk);
         }
         let body = String::from_utf8_lossy(&body).into_owned();
         match status {

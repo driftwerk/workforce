@@ -455,3 +455,98 @@ async fn a_late_or_doubled_answer_is_turned_away() {
     );
     assert!(serde_json::from_value::<Answer>(json!({ "ok": 1, "error": "both" })).is_err());
 }
+
+#[tokio::test]
+async fn an_occurrence_moved_off_its_date_is_looked_for_where_it_is_now() {
+    let (parts, _) = parts(FakeTools::default());
+    let desk = FakeDesk::granted(json!([]));
+    let carrying = carried(&desk, &parts.mac).await;
+    let home = added(
+        parts.store.as_ref(),
+        new_calendar(ANN, on_mac("iCloud", "cal-home"), "Home"),
+    )
+    .await;
+    let original = utc(2026, 12, 22, 9, 0);
+    let moved = Mirrored {
+        uid: Some("u4".into()),
+        occurrence: Some(original),
+        event: event("d4", timed(utc(2026, 12, 29, 9, 0), 30)),
+    };
+    let kept = Mirrored {
+        occurrence: Some(utc(2026, 12, 23, 9, 0)),
+        event: event("d4", timed(utc(2026, 12, 23, 9, 0), 30)),
+        ..moved.clone()
+    };
+    let synced = Synced {
+        calendar: home.id,
+        from: at(0),
+        to: at(60 * 24 * 60),
+        at: Utc::now(),
+    };
+    for occurrence in [original, utc(2026, 12, 23, 9, 0)] {
+        parts
+            .store
+            .mirror(&synced, &[moved.clone(), kept.clone()])
+            .await
+            .unwrap();
+        mac::write(
+            &parts,
+            &home,
+            mac::Change::Delete {
+                event: "d4".into(),
+                scope: Scope::This,
+                occurrence: Some(occurrence),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let asked = desk.asked();
+    assert_eq!(
+        (&asked[0]["occurrence"], &asked[0]["starts"]),
+        (
+            &json!("2026-12-22T09:00:00Z"),
+            &json!("2026-12-29T09:00:00Z")
+        ),
+        "the moved one is looked for where it is now, too"
+    );
+    assert!(
+        asked[1].get("starts").is_none(),
+        "one on its own date needs nothing more"
+    );
+    carrying.abort();
+}
+
+#[tokio::test]
+async fn a_hub_that_isnt_the_macs_carries_nothing_for_it() {
+    let (mut parts, _) = parts(FakeTools::default());
+    parts.mac = Arc::new(Link::of(|| false));
+    let desk = FakeDesk::granted(json!([]));
+    let carrying = desk.carry(Arc::clone(&parts.mac));
+    let refused = mac::offer(&parts, ANN).await.unwrap_err();
+    assert_eq!(refused.said(), mac::NOT_HERE);
+    let home = added(
+        parts.store.as_ref(),
+        new_calendar(ANN, on_mac("iCloud", "cal-home"), "Home"),
+    )
+    .await;
+    let done = mac::write(
+        &parts,
+        &home,
+        mac::Change::Delete {
+            event: "d1".into(),
+            scope: Scope::This,
+            occurrence: None,
+        },
+    )
+    .await;
+    assert_eq!(done.unwrap_err(), mac::NOT_HERE);
+    assert!(desk.asked().is_empty());
+    carrying.abort();
+}
+
+#[test]
+fn write_only_access_says_to_choose_full_access() {
+    let access: Access = serde_json::from_value(json!("writeOnly")).unwrap();
+    assert!(access.said().unwrap().contains("Full Access"));
+}

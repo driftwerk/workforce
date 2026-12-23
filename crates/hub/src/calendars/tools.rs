@@ -122,7 +122,7 @@ tools take), name, where it comes from (Desk, a Google account, a subscribed lin
 iCloud), whether it's shown and can be written to, and their saved views. `google: true` also \
 lists the Google accounts they connected and each account's calendars; `mac: true` the calendars \
 of the Mac Desk runs on (whatever accounts the Mac keeps: iCloud, Google, Exchange, subscribed); \
-`icloud: true` the calendars of their connected Apple ID. Each marks those already added.";
+`icloud: true` the calendars of each Apple ID they connected. Each marks those already added.";
 
 const EVENTS: &str = "What the person's calendars show between `from` and `to` (at most 92 days; \
 dates or times like 2026-12-24T14:00, read in `zone`, an IANA name such as Europe/London, else \
@@ -141,8 +141,8 @@ Google account's calendars (with no `calendar`, it lists that account's calendar
 already added moves it to this agent); `{ics: {url, name, every_secs?}}` subscribes to a calendar \
 link (webcal, https), checked every 900, 3600 (default) or 86400 seconds; `{mac: {calendar, name?, \
 colour?}}` adds a calendar of the Mac Desk runs on (calendar.list with mac: true shows them); \
-`{icloud: {calendar, name?, colour?}}` adds one of their Apple ID's iCloud calendars, once they \
-connected iCloud in Desk (Calendars › Add a calendar › iCloud by password: never ask for the \
+`{icloud: {calendar, account?, name?, colour?}}` adds an iCloud calendar of one of their Apple IDs \
+(`account`, when they connected several), once they connected iCloud in Desk (Calendars › Add a calendar › iCloud by password: never ask for the \
 password in chat). Colours are 1 to 8.";
 
 const CHANGE: &str = "Rename a calendar, give it another colour (1 to 8), show or hide it, or \
@@ -399,7 +399,7 @@ impl CalendarTool {
                         .map_err(ops::Refusal::said)?);
                 }
                 if ask.icloud {
-                    listed["icloud"] = json!(super::icloud::account(&parts.icloud, store, person)
+                    listed["icloud"] = json!(super::icloud::accounts(&parts.icloud, store, person)
                         .await
                         .map_err(ops::Refusal::said)?);
                 }
@@ -843,7 +843,7 @@ impl Tool for CalendarTool {
             Op::List => json!({ "type": "object", "properties": {
                 "google": { "type": "boolean", "description": "Also list the connected Google accounts and their calendars" },
                 "mac": { "type": "boolean", "description": "Also list the calendars of the Mac Desk runs on" },
-                "icloud": { "type": "boolean", "description": "Also list the connected Apple ID's iCloud calendars" }
+                "icloud": { "type": "boolean", "description": "Also list each connected Apple ID's iCloud calendars" }
             } }),
             Op::Events => {
                 json!({ "type": "object", "properties": window, "required": ["from", "to"] })
@@ -866,7 +866,7 @@ impl Tool for CalendarTool {
                 "google": { "type": "object", "properties": { "account": text, "calendar": text, "name": text, "colour": { "type": "integer" } }, "required": ["account"] },
                 "ics": { "type": "object", "properties": { "url": text, "name": text, "every_secs": { "type": "integer", "enum": [900, 3600, 86400] } }, "required": ["url", "name"] },
                 "mac": { "type": "object", "properties": { "calendar": text, "name": text, "colour": { "type": "integer" } }, "required": ["calendar"] },
-                "icloud": { "type": "object", "properties": { "calendar": text, "name": text, "colour": { "type": "integer" } }, "required": ["calendar"] }
+                "icloud": { "type": "object", "properties": { "calendar": text, "account": text, "name": text, "colour": { "type": "integer" } }, "required": ["calendar"] }
             } }),
             Op::Change => json!({ "type": "object", "properties": {
                 "calendar": calendar,

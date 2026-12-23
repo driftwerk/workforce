@@ -766,7 +766,8 @@ impl CalendarStore for PostgresCalendars {
             .get()
             .await?
             .query(
-                "SELECT href, etag, uid FROM caldav_items WHERE calendar = $1 ORDER BY href",
+                "SELECT href, etag, uid, unknown FROM caldav_items WHERE calendar = $1 \
+                 ORDER BY href",
                 &[&calendar],
             )
             .await?
@@ -775,6 +776,7 @@ impl CalendarStore for PostgresCalendars {
                 href: row.get("href"),
                 etag: row.get("etag"),
                 uid: row.get("uid"),
+                unknown: row.get("unknown"),
             })
             .collect())
     }
@@ -897,6 +899,26 @@ impl CalendarStore for PostgresCalendars {
             .collect()
     }
 
+    async fn mirrored_at(&self, calendar: Uuid, key: &str) -> Result<Option<Mirrored>> {
+        self.pool
+            .get()
+            .await?
+            .query_opt(
+                "SELECT uid, occurrence, event FROM mirrored WHERE calendar = $1 AND key = $2",
+                &[&calendar, &key],
+            )
+            .await?
+            .map(|row| {
+                Ok(Mirrored {
+                    uid: row.get("uid"),
+                    occurrence: row.get("occurrence"),
+                    event: serde_json::from_value(row.get("event"))
+                        .context("reading a Mac calendar's event")?,
+                })
+            })
+            .transpose()
+    }
+
     async fn synced(&self, calendars: &[Uuid]) -> Result<Vec<Synced>> {
         Ok(self
             .pool
@@ -928,14 +950,19 @@ async fn keep_items(
     tx.execute("DELETE FROM caldav_items WHERE calendar = $1", &[&calendar])
         .await?;
     tx.execute(
-        "INSERT INTO caldav_items (calendar, href, etag, uid) \
-         SELECT $1, * FROM UNNEST($2::text[], $3::text[], $4::text[]) \
+        "INSERT INTO caldav_items (calendar, href, etag, uid, unknown) \
+         SELECT $1, h, e, u, ARRAY(SELECT jsonb_array_elements_text(z)) \
+         FROM UNNEST($2::text[], $3::text[], $4::text[], $5::jsonb[]) AS t(h, e, u, z) \
          ON CONFLICT (calendar, href) DO NOTHING",
         &[
             &calendar,
             &items.iter().map(|i| i.href.clone()).collect::<Vec<_>>(),
             &items.iter().map(|i| i.etag.clone()).collect::<Vec<_>>(),
             &items.iter().map(|i| i.uid.clone()).collect::<Vec<_>>(),
+            &items
+                .iter()
+                .map(|i| serde_json::to_value(&i.unknown))
+                .collect::<Result<Vec<_>, _>>()?,
         ],
     )
     .await?;

@@ -101,10 +101,16 @@ struct FreeBody {
     view: Option<Uuid>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct LoginBody {
     apple_id: String,
     password: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AccountQuery {
+    token: Option<String>,
+    account: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -471,10 +477,8 @@ async fn on_mac(
 ) -> Response {
     async {
         let c = caller(&routes, &headers, q.token.as_deref()).await?;
-        if !mac::offered_here() {
-            return Err(ConversationError::Invalid(
-                "This hub isn't the one Desk runs on a Mac, so it has no Mac calendars.".into(),
-            ));
+        if !c.parts.mac.offered() {
+            return Err(ConversationError::Invalid(mac::NOT_HERE.into()));
         }
         let offer = mac::offer(&c.parts, &c.person).await.map_err(refused)?;
         Ok::<_, ConversationError>(Json(offer))
@@ -490,10 +494,10 @@ async fn icloud(
 ) -> Response {
     async {
         let c = caller(&routes, &headers, q.token.as_deref()).await?;
-        let account = super::icloud::account(&c.parts.icloud, c.parts.store.as_ref(), &c.person)
+        let accounts = super::icloud::accounts(&c.parts.icloud, c.parts.store.as_ref(), &c.person)
             .await
             .map_err(refused)?;
-        Ok::<_, ConversationError>(Json(account))
+        Ok::<_, ConversationError>(Json(accounts))
     }
     .await
     .into_response()
@@ -508,11 +512,11 @@ async fn connect_icloud(
     async {
         let c = caller(&routes, &headers, q.token.as_deref()).await?;
         let login = super::icloud::login_of(&body.apple_id, &body.password).map_err(refused)?;
-        let account =
+        let accounts =
             super::icloud::connect(&c.parts.icloud, c.parts.store.as_ref(), &c.person, login)
                 .await
                 .map_err(refused)?;
-        Ok::<_, ConversationError>(Json(account))
+        Ok::<_, ConversationError>(Json(accounts))
     }
     .await
     .into_response()
@@ -521,29 +525,39 @@ async fn connect_icloud(
 async fn forget_icloud(
     State(routes): State<Routes>,
     headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<AccountQuery>,
 ) -> Response {
     async {
         let c = caller(&routes, &headers, q.token.as_deref()).await?;
-        super::icloud::forget(&c.parts.icloud, &c.person).map_err(refused)?;
+        super::icloud::forget(&c.parts.icloud, &c.person, &q.account).map_err(refused)?;
         super::changed(&c.person).await;
-        Ok::<_, ConversationError>(Json(json!({ "removed": true })))
+        let accounts = super::icloud::accounts(&c.parts.icloud, c.parts.store.as_ref(), &c.person)
+            .await
+            .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(accounts))
     }
     .await
     .into_response()
 }
 
-/// The calendars' parts, for Desk.app's own routes.
-fn native_parts(routes: &Routes) -> Option<Parts> {
-    routes.parts.clone().or_else(Parts::of_hub)
-}
-
-fn no_calendars() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({ "error": "this hub keeps no calendars" })),
-    )
-        .into_response()
+/// The calendars' parts, for Desk.app's own routes: only on the hub Desk
+/// runs on a Mac.
+fn native_parts(routes: &Routes) -> Result<Parts, Response> {
+    let parts = routes.parts.clone().or_else(Parts::of_hub).ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "this hub keeps no calendars" })),
+        )
+            .into_response()
+    })?;
+    match parts.mac.offered() {
+        true => Ok(parts),
+        false => Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": mac::NOT_HERE })),
+        )
+            .into_response()),
+    }
 }
 
 /// Desk.app takes the asks waiting for the Mac's calendars.
@@ -558,8 +572,8 @@ async fn take(
         return refused;
     }
     match native_parts(&routes) {
-        Some(parts) => Json(json!({ "calls": parts.mac.take().await })).into_response(),
-        None => no_calendars(),
+        Ok(parts) => Json(json!({ "calls": parts.mac.take().await })).into_response(),
+        Err(refused) => refused,
     }
 }
 
@@ -576,8 +590,9 @@ async fn answer(
     {
         return refused;
     }
-    let Some(parts) = native_parts(&routes) else {
-        return no_calendars();
+    let parts = match native_parts(&routes) {
+        Ok(parts) => parts,
+        Err(refused) => return refused,
     };
     let Ok(answer) = serde_json::from_slice::<Answer>(&body) else {
         return (
@@ -608,10 +623,10 @@ async fn mac_changed(
         return refused;
     }
     match native_parts(&routes) {
-        Some(parts) => {
+        Ok(parts) => {
             mac::resend(&parts);
             StatusCode::NO_CONTENT.into_response()
         }
-        None => no_calendars(),
+        Err(refused) => refused,
     }
 }

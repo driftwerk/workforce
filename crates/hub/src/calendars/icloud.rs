@@ -1,6 +1,6 @@
-//! iCloud calendars by CalDAV, for a hub that isn't on the Mac: the
-//! person's Apple ID and app-specific password kept in their own vault
-//! tier, never in Postgres and never in an agent's hands; the Apple ID's
+//! iCloud calendars by CalDAV, for a hub that isn't on the Mac: each of the
+//! person's Apple IDs and its app-specific password kept in their own vault
+//! tier, never in Postgres and never in an agent's hands; each Apple ID's
 //! calendars; each calendar kept fresh in the background as calendar links
 //! are, by sync token where iCloud gives one and by each resource's
 //! version otherwise; and changes written back only over the version read.
@@ -29,65 +29,42 @@ pub const EVERY_SECS: i32 = 900;
 const BACK: TimeDelta = TimeDelta::days(90);
 const AHEAD: TimeDelta = TimeDelta::days(400);
 
-pub const APPLE_ID: &str = "calendars/icloud/apple_id";
-pub const PASSWORD: &str = "calendars/icloud/app_password";
+/// Where each Apple ID's app-specific password is kept, under its Apple ID.
+pub const KEPT_UNDER: &str = "calendars/icloud/";
 
 const NO_LOGIN: &str = "Your iCloud app-specific password isn't in your vault. Add it in Desk: \
      Calendars › Add a calendar › iCloud by password.";
 
-/// Where each person's Apple ID and app-specific password are kept: their
-/// own tier of this hub's vault, or a test's.
+/// Where each person's Apple IDs and app-specific passwords are kept:
+/// their own tier of this hub's vault, or a test's.
 pub trait Keys: Send + Sync {
-    fn login(&self, owner: &str) -> Option<Login>;
-    /// Keeps `login` as the owner's, or forgets theirs when none.
-    fn keep(&self, owner: &str, login: Option<&Login>) -> Result<(), String>;
+    /// The owner's logins, one for each Apple ID.
+    fn logins(&self, owner: &str) -> Vec<Login>;
+    /// Keeps `login` as the owner's, beside any other Apple ID's.
+    fn keep(&self, owner: &str, login: &Login) -> Result<(), String>;
+    /// Forgets the owner's login for `apple_id`.
+    fn forget(&self, owner: &str, apple_id: &str) -> Result<(), String>;
 }
 
 /// The person's own tier of this hub's vault.
 pub struct VaultKeys(pub Arc<AgentRegistry>);
 
 impl VaultKeys {
+    /// The hub's vault, with any other replica's writes picked up.
     fn vault(&self) -> Option<Arc<Vault>> {
-        self.0.default_agent()?.global_vault.clone()
-    }
-}
-
-fn kept_at(owner: &str, path: &str) -> String {
-    crate::desk_connections::key_at(VaultSource::GlobalPerUser, owner, path)
-}
-
-impl Keys for VaultKeys {
-    fn login(&self, owner: &str) -> Option<Login> {
-        let vault = self.vault()?;
-        Some(Login {
-            apple_id: vault.get(&kept_at(owner, APPLE_ID))?,
-            password: vault.get(&kept_at(owner, PASSWORD))?,
-        })
+        let vault = self.0.default_agent()?.global_vault.clone()?;
+        if let Err(e) = vault.sync() {
+            tracing::warn!(target: "calendars", error = %format!("{e:#}"), "the vault couldn't be brought up to date");
+        }
+        Some(vault)
     }
 
-    fn keep(&self, owner: &str, login: Option<&Login>) -> Result<(), String> {
+    fn write(&self, owner: &str, op: VaultOp<'_>) -> Result<(), String> {
         let vault = self
             .vault()
             .ok_or_else(|| "This hub keeps no vault, so it can't keep a password.".to_string())?;
-        let (id, password) = (kept_at(owner, APPLE_ID), kept_at(owner, PASSWORD));
-        let ops: Vec<VaultOp<'_>> = match login {
-            Some(l) => vec![
-                VaultOp::Set {
-                    path: &id,
-                    value: &l.apple_id,
-                },
-                VaultOp::Set {
-                    path: &password,
-                    value: &l.password,
-                },
-            ],
-            None => vec![
-                VaultOp::Delete { path: &id },
-                VaultOp::Delete { path: &password },
-            ],
-        };
         vault
-            .apply(&ops, VaultActor::User(owner))
+            .apply(&[op], VaultActor::User(owner))
             .map(|_| ())
             .map_err(|e| {
                 tracing::warn!(target: "calendars", error = %format!("{e:#}"), "an iCloud password couldn't be kept");
@@ -96,13 +73,60 @@ impl Keys for VaultKeys {
     }
 }
 
-/// iCloud's CalDAV, and where each person's login is kept.
+/// Where the owner's password for `apple_id` is kept.
+fn kept_at(owner: &str, apple_id: &str) -> String {
+    crate::desk_connections::key_at(
+        VaultSource::GlobalPerUser,
+        owner,
+        &format!("{KEPT_UNDER}{}", apple_id.to_lowercase()),
+    )
+}
+
+impl Keys for VaultKeys {
+    fn logins(&self, owner: &str) -> Vec<Login> {
+        let Some(vault) = self.vault() else {
+            return Vec::new();
+        };
+        let under = kept_at(owner, "");
+        vault
+            .list(Some(&under))
+            .into_iter()
+            .filter_map(|path| {
+                let apple_id = path
+                    .strip_prefix(&under)
+                    .filter(|id| !id.is_empty() && !id.contains('/'))?;
+                Some(Login {
+                    apple_id: apple_id.to_string(),
+                    password: vault.get(&path)?,
+                })
+            })
+            .collect()
+    }
+
+    fn keep(&self, owner: &str, login: &Login) -> Result<(), String> {
+        let path = kept_at(owner, &login.apple_id);
+        self.write(
+            owner,
+            VaultOp::Set {
+                path: &path,
+                value: &login.password,
+            },
+        )
+    }
+
+    fn forget(&self, owner: &str, apple_id: &str) -> Result<(), String> {
+        let path = kept_at(owner, apple_id);
+        self.write(owner, VaultOp::Delete { path: &path })
+    }
+}
+
+/// iCloud's CalDAV, and where each person's logins are kept.
 pub struct Icloud {
     pub dav: Dav,
     pub keys: Arc<dyn Keys>,
 }
 
-/// One of the Apple ID's calendars, as Desk offers it.
+/// One of an Apple ID's calendars, as Desk offers it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Offered {
     pub id: String,
@@ -113,14 +137,19 @@ pub struct Offered {
     pub added: Option<Uuid>,
 }
 
-/// The person's Apple ID, if they connected one, and its calendars.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+/// One Apple ID the person connected, and its calendars.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Account {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
+    pub account: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
     pub calendars: Vec<Offered>,
+}
+
+/// Every Apple ID the person connected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Accounts {
+    pub accounts: Vec<Account>,
 }
 
 fn offered(remote: Vec<caldav::Remote>, added: &[Calendar], apple_id: &str) -> Vec<Offered> {
@@ -130,11 +159,8 @@ fn offered(remote: Vec<caldav::Remote>, added: &[Calendar], apple_id: &str) -> V
             added: added
                 .iter()
                 .find(|c| {
-                    c.source
-                        == Source::Caldav {
-                            account: apple_id.to_string(),
-                            calendar: r.href.clone(),
-                        }
+                    matches!(&c.source, Source::Caldav { account, calendar }
+                        if account.eq_ignore_ascii_case(apple_id) && *calendar == r.href)
                 })
                 .map(|c| c.id),
             colour: r.colour.as_deref().map_or(1, nearest_colour),
@@ -160,114 +186,147 @@ pub fn login_of(apple_id: &str, password: &str) -> Result<Login, Refusal> {
         ("", _) => Err(Refusal::Invalid(
             "Give the Apple ID's email address.".into(),
         )),
-        (id, _) if !id.contains('@') || id.chars().any(char::is_whitespace) => Err(
-            Refusal::Invalid("An Apple ID is an email address, like name@icloud.com.".into()),
-        ),
+        (id, _) if !id.contains('@') || id.contains('/') || id.chars().any(char::is_whitespace) => {
+            Err(Refusal::Invalid(
+                "An Apple ID is an email address, like name@icloud.com.".into(),
+            ))
+        }
         (_, "") => Err(Refusal::Invalid(
             "Paste the app-specific password you made for Desk.".into(),
         )),
         (id, _) => Ok(Login {
-            apple_id: id.to_string(),
+            apple_id: id.to_lowercase(),
             password,
         }),
     }
 }
 
-/// The owner's Apple ID and its calendars, as iCloud lists them now.
-pub async fn account(
+/// The owner's Apple IDs and their calendars, as iCloud lists them now.
+pub async fn accounts(
     icloud: &Icloud,
     store: &dyn CalendarStore,
     owner: &str,
-) -> Result<Account, Refusal> {
-    let Some(login) = icloud.keys.login(owner) else {
-        return Ok(Account::default());
-    };
+) -> Result<Accounts, Refusal> {
+    let logins = icloud.keys.logins(owner);
+    if logins.is_empty() {
+        return Ok(Accounts::default());
+    }
     let added = store
         .calendars(owner)
         .await
         .map_err(|e| Refusal::Broken(super::sources::unread(&e)))?;
-    Ok(match icloud.dav.calendars(&login).await {
-        Ok(remote) => Account {
-            calendars: offered(remote, &added, &login.apple_id),
-            account: Some(login.apple_id),
-            problem: None,
-        },
-        Err(failed) => Account {
-            account: Some(login.apple_id),
-            problem: Some(failed.said()),
-            calendars: Vec::new(),
-        },
+    let listed = futures::future::join_all(logins.iter().map(|l| icloud.dav.calendars(l))).await;
+    Ok(Accounts {
+        accounts: logins
+            .into_iter()
+            .zip(listed)
+            .map(|(login, listed)| match listed {
+                Ok(remote) => Account {
+                    calendars: offered(remote, &added, &login.apple_id),
+                    account: login.apple_id,
+                    problem: None,
+                },
+                Err(failed) => Account {
+                    account: login.apple_id,
+                    problem: Some(failed.said()),
+                    calendars: Vec::new(),
+                },
+            })
+            .collect(),
     })
 }
 
-/// Checks `login` with iCloud, then keeps it as the owner's; their
-/// calendars.
+/// Checks `login` with iCloud, then keeps it beside the owner's other Apple
+/// IDs; all their calendars.
 pub async fn connect(
     icloud: &Icloud,
     store: &dyn CalendarStore,
     owner: &str,
     login: Login,
-) -> Result<Account, Refusal> {
+) -> Result<Accounts, Refusal> {
     icloud
         .dav
         .calendars(&login)
         .await
         .map_err(|f| refused(&f))?;
+    icloud.keys.keep(owner, &login).map_err(Refusal::Broken)?;
+    super::changed(owner).await;
+    accounts(icloud, store, owner).await
+}
+
+/// Forgets the owner's password for `apple_id`; its calendars stay, and
+/// say they need it again.
+pub fn forget(icloud: &Icloud, owner: &str, apple_id: &str) -> Result<(), Refusal> {
     icloud
         .keys
-        .keep(owner, Some(&login))
-        .map_err(Refusal::Broken)?;
-    super::changed(owner).await;
-    account(icloud, store, owner).await
+        .forget(owner, apple_id.trim())
+        .map_err(Refusal::Broken)
 }
 
-/// Forgets the owner's Apple ID and password; their iCloud calendars stay,
-/// and say they need it again.
-pub fn forget(icloud: &Icloud, owner: &str) -> Result<(), Refusal> {
-    icloud.keys.keep(owner, None).map_err(Refusal::Broken)
-}
-
-/// The owner's login, which must be for `apple_id`.
+/// The owner's login for `apple_id`.
 fn login_for(icloud: &Icloud, owner: &str, apple_id: &str) -> Result<Login, String> {
-    let login = icloud.keys.login(owner).ok_or(NO_LOGIN)?;
-    match login.apple_id.eq_ignore_ascii_case(apple_id) {
-        true => Ok(login),
-        false => Err(format!(
-            "This calendar is the Apple ID {apple_id}'s, but your vault holds {}'s password. \
-             Connect {apple_id} again in Desk to read it.",
-            login.apple_id
-        )),
-    }
+    icloud
+        .keys
+        .logins(owner)
+        .into_iter()
+        .find(|l| l.apple_id.eq_ignore_ascii_case(apple_id))
+        .ok_or_else(|| {
+            format!(
+                "This calendar is the Apple ID {apple_id}'s, and your vault holds no password \
+                 for it. Connect {apple_id} again in Desk: Calendars › Add a calendar › iCloud \
+                 by password."
+            )
+        })
 }
 
-/// The owner's iCloud calendar `wanted` (its address or its name), to add.
+/// The owner's iCloud calendar `wanted` (its address or its name), of the
+/// Apple ID `account` when said, else of any they connected; to add.
 pub async fn calendar_of(
     icloud: &Icloud,
     owner: &str,
+    account: Option<&str>,
     wanted: &str,
 ) -> Result<(Login, caldav::Remote), Refusal> {
-    let login = icloud
+    let logins: Vec<Login> = icloud
         .keys
-        .login(owner)
-        .ok_or_else(|| Refusal::Invalid(NO_LOGIN.into()))?;
-    let found = icloud
-        .dav
-        .calendars(&login)
-        .await
-        .map_err(|f| refused(&f))?
+        .logins(owner)
         .into_iter()
-        .find(|r| r.href == wanted || r.name.eq_ignore_ascii_case(wanted.trim()))
-        .ok_or_else(|| {
-            Refusal::Missing(format!(
-                "Your iCloud ({}) has no calendar called \"{wanted}\".",
-                login.apple_id
-            ))
-        })?;
-    Ok((login, found))
+        .filter(|l| account.is_none_or(|a| l.apple_id.eq_ignore_ascii_case(a.trim())))
+        .collect();
+    if logins.is_empty() {
+        return Err(Refusal::Invalid(match account {
+            Some(a) => format!("{a} isn't connected. {NO_LOGIN}"),
+            None => NO_LOGIN.into(),
+        }));
+    }
+    for login in &logins {
+        let found = icloud
+            .dav
+            .calendars(login)
+            .await
+            .map_err(|f| refused(&f))?
+            .into_iter()
+            .find(|r| r.href == wanted || r.name.eq_ignore_ascii_case(wanted.trim()));
+        if let Some(found) = found {
+            return Ok((login.clone(), found));
+        }
+    }
+    Err(Refusal::Missing(format!(
+        "Your iCloud ({}) has no calendar called \"{wanted}\".",
+        logins
+            .iter()
+            .map(|l| l.apple_id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )))
 }
 
-fn root(id: &str) -> &str {
-    id.split('/').next().unwrap_or(id)
+/// The UID the first event of the iCalendar `text` has.
+fn uid_in(text: &str) -> Option<String> {
+    icalendar::Calendar::from_str(text)
+        .ok()?
+        .events()
+        .find_map(|e| e.get_uid().map(str::to_string))
 }
 
 /// `events` and `items` once `read` (resources read again) and `removed`
@@ -286,19 +345,20 @@ fn merged(
     let parsed: Vec<(Item, Vec<Event>)> = read
         .iter()
         .filter_map(|r| {
-            let (events, _) = super::ics::parse(r.text.as_deref()?).ok()?;
-            let uid = root(&events.first()?.id).to_string();
+            let text = r.text.as_deref()?;
+            let (events, unknown) = super::ics::parse(text).ok()?;
             Some((
                 Item {
                     href: r.href.clone(),
                     etag: r.etag.clone(),
-                    uid,
+                    uid: uid_in(text)?,
+                    unknown,
                 },
                 events,
             ))
         })
         .collect();
-    let gone_uids: HashSet<String> = items
+    let gone_uids: Vec<String> = items
         .iter()
         .filter(|i| gone.contains(i.href.as_str()))
         .map(|i| i.uid.clone())
@@ -311,11 +371,19 @@ fn merged(
     (
         events
             .into_iter()
-            .filter(|e| !gone_uids.contains(root(&e.id)))
+            .filter(|e| !gone_uids.iter().any(|uid| super::ics::of_uid(&e.id, uid)))
             .chain(new_events.into_iter().flatten())
             .collect(),
         kept_items.chain(new_items).collect(),
     )
+}
+
+/// What the time zones `items` name that Desk doesn't know say.
+fn unknown_in(items: &[Item]) -> Option<String> {
+    let mut unknown: Vec<String> = items.iter().flat_map(|i| i.unknown.clone()).collect();
+    unknown.sort();
+    unknown.dedup();
+    super::ics::unknown_note(&unknown)
 }
 
 /// What a read of a CalDAV calendar found.
@@ -436,7 +504,7 @@ pub async fn settled(
             ctag,
         }) => Settled::Fetched {
             events,
-            note: None,
+            note: unknown_in(&items),
             etag: token,
             modified: ctag,
             items: Some(items),
@@ -841,7 +909,7 @@ async fn edited(
         .await
         .map_err(|e| Failed::Other(super::sources::unread(&e)))?
         .into_iter()
-        .find(|i| i.uid == root(event))
+        .find(|i| super::ics::of_uid(event, &i.uid))
         .ok_or_else(|| {
             Failed::Other("That event isn't on this iCloud calendar any more.".into())
         })?;

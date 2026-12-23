@@ -116,14 +116,7 @@ async fn linked(
                 modified,
             } => {
                 let (events, unknown) = ics::parse(&text)?;
-                let note = (!unknown.is_empty()).then(|| {
-                    format!(
-                        "It names time zones Desk doesn't know ({}), so their times are read as \
-                         UTC.",
-                        unknown.join(", ")
-                    )
-                });
-                Ok(Some((events, note, etag, modified)))
+                Ok(Some((events, ics::unknown_note(&unknown), etag, modified)))
             }
         }
     };

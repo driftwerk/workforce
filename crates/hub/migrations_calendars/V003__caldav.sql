@@ -3,5 +3,6 @@ CREATE TABLE caldav_items (
     href text NOT NULL,
     etag text NOT NULL,
     uid text NOT NULL,
+    unknown text[] NOT NULL DEFAULT '{}',
     PRIMARY KEY (calendar, href)
 );

@@ -204,11 +204,13 @@ pub enum Adding {
         name: Option<String>,
         colour: Option<i16>,
     },
-    /// An iCloud calendar of the person's connected Apple ID, by its
-    /// address or name.
+    /// An iCloud calendar of one of the person's connected Apple IDs (of
+    /// `account`, when said), by its address or name.
     #[serde(alias = "icloud")]
     Caldav {
         calendar: String,
+        #[serde(default)]
+        account: Option<String>,
         name: Option<String>,
         colour: Option<i16>,
     },
@@ -473,11 +475,13 @@ pub async fn add(parts: &Parts, owner: &str, agent: &str, adding: Adding) -> Don
         }
         Adding::Caldav {
             calendar,
+            account,
             name,
             colour,
         } => {
             let (login, found) =
-                super::icloud::calendar_of(&parts.icloud, owner, &calendar).await?;
+                super::icloud::calendar_of(&parts.icloud, owner, account.as_deref(), &calendar)
+                    .await?;
             NewCalendar {
                 owner: owner.into(),
                 name: named(name.as_deref().unwrap_or(&found.name))?,
