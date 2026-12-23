@@ -1,0 +1,330 @@
+# Agents talk to agents directly, and to people over Slack (DW-1020)
+
+## Design brief (verbatim)
+
+> Please design a full solution correctly and ensure you don't miss anything or cause any bugs and you handle any edge cases.
+> Please design a robust, elegant, production quality engineering solution that employs idiomatic code using a functional programming style and follows the existing codebase tech patterns.
+> Please make sure to design the most elegant and best solution possible from both a code and an architectural perspective
+> Please ensure you specify that there should be no todos or partial implementations and make sure to design appropriate tests.
+> Please ensure the design specifies to not write any comments that are not absolutely needed and to not create excess code duplication.
+
+## Implementation brief (verbatim, for every phase)
+
+> Please implement all changes correctly and ensure you don't miss anything or cause any bugs and you handle any edge cases. Please implement robust, elegant, production quality idiomatic code using a functional programming style and follows the existing codebase tech patterns. Please make sure to implement the most elegant and best solution possible from both a code and an architectural perspective Please ensure you do not introduce todos or partial implementations and make sure to implement appropriate tests that all pass and the code all compiles and there are no fmt or linting/format/build issues. Please do not add any comments that are not absolutely needed and please make sure to not create excess code duplication.
+
+## Goal
+
+Today, when Desk (the person's boss agent on this computer's hub) needs something from an agent on another hub, it opens Slack in Desk's Chrome and types. That is slow and fragile, the person can't see it well, and anyone reading the Slack message can't tell it is from an agent.
+
+1. **Agents talk to agents directly**, hub to hub. The first contact between two agents asks the person first. The conversation shows in the boss chat, and the person can step in or stop it.
+2. **Slack is connected to this computer's hub by signing in**: no keys to paste. Agents read the person's direct messages, mentions and chosen channels. They send only with the person's OK (by default), and every message says "Desk, on <name>'s behalf".
+3. **Chrome is the last resort.** Desk uses a connection first, then the other agent directly, and Chrome only for an app with neither. When it does use Chrome, it says so and offers to connect the app.
+
+Approved mockups: <https://claude.ai/artifact/5CPvNvXqP8ZXQfxvKSmXyp>, screens A to G. Their colours are placeholders: Desk's theme tokens are used. "Kingsley" in the mockups stands for the account's display name.
+
+## Rules for every phase
+
+- No TODOs and no partial implementations. Every PR ships whole and tested.
+- Idiomatic, functional Rust and TypeScript that follow the patterns named below. No comment that isn't strictly needed. No duplicated code.
+- Migrations are additive: a new schema in a new `migrations_<name>/` directory, or new nullable or defaulted columns. An applied migration is never edited. `migrations.lock` only gains lines.
+- Every piece of state lives in Postgres. No in-memory queue, waiter or lease carries anything that matters, so every flow works on two or more hub replicas. Background work is claimed with a lease row (the `needs_you_polls` pattern).
+- Secrets are never logged, put in events or shown, and never put in Postgres. Tokens stay in the vault. Errors are logged with their words redacted (`redact_secrets`).
+- No write calls against real Slack in tests. Every provider is reached through a trait with a fake in tests.
+- Plain words everywhere the person reads. No bare ids.
+
+## What exists, and what this reuses
+
+| Need | Existing piece |
+| --- | --- |
+| Reach an agent on another hub as the person | **Linked hubs** (`desk_board_sync.rs`, `sync_hubs`): the local hub keeps the person's `wfr_` remote MCP token for each linked hub in its vault at `users/<person>/desk/hubs/<hub>/remote_mcp`, and calls that hub's `/mcp` with `HubRemote`. Desk mints and keeps that token itself (`hub_io.rs`, `MINT_PATH`), with no pasting. |
+| Talk to an agent there | The remote hub's `agent.chat`, `agent.poll` and `agent.history` (`remote_mcp/agent_tools.rs`), the same tools `wf.*` reaches from Claude Code. |
+| Tell the person's Desk something changed | `DeskSignal` and the hub link (`desk_surface/link.rs`), relayed to every replica by `session_push`. |
+| Put a card in the boss chat whose state is read live | `DeskMark.batch` (an id only, read live at `GET /api/approvals/batches/{id}`). |
+| Wake a boss with something to act on | The boss inbox (`boss/store.rs` `NewNotice`, `BossBus::kick`). |
+| Fence outside text for a model | `wrap_external_content` (`agent-runtime/src/security/external_content.rs`). |
+| Ask before writing somewhere, with "Always allow" per destination | The surface gate (`apply_surface_gate`) and its allow list (`surface_allows.rs`, schema `surface`, `GET|DELETE /api/desk/allows`). |
+| Sign in to a service on the person's own app | Connections (`desk_connections/app.rs`): PKCE, loopback callback, state checked, tokens in the vault. |
+| Read Slack as the person | The Slack adapter's per-user tokens, `users/<id>/skills/slack/<workspace>/user_token`, and Needs you's Slack source (DW-972 §5.6). |
+
+## Part 1: agents talk to agents
+
+### 1.1 Words
+
+- A **talk** is one conversation between a local agent (`agent`, Desk's boss or any agent on this hub) and an agent on a linked hub (`peer`), for one person, about one purpose.
+- A **pair** is (person, agent, hub origin, peer). The origin is the linked hub's `scheme://host[:port]`, read from `sync_hubs.url` when the person allows the talk. It is never `hub_id_for_url`, which is lossy. A linked hub whose address changes is a new pair, so it asks again.
+- A **grant** is the person's OK for a pair: `once` (this talk only), `always`, or `until` a time.
+
+### 1.2 Who decides (anti-forgery)
+
+- A model can only make a **request**: a talk in `asking`. No tool, no agent text, no remote reply and no `approval.decide` can move a talk out of `asking`.
+- Allow once, Allow for this pair and No are recorded only by `POST /api/desk/agent-talks/{id}/decide`. That route is authenticated as the talk's person: their identity, or their paired device, as `surface_allows::reader` resolves it. A request for anyone else's talk is a 404.
+- The chat row carries only the talk's id (`DeskMark.talk`). Desk reads the talk's live state from the hub. Nothing in any message's text can act as a decision.
+- The remote agent's words are kept as `peer` messages and are given to the local model fenced with `wrap_external_content`, from "agent <peer> on <hub>". They are never the person's words. The person's own words (stepping in) are kept as `person` messages and given as theirs.
+- The remote hub only ever sees the person's own `wfr_` token. The talk can reach nothing there that the person can't.
+- A grant is revocable at once (§1.6). Revoking stops that pair's open talks in the same transaction.
+- A `No` holds for a day: the same pair can't ask again within 24 hours (`REFUSED_FOR`).
+
+### 1.3 State (schema `talks`, `crates/hub/migrations_talks/V001__talks.sql`)
+
+```sql
+CREATE SCHEMA IF NOT EXISTS talks;
+CREATE TABLE talks.grants (
+    id          UUID PRIMARY KEY,
+    person      TEXT NOT NULL,
+    agent       TEXT NOT NULL,
+    hub         TEXT NOT NULL,
+    origin      TEXT NOT NULL,
+    peer        TEXT NOT NULL,
+    scope       TEXT NOT NULL CHECK (scope IN ('once', 'always', 'until')),
+    until       TIMESTAMPTZ,
+    talk        UUID,
+    created_at  TIMESTAMPTZ NOT NULL,
+    revoked_at  TIMESTAMPTZ,
+    CHECK ((scope = 'until') = (until IS NOT NULL)),
+    CHECK ((scope = 'once') = (talk IS NOT NULL))
+);
+CREATE UNIQUE INDEX grants_pair ON talks.grants (person, agent, origin, peer)
+    WHERE revoked_at IS NULL AND scope <> 'once';
+CREATE TABLE talks.talks (
+    id            UUID PRIMARY KEY,
+    person        TEXT NOT NULL,
+    agent         TEXT NOT NULL,
+    hub           TEXT NOT NULL,
+    origin        TEXT,
+    peer          TEXT NOT NULL,
+    purpose       TEXT NOT NULL,
+    shares        JSONB NOT NULL DEFAULT '[]',
+    state         TEXT NOT NULL CHECK (state IN ('asking', 'open', 'declined', 'lapsed',
+                      'stopped', 'ended', 'failed')),
+    why           TEXT,
+    grant_id      UUID,
+    boss          UUID,
+    remote_session TEXT,
+    remote_turn   TEXT,
+    ends_at       TIMESTAMPTZ,
+    next_at       TIMESTAMPTZ,
+    lease_until   TIMESTAMPTZ,
+    failures      INT NOT NULL DEFAULT 0,
+    created_at    TIMESTAMPTZ NOT NULL,
+    updated_at    TIMESTAMPTZ NOT NULL
+);
+CREATE TABLE talks.messages (
+    talk     UUID NOT NULL REFERENCES talks.talks (id) ON DELETE CASCADE,
+    seq      INT NOT NULL,
+    speaker  TEXT NOT NULL CHECK (speaker IN ('agent', 'peer', 'person', 'hub')),
+    text     TEXT NOT NULL,
+    state    TEXT NOT NULL CHECK (state IN ('queued', 'sent', 'kept', 'dropped')),
+    at       TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (talk, seq)
+);
+CREATE TABLE talks.settings (
+    person              TEXT PRIMARY KEY,
+    stop_after_minutes  INT CHECK (stop_after_minutes IS NULL OR stop_after_minutes BETWEEN 5 AND 1440),
+    tell_on_start       BOOLEAN NOT NULL DEFAULT TRUE,
+    show_in_chat        BOOLEAN NOT NULL DEFAULT TRUE,
+    own_hubs_free       BOOLEAN NOT NULL DEFAULT FALSE,
+    own_hubs            TEXT[] NOT NULL DEFAULT '{}'
+);
+```
+
+Plus the indexes the queries need: talks by (person, state), talks due (`next_at` where state is `open`), messages by talk.
+
+- `boss` is the boss conversation the talk was asked from, when it was a conversing boss's turn (`boss::this_turns`). Replies wake it (§1.8).
+- `remote_session` is the remote `agent.chat` session the talk continues; `remote_turn` the remote turn still running, if any.
+- `ends_at` is when an open talk stops by itself (`stop_after_minutes` when it opened; none when that is off).
+- Messages: `queued` (an agent's or the person's, not yet sent), `sent`, `kept` (a peer's reply or a hub line, never sent), `dropped` (queued when the talk stopped).
+- A missing settings row is the defaults: stop after 30 minutes, tell on start, show in chat, every new pair asks.
+
+**Talk states.**
+
+```
+asking --decide once|pair--> open --stop--> stopped --resume--> open
+asking --decide no--> declined          open --end (agent)--> ended
+asking --24 h unanswered--> lapsed      open --ends_at passes--> stopped (why "time")
+                                         open --grant revoked--> stopped (why "revoked")
+                                         open --hub unlinked, token refused, 5 failures--> failed
+```
+
+`resume` is allowed only for a talk the person stopped, while its grant still covers the pair (a once grant does, for its own talk).
+
+### 1.4 Pure logic (`crates/hub/src/agent_talks/mod.rs`)
+
+Functions over values, tested without Postgres:
+- `Scope::of(choice, until, now)`: the grant a decision makes. `until` in the past or more than a year ahead is refused.
+- `Grant::covers(&self, now)`: active, and `always` or `until > now`. A once grant never covers a new talk.
+- `Limits`: per person at most `OPEN_MAX = 5` talks open or asking, `ASKING_MAX = 3` asking, `STARTS_PER_HOUR = 20` new talks; per talk at most `MESSAGES_MAX = 60` messages; per message at most `TEXT_MAX = 8000` characters; purpose 200; at most 10 shares of 200 each. `Limits::refusal(counts) -> Option<&'static str>` says the first one exceeded, in words.
+- `outbound(text, speaker, display_name)`: what the remote agent is sent. A local agent's message reads "From Desk, <display name>'s agent, on their behalf:\n\n<text>". The person's reads "From <display name>, stepping into this conversation:\n\n<text>". Both have their secrets redacted first (`redact_secrets`). The display name is the account's (`desk_surface::person_name`). Without one, "the person".
+- `fenced(peer, hub, text)`: what the local model reads of a reply.
+
+### 1.5 Routes (`crates/hub/src/agent_talks/routes.rs`)
+
+All are the person's own and merged in `desk_driver::mount` through `hardened`. A hub without Postgres answers 404 `no_talks`.
+
+- `GET /api/desk/agent-talks?open=true`: the person's talks, newest first, each with its last message and its counts.
+- `GET /api/desk/agent-talks/{id}?after=<seq>`: one talk and its messages after `seq`.
+- `POST /api/desk/agent-talks/{id}/decide` `{choice: "once"|"pair"|"no", until?}`. Allowing needs the hub linked with a token (`409 hub_not_linked`, so Desk links it first). It needs the talk still `asking` (`409 decided`, with its state). In one transaction it fixes the talk's `origin`, makes the grant, opens the talk (`ends_at`, `next_at = now`), and queues the first message that was kept with the request.
+- `POST /api/desk/agent-talks/{id}/say` `{text}`: the person steps in. Only on an open talk. Queued for the peer and given to the local agent.
+- `POST /api/desk/agent-talks/{id}/stop` and `/resume`.
+- `GET /api/desk/agent-grants`: the person's pairs, each with what they talked about (the purposes of its last three talks) and when they last talked.
+- `DELETE /api/desk/agent-grants/{id}`: revoke, or remove a once grant. Stops that pair's open talks.
+- `GET|PUT /api/desk/agent-talks/settings`.
+
+Every change sends `DeskSignal::Talks` ("talks_changed", feature `desk.talks`, personal) to the person's links on every replica. The hello declares `desk.talks` when the store is installed.
+
+### 1.6 The tool (`agents.talk`, `crates/hub/src/agent_talks/tool.rs`)
+
+Registered for every agent on a `[desk]` hub with Postgres. Actions:
+- `peers`: the linked hubs and, for each, the agents the person may reach there (`hub_agents`), with which pairs are already allowed.
+- `start {hub, peer, purpose, shares[], message}`: opens a talk. When a grant covers the pair (or the person frees their own hubs and this is one), the talk opens at once and the first message is sent. Otherwise it is kept `asking`, and its card is posted in the agent's Desk DM with the person: a `DeliveryKind::Question` row whose `DeskMark.talk` is the talk's id. Returns `asking` and tells the agent to tell the person and end its turn.
+- `say {talk, message}`: the next message. Refused unless the talk is open.
+- `read {talk, after?}`: the talk's messages after `after`, peers' fenced.
+- `end {talk}`: the agent ends the talk.
+
+`start` and `say` wait up to `WAIT = 45 s` for the reply, polling the talk's row. They return it if it came, else `waiting`. The reply wakes the agent later either way (§1.8).
+
+### 1.7 The driver (`crates/hub/src/agent_talks/driver.rs`)
+
+One loop per replica, every 2 s and at once when kicked locally. Each pass:
+1. **Claims** due talks: `UPDATE … SET lease_until = now() + 60 s WHERE state = 'open' AND next_at <= now() AND (lease_until IS NULL OR lease_until < now()) … FOR UPDATE SKIP LOCKED LIMIT 8 RETURNING`.
+2. For each claimed talk, re-reads it, and does one step:
+   - past `ends_at`: stops it ("time").
+   - a remote turn running: `agent.poll`. If done, the reply is kept as a `peer` message. If the turn is unknown (the remote replica restarted), it reads `agent.history` on `remote_session` and keeps the last reply after the message sent. If it is waiting on an approval on the remote hub, a `hub` line says so once ("Lattice is waiting for your OK on Patchwork"), and the poll waits.
+   - no remote turn and a queued message: sends it with `agent.chat {agent_id: peer, message: outbound(..), session: remote_session or "new", wait_seconds: 20}`, then marks it `sent` and keeps `remote_session` and `remote_turn`.
+   - nothing to do: `next_at` is cleared.
+3. **Every write checks the state in the same statement** (`… WHERE id = $1 AND state = 'open'`). A Stop or revoke that lands while a call is in flight wins: the late reply is not kept.
+4. Failures back off (`next_at = now() + 2^failures s`, at most 5 minutes). A missing link or a refused token fails the talk at once, with why. Five failures in a row fail it too.
+
+The transport is a trait, so tests use a fake:
+
+```rust
+#[async_trait]
+pub trait Peers: Send + Sync {
+    async fn chat(&self, at: &Linked, peer: &str, message: &str, session: Option<&str>) -> Result<Turn, PeerError>;
+    async fn poll(&self, at: &Linked, turn: &str) -> Result<Turn, PeerError>;
+    async fn last_reply(&self, at: &Linked, session: &str) -> Result<Option<String>, PeerError>;
+}
+```
+
+`HubPeers` builds a `HubRemote` from the linked hub and the person's kept token. `HubRemote::new` gains its caller mark as an argument (`Caller::BoardSync` / `Caller::Agent`). Agent talk is not marked as the board sync, so the remote hub never offers it a program's tools. Nothing new is minted: the token Desk keeps for the linked hub is reused (minting a new device token would revoke the board sync's).
+
+### 1.8 Telling the local agent
+
+When a reply is kept:
+- if the talk has a `boss` conversation, a `NewNotice { kind: Talk, source: "talk", about: "talk:<id>", dedupe: "talk:<id>:<seq>", text }` is recorded and the bus kicks it. The text names the peer, the hub and the talk, and fences the reply. The boss answers with `agents.talk say` or `end`.
+- otherwise the reply is delivered to the agent's Desk DM with the person as a `Notice` row carrying `DeskMark.talk`, and the agent reads it with `read` on its next turn.
+- the person's step-in is given the same way, unfenced, as the person's words.
+
+`NoticeKind::Talk` ("talk", weight Important) is added. `boss/migrations_boss/V017__talk_notices.sql` widens `inbox_kind_check` to accept `talk`, `NOT VALID`, exactly as V007, V008, V013 and V014 did. It only accepts more, rewrites nothing, and an older replica never reads a kind it doesn't know (`pending` filters on `NoticeKind::TEXTS`).
+
+### 1.9 Desk (phase 2)
+
+- **The card** (screen A) is the talk's row in the chat, rendered from `GET /api/desk/agent-talks/{id}` whenever `talks_changed` arrives:
+  - `asking`: "<agent> wants to talk to <peer> on <hub>", with the purpose, what it will share (the shares), what it won't share (fixed text: other chats, files and memory; keys and sign-ins; other workspaces), and Allow once / Allow for this pair / No.
+  - When the hub isn't linked yet, Allow first links it through the existing native mint-and-keep (`hub_io` `MINT_PATH`, `PUT /api/desk/sync-hubs/{id}`), then decides. A hub Desk isn't paired to offers only No, and says why.
+  - After a choice the card folds to one line (screen A, right).
+- **The thread card** (screen B) is the same row once the talk is open: a fold-out with the last three messages, the working line, Open full view and Stop.
+- **The full view** shows both sides, every message, what was shared, the live working line, Stop / Let them carry on, and a box to step in ("What you write here goes to both Desk and <peer>, marked as from you").
+- **Settings → Agents** (screen C): "Agents Desk may talk to" from `GET /api/desk/agent-grants`, with each pair's scope, what they talk about and when they last talked, plus Revoke / Remove / Undo. Below it are the settings (§1.3). Desk keeps `own_hubs` as the person's machines' hubs.
+- The Desk store (`src/talks/`) follows `src/hubs/surface.ts`. Data comes only from the hub; nothing is kept in the app.
+
+### 1.10 A remote agent asks first (phase 6)
+
+A local hub is usually not reachable from the remote one, so the request travels the other way:
+- On the remote hub (same code), the agent calls `agents.talk start` with `peer: "desk"`. Its hub keeps an `asking` talk whose person is the one it works for, and whose agent is the asker. Its link tells that person's Desk (which is paired with it) `talks_changed`. Desk shows "<peer> on <hub> wants to talk to Desk" from that hub's route.
+- On Allow, Desk decides on the remote hub, then asks the local hub to open the mirror talk with the request's purpose (`POST /api/desk/agent-talks/accept {hub, talk}`). The local hub reads the request through `talks.inbound` on the remote MCP and opens a covered talk whose first message is "Desk here: go ahead". From then on the exchange is the same as any talk: the local hub sends and the remote agent replies.
+
+### 1.11 Tests (phase 1)
+
+- Pure: scopes, coverage, limits, outbound attribution and redaction, fencing.
+- Store (`with_test_pool`):
+  - ask / decide (each choice);
+  - a second decide refused;
+  - a once grant covers only its talk;
+  - a pair grant covers the next talk;
+  - an until grant lapses;
+  - revoke stops open talks;
+  - a No blocks the pair for a day;
+  - limits counted in Postgres;
+  - two stores on one pool (two replicas) never both claim a talk, and a Stop between a claim and its write keeps the late reply out.
+- Routes: someone else's talk is a 404; deciding needs a link; each route's shape.
+- Link: `talks_changed` is heard by its person's links alone.
+- Driver with a fake `Peers`: send then poll; an unknown turn falls back to history; an approval on the remote hub gives one hub line; backoff; failure after five; the boss notice recorded once per reply.
+
+## Part 2: Slack, connected to this computer's hub
+
+### 2.1 What changes, and why it is a redesign
+
+Connections today keeps Slack as **one shared bot token** at the Global tier ("Slack holds one connection"), pasted by hand. `app::Kind` knows only Google and FreeAgent. Signing in per person, sending under the person's display name, and holding several workspaces all need that model changed:
+- a Slack connection becomes **one per workspace**, named by its team, instance id `team-<id>`;
+- each connection holds two tokens, both from one sign-in (`oauth.v2.access`):
+  - the person's user token, at `users/<person>/skills/slack/<team>/user_token` (the adapter already reads per-user tokens here);
+  - the workspace's bot token, at `skills/slack/<team>/bot_token`;
+- an existing pasted bot token stays the `default` connection, untouched.
+
+### 2.2 Signing in (phase 3)
+
+- `app::Kind::Slack` joins Google and FreeAgent. Its scopes:
+  - bot: `chat:write`, `im:write`, `users:read`;
+  - user: `im:history`, `mpim:history`, `channels:history`, `groups:history`, `search:read`, `users:read`.
+- Desk ships no Slack app, as for Google: the person's own app is used. **The agent sets it up**: Desk's agent opens `api.slack.com/apps?new_app=1&manifest_json=…` in Desk's Chrome with Desk's manifest. The person presses Create, and the agent keeps the client id and secret through the existing `POST /api/desk/connections/slack/app`. No keys are pasted.
+- Phase 3 starts by checking Slack's current rules for loopback redirect URLs. If Slack refuses `http://127.0.0.1`, the manifest's redirect is a static HTTPS page in the docs site that forwards `code` and `state` to the loopback. The code is useless without the secret in the vault, and the state is checked.
+- "Add another workspace" runs the same sign-in again. Disconnect removes that workspace's tokens alone.
+
+### 2.3 Reading (phase 3)
+
+- What agents may read is kept per person in `slack.reading` (schema `slackrules`, `migrations_slack_rules/V001`): DMs on/off, mentions on/off, and the chosen channels per workspace.
+- Every read tool (`slack.search_messages`, `slack.history`, `slack.thread`) is checked against it in one place, `slack_rules::readable(person, workspace, channel, kind)`. A channel not chosen is refused in words, even one the person can see.
+- Needs you's Slack source (DW-972 §5.6) reads through the signed-in user token, per workspace, with the same rules.
+- **Politeness**:
+  - one replica reads a workspace at a time (a lease row);
+  - each look is at most once a minute;
+  - `Retry-After` on a 429 is obeyed;
+  - failures back off;
+  - user names are cached for an hour;
+  - only DMs, mentions and chosen channels are ever asked for.
+- Answers in chat (screen F) are the messages themselves, each with Open in Slack (`chat.getPermalink`).
+
+### 2.4 Sending (phase 4)
+
+- Messages go **from the workspace's bot**, never with the person's user token. Each carries a context block, "Desk, on <display name>'s behalf". The adapter adds it in `slack.send` and `slack.reply` for every message sent with a person's rules. A tool's input can't remove it. A reply to a DM goes to the bot's own DM with that person.
+- The rule is "Ask before sending" by default, with "Send without asking" or "Never send" per channel or person (`slackrules.sending`). It is checked inside the send tools, for every turn: attended or not, boss or not, Act fully or not.
+- "Ask before sending" holds the draft as a `slack.drafts` row and posts an approval card (screen E) carrying `DeskMark.draft`:
+  - Send: `POST /api/desk/slack/drafts/{id}/send` `{text?}`. An edited text is the person's and is sent as it stands, attribution added.
+  - Don't send.
+  - Don't ask again for this channel or person: sends, and keeps a rule.
+  - The full draft is shown and editable in the card. Like the talk card, only the person's route sends a held draft.
+- "Never send" refuses in words. Every send is audited (who, workspace, channel, length; never the text).
+
+### 2.5 Tests (phases 3 and 4)
+
+- A fake `SlackApi` for:
+  - sign-in exchange;
+  - several workspaces;
+  - reading rules (a channel not chosen is refused);
+  - 429 backoff;
+  - the lease;
+  - drafts held and sent once;
+  - an edited draft;
+  - "don't ask again";
+  - attribution always present;
+  - "never send".
+- No test reaches real Slack.
+
+## Part 3: Chrome is the last resort (phase 5)
+
+- **The order**: the boss prompt (`boss/prompt.rs`) and the Chrome tool's description say it: a connection first, then the agent directly (`agents.talk`), then Chrome.
+- **The hint**: when an agent drives Desk's Chrome (`desk_chrome`) to a host the catalog knows as an app that isn't connected (`teams.microsoft.com` → Teams), the hub records the use in `fallbacks.uses` (`migrations_fallbacks/V001`). It then posts one card per turn, carrying `DeskMark.fallback {app, connector}`: "Desk used Chrome because <app> isn't connected", with Connect it / Not now / Don't suggest for <app>. "Don't suggest" is kept per person and app.
+- Settings shows "Desk used Chrome this week" from `GET /api/desk/fallbacks`.
+- For an app with no connector at all, the card says "no connection exists" and offers no Connect.
+- Tests: host mapping, one card per turn, "don't suggest" holds, the weekly count.
+
+## Phases (small PRs, in order)
+
+1. **Hub: agent talks, grants and approvals.** Two stacked PRs, both into main:
+   - **1a**: the `talks` schema; the pure logic of §1.4; the store; the routes of §1.5; `DeskMark.talk` and `DeskSignal::Talks`. Tests of §1.11 for these.
+   - **1b**: the `agents.talk` tool, `Delivery.talk`, the transport over linked hubs, the driver and the boss notice (§1.6 to §1.8). The driver tests of §1.11.
+2. **Desk**: the approval card, the thread card and full view, step in and Stop, Settings → Agents, linking a hub on Allow (§1.9). `hub.ref` pinned to phase 1.
+3. **Hub**: Slack signed in per person on the local hub, several workspaces, reading rules and politeness, Needs you over it; Desk's Connections page for Slack (screen D).
+4. **Hub and Desk**: sending with asks, the editable draft card, per channel or person rules, attribution (screen E).
+5. **Hub and Desk**: the Chrome fallback hint and the order (screen G).
+6. **Hub and Desk**: a remote agent asks first (§1.10).

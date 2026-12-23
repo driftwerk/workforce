@@ -10,8 +10,9 @@
 //! "message_id", "kind", "place", "spoken"}` per delivery,
 //! `{"type": "floor_changed"}` / `{"type": "usage_changed"}` per change,
 //! `{"type": "channels_changed", "agent_id", "channel"}` when a boss's
-//! work channel or thread begins a turn the person didn't start there, and
-//! `{"type": "pong"}` for each `{"type": "ping"}`.
+//! work channel or thread begins a turn the person didn't start there,
+//! `{"type": "talks_changed"}` when one of their talks between agents
+//! changed, and `{"type": "pong"}` for each `{"type": "ping"}`.
 
 use std::sync::Arc;
 
@@ -46,6 +47,7 @@ enum LinkFrame<'a> {
     ChannelsChanged { agent_id: &'a str, channel: &'a str },
     LibraryChanged,
     CalendarsChanged,
+    TalksChanged,
     Pong,
 }
 
@@ -66,6 +68,7 @@ impl<'a> LinkFrame<'a> {
             },
             DeskSignal::Library => Self::LibraryChanged,
             DeskSignal::Calendars => Self::CalendarsChanged,
+            DeskSignal::Talks => Self::TalksChanged,
         }
     }
 }
@@ -316,6 +319,18 @@ mod tests {
         assert_eq!(
             heard(&theirs, &listener("person-1", false)),
             Some(serde_json::json!({ "type": "notices_changed" }))
+        );
+        assert_eq!(heard(&theirs, &listener("person-2", true)), None);
+        assert_eq!(heard(&hubs, &listener("person-1", true)), None);
+    }
+
+    #[test]
+    fn a_link_hears_only_its_own_persons_talks() {
+        let theirs = BroadcastMessage::desk_signal(DeskSignal::Talks, Some("person-1"));
+        let hubs = BroadcastMessage::desk_signal(DeskSignal::Talks, None);
+        assert_eq!(
+            heard(&theirs, &listener("person-1", false)),
+            Some(serde_json::json!({ "type": "talks_changed" }))
         );
         assert_eq!(heard(&theirs, &listener("person-2", true)), None);
         assert_eq!(heard(&hubs, &listener("person-1", true)), None);
