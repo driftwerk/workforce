@@ -106,7 +106,7 @@ pub fn token_key(person: &str, hub: &str) -> String {
     format!("users/{person}/desk/hubs/{hub}/remote_mcp")
 }
 
-fn read_token(vault: &Vault, person: &str, hub: &str) -> Option<Secret> {
+pub(crate) fn read_token(vault: &Vault, person: &str, hub: &str) -> Option<Secret> {
     vault
         .get(&token_key(person, hub))
         .and_then(|t| Secret::new(&t))

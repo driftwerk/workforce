@@ -209,6 +209,11 @@ pub fn reads_only(tools: &ToolRegistry, skill: &Skills, name: &str, args: &Value
         || always_reads(skill, name, 0)
 }
 
+/// Whether every call of `name`, whatever its arguments, only reads.
+pub fn reads_whatever_asked(skill: &Skills, name: &str) -> bool {
+    always_reads(skill, name, 0)
+}
+
 /// Whether every call of `name`, whatever its arguments, only reads: one of
 /// the adapters' reads, or a wasm skill's tool that reaches no host, keeps
 /// nothing, and may call only such tools itself.
