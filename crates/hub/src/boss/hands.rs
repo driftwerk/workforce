@@ -19,7 +19,7 @@ use workforce_common::channels::desk::DeskScope;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Cadence, Oversight, COMPACT_PERCENT};
 use workforce_common::session::{
-    CompactionConfig, MessageRole, ReservedContext, Session, SessionStore,
+    CompactionConfig, EngineSlot, ReservedContext, Session, SessionStore,
 };
 use workforce_common::trust::TrustLevel;
 use workforce_common::work_use::{self, Work};
@@ -40,6 +40,7 @@ use super::store::{Conversation, Notice};
 use super::transcript::KeptTranscripts;
 use super::{conversation, BossKey, Bosses};
 use crate::agent_turn::AgentTurnRig;
+use crate::cli_session::{ran_in, resumable};
 use crate::coding_session_tool::InFlightGuard;
 use crate::desk_crew::conversing::cards::has_row;
 use crate::desk_crew::CrewHub;
@@ -48,7 +49,7 @@ use crate::hub_core::subscriptions::CliKind;
 use crate::live_turns::{Ending, Shown, Unfreed};
 use crate::serve::AgentService;
 use crate::session_turn_claim::{held, SessionTurnClaim};
-use crate::turn_loop::Compactor;
+use crate::turn_loop::{Compactor, Pass};
 
 /// The session metadata key of where the conversation's context stood when
 /// its last kept turn ended.
@@ -218,16 +219,13 @@ async fn compacted(
         ..config
     };
     let reserved = ReservedContext::default();
-    let restarting = outgrown(&session, crate::cli_session::cli_window(&model), share);
-    let config = match (
+    let restarting = outgrown(&session, &model, share);
+    let pass = match (
         session.needs_compaction(&config, reserved),
         restarting.is_empty(),
     ) {
-        (true, _) => config,
-        (false, false) => match summarising(&session, config, reserved) {
-            Some(config) => config,
-            None => return Ok(()),
-        },
+        (true, _) => Pass::IfNeeded(reserved),
+        (false, false) => Pass::Summary,
         (false, true) => return Ok(()),
     };
     if crate::shutdown::in_progress() {
@@ -247,7 +245,7 @@ async fn compacted(
                 &session.id,
                 config,
                 Some(model),
-                reserved,
+                pass,
                 &restarting,
             ),
         ),
@@ -256,47 +254,32 @@ async fn compacted(
     Ok(())
 }
 
-/// The CLI transcripts of `session` past `share` of `window`, which the
-/// hub's own context of it is small beside: a CLI's turns carry that whole
-/// transcript, so each starts afresh from a summary of the session, and
-/// its work given again, once the session is compacted. Those its newest
-/// summary starts afresh already are left out.
-fn outgrown(session: &Session, window: u32, share: f32) -> Vec<Uuid> {
-    let most = (f64::from(window) * f64::from(share)) as u64;
+/// The CLI transcripts of `session` on `model` past where they start
+/// afresh ([`restart_at`]), which the hub's own context of it is small
+/// beside: a CLI's turns carry that whole transcript, so each starts afresh
+/// from a summary of the session, and its work given again, once the
+/// session is compacted. Those its newest summary starts afresh already are
+/// left out.
+fn outgrown(session: &Session, model: &str, share: f32) -> Vec<Uuid> {
     [CliKind::ClaudeCode, CliKind::Codex]
         .into_iter()
         .filter_map(|cli| session.engine_slot(cli.slot_key()))
-        .filter(|slot| slot.context_tokens > most && !session.restarts_transcript(slot.id))
+        .filter(|slot| {
+            slot.context_tokens > restart_at(slot, model, share)
+                && !session.restarts_transcript(slot.id)
+        })
         .map(|slot| slot.id)
         .collect()
 }
 
-/// What of its context a summary for a CLI transcript to start afresh
-/// from leaves at most: a summary's pass leaves far less, so it never needs
-/// a second.
-const SUMMARISED_SHARE: f64 = 0.9;
-
-/// `config` made to summarise `session` once, as it is now, for a CLI
-/// transcript to start afresh from, though its own context is below where
-/// it would compact: a summary, never a prune, and none when too little is
-/// there to summarise for it to be made without the emergency's cut.
-fn summarising(
-    session: &Session,
-    config: CompactionConfig,
-    reserved: ReservedContext,
-) -> Option<CompactionConfig> {
-    let summarisable = session.messages[..session.keep_from(config.keep_recent_messages)]
-        .iter()
-        .filter(|m| m.role != MessageRole::System || m.is_compaction_summary())
-        .count();
-    let now = f64::from(session.compaction_pressure_tokens(reserved));
-    (summarisable >= config.min_messages_to_compact).then(|| CompactionConfig {
-        compaction_threshold: (now * SUMMARISED_SHARE / f64::from(config.max_context_tokens.max(1)))
-            as f32,
-        max_compaction_passes: 1,
-        prune_tool_outputs: false,
-        ..config
-    })
+/// The context past which transcript `slot` on `model` starts afresh:
+/// `share` of the window it ran in, never below twice what it opened at,
+/// so a restart frees at least half of it, and never past resuming.
+fn restart_at(slot: &EngineSlot, model: &str, share: f32) -> u64 {
+    let window = ran_in(slot, model);
+    let most = (f64::from(window) * f64::from(share)) as u64;
+    most.max(slot.opened_tokens.saturating_mul(2))
+        .min(resumable(window))
 }
 
 /// Keeps the transcripts of `service`'s conversations in `bosses`' store
@@ -951,7 +934,7 @@ fn stopped(cut: Option<Cut>) -> Ended {
 
 #[cfg(test)]
 mod tests {
-    use workforce_common::session::{CompactionKind, EngineSlot};
+    use workforce_common::session::CompactionKind;
 
     use super::*;
     use crate::boss::closing::tests::said_in;
@@ -1128,30 +1111,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cli_transcript_past_its_share_is_summarised_to_start_afresh_once() {
+    async fn a_cli_transcript_past_where_it_restarts_is_summarised_once_to_start_afresh() {
         let mut session = Session::new("desk:checkin:boss", "person", "boss");
-        let slot = |context_tokens| EngineSlot {
+        let model = "claude-opus-5-6";
+        let slot = |context_tokens, opened_tokens, window| EngineSlot {
             context_tokens,
+            opened_tokens,
+            window,
             ..EngineSlot::fresh()
         };
-        let (claude, codex) = (slot(130_000), slot(110_000));
+        let (claude, codex) = (slot(130_000, 0, 0), slot(110_000, 0, 0));
         session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &claude);
         session.set_engine_slot(CliKind::Codex.slot_key(), &codex);
-        assert_eq!(outgrown(&session, 200_000, 0.6), [claude.id]);
-        assert_eq!(outgrown(&session, 200_000, 0.5), [claude.id, codex.id]);
+        assert_eq!(outgrown(&session, model, 0.6), [claude.id]);
+        assert_eq!(outgrown(&session, model, 0.5), [claude.id, codex.id]);
         assert!(
-            outgrown(&session, 1_000_000, 0.6).is_empty(),
+            outgrown(&session, "opus[1m]", 0.6).is_empty(),
             "a 1M window is far off"
         );
+        session.set_engine_slot(CliKind::Codex.slot_key(), &slot(0, 0, 0));
+
+        let said = slot(277_000, 75_000, 1_000_000);
+        session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &said);
+        assert!(
+            outgrown(&session, model, 0.6).is_empty(),
+            "its CLI said it runs in 1M"
+        );
+        let floored = slot(140_000, 75_000, 0);
+        session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &floored);
+        assert!(
+            outgrown(&session, model, 0.6).is_empty(),
+            "starting afresh at 75k would free less than half of it"
+        );
+        let high = slot(161_000, 110_000, 0);
+        session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &high);
+        assert_eq!(
+            outgrown(&session, model, 0.6),
+            [high.id],
+            "a floor past 200k's resuming is never waited for"
+        );
+        assert_eq!(
+            outgrown(&session, model, 0.9),
+            [high.id],
+            "nor a share past it"
+        );
+        let doubled = slot(151_000, 75_000, 0);
+        session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &doubled);
+        assert_eq!(outgrown(&session, model, 0.6), [doubled.id]);
 
         let config = CompactionConfig {
             enable_memory_flush: false,
             ..CompactionConfig::default()
         };
-        let reserved = ReservedContext::default();
+        let engine = workforce_agent::compaction::CompactionEngine::new(
+            config.clone(),
+            Arc::new(Summary),
+            None,
+        );
         session.add_user_message("Ticket 0 finished.", None);
         assert!(
-            summarising(&session, config.clone(), reserved).is_none(),
+            !engine.summarise(&mut session.clone()).await.unwrap(),
             "too little to summarise is left as it is"
         );
         for n in 1..30 {
@@ -1166,27 +1185,11 @@ mod tests {
             );
         }
         assert!(
-            !session.needs_compaction(&config, reserved),
+            !session.needs_compaction(&config, ReservedContext::default()),
             "its own context is small"
         );
-        let summarising = summarising(&session, config, reserved).expect("enough to summarise");
-        assert_eq!(
-            (
-                summarising.max_compaction_passes,
-                summarising.prune_tool_outputs
-            ),
-            (1, false)
-        );
-        let engine = workforce_agent::compaction::CompactionEngine::new(
-            summarising,
-            Arc::new(Summary),
-            None,
-        );
-        assert!(engine
-            .compact_if_needed(&mut session, reserved)
-            .await
-            .unwrap());
-        session.restart_from_summary(None, &[claude.id]);
+        assert!(engine.summarise(&mut session).await.unwrap());
+        session.restart_from_summary(None, &[doubled.id]);
         assert_eq!(
             session
                 .newest_summary()
@@ -1194,9 +1197,9 @@ mod tests {
             Some(true),
             "a summary is made, though pruning the tool rows alone would have done"
         );
-        assert!(session.restarts_transcript(claude.id));
+        assert!(session.restarts_transcript(doubled.id));
         assert!(
-            outgrown(&session, 200_000, 0.6).is_empty(),
+            outgrown(&session, model, 0.6).is_empty(),
             "a transcript its summary starts afresh already isn't summarised again"
         );
     }
