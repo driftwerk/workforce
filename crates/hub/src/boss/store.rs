@@ -811,7 +811,8 @@ pub trait BossStore: Send + Sync {
     /// given after `since`, a time read from [`BossStore::now`].
     async fn person_words(&self, conversation: Uuid, since: DateTime<Utc>) -> Result<Vec<Notice>>;
     /// Whether its turn `turn`, its follow-ups with it, was given the
-    /// person's own words and nothing else.
+    /// person's own words and nothing else: words given again count only
+    /// when nothing else went back to be given again since they came.
     async fn heard(&self, conversation: Uuid, turn: &str) -> Result<bool>;
     /// Unpaused conversations with a notice pending, or given to a turn, for
     /// longer than `age`: one a kick missed, or whose turn was lost with its

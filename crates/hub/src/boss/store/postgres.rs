@@ -1108,9 +1108,12 @@ impl BossStore for PostgresBossStore {
             .get()
             .await?
             .query_one(
-                "SELECT COALESCE(bool_and(kind = 'person'), false) FROM inbox \
-                 WHERE conversation = $1 \
-                 AND (given_turn = $2 OR starts_with(given_turn, $2 || ':'))",
+                "SELECT COALESCE(bool_and(w.kind = 'person' AND (w.gives <= 1 OR NOT EXISTS \
+                 (SELECT 1 FROM inbox n WHERE n.conversation = $1 AND n.kind <> 'person' \
+                 AND ((n.state = 'pending' AND n.gives > 0) \
+                 OR (n.gives > 1 AND n.given_at >= w.recorded_at))))), false) \
+                 FROM inbox w WHERE w.conversation = $1 \
+                 AND (w.given_turn = $2 OR starts_with(w.given_turn, $2 || ':'))",
                 &[&conversation, &turn],
             )
             .await?

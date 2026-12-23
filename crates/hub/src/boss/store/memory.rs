@@ -903,18 +903,31 @@ impl BossStore for MemoryBossStore {
 
     async fn heard(&self, conversation: Uuid, turn: &str) -> Result<bool> {
         let rows = self.rows.lock();
-        let mut given = rows
-            .inbox
-            .values()
+        let all = || {
+            rows.inbox
+                .values()
+                .filter(|n| n.notice.conversation == conversation)
+        };
+        let alone = |words: &Notice| {
+            words.gives <= 1
+                || !all().any(|n| {
+                    n.notice.kind != NoticeKind::Person
+                        && ((n.state == NoticeState::Pending && n.gives > 0)
+                            || (n.gives > 1
+                                && n.given_at.is_some_and(|at| at >= words.recorded_at)))
+                })
+        };
+        let mut given = all()
             .filter(|n| {
-                n.notice.conversation == conversation
-                    && n.given_turn
-                        .as_deref()
-                        .is_some_and(|given| super::super::newer_word::given_to_turn(given, turn))
+                n.given_turn
+                    .as_deref()
+                    .is_some_and(|given| crate::boss::newer_word::given_to_turn(given, turn))
             })
-            .map(|n| n.notice.kind)
             .peekable();
-        Ok(given.peek().is_some() && given.all(|kind| kind == NoticeKind::Person))
+        Ok(
+            given.peek().is_some()
+                && given.all(|n| n.notice.kind == NoticeKind::Person && alone(n)),
+        )
     }
 
     async fn person_words(&self, conversation: Uuid, since: DateTime<Utc>) -> Result<Vec<Notice>> {

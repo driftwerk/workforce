@@ -362,6 +362,33 @@ pub(super) async fn heard(store: &dyn BossStore) {
         store.heard(c, "c:9").await.unwrap(),
         "answering for a turn given theirs alone"
     );
+
+    let words = record(c, NoticeKind::Person, "words 10").await;
+    store.give(c, &[words], "c:10").await.unwrap();
+    store.release(c, Some("c:10")).await.unwrap();
+    store.give(c, &[words], "c:11").await.unwrap();
+    assert!(
+        store.heard(c, "c:11").await.unwrap(),
+        "given again, still theirs alone"
+    );
+
+    let ended = record(c, NoticeKind::TurnEnd, "ended 12").await;
+    let words = record(c, NoticeKind::Person, "words 12").await;
+    store.give(c, &[ended, words], "c:12").await.unwrap();
+    store.release(c, Some("c:12")).await.unwrap();
+    store.give(c, &[words], "c:13").await.unwrap();
+    assert!(
+        !store.heard(c, "c:13").await.unwrap(),
+        "what went back with them still waits"
+    );
+    store.release(c, Some("c:13")).await.unwrap();
+    store.give(c, &[ended], "c:14").await.unwrap();
+    store.settle(c, "c:14").await.unwrap();
+    store.give(c, &[words], "c:15").await.unwrap();
+    assert!(
+        !store.heard(c, "c:15").await.unwrap(),
+        "nor once another turn was given it"
+    );
 }
 
 pub(super) async fn asks(store: &dyn BossStore) {
