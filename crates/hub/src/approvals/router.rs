@@ -46,6 +46,10 @@ pub struct HubApprovalRouter {
     ask_ttl: Duration,
     /// The person who owns an agent, asked on a turn that isn't a person's.
     owner_of: OwnerOf,
+    /// Whether a job's, monitor's or workflow's ask is routed to a person
+    /// as an agent acting on its own's is: on a hub without Desk, where
+    /// Desk's own unattended routing doesn't reach.
+    routes_unattended_runs: bool,
     /// Where each call a person's trust for the day lets run is kept.
     audit: Option<Arc<dyn workforce_common::telemetry::TelemetryStore>>,
     team_cache: Mutex<HashMap<Uuid, (Vec<String>, Instant)>>,
@@ -69,6 +73,7 @@ impl HubApprovalRouter {
             default_ttl,
             ask_ttl: default_ttl,
             owner_of: Arc::new(|_| None),
+            routes_unattended_runs: false,
             audit: None,
             team_cache: Mutex::new(HashMap::new()),
         }
@@ -85,6 +90,13 @@ impl HubApprovalRouter {
     /// turn that isn't a person's (a system job's).
     pub fn with_owners(mut self, owner_of: OwnerOf) -> Self {
         self.owner_of = owner_of;
+        self
+    }
+
+    /// Route every unattended run's ask to a person
+    /// ([`Self::routes_unattended_runs`]).
+    pub fn routing_unattended_runs(mut self, on: bool) -> Self {
+        self.routes_unattended_runs = on;
         self
     }
 
@@ -244,27 +256,28 @@ fn for_boss_wake(decision: ApprovalDecision, requester: &str, ttl: Duration) -> 
     }
 }
 
-/// What an agent that acts on its own still asks never waits on a prompt
-/// in one process: it is asked durably of `asked`, the person whose turn
-/// it is or else the agent's owner, answered from wherever they are, and
-/// waits `ttl` before it is declined. With nobody to ask it is asked as
-/// before. A rule that routes it to someone else still
-/// stands, on the same wait.
-fn for_on_its_own(
+/// What unattended work asks never waits on a prompt in one process, nor
+/// is refused with nobody told: it is asked durably of `asked` (the person
+/// whose turn it is, else the agent's owner, else the hub's admins),
+/// answered from wherever they are, and waits `ttl` before it is declined.
+/// With nobody to ask it is asked as before. A rule that routes it to
+/// someone else still stands, on the same wait.
+fn for_unattended(
     decision: ApprovalDecision,
-    asked: Option<&str>,
+    asked: impl FnOnce() -> Vec<String>,
     ttl: Duration,
 ) -> ApprovalDecision {
-    match (decision, asked) {
-        (ApprovalDecision::SelfServe, Some(asked)) => ApprovalDecision::Routed(ApprovalRoute {
-            approver_user_ids: vec![asked.to_string()],
-            allow_self_approval: true,
-            ttl,
-        }),
-        (ApprovalDecision::Routed(route), _) => {
-            ApprovalDecision::Routed(ApprovalRoute { ttl, ..route })
-        }
-        (decision, _) => decision,
+    match decision {
+        ApprovalDecision::SelfServe => match asked() {
+            asked if asked.is_empty() => ApprovalDecision::SelfServe,
+            asked => ApprovalDecision::Routed(ApprovalRoute {
+                approver_user_ids: asked,
+                allow_self_approval: true,
+                ttl,
+            }),
+        },
+        ApprovalDecision::Routed(route) => ApprovalDecision::Routed(ApprovalRoute { ttl, ..route }),
+        decision => decision,
     }
 }
 
@@ -273,13 +286,17 @@ pub(crate) fn person(id: &str) -> Option<String> {
     Uuid::from_str(id).is_ok().then(|| id.to_string())
 }
 
-/// Whether `decision` asks `person` and nobody else: their own prompt, or
-/// a routed approval only they are asked for.
-fn asks_alone(decision: &ApprovalDecision, person: &str) -> bool {
+/// The one person `decision` asks about their own call: `requester`'s own
+/// prompt, or a routed approval's only approver when the call is theirs or
+/// a system job's (the owner it goes to), never another person's.
+fn asked_alone(decision: &ApprovalDecision, requester: &str) -> Option<String> {
     match decision {
-        ApprovalDecision::SelfServe => true,
-        ApprovalDecision::Routed(route) => route.approver_user_ids == [person],
-        ApprovalDecision::DenyUnreachable | ApprovalDecision::Trusted => false,
+        ApprovalDecision::SelfServe => person(requester),
+        ApprovalDecision::Routed(route) => match route.approver_user_ids.as_slice() {
+            [only] if person(requester).is_none_or(|requester| requester == *only) => person(only),
+            _ => None,
+        },
+        ApprovalDecision::DenyUnreachable | ApprovalDecision::Trusted => None,
     }
 }
 
@@ -294,12 +311,8 @@ impl ApprovalRouter for HubApprovalRouter {
             self.default_ttl,
         );
         let decision = for_boss_wake(decision, ctx.user_id, self.default_ttl);
-        let decision = match workforce_agent::runner::acting_on_its_own() {
-            true => {
-                let asked = person(ctx.user_id)
-                    .or_else(|| (self.owner_of)(ctx.agent_id).and_then(|owner| person(&owner)));
-                for_on_its_own(decision, asked.as_deref(), self.ask_ttl)
-            }
+        let decision = match self.unattended() {
+            true => for_unattended(decision, || self.asked(ctx), self.ask_ttl),
             false => decision,
         };
         match unruled {
@@ -308,12 +321,12 @@ impl ApprovalRouter for HubApprovalRouter {
         }
     }
 
-    /// An ask of an agent that acts on its own is its approvers' at once,
-    /// on Desk's floor and their phone, kept reminded until it is answered,
-    /// and declined, said, when it lapses.
+    /// An ask of unattended work is its approvers' at once, on Desk's
+    /// floor and their phone, kept reminded until it is answered, and
+    /// declined, said, when it lapses.
     fn defer(&self, record: &PendingApprovalCore) -> eyre::Result<()> {
         self.defer_core(record)?;
-        if !workforce_agent::runner::acting_on_its_own() {
+        if !self.unattended() {
             return Ok(());
         }
         let targeted = self.pending.targets(&record.request_id)?;
@@ -329,8 +342,47 @@ impl ApprovalRouter for HubApprovalRouter {
 }
 
 impl HubApprovalRouter {
-    /// [`ApprovalDecision::Trusted`] when `decision` would ask the person
-    /// whose call it is alone, only the permissions ask about it
+    /// Whether the turn running here is routed as one nobody sits in on:
+    /// an agent's that acts on its own, or, where
+    /// [`Self::routes_unattended_runs`], a run of a job, monitor, workflow
+    /// or other unattended work ([`workforce_agent::runner::current_run_source`]).
+    fn unattended(&self) -> bool {
+        workforce_agent::runner::acting_on_its_own()
+            || (self.routes_unattended_runs
+                && workforce_agent::runner::current_run_source().is_some())
+    }
+
+    /// Who unattended work's ask goes to: the person whose turn it is, else
+    /// the agent's owner, else the hub's active admins. When there is
+    /// nobody, the log says so and the run is told it wasn't approved.
+    fn asked(&self, ctx: &ApprovalRouteCtx<'_>) -> Vec<String> {
+        let asked = person(ctx.user_id)
+            .or_else(|| (self.owner_of)(ctx.agent_id).and_then(|owner| person(&owner)))
+            .map(|one| vec![one])
+            .unwrap_or_else(|| self.admins());
+        if asked.is_empty() {
+            tracing::warn!(agent = %ctx.agent_id, tool = %ctx.tool_name, "unattended work needs a person's approval and nobody can be asked: no person runs it, its agent has no owner and the hub no active admin");
+        }
+        asked
+    }
+
+    fn admins(&self) -> Vec<String> {
+        let filter = IdentityFilter {
+            role: Some(IdentityRole::SystemAdmin),
+            status: Some(workforce_identity::types::IdentityStatus::Active),
+            ..IdentityFilter::default()
+        };
+        self.identity
+            .list(&filter)
+            .map(|admins| admins.into_iter().map(|a| a.id.to_string()).collect())
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "listing the hub's admins to ask failed");
+                Vec::new()
+            })
+    }
+
+    /// [`ApprovalDecision::Trusted`] when `decision` would ask one person
+    /// alone (the caller, or the owner a system job asks), only the permissions ask about it
     /// ([`ApprovalRouteCtx::trust`]), it is trustable now
     /// ([`trustable_view`](workforce_agent::tools::view::trustable_view)),
     /// and they trust its agent with its tool on its connection today;
@@ -342,8 +394,7 @@ impl HubApprovalRouter {
     ) -> ApprovalDecision {
         let trust =
             ctx.trust
-                .zip(person(ctx.user_id))
-                .filter(|(_, person)| asks_alone(&decision, person))
+                .zip(asked_alone(&decision, ctx.user_id))
                 .and_then(|(tools, person)| {
                     workforce_agent::tools::view::trustable_view(tools, ctx.tool_name, ctx.input)
                         .map(|view| Trust {
@@ -579,7 +630,8 @@ mod tests {
             identity,
             pending,
             Duration::from_secs(3600),
-        );
+        )
+        .routing_unattended_runs(true);
         Fixture {
             router,
             permissions,
@@ -872,9 +924,9 @@ mod tests {
             allow_self_approval: false,
             ttl: Duration::from_secs(3600),
         };
-        match for_on_its_own(
+        match for_unattended(
             ApprovalDecision::Routed(ruled),
-            Some(&person),
+            || vec![person.clone()],
             Duration::from_secs(60),
         ) {
             ApprovalDecision::Routed(route) => {
@@ -884,7 +936,11 @@ mod tests {
             _ => panic!("the rule's route stands"),
         }
         assert!(matches!(
-            for_on_its_own(ApprovalDecision::SelfServe, None, Duration::from_secs(60)),
+            for_unattended(
+                ApprovalDecision::SelfServe,
+                Vec::new,
+                Duration::from_secs(60)
+            ),
             ApprovalDecision::SelfServe
         ));
 
@@ -953,6 +1009,142 @@ mod tests {
         ));
     }
 
+    fn a_job() -> Option<workforce_agent::runner::RunSource> {
+        Some(workforce_agent::runner::RunSource::new(
+            workforce_agent::runner::RunKind::Job,
+            "nightly",
+            "Nightly triage",
+        ))
+    }
+
+    /// A job's ask goes to a person whatever its agent asks about first:
+    /// the person it runs as, else the agent's owner, else the hub's active
+    /// admins; only with none of them is it asked as before. A turn a
+    /// person sits in on is asked as ever.
+    #[tokio::test]
+    async fn an_unattended_runs_ask_reaches_its_person_owner_or_admins() {
+        use workforce_identity::types::IdentityStatus;
+        let (owner, admin, away) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut suspended = identity(away, IdentityRole::SystemAdmin, None);
+        suspended.status = IdentityStatus::Suspended;
+        let f = fixture(vec![
+            identity(admin, IdentityRole::SystemAdmin, None),
+            suspended,
+            identity(Uuid::new_v4(), IdentityRole::Member, None),
+        ]);
+        let known = owner.to_string();
+        let router = f
+            .router
+            .with_ask_ttl(Duration::from_secs(600))
+            .with_owners(Arc::new(move |agent| {
+                (agent == "atlas").then(|| known.clone())
+            }));
+        let in_a_job = |user: String, agent: &'static str| {
+            let router = &router;
+            workforce_agent::runner::with_run_source(a_job(), async move {
+                router.route(&ctx(&user, agent, "linear.issue_create"))
+            })
+        };
+        let asked = |decision: ApprovalDecision| match decision {
+            ApprovalDecision::Routed(route) => {
+                assert_eq!(route.ttl, Duration::from_secs(600));
+                route.approver_user_ids
+            }
+            _ => panic!("routed durably"),
+        };
+        let system = || "system".to_string();
+        assert_eq!(
+            asked(in_a_job(system(), "atlas").await),
+            [owner.to_string()]
+        );
+        assert_eq!(
+            asked(in_a_job(system(), "orphan").await),
+            [admin.to_string()]
+        );
+        let person = Uuid::new_v4().to_string();
+        assert_eq!(asked(in_a_job(person.clone(), "atlas").await), [person]);
+        assert!(matches!(
+            router.route(&ctx("system", "atlas", "linear.issue_create")),
+            ApprovalDecision::SelfServe
+        ));
+        let nobody = fixture(vec![]).router;
+        assert!(matches!(
+            workforce_agent::runner::with_run_source(a_job(), async {
+                nobody.route(&ctx("system", "orphan", "linear.issue_create"))
+            })
+            .await,
+            ApprovalDecision::SelfServe
+        ));
+        let on_desk = router.routing_unattended_runs(false);
+        assert!(
+            matches!(
+                workforce_agent::runner::with_run_source(a_job(), async {
+                    on_desk.route(&ctx("system", "atlas", "linear.issue_create"))
+                })
+                .await,
+                ApprovalDecision::SelfServe
+            ),
+            "a Desk hub's job is routed as it was"
+        );
+    }
+
+    /// The owner a system job asks may trust it for the day, and their
+    /// trust stands in for them on the job's next call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owners_trust_stands_in_for_them_on_a_system_jobs_call() {
+        let owner = Uuid::new_v4().to_string();
+        let known = owner.clone();
+        let router = fixture(vec![])
+            .router
+            .with_owners(Arc::new(move |_| Some(known.clone())));
+        let tools = books(workforce_agent::tools::view::Undo::Undoable);
+        let acme = serde_json::json!({ "workspace": "Acme" });
+        let route = || {
+            workforce_agent::runner::with_run_source(a_job(), async {
+                router.route(&trusting("system", "kat", EXPLAIN, &acme, &tools))
+            })
+        };
+        assert!(matches!(route().await, ApprovalDecision::Routed(_)));
+        router
+            .pending
+            .grant_trust(
+                &Trust {
+                    person: owner.clone(),
+                    agent: "kat".into(),
+                    tool: EXPLAIN.into(),
+                    connection: Some("Acme".into()),
+                },
+                chrono::Utc::now() + chrono::Duration::hours(1),
+            )
+            .unwrap();
+        assert!(matches!(route().await, ApprovalDecision::Trusted));
+    }
+
+    /// One approver's trust stands in for their own call or a system job's,
+    /// never for another person's call a rule routes to them alone.
+    #[test]
+    fn a_routed_ask_is_the_approvers_own_only_for_their_call_or_a_jobs() {
+        let (approver, member) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+        let to_approver = ApprovalDecision::Routed(ApprovalRoute {
+            approver_user_ids: vec![approver.clone()],
+            allow_self_approval: true,
+            ttl: Duration::from_secs(60),
+        });
+        assert_eq!(asked_alone(&to_approver, &member), None);
+        assert_eq!(
+            asked_alone(&to_approver, "scheduler").as_ref(),
+            Some(&approver)
+        );
+        assert_eq!(
+            asked_alone(&to_approver, &approver).as_ref(),
+            Some(&approver)
+        );
+        assert_eq!(
+            asked_alone(&ApprovalDecision::SelfServe, &member).as_ref(),
+            Some(&member)
+        );
+    }
+
     /// The runner's own routing, from a turn acting on its own, writes the
     /// row kept reminded and asked of the turn's person.
     #[tokio::test]
@@ -993,6 +1185,60 @@ mod tests {
         assert_eq!(
             f.router.pending.kept(&request_id).unwrap(),
             Some(Kept::Reminded)
+        );
+    }
+
+    /// The runner's own routing, from a job of an agent that asks first
+    /// and runs as no one, writes the row asked of the agent's owner, on
+    /// the floor at once and kept reminded, with the job it came from.
+    #[tokio::test]
+    async fn the_runner_routes_a_jobs_ask_to_the_agents_owner() {
+        use workforce_agent::runner::{
+            route_approval, with_run_source, RouteResolution, CURRENT_SESSION_KEY, CURRENT_USER_ID,
+        };
+        let owner = Uuid::new_v4().to_string();
+        let known = owner.clone();
+        let router = fixture(vec![])
+            .router
+            .with_owners(Arc::new(move |_| Some(known.clone())));
+        let resolved = with_run_source(
+            a_job(),
+            CURRENT_USER_ID.scope(
+                "scheduler".into(),
+                CURRENT_SESSION_KEY.scope("scheduler:nightly".into(), async {
+                    route_approval(
+                        Some(&router),
+                        "atlas",
+                        "linear.issue_create",
+                        workforce_policy::engine::DEFAULT_ASK,
+                        &serde_json::json!({ "title": "t" }),
+                        None,
+                        None,
+                    )
+                }),
+            ),
+        )
+        .await;
+        let RouteResolution::Routed {
+            request_id,
+            approver_user_ids,
+            ..
+        } = resolved
+        else {
+            panic!("routed durably, never refused on the spot");
+        };
+        assert_eq!(approver_user_ids, std::slice::from_ref(&owner));
+        assert_eq!(
+            router.pending.kept(&request_id).unwrap(),
+            Some(Kept::Reminded)
+        );
+        let targets = router.pending.targets(&request_id).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].approver_id, owner);
+        let row = router.pending.get(&request_id).unwrap().unwrap();
+        assert_eq!(
+            row.source.map(|s| s.name).as_deref(),
+            Some("Nightly triage")
         );
     }
 

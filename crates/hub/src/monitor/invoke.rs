@@ -687,6 +687,7 @@ mod tests {
                 computer_gate: None,
                 arguments: ArgumentValidation::Off,
                 content_guard: None,
+                board_sync: false,
             }),
             Arc::new(ToolAccessSnapshot::default),
             None,
@@ -728,6 +729,7 @@ mod tests {
                 computer_gate: None,
                 arguments: ArgumentValidation::Off,
                 content_guard: None,
+                board_sync: false,
             }),
             Arc::new(move || ToolAccessSnapshot::new(blocked.clone())),
             None,
@@ -880,7 +882,7 @@ mod tests {
         let probe = probe("jira.search", None);
         let invoker = invoker_with_policy(
             Arc::clone(&probe),
-            PolicyEngine::new(workforce_policy::rules::PolicyConfig { rules: Vec::new() }),
+            PolicyEngine::new(workforce_policy::rules::PolicyConfig::default()),
         );
         let err = invoker
             .invoke(call(Some("alice"), "jira.search", json!({})))
@@ -991,6 +993,7 @@ mod tests {
                 computer_gate: None,
                 arguments: ArgumentValidation::Off,
                 content_guard: None,
+                board_sync: false,
             }),
             Arc::new(ToolAccessSnapshot::default),
             Some(load),

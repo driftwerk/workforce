@@ -40,7 +40,7 @@ impl From<Refusal> for String {
     }
 }
 
-fn unreadable(e: &eyre::Report) -> Refusal {
+pub(super) fn unreadable(e: &eyre::Report) -> Refusal {
     Refusal::Broken(feed::library_unread(e))
 }
 
@@ -109,13 +109,17 @@ impl Listed {
 fn feed_wire(id: Uuid, feeds: &[(Entry, Value)]) -> Value {
     let found = feeds.iter().find(|(e, _)| e.id == id);
     let parsed = found.and_then(|(_, spec)| feed::parse(spec).ok());
-    json!({
+    let mut wire = json!({
         "kind": "feed",
         "id": id,
         "name": found.map(|(e, _)| &e.name),
         "tool": parsed.as_ref().map(|p| &p.source.tool),
         "refresh": parsed.map(|p| p.refresh),
-    })
+    });
+    if let Some(link) = found.and_then(|(_, spec)| feed::linked(spec)) {
+        wire["linked"] = json!(link);
+    }
+    wire
 }
 
 /// What an app's actions run: each one's label, tool, what it's run on, and
@@ -140,9 +144,13 @@ fn actions_wired(spec: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// What `entry` reads with: a feed's tool and its inputs, a widget's feeds,
-/// and an app's feeds and actions.
+/// What `entry` reads with: a feed's tool and its inputs, or the feed of
+/// another hub's it's linked to; a widget's feeds; an app's feeds and
+/// actions.
 fn wired(entry: &Entry, spec: &Value, feeds: &[(Entry, Value)]) -> Vec<Value> {
+    if let (Kind::Feed, Some(link)) = (entry.kind, feed::linked(spec)) {
+        return vec![json!({ "kind": "linked", "hub": link.hub, "feed": link.feed })];
+    }
     match entry.kind {
         Kind::Feed => feed::parse(spec)
             .map(|parsed| {
@@ -253,10 +261,25 @@ pub async fn list(
     wiring(store, reader, items).await
 }
 
+/// The version of `entry` `reader` is shown when they ask for `asked`: its
+/// owner, any of theirs; everyone else, the one published.
+fn shown_version(entry: &Entry, reader: &str, asked: i32) -> i32 {
+    match entry.owner == reader && (1..=entry.head).contains(&asked) {
+        true => asked,
+        false => entry.live(),
+    }
+}
+
 /// `reader`'s view of entry `id`: what it is, what it's wired to and what
-/// uses it, its live spec, its latest draft when that is newer, and a
-/// feed's data as it is kept now.
-pub async fn view(store: &dyn LibraryStore, reader: &str, id: Uuid) -> Result<Value, Refusal> {
+/// uses it, its live spec, its latest draft when that is newer, a feed's
+/// data as it is kept now, and when `asked` names a version, the one of it
+/// they're shown.
+pub async fn view(
+    store: &dyn LibraryStore,
+    reader: &str,
+    id: Uuid,
+    asked: Option<i32>,
+) -> Result<Value, Refusal> {
     let entry = readable(store, reader, id).await?;
     let spec = |version| async move {
         store
@@ -269,6 +292,12 @@ pub async fn view(store: &dyn LibraryStore, reader: &str, id: Uuid) -> Result<Va
     let draft = match entry.head != entry.live() && entry.owner == reader {
         true => spec(entry.head).await?,
         false => None,
+    };
+    let shown = match asked.map(|v| shown_version(&entry, reader, v)) {
+        Some(version) => spec(version)
+            .await?
+            .map(|spec| json!({ "version": version, "spec": spec })),
+        None => None,
     };
     let data = match entry.kind {
         Kind::Feed => {
@@ -297,11 +326,16 @@ pub async fn view(store: &dyn LibraryStore, reader: &str, id: Uuid) -> Result<Va
         "entry": listed.json(false),
         "spec": live,
         "draft": draft,
+        "shown": shown,
         "data": data,
     }))
 }
 
-async fn readable(store: &dyn LibraryStore, reader: &str, id: Uuid) -> Result<Entry, Refusal> {
+pub(super) async fn readable(
+    store: &dyn LibraryStore,
+    reader: &str,
+    id: Uuid,
+) -> Result<Entry, Refusal> {
     store
         .entry(id)
         .await
@@ -453,10 +487,12 @@ pub async fn publish(
             .map_err(|e| unreadable(&e))?
             .ok_or_else(|| Refusal::Missing(NOT_YOURS.into()))?
             .spec;
-        let spec = feed::parse(&spec).map_err(Refusal::Invalid)?;
-        feed::inputs_ok(store, owner, Some(id), &spec.source.inputs)
-            .await
-            .map_err(Refusal::Invalid)?;
+        if feed::linked(&spec).is_none() {
+            let spec = feed::parse(&spec).map_err(Refusal::Invalid)?;
+            feed::inputs_ok(store, owner, Some(id), &spec.source.inputs)
+                .await
+                .map_err(Refusal::Invalid)?;
+        }
     }
     let entry = store
         .publish(owner, id, version, Utc::now())

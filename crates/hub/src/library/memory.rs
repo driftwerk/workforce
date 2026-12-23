@@ -9,6 +9,7 @@ use eyre::Result;
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::feed;
 use super::frame::fingerprint;
 use super::{
     free_name, ActionLog, Call, Draft, Due, Entry, Filter, Kind, LibraryStore, Refused, Settled,
@@ -270,11 +271,18 @@ impl LibraryStore for MemoryLibrary {
                 .iter()
                 .any(|((feed, _), until)| *feed == id && *until > at)
         };
+        let fetched = |kept: &Kept, id: Uuid| {
+            kept.entries
+                .iter()
+                .find(|e| e.id == id)
+                .and_then(|e| kept.versions.get(&(id, e.live())))
+                .is_some_and(|v| feed::linked(&v.spec).is_none())
+        };
         let mut due: Vec<(DateTime<Utc>, Uuid)> = kept
             .snapshots
             .values()
             .filter(|r| r.snapshot.next_at <= at && r.lease_until.is_none_or(|l| l <= at))
-            .filter(|r| watched(&kept, r.snapshot.feed))
+            .filter(|r| watched(&kept, r.snapshot.feed) && fetched(&kept, r.snapshot.feed))
             .map(|r| (r.snapshot.next_at, r.snapshot.feed))
             .collect();
         due.sort();

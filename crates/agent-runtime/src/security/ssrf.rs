@@ -1,9 +1,9 @@
-//! SSRF (Server-Side Request Forgery) protection for web tools.
+//! SSRF (Server-Side Request Forgery) protection for outbound requests.
 //!
 //! Blocks requests to private/internal network addresses to prevent agents
 //! from accessing internal services (NATS, Weaviate, metadata endpoints, etc.).
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
@@ -14,10 +14,17 @@ pub const BOT_USER_AGENT: &str = "Workforce/1.0 (bot)";
 /// Maximum redirect hops followed when redirects are enabled.
 const MAX_REDIRECTS: usize = 10;
 
-/// Build an HTTP client whose every redirect hop is re-checked against
-/// [`check_url_for_ssrf`], so an open redirect can't be used to reach an
-/// internal service. The one such builder in the tree: `web.*` and `http.*`
-/// share it so the SSRF policy cannot drift between them.
+/// Build an HTTP client that connects only to public addresses, on the first
+/// request and on every redirect hop.
+///
+/// A name is resolved as the connection is made and only its public addresses
+/// are used, so one whose answer turns private after [`check_url_for_ssrf`]
+/// passed it (DNS rebinding) is never reached. An address written into the URL
+/// is never resolved: callers still run [`check_url_for_ssrf`] first, and each
+/// redirect hop is re-checked here.
+///
+/// Connections are always direct: a proxy named by the environment or the
+/// system would look the name up itself, out of reach of that rule.
 ///
 /// `follow_redirects` is `false` for a request carrying credentials — `reqwest`
 /// does not strip a manually-set `Authorization` header across a cross-host
@@ -29,17 +36,6 @@ pub fn ssrf_safe_client(timeout: Duration, follow_redirects: bool) -> reqwest::C
         .expect("failed to build HTTP client")
 }
 
-/// [`ssrf_safe_client`] that also connects only to the public addresses a
-/// host resolves to, so a name that resolves to a private address after it
-/// was checked (DNS rebinding) is never reached. For fetches made on a
-/// schedule, unattended, where a name's answer can change between checks.
-pub fn ssrf_pinned_client(timeout: Duration, follow_redirects: bool) -> reqwest::Client {
-    builder(timeout, follow_redirects)
-        .dns_resolver(std::sync::Arc::new(PublicOnly))
-        .build()
-        .expect("failed to build HTTP client")
-}
-
 /// Resolves a host to its public addresses alone.
 struct PublicOnly;
 
@@ -47,16 +43,17 @@ impl reqwest::dns::Resolve for PublicOnly {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         Box::pin(async move {
             let host = name.as_str().to_string();
-            let public: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await?
-                .filter(|addr| !is_private_ip(&addr.ip()))
-                .collect();
+            let public = public_only(tokio::net::lookup_host((host.as_str(), 0)).await?);
             if public.is_empty() {
                 return Err(format!("{host} resolves to no public address").into());
             }
             Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs)
         })
     }
+}
+
+fn public_only(addrs: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    addrs.filter(|addr| !is_private_ip(&addr.ip())).collect()
 }
 
 fn builder(timeout: Duration, follow_redirects: bool) -> reqwest::ClientBuilder {
@@ -81,6 +78,8 @@ fn builder(timeout: Duration, follow_redirects: bool) -> reqwest::ClientBuilder 
         .default_headers(headers)
         .timeout(timeout)
         .redirect(redirect_policy)
+        .dns_resolver(std::sync::Arc::new(PublicOnly))
+        .no_proxy()
 }
 
 /// Check if a URL's resolved IP address is in a private/internal range.
@@ -224,6 +223,17 @@ fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
         return true;
     }
 
+    // Multicast: ff00::/8
+    if ip.is_multicast() {
+        return true;
+    }
+
+    // NAT64: 64:ff9b::/96 — check if embedded IPv4 is private
+    if segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        let [.., a, b, c, d] = ip.octets();
+        return is_private_ipv4(&Ipv4Addr::new(a, b, c, d));
+    }
+
     // Link-local: fe80::/10
     if segments[0] & 0xffc0 == 0xfe80 {
         return true;
@@ -250,7 +260,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_pinned_client_never_connects_to_a_name_that_resolves_privately() {
+    async fn the_resolver_refuses_a_name_with_no_public_address() {
         use reqwest::dns::Resolve as _;
         let refused = PublicOnly
             .resolve("localhost".parse().unwrap())
@@ -261,11 +271,72 @@ mod tests {
             refused.as_deref(),
             Some("localhost resolves to no public address")
         );
-        let blocked = ssrf_pinned_client(Duration::from_secs(5), false)
-            .get("http://localhost:9/")
+    }
+
+    #[test]
+    fn only_the_public_addresses_of_an_answer_are_used() {
+        let answer = [
+            "10.0.0.1:0",
+            "93.184.216.34:0",
+            "[::1]:0",
+            "[2606:4700::1]:0",
+        ]
+        .map(|a| a.parse().unwrap());
+        assert_eq!(public_only(answer.into_iter()), [answer[1], answer[3]]);
+    }
+
+    #[tokio::test]
+    async fn a_public_address_still_resolves() {
+        use reqwest::dns::Resolve as _;
+        let addrs: Vec<_> = PublicOnly
+            .resolve("1.1.1.1".parse().unwrap())
+            .await
+            .unwrap()
+            .map(|addr| addr.ip())
+            .collect();
+        assert_eq!(addrs, [IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
+    }
+
+    /// The hop's own check is left out, as if it had passed on an answer that
+    /// has since turned private.
+    #[tokio::test]
+    async fn a_redirect_whose_name_turns_private_after_its_check_never_connects() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let private = format!("http://localhost:{}/private", server.address().port());
+        Mock::given(path("/hop"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", private))
+            .mount(&server)
+            .await;
+        let hop = builder(Duration::from_secs(5), true)
+            .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+            .build()
+            .unwrap()
+            .get(format!("{}/hop", server.uri()))
             .send()
             .await;
-        assert!(blocked.is_err());
+        assert!(hop.unwrap_err().is_connect());
+        let reached: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert_eq!(reached, ["/hop"]);
+    }
+
+    /// `reqwest` lists a client's proxies, the system's included, in its
+    /// `Debug` whenever it has any. Setting a proxy variable here would leak
+    /// into tests running alongside.
+    #[test]
+    fn no_proxy_resolves_names_for_the_client() {
+        for follow_redirects in [true, false] {
+            let client = ssrf_safe_client(Duration::from_secs(5), follow_redirects);
+            assert!(!format!("{client:?}").contains("proxies"), "{client:?}");
+        }
+        assert!(format!("{:?}", reqwest::Client::new()).contains("proxies"));
     }
 
     #[test]
@@ -326,6 +397,17 @@ mod tests {
     fn blocks_link_local_v6() {
         let ip: Ipv6Addr = "fe80::1".parse().unwrap();
         assert!(is_private_ip(&IpAddr::V6(ip)));
+    }
+
+    #[test]
+    fn blocks_multicast_v6() {
+        assert!(is_private_ip(&"ff02::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_nat64_address_is_judged_by_the_ipv4_it_carries() {
+        assert!(is_private_ip(&"64:ff9b::169.254.169.254".parse().unwrap()));
+        assert!(!is_private_ip(&"64:ff9b::8.8.8.8".parse().unwrap()));
     }
 
     #[test]
