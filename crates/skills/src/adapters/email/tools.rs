@@ -501,6 +501,11 @@ impl Tool for EmailInboxTool {
                 "folder": {
                     "type": "string",
                     "description": "Folder to fetch from (default: INBOX)"
+                },
+                "uids": {
+                    "type": "array",
+                    "items": { "type": "integer" },
+                    "description": "Only these messages of the folder, those still in it (needs account)"
                 }
             },
             "required": []
@@ -513,6 +518,12 @@ impl Tool for EmailInboxTool {
         let account_filter = input["account"].as_str();
         let limit = coerce_to_u64(&input["limit"]).unwrap_or(20).min(100) as usize;
         let folder = input["folder"].as_str().unwrap_or("INBOX");
+        let window = match Window::of(&input, limit) {
+            Ok(w) => w,
+            Err(msg) => {
+                return Ok(ToolResult::failure(msg, start.elapsed().as_millis() as u64));
+            }
+        };
 
         let mut connector = self.connector.lock().await;
 
@@ -529,7 +540,7 @@ impl Tool for EmailInboxTool {
 
         // Sequential fetch across accounts (single Mutex prevents true parallelism)
         for acct_name in &account_names {
-            match fetch_inbox_for_account(&mut connector, acct_name, folder, limit).await {
+            match fetch_inbox_for_account(&mut connector, acct_name, folder, &window).await {
                 Ok(msgs) => all_messages.extend(msgs),
                 Err(e) => {
                     warn!(account = %acct_name, error = %e, "Failed to fetch inbox");
@@ -651,12 +662,96 @@ pub(super) async fn refused_write(
         .map(|said| ToolResult::failure(said, start.elapsed().as_millis() as u64))
 }
 
+/// Which messages of a folder `email.inbox` reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Window {
+    /// The newest this many.
+    Newest(usize),
+    /// These, those still in it.
+    Uids(Vec<u32>),
+}
+
+impl Window {
+    /// What `input` asks for, its `uids` naming one account; the newest
+    /// `limit` when it names none.
+    fn of(input: &serde_json::Value, limit: usize) -> std::result::Result<Self, String> {
+        let Some(given) = input.get("uids").filter(|u| !u.is_null()) else {
+            return Ok(Self::Newest(limit));
+        };
+        if input["account"].as_str().is_none() {
+            return Err("uids are of one account's folder: say which account".into());
+        }
+        given
+            .as_array()
+            .ok_or("uids is a list of message uids")?
+            .iter()
+            .map(|u| {
+                coerce_to_u64(u)
+                    .and_then(|u| u32::try_from(u).ok())
+                    .ok_or_else(|| format!("{u} isn't a message uid"))
+            })
+            .collect::<std::result::Result<Vec<u32>, String>>()
+            .map(|mut uids| {
+                uids.sort_unstable();
+                uids.dedup();
+                uids.truncate(MAX_UIDS);
+                Self::Uids(uids)
+            })
+    }
+}
+
+/// The most messages one `email.inbox` call reads by uid.
+const MAX_UIDS: usize = 100;
+
+/// What `email.inbox` reads of each message: never marking it read.
+const INBOX_FETCH: &str = "(UID FLAGS ENVELOPE BODY.PEEK[TEXT]<0.200> \
+     BODY.PEEK[HEADER.FIELDS (LIST-UNSUBSCRIBE LIST-ID PRECEDENCE AUTO-SUBMITTED)])";
+
+/// Whether a message whose `header` (its list and automation fields) is
+/// this was sent in bulk or by a machine: a list's, a newsletter's, or an
+/// automated mail.
+fn is_bulk(header: &[u8]) -> bool {
+    let (headers, _) = match mailparse::parse_headers(header) {
+        Ok(parsed) => parsed,
+        Err(_) => return false,
+    };
+    headers.iter().any(|h| {
+        let value = h.get_value().trim().to_ascii_lowercase();
+        match h.get_key().to_ascii_lowercase().as_str() {
+            "list-unsubscribe" | "list-id" => true,
+            "precedence" => matches!(value.as_str(), "bulk" | "list" | "junk"),
+            "auto-submitted" => !value.is_empty() && value != "no",
+            _ => false,
+        }
+    })
+}
+
+/// Whether `flags` say the message was replied to.
+fn is_answered_flags(flags: &[String]) -> bool {
+    flags.iter().any(|f| f.contains("Answered"))
+}
+
+/// What a fetch gave, every message of it, or why not.
+async fn collected(
+    fetched: async_imap::error::Result<
+        impl futures::Stream<Item = async_imap::error::Result<Fetch>>,
+    >,
+) -> std::result::Result<Vec<Fetch>, super::error::EmailError> {
+    fetched
+        .map_err(|e| super::error::EmailError::Imap(format!("Failed to fetch messages: {e}")))?
+        .try_collect()
+        .await
+        .map_err(|e| {
+            super::error::EmailError::Imap(format!("Failed to collect fetch results: {e}"))
+        })
+}
+
 /// Fetch inbox messages for a single account.
 async fn fetch_inbox_for_account(
     connector: &mut ImapConnector,
     account: &str,
     folder: &str,
-    limit: usize,
+    window: &Window,
 ) -> std::result::Result<Vec<serde_json::Value>, super::error::EmailError> {
     let client = connector.get(Some(account)).await?;
     let session = client.session().await?;
@@ -673,25 +768,29 @@ async fn fetch_inbox_for_account(
     }
     let validity = mailbox.uid_validity.unwrap_or(0);
 
-    // Fetch the most recent N messages by sequence number
-    let start_seq = if exists > limit as u32 {
-        exists - limit as u32 + 1
-    } else {
-        1
+    let fetches = match window {
+        Window::Newest(limit) => {
+            // Fetch the most recent N messages by sequence number
+            let start_seq = if exists > *limit as u32 {
+                exists - *limit as u32 + 1
+            } else {
+                1
+            };
+            let range = format!("{start_seq}:*");
+            debug!(account, folder, range = %range, "Fetching inbox messages");
+            collected(session.fetch(&range, INBOX_FETCH).await).await?
+        }
+        Window::Uids(uids) if uids.is_empty() => return Ok(Vec::new()),
+        Window::Uids(uids) => {
+            let range = uids
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            debug!(account, folder, range = %range, "Fetching inbox messages by uid");
+            collected(session.uid_fetch(&range, INBOX_FETCH).await).await?
+        }
     };
-    let range = format!("{start_seq}:*");
-
-    debug!(account, folder, range = %range, "Fetching inbox messages");
-
-    let fetches: Vec<_> = session
-        .fetch(&range, "(UID FLAGS ENVELOPE BODY.PEEK[TEXT]<0.200>)")
-        .await
-        .map_err(|e| super::error::EmailError::Imap(format!("Failed to fetch messages: {e}")))?
-        .try_collect()
-        .await
-        .map_err(|e| {
-            super::error::EmailError::Imap(format!("Failed to collect fetch results: {e}"))
-        })?;
 
     let mut messages = Vec::new();
     for fetch in &fetches {
@@ -739,6 +838,8 @@ async fn fetch_inbox_for_account(
             "date": date,
             "preview": preview,
             "unread": unread,
+            "answered": is_answered_flags(&flags),
+            "bulk": fetch.header().is_some_and(is_bulk),
             "folder": folder,
         }));
     }
@@ -3925,5 +4026,38 @@ mod tests {
         );
         assert_eq!(sent.undo, Undo::Irreversible);
         assert_eq!(super::DRAFT_VIEW.render(&json!({})).undo, Undo::Undoable);
+    }
+
+    #[test]
+    fn the_inbox_reads_the_newest_or_named_uids_of_one_account() {
+        use super::Window;
+        assert_eq!(Window::of(&json!({}), 20), Ok(Window::Newest(20)));
+        assert_eq!(
+            Window::of(&json!({"account": "work", "uids": [9, "3", 9]}), 20),
+            Ok(Window::Uids(vec![3, 9]))
+        );
+        assert!(Window::of(&json!({"uids": [1]}), 20)
+            .unwrap_err()
+            .contains("which account"));
+        assert!(Window::of(&json!({"account": "work", "uids": ["x"]}), 20).is_err());
+        assert!(Window::of(&json!({"account": "work", "uids": 4}), 20).is_err());
+    }
+
+    #[test]
+    fn list_and_automated_mail_is_bulk_and_a_person_s_is_not() {
+        use super::{is_answered_flags, is_bulk};
+        for (header, bulk) in [
+            ("List-Unsubscribe: <mailto:u@news.example>\r\n\r\n", true),
+            ("List-Id: Team <team.example>\r\n\r\n", true),
+            ("Precedence: bulk\r\n\r\n", true),
+            ("Precedence: first-class\r\n\r\n", false),
+            ("Auto-Submitted: auto-generated\r\n\r\n", true),
+            ("Auto-Submitted: no\r\n\r\n", false),
+            ("\r\n", false),
+        ] {
+            assert_eq!(is_bulk(header.as_bytes()), bulk, "{header}");
+        }
+        assert!(is_answered_flags(&["Seen".into(), "Answered".into()]));
+        assert!(!is_answered_flags(&["Seen".into()]));
     }
 }

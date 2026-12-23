@@ -29,8 +29,8 @@ pub struct Done {
 pub struct Roundup {
     /// What its popup says: "4 things need you today".
     pub title: String,
-    /// What its popup says under the title: each item's title, else what
-    /// was done.
+    /// What its popup says under the title: each item's title (who a
+    /// private one is from), else what was done.
     pub body: String,
     /// The message, in plain words for any reader.
     pub text: String,
@@ -112,7 +112,7 @@ pub fn roundup_words(open: &[NeedsItem], done: Done) -> Option<Roundup> {
         true => done.clone().unwrap_or_default(),
         false => open
             .iter()
-            .map(|n| n.title.as_str())
+            .map(NeedsItem::outside_title)
             .collect::<Vec<_>>()
             .join(" · "),
     };
@@ -255,5 +255,19 @@ mod tests {
             "**Good morning. Nothing needs you today.**\n\nDone since yesterday without you: 1 pull request merged."
         );
         assert_eq!(roundup_words(&[], Done::default()), None);
+    }
+
+    #[test]
+    fn a_private_item_is_named_by_who_it_is_from_where_the_roundup_leaves_desk() {
+        let mut mail = test_item(Some(NeedsKind::Email));
+        mail.text = "Can you sign the lease by Friday?".into();
+        mail.source = Some("Email from Ann Lee".into());
+        let mail = needs_item(&mail, false, Utc::now()).unwrap();
+        let r = roundup_words(&[need("Which fix?", true), mail], Done::default()).unwrap();
+        assert_eq!(r.body, "Which fix? · Email from Ann Lee");
+        assert!(
+            r.text.contains("- Can you sign the lease by Friday?"),
+            "Desk's own DM says it"
+        );
     }
 }

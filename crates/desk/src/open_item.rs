@@ -69,6 +69,9 @@ pub const DROPPED_WHY: &str = "You dropped it.";
 pub const SET_ASIDE_WHY: &str = "You set it aside unanswered.";
 /// How an item the person left to Desk to decide closed begins.
 pub const DELEGATED_WHY: &str = "You left it to Desk";
+/// How an item the person settled themselves, away from Desk (a mail they
+/// replied to, an invite they answered), closed begins.
+pub const OUTSIDE_WHY: &str = "You settled it outside Desk: ";
 
 /// How an ask closed with the person's answer begins, then the answer:
 /// "You answered: …" from Desk, "They answered: …" from their boss.
