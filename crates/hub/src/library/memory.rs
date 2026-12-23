@@ -341,11 +341,11 @@ impl LibraryStore for MemoryLibrary {
     }
 
     async fn due_now(&self, feeds: &[Uuid], at: DateTime<Utc>) -> Result<()> {
-        let mut kept = self.kept();
-        feeds
-            .iter()
-            .filter_map(|feed| kept.snapshots.get_mut(feed))
-            .for_each(|row| row.snapshot.next_at = row.snapshot.next_at.min(at));
+        self.kept()
+            .snapshots
+            .iter_mut()
+            .filter(|(id, _)| feeds.contains(id))
+            .for_each(|(_, row)| row.snapshot.next_at = row.snapshot.next_at.min(at));
         Ok(())
     }
 
