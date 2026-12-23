@@ -1462,7 +1462,7 @@ impl CrewHub {
             .await
             .ok()?;
         if self.outbox(&remote::card(l, &s.id, shown, s.at)).await {
-            return Some(cards::said(&s.id, shown, why));
+            return Some(cards::said(&s.id, shown, why, None));
         }
         self.withdraw_card(s).await;
         None

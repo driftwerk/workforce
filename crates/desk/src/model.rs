@@ -179,13 +179,26 @@ impl PendingApproval {
     /// Whether it only says its session waits in its terminal on what Desk
     /// can't answer: the one request only the person can answer, there.
     pub fn in_terminal(&self) -> bool {
-        !self.answerable && self.detail.starts_with(IN_TERMINAL)
+        !self.answerable && (self.detail.starts_with(IN_TERMINAL) || self.cli_dialog())
+    }
+
+    /// Whether it is a dialog its CLI shows before it starts
+    /// ([`crate::dialog`]): the person's alone to answer, in its terminal,
+    /// where nothing of Desk's presses a key.
+    pub fn cli_dialog(&self) -> bool {
+        !self.answerable && matches!(self.tool.as_str(), TRUST_TOOL | DIALOG_TOOL)
     }
 }
 
 /// What a request only its terminal shows says, when nothing says what it
 /// is ([`PendingApproval::in_terminal`]).
 pub const IN_TERMINAL: &str = "Answer in the terminal";
+
+/// The tool a dialog its CLI shows before it starts is named by
+/// ([`PendingApproval::cli_dialog`]): one asking whether to trust its folder
+/// (its detail the folder), and any other (its detail the question).
+pub const TRUST_TOOL: &str = "Trust";
+pub const DIALOG_TOOL: &str = "Dialog";
 
 /// A session's request in full, as its engine sent it.
 #[derive(Debug, Clone, PartialEq)]
@@ -307,6 +320,10 @@ pub struct SessionView {
     /// ([`crate::sight`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waits: Option<WaitsView>,
+    /// While it starts: that its CLI doesn't trust its folder yet, so the
+    /// person approves it in its terminal, in words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub untrusted: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -522,6 +539,7 @@ impl SessionView {
             exited: None,
             deps: None,
             waits: None,
+            untrusted: None,
             created_at: r.created_at,
             updated_at: r.updated_at,
         }

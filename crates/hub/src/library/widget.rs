@@ -7,6 +7,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use super::builtin::Stream;
 use super::feed::{self, library_unread};
 use super::frame::{MAX_COLUMNS, MAX_LABEL};
 use super::{Entry, Kind, LibraryStore, Snapshot};
@@ -414,6 +415,9 @@ pub fn validate(value: &Value) -> Result<WidgetSpec, String> {
 /// that was made from the version it runs, else what its select takes, else
 /// unknown until it first fetches.
 fn schema(feed: &Entry, spec: &Value, snapshot: Option<&Snapshot>) -> Option<Vec<String>> {
+    if let Some(stream) = Stream::of(feed.id) {
+        return Some(stream.columns().into_iter().map(|c| c.key).collect());
+    }
     snapshot
         .filter(|s| s.version == feed.live())
         .and_then(|s| s.frame.as_ref())
@@ -427,9 +431,10 @@ fn schema(feed: &Entry, spec: &Value, snapshot: Option<&Snapshot>) -> Option<Vec
 }
 
 /// Checks `widget`, saved by `owner`, against what its feeds are now: each
-/// one is the owner's, gives every column its parts name, and is shared when
-/// the widget is. What it says back is for the feeds whose columns aren't
-/// known yet, and are checked as the widget is drawn instead.
+/// one is the owner's or the hub's own, gives every column its parts name,
+/// and is shared when the widget is. What it says back is for the feeds
+/// whose columns aren't known yet, and are checked as the widget is drawn
+/// instead.
 pub async fn checked(
     store: &dyn LibraryStore,
     owner: &str,
@@ -450,9 +455,16 @@ pub async fn checked(
             let at = format!("Part {}", i + 1);
             let (feed, spec) = found
                 .iter()
-                .find(|(e, _)| e.id == part.feed && e.owner == owner && e.kind == Kind::Feed)
+                .find(|(e, _)| {
+                    e.id == part.feed
+                        && (e.owner == owner || Stream::of(e.id).is_some())
+                        && e.kind == Kind::Feed
+                })
                 .ok_or_else(|| {
-                    format!("{at} shows a feed that isn't one of yours ({}).", part.feed)
+                    format!(
+                        "{at} shows a feed that is neither yours nor one this hub comes with ({}).",
+                        part.feed
+                    )
                 })?;
             if shared && !feed.shared {
                 return Err(format!(

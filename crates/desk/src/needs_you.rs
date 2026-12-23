@@ -127,6 +127,9 @@ pub struct NeedsItem {
     /// The request to talk it is decided on, for one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub talk: Option<approvals::TalkRef>,
+    /// The session it is about, when one waits on it: what its Open shows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<Uuid>,
 }
 
 impl NeedsKind {
@@ -334,6 +337,7 @@ pub fn needs_item(item: &OpenItem, full: bool, now: DateTime<Utc>) -> Option<Nee
         approval,
         plan,
         talk,
+        session: item.session,
     })
 }
 
