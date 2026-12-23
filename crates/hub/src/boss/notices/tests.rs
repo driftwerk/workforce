@@ -1793,17 +1793,25 @@ async fn the_classic_look_for_silent_waits_leaves_a_conversing_boss_alone() {
                     .await
                     .unwrap()
                     .iter()
-                    .any(|i| i.dedupe_key.starts_with("waiting:"))
+                    .any(|i| {
+                        i.dedupe_key.starts_with("waiting:")
+                            && !i.dedupe_key.ends_with(":stall")
+                    })
             };
             if carded {
                 // The crew's look, each of its minutes, passes the wait over
-                // while the boss's turn on the report still works.
+                // while any turn holds the boss's mind.
                 eventually("the classic boss's wait given to the person", async || {
                     waits().await.then_some(())
                 })
                 .await;
                 return;
             }
+            let (_, o) = crew.overseer_named(BOSS).unwrap();
+            assert!(
+                crew.waiting_bound(BOSS, &o).to_std().unwrap() < PAST_THE_BOUND,
+                "the look below is past the bound"
+            );
             tokio::time::sleep(PAST_THE_BOUND).await;
             crew.look_for_silent_waits().await;
             assert!(!waits().await, "{oversight}");
