@@ -502,7 +502,7 @@ trait Collector {
   - `Found { key, kind, title, what, source, options, about, at }` is one thing that asks something of the person. `source` says who it is from, in words ("Email from Ann Lee").
   - `Settled { item, how }` is an open item of the source whose thing is over. `how` is `Outside(words)` when the person did it themselves (replied, archived, accepted), or `Gone(words)` when it ended without them (the event was cancelled, the ticket was reassigned).
 
-`CrewHub::collect_needs(items, sources)` runs in every minute's look, after `close_past` and before `nudge_needs` and `settle_alerts`, so what a read settled has its popups settled in the same look. For each collector whose source is on and live:
+`CrewHub::collect_needs(items, sources)` runs in every minute's look, after `close_past` and before `nudge_needs` and `settle_alerts`, so what a read settled has its popups settled in the same look. For each collector whose source is on:
 
 1. **Take.** `poll_take(source, now, now + COLLECT_LEASE)` claims the source's row in `needs_you_polls`, first-wins, only when its `next_at` has come and no other replica holds a lease that hasn't lapsed. Only the taker goes on, so however many replicas look, a source is read once a turn.
 2. **Look.** The collector reads its provider and returns what it found and what settled.
@@ -579,11 +579,11 @@ Each look makes two searches, both by time, newest first, 100 a page:
 
 ### 5.7 Calendar (3b)
 
-Read through `CalendarReader`, a seam with two methods: `accounts()` and `events(account, from, to)`, which gives normalised events (id, title, start, organiser, location, cancelled, the person's own answer) and whether the read was whole. Its first implementation is `Google`: `google.workspaces` for the accounts, and `google.calendar.events` (single events, at most 250) for each one in `scope.accounts` (every one when empty). When the Calendars feature (DW-981) is merged, its `calendar.*` read path implements the same trait and the Google one goes.
+Read through `CalendarReader`, a seam with two methods: `accounts()` and `events(account, from, to)`, which gives normalised events (id, title, start, organiser, location, cancelled, the person's own answer) and whether the read was whole. Its implementation is `Google`: `google.workspaces` for the accounts, and `google.calendar.events` (single events, at most 250) for each one in `scope.accounts` (every one when empty). The Calendars feature (DW-981) reads only the calendars the person added to it, and its read keeps neither the person's own answer nor the organiser, and drops cancelled events, so it can't tell an invite that waits. The source reuses its parsing of when an event happens (`calendars::sources::google_when`, `When`), so times and all-day events are read the same way and said in the person's timezone.
 
 - **An invite waits** when the person's own attendee row (`self`) says `needsAction`, the event isn't cancelled and it starts within the next 14 days.
 - `Found { key: calendar:<account>:<event id>, kind: invite, title: "<event> on <day> at <time>", what: who invited them and where, source: "Invitation from <organiser>", options: "Accept", "Decline", "Maybe" }`.
-- **Seen.** The cursor keeps the keys of the invites that wait now (`Seen`). An invite is found only once while it waits, so one the person set aside isn't found again. Tickets and stalled work keep the same cursor.
+- **Seen.** The cursor keeps the keys of the invites that wait now (`Seen`), and those of an account that failed or was read only in part as they were. An invite is found only once while it waits, so one the person set aside isn't found again. Tickets and stalled work keep the same cursor.
 - **Settled**: answered (accepted, declined or maybe) is `Outside("you answered it.")`. Cancelled or started is `Gone`. Gone from a whole read of its account is `Gone` too. An account that failed, or was read only in part, settles nothing. Only when every account fails is the read a failure.
 - Events about to start are not items: the design gives no preparation rule, so nothing is guessed.
 
@@ -604,7 +604,7 @@ Found by the hub from Desk's own state, with no provider and no model, as a coll
   - nothing of it is in the person's list already (an open item with `needs` about the session);
   - nothing has happened in it, by the person or by it, for `STALLED_AFTER = 3 hours`.
 - It becomes a `stalled` item keyed `left:<session>`, about that session. `left:` joins `SESSION_KEYS`, so the sessions setting governs it. It is not `stalled:`, which is the loop guard's own key, closed on every restart. Options: "Carry on with it" (Desk resumes it), "Hand it to Desk", "Drop it".
-- It settles by itself. The person taking part in the session after the item opened is `Outside("you went back to it.")`. The session carrying on, a boss taking it over, or the session closing is `Gone`.
+- It settles by itself. The person taking part in the session after the item opened is `Outside("you went back to it.")`. The session carrying on, a boss taking it over, the session closing or a group's own boss taking it is `Gone`.
 - Plans waiting on the person are PR 4's (`plan:<id>:<revision>`).
 
 ### 5.10 Tickets (3b)
@@ -647,7 +647,7 @@ Stacked PRs. Each comes as a hub and Desk pair, with Desk's `hub.ref` pinned to 
 | 1 | V111, `needs_you` model, store functions, `needs_you`/`settle_alerts`, notices V004 and `needs`, routes, thread opening brief, `crew.work` settle, feature flag | Sidebar section, item view with the decision card, popup with Answer and Snooze 1h, History tag |
 | 2 | V113, nudges, the morning roundup, cadence `needs_you_roundup`, source settings and their routes, `needs_you_from` in the cadence tool | Roundup rows, Snoozed fold wake, Settings → Needs you, the roundup time in the boss's update settings |
 | 3a | V115, the collector, the reading's kinds, email and Slack, their adapter additions, private items | Email and Slack live, the Slack message pill |
-| 3b | Calendar, `crew.work needs` and its prompt line, stalled work and cadence `stalled_after`, tickets | Every source live, the note gone, the invite and ticket pills, `stalled_after` in the boss's update settings |
+| 3b | Calendar, `crew.ask_person` kind promise and its prompt line, stalled work (`STALLED_AFTER`), tickets | Every source live, the note gone, the invite and ticket pills |
 | 4 | Approval cards and plans as items | Approval and plan choices on the card |
 
 ## 8. Tests

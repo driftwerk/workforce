@@ -6,11 +6,13 @@
 //! what it is.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
 use workforce_desk::needs_you::{Found, How, NeedsFrom, NeedsKind, Offer, Settled};
 
 use super::{Collector, Looked, Looking, Seen, Tools};
+use crate::calendars::sources::google_when;
+use crate::calendars::when::{When, Zone};
 
 /// What a calendar item's key starts with.
 const KEY: &str = "calendar:";
@@ -34,26 +36,20 @@ const OFFERS: &[Offer] = &[
     },
 ];
 
-/// When an event starts: at a time, or all day.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Start {
-    At(DateTime<chrono::FixedOffset>),
-    Day(NaiveDate),
+/// When `when` starts, for the person in `zone`.
+fn starts(when: When, zone: Zone) -> DateTime<Utc> {
+    when.span(zone).0
 }
 
-impl Start {
-    fn utc(self) -> DateTime<Utc> {
-        match self {
-            Self::At(at) => at.with_timezone(&Utc),
-            Self::Day(day) => day.and_time(chrono::NaiveTime::MIN).and_utc(),
-        }
-    }
-
-    fn words(self) -> String {
-        match self {
-            Self::At(at) => at.format("%a %-d %b at %H:%M").to_string(),
-            Self::Day(day) => day.format("%a %-d %b").to_string(),
-        }
+/// When `when` starts, in the person's words in `zone`: "Thu 24 Dec at
+/// 09:30", or the day of an all-day event.
+fn start_words(when: When, zone: Zone) -> String {
+    match when {
+        When::Timed { start, .. } => start
+            .with_timezone(&zone.0)
+            .format("%a %-d %b at %H:%M")
+            .to_string(),
+        When::AllDay { date, .. } => date.format("%a %-d %b").to_string(),
     }
 }
 
@@ -69,7 +65,7 @@ pub(super) enum Answer {
 pub(super) struct Event {
     pub id: String,
     pub title: String,
-    pub start: Start,
+    pub when: When,
     pub organiser: String,
     pub location: Option<String>,
     pub cancelled: bool,
@@ -99,21 +95,10 @@ pub(super) trait CalendarReader: Send + Sync {
     ) -> Result<Events, String>;
 }
 
-/// The person's Google calendars, through `google.*`.
+/// The person's Google calendars, through `google.*`: every account's,
+/// with the person's own answer, the organiser and cancelled events, none
+/// of which the Calendars feature's own read keeps.
 pub(super) struct Google;
-
-fn google_start(start: &Value) -> Option<Start> {
-    start["dateTime"]
-        .as_str()
-        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-        .map(Start::At)
-        .or_else(|| {
-            start["date"]
-                .as_str()
-                .and_then(|d| d.parse().ok())
-                .map(Start::Day)
-        })
-}
 
 fn google_event(e: &Value) -> Option<Event> {
     let me = e["attendees"]
@@ -128,7 +113,7 @@ fn google_event(e: &Value) -> Option<Event> {
             .filter(|s| !s.is_empty())
             .unwrap_or("An event")
             .to_string(),
-        start: google_start(&e["start"])?,
+        when: google_when(e)?,
         organiser: organiser["displayName"]
             .as_str()
             .or(organiser["email"].as_str())
@@ -197,11 +182,12 @@ fn keyed(key: &str) -> Option<(&str, &str)> {
     key.strip_prefix(KEY)?.rsplit_once(':')
 }
 
-fn waits(event: &Event, now: DateTime<Utc>) -> bool {
-    event.answer == Some(Answer::Waits) && !event.cancelled && event.start.utc() > now
+fn waits(event: &Event, now: DateTime<Utc>, zone: Zone) -> bool {
+    event.answer == Some(Answer::Waits) && !event.cancelled && starts(event.when, zone) > now
 }
 
-fn found(account: &str, event: &Event) -> Found {
+fn found(account: &str, event: &Event, zone: Zone) -> Found {
+    let on = start_words(event.when, zone);
     let place = event
         .location
         .as_deref()
@@ -209,13 +195,10 @@ fn found(account: &str, event: &Event) -> Found {
     Found {
         key: key_of(account, event),
         kind: NeedsKind::Invite,
-        title: format!("{} on {}", event.title, event.start.words()),
+        title: format!("{} on {on}", event.title),
         what: format!(
-            "{} invited you to {} on {}{place} (calendar {account}, event {}).",
-            event.organiser,
-            event.title,
-            event.start.words(),
-            event.id
+            "{} invited you to {} on {on}{place} (calendar {account}, event {}).",
+            event.organiser, event.title, event.id
         ),
         source: format!("Invitation from {}", event.organiser),
         offers: OFFERS,
@@ -225,11 +208,11 @@ fn found(account: &str, event: &Event) -> Found {
 
 /// How the event of an item keyed `id` of a wholly read account ended, if
 /// it did.
-fn settled_of(events: &Events, id: &str, now: DateTime<Utc>) -> Option<How> {
+fn settled_of(events: &Events, id: &str, now: DateTime<Utc>, zone: Zone) -> Option<How> {
     match events.events.iter().find(|e| e.id == id) {
         Some(e) if e.cancelled => Some(How::Gone("the event was cancelled.".into())),
         Some(e) if e.answer == Some(Answer::Given) => Some(How::Outside("you answered it.".into())),
-        Some(e) if e.start.utc() <= now => Some(How::Gone("the event started.".into())),
+        Some(e) if starts(e.when, zone) <= now => Some(How::Gone("the event started.".into())),
         Some(_) => None,
         None if events.whole => Some(How::Gone(
             "the event started or was taken off your calendar.".into(),
@@ -238,7 +221,8 @@ fn settled_of(events: &Events, id: &str, now: DateTime<Utc>) -> Option<How> {
     }
 }
 
-pub(super) struct Calendar(pub &'static dyn CalendarReader);
+/// Invitations read through a reader, their times in the person's zone.
+pub(super) struct Calendar(pub &'static dyn CalendarReader, pub Zone);
 
 #[async_trait]
 impl Collector for Calendar {
@@ -263,8 +247,9 @@ impl Collector for Calendar {
             .into_iter()
             .filter(|a| scope.is_empty() || scope.iter().any(|s| s.eq_ignore_ascii_case(a)))
             .collect();
+        let zone = self.1;
         let mut read: Vec<(String, Events)> = Vec::new();
-        let mut failed: Vec<String> = Vec::new();
+        let mut failed: Vec<(String, String)> = Vec::new();
         for account in accounts {
             match self
                 .0
@@ -272,11 +257,15 @@ impl Collector for Calendar {
                 .await
             {
                 Ok(events) => read.push((account, events)),
-                Err(why) => failed.push(why),
+                Err(why) => failed.push((account, why)),
             }
         }
         if read.is_empty() && !failed.is_empty() {
-            return Err(failed.join("; "));
+            return Err(failed
+                .iter()
+                .map(|(account, why)| format!("{account}: {why}"))
+                .collect::<Vec<_>>()
+                .join("; "));
         }
         let settled = looking
             .open
@@ -284,7 +273,7 @@ impl Collector for Calendar {
             .filter_map(|i| {
                 let (account, id) = keyed(&i.dedupe_key)?;
                 let (_, events) = read.iter().find(|(a, _)| a == account)?;
-                settled_of(events, id, looking.now).map(|how| Settled { item: i.id, how })
+                settled_of(events, id, looking.now, zone).map(|how| Settled { item: i.id, how })
             })
             .collect();
         let waiting = read
@@ -293,11 +282,16 @@ impl Collector for Calendar {
                 events
                     .events
                     .iter()
-                    .filter(|e| waits(e, looking.now))
-                    .map(|e| found(account, e))
+                    .filter(|e| waits(e, looking.now, zone))
+                    .map(|e| found(account, e, zone))
             })
             .collect();
-        let (found, cursor) = Seen::of(looking.cursor).fresh(waiting);
+        let unread = |account: &str| {
+            failed.iter().any(|(a, _)| a == account)
+                || read.iter().any(|(a, e)| a == account && !e.whole)
+        };
+        let (found, cursor) = Seen::of(looking.cursor)
+            .fresh(waiting, |key| keyed(key).is_some_and(|(a, _)| unread(a)));
         Ok(Looked {
             found,
             settled,
@@ -322,7 +316,7 @@ mod tests {
     fn event(id: &str, start: &str, mine: Option<&str>) -> Value {
         json!({
             "id": id, "summary": format!("Review {id}"), "status": "confirmed",
-            "start": {"dateTime": start}, "organizer": {"displayName": "Ann Lee", "email": "ann@client.example"},
+            "start": {"dateTime": start}, "end": {"dateTime": start}, "organizer": {"displayName": "Ann Lee", "email": "ann@client.example"},
             "location": "Room 2",
             "attendees": mine.map(|m| vec![
                 json!({"email": "ann@client.example", "responseStatus": "accepted"}),
@@ -357,7 +351,7 @@ mod tests {
         cursor: &Value,
         open: &[&OpenItem],
     ) -> Result<Looked, String> {
-        Calendar(&Google)
+        Calendar(&Google, Zone::UTC)
             .look(Looking {
                 setting,
                 cursor,
@@ -392,10 +386,13 @@ mod tests {
         let f = &looked.found[0];
         assert_eq!(f.key, "calendar:work:e1");
         assert_eq!(f.kind, NeedsKind::Invite);
-        assert_eq!(f.title, "Review e1 on Thu 24 Dec at 09:30");
+        assert_eq!(
+            f.title, "Review e1 on Thu 24 Dec at 08:30",
+            "in the person's zone"
+        );
         assert_eq!(
             f.what,
-            "Ann Lee invited you to Review e1 on Thu 24 Dec at 09:30, at Room 2 (calendar work, event e1)."
+            "Ann Lee invited you to Review e1 on Thu 24 Dec at 08:30, at Room 2 (calendar work, event e1)."
         );
         assert_eq!(f.source, "Invitation from Ann Lee");
         let read = t.called("google.calendar.events");
@@ -482,15 +479,50 @@ mod tests {
         assert!(look(&t, &setting, &Value::Null, &open).await.is_err());
     }
 
+    #[tokio::test]
+    async fn an_invitation_seen_on_an_account_that_failed_is_not_found_again() {
+        let t = tools(vec![event(
+            "e1",
+            "2026-12-24T09:30:00Z",
+            Some("needsAction"),
+        )]);
+        let setting = default_setting(NeedsFrom::Calendar);
+        let first = look(&t, &setting, &Value::Null, &[]).await.unwrap();
+        assert_eq!(first.found.len(), 1);
+        t.says(
+            "google.calendar.events",
+            json!({"workspace": "work"}),
+            Err("the server didn't answer".into()),
+        );
+        let failed = look(&t, &setting, &first.cursor, &[]).await.unwrap();
+        assert!(failed.found.is_empty());
+        t.says(
+            "google.calendar.events",
+            json!({"workspace": "work"}),
+            Ok(json!({"items": [event("e1", "2026-12-24T09:30:00Z", Some("needsAction"))]})),
+        );
+        let back = look(&t, &setting, &failed.cursor, &[]).await.unwrap();
+        assert!(back.found.is_empty(), "the one set aside stays set aside");
+    }
+
     #[test]
     fn an_all_day_event_reads_as_its_day() {
         let e = google_event(&json!({
-            "id": "a", "start": {"date": "2026-12-25"}, "organizer": {"email": "bo@x.example"}
+            "id": "a", "start": {"date": "2026-12-25"}, "end": {"date": "2026-12-26"},
+            "organizer": {"email": "bo@x.example"}
         }))
         .unwrap();
+        let zone: Zone = "America/New_York".parse().unwrap();
         assert_eq!(
-            (e.title.as_str(), e.start.words()),
+            (e.title.as_str(), start_words(e.when, zone)),
             ("An event", "Fri 25 Dec".into())
+        );
+        assert_eq!(
+            starts(e.when, zone),
+            DateTime::parse_from_rfc3339("2026-12-25T05:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            "an all-day event starts at the person's midnight"
         );
         assert_eq!((e.organiser.as_str(), e.answer), ("bo@x.example", None));
         assert_eq!(keyed("calendar:me:work:a_1"), Some(("me:work", "a_1")));

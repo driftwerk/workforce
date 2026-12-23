@@ -218,7 +218,7 @@ impl Collector for Tickets<'_> {
             .filter(|c| waits(c, today))
             .map(|c| found(c, today))
             .collect();
-        let (found, cursor) = Seen::of(looking.cursor).fresh(waiting);
+        let (found, cursor) = Seen::of(looking.cursor).fresh(waiting, |_| false);
         Ok(Looked {
             found,
             settled,
