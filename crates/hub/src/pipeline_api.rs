@@ -49,7 +49,7 @@ use workforce_common::telemetry::TelemetryStore;
 
 use crate::authz::{is_effective_admin, is_effective_manager, Capability, Principal};
 use crate::gateway::{
-    caller_holds, require_capability_read, AgentViewer, CallerContext, GatewayState,
+    require_capability, require_capability_read, AgentViewer, CallerContext, GatewayState,
 };
 use crate::hub_core::pipelines::{Access, Caller, Run, Scope, StoreError};
 use crate::pipeline::runs::{agent_of, runs_by_id, runs_named};
@@ -321,9 +321,8 @@ pub(crate) async fn readable_by(
     state: &GatewayState,
     caller: CallerContext,
 ) -> Result<Vec<Readable>, String> {
-    if !caller.is_authenticated() || !caller_holds(state, &caller, Capability::OwnDataRw) {
-        return Err("You can't read the pipelines on this hub.".into());
-    }
+    require_capability(state, &caller, Capability::OwnDataRw)
+        .map_err(|_| "You can't read the pipelines on this hub.".to_string())?;
     let store = store().map_err(|_| "This hub keeps no pipelines.".to_string())?;
     let reader = Reader {
         caller: caller_from_request(&caller),
