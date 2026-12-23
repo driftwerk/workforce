@@ -2266,7 +2266,8 @@ fn spawn_cc_open(
 const ACTIONS_WAITING: usize = 256;
 
 /// Actions received and not dealt with yet: how many are left when what
-/// deals with them is cut short is logged, as nobody else is told.
+/// deals with them is cut short is logged, as nobody else is told. More may
+/// be, in the sockets' handlers before it and the dispatch loop after it.
 struct Received {
     actions: mpsc::Receiver<SlackAction>,
     /// Whether the last one given is still being dealt with.
@@ -2295,7 +2296,7 @@ impl Drop for Received {
         let waiting = std::iter::from_fn(|| self.actions.try_recv().ok()).count();
         let left = waiting + usize::from(self.dealing);
         if left > 0 {
-            error!(left, "SlackManager: events Slack was told had arrived were dropped before they were dealt with");
+            error!(left, "SlackManager: at least this many events Slack was told had arrived were dropped before they were dealt with");
         }
     }
 }

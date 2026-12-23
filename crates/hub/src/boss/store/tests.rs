@@ -1738,7 +1738,9 @@ pub(super) async fn slack_line(store: &dyn BossStore) {
     assert_eq!((taken.tries, taken.holder), (1, one));
     assert_eq!((&taken.missed, taken.unfetched_since), (&None, None));
     assert!(!waiting().await, "while a claim holds");
-    assert_eq!(store.line_waits(c).await.unwrap(), Some(true));
+    let oldest = store.line_waits(c).await.unwrap().unwrap();
+    assert!(oldest.held);
+    assert!(oldest.since <= taken.taken_in_at);
     assert_eq!(
         store.take_line(c, two, lease).await.unwrap(),
         None,
@@ -1762,7 +1764,8 @@ pub(super) async fn slack_line(store: &dyn BossStore) {
     assert!(store.leave_line(taken.id, one, true).await.unwrap());
     assert!(!store.leave_line(taken.id, one, true).await.unwrap());
     assert!(waiting().await, "let go");
-    assert_eq!(store.line_waits(c).await.unwrap(), Some(false));
+    let waits = store.line_waits(c).await.unwrap().unwrap();
+    assert_eq!((waits.held, waits.since), (false, oldest.since));
 
     // A claim that lapsed is another's to make, and no longer its holder's.
     let lapsing = store

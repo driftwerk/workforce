@@ -1430,7 +1430,19 @@ async fn what_is_done_while_the_agent_starts_waits_for_it() {
             id: "desk".into(),
             ..Default::default()
         };
+        // Not told while another hub, whose boss is live, is giving it.
+        let (other, hold) = (Uuid::new_v4(), Duration::from_secs(60));
+        let taken = restarting
+            .store
+            .take_line(restarting.c.id, other, hold)
+            .await
+            .unwrap()
+            .unwrap();
         registry.load_failed(&config, "its folder is gone".into());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(restarting.slack.sent().is_empty(), "being given elsewhere");
+        let left = restarting.store.leave_line(taken.id, other, false).await;
+        assert!(left.unwrap());
         eventually("told it isn't back", async || {
             (!restarting.slack.sent().is_empty()).then_some(())
         })

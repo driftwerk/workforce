@@ -94,7 +94,8 @@ fn thread_of(action: &SlackAction) -> Option<At<'_>> {
 const BACK_WITHIN: Duration = Duration::from_secs(60);
 /// How long another replica, whose boss may be live, has to give what waits
 /// before its person is told it isn't back: longer than between two sweeps.
-const ELSEWHERE_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 45 });
+const ELSEWHERE_WITHIN: chrono::Duration =
+    chrono::Duration::seconds(if cfg!(test) { 1 } else { 45 });
 /// How long after a wait for it another is begun.
 const LOOKED_AGAIN: Duration = Duration::from_secs(5);
 /// What the person is told once a boss that isn't live hasn't come back.
@@ -438,13 +439,19 @@ impl Threads {
         }
         let away = Arc::clone(&self.away);
         let (channel, thread) = (at.channel.to_string(), at.thread.to_string());
-        let since = tokio::time::Instant::now();
         tokio::spawn(async move {
             while !bound.back(BACK_WITHIN).await {
                 if let Some(boss) = away.lock().get_mut(&id) {
                     boss.heard = false;
                 }
-                let waits = bound.waits().await;
+                let waits = match bound.waits().await {
+                    Ok(waits) => waits,
+                    Err(e) => {
+                        warn!(conversation = %id, error = %format!("{e:#}"), "whether anything waits in a boss's Slack thread couldn't be read");
+                        tokio::time::sleep(LOOKED_AGAIN).await;
+                        continue;
+                    }
+                };
                 let untold = {
                     let mut away = away.lock();
                     let Some(boss) = away.get_mut(&id) else {
@@ -455,7 +462,7 @@ impl Threads {
                         away.remove(&id);
                         return;
                     }
-                    let tell = waits == Some(false) && since.elapsed() > ELSEWHERE_WITHIN;
+                    let tell = waits.is_some_and(|w| !w.held && w.waited > ELSEWHERE_WITHIN);
                     let surface = boss.surface.clone().filter(|_| tell && !boss.told);
                     boss.told |= surface.is_some();
                     surface

@@ -680,6 +680,14 @@ pub(crate) async fn heard(service: &Arc<AgentService>, h: Heard<'_>) -> Option<R
     Some(Ok(()))
 }
 
+/// How what the person did waits to be given.
+pub(crate) struct Waits {
+    /// Whether a replica is giving it.
+    pub(crate) held: bool,
+    /// How long the longest waiting has.
+    pub(crate) waited: chrono::Duration,
+}
+
 impl Bound {
     /// Keeps `change`, done to the message `ts`, in the conversation's line,
     /// so no restart loses it, for [`Self::give`] to give: else what the
@@ -738,14 +746,16 @@ impl Bound {
         self.crew.service(&self.c.key.agent).is_some()
     }
 
-    /// Whether anything still waits in its line, and then whether a replica
-    /// is giving it: taken to be one's when that can't be read.
-    pub(crate) async fn waits(&self) -> Option<bool> {
-        let waits = self.bosses.store.line_waits(self.c.id).await;
-        waits.unwrap_or_else(|e| {
-            tracing::warn!(conversation = %self.c.id, error = %format!("{e:#}"), "whether anything waits in a boss's Slack thread couldn't be read");
-            Some(true)
-        })
+    /// How what is still in its line waits: `None` when nothing is.
+    pub(crate) async fn waits(&self) -> eyre::Result<Option<Waits>> {
+        let store = self.bosses.store.as_ref();
+        let Some(waits) = store.line_waits(self.c.id).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Waits {
+            held: waits.held,
+            waited: store.now().await? - waits.since,
+        }))
     }
 
     /// Waits until the boss's agent, which isn't live, is, while it is

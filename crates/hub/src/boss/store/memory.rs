@@ -11,9 +11,9 @@ use workforce_common::session::{reassigned_channel, SessionAttachment};
 
 use super::{
     owned_by, BossStore, ChannelState, Charge, Child, Conversation, Held, HeldKind, Holder,
-    NewNotice, NewSlackLine, Notice, NoticeKind, NoticeState, Opened, Pause, PauseWhy, Pausing,
-    RoundupSlot, RoundupState, SetBy, SlackLine, SlackThread, Tally, Transcript, UpdateSettings,
-    Watch, WorkItem,
+    LineWaits, NewNotice, NewSlackLine, Notice, NoticeKind, NoticeState, Opened, Pause, PauseWhy,
+    Pausing, RoundupSlot, RoundupState, SetBy, SlackLine, SlackThread, Tally, Transcript,
+    UpdateSettings, Watch, WorkItem,
 };
 use crate::boss::channels::MAX_OPEN;
 use crate::boss::BossKey;
@@ -1989,15 +1989,21 @@ impl BossStore for MemoryBossStore {
         Ok(held)
     }
 
-    async fn line_waits(&self, conversation: Uuid) -> Result<Option<bool>> {
+    async fn line_waits(&self, conversation: Uuid) -> Result<Option<LineWaits>> {
         let now = Utc::now();
         let rows = self.rows.lock();
         Ok(rows
             .slack_line
             .values()
             .filter(|(l, _)| l.line.conversation == conversation)
-            .map(|(_, until)| until.is_some_and(|u| u > now))
-            .reduce(|a, b| a || b))
+            .map(|(l, until)| LineWaits {
+                held: until.is_some_and(|u| u > now),
+                since: l.taken_in_at,
+            })
+            .reduce(|a, b| LineWaits {
+                held: a.held || b.held,
+                since: a.since.min(b.since),
+            }))
     }
 
     async fn lines_waiting(&self, before: DateTime<Utc>) -> Result<Vec<Uuid>> {

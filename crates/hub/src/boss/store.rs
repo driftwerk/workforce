@@ -618,6 +618,15 @@ pub struct SlackLine {
     pub holder: Uuid,
 }
 
+/// What waits in a conversation's Slack line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineWaits {
+    /// Whether a claim on any of it holds.
+    pub held: bool,
+    /// Since when the longest waiting has.
+    pub since: DateTime<Utc>,
+}
+
 text_enum!(SetBy {
     Desk => "desk",
     Chat => "chat",
@@ -1045,9 +1054,8 @@ pub trait BossStore: Send + Sync {
     async fn leave_line(&self, id: i64, holder: Uuid, unreached: bool) -> Result<bool>;
     /// Drops the line `id`, given; whether `holder` still claimed it.
     async fn drop_line(&self, id: i64, holder: Uuid) -> Result<bool>;
-    /// Whether anything waits in the conversation's Slack line, and then
-    /// whether a claim on any of it holds.
-    async fn line_waits(&self, conversation: Uuid) -> Result<Option<bool>>;
+    /// How the conversation's Slack line waits: `None` when nothing does.
+    async fn line_waits(&self, conversation: Uuid) -> Result<Option<LineWaits>>;
     /// The conversations with something kept before `before` in their Slack
     /// line, and no claim on any of it that holds.
     async fn lines_waiting(&self, before: DateTime<Utc>) -> Result<Vec<Uuid>>;

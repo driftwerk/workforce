@@ -14,9 +14,9 @@ use workforce_postgres::{
 
 use super::{
     owned_by, BossStore, ChannelState, Charge, Child, Conversation, Held, HeldKind, Holder,
-    ItemKind, ItemState, Keeping, NewNotice, NewSlackLine, Notice, NoticeKind, NoticeState, Opened,
-    Pause, PauseWhy, Pausing, RoundupSlot, RoundupState, SetBy, SlackDone, SlackLine, SlackThread,
-    Tally, Transcript, UpdateSettings, Watch, WatchKind, WorkItem,
+    ItemKind, ItemState, Keeping, LineWaits, NewNotice, NewSlackLine, Notice, NoticeKind,
+    NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot, RoundupState, SetBy, SlackDone,
+    SlackLine, SlackThread, Tally, Transcript, UpdateSettings, Watch, WatchKind, WorkItem,
 };
 use crate::boss::channels::MAX_OPEN;
 use crate::boss::BossKey;
@@ -2280,18 +2280,21 @@ impl BossStore for PostgresBossStore {
             == 1)
     }
 
-    async fn line_waits(&self, conversation: Uuid) -> Result<Option<bool>> {
+    async fn line_waits(&self, conversation: Uuid) -> Result<Option<LineWaits>> {
         let row = self
             .pool
             .get()
             .await?
             .query_one(
-                "SELECT bool_or(COALESCE(held_until > clock_timestamp(), FALSE)) \
+                "SELECT COALESCE(bool_or(held_until > clock_timestamp()), FALSE), \
+                        min(taken_in_at) \
                  FROM slack_line WHERE conversation = $1",
                 &[&conversation],
             )
             .await?;
-        Ok(row.try_get(0)?)
+        let held = row.try_get(0)?;
+        let since: Option<DateTime<Utc>> = row.try_get(1)?;
+        Ok(since.map(|since| LineWaits { held, since }))
     }
 
     async fn lines_waiting(&self, before: DateTime<Utc>) -> Result<Vec<Uuid>> {
