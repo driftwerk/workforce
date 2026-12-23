@@ -1,5 +1,6 @@
 //! A phone's routes as its link serves them: in memory, never on a port.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,12 +36,26 @@ struct Hub {
     person: String,
     /// Another copy of the hub's, on the same database.
     other: Desk,
+    /// How many of its next looks at who a person is fail.
+    unknown: Arc<AtomicUsize>,
 }
 
 /// A hub running Desk with one agent, Scout, held by one person.
 async fn hub(pool: PostgresPool, dir: &std::path::Path) -> Hub {
     let (scout, _llm) = agent(dir, "scout", "ok").await;
-    let state = hub_with(&[scout], None);
+    let state = Arc::try_unwrap(hub_with(&[scout], None))
+        .ok()
+        .expect("the hub's only handle");
+    let unknown = Arc::new(AtomicUsize::new(0));
+    let people = crate::boss_links::tests::Flaky {
+        inner: state.identity_store.clone().unwrap(),
+        fail: Arc::default(),
+        fails_by_id: Arc::clone(&unknown),
+    };
+    let state = Arc::new(GatewayState {
+        identity_store: Some(Arc::new(people)),
+        ..state
+    });
     let person = Identity::new("Sam", IdentityRole::SystemAdmin);
     state
         .identity_store
@@ -62,6 +77,7 @@ async fn hub(pool: PostgresPool, dir: &std::path::Path) -> Hub {
         phones: crate::desk_driver::served_with(&state, &Default::default(), desk, crew, None),
         person: person.id.to_string(),
         other,
+        unknown,
     }
 }
 
@@ -248,6 +264,52 @@ async fn a_suspended_persons_phone_is_refused_and_its_open_link_ends() {
             Some(PhoneRefused::NotAllowed)
         );
         assert_eq!(heard(&mut link).await, None);
+    })
+    .await;
+}
+
+/// A look at who its person is that fails is no answer: the phone is asked
+/// to try again, and what it has open goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_look_at_its_person_ends_nothing_of_a_phones() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let id = hub.paired(true).await;
+        let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+        let mut link = hub.linked(id).await;
+        assert_eq!(heard(&mut link).await.unwrap()["type"], "hello");
+        let ping = || Ws::text(r#"{"type":"ping"}"#);
+
+        // The phone's own look, every 2 seconds, may meet the failure first.
+        let mut refused = None;
+        for _ in 0..5 {
+            hub.unknown.store(1, Ordering::SeqCst);
+            let (status, said) = ask(&app, "GET", "/api/desk/sessions", Value::Null).await;
+            if status != StatusCode::OK {
+                refused = Some((status, said["code"].clone()));
+                break;
+            }
+        }
+        assert_eq!(
+            refused,
+            Some((StatusCode::SERVICE_UNAVAILABLE, json!("phone_unavailable")))
+        );
+        let (status, _) = ask(&app, "GET", "/api/desk/sessions", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+
+        hub.unknown.store(1, Ordering::SeqCst);
+        for _ in 0..100 {
+            if hub.unknown.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(hub.unknown.load(Ordering::SeqCst), 0, "its looks met it");
+        link.send(ping()).await.unwrap();
+        assert_eq!(heard(&mut link).await.unwrap()["type"], "pong");
+        let mut link = hub.linked(id).await;
+        assert_eq!(heard(&mut link).await.unwrap()["type"], "hello");
     })
     .await;
 }

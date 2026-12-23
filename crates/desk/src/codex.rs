@@ -3615,21 +3615,6 @@ pub(crate) mod tests {
         let input = &ask.whole.unwrap().input;
         assert!(!input.to_string().contains("SECRET"), "{input}");
         assert!(input.get("clipped").is_none());
-        // The last of more files than it carries is left out: it says so.
-        let files = (0..PATHS_MAX).map(|n| format!("/r/src/{n}.ts"));
-        let files: Vec<String> = files.chain(["/Users/k/.zshrc".into()]).collect();
-        changed.files.insert("fc".into(), files);
-        let Some(CodexEvent::Asks(ask)) = ask_of(
-            "item/fileChange/requestApproval",
-            &json!(1),
-            &params,
-            &changed,
-            None,
-        )
-        .map(|s| s.event) else {
-            panic!("an ask")
-        };
-        assert!(ask.whole.unwrap().clipped());
         // Its item never seen: nothing whole to decide on.
         let Some(CodexEvent::Asks(ask)) = ask_of(
             "item/fileChange/requestApproval",

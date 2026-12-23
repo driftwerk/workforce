@@ -1,7 +1,7 @@
 //! Desk boss links: device-only mint, list and revoke; the link token
 //! reaching nothing but a link; and every way a link ends.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
@@ -26,10 +26,11 @@ use crate::remote_mcp::testing::{
 const HUB: &str = "https://workforce.example.com";
 
 /// An identity store that answers as the one it wraps until told to fail
-/// its device-holder lookups.
-struct Flaky {
-    inner: Arc<dyn IdentityStore>,
-    fail: Arc<AtomicBool>,
+/// its device-holder lookups, or its next few by id.
+pub(crate) struct Flaky {
+    pub(crate) inner: Arc<dyn IdentityStore>,
+    pub(crate) fail: Arc<AtomicBool>,
+    pub(crate) fails_by_id: Arc<AtomicUsize>,
 }
 
 impl IdentityStore for Flaky {
@@ -37,6 +38,14 @@ impl IdentityStore for Flaky {
         self.inner.create(identity)
     }
     fn get_by_id(&self, id: Uuid) -> eyre::Result<Option<Identity>> {
+        let left = |n: usize| n.checked_sub(1);
+        if self
+            .fails_by_id
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, left)
+            .is_ok()
+        {
+            eyre::bail!("the identity store is down");
+        }
         self.inner.get_by_id(id)
     }
     fn get_by_email(&self, email: &str) -> eyre::Result<Option<Identity>> {
@@ -94,6 +103,7 @@ async fn hub_with(config: DeskBossConfig, boss: Option<crate::boss::Bosses>) -> 
     let flaky = Flaky {
         inner: state.identity_store.clone().unwrap(),
         fail: Arc::clone(&store_down),
+        fails_by_id: Arc::default(),
     };
     let audit = Arc::new(workforce_common::persistence::SqliteStore::in_memory().unwrap());
     let fx = Fixture {

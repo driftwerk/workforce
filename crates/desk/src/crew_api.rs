@@ -28,7 +28,6 @@ use crate::crew::{
     By, Card, Crew, Filter, GroupBoss, ItemRefused, Kind, ManagerView, NeedsAct, RoundupNow,
     SuggestionState, UndoRefused,
 };
-use crate::phone::{Phone, PhoneRefused};
 use crate::preference::{plain_when, PrefScope, PrefState, Preference};
 use crate::preference_store::PrefChange;
 use crate::reads::{AllScope, Read, ReadPut};

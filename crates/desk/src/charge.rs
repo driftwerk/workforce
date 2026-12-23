@@ -1777,22 +1777,47 @@ mod tests {
 
     #[test]
     fn what_desk_cut_is_never_taken_for_the_whole_of_it() {
+        use crate::codex::{ask_of, Changed, CodexEvent};
         let s = acme("/Users/sam/dev/acme-web");
-        for (tool, input) in [
-            ("Bash", json!({ "command": "ls" })),
-            ("Edit", json!({ "paths": ["src/a.ts"] })),
-        ] {
-            let mut input = input;
-            let whole = judged(Engine::Codex, &asking(tool, input.clone(), None), &s);
-            assert_eq!(whole, Ok(()), "{tool}");
-            input["clipped"] = json!(true);
-            assert_eq!(
-                judged(Engine::Codex, &asking(tool, input, None), &s),
-                Err(format!(
-                    "Desk can't tell what {tool} (more than Desk reads of one) does"
-                ))
-            );
-        }
+        let refused = |tool: &str| {
+            Err(format!(
+                "Desk can't tell what {tool} (more than Desk reads of one) does"
+            ))
+        };
+        let judge =
+            |tool: &str, input: Value| judged(Engine::Codex, &asking(tool, input, None), &s);
+        let inside: Vec<String> = (0..100).map(|n| format!("src/{n}.ts")).collect();
+        let mut edit = json!({ "paths": inside, "grantRoot": null });
+        assert_eq!(judge("Edit", edit.clone()), Ok(()));
+        edit["clipped"] = json!(true);
+        assert_eq!(judge("Edit", edit), refused("Edit"));
+
+        // As Codex asks it: the last of 101 files is outside, and a command
+        // is too long to read.
+        let asked = |method: &str, params: Value, changed: &Changed| match ask_of(
+            method,
+            &json!(1),
+            &params,
+            changed,
+            None,
+        )
+        .map(|s| s.event)
+        {
+            Some(CodexEvent::Asks(ask)) => ask.whole.unwrap().input,
+            other => panic!("an ask: {other:?}"),
+        };
+        let mut changed = Changed::default();
+        let files = inside.iter().map(|f| format!("{}/{f}", s.cwd));
+        let files = files.chain(["/Users/sam/.zshrc".into()]).collect();
+        changed.files.insert("fc".into(), files);
+        let turn = |item: &str| json!({ "threadId": "t1", "turnId": "u1", "itemId": item });
+        let edit = asked("item/fileChange/requestApproval", turn("fc"), &changed);
+        assert!(!edit.to_string().contains(".zshrc"));
+        assert_eq!(judge("Edit", edit), refused("Edit"));
+        let mut long = turn("c1");
+        long["command"] = json!(format!("echo {}; cat ~/.zshrc", "x".repeat(8000)));
+        let run = asked("item/commandExecution/requestApproval", long, &changed);
+        assert_eq!(judge("Bash", run), refused("Bash"));
     }
 
     #[test]

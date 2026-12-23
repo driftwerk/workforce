@@ -20,8 +20,7 @@ use workforce_postgres::PostgresPool;
 use super::tests::{desk_on, new_session, options, post};
 use super::{Desk, NewTerminal};
 use crate::api::{sessions_router, Authorize, Signed};
-use crate::crew::Party;
-use crate::line::{Delivery, LineKind, LineMessage};
+use crate::line::Delivery;
 use crate::phone::{Phone, PhoneRefused};
 use crate::store::{build_pool, DeskStore};
 use crate::testing::{allow_all, paired_phone};
@@ -391,46 +390,122 @@ async fn a_phone_that_may_not_run_things_cant_have_a_session_run_its_words() {
 }
 
 #[tokio::test]
-async fn a_phones_waiting_words_go_only_while_it_may_send_them() {
+async fn a_phones_waiting_words_go_in_only_while_it_may_send_them() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let d = desk(pool, dir.path()).await;
         let s = new_session(&d, dir.path()).await;
+        let prompt = json!({ "hook_event_name": "UserPromptSubmit", "prompt": "build it" });
+        post(&d, s.id, prompt).await;
         let id = paired_phone(d.store(), PERSON, true).await.id;
         let app = routes(&d, &connected(&d, id).await);
-        let to = Party::session(&d.view(s.id).unwrap());
-        let waits = async |text: &str| {
-            let mut m = LineMessage::new(Party::you(), to.clone(), LineKind::Tell, text.into(), 0);
-            m.via = Some(id);
-            m.delivery = Delivery::Held;
-            d.store().put_line(&m).await.unwrap();
-            m.id
+        let window = sessions_router(d.clone(), allow_all());
+        let line = format!("/api/desk/sessions/{}/line", s.id);
+        let waits = async |app: &Router, text: &str| -> Uuid {
+            let (status, said) = send(app, "POST", &line, json!({ "text": text })).await;
+            assert_eq!(status, StatusCode::CREATED, "{said}");
+            said["id"].as_str().unwrap().parse().unwrap()
         };
-        let (runs, reads) = (waits("!ls").await, waits("try the other").await);
         let store = d.store();
+        let delivery = async |id: Uuid| store.line_message(id).await.unwrap().unwrap().delivery;
+        let runs = waits(&app, "!touch switched-off").await;
+        let reads = waits(&app, "try the other one").await;
         assert!(store.line_may_go(runs).await.unwrap());
 
         store.set_phones_may_run(PERSON, false).await.unwrap();
         let now = format!("/api/desk/line/{runs}/now");
         let answer = send(&app, "POST", &now, json!({})).await;
         assert!(refused(PhoneRefused::MayNotRun, &answer), "{answer:?}");
-        assert_eq!(
-            store.line_take(runs, Delivery::Delivered).await.unwrap(),
-            None,
-            "kept from going in before it is withdrawn"
-        );
+        let taken = store.line_take(runs, Delivery::Delivered).await.unwrap();
+        assert!(taken.is_none(), "kept out before it is withdrawn");
         d.line_phones_changed().await.unwrap();
-        let delivery = async |id| store.line_message(id).await.unwrap().unwrap().delivery;
         assert_eq!(delivery(runs).await, Delivery::Withdrawn);
-        assert_eq!(delivery(reads).await, Delivery::Held);
+        assert_eq!(delivery(reads).await, Delivery::Queued);
 
+        store.set_phones_may_run(PERSON, true).await.unwrap();
+        let runs = waits(&app, "!touch pwned").await;
         store.phone_remove(PERSON, id).await.unwrap();
-        assert_eq!(
-            store.line_take(reads, Delivery::Delivered).await.unwrap(),
-            None
-        );
+        waits(&window, "then the docs").await;
+        let stop = json!({ "hook_event_name": "Stop", "last_assistant_message": "Built." });
+        post(&d, s.id, stop).await;
+        let mut seen = String::new();
+        for _ in 0..500 {
+            seen = d.terminal_text(s.id, 4000).unwrap();
+            if seen.contains("then the docs") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(seen.contains("then the docs"), "{seen}");
+        for never in ["touch", "try the other one"] {
+            assert!(!seen.contains(never), "{seen}");
+        }
         d.line_phones_changed().await.unwrap();
-        assert_eq!(delivery(reads).await, Delivery::Withdrawn);
+        for id in [runs, reads] {
+            assert_eq!(delivery(id).await, Delivery::Withdrawn);
+        }
+    })
+    .await;
+}
+
+/// With no connection left to read what it may do with, a phone turned off
+/// elsewhere types nothing.
+#[tokio::test]
+async fn a_phone_types_nothing_while_every_database_connection_is_taken() {
+    let config = &std::sync::Mutex::new(None);
+    let build = |c: &workforce_postgres::PostgresConfig| {
+        *config.lock().unwrap() = Some(c.clone());
+        build_pool(c)
+    };
+    with_test_pool(build, |pool| async move {
+        let config = config.lock().unwrap().take().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool.clone(), dir.path()).await;
+        let other_copy = DeskStore::from_pool(build_pool(&config).unwrap());
+        let id = paired_phone(d.store(), PERSON, true).await.id;
+        let t = d
+            .create_terminal(NewTerminal {
+                id: None,
+                name: None,
+                cwd: dir.path().to_string_lossy().into_owned(),
+                env: Default::default(),
+            })
+            .await
+            .unwrap();
+        let path = format!("/api/desk/terminals/{}/pty", t.id);
+        let on_phone = served(routes(&d, &connected(&d, id).await)).await;
+        let in_window = served(sessions_router(d.clone(), allow_all())).await;
+        let mut phone = open(&format!("{on_phone}{path}")).await;
+        phone.send(Ws::text(r#"{"type":"claim"}"#)).await.unwrap();
+        let types = |text: &str| Ws::Binary(format!("echo {text}\n").into());
+        phone.send(types("while-it-may")).await.unwrap();
+        output_until(&mut phone, "while-it-may\r\n").await;
+
+        let mut taken = Vec::new();
+        let wait = Duration::from_millis(500);
+        while let Ok(Ok(connection)) = tokio::time::timeout(wait, pool.get()).await {
+            taken.push(connection);
+        }
+        assert!(!taken.is_empty());
+        other_copy
+            .phone_change(PERSON, id, None, Some(false))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        // Its socket may be closed by now, which is as good.
+        for m in [Ws::text(r#"{"type":"claim"}"#), types("pwned")] {
+            let _ = phone.send(m).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut window = open(&format!("{in_window}{path}")).await;
+        window.send(Ws::text(r#"{"type":"claim"}"#)).await.unwrap();
+        window.send(types("from-window")).await.unwrap();
+        let seen = output_until(&mut window, "from-window\r\n").await;
+        assert!(seen.contains("while-it-may"), "the whole screen: {seen}");
+        assert!(!seen.contains("pwned"), "{seen}");
+        drop(taken);
+        d.close_terminal(t.id).unwrap();
     })
     .await;
 }
