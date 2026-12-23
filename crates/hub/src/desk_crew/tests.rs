@@ -2482,6 +2482,7 @@ mod items;
 mod learning;
 mod left_alone;
 mod logins;
+mod needs_approvals;
 mod needs_collect;
 mod needs_follow;
 mod needs_you;
