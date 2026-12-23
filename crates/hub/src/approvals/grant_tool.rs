@@ -13,6 +13,7 @@ use workforce_agent::tools::{Reach, Tool, ToolResult};
 use workforce_wasm_runtime::host::ASK_GRANT_TOOL;
 
 use super::grant::{self, Asking, Raised};
+use crate::boss::deliver::CARD_SHOWN;
 
 const DESCRIPTION: &str = "Ask the person to let a WASM skill call the platform tools it \
 declares in [[permissions]]: what to do when a skill \"has not been granted tool access\", its \
@@ -61,7 +62,7 @@ impl AskGrantTool {
             })),
             Ok(Raised::Asked { shown, .. }) => Ok(json!({
                 "asked": true,
-                "card_shown": shown,
+                CARD_SHOWN: shown,
                 "said": match shown {
                     true => format!(
                         "It is an Allow card in your chat with them now, and in their Needs you \

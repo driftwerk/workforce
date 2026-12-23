@@ -388,3 +388,43 @@ impl CrewHub {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workforce_common::session_postgres::PostgresSessionStore;
+
+    /// Postgres's head of a conversation carries none of its messages, so
+    /// whether a card's row is in it is read from the whole conversation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_card_row_is_read_from_the_conversations_messages_on_postgres() {
+        workforce_postgres::test_support::with_test_pool(
+            PostgresSessionStore::build_pool,
+            |pool| async move {
+                let store = PostgresSessionStore::with_pool(pool, "desk")
+                    .await
+                    .expect("store");
+                let sessions: &dyn SessionStore = store.as_ref();
+                let mut dm = sessions
+                    .get_or_create(DESK_CHANNEL, "the-person", "desk")
+                    .unwrap();
+                let row = card_row(Uuid::new_v4(), "card-1");
+                dm.add_assistant_message_with_id(row.to_string(), "Suggested: start the fixes", 4);
+                sessions.save(&dm).unwrap();
+                assert!(
+                    sessions
+                        .find(DESK_CHANNEL, "the-person")
+                        .unwrap()
+                        .unwrap()
+                        .messages
+                        .is_empty(),
+                    "its head carries none"
+                );
+                assert!(has_row(sessions, DESK_CHANNEL, "the-person", row));
+                let other = card_row(Uuid::new_v4(), "card-2");
+                assert!(!has_row(sessions, DESK_CHANNEL, "the-person", other));
+            },
+        )
+        .await;
+    }
+}

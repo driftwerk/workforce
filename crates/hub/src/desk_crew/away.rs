@@ -35,6 +35,7 @@ use workforce_desk::update::{
 };
 use workforce_desk::update_store::HeldCard;
 
+use super::conversing::cards::conversation_of;
 use super::{CrewHub, CHECK_IN};
 use crate::boss::deliver::{Carded, Delivered};
 use crate::boss::store::Conversation;
@@ -371,13 +372,12 @@ impl CrewHub {
         let Some(owner) = self.person(Some(&service)) else {
             return false;
         };
-        super::conversing::cards::conversation_of(service.sessions.as_ref(), DESK_CHANNEL, &owner)
-            .is_some_and(|dm| {
-                dm.messages
-                    .iter()
-                    .rev()
-                    .any(|m| m.desk.as_ref().and_then(|d| d.request_id.as_deref()) == Some(request))
-            })
+        conversation_of(service.sessions.as_ref(), DESK_CHANNEL, &owner).is_some_and(|dm| {
+            dm.messages
+                .iter()
+                .rev()
+                .any(|m| m.desk.as_ref().and_then(|d| d.request_id.as_deref()) == Some(request))
+        })
     }
 
     /// Moves the cards the Desk store holds for `c`'s boss, a conversation
@@ -590,11 +590,7 @@ impl CrewHub {
         let store = self.desk.store();
         // All since the last post they read: the one that began the absence
         // went unread too.
-        let read_post = service
-            .sessions
-            .find(DESK_CHANNEL, owner)
-            .ok()
-            .flatten()
+        let read_post = conversation_of(service.sessions.as_ref(), DESK_CHANNEL, owner)
             .and_then(|dm| {
                 dm.messages
                     .iter()
