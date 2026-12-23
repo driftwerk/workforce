@@ -252,6 +252,40 @@ async fn an_overseer_asks_for_its_own_limits_on_a_card_the_person_approves() {
     .await;
 }
 
+/// Two reads of today's spend overlap: the one begun before a call was
+/// counted ends last, and never puts back what the newer one counted past.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_of_the_spend_that_ends_late_never_undoes_a_newer_one() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let budgeted = super::unbound::UNBOUND.replace(
+            "anywhere = true\n",
+            "anywhere = true\nbudget_usd_per_day = 200\n",
+        );
+        // No tick is due while it runs: the reads here are the only ones
+        // that overlap.
+        let (overseer, crew, d, _llm) =
+            overseeing_at(&base, pool, "ok", &budgeted, &[], HOURLY).await;
+        let id = overseer.agent_id.as_str().to_string();
+        let s = new_session(&d, &base, "acme-web").await;
+        crew.read_spent_today(&crew.overseers()).await;
+        let (_, o) = crew.overseer_service().unwrap();
+        assert!(crew.unbound(&o), "nothing spent yet");
+
+        let late = crew.spent_read(&crew.overseers()).await;
+        spent(&d, s.id, Billing::Key, 250.0).await;
+        crew.read_spent_today(&crew.overseers()).await;
+        assert!(!crew.unbound(&o), "spent");
+        crew.keep_spent(late, &Default::default());
+        assert!(!crew.unbound(&o), "still spent once the older read ends");
+        let shown = d.full_budget_of(&id).unwrap();
+        assert_eq!(shown.spent_usd, Some(250.0));
+        assert!(shown.spent);
+    })
+    .await;
+}
+
 /// A cleared time ahead of the clock counts from now, not from then: the
 /// budget never stops counting.
 #[test]
