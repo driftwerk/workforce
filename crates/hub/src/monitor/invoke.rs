@@ -34,7 +34,7 @@ use workforce_agent::runner::{
 };
 use workforce_agent::tools::access::ToolAccessSnapshot;
 use workforce_agent::tools::dispatch::{
-    execute_approved, execute_gated, gate_tool_call_decided, moves_money, unattended_refusal,
+    asks_every_call, execute_approved, execute_gated, gate_tool_call_decided, unattended_refusal,
     GateOutcome, ToolExecution, ToolGates,
 };
 use workforce_agent::tools::registry::ToolRegistry;
@@ -225,8 +225,8 @@ impl GovernedInvoker {
     /// Puts a call a person clicked for, to a tool [`Self::resolve_for`]
     /// found, through the gauntlet an agent's call faces with them there,
     /// and runs it as `call.owner`. Where only they would be asked, `go_ahead`
-    /// (their click on exactly this call) is the answer, unless it moves
-    /// money; else it is asked through `router` as a turn's ask is, from the
+    /// (their click on exactly this call) is the answer, unless the call is
+    /// asked about every time (it moves money, or its tool demands it); else it is asked through `router` as a turn's ask is, from the
     /// routing scope the caller set, so an approver the hub names is always
     /// asked.
     pub async fn run_clicked(
@@ -266,7 +266,7 @@ impl GovernedInvoker {
             }
             GateOutcome::RequireApproval { trustable, .. }
                 if go_ahead
-                    && !moves_money(tool)
+                    && !asks_every_call(&self.tools, tool, &input)
                     && (workforce_core::computer::person_only(tool)
                         || theirs_alone(
                             &approval_route(

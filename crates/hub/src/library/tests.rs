@@ -929,6 +929,7 @@ fn fixture_with(gate: Option<OnlyFor>, held: Option<&str>) -> Fixture {
         ("fake.read", true, points),
         ("fake.write", false, json!({ "explained": true })),
         ("fake.unwrite", false, json!({})),
+        ("fake.pay", false, json!({ "paid": true })),
         (
             "bank.balances",
             true,
@@ -1941,7 +1942,7 @@ impl Clicking {
             tools,
             Arc::new(
                 workforce_policy::engine::PolicyEngine::from_yaml(
-                    "rules:\n  - name: ask-writes\n    scope: global\n    tool: \"fake.write\"\n    action: ask\n  - name: allow-all\n    scope: global\n    tool: \"*\"\n    action: allow\n",
+                    "rules:\n  - name: ask-writes\n    scope: global\n    tool: \"fake.write\"\n    action: ask\n  - name: ask-pay\n    scope: global\n    tool: \"fake.pay\"\n    action: ask\n  - name: allow-all\n    scope: global\n    tool: \"*\"\n    action: allow\n",
                 )
                 .unwrap(),
             ),
@@ -2288,6 +2289,32 @@ async fn a_click_never_stands_in_for_an_approver_the_hub_names() {
     let asked = actor.router.asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].approver_user_ids, vec![BOB.to_string()]);
+}
+
+#[tokio::test]
+async fn a_click_is_never_the_go_ahead_for_moving_money() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let lines = fx.call(ANN, "library.define_feed", daily()).await;
+    let feed: Uuid = serde_json::from_value(lines.output["item"]["id"].clone()).unwrap();
+    let mut paying = explain_app(feed);
+    paying["actions"][1] =
+        json!({ "name": "pay", "label": "Pay", "tool": "fake.pay", "args": { "note": "pay" } });
+    let made = fx.call(ANN, "library.save_app", paying).await;
+    assert!(made.success, "{:?}", made.error);
+    let id: Uuid = serde_json::from_value(made.output["item"]["id"].clone()).unwrap();
+    ops::publish(store, ANN, id, None, false).await.unwrap();
+    let actor = Clicking::over(fx.parts.runner.tools("atlas").unwrap());
+
+    let paid = act::act(store, &actor, ANN, id, &a_click_on(1, "pay", Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(
+        (paid["done"].clone(), paid["asked"].clone()),
+        (json!(0), json!(1))
+    );
+    assert!(written(&fx).is_empty(), "no money moved on a click alone");
+    assert_eq!(actor.router.asked.lock().unwrap()[0].tool_name, "fake.pay");
 }
 
 #[tokio::test]
