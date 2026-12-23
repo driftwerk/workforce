@@ -118,6 +118,18 @@ fn waits_of(name: &str, row: &PendingApproval) -> String {
 }
 
 impl CrewHub {
+    /// Whether the person's Needs you list carries what waits on them from
+    /// agents: then each approval card's and plan's item popup is the one
+    /// alert of it, and the card's own delivery is quiet.
+    pub(crate) async fn carries_approvals(&self) -> bool {
+        self.needs_sources_now()
+            .await
+            .into_iter()
+            .find(|s| s.from == NeedsFrom::Agents)
+            .unwrap_or_else(|| default_setting(NeedsFrom::Agents))
+            .enabled
+    }
+
     /// The approvals this hub keeps.
     fn approvals(&self) -> Option<Arc<dyn PendingApprovalStore>> {
         kept_in(&self.state.registry).ok().map(|(_, store)| store)
@@ -146,13 +158,7 @@ impl CrewHub {
                 return 0;
             }
         };
-        let agents = self
-            .needs_sources_now()
-            .await
-            .into_iter()
-            .find(|s| s.from == NeedsFrom::Agents)
-            .unwrap_or_else(|| default_setting(NeedsFrom::Agents));
-        if !agents.enabled {
+        if !self.carries_approvals().await {
             if !open.is_empty() {
                 self.close_unlooked(NeedsFrom::Agents, &open.iter().collect::<Vec<_>>())
                     .await;
@@ -205,7 +211,7 @@ impl CrewHub {
             .flat_map(|(_, waiting)| waiting)
             .filter(|w| !kept.contains(w.at.key().as_str()))
         {
-            opened += usize::from(self.open_card(w).await);
+            opened += usize::from(self.open_card(&person, w).await);
         }
         for p in plans.iter().filter(|p| {
             let at = PlanRef {
@@ -222,10 +228,10 @@ impl CrewHub {
         opened
     }
 
-    /// Opens card `w`'s item, kept by the boss whose chat the card is in,
-    /// else the one its agent answers to, else the main boss: whether it
-    /// was new.
-    async fn open_card(&self, w: &Waiting) -> bool {
+    /// Opens card `w`'s item for `person`, kept by the boss whose chat the
+    /// card is in, else the one its agent answers to, else the main boss:
+    /// whether it was new.
+    async fn open_card(&self, person: &str, w: &Waiting) -> bool {
         let Some(row) = w
             .rows
             .iter()
@@ -257,7 +263,7 @@ impl CrewHub {
             .await
         {
             Ok(Opened::New(i)) => {
-                self.say_card(&boss, &i, &w.card).await;
+                self.say_card(&boss, person, &i, &w.card).await;
                 true
             }
             Ok(Opened::Again(_)) => false,
@@ -268,15 +274,24 @@ impl CrewHub {
         }
     }
 
-    /// Says card item `i`: a card in its boss's DM is its card already, so
-    /// it is the item's anchor, and its own delivery the one alert of it;
+    /// Says card item `i` to `person`: a card in its boss's DM is its card
+    /// already, so it is the item's anchor and its popup goes on its own;
     /// one elsewhere gets the item's own card in the boss's DM.
-    async fn say_card(&self, boss: &Arc<AgentService>, i: &OpenItem, card: &ApprovalCard) {
+    async fn say_card(
+        &self,
+        boss: &Arc<AgentService>,
+        person: &str,
+        i: &OpenItem,
+        card: &ApprovalCard,
+    ) {
         let in_dm = card.agent == boss.agent_id.as_str()
             && card.channel == DESK_CHANNEL
             && matches!(card.place, DeskPlace::Dm { thread: None });
         match in_dm {
-            true => self.anchor(i.id, &card.message_id).await,
+            true => {
+                self.anchor(i.id, &card.message_id).await;
+                self.send_opening(boss, person, i).await;
+            }
             false => {
                 self.post_item(boss.agent_id.as_str(), i, needs_you(i), Vec::new())
                     .await;
@@ -284,9 +299,9 @@ impl CrewHub {
         }
     }
 
-    /// The message of plan `p`'s card at its revision now in `boss`'s DM,
-    /// when one is there: posted since the plan was made.
-    async fn plan_card(&self, boss: &AgentService, p: &Plan) -> Option<String> {
+    /// The person of `boss`'s DM and the message of plan `p`'s card at its
+    /// revision now there, when one is: posted since the plan was made.
+    async fn plan_card(&self, boss: &AgentService, p: &Plan) -> Option<(String, String)> {
         let person = self.person(Some(boss))?;
         let sessions = &boss.sessions;
         let head = sessions.find(DESK_CHANNEL, &person).ok().flatten()?;
@@ -306,18 +321,21 @@ impl CrewHub {
             .await
             .inspect_err(|e| tracing::warn!(plan = %p.id, error = %format!("{e:#}"), "a plan's card couldn't be looked for in its boss's DM: its item gets its own"))
             .ok()?;
-        ids.into_iter().rev().find(|id| {
-            extras
-                .get(id)
-                .and_then(|e| e.plan.as_ref())
-                .is_some_and(|m| m.id == p.id && m.revision == p.revision)
-        })
+        ids.into_iter()
+            .rev()
+            .find(|id| {
+                extras
+                    .get(id)
+                    .and_then(|e| e.plan.as_ref())
+                    .is_some_and(|m| m.id == p.id && m.revision == p.revision)
+            })
+            .map(|card| (person, card))
     }
 
     /// Opens plan `p`'s item at its revision now, in the Floor's words for
-    /// it: the plan's card in its boss's DM is its card, and its delivery
-    /// the one alert of it, when it is there; else the item's own card is
-    /// posted there. Whether it was new.
+    /// it: the plan's card in its boss's DM is its card when it is there,
+    /// its popup going on its own; else the item's own card is posted
+    /// there. Whether it was new.
     async fn open_plan(&self, p: &Plan) -> bool {
         let Some((boss, _)) = self.overseer_named(&p.boss) else {
             return false;
@@ -346,7 +364,10 @@ impl CrewHub {
         match self.desk.store().item_open(&plan_item(p, &asked)).await {
             Ok(Opened::New(i)) => {
                 match self.plan_card(&boss, p).await {
-                    Some(card) => self.anchor(i.id, &card).await,
+                    Some((person, card)) => {
+                        self.anchor(i.id, &card).await;
+                        self.send_opening(&boss, &person, &i).await;
+                    }
                     None => {
                         self.post_item(boss.agent_id.as_str(), &i, needs_you(&i), Vec::new())
                             .await;

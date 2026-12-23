@@ -20,7 +20,7 @@ use workforce_desk::needs_you::{
 use workforce_desk::open_item::{ClosedBy, OpenItem, OpenState, DELEGATED_WHY};
 
 use super::CrewHub;
-use crate::notices::send::{ride, NeedsRef, Ride, Sending};
+use crate::notices::send::{ride, send, NeedsRef, Reach, Ride, Sending};
 use crate::notices::{Action, BODY_MAX, TITLE_MAX};
 use crate::serve::AgentService;
 
@@ -80,13 +80,40 @@ impl CrewHub {
             .ok()
             .flatten()
             .filter(|i| i.anchor.is_none())?;
+        let sending = self.opening(&i).await?;
+        ride(store, service, owner, sending, Utc::now())
+            .await
+            .inspect_err(|e| tracing::warn!(item = %item, error = %format!("{e:#}"), "an item of the person's Needs you didn't pop up: it is in their list"))
+            .ok()
+            .flatten()
+    }
+
+    /// Sends `item`'s opening popup from `service` to `owner` on its own,
+    /// for a card already in the DM: once however many replicas send it.
+    pub(super) async fn send_opening(&self, service: &AgentService, owner: &str, item: &OpenItem) {
+        let (Some(store), Some(sending)) = (crate::notices::installed(), self.opening(item).await)
+        else {
+            return;
+        };
+        let reach = Reach {
+            service,
+            voice: None,
+        };
+        if let Err(e) = send(store.as_ref(), reach, owner, sending, Utc::now()).await {
+            tracing::warn!(item = %item.id, error = %format!("{e:#}"), "an item of the person's Needs you didn't pop up: it is in their list");
+        }
+    }
+
+    /// `item`'s opening popup, while it waits on the person in their list
+    /// and its source pops up right away.
+    async fn opening(&self, i: &OpenItem) -> Option<Sending> {
         let n = self
-            .needs_shown(&i, Utc::now())
+            .needs_shown(i, Utc::now())
             .filter(|n| n.state == NeedsState::Open)?;
         if loudness_of(&self.needs_sources_now().await, &i.dedupe_key) != Route::RightAway {
             return None;
         }
-        let sending = Sending {
+        Some(Sending {
             title: n.title.chars().take(TITLE_MAX).collect(),
             body: popup_body(&n),
             open: None,
@@ -100,12 +127,7 @@ impl CrewHub {
                 id: n.id,
                 kind: n.kind,
             }),
-        };
-        ride(store, service, owner, sending, Utc::now())
-            .await
-            .inspect_err(|e| tracing::warn!(item = %item, error = %format!("{e:#}"), "an item of the person's Needs you didn't pop up: it is in their list"))
-            .ok()
-            .flatten()
+        })
     }
 
     /// Item `item`'s card was posted as `message`: its first is the anchor

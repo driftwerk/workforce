@@ -167,8 +167,8 @@ pub(crate) async fn ask(
 }
 
 /// Post the message of `batch`'s card `card`, opened by `row`, saying
-/// `text`, in its conversation, weighed as `stamp` says, and record it
-/// posted: whether it was. One left unposted is posted again by [`repost`].
+/// `text`, in its conversation, weighed as `stamp` says ([`weighed`]), and
+/// record it posted: whether it was. One left unposted is posted again by [`repost`].
 async fn post(
     outbox: &Arc<AgentService>,
     store: &Arc<dyn PendingApprovalStore>,
@@ -185,7 +185,7 @@ async fn post(
             since: card.since,
             card: card.message_id.clone(),
         }),
-        stamp,
+        stamp: weighed(outbox, stamp).await,
         ..Delivery::text(DeliveryKind::Approval, text)
     };
     let target = DeskTarget {
@@ -214,6 +214,25 @@ async fn post(
             false
         }
     }
+}
+
+/// How a card of `outbox`'s weighed as `stamp` notifies: quietly while the
+/// person's Needs you list carries it, its item's popup the one alert of it.
+async fn weighed(outbox: &AgentService, stamp: Option<Stamp>) -> Option<Stamp> {
+    #[cfg(feature = "postgres")]
+    {
+        if let Some((crew, _)) = crate::desk_crew::for_agent(outbox) {
+            if crew.carries_approvals().await {
+                return Some(Stamp {
+                    notify: false,
+                    ..stamp.unwrap_or(Stamp::QUIET)
+                });
+            }
+        }
+    }
+    #[cfg(not(feature = "postgres"))]
+    let _ = outbox;
+    stamp
 }
 
 /// `row`, asked on no Desk card, kept in `batch` for the Floor to group.
@@ -262,10 +281,7 @@ pub(crate) async fn repost(
         let boss = (card.agent != opener.agent_id).then(|| {
             let stamp = super::resume::resume_service(registry, &opener)
                 .and_then(|asker| super::place::restamp(&asker, &card, now))
-                .unwrap_or(Stamp {
-                    notify: false,
-                    said: None,
-                });
+                .unwrap_or(Stamp::QUIET);
             (crate::desk_crew::name_of(&outbox), stamp)
         });
         let text = asking(

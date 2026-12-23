@@ -3,8 +3,8 @@
 //! the boss's DM its anchor; its answer decides every request still on it,
 //! as the person, and nothing else settles it from the list; a card decided
 //! anywhere else settles it; a plan waiting on the person is one item a
-//! revision, answered with the plan's decision; and either is said to the
-//! person once, its own card in the DM the one alert of it.
+//! revision, answered with the plan's decision; and either alerts the
+//! person once, by its item's popup, its own card quiet.
 
 use super::*;
 use crate::approvals::store::{
@@ -97,6 +97,38 @@ async fn popups(person: &str, id: uuid::Uuid) -> usize {
         .count()
 }
 
+/// Whether card `card`, as posted in its chat, notifies the person: none
+/// when it says nothing of it.
+fn notifies(crew: &CrewHub, card: &ApprovalCard) -> Option<bool> {
+    let svc = crew.state.registry.get(&card.agent).unwrap();
+    let head = svc
+        .sessions
+        .find(DESK_CHANNEL, &card.owner)
+        .unwrap()
+        .unwrap();
+    svc.sessions
+        .get(&head.id)
+        .unwrap()
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|m| m.id == card.message_id)
+        .expect("the card posted")
+        .desk
+        .and_then(|d| d.notify)
+}
+
+/// Posts every card left unposted, as the hub does once their posting is
+/// overdue.
+async fn posted(crew: &CrewHub, store: &Arc<dyn PendingApprovalStore>) {
+    crate::approvals::card::repost(
+        &crew.state.registry,
+        store,
+        chrono::Utc::now() + chrono::Duration::minutes(3),
+    )
+    .await;
+}
+
 /// A hub whose boss oversees Robin, with `person`'s DM open and Robin's
 /// approvals kept: the boss, the crew, its Desk and the approvals.
 async fn approvals_hub(
@@ -158,11 +190,10 @@ async fn a_card_of_asks_is_one_item_decided_only_by_its_decisions() {
             Some(card.message_id.as_str()),
             "the card in the boss's DM is the item's card"
         );
-        assert_eq!(
-            popups(&person, item.id).await,
-            0,
-            "the card's own delivery is the one alert of it"
-        );
+        eventually("its item's one popup", async || {
+            (popups(&person, item.id).await == 1).then_some(())
+        })
+        .await;
         let n = crew
             .needs_listed()
             .await
@@ -255,6 +286,12 @@ async fn a_card_elsewhere_gets_its_own_card_in_the_boss_dm_and_settles_however_i
         let (_overseer, crew, d, store) = approvals_hub(&base, pool, &person).await;
         asked(store.as_ref(), &person, "s1");
         let own = carded(store.as_ref(), "books2", "s1", "robin", &person);
+        posted(&crew, &store).await;
+        assert_eq!(
+            notifies(&crew, &own),
+            Some(false),
+            "Robin's card is quiet: its item's popup is the one alert of it"
+        );
         crew.sync_approvals().await;
         let item = eventually("the item's own card in the boss's DM", async || {
             item_of(&d, &own).await.filter(|i| i.anchor.is_some())
@@ -322,6 +359,14 @@ async fn with_agents_switched_off_no_card_is_an_item() {
         crew.sync_approvals().await;
         let closed = d.store().open_item(item.id).await.unwrap().unwrap();
         assert_eq!(closed.state, OpenState::Closed);
+        asked(store.as_ref(), &person, "t2");
+        let own = carded(store.as_ref(), "books5", "t2", "robin", &person);
+        posted(&crew, &store).await;
+        assert_eq!(
+            notifies(&crew, &own),
+            None,
+            "with no item to carry it, a card alerts as it always did"
+        );
         assert!(
             d.store()
                 .items_keyed_from(CARD_KEY)
@@ -404,6 +449,7 @@ async fn a_plans_card_in_the_boss_dm_is_its_items_card() {
         )
         .await
         .unwrap();
+        crate::notices::install(&Default::default()).await.unwrap();
         let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
         crew.sync_approvals().await;
         let item = eventually("the plan's item", async || {
@@ -418,8 +464,12 @@ async fn a_plans_card_in_the_boss_dm_is_its_items_card() {
         assert_eq!(
             item.anchor.as_deref(),
             Some(card.as_str()),
-            "the plan's card is the item's card, so the person is told of it once"
+            "the plan's card is the item's card, never a second card beside it"
         );
+        eventually("its item's one popup", async || {
+            (popups(PERSON, item.id).await == 1).then_some(())
+        })
+        .await;
     })
     .await;
 }
