@@ -1998,8 +1998,9 @@ impl Desk {
             self.put_runs(p, t, None).await?;
         }
         let dropped = after.dropped(before);
-        // No start is under way while one is dropped, as when the plan is:
-        // one begun finished first, so its session is told.
+        // No start of this hub's is under way while one is dropped, as when
+        // the plan is: one begun here finished first, so its session, when
+        // it runs on this computer, is told.
         let _one = match p.approved_revision.is_some() && !dropped.is_empty() {
             true => Some(self.0.plan_starting.lock().await),
             false => None,
