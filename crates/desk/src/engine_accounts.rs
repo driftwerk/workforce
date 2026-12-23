@@ -637,8 +637,9 @@ const TOKEN_DRAWN: &str = "Store this token securely";
 /// Claude Code (2.1.330) draws its screen a cell at a time, over what was
 /// there before, and one frame can arrive in several reads: a row is taken
 /// only once what is drawn after it is there. Desk's own sign-in reads the
-/// same screens by the same rules: the workforce-desk repository's
-/// `src-tauri/src/logins/scan.rs`.
+/// same screens this way too (the workforce-desk repository's
+/// `src-tauri/src/logins/scan.rs`); this is stricter with the token
+/// ([`token_drawn`]), and is to stay so.
 pub fn setup_said(screen: &str) -> SetupSaid {
     let rows: Vec<&str> = screen.lines().collect();
     // The last row with anything on it may still be being drawn.
