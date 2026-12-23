@@ -1142,7 +1142,7 @@ fn the_library_signal_is_a_personal_frame() {
 }
 
 #[test]
-fn the_pipelines_signal_is_heard_by_whoever_holds_the_hub() {
+fn the_pipelines_signal_is_heard_by_everyone_who_may_read_a_pipeline() {
     assert_eq!(DeskSignal::Pipelines.frame(), "pipelines_changed");
     assert_eq!(DeskSignal::Pipelines.feature(), "desk.pipelines");
     assert_eq!(
@@ -1150,6 +1150,8 @@ fn the_pipelines_signal_is_heard_by_whoever_holds_the_hub() {
         Some(DeskSignal::Pipelines)
     );
     assert!(!DeskSignal::Pipelines.personal());
+    assert!(DeskSignal::Pipelines.everyones());
+    assert!(!DeskSignal::Floor.everyones());
 }
 
 /// A feed that counts by day with `fake.read`.
@@ -2628,11 +2630,6 @@ async fn a_person_starts_with_the_overview_of_the_built_in_widgets() {
 
     let again = ops::dashboards_from_overview(&store, ANN).await.unwrap();
     assert_eq!(again, started);
-    let racing = store
-        .save_dashboard(ANN, None, &builtin::overview(), at(9))
-        .await
-        .unwrap();
-    assert!(matches!(racing, Err(Clash::NameTaken(_))));
 
     let money = ops::new_dashboard(&store, BOB, "Money", dashboard::preset("halves").unwrap())
         .await
@@ -2652,4 +2649,96 @@ async fn a_person_starts_with_the_overview_of_the_built_in_widgets() {
     assert!(ops::delete(&store, ANN, Stream::Plans.widget(), true)
         .await
         .is_err());
+
+    ops::delete_dashboard(&store, ANN, overview.id)
+        .await
+        .unwrap();
+    assert!(
+        ops::dashboards_from_overview(&store, ANN)
+            .await
+            .unwrap()
+            .is_empty(),
+        "an Overview removed never comes back"
+    );
+}
+
+/// The Overview is kept for someone once, the first time they have no
+/// dashboard, and never for anyone who had one.
+async fn start_contract(store: &dyn LibraryStore) {
+    let plan = builtin::overview();
+    let start = |owner: &'static str, minute| {
+        let plan = plan.clone();
+        async move {
+            store
+                .start_dashboards(owner, &plan, at(minute))
+                .await
+                .unwrap()
+        }
+    };
+    let first = start(ANN, 1).await.expect("never had a dashboard");
+    assert_eq!(first.plan(), plan);
+    assert!(start(ANN, 2).await.is_none());
+    assert!(store.delete_dashboard(ANN, first.id).await.unwrap());
+    assert!(
+        start(ANN, 3).await.is_none(),
+        "removed, it never comes back"
+    );
+
+    let own = store
+        .save_dashboard(
+            BOB,
+            None,
+            &dashboard::blank("Money", dashboard::preset("halves").unwrap()),
+            at(4),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(store.delete_dashboard(BOB, own.id).await.unwrap());
+    assert!(start(BOB, 5).await.is_none(), "they had one of their own");
+
+    store.forget(ANN).await.unwrap();
+    store.reassign(BOB, ANN).await.unwrap();
+    assert!(
+        start(ANN, 6).await.is_none(),
+        "taken over with what they had"
+    );
+    store.forget(ANN).await.unwrap();
+    assert!(start(ANN, 7).await.is_some(), "forgotten, they start again");
+}
+
+#[tokio::test]
+async fn the_memory_library_starts_each_person_once() {
+    start_contract(&MemoryLibrary::default()).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn the_postgres_library_starts_each_person_once_on_every_replica() {
+    workforce_postgres::test_support::with_test_pool(
+        super::postgres::PostgresLibrary::build_pool,
+        |pool| async move {
+            let a = super::postgres::PostgresLibrary::with_pool(pool.clone())
+                .await
+                .unwrap();
+            let b = super::postgres::PostgresLibrary::with_pool(pool)
+                .await
+                .unwrap();
+            start_contract(&a).await;
+            let plan = builtin::overview();
+            let (one, two) = tokio::join!(
+                a.start_dashboards(BOB, &plan, at(9)),
+                b.start_dashboards(BOB, &plan, at(9))
+            );
+            assert_eq!(
+                [one.unwrap(), two.unwrap()]
+                    .iter()
+                    .filter(|kept| kept.is_some())
+                    .count(),
+                1,
+                "BOB's mark went with what they held, so one replica starts them"
+            );
+        },
+    )
+    .await;
 }

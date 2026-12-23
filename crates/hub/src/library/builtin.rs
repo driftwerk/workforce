@@ -459,6 +459,15 @@ impl LibraryStore for Builtins {
         self.0.save_dashboard(owner, at_revision, plan, at).await
     }
 
+    async fn start_dashboards(
+        &self,
+        owner: &str,
+        plan: &Plan,
+        at: DateTime<Utc>,
+    ) -> Result<Option<Dashboard>> {
+        self.0.start_dashboards(owner, plan, at).await
+    }
+
     async fn delete_dashboard(&self, owner: &str, id: Uuid) -> Result<bool> {
         self.0.delete_dashboard(owner, id).await
     }

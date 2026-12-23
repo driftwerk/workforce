@@ -155,6 +155,97 @@ async fn saver(tx: &tokio_postgres::Transaction<'_>, owners: &[&str]) -> Result<
     Ok(())
 }
 
+/// Keeps `plan` at `at` inside the owner's saving `tx`, as `save_dashboard`
+/// says; a new dashboard marks its owner started.
+async fn keep_dashboard(
+    tx: &tokio_postgres::Transaction<'_>,
+    owner: &str,
+    at_revision: Option<(Uuid, i32)>,
+    plan: &Plan,
+    at: DateTime<Utc>,
+) -> Result<Result<Dashboard, Clash>> {
+    let layout = serde_json::to_value(&plan.areas)?;
+    let row = match at_revision {
+        None => {
+            tx.query_opt(
+                &format!(
+                    "INSERT INTO dashboards AS d (id, owner, name, layout, theme, revision, \
+                       created_at, updated_at) \
+                     SELECT $1::uuid, $2::text, $3::text, $4::jsonb, $5::text, 1, $6::timestamptz, $6::timestamptz \
+                     WHERE NOT EXISTS (SELECT 1 FROM dashboards \
+                                       WHERE owner = $2 AND lower(name) = lower($3)) \
+                     RETURNING {DASHBOARD}"
+                ),
+                &[&Uuid::new_v4(), &owner, &plan.name, &layout, &plan.theme, &at],
+            )
+            .await?
+        }
+        Some((id, revision)) => {
+            let Some(now) = tx
+                .query_opt(
+                    "SELECT revision FROM dashboards WHERE id = $1 AND owner = $2 FOR UPDATE",
+                    &[&id, &owner],
+                )
+                .await?
+            else {
+                return Ok(Err(Clash::Missing));
+            };
+            if now.get::<_, i32>("revision") != revision {
+                let rows = tx
+                    .query(
+                        &format!("SELECT {DASHBOARD} FROM dashboards d WHERE d.id = $1"),
+                        &[&id],
+                    )
+                    .await?;
+                let current = dashboards_of(tx, &rows)
+                    .await?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| eyre::eyre!("a dashboard went while it was locked"))?;
+                return Ok(Err(Clash::Stale(Box::new(current))));
+            }
+            tx.query_opt(
+                &format!(
+                    "UPDATE dashboards AS d SET name = $3, layout = $4, theme = $5, \
+                       revision = d.revision + 1, updated_at = $6 \
+                     WHERE d.id = $1 AND d.owner = $2 AND NOT EXISTS ( \
+                       SELECT 1 FROM dashboards o WHERE o.owner = $2 AND o.id <> $1 \
+                         AND lower(o.name) = lower($3)) \
+                     RETURNING {DASHBOARD}"
+                ),
+                &[&id, &owner, &plan.name, &layout, &plan.theme, &at],
+            )
+            .await?
+        }
+    };
+    let Some(row) = row else {
+        return Ok(Err(Clash::NameTaken(plan.name.clone())));
+    };
+    let id: Uuid = row.get("id");
+    tx.execute("DELETE FROM placements WHERE dashboard = $1", &[&id])
+        .await?;
+    for p in &plan.placements {
+        tx.execute(
+            "INSERT INTO placements (dashboard, area, hub, item, follow) VALUES ($1, $2, $3, $4, $5)",
+            &[&id, &p.area, &p.hub, &p.item, &p.follow.to_string()],
+        )
+        .await?;
+    }
+    let saved = dashboards_of(tx, std::slice::from_ref(&row))
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| eyre::eyre!("a dashboard just saved wasn't there"))?;
+    if at_revision.is_none() {
+        tx.execute(
+            "INSERT INTO dashboards_started (owner, at) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            &[&owner, &at],
+        )
+        .await?;
+    }
+    Ok(Ok(saved))
+}
+
 async fn taken(
     tx: &tokio_postgres::Transaction<'_>,
     owner: &str,
@@ -633,80 +724,35 @@ impl LibraryStore for PostgresLibrary {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
         saver(&tx, &[owner]).await?;
-        let layout = serde_json::to_value(&plan.areas)?;
-        let row = match at_revision {
-            None => {
-                tx.query_opt(
-                    &format!(
-                        "INSERT INTO dashboards AS d (id, owner, name, layout, theme, revision, \
-                           created_at, updated_at) \
-                         SELECT $1::uuid, $2::text, $3::text, $4::jsonb, $5::text, 1, $6::timestamptz, $6::timestamptz \
-                         WHERE NOT EXISTS (SELECT 1 FROM dashboards \
-                                           WHERE owner = $2 AND lower(name) = lower($3)) \
-                         RETURNING {DASHBOARD}"
-                    ),
-                    &[&Uuid::new_v4(), &owner, &plan.name, &layout, &plan.theme, &at],
-                )
-                .await?
-            }
-            Some((id, revision)) => {
-                let Some(now) = tx
-                    .query_opt(
-                        "SELECT revision FROM dashboards WHERE id = $1 AND owner = $2 FOR UPDATE",
-                        &[&id, &owner],
-                    )
-                    .await?
-                else {
-                    return Ok(Err(Clash::Missing));
-                };
-                if now.get::<_, i32>("revision") != revision {
-                    let rows = tx
-                        .query(
-                            &format!("SELECT {DASHBOARD} FROM dashboards d WHERE d.id = $1"),
-                            &[&id],
-                        )
-                        .await?;
-                    let current = dashboards_of(&*tx, &rows)
-                        .await?
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| eyre::eyre!("a dashboard went while it was locked"))?;
-                    return Ok(Err(Clash::Stale(Box::new(current))));
-                }
-                tx.query_opt(
-                    &format!(
-                        "UPDATE dashboards AS d SET name = $3, layout = $4, theme = $5, \
-                           revision = d.revision + 1, updated_at = $6 \
-                         WHERE d.id = $1 AND d.owner = $2 AND NOT EXISTS ( \
-                           SELECT 1 FROM dashboards o WHERE o.owner = $2 AND o.id <> $1 \
-                             AND lower(o.name) = lower($3)) \
-                         RETURNING {DASHBOARD}"
-                    ),
-                    &[&id, &owner, &plan.name, &layout, &plan.theme, &at],
-                )
-                .await?
-            }
-        };
-        let Some(row) = row else {
-            return Ok(Err(Clash::NameTaken(plan.name.clone())));
-        };
-        let id: Uuid = row.get("id");
-        tx.execute("DELETE FROM placements WHERE dashboard = $1", &[&id])
-            .await?;
-        for p in &plan.placements {
-            tx.execute(
-                "INSERT INTO placements (dashboard, area, hub, item, follow) VALUES ($1, $2, $3, $4, $5)",
-                &[&id, &p.area, &p.hub, &p.item, &p.follow.to_string()],
-            )
-            .await?;
+        let kept = keep_dashboard(&tx, owner, at_revision, plan, at).await?;
+        if kept.is_ok() {
+            tx.commit().await?;
         }
-        let saved = dashboards_of(&*tx, std::slice::from_ref(&row))
+        Ok(kept)
+    }
+
+    async fn start_dashboards(
+        &self,
+        owner: &str,
+        plan: &Plan,
+        at: DateTime<Utc>,
+    ) -> Result<Option<Dashboard>> {
+        let mut conn = self.pool.get().await?;
+        let tx = conn.transaction().await?;
+        saver(&tx, &[owner]).await?;
+        let started = tx
+            .query_opt(
+                "SELECT 1 FROM dashboards_started WHERE owner = $1",
+                &[&owner],
+            )
             .await?
-            .into_iter()
-            .next()
-            .ok_or_else(|| eyre::eyre!("a dashboard just saved wasn't there"))?;
+            .is_some();
+        if started {
+            return Ok(None);
+        }
+        let kept = keep_dashboard(&tx, owner, None, plan, at).await?.ok();
         tx.commit().await?;
-        Ok(Ok(saved))
+        Ok(kept)
     }
 
     async fn delete_dashboard(&self, owner: &str, id: Uuid) -> Result<bool> {
@@ -850,6 +896,15 @@ impl OwnedRows for PostgresLibrary {
             )
             .await?;
         }
+        tx.execute(
+            "INSERT INTO dashboards_started (owner, at) \
+             SELECT $2, at FROM dashboards_started WHERE owner = $1 \
+             ON CONFLICT DO NOTHING",
+            &[&from, &into],
+        )
+        .await?;
+        tx.execute("DELETE FROM dashboards_started WHERE owner = $1", &[&from])
+            .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -862,6 +917,8 @@ impl OwnedRows for PostgresLibrary {
         tx.execute("DELETE FROM feed_watches WHERE person = $1", &[&owner])
             .await?;
         tx.execute("DELETE FROM dashboards WHERE owner = $1", &[&owner])
+            .await?;
+        tx.execute("DELETE FROM dashboards_started WHERE owner = $1", &[&owner])
             .await?;
         tx.commit().await?;
         Ok(())

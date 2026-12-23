@@ -1188,7 +1188,9 @@ pub enum DeskSignal {
     /// their calendars again.
     Calendars,
     /// An item moved through a pipeline, or a pipeline was defined or
-    /// removed: the Desks that show pipelines read them again.
+    /// removed: the Desks that show pipelines read them again. A person's
+    /// own pipeline tells them; any other tells everyone, since it may be
+    /// anyone's to read and each Desk reads only what its person may see.
     Pipelines,
 }
 
@@ -1228,6 +1230,12 @@ impl DeskSignal {
             self,
             Self::Read | Self::Notices | Self::Channels | Self::Library | Self::Calendars
         )
+    }
+
+    /// Whether, said to no one in particular, every person's links hear it
+    /// rather than only the hub holder's.
+    pub fn everyones(self) -> bool {
+        matches!(self, Self::Pipelines)
     }
 
     /// The signal a frame is, if it is one.

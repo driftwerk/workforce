@@ -92,8 +92,9 @@ fn admitted<'a>(msg: &'a BroadcastMessage, listener: &Listener) -> Option<LinkFr
     let theirs = msg.target_identity.as_deref() == Some(listener.identity.as_str());
     match DeskSignal::of_frame(&msg.msg_type) {
         Some(signal) if signal.personal() => theirs.then(|| LinkFrame::signal(signal, msg)),
-        Some(signal) => (theirs || (msg.target_identity.is_none() && listener.holds))
-            .then(|| LinkFrame::signal(signal, msg)),
+        Some(signal) => (theirs
+            || (msg.target_identity.is_none() && (listener.holds || signal.everyones())))
+        .then(|| LinkFrame::signal(signal, msg)),
         None => (msg.msg_type == DESK_DELIVERED && theirs)
             .then_some(msg.delivered.as_ref())
             .flatten()
@@ -296,7 +297,6 @@ mod tests {
         for (signal, frame) in [
             (DeskSignal::Floor, "floor_changed"),
             (DeskSignal::Usage, "usage_changed"),
-            (DeskSignal::Pipelines, "pipelines_changed"),
         ] {
             let theirs = BroadcastMessage::desk_signal(signal, Some("person-1"));
             let hubs = BroadcastMessage::desk_signal(signal, None);
@@ -309,6 +309,18 @@ mod tests {
                 None,
                 "a hub's own change is only its holder's"
             );
+        }
+    }
+
+    #[test]
+    fn a_pipeline_moving_is_heard_by_whoever_may_read_it() {
+        let own = BroadcastMessage::desk_signal(DeskSignal::Pipelines, Some("person-1"));
+        let shared = BroadcastMessage::desk_signal(DeskSignal::Pipelines, None);
+        let said = Some(serde_json::json!({ "type": "pipelines_changed" }));
+        assert_eq!(heard(&own, &listener("person-1", false)), said);
+        assert_eq!(heard(&own, &listener("person-2", true)), None);
+        for listener in [listener("person-1", true), listener("person-2", false)] {
+            assert_eq!(heard(&shared, &listener), said);
         }
     }
 

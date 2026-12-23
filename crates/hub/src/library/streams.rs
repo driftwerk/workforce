@@ -13,6 +13,7 @@ use super::builtin::{Stream, Streams};
 use super::{free_name, Frame};
 use crate::desk_floor::{PersonFloor, UsageView};
 use crate::gateway::{CallerContext, GatewayState};
+use crate::hub_core::pipelines::Scope;
 use crate::pipeline_api::{self, Readable};
 
 /// The hub's streams as the caller of one request reads them.
@@ -58,7 +59,7 @@ impl Streams for HubStreams {
                 .map_err(unread("your plans' usage")),
             Stream::Pipelines => pipeline_api::readable_by(&self.state, self.caller.clone())
                 .await
-                .map(|found| pipelines(&found)),
+                .map(|found| pipelines(&found, |agent| agent_name(&self.state, agent))),
         }
     }
 }
@@ -181,19 +182,26 @@ fn plans(usage: &UsageView, now: DateTime<Utc>) -> Frame {
     }))
 }
 
-/// Whose pipeline it is, in plain words.
-fn whose(scope: &crate::hub_core::pipelines::Scope) -> String {
-    use crate::hub_core::pipelines::Scope;
+/// The name agent `id` goes by, as Desk shows it.
+fn agent_name(state: &GatewayState, id: &str) -> String {
+    state.registry.get(id).map_or_else(
+        || workforce_desk::crew::shown_name(id, None, false),
+        |service| crate::desk_crew::name_of(&service),
+    )
+}
+
+/// Whose pipeline it is, in plain words, an agent's by `named`.
+fn whose(scope: &Scope, named: impl Fn(&str) -> String) -> String {
     match scope {
         Scope::User(_) => "Yours".into(),
         Scope::Global => "Everyone's".into(),
-        Scope::Agent(agent) => format!("The agent {agent}'s"),
+        Scope::Agent(agent) => format!("{}'s", named(agent)),
     }
 }
 
 /// Each pipeline the person may read: how many of its items are still
 /// moving through its lanes and how many reached its end or left it.
-fn pipelines(found: &[Readable]) -> Frame {
+fn pipelines(found: &[Readable], named: impl Fn(&str) -> String) -> Frame {
     Stream::Pipelines.frame(found.iter().map(|pipeline| {
         let ends = pipeline.def.ends();
         let (moving, finished) =
@@ -209,7 +217,7 @@ fn pipelines(found: &[Readable]) -> Frame {
                 });
         vec![
             json!(pipeline.def.name),
-            json!(whose(&pipeline.scope)),
+            json!(whose(&pipeline.scope, &named)),
             json!(moving),
             json!(finished),
             json!(pipeline.counts.items),
@@ -352,23 +360,39 @@ mod tests {
             unplaced: 0,
             last_moved_at: Some((at(0) + TimeDelta::minutes(7)).to_rfc3339()),
         };
-        let frame = pipelines(&[Readable {
-            scope: crate::hub_core::pipelines::Scope::Global,
+        let readable = |scope| Readable {
+            scope,
             id: "releases".into(),
-            def,
+            def: def.clone(),
             version: 1,
-            counts,
-        }]);
+            counts: counts.clone(),
+        };
+        let frame = pipelines(
+            &[
+                readable(Scope::Global),
+                readable(Scope::Agent("atlas".into())),
+                readable(Scope::User("person-1".into())),
+            ],
+            |agent| format!("{agent} (named)"),
+        );
         assert_eq!(
-            frame.rows,
-            [vec![
+            frame.rows[0],
+            [
                 json!("Releases"),
                 json!("Everyone's"),
                 json!(5),
                 json!(4),
                 json!(9),
                 json!("2026-12-23T09:07:00Z"),
-            ]]
+            ]
+        );
+        assert_eq!(
+            column(&frame, "place"),
+            [
+                json!("Everyone's"),
+                json!("atlas (named)'s"),
+                json!("Yours")
+            ]
         );
     }
 }

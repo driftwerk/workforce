@@ -603,9 +603,8 @@ pub async fn dashboards(store: &dyn LibraryStore, owner: &str) -> Result<Vec<Das
     store.dashboards(owner).await.map_err(|e| unreadable(&e))
 }
 
-/// The owner's dashboards, starting them with the Overview when they have
-/// none. Replicas starting it at once keep one: the others find its name
-/// taken and read it back.
+/// The owner's dashboards, starting them with the Overview when they never
+/// had any.
 pub async fn dashboards_from_overview(
     store: &dyn LibraryStore,
     owner: &str,
@@ -615,16 +614,15 @@ pub async fn dashboards_from_overview(
         return Ok(theirs);
     }
     match store
-        .save_dashboard(owner, None, &builtin::overview(), Utc::now())
+        .start_dashboards(owner, &builtin::overview(), Utc::now())
         .await
         .map_err(|e| unreadable(&e))?
     {
-        Ok(started) => {
+        Some(started) => {
             super::changed(&[owner.to_string()]).await;
             Ok(vec![started])
         }
-        Err(Clash::NameTaken(_)) => dashboards(store, owner).await,
-        Err(clash) => Err(Refusal::Broken(clash.said())),
+        None => dashboards(store, owner).await,
     }
 }
 

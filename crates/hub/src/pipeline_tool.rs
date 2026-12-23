@@ -246,8 +246,8 @@ pub fn register_hub_reads(
     }
 }
 
-/// Tells the Desks that show `scope`'s pipelines that one of them moved: a
-/// person's own pipeline its owner's, any other the hub holder's.
+/// Tells the Desks that may show `scope`'s pipelines that one of them
+/// moved: a person's own pipeline only theirs, any other everyone's.
 async fn moved(scope: &Scope) {
     if let Some(push) = crate::session_push::installed() {
         let owner = match scope {

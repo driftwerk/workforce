@@ -432,8 +432,9 @@ fn schema(feed: &Entry, spec: &Value, snapshot: Option<&Snapshot>) -> Option<Vec
 
 /// Checks `widget`, saved by `owner`, against what its feeds are now: each
 /// one is the owner's or the hub's own, gives every column its parts name,
-/// and is shared when the widget is. What it says back is for the feeds whose columns aren't
-/// known yet, and are checked as the widget is drawn instead.
+/// and is shared when the widget is. What it says back is for the feeds
+/// whose columns aren't known yet, and are checked as the widget is drawn
+/// instead.
 pub async fn checked(
     store: &dyn LibraryStore,
     owner: &str,
