@@ -445,9 +445,7 @@ impl HubSkillToolInvoker {
                     "skill tool invocation denied: policy requires approval and nothing here can ask"
                 );
                 #[cfg(feature = "postgres")]
-                if workforce_agent::runner::routing_scope().is_none() {
-                    self.tell_of_refusal(ctx, tool, reason);
-                }
+                self.tell_of_refusal(ctx, tool, reason);
                 Err(cannot_prompt(tool, reason))
             }
         }
@@ -458,6 +456,9 @@ impl HubSkillToolInvoker {
     /// server hub's signal is the step's failure card and the audit line.
     #[cfg(feature = "postgres")]
     fn tell_of_refusal(&self, ctx: &SkillCallContext, tool: &str, reason: &str) {
+        if workforce_agent::runner::routing_scope().is_some() {
+            return;
+        }
         let Some(service) = self
             .approvals
             .as_ref()

@@ -224,7 +224,7 @@ impl PolicyConfig {
                     }
                     None => true,
                 })
-                .collect()
+                .collect::<Vec<_>>()
         };
         let sifted = Self {
             rules: keep(self.rules),
