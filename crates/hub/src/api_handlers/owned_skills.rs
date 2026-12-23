@@ -242,15 +242,15 @@ pub(super) fn put_owner<R: SkillRegistry + ?Sized>(
     })))
 }
 
-/// A refused consent operation in HTTP terms: a request naming somebody who
-/// cannot be given the skill is the requester's to correct, and every other
-/// refusal is about their standing or the hub's.
 /// [`crate::skill_consent::widening`] of `name`, by `caller`, in HTTP terms.
 fn widening<R: SkillRegistry + ?Sized>(name: &str, caller: &SkillCaller) -> Result<(), ApiError> {
     crate::skill_consent::widening::<R>(name, caller.user.as_deref().unwrap_or("admin-token"))
         .map_err(refusal)
 }
 
+/// A refused consent operation in HTTP terms: a request naming somebody who
+/// cannot be given the skill is the requester's to correct, and every other
+/// refusal is about their standing or the hub's.
 fn refusal(refusal: crate::skill_consent::Refusal) -> ApiError {
     use crate::skill_consent::Refusal as R;
     match &refusal {

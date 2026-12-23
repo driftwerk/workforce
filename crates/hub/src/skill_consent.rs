@@ -1007,6 +1007,21 @@ pub struct TransferBy<'a> {
     pub teams: Option<&'a dyn TeamStore>,
 }
 
+/// Checks a change letting others reach `skill_name`, by `actor`, against
+/// the bank grants anyone holds on it ([`crate::skill_bank::reach_change`]):
+/// a WASM skill's alone, as no other kind reads the bank.
+pub(crate) fn widening<R: SkillRegistry + ?Sized>(
+    skill_name: &str,
+    actor: &str,
+) -> Result<(), Refusal> {
+    match R::KIND {
+        SkillKind::Wasm => {
+            crate::skill_bank::reach_change_blocking(skill_name, actor).map_err(Refusal::Denied)
+        }
+        SkillKind::External => Ok(()),
+    }
+}
+
 /// The one function that changes a skill's owner, so no surface can forget
 /// the audit: `ResourceOwnerChange` is emitted here and nowhere else on the
 /// skills side, beside the override [`SkillCaller::require_owner`] records
@@ -1029,21 +1044,6 @@ pub struct TransferBy<'a> {
 /// that moves ownership — never a share beforehand, which the owner-is-never-a-
 /// grantee rule refuses while they still own it. A skill nobody owned has no
 /// outgoing owner, so there is nothing to keep and the outcome says so.
-/// Checks a change letting others reach `skill_name`, by `actor`, against
-/// the bank grants anyone holds on it ([`crate::skill_bank::reach_change`]):
-/// a WASM skill's alone, as no other kind reads the bank.
-pub(crate) fn widening<R: SkillRegistry + ?Sized>(
-    skill_name: &str,
-    actor: &str,
-) -> Result<(), Refusal> {
-    match R::KIND {
-        SkillKind::Wasm => {
-            crate::skill_bank::reach_change_blocking(skill_name, actor).map_err(Refusal::Denied)
-        }
-        SkillKind::External => Ok(()),
-    }
-}
-
 pub(crate) fn transfer_skill<R: SkillRegistry + ?Sized>(
     registry: &R,
     caller: &SkillCaller,
