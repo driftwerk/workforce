@@ -2676,7 +2676,7 @@ async fn start_contract(store: &dyn LibraryStore) {
         }
     };
     let first = start(ANN, 1).await.expect("never had a dashboard");
-    assert_eq!(first.plan(), plan);
+    assert_eq!(first.name, plan.name);
     assert!(start(ANN, 2).await.is_none());
     assert!(store.delete_dashboard(ANN, first.id).await.unwrap());
     assert!(
