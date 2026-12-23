@@ -14,7 +14,7 @@
 - No comments but the ones a reader truly needs; doc comments follow the codebase's plain-words style.
 - No duplicated logic: one resolver names plans for every ask (end, remove, pause, resume), and one reader finds the person's words for every check.
 - Functional style as the code around it: pure functions in `workforce_desk::goal` and `workforce_desk::plan`, effects in the hub.
-- No migration, and no in-memory state: everything is a plan revision. A plan is written whole from one read, so every plan write holds a Postgres advisory lock (`DeskStore::hold_plan_writes`, taken by `Desk::plan_write` with the in-process lock), and a stale revision check holds across two or more hubs: no hub writes a plan over another's read.
+- No migration, and no in-memory state: everything is a plan revision. A plan is written whole from one read, so every plan write holds a Postgres advisory lock in a transaction on a pooled connection (`DeskStore::hold_plan_writes`, taken by `Desk::plan_write` with the in-process lock; ended and the connection given back when the write is done, closed instead if it can't be ended), and a stale revision check holds across two or more hubs: no hub writes a plan over another's read.
 
 ## DW-985: adding 17 tickets applied as a "minor" change
 
