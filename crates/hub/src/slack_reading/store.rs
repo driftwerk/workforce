@@ -401,12 +401,18 @@ mod tests {
             );
 
             let first = quote("ann", "T1", "1700.000100", "first");
-            store.keep_quotes("ann", &[first.clone()]).await.unwrap();
+            store
+                .keep_quotes("ann", std::slice::from_ref(&first))
+                .await
+                .unwrap();
             let again = Quote {
                 body: "edited".into(),
                 ..first.clone()
             };
-            store.keep_quotes("ann", &[again.clone()]).await.unwrap();
+            store
+                .keep_quotes("ann", std::slice::from_ref(&again))
+                .await
+                .unwrap();
             assert_eq!(store.quote("ann", first.id).await.unwrap(), Some(again));
             assert_eq!(store.quote("bo", first.id).await.unwrap(), None);
             store

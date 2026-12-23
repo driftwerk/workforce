@@ -7,11 +7,14 @@ use workforce_postgres::test_support::with_test_pool;
 use super::rules::Channel;
 use super::*;
 
+/// A call's query, as Slack was asked it.
+type Asked = Vec<(String, String)>;
+
 /// Slack as a test has it: each method's answer, and every call made.
 #[derive(Default)]
 struct FakeSlack {
     answers: StdMutex<HashMap<String, Result<Value, Failed>>>,
-    calls: StdMutex<Vec<(String, Vec<(String, String)>)>>,
+    calls: StdMutex<Vec<(String, Asked)>>,
 }
 
 impl FakeSlack {
@@ -22,7 +25,7 @@ impl FakeSlack {
             .insert(method.to_string(), answer);
     }
 
-    fn called(&self, method: &str) -> Vec<Vec<(String, String)>> {
+    fn called(&self, method: &str) -> Vec<Asked> {
         self.calls
             .lock()
             .unwrap()
