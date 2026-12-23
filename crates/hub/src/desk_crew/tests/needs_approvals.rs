@@ -15,7 +15,8 @@ use workforce_agent::runner::{PendingApprovalCore, RunKind, RunSource};
 use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget};
 use workforce_desk::crew::{Extras, ItemRefused, MentionedPlan, NeedsAct};
 use workforce_desk::needs_you::approvals::{
-    Decided, ALLOW, ALLOW_EVERYONE, APPROVE_ALL, APPROVE_PLAN, CARD_KEY, NO, PLAN_KEY,
+    Decided, ALLOW, ALLOW_EVERYONE, APPROVE_ALL, APPROVE_PLAN, CARD_KEY, GRANT_REFUSAL, NO,
+    PLAN_KEY,
 };
 use workforce_desk::needs_you::{default_setting, NeedsFrom, NeedsKind, NeedsState};
 use workforce_desk::needs_you_store::ChangedBy;
@@ -337,7 +338,14 @@ async fn a_grant_ask_raised_in_a_conversation_lands_in_needs_you_with_its_answer
             crew.needs_act(item.id, NeedsAct::Answer(ALLOW_EVERYONE.into()))
                 .await
                 .is_err(),
-            "Allow for everyone isn't theirs to give"
+            "an answer its item doesn't offer them decides nothing"
+        );
+        assert!(
+            matches!(
+                crew.needs_act(item.id, NeedsAct::Answer(APPROVE_ALL.into())).await,
+                Err(ItemRefused::Cant(why)) if why == GRANT_REFUSAL
+            ),
+            "a request card's answer doesn't answer a grant"
         );
         assert!(store.get(&row.request_id).unwrap().unwrap().is_pending());
         let answered = crew

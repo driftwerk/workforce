@@ -30,7 +30,8 @@ const HELD_WAIT: TimeDelta = TimeDelta::minutes(5);
 /// Whose a feed's tool is, as a failed run of it is said to the person.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Standing {
-    /// A connector's, or anything else that isn't a wasm skill's.
+    /// A connector's, anything else that isn't a wasm skill's, or a skill's
+    /// whose grants couldn't be read: its failure said as it was.
     NotASkill,
     /// A wasm skill's, which may call the tools it declares.
     Granted(String),
@@ -112,24 +113,25 @@ impl Runner for HubRunner {
         else {
             return Standing::NotASkill;
         };
-        let held = self
-            .0
-            .get(agent)
-            .and_then(|service| {
-                crate::skill_consent::Consent::for_service(
-                    &service,
-                    owner,
-                    crate::skill_consent::Surface::Web,
-                )
-                .grants(Some(skill))
-                .ok()
-            })
-            .and_then(|grants| grants.into_iter().next())
-            .and_then(|grants| grants.tools)
-            .is_none_or(|tools| tools.held());
-        match held {
-            true => Standing::Granted(skill.to_string()),
-            false => Standing::Ungranted(skill.to_string()),
+        let grants = self.0.get(agent).map(|service| {
+            crate::skill_consent::Consent::for_service(
+                &service,
+                owner,
+                crate::skill_consent::Surface::Web,
+            )
+            .grants(Some(skill))
+        });
+        match grants {
+            Some(Ok(grants)) => match grants
+                .into_iter()
+                .next()
+                .and_then(|grants| grants.tools)
+                .is_none_or(|tools| tools.held())
+            {
+                true => Standing::Granted(skill.to_string()),
+                false => Standing::Ungranted(skill.to_string()),
+            },
+            Some(Err(_)) | None => Standing::NotASkill,
         }
     }
 }

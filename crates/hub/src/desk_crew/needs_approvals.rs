@@ -18,7 +18,7 @@ use workforce_desk::crew::{By, ItemRefused};
 use workforce_desk::floor::{Answer, DecideRef};
 use workforce_desk::needs_you::approvals::{
     card_item, card_settled, decided_only, plan_item, plan_settled, Asked, CardAsks, CardRef,
-    Decided, PlanRef, Verdict, CARD_KEY, PLAN_KEY,
+    Decided, PlanRef, Verdict, CARD_KEY, GRANT_REFUSAL, PLAN_KEY,
 };
 use workforce_desk::needs_you::{default_setting, NeedsFrom};
 use workforce_desk::open_item::{ClosedBy, OpenItem};
@@ -402,33 +402,52 @@ impl CrewHub {
             .ok_or_else(|| ItemRefused::Cant(decided.refusal().into()))?;
         let given = match decided {
             Decided::Card(at) => self.decide_card(at, verdict).await,
-            Decided::Plan(at) => self.decide_plan_item(*at, verdict != Verdict::Deny).await,
+            Decided::Plan(at) => {
+                self.decide_plan_item(*at, verdict == Verdict::Approve)
+                    .await
+            }
         };
         self.sync_approvals().await;
         given.map(|()| "Sent.".into())
     }
 
     /// Card `at`'s requests that still wait, each allowed once or denied,
-    /// as the person; a skill's grant ask allowed for everyone when that is
-    /// the verdict.
+    /// as the person; a skill's grant ask allowed, for everyone too, or not.
+    /// Each answers only the card it is offered on.
     async fn decide_card(&self, at: &CardRef, verdict: Verdict) -> Result<(), ItemRefused> {
         let (Some(person), Some(store)) = (self.person(None), self.approvals()) else {
             return Err(ItemRefused::Cant(NO_APPROVALS.into()));
         };
-        let choice = |row: &PendingApproval| match verdict {
-            Verdict::Allow => Some(PermissionChoice::AllowOnce),
-            Verdict::Deny => Some(PermissionChoice::DenyOnce),
-            Verdict::ForEveryone => (row.tool_name == crate::approvals::grant::TOOL)
-                .then_some(PermissionChoice::AllowAlways),
-        };
-        let decisions: Vec<(String, PermissionChoice)> = store
+        let rows: Vec<PendingApproval> = store
             .batch(&at.batch, &person, at.since, &at.card.to_string())
             .map_err(|e| ItemRefused::Cant(Self::item_err(eyre::eyre!("{e}"))))?
             .into_iter()
             .filter(PendingApproval::is_pending)
-            .map(|row| choice(&row).map(|choice| (row.request_id, choice)))
+            .collect();
+        let grant = |row: &PendingApproval| row.tool_name == crate::approvals::grant::TOOL;
+        let decisions: Vec<(String, PermissionChoice)> = rows
+            .iter()
+            .map(|row| {
+                let choice = match (verdict, grant(row)) {
+                    (Verdict::Approve, false) | (Verdict::Allow, true) => {
+                        PermissionChoice::AllowOnce
+                    }
+                    (Verdict::Deny, false) | (Verdict::No, true) => PermissionChoice::DenyOnce,
+                    (Verdict::ForEveryone, true) => PermissionChoice::AllowAlways,
+                    _ => return None,
+                };
+                Some((row.request_id.clone(), choice))
+            })
             .collect::<Option<_>>()
-            .ok_or_else(|| ItemRefused::Cant(Decided::Card(at.clone()).refusal().into()))?;
+            .ok_or_else(|| {
+                ItemRefused::Cant(
+                    match rows.iter().any(grant) {
+                        true => GRANT_REFUSAL,
+                        false => Decided::Card(at.clone()).refusal(),
+                    }
+                    .into(),
+                )
+            })?;
         if decisions.is_empty() {
             return Err(ItemRefused::Closed);
         }

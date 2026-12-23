@@ -41,9 +41,10 @@ use super::store::{ApprovalOutcome, PendingApproval, PendingApprovalStore};
 use crate::serve::AgentService;
 use crate::skill_consent::{Consent, Refusal, Surface, ToolsAsk};
 
-/// The name a grant ask is kept under: no tool's, so no call an agent makes,
-/// held for approval, is ever taken for one.
-pub const TOOL: &str = "approvals.skill_grant";
+/// The name a grant ask is kept under: no tool's, and no skill's tool's (a
+/// skill's name has no `_`), so no call an agent makes, held for approval,
+/// is ever taken for one.
+pub const TOOL: &str = "skill_grant.ask";
 
 /// How long a grant ask stays answerable.
 const LIVES: TimeDelta = TimeDelta::days(7);
@@ -197,18 +198,17 @@ impl Ask {
 }
 
 /// `description` as the rest of "a helper that …": its first letter lower
-/// unless its first word is a name with capitals of its own ("GitHub",
-/// "PRs"), its last full stop gone.
+/// unless its first word keeps its capitals ("GitHub", "PRs", "I"), its last
+/// full stop gone.
 fn that_clause(description: &str) -> Option<String> {
     let said = description.trim().trim_end_matches('.').trim();
     let mut chars = said.chars();
     let first = chars.next()?;
     let rest = chars.as_str();
-    let named = rest
-        .split(char::is_whitespace)
-        .next()
-        .is_some_and(|word| word.chars().any(char::is_uppercase));
-    Some(match named {
+    let word = said.split(char::is_whitespace).next().unwrap_or_default();
+    let kept =
+        word == "I" || word.starts_with("I'") || word.chars().skip(1).any(char::is_uppercase);
+    Some(match kept {
         true => said.to_string(),
         false => format!("{}{rest}", first.to_lowercase()),
     })
@@ -325,12 +325,9 @@ pub async fn raise(
     let ask = Ask::read(&asked);
     let reason = ask.reason(&crate::desk_crew::name_of(svc));
     let unkept = |e: eyre::Report| Refusal::Denied(format!("The ask couldn't be kept: {e:#}"));
-    let (row, new) = match waiting(store.as_ref(), person, &ask, &reason).map_err(unkept)? {
-        Some(row) => (row, false),
-        None => (
-            kept(svc, store.as_ref(), person, &ask, reason).map_err(unkept)?,
-            true,
-        ),
+    let row = match waiting(store.as_ref(), person, &ask, &reason).map_err(unkept)? {
+        Some(row) => row,
+        None => kept(svc, store.as_ref(), person, &ask, reason).map_err(unkept)?,
     };
     let place = match asking {
         Asking::Turn(desk) => super::place::placed(svc, &row, person, desk).await,
@@ -340,10 +337,7 @@ pub async fn raise(
     let shown = match &row.card {
         Some(card) => chat
             .is_some_and(|channel| card.agent == svc.agent_id.as_str() && card.channel == channel),
-        None if new || chat.is_some() => {
-            super::card::ask(svc, &store, &row, Some(person), place).await && chat.is_some()
-        }
-        None => false,
+        None => super::card::ask(svc, &store, &row, Some(person), place).await && chat.is_some(),
     };
     Ok(Raised::Asked {
         request_id: row.request_id,
@@ -541,6 +535,7 @@ mod tests {
         assert_eq!(that_clause("GitHub pulls"), Some("GitHub pulls".into()));
         assert_eq!(that_clause("PRs to review"), Some("PRs to review".into()));
         assert_eq!(that_clause("A board of PRs"), Some("a board of PRs".into()));
+        assert_eq!(that_clause("I fetch PRs."), Some("I fetch PRs".into()));
         assert_eq!(that_clause("  "), None);
         let none = Ask {
             description: String::new(),

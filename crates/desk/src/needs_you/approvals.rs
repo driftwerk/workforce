@@ -108,13 +108,19 @@ pub enum CardAsks {
 }
 
 /// What the person's answer to an item decided only by its own decisions
-/// says.
+/// says: its requests or plan approved or turned down, or a skill's grant
+/// allowed, for everyone too, or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
+    Approve,
+    Deny,
     Allow,
     ForEveryone,
-    Deny,
+    No,
 }
+
+/// What a grant card's item says to an answer it doesn't take.
+pub const GRANT_REFUSAL: &str = "Allow or No here, or answer it on its card.";
 
 /// What an item decided only by its own decisions is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,10 +174,12 @@ impl Decided {
     pub fn verdict(&self, answer: &str) -> Option<Verdict> {
         let said = |label: &str| answer.trim().eq_ignore_ascii_case(label);
         match self {
-            Self::Card(_) if said(APPROVE_ALL) || said(ALLOW) => Some(Verdict::Allow),
-            Self::Card(_) if said(DENY_ALL) || said(NO) => Some(Verdict::Deny),
+            Self::Card(_) if said(APPROVE_ALL) => Some(Verdict::Approve),
+            Self::Card(_) if said(DENY_ALL) => Some(Verdict::Deny),
+            Self::Card(_) if said(ALLOW) => Some(Verdict::Allow),
+            Self::Card(_) if said(NO) => Some(Verdict::No),
             Self::Card(_) if said(ALLOW_EVERYONE) => Some(Verdict::ForEveryone),
-            Self::Plan(_) if said(APPROVE_PLAN) || said(APPROVE_CHANGE) => Some(Verdict::Allow),
+            Self::Plan(_) if said(APPROVE_PLAN) || said(APPROVE_CHANGE) => Some(Verdict::Approve),
             Self::Plan(_) if said(KEEP_PLAN) => Some(Verdict::Deny),
             _ => None,
         }
@@ -398,18 +406,19 @@ mod tests {
     #[test]
     fn a_card_is_answered_by_approving_or_denying_all_of_it() {
         let c = Decided::Card(card());
-        assert_eq!(c.verdict("approve all"), Some(Verdict::Allow));
+        assert_eq!(c.verdict("approve all"), Some(Verdict::Approve));
         assert_eq!(c.verdict(" Deny all "), Some(Verdict::Deny));
         assert_eq!(c.verdict("allow"), Some(Verdict::Allow));
-        assert_eq!(c.verdict("No"), Some(Verdict::Deny));
+        assert_eq!(c.verdict("No"), Some(Verdict::No));
         assert_eq!(c.verdict(ALLOW_EVERYONE), Some(Verdict::ForEveryone));
         assert_eq!(c.verdict("Only the first"), None);
         let p = Decided::Plan(PlanRef {
             id: Uuid::new_v4(),
             revision: 1,
         });
-        assert_eq!(p.verdict(APPROVE_PLAN), Some(Verdict::Allow));
-        assert_eq!(p.verdict(APPROVE_CHANGE), Some(Verdict::Allow));
+        assert_eq!(p.verdict(APPROVE_PLAN), Some(Verdict::Approve));
+        assert_eq!(p.verdict(APPROVE_CHANGE), Some(Verdict::Approve));
+        assert_eq!(p.verdict(ALLOW), None);
         assert_eq!(p.verdict(KEEP_PLAN), Some(Verdict::Deny));
         assert_eq!(p.verdict(DENY_ALL), None);
         assert_eq!(p.verdict(ALLOW_EVERYONE), None);
