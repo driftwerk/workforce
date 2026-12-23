@@ -9,7 +9,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use workforce_common::settings::GatewayConfig;
 use workforce_hub::agent_registry::AgentRegistry;
-use workforce_hub::rate_limit::{IdentityActionLimiter, PairingLimits, RateLimitConfig};
+use workforce_hub::rate_limit::{LimitStore, PairingLimits, PairingLimitsConfig, RateLimitConfig};
 use workforce_hub::trusted_proxy::TrustedProxyConfig;
 use workforce_identity::sqlite::SqliteIdentityStore;
 use workforce_identity::store::IdentityStore;
@@ -540,13 +540,19 @@ fn limits(requests: u32, polls: u32, approvals: u32) -> PairingLimits {
     let per_minute = |max_attempts| RateLimitConfig {
         max_attempts,
         window: std::time::Duration::from_secs(60),
-        lockout: std::time::Duration::from_secs(300),
+        lockout: Some(std::time::Duration::from_secs(300)),
         exempt_loopback: true,
     };
     PairingLimits::new(
-        per_minute(requests),
-        per_minute(polls),
-        IdentityActionLimiter::new(approvals, std::time::Duration::from_secs(60)),
+        &Arc::new(LimitStore::in_memory()),
+        PairingLimitsConfig {
+            requests: per_minute(requests),
+            polls: per_minute(polls),
+            approvals: RateLimitConfig {
+                lockout: None,
+                ..per_minute(approvals)
+            },
+        },
     )
 }
 
