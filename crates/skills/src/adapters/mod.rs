@@ -155,46 +155,6 @@ pub mod user_photo;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-/// Every compiled-in service adapter's definition: its tools and the
-/// policies it suggests for them.
-pub fn definitions() -> Vec<crate::definition::SkillDefinition> {
-    const ALL: &[fn() -> crate::definition::SkillDefinition] = &[
-        #[cfg(feature = "github")]
-        github::GithubSkill::definition,
-        #[cfg(feature = "linear")]
-        linear::LinearSkill::definition,
-        #[cfg(feature = "jira")]
-        jira::JiraSkill::definition,
-        #[cfg(feature = "datadog")]
-        datadog::DatadogSkill::definition,
-        #[cfg(feature = "metabase")]
-        metabase::MetabaseSkill::definition,
-        #[cfg(feature = "hubspot")]
-        hubspot::HubspotSkill::definition,
-        #[cfg(feature = "notion")]
-        notion::NotionSkill::definition,
-        #[cfg(feature = "slack")]
-        slack::SlackSkill::definition,
-        #[cfg(feature = "browser")]
-        browser_headless::BrowserSkill::definition,
-        #[cfg(feature = "obscura")]
-        obscura::ObscuraSkill::definition,
-        #[cfg(feature = "email")]
-        email::EmailSkill::definition,
-        #[cfg(feature = "postmark")]
-        postmark::PostmarkSkill::definition,
-        #[cfg(feature = "sendgrid")]
-        sendgrid::SendGridSkill::definition,
-        #[cfg(feature = "xero")]
-        xero::XeroSkill::definition,
-        #[cfg(feature = "freeagent")]
-        freeagent::FreeAgentSkill::definition,
-        #[cfg(feature = "spotify")]
-        spotify::SpotifySkill::definition,
-    ];
-    ALL.iter().map(|definition| definition()).collect()
-}
-
 /// Read-only tool names across every compiled-in service adapter.
 ///
 /// This is adapter knowledge — "which of my tools never mutate" — and the

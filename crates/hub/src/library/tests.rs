@@ -657,7 +657,6 @@ impl Governed {
                 computer_gate: None,
                 arguments: ArgumentValidation::Off,
                 content_guard: None,
-                board_sync: false,
             }),
             Arc::new(ToolAccessSnapshot::default),
             None,
