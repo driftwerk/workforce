@@ -163,10 +163,18 @@ async fn end_read(tx: HeldTransaction) {
 /// leaves the connection sound, so it is rolled back and kept; otherwise the
 /// connection is closed.
 async fn failed(tx: HeldTransaction, e: tokio_postgres::Error) -> eyre::Report {
+    if e.as_db_error().is_some() {
+        let _ = tokio::time::timeout(CLEANUP_TIMEOUT, tx.rollback()).await;
+    }
+    statement_error(e)
+}
+
+/// What a caller is told of a statement the database refused, or of a failed
+/// connection.
+fn statement_error(e: tokio_postgres::Error) -> eyre::Report {
     let Some(db) = e.as_db_error() else {
         return e.into();
     };
-    let _ = tokio::time::timeout(CLEANUP_TIMEOUT, tx.rollback()).await;
     // The server's answer to several statements, whose words it translates. One
     // from inside a function names where it was.
     match e.code() == Some(&SqlState::SYNTAX_ERROR) && db.where_().is_none() {
@@ -288,10 +296,14 @@ impl Backend for PgBackend {
             started = true;
             match tx.execute_typed(sql, &[]).await {
                 Ok(rows_affected) => Ok((tx, ExecOutcome { rows_affected })),
-                Err(e) => Err(failed(tx, e).await),
+                // Dropped, so rolled back with its connection: a statement
+                // can leave the session changed though it failed, by a lock
+                // the session holds, say.
+                Err(e) => Err(statement_error(e)),
             }
         };
-        // Failed or given up, the transaction is dropped, and so rolled back.
+        // Failed or given up, the transaction is dropped, and so rolled back
+        // and its connection closed.
         let ran = match tokio::time::timeout(timeout + CLEANUP_TIMEOUT, drive).await {
             Ok(ran) => ran,
             Err(_) => Err(eyre!(
@@ -312,8 +324,11 @@ impl Backend for PgBackend {
             Err(e) => return Err(e),
         };
         // The write is done only once Postgres says so: a deferred constraint
-        // is checked here, and the connection can fail here.
-        match tokio::time::timeout(timeout + CLEANUP_TIMEOUT, tx.commit()).await {
+        // is checked here, and the connection can fail here. A write can
+        // change its session (a setting, a temporary table, a lock the session
+        // holds) for whoever borrows the connection next, reads included, so
+        // it is closed rather than given back.
+        match tokio::time::timeout(timeout + CLEANUP_TIMEOUT, tx.commit_and_close()).await {
             Ok(Ok(())) => Ok(outcome),
             Ok(Err(e)) => Err(commit_failed(&e)),
             Err(_) => Err(eyre!(
@@ -527,6 +542,27 @@ mod tests {
                 assert!(db.execute(nothing, LIMIT).await.is_err(), "{nothing}");
             }
             assert_eq!(saved(&other).await, ["a", "b"]);
+        })
+        .await;
+    }
+
+    /// A write can change its session, though it fails. Whoever borrows a
+    /// connection next, a read included, inherits none of it.
+    #[tokio::test]
+    async fn a_write_leaves_nothing_of_its_session_behind() {
+        with_backend(|db, other| async move {
+            let path = "SELECT pg_catalog.set_config('search_path', 'nowhere', false)";
+            db.execute(path, LIMIT).await.unwrap();
+            let locks = "SELECT 1 / (pg_catalog.pg_advisory_lock(7) IS NULL)::int";
+            assert!(db.execute(locks, LIMIT).await.is_err(), "division by zero");
+
+            let path = "SELECT pg_catalog.current_setting('search_path')";
+            let read = db.query(path, 10, LIMIT).await.unwrap();
+            assert_ne!(read.rows, [["nowhere"]]);
+            let other = other.get().await.unwrap();
+            let free = "SELECT pg_catalog.pg_try_advisory_lock(7)";
+            let free: bool = other.query_one(free, &[]).await.unwrap().get(0);
+            assert!(free, "the lock outlived its call");
         })
         .await;
     }

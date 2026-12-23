@@ -282,56 +282,103 @@ pub fn text_to_json(cell: Option<&str>) -> Value {
     Value::String(s.to_string())
 }
 
-/// Strip leading SQL comments/whitespace and return the first keyword lowercased.
+/// The first keyword of `sql`, lowercased, after any comments and opening
+/// parentheses: [`COMMENT`] for a comment the servers don't all read alike,
+/// and the first character of a statement that doesn't start with a word.
 fn leading_keyword(sql: &str) -> Option<String> {
-    first_words(sql).next()
+    let scanned = scan(sql);
+    let first = scanned.tokens.into_iter().find(|t| t != "(")?;
+    match first.chars().next() {
+        Some(c) if c.is_alphabetic() || first == COMMENT => Some(first),
+        Some(c) => Some(c.to_string()),
+        None => None,
+    }
 }
 
-/// The words of `sql` after any leading comments, lowercased. The first is
-/// [`COMMENT`] for a comment the servers don't all end alike, and a sign for a
-/// statement that starts with one.
-fn first_words(sql: &str) -> impl Iterator<Item = String> + '_ {
-    let mut rest = sql.trim_start();
-    let mut first = None;
-    loop {
-        // Only MySQL has `#` comments; elsewhere no statement starts with one.
-        if rest.starts_with("--") || rest.starts_with('#') {
-            let (comment, r) = rest.split_once('\n').unwrap_or((rest, ""));
+/// SQL text as the checks here read it.
+struct Scanned {
+    /// Lowercased words, and each other character as a token of its own.
+    /// Comments are left out, and quoted text is one token, its opening
+    /// quote. [`COMMENT`] stands for a comment the servers don't all read
+    /// alike, when nothing comes before it.
+    tokens: Vec<String>,
+    /// Whether the text has such a comment anywhere, or a backslash in quoted
+    /// text, which MySQL reads as an escape and Postgres need not.
+    unclear: bool,
+}
+
+fn scan(sql: &str) -> Scanned {
+    let mut tokens = Vec::new();
+    let mut unclear = false;
+    let mut rest = sql;
+    while let Some(c) = rest.chars().next() {
+        if c.is_whitespace() {
+            rest = &rest[c.len_utf8()..];
+        } else if rest.starts_with("--") || c == '#' {
+            // Only MySQL has `#` comments; elsewhere no statement starts with
+            // one, and in Postgres it is an operator.
+            let (comment, after) = rest.split_once('\n').unwrap_or((rest, ""));
             // Postgres ends it at a lone carriage return too.
             if comment.trim_end().contains('\r') {
-                first = Some(COMMENT.to_string());
-                break;
+                found_unclear(&mut tokens, &mut unclear);
             }
-            rest = r.trim_start();
+            rest = after;
         } else if let Some(after) = rest.strip_prefix("/*") {
-            let (comment, r) = after.split_once("*/").unwrap_or((after, ""));
+            let (comment, after) = after.split_once("*/").unwrap_or((after, ""));
             // MySQL and MariaDB run what is inside `/*! … */` and `/*M! … */`,
             // and only Postgres nests comments.
             if ["!", "M!"].iter().any(|c| comment.starts_with(c)) || comment.contains("/*") {
-                first = Some(COMMENT.to_string());
-                break;
+                found_unclear(&mut tokens, &mut unclear);
             }
-            rest = r.trim_start();
+            rest = after;
+        } else if matches!(c, '\'' | '"' | '`') {
+            let mut end = rest.len();
+            let mut chars = rest.char_indices().skip(1).peekable();
+            while let Some((i, d)) = chars.next() {
+                if d == '\\' {
+                    unclear = true;
+                    chars.next();
+                } else if d == c {
+                    // A doubled quote stands for itself.
+                    if chars.peek().is_some_and(|&(_, e)| e == c) {
+                        chars.next();
+                    } else {
+                        end = i + 1;
+                        break;
+                    }
+                }
+            }
+            tokens.push(c.to_string());
+            rest = &rest[end..];
+        } else if is_word_char(c) {
+            let end = rest.find(|c| !is_word_char(c)).unwrap_or(rest.len());
+            tokens.push(rest[..end].to_lowercase());
+            rest = &rest[end..];
         } else {
-            break;
+            tokens.push(c.to_string());
+            rest = &rest[c.len_utf8()..];
         }
     }
-    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
-    let sign = rest.chars().next().filter(|c| !c.is_alphabetic());
-    let words = rest
-        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '@')))
-        .filter(|w| !w.is_empty())
-        .map(|w| w.to_ascii_lowercase());
-    first.or(sign.map(String::from)).into_iter().chain(words)
+    Scanned { tokens, unclear }
+}
+
+fn found_unclear(tokens: &mut Vec<String>, unclear: &mut bool) {
+    *unclear = true;
+    if tokens.is_empty() {
+        tokens.push(COMMENT.to_string());
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$' | '@')
 }
 
 /// Stands for the first word of a statement whose leading comment may be run.
 const COMMENT: &str = "/*";
 
-/// What a caller is told of a statement that starts with a [`COMMENT`].
-const UNCLEAR_COMMENT: &str = "nothing ran: the comment this statement starts with is one that \
-    databases read differently (executable, nested, or with a lone carriage return). Send it \
-    without the comment.";
+/// What a caller is told of a statement with a [`COMMENT`] where it matters.
+const UNCLEAR_COMMENT: &str = "nothing ran: this statement has a comment that databases read \
+    differently (executable, nested, or with a lone carriage return). Send it without the comment.";
 
 const READ_KEYWORDS: &[&str] = &["select", "with", "explain", "show", "values", "table"];
 
@@ -357,8 +404,17 @@ pub fn classify_read_only(sql: &str) -> Result<()> {
 pub const ONE_STATEMENT: &str =
     "If this was several statements, none of them ran: each call takes exactly one.";
 
-/// Statements that only steer the session or the transaction, each with the
-/// words after it that make it a change to the server.
+/// Whether `sql` may hold more than one statement: a `;` outside quoted text
+/// and comments, or a comment that may be run. The servers decide that
+/// themselves; this is for the one path where a statement goes as it stands.
+pub fn may_be_several(sql: &str) -> bool {
+    let scanned = scan(sql);
+    scanned.unclear || scanned.tokens.iter().any(|t| t == ";")
+}
+
+/// Statements that save nothing by themselves (they steer the session or the
+/// transaction, run a prepared statement, or only read), each with the words
+/// right after it that make it a change to the server.
 const SESSION_KEYWORDS: &[(&str, &[&str])] = &[
     ("begin", &["not atomic"]),
     ("start", &["replica", "slave", "group_replication"]),
@@ -370,16 +426,26 @@ const SESSION_KEYWORDS: &[(&str, &[&str])] = &[
     ("release", &[]),
     ("xa", &[]),
     ("prepare", &[]),
+    ("execute", &[]),
     ("deallocate", &[]),
+    ("declare", &[]),
+    ("fetch", &[]),
+    ("move", &[]),
+    ("close", &[]),
+    ("discard", &[]),
+    ("listen", &[]),
+    ("unlisten", &[]),
+    ("show", &[]),
+    ("load", &["data", "xml"]),
     (
         "set",
         &[
-            "global",
-            "@@global",
-            "persist",
-            "@@persist",
-            "persist_only",
-            "@@persist_only",
+            GLOBAL_SET[0],
+            GLOBAL_SET[1],
+            GLOBAL_SET[2],
+            GLOBAL_SET[3],
+            GLOBAL_SET[4],
+            GLOBAL_SET[5],
             "password",
             "default",
             "statement",
@@ -394,12 +460,21 @@ const SESSION_KEYWORDS: &[(&str, &[&str])] = &[
     ("unlock", &[]),
 ];
 
-/// Refuse a statement that only steers the session or the transaction, so that
-/// it is never reported as a change: `database.execute` runs one statement in
-/// a transaction it commits.
+/// The words after `SET` that make it a change to the server's settings.
+const GLOBAL_SET: [&str; 6] = [
+    "global",
+    "@@global",
+    "persist",
+    "@@persist",
+    "persist_only",
+    "@@persist_only",
+];
+
+/// Refuse a statement that saves nothing by itself, so that it is never
+/// reported as a change: `database.execute` runs one statement in a
+/// transaction it commits.
 pub fn refuse_session_statement(sql: &str) -> Result<()> {
-    let mut words = first_words(sql);
-    let word = words.next().ok_or_else(|| eyre!("empty SQL statement"))?;
+    let word = leading_keyword(sql).ok_or_else(|| eyre!("empty SQL statement"))?;
     if word == COMMENT {
         return Err(eyre!(UNCLEAR_COMMENT));
     }
@@ -407,16 +482,48 @@ pub fn refuse_session_statement(sql: &str) -> Result<()> {
     let Some((_, changes)) = steers(&word) else {
         return Ok(());
     };
-    let rest: Vec<String> = words.collect();
+    let Scanned { tokens, unclear } = scan(sql);
+    // A comment one server runs and another skips can turn it into a change,
+    // or a change into what saves nothing.
+    if unclear {
+        return Err(eyre!(UNCLEAR_COMMENT));
+    }
+    let start = tokens.iter().position(|t| *t == word).unwrap_or(0) + 1;
+    let rest = &tokens[start..];
     let is_change = changes.iter().any(|change| {
-        change
-            .split(' ')
-            .eq(rest.iter().take(change.split(' ').count()))
+        change.split(' ').eq(rest
+            .iter()
+            .take(change.split(' ').count())
+            .map(String::as_str))
     });
-    // MariaDB's `SET STATEMENT … FOR` runs the statement after it.
-    let runs = rest.iter().skip_while(|w| *w != "for").nth(1);
-    let runs_steering =
-        rest.first().is_some_and(|w| w == "statement") && runs.is_some_and(|w| steers(w).is_some());
+    // MariaDB's `SET STATEMENT … FOR` runs the statement after it. Any `FOR`
+    // may be that one.
+    let runs_steering = rest.first().is_some_and(|w| w == "statement")
+        && rest
+            .windows(2)
+            .any(|w| w[0] == "for" && steers(&w[1]).is_some());
+    // A server setting is set alone, so that nothing that only steers the
+    // session can come with it (`SET GLOBAL x = 1, autocommit = 0`).
+    if word == "set"
+        && rest
+            .first()
+            .is_some_and(|w| GLOBAL_SET.contains(&w.as_str()))
+    {
+        let mut depth = 0i32;
+        for token in rest {
+            match token.as_str() {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                "," if depth == 0 => {
+                    return Err(eyre!(
+                        "nothing ran: database.execute sets one server setting per call. Send \
+                         each setting in a call of its own."
+                    ))
+                }
+                _ => {}
+            }
+        }
+    }
     if is_change && !runs_steering {
         return Ok(());
     }
@@ -542,6 +649,33 @@ mod tests {
             "SET STATEMENT max_statement_time=5 FOR ROLLBACK",
             "-- c\rCOMMIT\nAND CHAIN",
             "",
+            // Words in comments and quoted text aren't the statement's.
+            "SET /* global */ autocommit = 0",
+            "SET -- global\n search_path = x",
+            "SET # global\n autocommit = 0",
+            "SET 'global' autocommit = 0",
+            "BEGIN /* not atomic */",
+            "START /* replica */ TRANSACTION",
+            "RESET /* persist */ ALL",
+            "SET STATEMENT max_statement_time=5 FOR /* insert */ COMMIT",
+            "SET STATEMENT max_statement_time=5 /* for */ FOR ROLLBACK",
+            "SET STATEMENT max_statement_time=5 FOR SET autocommit = 0",
+            // A comment one server runs, anywhere in it.
+            "SET /*! GLOBAL */ autocommit = 0",
+            "SET GLOBAL /*! , autocommit = 0 */ max_connections = 9",
+            "SET GLOBAL max_connections = 100, autocommit = 0",
+            "SET @@GLOBAL.max_connections = 9, @@session.autocommit = 0",
+            "EXECUTE IMMEDIATE 'ROLLBACK'",
+            "EXECUTE p",
+            "DISCARD ALL",
+            "LISTEN x",
+            "UNLISTEN *",
+            "LOAD 'auto_explain'",
+            "SHOW search_path",
+            "DECLARE c CURSOR WITH HOLD FOR SELECT 1",
+            "FETCH c",
+            "MOVE c",
+            "CLOSE c",
         ] {
             assert!(refuse_session_statement(sql).is_err(), "{sql}");
         }
@@ -557,9 +691,22 @@ mod tests {
             "SET STATEMENT max_statement_time=5 FOR INSERT INTO t VALUES (1)",
             "RESET PERSIST",
             "BEGIN NOT ATOMIC INSERT INTO t VALUES (1); END",
+            "LOAD DATA INFILE 'f' INTO TABLE t",
+            "SET GLOBAL sql_mode = 'A,B'",
+            "SET GLOBAL max_connections = GREATEST(1, 2)",
+            "SET PERSIST /* c */ max_connections = 9",
         ] {
             assert!(refuse_session_statement(sql).is_ok(), "{sql}");
         }
+    }
+
+    #[test]
+    fn several_statements_are_seen_outside_quotes_and_comments() {
+        assert!(may_be_several("SELECT 1; SELECT 2"));
+        assert!(may_be_several("EXPLAIN SELECT 1 /*! ; SELECT 2 */"));
+        assert!(may_be_several("SELECT 'a\\'; SELECT 2 -- '"));
+        assert!(!may_be_several("SELECT 'a;b', `c;d` -- e;f"));
+        assert!(!may_be_several("EXPLAIN FOR CONNECTION 1"));
     }
 
     #[test]

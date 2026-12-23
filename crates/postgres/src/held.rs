@@ -40,6 +40,18 @@ impl HeldTransaction {
         self.end("COMMIT").await
     }
 
+    /// Commits as [`Self::commit`] does, then closes the connection rather
+    /// than give it back: for work that may have changed its session (a
+    /// setting, a temporary table, a lock held by the session), which the
+    /// pool's next borrower would otherwise inherit.
+    pub async fn commit_and_close(mut self) -> Result<(), Error> {
+        self.batch_execute("COMMIT").await?;
+        if let Some(conn) = self.conn.take() {
+            drop(Object::take(conn));
+        }
+        Ok(())
+    }
+
     /// Rolls back, and gives the connection back to its pool; closes it as
     /// [`Self::commit`] does. Dropping this rolls back too, at the cost of
     /// the connection.

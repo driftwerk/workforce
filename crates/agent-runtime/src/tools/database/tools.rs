@@ -602,7 +602,9 @@ impl DbTool for ExecuteTool {
         "Run one writing statement (INSERT/UPDATE/DELETE/DDL) against a WRITABLE database instance, \
          in a transaction that is committed for you. Several statements in one call are refused and \
          none of them runs: send one per call. On MySQL a schema change, or a procedure that \
-         commits, can't be rolled back. \
+         commits, can't be rolled back, and a table that doesn't support transactions (MyISAM) \
+         keeps what a failed statement wrote. A statement Postgres can't run inside a \
+         transaction (VACUUM, CREATE INDEX CONCURRENTLY, CREATE DATABASE, ALTER SYSTEM) fails. \
          Requires the SystemAdmin role, an instance with writes enabled, and per-call approval. \
          Use database.query for reads."
     }

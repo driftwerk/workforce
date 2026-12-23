@@ -21,8 +21,8 @@ use mysql_async::{Conn, Opts, OptsBuilder, Pool, Row, SslOpts, Value as MyValue}
 use serde_json::{json, Value};
 
 use super::{
-    leading_keyword, refuse_session_statement, text_to_json, Backend, Engine, ExecOutcome, Flow,
-    RowSink, ONE_STATEMENT,
+    leading_keyword, may_be_several, refuse_session_statement, text_to_json, Backend, Engine,
+    ExecOutcome, Flow, RowSink, ONE_STATEMENT,
 };
 
 const MY_SYSTEM_SCHEMAS: &[&str] = &["information_schema", "performance_schema", "mysql", "sys"];
@@ -79,7 +79,9 @@ async fn close(conn: Conn) {
 /// Has the server take `sql` as exactly one statement, and returns what runs
 /// it. A few statements can't be prepared (`EXPLAIN FOR CONNECTION`): the
 /// server says so only once it has parsed the whole of one, so it is safe to
-/// send as it stands.
+/// send as it stands. That is not left to the server alone: one that may hold
+/// several statements is refused as a parse error, unless it defines a stored
+/// program, whose body has `;` of its own.
 async fn one_statement<'a>(conn: &mut Conn, sql: &'a str) -> mysql_async::Result<&'a str> {
     conn.exec_drop("SET @wf_statement = ?", (sql,)).await?;
     match conn
@@ -87,7 +89,20 @@ async fn one_statement<'a>(conn: &mut Conn, sql: &'a str) -> mysql_async::Result
         .await
     {
         Ok(()) => Ok("EXECUTE wf_statement"),
-        Err(mysql_async::Error::Server(e)) if e.code == UNSUPPORTED_PS => Ok(sql),
+        Err(mysql_async::Error::Server(e)) if e.code == UNSUPPORTED_PS => {
+            let defines = matches!(leading_keyword(sql).as_deref(), Some("create" | "alter"));
+            if defines || !may_be_several(sql) {
+                return Ok(sql);
+            }
+            Err(mysql_async::Error::Server(mysql_async::ServerError {
+                code: PARSE_ERROR,
+                message: format!(
+                    "{}, and as it stands it may hold several statements or a comment that runs",
+                    e.message
+                ),
+                state: e.state,
+            }))
+        }
         Err(e) => Err(e),
     }
 }
@@ -95,6 +110,12 @@ async fn one_statement<'a>(conn: &mut Conn, sql: &'a str) -> mysql_async::Result
 /// What is added to the failure of a statement that MySQL may have saved.
 const MAY_BE_SAVED: &str = "MySQL can save this kind of statement without waiting for the commit, \
     so some or all of it may have been saved: check before running it again.";
+
+/// What is added to the failure of a row change, which a table that doesn't
+/// support transactions keeps in part.
+const MAY_KEEP_ROWS: &str = "Nothing of it was committed, but a table that doesn't support \
+    transactions (MyISAM, MEMORY, Aria) keeps the rows written before it stopped: check before \
+    running it again.";
 
 /// Whether `sql` does no more than change rows, so that it is saved only by the
 /// tool's commit. Any other may be saved though it failed: a schema change
@@ -278,9 +299,10 @@ impl Backend for MyBackend {
             Ok(rows) => rows,
             Err(e) => {
                 close(conn).await;
-                return Err(match started && !only_changes_rows(sql) {
-                    true => eyre!("{e}. {MAY_BE_SAVED}"),
-                    false => e,
+                return Err(match (started, only_changes_rows(sql)) {
+                    (false, _) => e,
+                    (true, false) => eyre!("{e}. {MAY_BE_SAVED}"),
+                    (true, true) => eyre!("{e}. {MAY_KEEP_ROWS}"),
                 });
             }
         };
@@ -474,6 +496,22 @@ mod tests {
             assert!(failed.contains(MAY_BE_SAVED), "{call}: {failed}");
             assert_eq!(saved(&url).await, [1]);
         }
+    }
+
+    /// A row change that fails on a table without transactions says that
+    /// rows may have stayed.
+    #[tokio::test]
+    async fn a_failed_row_change_says_a_table_without_transactions_keeps_rows() {
+        let Some((url, db)) = own_database("myisam").await else {
+            return;
+        };
+        let table = "CREATE TABLE t (v int UNIQUE) ENGINE = MyISAM";
+        db.execute(table, LIMIT).await.unwrap();
+        db.execute("INSERT INTO t VALUES (1)", LIMIT).await.unwrap();
+        let failed = db.execute("INSERT INTO t VALUES (3), (1)", LIMIT).await;
+        let failed = failed.unwrap_err().to_string();
+        assert!(failed.contains(MAY_KEEP_ROWS), "{failed}");
+        assert_eq!(saved(&url).await, [1, 3]);
     }
 
     /// A commit whose answer is lost is reported as neither done nor undone.
