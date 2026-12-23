@@ -658,15 +658,13 @@ Every pending approval the person can decide on their Desk hub is an item of the
    - the title is the card's sentence for one call ("Robin wants to explain a bank transaction in FreeAgent"), or the Floor's line for the plan ("Approve Desk's plan: …", "Plan change: …"); the text is what the card says (where it came from and why);
    - `source` is the asking agent, or the plan's boss;
    - `holding_up` says what waits: "The Daily books job waits on your answer." (the run's source, else the agent), or "Desk's plan waits on your go-ahead.", so it is blocking and nudged;
-   - **its card**: a card that stands in its boss's DM is the item's card already, so nothing more is posted: the item is anchored to the card's message and its opening popup is sent (`opening` below, `send`, keyed `needs:<item>`). A card elsewhere (the agent's own chat, or a live conversation the request was made in) and every plan item are posted to the boss's DM with `post_item`, as `approval_left_open` is, and the popup rides that card. A plan's proposal card itself (`post_plan`) is unchanged.
+   - **its card**: a card that stands in its boss's DM is the item's card already, so nothing more is posted: the item is anchored to the card's message, and the card's own delivery, as the person's update settings weighed it, is the one alert of it. A plan whose card for that revision is in its boss's DM is anchored to that card the same way. A card elsewhere (the agent's own chat, or a live conversation the request was made in), and a plan with no card in the DM yet, get their own card in the boss's DM with `post_item`, as `approval_left_open` does, and the popup rides that card.
 4. **Settle.** Each open item of these families whose thing no longer waits is closed:
    - a card with nothing pending: by the person, when they resolved any of it, with the fold's words ("You approved 10 and denied 2."); else as lapsed ("It was settled without you." or "It lapsed.");
    - a plan no longer awaiting at that revision: by the person when it is approved at it ("You approved it."); else lapsed ("A newer version of the plan replaced it.", "The plan was dropped.").
    - `settle_alerts` then settles their popups in the same pass.
 
 It runs in every minute's look, after `collect_needs` and before `nudge_needs`, and at once whenever approvals move: `approvals::approvers_changed`, which every claim, join and resolution already calls, also wakes it on every crew of the hub (`desk_crew::approvals_moved`). A Needs-you decision runs it before answering.
-
-`pops_up` and the new path share one `CrewHub::opening(item)`: the opening popup's `Sending` when the item is open in the list and its source's loudness is `right_away`. `pops_up` rides it on a card being saved; `send_opening` sends it on its own for a card already in the DM.
 
 ### 6.3 The person's decision
 
@@ -677,7 +675,7 @@ It runs in every minute's look, after `collect_needs` and before `nudge_needs`, 
 
 ### 6.4 "Don't ask again today" settles what it covers (a change to DW-970)
 
-Today a trust only stops asks that come after it. Granted from one card, the requests already waiting that it would have let through go on asking on other cards (the same agent, action and connection asked elsewhere). With approvals as items they would stay in the list after the person said not to ask. So `POST /api/approvals/decisions` with `trust_today`, once the trust is kept, also allows every other request of the person's that the same trust covers (`trust::covered`: pending, theirs alone, and `offered` gives exactly this trust for it), with the same `decide_many` as the person. Their cards fold, and `sync_approvals` settles their items. A request the trust doesn't cover (another approver named, not undoable) is never touched.
+Today a trust only stops asks that come after it. Granted from one card, the requests already waiting that it would have let through go on asking on other cards (the same agent, action and connection asked elsewhere). With approvals as items they would stay in the list after the person said not to ask. So `POST /api/approvals/decisions` with `trust_today`, once the trust is kept, also allows every other request of the person's that the same trust covers (`trust::covered`: pending, theirs alone, on a card other than the one the trust was given from, and `offered` gives exactly this trust for it), with the same `decide_many` as the person. The requests of the card the trust was given from are left as the person decided them there, so one they left unticked still waits. Their cards fold, and `sync_approvals` settles their items. A request the trust doesn't cover (another approver named, not undoable) is never touched.
 
 ### 6.5 Act fully
 
@@ -686,8 +684,8 @@ The boss gets no new way to decide: the only ways an approval or plan item ends 
 ### 6.6 Desk (PR 4)
 
 - `Need` gains `approval?: { batch, since, card }` and `plan?: { id, revision }`.
-- `DecisionCard` of an open item with `approval` draws the existing `BatchCard` (the live table, Approve selected, Approve all, Deny all and the trust box) in place of the choices and Answer; with `plan`, the existing `PlanCard` of that revision. Snooze stays. There is no second table and no second plan view.
-- "Not needed any more" and "You decide, Desk" are not shown for them.
+- `DecisionCard` of an open item with `approval` draws the existing `BatchCard` (the live table, Approve selected, Approve all, Deny all and the trust box) in place of the choices and Answer; with `plan`, the existing `PlanCard` of that revision. `PlanCard` reads this computer's hub alone, so a plan item kept on another hub shows its own choices instead, and says plainly that the whole plan is on that hub. Snooze stays. There is no second table and no second plan view.
+- "Not needed any more", "You decide, Desk" and the box for an answer in other words are not shown for them.
 - `hub.ref` is pinned to the hub PR's head.
 
 ## 7. Delivery

@@ -2026,24 +2026,26 @@ impl Desk {
         for t in &after.tickets {
             // What one taken on says is its board's: never written here.
             let was = before.ticket(t.id).filter(|_| !t.adopted);
-            let mut row = self.ticket_of(t.id).await?;
-            let mut changed = false;
-            let mut replaced = false;
-            if was.is_some_and(|w| w.title != t.title) {
-                row.title.clone_from(&t.title);
-                changed = true;
-            }
-            if let Some(w) = was.filter(|w| w.body != t.body) {
-                replaced = super::board::rewrites(by, &w.body, &t.body);
-                row.body.clone_from(&t.body);
-                changed = true;
-            }
-            if changed {
-                row.updated_at = crew::now();
+            let row = self.ticket_of(t.id).await?;
+            let retitled = was.is_some_and(|w| w.title != t.title);
+            let rebodied = was.filter(|w| w.body != t.body);
+            if retitled || rebodied.is_some() {
+                let replaced =
+                    rebodied.is_some_and(|w| super::board::rewrites(by, &w.body, &t.body));
                 self.stamp_written(row.id, by, replaced)
                     .await
                     .map_err(internal)?;
-                self.save_ticket(&mut row).await?;
+                self.rewrite_ticket(row.clone(), |r| {
+                    if retitled {
+                        r.title.clone_from(&t.title);
+                    }
+                    if rebodied.is_some() {
+                        r.body.clone_from(&t.body);
+                    }
+                    r.updated_at = crew::now();
+                    true
+                })
+                .await?;
             }
             if let Some(w) = before.ticket(t.id).filter(|w| {
                 (w.engine, &w.folder, w.view, &w.machine, &w.model, &w.repo)
@@ -2190,11 +2192,14 @@ impl Desk {
             }
             queued.sort_by_key(|t| place.get(&t.id).copied().unwrap_or(usize::MAX));
             for (t, rank) in queued.into_iter().zip(ranks) {
-                if t.rank != rank {
-                    let mut row = t.clone();
-                    row.rank = rank;
-                    self.save_ticket(&mut row).await?;
-                }
+                self.rewrite_ticket(t.clone(), |row| {
+                    let moves = row.state == column && row.rank != rank;
+                    if moves {
+                        row.rank = rank;
+                    }
+                    moves
+                })
+                .await?;
             }
         }
         Ok(())

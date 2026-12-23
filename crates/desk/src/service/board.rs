@@ -259,6 +259,27 @@ impl Desk {
         self.0.store.put_ticket(t).await.map_err(stale)
     }
 
+    /// Writes `t` as `change` makes it, read again and changed afresh when
+    /// it was written meanwhile (a plan's start giving it to its session),
+    /// up to [`MOVE_READS`] times; `change` saying no leaves it as it is.
+    pub(super) async fn rewrite_ticket(
+        &self,
+        mut t: Ticket,
+        change: impl Fn(&mut Ticket) -> bool,
+    ) -> Result<(), DeskError> {
+        for _ in 0..MOVE_READS {
+            if !change(&mut t) {
+                return Ok(());
+            }
+            match self.0.store.put_ticket(&mut t).await {
+                Ok(()) => return Ok(()),
+                Err(TicketWrite::Stale) => t = self.ticket_of(t.id).await?,
+                Err(e) => return Err(stale(e)),
+            }
+        }
+        Err(stale(TicketWrite::Stale))
+    }
+
     // ── Boards ───────────────────────────────────────────────────────────
 
     pub async fn boards(&self) -> Result<Vec<Board>, DeskError> {

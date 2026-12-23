@@ -3,15 +3,16 @@
 //! the boss's DM its anchor; its answer decides every request still on it,
 //! as the person, and nothing else settles it from the list; a card decided
 //! anywhere else settles it; a plan waiting on the person is one item a
-//! revision, answered with the plan's decision.
+//! revision, answered with the plan's decision; and either is said to the
+//! person once, its own card in the DM the one alert of it.
 
 use super::*;
 use crate::approvals::store::{
     ApprovalCard, ApprovalOutcome, PendingApprovalStore, SqlitePendingApprovalStore,
 };
 use workforce_agent::runner::{PendingApprovalCore, RunKind, RunSource};
-use workforce_common::channels::desk::DeskPlace;
-use workforce_desk::crew::{ItemRefused, NeedsAct};
+use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget};
+use workforce_desk::crew::{Extras, ItemRefused, MentionedPlan, NeedsAct};
 use workforce_desk::needs_you::approvals::{
     Decided, APPROVE_ALL, APPROVE_PLAN, CARD_KEY, PLAN_KEY,
 };
@@ -83,6 +84,19 @@ async fn item_of(d: &Desk, card: &ApprovalCard) -> Option<OpenItem> {
         })
 }
 
+/// The popups of item `id` to `person` nobody has acted on.
+async fn popups(person: &str, id: uuid::Uuid) -> usize {
+    crate::notices::install(&Default::default())
+        .await
+        .unwrap()
+        .open_items(person)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|(_, item)| *item == id)
+        .count()
+}
+
 /// A hub whose boss oversees Robin, with `person`'s DM open and Robin's
 /// approvals kept: the boss, the crew, its Desk and the approvals.
 async fn approvals_hub(
@@ -124,6 +138,7 @@ async fn a_card_of_asks_is_one_item_decided_only_by_its_decisions() {
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let person = uuid::Uuid::new_v4().to_string();
         let (_overseer, crew, d, store) = approvals_hub(&base, pool, &person).await;
+        crate::notices::install(&Default::default()).await.unwrap();
         asked(store.as_ref(), &person, "r1");
         asked(store.as_ref(), &person, "r2");
         let card = carded(store.as_ref(), "books1", "r1", "desk", &person);
@@ -142,6 +157,11 @@ async fn a_card_of_asks_is_one_item_decided_only_by_its_decisions() {
             item.anchor.as_deref(),
             Some(card.message_id.as_str()),
             "the card in the boss's DM is the item's card"
+        );
+        assert_eq!(
+            popups(&person, item.id).await,
+            0,
+            "the card's own delivery is the one alert of it"
         );
         let n = crew
             .needs_listed()
@@ -351,6 +371,54 @@ async fn a_plan_waiting_on_the_person_is_an_item_answered_with_the_plans_decisio
         assert_eq!(
             d.plan(id).await.unwrap().summary.plan.approved_revision,
             Some(1)
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plans_card_in_the_boss_dm_is_its_items_card() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, state, d, _llm) =
+            super::plans::hub_with(dir.path(), pool, "[oversight]\nenabled = true\n").await;
+        let plan = super::plans::proposed(&d, dir.path(), 1).await.summary.plan;
+        let card = uuid::Uuid::new_v4().to_string();
+        let extras = Extras {
+            plan: Some(MentionedPlan {
+                id: plan.id,
+                revision: plan.revision,
+            }),
+            ..Default::default()
+        };
+        d.store().put_extras(&card, "desk", &extras).await.unwrap();
+        crate::desk_surface::deliver_as(
+            &overseer,
+            PERSON,
+            &DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false),
+            crate::desk_surface::Delivery::text(
+                DeliveryKind::Plan,
+                "Desk's plan for you to review",
+            ),
+            card.clone(),
+        )
+        .await
+        .unwrap();
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        crew.sync_approvals().await;
+        let item = eventually("the plan's item", async || {
+            d.store()
+                .items_keyed_from(PLAN_KEY)
+                .await
+                .unwrap()
+                .into_iter()
+                .next()
+        })
+        .await;
+        assert_eq!(
+            item.anchor.as_deref(),
+            Some(card.as_str()),
+            "the plan's card is the item's card, so the person is told of it once"
         );
     })
     .await;

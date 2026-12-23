@@ -404,6 +404,7 @@ pub(crate) async fn decisions(
             &t.batch,
             &t.time_zone,
         )
+        .map(|offered| (offered, t.batch.as_str()))
     }) {
         None => None,
         Some(Ok(offered)) => Some(offered),
@@ -418,7 +419,7 @@ pub(crate) async fn decisions(
         Ok(decided) => decided,
         Err(_) => return refused(StatusCode::NOT_FOUND, "no approvals are kept on this hub"),
     };
-    let trusted_until = match trust.map(|(trust, zone)| {
+    let trusted_until = match trust.map(|((trust, zone), given)| {
         super::trust::grant(
             store.as_ref(),
             &svc.telemetry_store,
@@ -426,12 +427,12 @@ pub(crate) async fn decisions(
             zone,
             Utc::now(),
         )
-        .map(|until| (trust, until))
+        .map(|until| (trust, given, until))
     }) {
         None => None,
-        Some(Ok((trust, until))) => {
+        Some(Ok((trust, given, until))) => {
             let covered: Vec<(String, PermissionChoice)> =
-                super::trust::covered(&state.registry, store.as_ref(), &trust, Utc::now())
+                super::trust::covered(&state.registry, store.as_ref(), &trust, given, Utc::now())
                     .into_iter()
                     .map(|request_id| (request_id, PermissionChoice::AllowOnce))
                     .collect();

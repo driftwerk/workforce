@@ -28,7 +28,7 @@ use workforce_desk::DeskError;
 
 use super::items::needs_you;
 use super::CrewHub;
-use crate::approvals::decide::{decide_many, kept_in, Decider};
+use crate::approvals::decide::{decide_many, kept_in, DecideError, Decider};
 use crate::approvals::store::{ApprovalCard, PendingApproval, PendingApprovalStore};
 use crate::serve::AgentService;
 
@@ -92,6 +92,21 @@ fn card_closing(
             && r.resolved_by.as_deref().is_some_and(|by| by != person)
     });
     card_settled(mine("approved"), mine("denied"), others)
+}
+
+/// What the person is told of a card's request their decision didn't reach.
+fn undecided(e: DecideError) -> ItemRefused {
+    match e {
+        DecideError::Unknown => ItemRefused::Closed,
+        DecideError::NotAnApprover => {
+            ItemRefused::Cant("Only the people it asks decide it.".into())
+        }
+        DecideError::NotOffered(why) => ItemRefused::Cant(why.into()),
+        DecideError::Failed(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "a card's requests couldn't be decided from Needs you");
+            ItemRefused::Cant("Your decision couldn't be recorded: try again.".into())
+        }
+    }
 }
 
 /// How a run that asked is said to wait on the person.
@@ -190,7 +205,7 @@ impl CrewHub {
             .flat_map(|(_, waiting)| waiting)
             .filter(|w| !kept.contains(w.at.key().as_str()))
         {
-            opened += usize::from(self.open_card(&person, w).await);
+            opened += usize::from(self.open_card(w).await);
         }
         for p in plans.iter().filter(|p| {
             let at = PlanRef {
@@ -207,10 +222,10 @@ impl CrewHub {
         opened
     }
 
-    /// Opens card `w`'s item for `person`, kept by the boss whose chat the
-    /// card is in, else the one its agent answers to, else the main boss:
-    /// whether it was new.
-    async fn open_card(&self, person: &str, w: &Waiting) -> bool {
+    /// Opens card `w`'s item, kept by the boss whose chat the card is in,
+    /// else the one its agent answers to, else the main boss: whether it
+    /// was new.
+    async fn open_card(&self, w: &Waiting) -> bool {
         let Some(row) = w
             .rows
             .iter()
@@ -242,7 +257,7 @@ impl CrewHub {
             .await
         {
             Ok(Opened::New(i)) => {
-                self.say_card(&boss, person, &i, &w.card).await;
+                self.say_card(&boss, &i, &w.card).await;
                 true
             }
             Ok(Opened::Again(_)) => false,
@@ -253,24 +268,15 @@ impl CrewHub {
         }
     }
 
-    /// Says card item `i` to `person`: a card in its boss's DM is its card
-    /// already, so it is the item's anchor and its popup goes on its own;
+    /// Says card item `i`: a card in its boss's DM is its card already, so
+    /// it is the item's anchor, and its own delivery the one alert of it;
     /// one elsewhere gets the item's own card in the boss's DM.
-    async fn say_card(
-        &self,
-        boss: &Arc<AgentService>,
-        person: &str,
-        i: &OpenItem,
-        card: &ApprovalCard,
-    ) {
+    async fn say_card(&self, boss: &Arc<AgentService>, i: &OpenItem, card: &ApprovalCard) {
         let in_dm = card.agent == boss.agent_id.as_str()
             && card.channel == DESK_CHANNEL
             && matches!(card.place, DeskPlace::Dm { thread: None });
         match in_dm {
-            true => {
-                self.anchor(i.id, &card.message_id).await;
-                self.send_opening(boss, person, i).await;
-            }
+            true => self.anchor(i.id, &card.message_id).await,
             false => {
                 self.post_item(boss.agent_id.as_str(), i, needs_you(i), Vec::new())
                     .await;
@@ -278,8 +284,40 @@ impl CrewHub {
         }
     }
 
+    /// The message of plan `p`'s card at its revision now in `boss`'s DM,
+    /// when one is there: posted since the plan was made.
+    async fn plan_card(&self, boss: &AgentService, p: &Plan) -> Option<String> {
+        let person = self.person(Some(boss))?;
+        let sessions = &boss.sessions;
+        let head = sessions.find(DESK_CHANNEL, &person).ok().flatten()?;
+        let ids: Vec<String> = sessions
+            .get(&head.id)
+            .ok()
+            .flatten()?
+            .messages
+            .into_iter()
+            .filter(|m| m.timestamp >= p.created_at)
+            .map(|m| m.id)
+            .collect();
+        let extras = self
+            .desk
+            .store()
+            .extras(&ids)
+            .await
+            .inspect_err(|e| tracing::warn!(plan = %p.id, error = %format!("{e:#}"), "a plan's card couldn't be looked for in its boss's DM: its item gets its own"))
+            .ok()?;
+        ids.into_iter().rev().find(|id| {
+            extras
+                .get(id)
+                .and_then(|e| e.plan.as_ref())
+                .is_some_and(|m| m.id == p.id && m.revision == p.revision)
+        })
+    }
+
     /// Opens plan `p`'s item at its revision now, in the Floor's words for
-    /// it, its card in its boss's DM: whether it was new.
+    /// it: the plan's card in its boss's DM is its card, and its delivery
+    /// the one alert of it, when it is there; else the item's own card is
+    /// posted there. Whether it was new.
     async fn open_plan(&self, p: &Plan) -> bool {
         let Some((boss, _)) = self.overseer_named(&p.boss) else {
             return false;
@@ -307,8 +345,13 @@ impl CrewHub {
         };
         match self.desk.store().item_open(&plan_item(p, &asked)).await {
             Ok(Opened::New(i)) => {
-                self.post_item(boss.agent_id.as_str(), &i, needs_you(&i), Vec::new())
-                    .await;
+                match self.plan_card(&boss, p).await {
+                    Some(card) => self.anchor(i.id, &card).await,
+                    None => {
+                        self.post_item(boss.agent_id.as_str(), &i, needs_you(&i), Vec::new())
+                            .await;
+                    }
+                }
                 true
             }
             Ok(Opened::Again(_)) => false,
@@ -358,10 +401,16 @@ impl CrewHub {
         if decisions.is_empty() {
             return Err(ItemRefused::Closed);
         }
-        decide_many(&self.state.registry, &decisions, Decider::Person(&person))
+        let decided = decide_many(&self.state.registry, &decisions, Decider::Person(&person))
             .await
-            .map(drop)
-            .map_err(|_| ItemRefused::Cant(NO_APPROVALS.into()))
+            .map_err(|_| ItemRefused::Cant(NO_APPROVALS.into()))?;
+        match decided.iter().any(Result::is_ok) {
+            true => Ok(()),
+            false => Err(decided
+                .into_iter()
+                .find_map(Result::err)
+                .map_or(ItemRefused::Closed, undecided)),
+        }
     }
 
     /// Plan `at` approved, or its change turned down, as the person; a
