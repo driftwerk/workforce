@@ -697,7 +697,7 @@ fn a_monitor_post_in_a_thread_is_read_back_as_data_and_a_reply_is_not() {
         channel: "C1".into(),
         message_id: "1".into(),
         user: "UBOT".into(),
-        user_name: Some("Kat".into()),
+        user_name: Some("Robin".into()),
         channel_name: None,
         text: text.into(),
         timestamp: "1".into(),
@@ -716,7 +716,7 @@ fn a_monitor_post_in_a_thread_is_read_back_as_data_and_a_reply_is_not() {
     guard.arm_if_fenced(&with_post, "thread history");
     assert!(guard.armed().is_some());
     let replies = format_thread_history(&[mk("Done, I filed it.", false)], &HashMap::new());
-    assert_eq!(replies, "Kat: Done, I filed it.");
+    assert_eq!(replies, "Robin: Done, I filed it.");
     let quiet = ContentGuard::default();
     quiet.arm_if_fenced(&replies, "thread history");
     assert!(quiet.armed().is_none());
@@ -2944,7 +2944,7 @@ async fn a_turn_flagged_as_having_read_the_bank_marks_its_session() {
     use std::sync::Arc;
     use workforce_common::session::{InMemorySessionStore, SessionStore};
     let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
-    let mut session = Session::new("desk", "ann", "kat");
+    let mut session = Session::new("desk", "ann", "robin");
     store.save(&session).unwrap();
     workforce_agent::personal::scoped(false, async {
         super::extraction::note_personal_read(&store, &mut session, &[]);
@@ -2976,7 +2976,7 @@ fn a_session_stays_marked_once_a_turn_read_the_bank_even_after_compaction() {
         error: None,
     };
     let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
-    let mut session = Session::new("desk", "ann", "kat");
+    let mut session = Session::new("desk", "ann", "robin");
     store.save(&session).unwrap();
 
     super::extraction::note_personal_read(
@@ -3013,7 +3013,7 @@ fn a_session_stays_marked_once_a_turn_read_the_bank_even_after_compaction() {
         "know-how and turn extraction learn nothing of it"
     );
 
-    let mut other = Session::new("desk", "ann", "kat");
+    let mut other = Session::new("desk", "ann", "robin");
     store.save(&other).unwrap();
     super::extraction::note_personal_read(
         &store,

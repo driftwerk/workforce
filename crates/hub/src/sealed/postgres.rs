@@ -330,7 +330,7 @@ mod tests {
     fn owner(identity: &str) -> Owner {
         Owner {
             identity: identity.into(),
-            agent: "kat".into(),
+            agent: "robin".into(),
         }
     }
 

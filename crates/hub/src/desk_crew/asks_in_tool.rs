@@ -1,5 +1,5 @@
 //! `crew.agent_asks_in`: the person says where an agent's asks from its
-//! jobs and monitors should open ("ask me about Kat's jobs in her own
+//! jobs and monitors should open ("ask me about Robin's jobs in her own
 //! chat") and the boss changes that agent's `[sentinel] asks_in`, then says
 //! what it changed. It is the person's setting, so it is saved as theirs,
 //! through the switch's own path ([`crate::sentinel_switch::flip`]), and
@@ -148,14 +148,14 @@ mod tests {
 
     #[test]
     fn it_reads_with_nothing_given_and_changes_only_to_a_place_it_knows() {
-        assert_eq!(asks_in_of(&json!({"agent": "kat"})), Ok(None));
+        assert_eq!(asks_in_of(&json!({"agent": "robin"})), Ok(None));
         assert_eq!(
-            asks_in_of(&json!({"agent": "kat", "asks_in": " agent "})),
+            asks_in_of(&json!({"agent": "robin", "asks_in": " agent "})),
             Ok(Some(AsksIn::Agent))
         );
         assert!(asks_in_of(&json!({"asks_in": "slack"})).is_err());
         assert!(asks_in_of(&json!({"asks_in": 1})).is_err());
-        assert!(only_reads(&json!({"agent": "kat"})));
-        assert!(!only_reads(&json!({"agent": "kat", "asks_in": "boss"})));
+        assert!(only_reads(&json!({"agent": "robin"})));
+        assert!(!only_reads(&json!({"agent": "robin", "asks_in": "boss"})));
     }
 }
