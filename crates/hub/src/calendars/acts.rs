@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::ops::{self, broken, Done, Edit, Fields, Parts, Refusal, Removal, Scope};
 use super::sources::{google_event, google_when, unread};
-use super::tools::{CalendarTool, Op};
+use super::tools::{held_fields, CalendarTool, Op, DESK_INVITES};
 use super::{changed, Calendar, CalendarStore, Kept, Refused, Source, Write};
 use crate::approvals::{ApprovalOutcome, PendingApproval};
 
@@ -44,6 +44,12 @@ pub enum Act {
         calendar: Uuid,
         #[serde(flatten)]
         fields: Fields,
+        /// Who a Google calendar invites.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        invite: Vec<String>,
+        /// Made a hold: busy, titled as one, with no guests.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hold: bool,
     },
     Update {
         calendar: Uuid,
@@ -81,10 +87,34 @@ impl Act {
         }
     }
 
+    /// As it is made: a hold's fields made a hold's.
+    fn made(self) -> Done<Self> {
+        match self {
+            Self::Create {
+                calendar,
+                fields,
+                invite,
+                hold,
+            } => Ok(Self::Create {
+                calendar,
+                fields: held_fields(fields, hold, &invite).map_err(Refusal::Invalid)?,
+                invite,
+                hold: false,
+            }),
+            other => Ok(other),
+        }
+    }
+
     /// The `calendar.*` call that makes it on `calendar`.
     fn call(&self, calendar: &Calendar) -> Value {
         let (mut input, event, series) = match self {
-            Self::Create { fields, .. } => (json!(fields), None, None),
+            Self::Create { fields, invite, .. } => {
+                let mut input = json!(fields);
+                if !invite.is_empty() {
+                    input["invite"] = json!(invite);
+                }
+                (input, None, None)
+            }
             Self::Update {
                 event,
                 series,
@@ -348,6 +378,9 @@ fn event_id(event: &str) -> Done<Uuid> {
 async fn desk(store: &dyn CalendarStore, owner: &str, act: &Act) -> Done<Vec<Write>> {
     let calendar = act.calendar();
     let (before, writes) = match act {
+        Act::Create { invite, .. } if !invite.is_empty() => {
+            return Err(Refusal::Invalid(DESK_INVITES.into()))
+        }
         Act::Create { fields, .. } => (
             Vec::new(),
             vec![Write::Insert(ops::new_event(calendar, fields)?)],
@@ -384,6 +417,7 @@ fn tool(act: &Act, agent: &str, parts: &Parts) -> CalendarTool {
 /// Makes `act`, the owner's, asked on the screen: at once on a Desk
 /// calendar, else asked of them first through `agent`.
 pub async fn act(parts: &Parts, owner: &str, agent: &str, act: Act) -> Done<Answer> {
+    let act = act.made()?;
     let store = parts.store.as_ref();
     let calendar = calendar_of(store, owner, act.calendar()).await?;
     let id = Uuid::new_v4();
@@ -658,6 +692,8 @@ fn back(act: &Act, before: Option<&Value>, done: &Value) -> Option<Act> {
                     location: text(before, "location"),
                     ..Fields::default()
                 },
+                invite: Vec::new(),
+                hold: false,
             })
         }
     }

@@ -59,6 +59,19 @@ Events marked free, and invitations the person declined, don't count.
 Agents can add teammates by email: their Google free/busy counts too, and a
 slot is given only when everyone is free.
 
+## Free time in the conversation
+
+Asked "when am I free Thursday for an hour with the team?", an agent can
+show the answer in the conversation as a card (`calendar.show`): a strip for
+each day, with the person's busy times in their calendars' colours, each
+teammate's busy times in grey, and the times free for everyone to pick from,
+within working hours and in the time zone asked about. The card reads the
+calendars live, so it's always current. **Hold** keeps the picked time on a
+calendar as busy; **Send invite** puts it on a Google calendar and invites
+the teammates. Both go through the same go-ahead as any other change.
+Teammates Google can't see are said, not counted as free. Outside Desk, the
+agent gives the free times in words instead.
+
 ## Changing events in Desk
 
 On any calendar the person can write to, an event is dragged to another time
@@ -100,6 +113,7 @@ a Library feed that reads them can't be shared.
 | `calendar.list` | Lists the person's calendars and views; with `google`, `mac` or `icloud`, the calendars they could add from there. |
 | `calendar.events` | Reads what the calendars show between two times. |
 | `calendar.free_time` | Finds free time, with teammates' Google free/busy. |
+| `calendar.show` | Shows free time in the conversation as a card to pick from, or in words outside Desk. |
 | `calendar.connect` | Adds a Desk calendar, a Google calendar, a calendar link, a Mac calendar or an iCloud calendar; given only a Google account, lists its calendars. |
 | `calendar.change` | Renames, recolours, shows, hides or removes a calendar. |
 | `calendar.save_view` | Keeps, changes or removes a view. |

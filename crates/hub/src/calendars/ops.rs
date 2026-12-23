@@ -645,6 +645,9 @@ pub async fn events(parts: &Parts, window: &Window, calendars: &[Calendar]) -> C
     .await
 }
 
+/// The most teammates free time is found with at once.
+pub const MAX_TEAMMATES: usize = 20;
+
 /// Teammates whose busy times free time keeps clear of, read through
 /// Google's free/busy on `account` (the default when none).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -653,8 +656,53 @@ pub struct Teammates {
     pub account: Option<String>,
 }
 
+impl Teammates {
+    /// Each address once, in the order given: at most [`MAX_TEAMMATES`],
+    /// every one an address.
+    pub fn checked(self) -> Done<Self> {
+        let people = self
+            .people
+            .iter()
+            .map(|p| p.trim().to_lowercase())
+            .try_fold(Vec::<String>::new(), |mut kept, p| {
+                let (name, domain) = p.split_once('@').unwrap_or_default();
+                if name.is_empty() || !domain.contains('.') || p.chars().any(char::is_whitespace) {
+                    return Err(Refusal::Invalid(format!("\"{p}\" isn't an email address.")));
+                }
+                if !kept.contains(&p) {
+                    kept.push(p);
+                }
+                Ok(kept)
+            })?;
+        if people.len() > MAX_TEAMMATES {
+            return Err(Refusal::Invalid(format!(
+                "Find free time with at most {MAX_TEAMMATES} people at once."
+            )));
+        }
+        Ok(Self { people, ..self })
+    }
+}
+
+/// One teammate's busy times, or why Google couldn't say them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Teammate {
+    pub email: String,
+    pub busy: Vec<Slot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// Free time found: the slots, what the calendars showed, and each
+/// teammate's busy times in the order asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Free {
+    pub slots: Vec<Slot>,
+    pub read: Combined,
+    pub teammates: Vec<Teammate>,
+}
+
 /// Free slots in `window` across `calendars` and `teammates`, whose busy
-/// times are read with `agent`; and what the calendars showed.
+/// times are read with `agent`.
 pub async fn free(
     parts: &Parts,
     owner: &str,
@@ -662,49 +710,94 @@ pub async fn free(
     window: &Window,
     wanted: Wanted,
     calendars: &[Calendar],
-    teammates: &Teammates,
-) -> Done<(Vec<Slot>, Combined)> {
+    teammates: Teammates,
+) -> Done<Free> {
     let wanted = wanted.checked().map_err(Refusal::Invalid)?;
+    let teammates = teammates.checked()?;
     let read = events(parts, window, calendars).await;
-    let mut busy = combined::busy(&read, window);
-    if !teammates.people.is_empty() {
-        let mut args = json!({
-            "time_min": window.from.to_rfc3339(),
-            "time_max": window.to.to_rfc3339(),
-            "calendar_ids": teammates.people,
-        });
-        if let Some(account) = &teammates.account {
-            args["workspace"] = json!(account);
+    let teammates = match teammates.people.is_empty() {
+        true => Vec::new(),
+        false => {
+            let mut args = json!({
+                "time_min": window.from.to_rfc3339(),
+                "time_max": window.to.to_rfc3339(),
+                "calendar_ids": teammates.people,
+            });
+            if let Some(account) = &teammates.account {
+                args["workspace"] = json!(account);
+            }
+            let answer = parts
+                .tools
+                .read(agent, owner, "google.calendar.freebusy", args)
+                .await
+                .map_err(|e| {
+                    Refusal::Invalid(format!("Google couldn't say when they're busy: {e}"))
+                })?;
+            teammates_busy(&answer, &teammates.people)
         }
-        let answer = parts
-            .tools
-            .read(agent, owner, "google.calendar.freebusy", args)
-            .await
-            .map_err(|e| Refusal::Invalid(format!("Google couldn't say when they're busy: {e}")))?;
-        busy.extend(teammates_busy(&answer));
-    }
-    Ok((free::find(busy, window, wanted), read))
+    };
+    let busy = combined::busy(&read, window)
+        .into_iter()
+        .chain(
+            teammates
+                .iter()
+                .flat_map(|t| t.busy.iter().map(|s| (s.start, s.end))),
+        )
+        .collect();
+    let slots = free::find(busy, window, wanted);
+    Ok(Free {
+        slots,
+        read,
+        teammates,
+    })
 }
 
-fn teammates_busy(answer: &Value) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+/// Each of `people`'s busy times in Google's free/busy `answer`, or why
+/// Google couldn't say them.
+fn teammates_busy(answer: &Value, people: &[String]) -> Vec<Teammate> {
     let at = |v: &Value, k: &str| {
         v.get(k)
             .and_then(Value::as_str)
             .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
             .map(|t| t.with_timezone(&Utc))
     };
-    answer
-        .get("calendars")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flat_map(|cals| cals.values())
-        .flat_map(|c| {
-            c.get("busy")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
+    let calendars = answer.get("calendars").and_then(Value::as_object);
+    let of = |email: &str| {
+        calendars.and_then(|cals| {
+            cals.iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(email))
+                .map(|(_, c)| c)
         })
-        .filter_map(|b| Some((at(&b, "start")?, at(&b, "end")?)))
+    };
+    people
+        .iter()
+        .map(|email| {
+            let found = of(email);
+            let seen = found.is_some_and(|c| {
+                c.get("errors")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+            });
+            Teammate {
+                email: email.clone(),
+                busy: found
+                    .filter(|_| seen)
+                    .and_then(|c| c.get("busy"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|b| {
+                        Some(Slot {
+                            start: at(b, "start")?,
+                            end: at(b, "end")?,
+                        })
+                    })
+                    .collect(),
+                problem: (!seen).then(|| {
+                    format!("Google can't see when {email} is busy, so they aren't counted.")
+                }),
+            }
+        })
         .collect()
 }
 

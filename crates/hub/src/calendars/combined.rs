@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
+use super::free::Slot;
 use super::recur::Occurrence;
 use super::sources::{self, Tools};
 use super::when::Window;
@@ -109,15 +110,21 @@ fn one_each(occurrences: Vec<Occurrence>, calendars: &[Calendar]) -> Vec<Occurre
         .collect()
 }
 
-/// The busy spans of `combined`: what free time keeps clear of.
-pub fn busy(
-    combined: &Combined,
-    window: &Window,
-) -> Vec<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)> {
-    combined
-        .occurrences
-        .iter()
-        .filter(|o| o.busy)
-        .map(|o| o.when.span(window.zone))
+/// The busy occurrences of `combined`, each with the span it keeps busy in
+/// `window`'s zone: what free time keeps clear of.
+pub fn busy_occurrences<'a>(
+    combined: &'a Combined,
+    window: &'a Window,
+) -> impl Iterator<Item = (&'a Occurrence, Slot)> + 'a {
+    combined.occurrences.iter().filter(|o| o.busy).map(|o| {
+        let (start, end) = o.when.span(window.zone);
+        (o, Slot { start, end })
+    })
+}
+
+/// The busy spans of `combined`.
+pub fn busy(combined: &Combined, window: &Window) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    busy_occurrences(combined, window)
+        .map(|(_, s)| (s.start, s.end))
         .collect()
 }
