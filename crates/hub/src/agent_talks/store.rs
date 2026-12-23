@@ -688,7 +688,7 @@ impl PgTalks {
         now: DateTime<Utc>,
     ) -> Result<Vec<TalkView>> {
         let client = self.pool.get().await?;
-        lapse(&*client, person, now).await?;
+        lapse(&client, person, now).await?;
         client
             .query(
                 &format!(
@@ -712,8 +712,8 @@ impl PgTalks {
         now: DateTime<Utc>,
     ) -> Result<(Talk, Vec<Message>)> {
         let client = self.pool.get().await?;
-        lapse(&*client, person, now).await?;
-        let talk = talk_in(&*client, person, id).await?;
+        lapse(&client, person, now).await?;
+        let talk = talk_in(&client, person, id).await?;
         let messages = client
             .query(
                 "SELECT * FROM messages WHERE talk = $1 AND seq > $2 ORDER BY seq",
@@ -1026,7 +1026,7 @@ impl PgTalks {
     }
 
     pub async fn settings(&self, person: &str) -> Result<Settings> {
-        settings_in(&*self.pool.get().await?, person).await
+        settings_in(&self.pool.get().await?, person).await
     }
 
     /// Keeps `settings` as `person`'s, checked.
