@@ -967,14 +967,16 @@ capabilities = ["design", "code-review"]
 
 An MCP server reaches public addresses only, its sign-in and redirects included, unless it was installed on a private one (private, loopback, link-local or cloud metadata). Only a System Admin, an API token with the admin scope, or this file can install a server there; anyone else is told to ask an admin. The server may then reach the private hosts it was installed on, and no other private host.
 
-The hub settles those hosts from the server's address and sign-in addresses, and keeps them as `private_hosts`. Name them yourself when a server signs in or redirects somewhere else private:
+The hub settles those hosts from the server's address and sign-in addresses, and keeps them as `private_hosts`. A name that doesn't resolve when an admin installs it counts as one of them. List any others here when a server signs in or redirects somewhere else private:
 
 ```toml
 [mcp.servers.wiki]
 endpoint = "https://wiki.internal.example/mcp"
-private_hosts = ["wiki.internal.example", "auth.internal.example"]
+private_hosts = ["auth.internal.example"]
 auth = { kind = "pat", vault_path = "skills/wiki/token" }
 ```
+
+Write an IPv6 address in brackets. For a server installed from this file, a changed list applies at the next start.
 
 Servers installed before this rule are settled at the next start: those on private addresses keep them, and one whose name can't be resolved stays as it was until a start can resolve it. If a server's name later moves from a public address to a private one, an admin has to install it again.
 

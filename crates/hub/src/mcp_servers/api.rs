@@ -25,6 +25,7 @@ use workforce_common::settings::{McpAuthConfig, McpServerConfig};
 use super::callback::ManagerLookup;
 use super::manager::InstallReport;
 use super::presets;
+use super::private_hosts::Installer;
 use crate::gateway::{require_admin_auth, resolve_caller_context, GatewayState};
 
 #[derive(Clone)]

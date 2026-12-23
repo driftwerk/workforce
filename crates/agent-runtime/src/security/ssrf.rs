@@ -56,6 +56,17 @@ impl Reach {
         self.private_hosts.iter().any(|h| h == host)
     }
 
+    /// Whether `url` names a private IP address outside this reach. One given
+    /// as a name is left to the resolver, which an address never goes through.
+    fn refuses_address(&self, url: &url::Url) -> bool {
+        let ip = match url.host() {
+            Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip),
+            Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip),
+            _ => return false,
+        };
+        is_private_ip(&ip) && !url.host_str().is_some_and(|h| self.names(h))
+    }
+
     /// Hold `client` to this reach: as each connection is made, on every
     /// redirect hop, and never through a proxy.
     pub fn guard(&self, client: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
@@ -64,10 +75,8 @@ impl Reach {
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
                 if attempt.previous().len() >= MAX_REDIRECTS {
                     attempt.error("too many redirects")
-                } else if attempt.url().host_str().is_some_and(|h| hops.names(h)) {
-                    attempt.follow()
-                } else if let Err(reason) = check_url_for_ssrf(attempt.url()) {
-                    attempt.error(format!("Redirect blocked: {reason}"))
+                } else if hops.refuses_address(attempt.url()) {
+                    attempt.error("Redirect blocked: it leads to a private address")
                 } else {
                     attempt.follow()
                 }
@@ -351,10 +360,8 @@ mod tests {
         assert_eq!(addrs, [IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
     }
 
-    /// The hop's own check is left out, as if it had passed on an answer that
-    /// has since turned private.
     #[tokio::test]
-    async fn a_redirect_whose_name_turns_private_after_its_check_never_connects() {
+    async fn a_redirect_to_a_name_that_leads_somewhere_private_never_connects() {
         use wiremock::matchers::path;
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
@@ -364,7 +371,6 @@ mod tests {
             .mount(&server)
             .await;
         let hop = builder(Duration::from_secs(5), true)
-            .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
             .build()
             .unwrap()
             .get(format!("{}/hop", server.uri()))
@@ -391,6 +397,13 @@ mod tests {
             .respond_with(ResponseTemplate::new(302).insert_header("Location", by_name.as_str()))
             .mount(&server)
             .await;
+        Mock::given(path("/hop-by-address"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/there", server.uri())),
+            )
+            .mount(&server)
+            .await;
         Mock::given(path("/there"))
             .respond_with(ResponseTemplate::new(200))
             .mount(&server)
@@ -415,7 +428,22 @@ mod tests {
 
         let other = client(&["127.0.0.1"]);
         assert!(other.get(&by_name).send().await.unwrap_err().is_connect());
-        assert!(other.get(&hop).send().await.unwrap_err().is_redirect());
+        assert!(other.get(&hop).send().await.unwrap_err().is_connect());
+
+        let by_address = format!("{}/hop-by-address", server.uri());
+        assert!(named
+            .get(&by_address)
+            .send()
+            .await
+            .unwrap_err()
+            .is_redirect());
+        assert!(other
+            .get(&by_address)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
     }
 
     #[tokio::test]

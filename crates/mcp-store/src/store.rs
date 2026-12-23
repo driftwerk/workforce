@@ -25,6 +25,16 @@ pub trait McpServerStore: Send + Sync {
     /// supplied record.
     fn put(&self, record: &McpServerRecord) -> Result<()>;
 
+    /// Change a server's config from `from` to `to`. `false`, changing
+    /// nothing, when its config is no longer `from` or it is gone.
+    fn replace_config(
+        &self,
+        agent_id: &str,
+        server_id: &str,
+        from: &serde_json::Value,
+        to: &serde_json::Value,
+    ) -> Result<bool>;
+
     /// `Ok(false)` when no row existed.
     fn delete(&self, agent_id: &str, server_id: &str) -> Result<bool>;
 }

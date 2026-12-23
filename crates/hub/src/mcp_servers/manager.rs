@@ -9,7 +9,7 @@
 //! `Arc<dyn McpServerStore>` and [`OAuthStates`] so its
 //! mutations survive restarts.
 //!
-//! Three install paths funnel through [`Self::install`]:
+//! Three paths bring a server up:
 //! 1. **Hydration on hub boot** — [`Self::hydrate_from_store`] reads
 //!    every persisted record for this agent and re-spawns it.
 //! 2. **TOML import** — [`Self::import_from_toml`] copies
@@ -308,75 +308,124 @@ impl McpServerManager {
             "hydrating MCP servers from store"
         );
         for record in records {
-            let mut cfg: McpServerConfig = match serde_json::from_value(record.config.clone()) {
-                Ok(c) => c,
+            let server_id = record.server_id.clone();
+            let cfg = match self.settled(record).await {
+                Ok(Some(cfg)) => cfg,
+                Ok(None) => continue,
                 Err(e) => {
-                    warn!(server = %record.server_id, error = %e, "skipping malformed mcp store row");
+                    warn!(server = %server_id, error = %e, "skipping mcp store row");
                     continue;
                 }
             };
-            if cfg.private_hosts.is_none() {
-                self.settle_private_hosts(&record, &mut cfg).await;
-            }
-            if let Err(e) = self.spawn_in_registry(&record.server_id, &cfg).await {
-                warn!(server = %record.server_id, error = %e, "hydrate skipped server");
+            if let Err(e) = self.spawn_in_registry(&server_id, &cfg).await {
+                warn!(server = %server_id, error = %e, "hydrate skipped server");
             }
         }
         Ok(())
     }
 
-    /// Record which private hosts a server installed before they were
-    /// recorded may reach. One whose hosts can't be resolved now is left as
-    /// it is until the next start.
-    async fn settle_private_hosts(&self, record: &McpServerRecord, cfg: &mut McpServerConfig) {
-        let server = &record.server_id;
-        let hosts = match private_hosts::of_installed(cfg).await {
-            Ok(hosts) => hosts,
-            Err(unresolved) => {
-                warn!(%server, ?unresolved, "MCP server not limited to public addresses yet: its hosts can't be resolved");
-                return;
+    /// The config to start `record`'s server with, after recording which
+    /// private hosts it may reach if it was installed before they were. One
+    /// whose hosts can't be resolved now is left as it is until the next
+    /// start. `None` when another hub uninstalled the server meanwhile.
+    async fn settled(&self, mut record: McpServerRecord) -> Result<Option<McpServerConfig>> {
+        let server = record.server_id.clone();
+        loop {
+            let cfg: McpServerConfig = serde_json::from_value(record.config.clone())
+                .map_err(|e| eyre!("malformed config: {e}"))?;
+            if cfg.private_hosts.is_some() {
+                return Ok(Some(cfg));
             }
-        };
-        if !hosts.is_empty() {
-            info!(%server, private_hosts = ?hosts, "MCP server keeps the private hosts it was installed on");
-        }
-        cfg.private_hosts = Some(hosts);
-        // Another hub may have changed the row while the names were resolved.
-        let stored = serde_json::to_value(&*cfg)
-            .map_err(|e| eyre!("{e}"))
-            .and_then(|config| {
-                let now = self.store.get(&self.agent_id, server);
-                match now.map_err(|e| eyre!("{e}"))? {
-                    Some(row) if row.config == record.config => self
-                        .store
-                        .put(&McpServerRecord { config, ..row })
-                        .map_err(|e| eyre!("{e}")),
-                    _ => Ok(()),
+            let hosts = match private_hosts::of_installed(&cfg).await {
+                Ok(hosts) => hosts,
+                Err(unresolved) => {
+                    warn!(%server, ?unresolved, "MCP server not limited to public addresses yet: its hosts can't be resolved");
+                    return Ok(Some(cfg));
                 }
-            });
-        if let Err(e) = stored {
-            warn!(%server, error = %e, "MCP server's private hosts not recorded; the next start tries again");
+            };
+            if !hosts.is_empty() {
+                info!(%server, private_hosts = ?hosts, "MCP server keeps the private hosts it was installed on");
+            }
+            let cfg = McpServerConfig {
+                private_hosts: Some(hosts),
+                ..cfg
+            };
+            if self.store.replace_config(
+                &self.agent_id,
+                &server,
+                &record.config,
+                &serde_json::to_value(&cfg)?,
+            )? {
+                return Ok(Some(cfg));
+            }
+            match self.store.get(&self.agent_id, &server)? {
+                Some(changed) => record = changed,
+                None => return Ok(None),
+            }
         }
+    }
+
+    /// Give a server the config file installed the `private_hosts` the file
+    /// lists now, restarting it when they changed.
+    async fn follow_listed_hosts(&self, record: McpServerRecord, listed: &[String]) -> Result<()> {
+        let server_id = &record.server_id;
+        let stored: McpServerConfig = serde_json::from_value(record.config.clone())
+            .map_err(|e| eyre!("malformed config: {e}"))?;
+        let before = stored.private_hosts.clone();
+        let listing = McpServerConfig {
+            private_hosts: Some(listed.to_vec()),
+            ..stored
+        };
+        let cfg = private_hosts::decide(server_id, listing, None, Installer::ConfigFile).await?;
+        if cfg.private_hosts == before {
+            return Ok(());
+        }
+        self.store.replace_config(
+            &self.agent_id,
+            server_id,
+            &record.config,
+            &serde_json::to_value(&cfg)?,
+        )?;
+        // Another hub may have changed the row first: run what is stored.
+        let Some(now) = self.store.get(&self.agent_id, server_id)? else {
+            return Ok(());
+        };
+        let cfg: McpServerConfig = serde_json::from_value(now.config)?;
+        self.unwire_locally(server_id);
+        self.spawn_in_registry(server_id, &cfg).await.map(drop)
     }
 
     /// Reconcile `[mcp.servers.*]` TOML entries into the store. New
     /// entries are inserted as `InstalledVia::Toml`; entries already
     /// in the store are left alone (operator-edited or
-    /// agent-installed config wins). After import, hydrated entries
+    /// agent-installed config wins), except that one imported earlier
+    /// follows the `private_hosts` the file lists. After import, hydrated entries
     /// will be live in the registry; entries newly imported here
     /// are spawned inline so a fresh hub picks them up first boot.
     pub async fn import_from_toml(&self, toml: &McpConfig) -> Result<()> {
         for (id, cfg) in &toml.servers {
-            if self
+            let stored = self
                 .store
                 .get(&self.agent_id, id)
-                .map_err(|e| eyre!("checking mcp_store for `{id}`: {e}"))?
-                .is_some()
-            {
+                .map_err(|e| eyre!("checking mcp_store for `{id}`: {e}"))?;
+            if let Some(record) = stored {
+                if let (InstalledVia::Toml, Some(listed)) =
+                    (record.installed_via, &cfg.private_hosts)
+                {
+                    if let Err(e) = self.follow_listed_hosts(record, listed).await {
+                        warn!(server = %id, error = %e, "MCP server's listed private hosts not applied");
+                    }
+                }
                 continue;
             }
             let installer = Installer::ConfigFile;
-            let cfg = private_hosts::decide(id, cfg.clone(), None, installer).await?;
+            let cfg = match private_hosts::decide(id, cfg.clone(), None, installer).await {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    warn!(server = %id, error = %e, "TOML server not imported");
+                    continue;
+                }
+            };
             let config_json = serde_json::to_value(&cfg)
                 .map_err(|e| eyre!("serialising TOML config for `{id}`: {e}"))?;
             let record = McpServerRecord::new(&self.agent_id, id, config_json, installer.via());
@@ -789,7 +838,7 @@ impl McpServerManager {
         let (client, discovery) = build_client(
             server_id,
             &cfg,
-            private_hosts::client(&cfg, &self.http)?,
+            Arc::clone(&self.http),
             &self.agent_vault,
             &self.global_vault,
         )?;
@@ -950,7 +999,6 @@ impl McpServerManager {
             .ok_or_else(|| eyre!("mcp server `{server_id}` is not installed"))?;
         let cfg: McpServerConfig = serde_json::from_value(record.config)
             .map_err(|e| eyre!("malformed config for `{server_id}`: {e}"))?;
-        let http = private_hosts::client(&cfg, &self.http)?;
         let (provider, scopes, discovery) = match cfg.auth {
             McpAuthConfig::Oauth2 {
                 provider,
@@ -978,7 +1026,7 @@ impl McpServerManager {
             eyre!("vault `mcp/v1/{server_id}/redirect_uri` is required for OAuth flow")
         })?;
         let provider_impl = provider_for_config(&provider, discovery.as_ref())?;
-        let client = OAuthClient::new(provider_impl, creds, reqwest::Client::clone(&http));
+        let client = OAuthClient::new(provider_impl, creds, reqwest::Client::clone(&self.http));
         let scope_refs: Vec<&str> = scopes.iter().map(|s| s.as_str()).collect();
         let started = client.start_web_flow(&redirect_uri, &scope_refs);
         // Persist (state → flow context). `workspace` carries the
@@ -1111,7 +1159,7 @@ impl McpServerManager {
             server_id,
             &self.agent_id,
             cfg,
-            private_hosts::client(cfg, &self.http)?,
+            Arc::clone(&self.http),
             Arc::clone(&self.tools),
             self.agent_vault.clone(),
             self.global_vault.clone(),

@@ -163,6 +163,27 @@ impl McpServerStore for PostgresMcpServerStore {
         })
     }
 
+    fn replace_config(
+        &self,
+        agent_id: &str,
+        server_id: &str,
+        from: &serde_json::Value,
+        to: &serde_json::Value,
+    ) -> Result<bool> {
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let n = conn
+                .execute(
+                    "UPDATE mcp_servers SET config = $4 \
+                     WHERE agent_id = $1 AND server_id = $2 AND config = $3",
+                    &[&agent_id, &server_id, from, to],
+                )
+                .await
+                .context("replace mcp server config")?;
+            Ok(n > 0)
+        })
+    }
+
     fn delete(&self, agent_id: &str, server_id: &str) -> Result<bool> {
         let agent_id = agent_id.to_string();
         let server_id = server_id.to_string();
@@ -342,6 +363,35 @@ mod tests {
                 pairs,
                 vec![("allan", "alpha"), ("allan", "zeta"), ("rita", "alpha")]
             );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parity_replace_config_changes_only_the_config_it_was_given() {
+        with_embedded_pg(|store| async move {
+            let s: Arc<dyn McpServerStore> = store;
+            s.put(&McpServerRecord::new(
+                "allan",
+                "linear",
+                sample_config("old"),
+                InstalledVia::Toml,
+            ))
+            .unwrap();
+            let old = s.get("allan", "linear").unwrap().unwrap().config;
+            let new = sample_config("new");
+
+            assert!(s.replace_config("allan", "linear", &old, &new).unwrap());
+            assert!(!s
+                .replace_config("allan", "linear", &old, &sample_config("late"))
+                .unwrap());
+            let row = s.get("allan", "linear").unwrap().unwrap();
+            assert_eq!(row.config, new);
+            assert_eq!(row.installed_via, InstalledVia::Toml);
+
+            s.delete("allan", "linear").unwrap();
+            assert!(!s.replace_config("allan", "linear", &new, &old).unwrap());
+            assert!(s.get("allan", "linear").unwrap().is_none());
         })
         .await;
     }

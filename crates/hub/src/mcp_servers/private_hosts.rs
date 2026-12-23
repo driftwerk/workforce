@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use eyre::{eyre, Result};
+use futures::future::join_all;
 use url::Url;
 use workforce_agent::security::ssrf::{locate, Location, Reach};
 use workforce_common::settings::{McpAuthConfig, McpServerConfig};
@@ -56,9 +57,15 @@ fn addresses(config: &McpServerConfig, issuer: Option<&str>) -> Vec<Url> {
 }
 
 async fn survey(config: &McpServerConfig, issuer: Option<&str>) -> Survey {
+    let located = join_all(
+        addresses(config, issuer)
+            .into_iter()
+            .map(|url| async move { (locate(&url).await, url) }),
+    )
+    .await;
     let mut found = Survey::default();
-    for url in addresses(config, issuer) {
-        let hosts = match locate(&url).await {
+    for (location, url) in located {
+        let hosts = match location {
             Location::Public => continue,
             Location::Private => &mut found.private,
             Location::Unresolved => &mut found.unresolved,
@@ -71,32 +78,53 @@ async fn survey(config: &McpServerConfig, issuer: Option<&str>) -> Survey {
     found
 }
 
-/// `config` with the private hosts it may reach settled. Refused when it needs
-/// one and `installer` may not allow it. Left undecided when an administrator
-/// names a host that can't be resolved now; the next start decides.
+/// The hosts an operator listed, as a URL writes them.
+fn as_in_urls(hosts: &[String]) -> Result<Vec<String>> {
+    hosts
+        .iter()
+        .map(|host| {
+            url::Host::parse(host)
+                .map(|host| host.to_string())
+                .map_err(|e| {
+                    eyre!(
+                        "`{host}` in `private_hosts` isn't a host name or IP address ({e}); \
+                         write an IPv6 address in brackets"
+                    )
+                })
+        })
+        .collect()
+}
+
+/// `config` with the private hosts it may reach settled: for an administrator,
+/// every host it was given that is private or can't be resolved now, and those
+/// the config file lists. Refused when it needs a private one and `installer`
+/// may not allow it.
 pub(super) async fn decide(
     server_id: &str,
     config: McpServerConfig,
     issuer: Option<&str>,
     installer: Installer,
 ) -> Result<McpServerConfig> {
-    if config.private_hosts.is_some() && installer == Installer::ConfigFile {
-        return Ok(config);
-    }
     let found = survey(&config, issuer).await;
     let private_hosts = if installer.may_allow_private() {
-        found.unresolved.is_empty().then_some(found.private)
+        let listed = match (&config.private_hosts, installer) {
+            (Some(hosts), Installer::ConfigFile) => as_in_urls(hosts)?,
+            _ => Vec::new(),
+        };
+        let given = found.private.into_iter().chain(found.unresolved);
+        let unlisted = given.filter(|h| !listed.contains(h)).collect::<Vec<_>>();
+        [listed, unlisted].concat()
     } else if found.private.is_empty() {
-        Some(Vec::new())
+        Vec::new()
     } else {
         return Err(eyre!(
-            "`{server_id}` is on a private address ({}), and only a System Admin can add an \
+            "`{server_id}` uses a private address ({}), and only a System Admin can add an \
              MCP server there. Ask an admin to install it.",
             found.private.join(", ")
         ));
     };
     Ok(McpServerConfig {
-        private_hosts,
+        private_hosts: Some(private_hosts),
         ..config
     })
 }
@@ -136,9 +164,7 @@ pub(super) async fn require_reachable(
     config: &McpServerConfig,
     handed_back: &[&str],
 ) -> Result<()> {
-    let Some(allowed) = &config.private_hosts else {
-        return Ok(());
-    };
+    let allowed = config.private_hosts.as_deref().unwrap_or_default();
     for address in handed_back {
         let Ok(url) = Url::parse(address) else {
             continue;
@@ -147,8 +173,9 @@ pub(super) async fn require_reachable(
         if !allowed.iter().any(|h| h == host) && locate(&url).await == Location::Private {
             return Err(eyre!(
                 "it names a sign-in address on the private host `{host}`, which it may not \
-                 reach. If that is expected, an admin can install it with `issuer` set to an \
-                 address on that host"
+                 reach. If that is expected, an admin can install it with its sign-in \
+                 addresses given in `auth.discovery`, or list the host in its \
+                 `private_hosts` in workforce.toml"
             ));
         }
     }
@@ -245,7 +272,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_host_that_cannot_be_resolved_is_undecided_for_an_admin_and_public_only_otherwise() {
+    async fn a_host_that_cannot_be_resolved_is_allowed_to_be_private_for_an_admin_alone() {
         assert_eq!(
             decided(config(UNRESOLVED), None, MEMBER).await.unwrap(),
             Some(Vec::new())
@@ -253,9 +280,18 @@ mod tests {
         for installer in ADMINS {
             assert_eq!(
                 decided(config(UNRESOLVED), None, installer).await.unwrap(),
-                None
+                Some(vec!["mcp.invalid".to_string()])
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_server_already_installed_keeps_the_private_hosts_its_addresses_are_on() {
+        assert_eq!(of_installed(&config(PUBLIC)).await, Ok(Vec::new()));
+        assert_eq!(
+            of_installed(&with_token_endpoint(PUBLIC, "http://10.0.0.8/token")).await,
+            Ok(vec!["10.0.0.8".to_string()])
+        );
         assert_eq!(
             of_installed(&config(UNRESOLVED)).await,
             Err(vec!["mcp.invalid".to_string()])
@@ -263,21 +299,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_config_file_names_private_hosts_itself() {
-        let named = McpServerConfig {
-            private_hosts: Some(vec!["auth.example.com".into()]),
-            ..config(PUBLIC)
+    async fn only_the_config_file_lists_private_hosts_itself() {
+        let listing = |hosts: &[&str]| McpServerConfig {
+            private_hosts: Some(hosts.iter().map(ToString::to_string).collect()),
+            ..config("http://10.0.0.5/mcp")
         };
         assert_eq!(
-            decided(named.clone(), None, Installer::ConfigFile)
-                .await
-                .unwrap(),
-            named.private_hosts
+            decided(
+                listing(&["Auth.Example.com", "[::1]"]),
+                None,
+                Installer::ConfigFile
+            )
+            .await
+            .unwrap(),
+            Some(vec![
+                "auth.example.com".to_string(),
+                "[::1]".to_string(),
+                "10.0.0.5".to_string()
+            ])
         );
-        assert_eq!(
-            decided(named, None, MEMBER).await.unwrap(),
-            Some(Vec::new())
-        );
+        for installer in [Installer::Api, Installer::Agent { for_admin: true }] {
+            assert_eq!(
+                decided(listing(&["auth.example.com"]), None, installer)
+                    .await
+                    .unwrap(),
+                Some(vec!["10.0.0.5".to_string()]),
+                "{installer:?}"
+            );
+        }
+        let refused = decided(listing(&["::1"]), None, Installer::ConfigFile)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("in brackets"), "{refused}");
     }
 
     #[tokio::test]

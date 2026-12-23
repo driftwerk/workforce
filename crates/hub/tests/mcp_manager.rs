@@ -364,6 +364,7 @@ async fn changing_shadow_settings_keeps_every_sign_in() {
     let stored: McpServerConfig =
         serde_json::from_value(f.store.get("test-agent", "test").unwrap().unwrap().config).unwrap();
     assert!(stored.fallback_to_builtin && stored.builtin_when_signed_in);
+    assert_eq!(stored.private_hosts, Some(vec!["127.0.0.1".to_string()]));
     assert_eq!(
         manager.sign_ins_note(Some("u1"), Some("Ada")).unwrap(),
         "## Sign-ins\n\n\
@@ -1386,6 +1387,7 @@ async fn mcp_install_adds_a_private_server_for_an_admin_alone() {
         "custom": {
             "endpoint": server.uri(),
             "auth": {"kind": "pat", "vault_path": "skills/test/token"},
+            "private_hosts": ["10.9.9.9"],
         },
     });
     let install = |is_admin| {
@@ -1535,4 +1537,102 @@ async fn changing_the_tool_filter_keeps_the_private_hosts() {
         stored_private_hosts(&f, "test"),
         Some(vec!["127.0.0.1".to_string()])
     );
+}
+
+/// Another hub's view of a store: rows it listed before they were removed.
+struct ListedEarlier {
+    rows: Vec<workforce_mcp_store::McpServerRecord>,
+    now: Arc<dyn McpServerStore>,
+}
+
+impl McpServerStore for ListedEarlier {
+    fn list(&self, _: &str) -> eyre::Result<Vec<workforce_mcp_store::McpServerRecord>> {
+        Ok(self.rows.clone())
+    }
+    fn list_all(&self) -> eyre::Result<Vec<workforce_mcp_store::McpServerRecord>> {
+        Ok(self.rows.clone())
+    }
+    fn get(
+        &self,
+        agent_id: &str,
+        server_id: &str,
+    ) -> eyre::Result<Option<workforce_mcp_store::McpServerRecord>> {
+        self.now.get(agent_id, server_id)
+    }
+    fn put(&self, record: &workforce_mcp_store::McpServerRecord) -> eyre::Result<()> {
+        self.now.put(record)
+    }
+    fn replace_config(
+        &self,
+        agent_id: &str,
+        server_id: &str,
+        from: &Value,
+        to: &Value,
+    ) -> eyre::Result<bool> {
+        self.now.replace_config(agent_id, server_id, from, to)
+    }
+    fn delete(&self, agent_id: &str, server_id: &str) -> eyre::Result<bool> {
+        self.now.delete(agent_id, server_id)
+    }
+}
+
+#[tokio::test]
+async fn a_start_follows_what_another_hub_did_to_a_server_meanwhile() {
+    let server = MockServer::start().await;
+    mount_initialize_and_tools(&server, three_tool_server_body()).await;
+    let mut f = fixture();
+    seed(&f, "removed", &pat_config(&server.uri()));
+    seed(&f, "changed", &pat_config(&server.uri()));
+    let rows = f.store.list("test-agent").unwrap();
+    f.store.delete("test-agent", "removed").unwrap();
+    let narrowed = McpServerConfig {
+        tools_allow: vec!["issue_create".to_string()],
+        ..pat_config(&server.uri())
+    };
+    seed(&f, "changed", &narrowed);
+    f.store = Arc::new(ListedEarlier {
+        rows,
+        now: Arc::clone(&f.store),
+    });
+
+    f.manager("test-agent").hydrate_from_store().await.unwrap();
+
+    assert!(f.store.get("test-agent", "removed").unwrap().is_none());
+    assert_eq!(
+        stored_private_hosts(&f, "changed"),
+        Some(vec!["127.0.0.1".to_string()])
+    );
+    assert_eq!(f.tools.names(), ["mcp.changed.issue_create"]);
+}
+
+#[tokio::test]
+async fn a_server_from_the_config_file_follows_the_private_hosts_it_lists() {
+    let server = MockServer::start().await;
+    mount_initialize_and_tools(&server, echo_tools()).await;
+    let f = fixture();
+    let manager = f.manager("test-agent");
+    let listing = |hosts: Option<Vec<&str>>| McpConfig {
+        servers: HashMap::from([(
+            "wiki".to_string(),
+            McpServerConfig {
+                private_hosts: hosts.map(|h| h.iter().map(ToString::to_string).collect()),
+                ..pat_config(&server.uri())
+            },
+        )]),
+        ..McpConfig::default()
+    };
+    let own = "127.0.0.1".to_string();
+
+    for (hosts, stored) in [
+        (None, vec![own.clone()]),
+        (
+            Some(vec!["auth.example.com"]),
+            vec!["auth.example.com".to_string(), own.clone()],
+        ),
+        (Some(Vec::new()), vec![own.clone()]),
+    ] {
+        manager.import_from_toml(&listing(hosts)).await.unwrap();
+        assert_eq!(stored_private_hosts(&f, "wiki"), Some(stored));
+        assert!(f.tools.get("mcp.wiki.echo").is_some());
+    }
 }
