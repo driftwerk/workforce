@@ -24,7 +24,7 @@ use workforce_common::vault_scope::parse_exact_marker_key;
 use workforce_orchestrator::workflow::definition::{
     TriggerAuth, TriggerDefinition, WorkflowDefinition,
 };
-use workforce_skills::adapters::credential_resolver::resolve_vault_refs;
+use workforce_skills::adapters::credential_resolver::{try_resolve_vault_refs, VaultRefRejection};
 
 use crate::serve::AgentService;
 use crate::trusted_proxy::TrustedProxyConfig;
@@ -70,26 +70,40 @@ pub fn any_vault_secret_satisfies(
     marker: &str,
     predicate: impl Fn(&str) -> bool,
 ) -> bool {
-    vault_secrets(stores, owner, marker).any(|secret| predicate(&secret))
+    vault_secrets(stores, owner, marker)
+        .iter()
+        .any(|secret| predicate(secret))
 }
 
 /// The cleartext `marker` resolves to, in each namespace a workflow owned by
 /// `owner` may read ([`secret_prefixes`]) and each store that holds it, in
 /// that order. An empty value is no secret, since anyone could sign with it or
-/// present it, so it is skipped. Empty when nothing it may read resolves it.
-pub fn vault_secrets<'a>(
-    stores: &'a [Arc<dyn SecretStore>],
+/// present it, so it is skipped. Empty when nothing it may read resolves it;
+/// only then is each distinct rejection audited, since a miss in one store
+/// says nothing while another holds the secret.
+pub fn vault_secrets(
+    stores: &[Arc<dyn SecretStore>],
     owner: Option<&str>,
-    marker: &'a str,
-) -> impl Iterator<Item = String> + 'a {
-    secret_prefixes(owner, marker)
-        .into_iter()
-        .flat_map(move |prefix| {
+    marker: &str,
+) -> Vec<String> {
+    let mut rejections = Vec::new();
+    let resolved: Vec<String> = secret_prefixes(owner, marker)
+        .iter()
+        .flat_map(|prefix| {
             stores
                 .iter()
-                .filter_map(move |store| resolve_vault_refs(marker, store, &prefix).ok())
+                .map(move |store| try_resolve_vault_refs(marker, store, prefix))
         })
+        .filter_map(|result| result.map_err(|rejection| rejections.push(rejection)).ok())
+        .collect();
+    if resolved.is_empty() {
+        rejections.dedup();
+        rejections.iter().for_each(VaultRefRejection::audit);
+    }
+    resolved
+        .into_iter()
         .filter(|secret| !secret.is_empty())
+        .collect()
 }
 
 /// The vault namespaces a workflow owned by `owner` resolves its trigger
@@ -146,7 +160,7 @@ pub fn unreadable_trigger_secrets<'a>(
         .enumerate()
         .filter_map(|(index, trigger)| {
             trigger_secret_marker(trigger)
-                .filter(|marker| vault_secrets(stores, Some(owner), marker).next().is_none())
+                .filter(|marker| vault_secrets(stores, Some(owner), marker).is_empty())
                 .map(|marker| UnreadableTriggerSecret {
                     trigger: trigger_label(index, trigger),
                     marker,
@@ -331,20 +345,17 @@ mod tests {
             store(&[("workflows/hook", "second")]),
         ];
         assert_eq!(
-            vault_secrets(&stores, None, "[[vault:hook]]").collect::<Vec<_>>(),
+            vault_secrets(&stores, None, "[[vault:hook]]"),
             ["first", "second"]
         );
-        assert_eq!(vault_secrets(&stores, None, "[[vault:absent]]").count(), 0);
-        assert_eq!(
-            vault_secrets(
-                &[store(&[("workflows/blank", "")])],
-                None,
-                "[[vault:blank]]"
-            )
-            .count(),
-            0
-        );
-        assert_eq!(vault_secrets(&[], None, "[[vault:hook]]").count(), 0);
+        assert!(vault_secrets(&stores, None, "[[vault:absent]]").is_empty());
+        assert!(vault_secrets(
+            &[store(&[("workflows/blank", "")])],
+            None,
+            "[[vault:blank]]"
+        )
+        .is_empty());
+        assert!(vault_secrets(&[], None, "[[vault:hook]]").is_empty());
         assert!(any_vault_secret_satisfies(
             &stores,
             None,
@@ -370,7 +381,7 @@ mod tests {
             ]),
             store(&[("users/alice/workflows/github/pr", "alice-agent")]),
         ];
-        let resolved = |owner, marker| vault_secrets(&stores, owner, marker).collect::<Vec<_>>();
+        let resolved = |owner, marker| vault_secrets(&stores, owner, marker);
 
         assert_eq!(
             resolved(Some("alice"), "[[vault:github/pr]]"),
@@ -395,18 +406,61 @@ mod tests {
             ("workflows/workflow_shared/hook", "curated"),
             ("workflows/github/pr", "operator"),
         ])];
-        assert_eq!(
-            vault_secrets(
+        assert!(vault_secrets(
+            &stores,
+            Some("alice"),
+            "[[vault:workflow_shared/hook]][[vault:github/pr]]"
+        )
+        .is_empty());
+        assert!(vault_secrets(&stores, Some("alice"), "[[vault:../github/pr]]").is_empty());
+    }
+
+    #[test]
+    fn a_secret_held_in_one_scope_logs_no_rejection_for_the_others() {
+        let held = || store(&[("users/alice/workflows/crm/app", "alice")]);
+        let curated = || store(&[("workflows/workflow_shared/hook", "curated")]);
+        let (lines, _logging, _others) = crate::log_testing::Lines::capture();
+
+        for (stores, marker, secret) in [
+            ([held(), store(&[])], "[[vault:crm/app]]", "alice"),
+            ([store(&[]), held()], "[[vault:crm/app]]", "alice"),
+            (
+                [store(&[]), curated()],
+                "[[vault:workflow_shared/hook]]",
+                "curated",
+            ),
+        ] {
+            assert_eq!(vault_secrets(&stores, Some("alice"), marker), [secret]);
+            assert!(!any_vault_secret_satisfies(
                 &stores,
                 Some("alice"),
-                "[[vault:workflow_shared/hook]][[vault:github/pr]]"
-            )
-            .count(),
-            0
-        );
+                marker,
+                |_| false
+            ));
+        }
+
+        assert_eq!(lines.text(), "");
+    }
+
+    #[test]
+    fn a_marker_no_scope_resolves_is_audited_once_per_path() {
+        let stores = [store(&[]), store(&[])];
+        let (lines, _logging, _others) = crate::log_testing::Lines::capture();
+
+        assert!(vault_secrets(&stores, Some("alice"), "[[vault:workflow_shared/hook]]").is_empty());
+        let missing = lines.at("WARN", "vault marker rejected: entry not found");
+        assert_eq!(missing.len(), 2, "{missing:#?}");
+        assert!(missing[0].contains("path=users/alice/workflows/workflow_shared/hook"));
+        assert!(missing[1].contains("path=workflows/workflow_shared/hook"));
+
+        assert!(vault_secrets(&stores, Some("alice"), "[[vault:../hook]]").is_empty());
         assert_eq!(
-            vault_secrets(&stores, Some("alice"), "[[vault:../github/pr]]").count(),
-            0
+            lines
+                .at("WARN", "vault marker rejected: malformed key")
+                .len(),
+            1,
+            "{}",
+            lines.text()
         );
     }
 
