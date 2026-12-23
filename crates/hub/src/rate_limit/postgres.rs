@@ -216,7 +216,7 @@ mod tests {
                 kind: "test",
                 key: [n; 32],
             });
-            buckets.update(&held, &strike).await.unwrap();
+            let _ = buckets.update(&held, &strike).await.unwrap();
 
             let mut other = pool.get().await.unwrap();
             let tx = other.transaction().await.unwrap();
@@ -227,10 +227,10 @@ mod tests {
             assert!(buckets.update(&held, &strike).await.is_err());
             assert!(asked.elapsed() >= Duration::from_millis(300));
             buckets.sweep().await.unwrap();
-            buckets.update(&free, &strike).await.unwrap();
+            let _ = buckets.update(&free, &strike).await.unwrap();
             tx.rollback().await.unwrap();
 
-            buckets.update(&held, &strike).await.unwrap();
+            let _ = buckets.update(&held, &strike).await.unwrap();
             let (bucket, _) = buckets.read(&held).await.unwrap();
             assert_eq!(bucket.unwrap().strikes, 2);
         })
