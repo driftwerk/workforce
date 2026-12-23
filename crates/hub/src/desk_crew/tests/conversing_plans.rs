@@ -112,6 +112,11 @@ async fn a_conversation_boss_makes_a_desk_plan_of_tickets_and_keeps_it_current()
             (plan_cards(&b, id).await > 0).then_some(())
         })
         .await;
+        assert_eq!(made["card_shown"], true, "{made}");
+        assert!(
+            made["note"].as_str().unwrap().contains("Approve button"),
+            "the boss names the card's own button: {made}"
+        );
         assert!(
             !made.to_string().contains("crew.plan_update"),
             "said in its own tools' words: {made}"
@@ -176,6 +181,11 @@ async fn a_conversation_boss_makes_a_desk_plan_of_tickets_and_keeps_it_current()
             .unwrap();
         assert_eq!(added["change"], "scope", "{added}");
         assert_eq!(added["applied"], false, "a change of scope waits for the person");
+        assert_eq!(added["card_shown"], true, "its card for the change is in the chat: {added}");
+        assert!(
+            added["note"].as_str().unwrap().contains("Approve button"),
+            "{added}"
+        );
     })
     .await;
 }
