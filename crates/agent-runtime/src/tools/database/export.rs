@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use crate::artifacts::stream::{
     download_filename, download_marker, export_csv, RowProducer, RowSink, StreamCaps,
+    FORMULA_TEXT_NOTE,
 };
 use crate::artifacts::ArtifactStore;
 use crate::tools::image_gen::GENERATED_IMAGES_KEY;
@@ -81,7 +82,7 @@ fn export_note(rows: usize, truncated: bool, caps: StreamCaps) -> String {
     format!(
         "Exported {rows} row(s){ceiling} to a CSV file, delivered to this conversation as a \
          downloadable attachment — it happens outside your context, so you will NOT see the file. \
-         Tell the user it is ready; do not try to read or re-upload it."
+         Tell the user it is ready; do not try to read or re-upload it. {FORMULA_TEXT_NOTE}"
     )
 }
 

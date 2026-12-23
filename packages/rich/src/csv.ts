@@ -4,15 +4,18 @@
 import type { Cell } from "./spec";
 
 // The rule of `crates/core/src/formula_text.rs`: text a spreadsheet could run
-// as a formula gets a leading `'`; signed numbers and phone numbers don't.
-const LINE_CONTROL = /^[\t\r\n]/;
+// as a formula gets a leading `'`, also after a character that may start a new
+// cell on import; signed numbers and phone numbers don't.
+const CELL_BREAK = /([;\t\r\n])/;
 const FORMULA = /^[\s\p{Cc}\u200b\ufeff]*[=+\-@＝＋－＠]/u;
 const SIGNED_NUMBER =
   /^[\s\p{Cc}\u200b\ufeff]*[+-](?:[\d \u00a0\u202f.,()%$£€¥]*|\.*\d[\d.]*[eE][+-]?\d+)$/u;
 
 function defuse(text: string): string {
-  const mayRun = LINE_CONTROL.test(text) || (FORMULA.test(text) && !SIGNED_NUMBER.test(text));
-  return mayRun ? `'${text}` : text;
+  const pieces = text
+    .split(CELL_BREAK)
+    .map((piece) => (FORMULA.test(piece) && !SIGNED_NUMBER.test(piece) ? `'${piece}` : piece));
+  return (/^[\t\r\n]/.test(text) ? "'" : "") + pieces.join("");
 }
 
 function field(cell: Cell): string {

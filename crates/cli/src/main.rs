@@ -12756,7 +12756,7 @@ struct RoleImportSkip {
 /// Parse the operator-edited role-scope CSV. Expected columns
 /// (header row required): `name,role,team_id,tool_pattern,action,
 /// priority`. The `name` and `role` columns are read for context only.
-/// Cells `migrate` defused come back as they were.
+/// The apostrophes `migrate` puts before formula-like text come off again.
 fn parse_role_import_csv(path: &Path) -> Result<RoleImportPlan> {
     use uuid::Uuid;
     use workforce_core::formula_text;
@@ -12773,8 +12773,8 @@ fn parse_role_import_csv(path: &Path) -> Result<RoleImportPlan> {
         let row = row.map_err(|e| eyre::eyre!("row {}: {e}", row_idx + 2))?;
         if row.team_id.trim().is_empty() {
             skipped.push(RoleImportSkip {
-                name: formula_text::restore(&row.name).to_string(),
-                tool_pattern: formula_text::restore(&row.tool_pattern).to_string(),
+                name: formula_text::restore(&row.name),
+                tool_pattern: formula_text::restore(&row.tool_pattern),
             });
             continue;
         }
@@ -12801,7 +12801,7 @@ fn parse_role_import_csv(path: &Path) -> Result<RoleImportPlan> {
         importable.push(PermissionRule::new(
             PermissionScope::Team,
             row.team_id.trim(),
-            formula_text::restore(row.tool_pattern.trim()),
+            formula_text::restore(&row.tool_pattern).trim(),
             state,
             PermissionOrigin::Admin,
         ));

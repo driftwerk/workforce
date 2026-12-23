@@ -25,7 +25,6 @@ describe("toCsv formula text", () => {
     "+SUM(A1:A9)",
     "-2+3+cmd|' /C calc'!A0",
     "@SUM(1)",
-    "\t=1+1",
     "\t-5",
     "  =1+1",
     "\uFEFF=1+1",
@@ -42,6 +41,16 @@ describe("toCsv formula text", () => {
     "-1:2",
   ])("puts an apostrophe before %j", (text) => {
     expect(cell(text)).toBe(`'${text}`);
+  });
+
+  it.each([
+    ["x;=1+1;", "x;'=1+1;"],
+    ["x\t@SUM(1)", "x\t'@SUM(1)"],
+    ["x; -2+3", "x;' -2+3"],
+    ["\t=1+1", "'\t'=1+1"],
+    ["-1;-2;a=b", "-1;-2;a=b"],
+  ])("checks %j after each cell break", (text, expected) => {
+    expect(cell(text)).toBe(expected);
   });
 
   it.each(["\rtext", "\ntext"])("puts an apostrophe before %j, inside the quotes", (text) => {

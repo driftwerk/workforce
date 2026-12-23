@@ -7,33 +7,50 @@
 //!
 //! `packages/rich/src/csv.ts` applies the same rule in the browser.
 
-use std::borrow::Cow;
-
 /// The characters that start a formula, with the full-width forms some locales
 /// accept.
 const FORMULA_STARTS: [char; 8] = ['=', '+', '-', '@', '＝', '＋', '－', '＠'];
 
+/// Characters after which an importer may start a new cell, whatever the
+/// quoting: Excel splits on `;` where the locale's decimal mark is a comma, and
+/// then takes our mid-line quotes as text.
+const CELL_BREAKS: [char; 4] = [';', '\t', '\r', '\n'];
+
 /// `text` as a CSV cell no spreadsheet runs as a formula. Signed numbers and
 /// phone numbers (`-12.50`, `+44 20 7946 0958`) hold nothing that can run, so
 /// they come back as they are.
-pub fn defuse(text: &str) -> Cow<'_, str> {
-    if may_run(text) {
-        Cow::Owned(format!("'{text}"))
-    } else {
-        Cow::Borrowed(text)
-    }
+pub fn defuse(text: &str) -> String {
+    pieces(text)
+        .flat_map(|(first, piece)| [if may_run(first, piece) { "'" } else { "" }, piece])
+        .collect()
 }
 
-/// The text [`defuse`] was given, for a reader of our own files.
-pub fn restore(cell: &str) -> &str {
-    cell.strip_prefix('\'')
-        .filter(|text| may_run(text))
-        .unwrap_or(cell)
+/// Takes off the apostrophes [`defuse`] adds, for a reader of our own files.
+/// Text that already had one in such a place loses it too.
+pub fn restore(cell: &str) -> String {
+    pieces(cell)
+        .map(|(first, piece)| {
+            piece
+                .strip_prefix('\'')
+                .filter(|text| may_run(first, text))
+                .unwrap_or(piece)
+        })
+        .collect()
 }
 
-fn may_run(text: &str) -> bool {
-    let shown = text.trim_start_matches(is_skipped);
-    text.starts_with(['\t', '\r', '\n'])
+/// The parts of `text` that could each become a cell, with the break that ends
+/// them, and whether each is the first.
+fn pieces(text: &str) -> impl Iterator<Item = (bool, &str)> {
+    text.split_inclusive(CELL_BREAKS)
+        .enumerate()
+        .map(|(i, piece)| (i == 0, piece))
+}
+
+fn may_run(first: bool, piece: &str) -> bool {
+    let shown = piece
+        .trim_end_matches(CELL_BREAKS)
+        .trim_start_matches(is_skipped);
+    (first && piece.starts_with(['\t', '\r', '\n']))
         || (shown.starts_with(FORMULA_STARTS) && !is_signed_number(shown))
 }
 
@@ -73,13 +90,12 @@ fn is_scientific(number: &str) -> bool {
 mod tests {
     use super::*;
 
-    const RUNS: [&str; 22] = [
+    const RUNS: [&str; 21] = [
         "=1+1",
         "=HYPERLINK(\"https://example.com\",\"open\")",
         "+SUM(A1:A9)",
         "-2+3+cmd|' /C calc'!A0",
         "@SUM(1,2)",
-        "\t=1+1",
         "\rtext",
         "\ntext",
         "\t-5",
@@ -140,6 +156,23 @@ mod tests {
         }
     }
 
+    const BREAKS: [(&str, &str); 7] = [
+        ("x;=1+1;", "x;'=1+1;"),
+        ("x\t@SUM(1)", "x\t'@SUM(1)"),
+        ("x\r\n=1+1", "x\r\n'=1+1"),
+        ("x; -2+3", "x;' -2+3"),
+        ("=1;=2", "'=1;'=2"),
+        ("\t=1+1", "'\t'=1+1"),
+        ("-1;-2;a=b", "-1;-2;a=b"),
+    ];
+
+    #[test]
+    fn text_after_a_cell_break_cannot_run_either() {
+        for (text, cell) in BREAKS {
+            assert_eq!(defuse(text), cell, "{text:?}");
+        }
+    }
+
     #[test]
     fn a_defused_cell_is_not_defused_again() {
         for text in RUNS {
@@ -151,6 +184,9 @@ mod tests {
     #[test]
     fn restore_gives_back_what_was_defused() {
         for text in RUNS {
+            assert_eq!(restore(&defuse(text)), text, "{text:?}");
+        }
+        for (text, _) in BREAKS {
             assert_eq!(restore(&defuse(text)), text, "{text:?}");
         }
         for text in ["", "plain", "-5", "'quoted'", "'-5"] {

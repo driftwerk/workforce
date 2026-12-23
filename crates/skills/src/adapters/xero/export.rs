@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use workforce_agent::artifacts::{
     download_filename, download_marker, export_csv, global_store, normalize_columns, stage_table,
     staged_to_output, zip_table, ArtifactBody, ArtifactDescriptor, ArtifactStore, ContentType,
-    Flow, RowProducer, RowSink, StreamCaps, DEFAULT_INLINE_THRESHOLD,
+    Flow, RowProducer, RowSink, StreamCaps, DEFAULT_INLINE_THRESHOLD, FORMULA_TEXT_NOTE,
 };
 use workforce_agent::consolidation::resolve_consolidation_template;
 use workforce_agent::export::{
@@ -727,7 +727,8 @@ async fn deliver_csv(
     let note = format!(
         "Exported {} row(s) of {dataset} to a CSV file, delivered to this conversation as a \
          downloadable attachment — it happens outside your context, so you will NOT see the file. \
-         Tell the user it is ready; do not try to read or re-upload it.{cap_note}",
+         Tell the user it is ready; do not try to read or re-upload it. \
+         {FORMULA_TEXT_NOTE}{cap_note}",
         export.rows
     );
     ToolResult::success(

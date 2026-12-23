@@ -26,6 +26,7 @@ use tracing::info;
 use workforce_agent::artifacts::{
     download_filename, download_marker, export_csv, global_store, stage_table, staged_to_output,
     zip_table, ArtifactStore, Flow, RowProducer, RowSink, StreamCaps, DEFAULT_INLINE_THRESHOLD,
+    FORMULA_TEXT_NOTE,
 };
 use workforce_agent::runner::SessionContext;
 use workforce_agent::tools::image_gen::GENERATED_IMAGES_KEY;
@@ -354,7 +355,13 @@ impl AwsS3CollectTool {
                     export.bytes
                 )]),
             );
-            map.insert("note".to_string(), json!(collect_note(export.truncated)));
+            map.insert(
+                "note".to_string(),
+                json!(format!(
+                    "{} {FORMULA_TEXT_NOTE}",
+                    collect_note(export.truncated)
+                )),
+            );
         } else {
             map.insert(
                 "note".to_string(),

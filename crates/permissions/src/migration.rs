@@ -255,7 +255,7 @@ fn escape_csv(s: &str) -> String {
     if cell.contains([',', '"', '\r', '\n']) {
         format!("\"{}\"", cell.replace('"', "\"\""))
     } else {
-        cell.into_owned()
+        cell
     }
 }
 

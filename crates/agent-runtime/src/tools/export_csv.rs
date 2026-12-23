@@ -7,9 +7,8 @@
 //! `export_xlsx` would buffer the whole workbook. JSON numbers are written
 //! as-is (integers stay integers), unlike the spreadsheet path which coerces
 //! every number to a float cell; text a spreadsheet could run as a formula gets
-//! a leading `'`. Use it for large downloads; reach for
-//! `export_xlsx` when you need a styled or multi-sheet workbook or a `layout`
-//! reshape.
+//! a leading `'`. Use it for large downloads; reach for `export_xlsx` when you
+//! need a styled or multi-sheet workbook or a `layout` reshape.
 
 use std::collections::HashSet;
 use std::time::Instant;
@@ -24,6 +23,7 @@ use super::{Tool, ToolResult};
 use crate::artifacts::store::global_store;
 use crate::artifacts::stream::{
     download_filename, download_marker, export_csv, Flow, RowProducer, RowSink, StreamCaps,
+    FORMULA_TEXT_NOTE,
 };
 use crate::runner::CURRENT_AGENT_ID;
 
@@ -36,8 +36,7 @@ const DESCRIPTION: &str = "Stream tabular data to a .csv file and deliver it to 
     columns — or, for data another tool already produced, an `artifact_id` of a JSON rows array. \
     Rows are written straight to disk without buffering, so prefer this over export_xlsx for large \
     downloads; use export_xlsx when you need a styled or multi-sheet workbook or a `layout` reshape \
-    (export_csv writes raw rows). Text that a spreadsheet could run as a formula, such as `=1+1`, \
-    gets a leading apostrophe; use export_xlsx when that text must stay exact. The file is delivered out-of-band: you will NOT see it and the \
+    (export_csv writes raw rows). The file is delivered out-of-band: you will NOT see it and the \
     rows do not re-enter your context, so don't try to read, re-upload, or verify it — just tell \
     the user it's ready.";
 
@@ -145,7 +144,7 @@ impl Tool for ExportCsvTool {
                     "Exported {} row(s) to a CSV file, delivered to this conversation as a \
                      downloadable attachment — it happens outside your context, so you will NOT \
                      see the file. Tell the user it is ready; do not try to read or re-upload \
-                     it.{cap_note}",
+                     it. {FORMULA_TEXT_NOTE}{cap_note}",
                     export.rows
                 ),
             }),

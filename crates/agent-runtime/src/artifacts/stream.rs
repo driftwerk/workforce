@@ -15,6 +15,10 @@ use super::store::ATTACHMENT_TTL;
 use super::types::{ArtifactDescriptor, ArtifactId, ContentType};
 use super::ArtifactStore;
 
+/// What every CSV export tells the agent about the text it changed.
+pub const FORMULA_TEXT_NOTE: &str = "Text a spreadsheet could run as a formula, such as `=1+1`, \
+    has an apostrophe in front of it in the file.";
+
 /// Whether a streaming consumer wants more rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flow {
@@ -87,7 +91,7 @@ impl CsvSink {
 fn cell_to_field(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
-        Value::String(s) => formula_text::defuse(s).into_owned(),
+        Value::String(s) => formula_text::defuse(s),
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
         other => other.to_string(),
@@ -97,7 +101,7 @@ fn cell_to_field(value: &Value) -> String {
 impl RowSink for CsvSink {
     fn columns(&mut self, names: &[String]) -> Result<()> {
         self.writer
-            .write_record(names.iter().map(|n| formula_text::defuse(n).into_owned()))?;
+            .write_record(names.iter().map(|n| formula_text::defuse(n)))?;
         Ok(())
     }
 
