@@ -541,23 +541,20 @@ async fn forget_icloud(
 }
 
 /// The calendars' parts, for Desk.app's own routes: only on the hub Desk
-/// runs on a Mac.
-fn native_parts(routes: &Routes) -> Result<Parts, Response> {
-    let parts = routes.parts.clone().or_else(Parts::of_hub).ok_or_else(|| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "this hub keeps no calendars" })),
-        )
-            .into_response()
-    })?;
+/// runs on a Mac; else the status and words it is refused with.
+fn native_parts(routes: &Routes) -> Result<Parts, (StatusCode, &'static str)> {
+    let parts = routes.parts.clone().or_else(Parts::of_hub).ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "this hub keeps no calendars",
+    ))?;
     match parts.mac.offered() {
         true => Ok(parts),
-        false => Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": mac::NOT_HERE })),
-        )
-            .into_response()),
+        false => Err((StatusCode::NOT_FOUND, mac::NOT_HERE)),
     }
+}
+
+fn not_carried((status, said): (StatusCode, &'static str)) -> Response {
+    (status, Json(json!({ "error": said }))).into_response()
 }
 
 /// Desk.app takes the asks waiting for the Mac's calendars.
@@ -573,7 +570,7 @@ async fn take(
     }
     match native_parts(&routes) {
         Ok(parts) => Json(json!({ "calls": parts.mac.take().await })).into_response(),
-        Err(refused) => refused,
+        Err(refused) => not_carried(refused),
     }
 }
 
@@ -592,7 +589,7 @@ async fn answer(
     }
     let parts = match native_parts(&routes) {
         Ok(parts) => parts,
-        Err(refused) => return refused,
+        Err(refused) => return not_carried(refused),
     };
     let Ok(answer) = serde_json::from_slice::<Answer>(&body) else {
         return (
@@ -627,6 +624,6 @@ async fn mac_changed(
             mac::resend(&parts);
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(refused) => refused,
+        Err(refused) => not_carried(refused),
     }
 }
