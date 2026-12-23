@@ -1353,6 +1353,10 @@ pub async fn mount(
     let (board_sync, board_sync_routes) = crate::desk_board_sync::install(state, desk.clone());
     board_sync.start(cancel_sync.clone());
     let app = app.merge(crate::gateway::hardened(board_sync_routes));
+    let app = app.merge(crate::gateway::hardened(crate::agent_talks::routes(
+        Arc::clone(state),
+        desk.clone(),
+    )));
     // Sessions' Linear and Jira: through this computer's board links, or,
     // on a machine, through Desk on the person's Mac.
     let issues_routes = match is_machine(&config.desk) {
