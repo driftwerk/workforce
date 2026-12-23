@@ -229,3 +229,104 @@ describe("stages and flows", () => {
     expect(shown.note).toBe(`Showing the first ${MAX_NODES - 1} links.`);
   });
 });
+
+describe("an agenda", () => {
+  const view: WidgetView = { kind: "agenda", start: "start", end: "end", title: "title", all_day: "all_day", label: "calendar", colour: "colour" };
+  const columns: [string, FeedFrame["columns"][number]["type"]][] = [
+    ["start", "date"],
+    ["end", "date"],
+    ["all_day", "bool"],
+    ["title", "text"],
+    ["calendar", "text"],
+    ["colour", "number"],
+  ];
+  const at = { now: Date.parse("2026-12-24T10:35:00Z"), zone: "Europe/London" };
+  const events = frame(columns, [
+    ["2026-12-24T11:00:00Z", "2026-12-24T12:00:00Z", false, "Dentist", "Home", 2],
+    ["2026-12-24T11:30:00Z", "2026-12-24T12:30:00Z", false, "Design review", "Work", 1],
+    ["2026-12-24T00:00:00Z", "2026-12-25T00:00:00Z", true, "Christmas Eve", "UK holidays", 4],
+    ["2026-12-24T09:00:00Z", "2026-12-24T09:15:00Z", false, "Standup", "Work", 1],
+    ["2026-12-23T22:00:00Z", "2026-12-24T11:00:00Z", false, "Night shift", "Work", 9],
+    ["2026-12-25T00:00:00Z", "2026-12-27T00:00:00Z", true, "Christmas", "UK holidays", 4],
+    ["2026-12-26T14:00:00Z", null, false, "Call", null, null],
+  ]);
+
+  it("groups events by day in the viewer's zone, all-day first, an ongoing one under today, ended ones faded", () => {
+    const shown = showPart(view, events, at);
+    if (shown.kind !== "agenda") throw new Error(shown.kind);
+    expect(shown.days).toEqual([
+      {
+        day: "2026-12-24",
+        name: "Today",
+        rows: [
+          { time: "All day", title: "Christmas Eve", label: "UK holidays", colour: 4, past: false },
+          { time: "22:00–11:00", title: "Night shift", label: "Work", colour: null, past: false },
+          { time: "09:00–09:15", title: "Standup", label: "Work", colour: 1, past: true },
+          { time: "11:00–12:00", title: "Dentist", label: "Home", colour: 2, past: false },
+          { time: "11:30–12:30", title: "Design review", label: "Work", colour: 1, past: false },
+        ],
+      },
+      { day: "2026-12-25", name: "Tomorrow", rows: [{ time: "All day", title: "Christmas", label: "UK holidays", colour: 4, past: false }] },
+      { day: "2026-12-26", name: "Sat 26 Dec", rows: [{ time: "14:00", title: "Call", colour: null, past: false }] },
+    ]);
+    expect(shown.next).toBe("Next: Dentist at 11:00, in 25 minutes. It overlaps Design review by 30 minutes.");
+  });
+
+  it("gives times in the viewer's zone", () => {
+    const shown = showPart(view, events, { ...at, zone: "America/New_York" });
+    if (shown.kind !== "agenda") throw new Error(shown.kind);
+    expect(shown.days[0].rows.find((r) => r.title === "Dentist")?.time).toBe("06:00–07:00");
+    expect(shown.days[0].rows[0]).toMatchObject({ time: "All day", title: "Christmas Eve" });
+  });
+
+  it("says the next event's day when it isn't today, and no wait when it's over an hour off", () => {
+    const later = showPart(view, events, { ...at, now: Date.parse("2026-12-24T13:00:00Z") });
+    expect(later).toMatchObject({ next: "Next: Call on Sat 26 Dec at 14:00." });
+    const soon = showPart(view, events, { ...at, now: Date.parse("2026-12-24T09:30:00Z") });
+    expect(soon).toMatchObject({ next: "Next: Dentist at 11:00. It overlaps Design review by 30 minutes." });
+    const tomorrow = frame(columns, [["2026-12-25T09:00:00Z", "2026-12-25T09:30:00Z", false, "Walk", "Home", 3]]);
+    expect(showPart(view, tomorrow, at)).toMatchObject({ next: "Next: Walk tomorrow at 09:00." });
+  });
+
+  it("reads seconds and milliseconds as the hub does, and leaves out rows without a start or title", () => {
+    const loose = frame(columns, [
+      [Date.parse("2026-12-24T15:00:00Z") / 1000, null, null, "From seconds", null, null],
+      [Date.parse("2026-12-24T16:00:00Z"), null, null, "From milliseconds", null, null],
+      [null, null, null, "No start", null, null],
+      ["2026-12-24T17:00:00Z", null, null, null, null, null],
+    ]);
+    const shown = showPart(view, loose, at);
+    if (shown.kind !== "agenda") throw new Error(shown.kind);
+    expect(shown.days[0].rows.map((r) => [r.time, r.title])).toEqual([
+      ["15:00", "From seconds"],
+      ["16:00", "From milliseconds"],
+    ]);
+    expect(showPart(view, frame(columns, [[null, null, null, "No start", null, null]]), at)).toEqual({ kind: "empty" });
+  });
+
+  it("draws with only its start and title", () => {
+    const bare = frame(
+      [
+        ["when", "date"],
+        ["what", "text"],
+      ],
+      [["2026-12-24T12:00:00Z", "Lunch"]],
+    );
+    expect(showPart({ kind: "agenda", start: "when", title: "what" }, bare, at)).toEqual({
+      kind: "agenda",
+      days: [{ day: "2026-12-24", name: "Today", rows: [{ time: "12:00", title: "Lunch", colour: null, past: false }] }],
+      next: "Next: Lunch at 12:00.",
+    });
+  });
+
+  it(`shows the first ${MAX_LIST} events`, () => {
+    const many = frame(
+      columns,
+      Array.from({ length: MAX_LIST + 3 }, (_, i) => [new Date(Date.parse("2026-12-24T12:00:00Z") + i * 60_000).toISOString(), null, false, `E${i}`, null, null]),
+    );
+    const shown = showPart(view, many, at);
+    if (shown.kind !== "agenda") throw new Error(shown.kind);
+    expect(shown.days[0].rows).toHaveLength(MAX_LIST);
+    expect(shown.note).toBe(`Showing the first ${MAX_LIST} events.`);
+  });
+});

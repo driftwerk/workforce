@@ -145,7 +145,9 @@ chart: pie|bar|line|area|scatter, x, y: [columns], series_labels?, stacked?, hor
 unit?}]}; {kind: bars, label, value, max?} (a bar per row); {kind: chips, label, tone?}; {kind: \
 text, text} (markdown from the first row); {kind: stages, name, state, order?} (a pipeline's \
 steps left to right; state passed, running, failed or waiting); {kind: flow, from, to, label?, \
-tone?} (a graph, one edge per row). Every column must be one its feed gives: library.get on a \
+tone?} (a graph, one edge per row); {kind: agenda, start, end?, title, all_day?, label?, \
+colour?} (events by day in the viewer's time zone; start and end are date columns, all_day a \
+yes/no one, colour a calendar colour 1-8). Every column must be one its feed gives: library.get on a \
 feed shows them. Colours come from the person's theme. Pass `id` to save a new version of one of \
 the person's widgets. It is saved as a draft: publish it with library.publish when the person is \
 happy. `shared: true` lets everyone on this hub see it, once each of its feeds is shared.";

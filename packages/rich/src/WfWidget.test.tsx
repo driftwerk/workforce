@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 
 import { RichHostProvider } from "./host";
 import styles from "./styles.css?raw";
@@ -106,5 +106,41 @@ describe("WfWidget", () => {
     }
     const widgetRules = styles.slice(styles.indexOf("/* Library widgets"));
     expect(widgetRules).not.toMatch(/#[0-9a-f]{3,8}\b/i);
+  });
+
+  it("draws an agenda by day, each dot its calendar's colour, and moves on each minute", () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    try {
+      vi.setSystemTime(new Date("2026-12-24T10:58:00Z"));
+      const spec = widget([{ feed: MONEY, view: { kind: "agenda", start: "start", end: "end", title: "title", label: "calendar", colour: "colour" } }]);
+      const day: FeedFrame = {
+        columns: [
+          { key: "start", label: "Start", type: "date" },
+          { key: "end", label: "End", type: "date" },
+          { key: "title", label: "Title", type: "text" },
+          { key: "calendar", label: "Calendar", type: "text" },
+          { key: "colour", label: "Colour", type: "number" },
+        ],
+        rows: [
+          ["2026-12-24T11:00:00Z", "2026-12-24T12:00:00Z", "Dentist", "Home", 2],
+          ["2026-12-24T14:00:00Z", "2026-12-24T15:00:00Z", "Retro", "Work", 12],
+        ],
+      };
+      const { container } = render(<WfWidget spec={spec} frames={{ [MONEY]: day }} />);
+      expect(screen.getByRole("region", { name: "Today" })).not.toBeNull();
+      expect(screen.getByText(/^Next: Dentist at \d\d:00, in 2 minutes\.$/)).not.toBeNull();
+      expect(container.querySelector(".wf-agenda-dot.series-2")).not.toBeNull();
+      expect(container.querySelectorAll(".wf-agenda-dot:not([class*=series])")).toHaveLength(1);
+      act(() => void vi.advanceTimersByTime(60_000));
+      expect(screen.getByText(/^Next: Dentist at \d\d:00, in 1 minute\.$/)).not.toBeNull();
+      act(() => void vi.advanceTimersByTime(2 * 60_000));
+      expect(screen.getByText(/^Next: Retro at \d\d:00\.$/)).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("styles every agenda colour slot from the theme", () => {
+    for (let n = 1; n <= 8; n++) expect(styles).toContain(`.wf-agenda-dot.series-${n} { --wf-dot: var(--rich-series-${n}); }`);
   });
 });

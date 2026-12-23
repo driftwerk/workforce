@@ -400,15 +400,16 @@ Desk calendars save at once with Undo; every other calendar is asked on the real
 
 **Desk.**
 - `rooms/Message.tsx` composes one host directive from Library's and Calendars': `calendar` goes to `calendars/FreeCard`, `widget` and `app` to `libraryDirective` as now (`directiveNames` both lists).
-- `calendars/freeCard.ts`, pure and tested:
+- `calendars/freeTime.ts`, pure and tested (`freeCard.ts` would differ from `FreeCard.tsx` only in case):
   - `cardAsk(attributes)` reads the directive's attributes strictly: instants that parse, `to` after `from`, at most 7 days; a zone `Intl` knows; whole minutes 5–1440; `HH:MM` hours; at most 20 addresses; a `kind:<uuid>` calendar; a title of at most 200 characters. Anything else is said in words ("This free-time card can't be drawn: …"). The attributes are the agent's words, so nothing else is believed, and the hub checks them all again.
-  - `strips(answer, ask, calendars)` lays out one strip per day shown (weekdays unless `weekends`): hour ticks over `day_start`–`day_end` in the card's zone, a row for you (busy spans coloured by their calendar's `--series{n}`, titled) and one per teammate (busy spans in `--faint`, "Busy"), and the day's slots as buttons placed as `left`/`width` percentages, using `layout.ts`'s `wall`, `instantOf`, `minutesOf` and `freeOn`. A span is clipped to the day; one outside it isn't drawn.
+  - `scopeOf(ask, calendars, views)` is the calendars the card reads, chosen as the hub chooses them: the ones it names, else its saved view's shown ones, else every shown one.
+  - `strips(ask, answer, scope, now)` lays out one strip per day shown (weekdays unless `weekends`): hour ticks over `day_start`–`day_end` in the card's zone, a row for you (busy spans coloured by their calendar's `--series{n}`, titled) and one per teammate (busy spans in `--faint`, "Busy"), and the day's slots as buttons placed as `left`/`width` percentages, using `layout.ts`'s `wall`, `instantOf`, `minutesOf` and `freeOn`. A span is clipped to the day; one outside it isn't drawn.
   - `pickedSpan(slot, minutes)`: what Hold and Send invite make, `minutes` from the slot's start.
-  - `targetOf(calendars, wanted, inviting)`: the calendar written to: the directive's if it is writable, else the first writable shown Google calendar, else the first writable one.
+  - `targetOf(calendars, wanted)`: the calendar written to: the directive's if it is writable, else the first writable shown Google calendar, else the first writable one.
 - `calendars/FreeCard.tsx` draws it as the artboard does, on the theme's tokens, in a `section` named for its day: the header ("Thursday 24 December · 09:00–17:00", and "times in Europe/London" when that isn't the viewer's zone), the strips, a legend of the calendars and "Teammates' busy time" and "Free for everyone", then Hold, Send invite (only with teammates; enabled on a Google calendar, otherwise "Invitations go from a Google calendar"), "on" a select of writable calendars, and Open in Calendars (that day's week with Find a free time on).
   - It reads `calendarsOf(calendarsHub).free(...)` when shown, again on `calendars_changed` (a `seen` count the store bumps in `calendarsMoved`), and every 60 s while mounted. A card whose days are over says "This was for Thursday 24 December, which has passed." and reads nothing. Without Desk's own hub, or one that keeps no calendars, it says so.
   - Calm chat: the strip area's height is fixed by the rows the directive names (you plus each teammate, per day), so the card is the same height while it reads, when it's drawn, and when it fails.
-  - Hold and Send invite post `act` through one `useCardAct` hook in `calendars/acting.ts`'s neighbour `cardActs.ts`: made at once says "Held Thursday 14:00–15:00 on Personal." with Undo; asked shows the real `BatchCard` under the card, and on `calendars_changed` the hook reads `acts/{id}` and says how it ended, with Undo while it can be taken back. The card holds its own act state, so it never touches the Calendars view's notice.
+  - Hold and Send invite post `act` through one `useCardAct` hook in `calendars/cardAct.ts`: made at once says "Held Thursday 14:00–15:00 on Personal." with Undo; asked shows the real `BatchCard` under the card, and on `calendars_changed` the hook reads `acts/{id}` and says how it ended, with Undo while it can be taken back. The card holds its own act state, so it never touches the Calendars view's notice.
   - Old messages re-read whenever they're drawn: the card always shows the calendar as it is now.
 
 ### The agenda widget
@@ -430,7 +431,8 @@ Desk calendars save at once with Undo; every other calendar is asked on the real
 - Rows grouped by day, "Today", "Tomorrow", else "Thu 24 Dec". All-day rows first in each day, saying "All day". An event that began before today and is still on shows under today.
 - Times in the viewer's zone. Rows that have ended are faded. A `colour` of 1–8 colours its dot `--rich-series-n` (Desk sets these from `--series1..8`, so it matches the calendar); any other value uses the accent.
 - The next event that hasn't started gives the "Next" line: "Next: Dentist at 11:00." with ", in 25 minutes" within the hour, and "It overlaps Design review by 30 minutes." when it overlaps another timed event.
-- The first 50 rows, saying so when there are more. A frame with none says "Nothing on your calendars." through the empty state every view has.
+- The first 50 events, saying so when there are more. A frame with none, or none with a start and a title, shows the empty state every view has.
+- A part with an agenda moves on each minute while it's drawn, so what's past fades and the Next line counts down without a re-read.
 
 `WfWidget` draws it as `WfAgenda`, in `styles.css` with the `--rich-*` tokens.
 
