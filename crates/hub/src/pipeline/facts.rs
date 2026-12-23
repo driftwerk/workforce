@@ -37,8 +37,8 @@ pub struct Inputs<'a> {
     pub workflows: Vec<Workflow<'a>>,
     /// The installed skills the reader may run.
     pub skills: Vec<InstalledWasmSkill>,
-    /// Every schedule with how its latest runs went.
-    pub schedules: Vec<(ScheduledJob, Outcomes)>,
+    /// Every schedule that starts a workflow, with how its latest runs went, when they could be read.
+    pub schedules: Vec<(ScheduledJob, Option<Outcomes>)>,
     pub workers: Vec<WorkerFacts>,
     pub build: Value,
 }
@@ -153,7 +153,7 @@ fn starts(job: &ScheduledJob, key: &str) -> bool {
     matches!(&job.payload, JobPayload::WorkflowStart { workflow_id, .. } if workflow_id == key)
 }
 
-fn schedule_facts((job, last_12): &(ScheduledJob, Outcomes)) -> ScheduleFacts {
+fn schedule_facts((job, last_12): &(ScheduledJob, Option<Outcomes>)) -> ScheduleFacts {
     let (cron, tz) = match &job.schedule {
         Schedule::Cron { expr, tz } => (Some(expr.clone()), tz.clone()),
         Schedule::At { .. } | Schedule::Every { .. } => (None, None),
@@ -283,8 +283,8 @@ mod tests {
                     installed_fixture("hubspot-helper", None),
                 ],
                 schedules: vec![
-                    (job("job-ticket", "order-intake"), outcomes(9, 2, 1)),
-                    (job("job-triage", "hubspot-triage"), outcomes(12, 0, 0)),
+                    (job("job-ticket", "order-intake"), Some(outcomes(9, 2, 1))),
+                    (job("job-triage", "hubspot-triage"), None),
                 ],
                 workers: Vec::new(),
                 build: json!({"version": "0.1.0", "commit_sha": "dev"}),
@@ -316,7 +316,7 @@ mod tests {
         assert_eq!(schedule.cron.as_deref(), Some("9-59/15 * * * *"));
         assert_eq!(schedule.tz.as_deref(), Some("Europe/London"));
         assert!(schedule.enabled);
-        assert_eq!(schedule.last_12, outcomes(9, 2, 1));
+        assert_eq!(schedule.last_12, Some(outcomes(9, 2, 1)));
         assert!(facts.workflows[0].schedules.is_empty());
 
         let skills: Vec<&str> = facts.skills.iter().map(|s| s.name.as_str()).collect();
@@ -354,7 +354,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["hubspot-helper"]
         );
-        assert_eq!(facts.workflows[0].schedules[0].last_12, outcomes(12, 0, 0));
+        let schedule = serde_json::to_value(&facts.workflows[0].schedules[0]).unwrap();
+        assert_eq!(
+            schedule.get("last_12"),
+            Some(&Value::Null),
+            "runs that couldn't be read are not said to be none"
+        );
 
         let by_key = ["workflow:69116b82/order-review".to_string()];
         let facts = super::facts(hub.inputs(None, &by_key), |_| None);

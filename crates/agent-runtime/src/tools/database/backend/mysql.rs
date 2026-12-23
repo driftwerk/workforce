@@ -20,13 +20,18 @@ use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Pool, Row, SslOpts, Value as MyValue};
 use serde_json::{json, Value};
 
-use super::{text_to_json, Backend, Engine, ExecOutcome, Flow, RowSink};
+use super::{
+    leading_keyword, may_be_several, refuse_session_statement, text_to_json, Backend, Engine,
+    ExecOutcome, Flow, RowSink, ONE_STATEMENT,
+};
 
 const MY_SYSTEM_SCHEMAS: &[&str] = &["information_schema", "performance_schema", "mysql", "sys"];
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CLEANUP_SLACK: Duration = Duration::from_secs(5);
 /// The server's `ER_UNSUPPORTED_PS`.
 const UNSUPPORTED_PS: u16 = 1295;
+/// The server's `ER_PARSE_ERROR`.
+const PARSE_ERROR: u16 = 1064;
 
 pub struct MyBackend {
     pool: Pool,
@@ -65,10 +70,18 @@ impl MyBackend {
     }
 }
 
+/// Closes a connection that must not go back to the pool, without waiting long
+/// for a server that doesn't answer.
+async fn close(conn: Conn) {
+    let _ = tokio::time::timeout(CLEANUP_SLACK, conn.disconnect()).await;
+}
+
 /// Has the server take `sql` as exactly one statement, and returns what runs
 /// it. A few statements can't be prepared (`EXPLAIN FOR CONNECTION`): the
 /// server says so only once it has parsed the whole of one, so it is safe to
-/// send as it stands.
+/// send as it stands. That is not left to the server alone: one that may hold
+/// several statements is refused as a parse error, unless it defines a stored
+/// program, whose body has `;` of its own.
 async fn one_statement<'a>(conn: &mut Conn, sql: &'a str) -> mysql_async::Result<&'a str> {
     conn.exec_drop("SET @wf_statement = ?", (sql,)).await?;
     match conn
@@ -76,9 +89,43 @@ async fn one_statement<'a>(conn: &mut Conn, sql: &'a str) -> mysql_async::Result
         .await
     {
         Ok(()) => Ok("EXECUTE wf_statement"),
-        Err(mysql_async::Error::Server(e)) if e.code == UNSUPPORTED_PS => Ok(sql),
+        Err(mysql_async::Error::Server(e)) if e.code == UNSUPPORTED_PS => {
+            let defines = matches!(leading_keyword(sql).as_deref(), Some("create" | "alter"));
+            if defines || !may_be_several(sql) {
+                return Ok(sql);
+            }
+            Err(mysql_async::Error::Server(mysql_async::ServerError {
+                code: PARSE_ERROR,
+                message: format!(
+                    "{}, and as it stands it may hold several statements or a comment that runs",
+                    e.message
+                ),
+                state: e.state,
+            }))
+        }
         Err(e) => Err(e),
     }
+}
+
+/// What is added to the failure of a statement that MySQL may have saved.
+const MAY_BE_SAVED: &str = "MySQL can save this kind of statement without waiting for the commit, \
+    so some or all of it may have been saved: check before running it again.";
+
+/// What is added to the failure of a row change, which a table that doesn't
+/// support transactions keeps in part.
+const MAY_KEEP_ROWS: &str = "Nothing of it was committed, but a table that doesn't support \
+    transactions (MyISAM, MEMORY, Aria) keeps the rows it wrote, and a statement given up on may \
+    still be running on the server: check before running it again.";
+
+/// Whether `sql` does no more than change rows, so that it is saved only by the
+/// tool's commit. Any other may be saved though it failed: a schema change
+/// commits by itself, in parts on some servers, and a procedure can commit what
+/// it likes before it fails.
+fn only_changes_rows(sql: &str) -> bool {
+    matches!(
+        leading_keyword(sql).as_deref(),
+        Some("insert" | "update" | "delete" | "replace" | "with" | "select" | "load")
+    )
 }
 
 fn pad2(n: u8) -> String {
@@ -201,18 +248,18 @@ impl Backend for MyBackend {
         match tokio::time::timeout(timeout + CLEANUP_SLACK, read).await {
             Ok(Ok((total, stopped))) => {
                 if stopped {
-                    conn.disconnect().await.ok();
+                    close(conn).await;
                 } else {
                     conn.query_drop("COMMIT").await.ok();
                 }
                 Ok(total)
             }
             Ok(Err(e)) => {
-                conn.disconnect().await.ok();
+                close(conn).await;
                 Err(e)
             }
             Err(_) => {
-                conn.disconnect().await.ok();
+                close(conn).await;
                 Err(eyre!(
                     "query exceeded the {}ms statement timeout",
                     timeout.as_millis()
@@ -222,24 +269,61 @@ impl Backend for MyBackend {
     }
 
     async fn execute(&self, sql: &str, timeout: Duration) -> Result<ExecOutcome> {
+        refuse_session_statement(sql)?;
         let mut conn = self.conn().await?;
-        match tokio::time::timeout(timeout + CLEANUP_SLACK, conn.query_drop(sql)).await {
-            Ok(Ok(())) => Ok(ExecOutcome {
-                rows_affected: conn.affected_rows(),
-                statements: 1,
-            }),
-            Ok(Err(e)) => {
-                conn.disconnect().await.ok();
-                Err(e.into())
+        let mut started = false;
+        let write = async {
+            // Some server settings can't be set inside a transaction.
+            if leading_keyword(sql).as_deref() != Some("set") {
+                conn.query_drop("START TRANSACTION").await?;
             }
-            Err(_) => {
-                conn.disconnect().await.ok();
-                Err(eyre!(
-                    "statement exceeded the {}ms timeout",
-                    timeout.as_millis()
-                ))
+            let run = match one_statement(&mut conn, sql).await {
+                Ok(run) => run,
+                Err(mysql_async::Error::Server(e)) if e.code == PARSE_ERROR => {
+                    return Err(eyre!("{e}. {ONE_STATEMENT}"))
+                }
+                Err(e) => return Err(e.into()),
+            };
+            started = true;
+            conn.query_drop(run).await?;
+            Ok(conn.affected_rows())
+        };
+        let ran = match tokio::time::timeout(timeout + CLEANUP_SLACK, write).await {
+            Ok(ran) => ran,
+            Err(_) => Err(eyre!(
+                "statement exceeded the {}ms timeout",
+                timeout.as_millis()
+            )),
+        };
+        let rows_affected = match ran {
+            Ok(rows) => rows,
+            Err(e) => {
+                close(conn).await;
+                return Err(match (started, only_changes_rows(sql)) {
+                    (false, _) => e,
+                    (true, false) => eyre!("{e}. {MAY_BE_SAVED}"),
+                    (true, true) => eyre!("{e}. {MAY_KEEP_ROWS}"),
+                });
             }
-        }
+        };
+        // The write is done only once the server says so.
+        let commit = conn.query_drop("COMMIT");
+        let why = match tokio::time::timeout(timeout + CLEANUP_SLACK, commit).await {
+            Ok(Ok(())) => {
+                // It may have changed the session in ways the pool's reset
+                // keeps, such as its database.
+                if !only_changes_rows(sql) {
+                    close(conn).await;
+                }
+                return Ok(ExecOutcome { rows_affected });
+            }
+            Ok(Err(e)) => format!("the commit failed ({e})"),
+            Err(_) => "the database did not answer the commit in time".to_string(),
+        };
+        close(conn).await;
+        Err(eyre!(
+            "{why}: whether the write was saved is not known, so check before running it again"
+        ))
     }
 
     fn system_schemas(&self) -> &'static [&'static str] {
@@ -355,5 +439,125 @@ mod tests {
             db.query(sql, 10, LIMIT).await.expect(sql);
         }
         db.explain("SELECT 1", LIMIT).await.expect("explain");
+    }
+
+    /// A write is exactly one statement, saved when it says so, also on a
+    /// server that leaves commits to its clients.
+    #[tokio::test]
+    async fn a_write_is_reported_as_it_was_saved() {
+        let Some((url, db)) = own_database("writes").await else {
+            return;
+        };
+        let by_hand =
+            OptsBuilder::from_opts(Opts::from_url(&url).unwrap()).setup(vec!["SET autocommit = 0"]);
+        let by_hand = MyBackend {
+            pool: Pool::new(Opts::from(by_hand)),
+            allow_writes: true,
+        };
+        for db in [&db, &by_hand] {
+            db.execute("DROP TABLE IF EXISTS t", LIMIT).await.unwrap();
+            db.execute("CREATE TABLE t (v int UNIQUE)", LIMIT)
+                .await
+                .unwrap();
+            let done = db.execute("INSERT INTO t VALUES (1), (2)", LIMIT).await;
+            assert_eq!(done.unwrap().rows_affected, 2);
+
+            let two = "INSERT INTO t VALUES (3); INSERT INTO t VALUES (4)";
+            let refused = db.execute(two, LIMIT).await.unwrap_err().to_string();
+            assert!(refused.contains(ONE_STATEMENT), "{refused}");
+            for nothing in ["ROLLBACK", "COMMIT", "SET autocommit = 0"] {
+                assert!(db.execute(nothing, LIMIT).await.is_err(), "{nothing}");
+            }
+            // Refused by the server inside a transaction.
+            let setting = "SET GLOBAL read_only = 0";
+            db.execute(setting, LIMIT).await.unwrap();
+            let failed = "INSERT INTO t VALUES (3), (1)";
+            assert!(db.execute(failed, LIMIT).await.is_err());
+            assert_eq!(saved(&url).await, [1, 2]);
+        }
+    }
+
+    /// Schema changes the server can't prepare still run, and a procedure that
+    /// commits and then fails is not reported as undone.
+    #[tokio::test]
+    async fn a_statement_mysql_commits_itself_is_not_called_undone() {
+        let Some((url, db)) = own_database("procedures").await else {
+            return;
+        };
+        db.execute("CREATE TABLE t (v int UNIQUE)", LIMIT)
+            .await
+            .unwrap();
+        let procedure = "CREATE PROCEDURE p() BEGIN \
+                         INSERT INTO t VALUES (1); COMMIT; INSERT INTO t VALUES (1); END";
+        db.execute(procedure, LIMIT).await.unwrap();
+        for call in ["CALL p()", "CALL`p`()", "# c\nCALL/**/p()"] {
+            db.execute("DELETE FROM t", LIMIT).await.unwrap();
+            let failed = db.execute(call, LIMIT).await.unwrap_err().to_string();
+            assert!(failed.contains(MAY_BE_SAVED), "{call}: {failed}");
+            assert_eq!(saved(&url).await, [1]);
+        }
+    }
+
+    /// A row change that fails on a table without transactions says that
+    /// rows may have stayed.
+    #[tokio::test]
+    async fn a_failed_row_change_says_a_table_without_transactions_keeps_rows() {
+        let Some((url, db)) = own_database("myisam").await else {
+            return;
+        };
+        let table = "CREATE TABLE t (v int UNIQUE) ENGINE = MyISAM";
+        db.execute(table, LIMIT).await.unwrap();
+        db.execute("INSERT INTO t VALUES (1)", LIMIT).await.unwrap();
+        let failed = db.execute("INSERT INTO t VALUES (3), (1)", LIMIT).await;
+        let failed = failed.unwrap_err().to_string();
+        assert!(failed.contains(MAY_KEEP_ROWS), "{failed}");
+        assert_eq!(saved(&url).await, [1, 3]);
+    }
+
+    /// A commit whose answer is lost is reported as neither done nor undone.
+    #[tokio::test]
+    async fn a_commit_without_an_answer_is_not_known() {
+        let Some((url, db)) = own_database("commits").await else {
+            return;
+        };
+        db.execute("CREATE TABLE t (v int)", LIMIT).await.unwrap();
+        let opts = Opts::from_url(&url).unwrap();
+        let server = format!("{}:{}", opts.ip_or_hostname(), opts.tcp_port());
+        let cut = super::super::tests::cut_at_commit(server).await;
+        let cut = OptsBuilder::from_opts(opts)
+            .ip_or_hostname(cut.ip().to_string())
+            .tcp_port(cut.port())
+            .prefer_socket(false);
+        let cut = MyBackend {
+            pool: Pool::new(Opts::from(cut)),
+            allow_writes: true,
+        };
+        let lost = cut.execute("INSERT INTO t VALUES (1)", LIMIT).await;
+        let lost = lost.unwrap_err().to_string();
+        assert!(lost.contains("is not known"), "{lost}");
+    }
+
+    /// A backend that writes, on a new database named for its test.
+    async fn own_database(name: &str) -> Option<(String, MyBackend)> {
+        let server = test_backend()?;
+        let name = format!("workforce_test_{name}");
+        for sql in [
+            format!("DROP DATABASE IF EXISTS {name}"),
+            format!("CREATE DATABASE {name}"),
+        ] {
+            server.execute(&sql, LIMIT).await.unwrap();
+        }
+        let url = std::env::var("WORKFORCE_TEST_MYSQL_URL").unwrap();
+        let url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
+        let db = MyBackend::new(&url, true, false, true).unwrap();
+        Some((url, db))
+    }
+
+    /// What `t` holds, as another connection sees it.
+    async fn saved(url: &str) -> Vec<i64> {
+        let other = MyBackend::new(url, false, false, true).unwrap();
+        let read = other.query("SELECT v FROM t ORDER BY v", 10, LIMIT).await;
+        let rows = read.unwrap().rows;
+        rows.iter().map(|row| row[0].as_i64().unwrap()).collect()
     }
 }

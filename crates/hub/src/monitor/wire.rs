@@ -7,7 +7,43 @@ use std::time::Duration;
 use tracing::warn;
 use workforce_common::settings::{AgentConfig, WorkforceConfig};
 
+use crate::hosts::SchedulerHost;
+use crate::hub_core::schedules::{JobPayload, Schedule};
 use crate::serve::AgentService;
+
+const SWEEP: &str = "monitor-sweep";
+
+/// Keep one catch-up sweep on `sched`, whose jobs outlive restarts: each
+/// engine sweeps only the monitors its agent watches. The hub's own one
+/// already there stays, with its run history; any other job of the name goes,
+/// and a sweep that is switched off is replaced by one that runs. Two hubs
+/// booting at once can each add one, until the next boot.
+pub(crate) async fn register_sweep(sched: &dyn SchedulerHost) -> Result<String, String> {
+    let mut sweeps = sched.current_jobs().await;
+    sweeps.retain(|job| job.name == SWEEP);
+    let own = sweeps.iter().position(|job| {
+        job.enabled
+            && job.creator_identity_id.is_none()
+            && matches!(job.payload, JobPayload::MonitorSweep)
+    });
+    if let Some(own) = own {
+        sweeps.remove(own);
+    }
+    for job in &sweeps {
+        sched.remove_job(&job.id).await;
+    }
+    sched
+        .upsert_job(
+            SWEEP,
+            Some("Monitor catch-up sweep, expiry and recovery"),
+            Schedule::Every {
+                every_secs: 120,
+                anchor: None,
+            },
+            JobPayload::MonitorSweep,
+        )
+        .await
+}
 
 /// Process-wide channel-monitor store (the dispatch gate), built once from
 /// `[postgres]` so every agent's `MonitorEngine` shares one pool. `None` when
@@ -142,28 +178,7 @@ pub(crate) async fn wire(
             engine.reconcile_personas().await;
 
             if let Some(sched) = service.scheduler.as_ref() {
-                // Each agent's scheduler persists its jobs across restarts,
-                // so registering blindly accumulates duplicate sweeps per
-                // boot. Clear any existing one(s) first so exactly one
-                // survives per agent — each engine sweeps only the
-                // monitors its agent watches.
-                for job in sched.list_jobs().await {
-                    if job.name == "monitor-sweep" {
-                        sched.remove_job(&job.id).await;
-                    }
-                }
-                if let Err(e) = sched
-                    .add_job_with_desc(
-                        "monitor-sweep",
-                        Some("Monitor catch-up sweep, expiry and recovery"),
-                        crate::hub_core::schedules::Schedule::Every {
-                            every_secs: 120,
-                            anchor: None,
-                        },
-                        crate::hub_core::schedules::JobPayload::MonitorSweep,
-                    )
-                    .await
-                {
+                if let Err(e) = register_sweep(sched.as_ref()).await {
                     tracing::warn!(error = %e, "Failed to register monitor sweep job");
                 }
             }

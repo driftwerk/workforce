@@ -22,6 +22,9 @@ pub const DENY_ALL: &str = "Deny all";
 pub const APPROVE_PLAN: &str = "Approve and run";
 pub const APPROVE_CHANGE: &str = "Approve the change";
 pub const KEEP_PLAN: &str = "Keep the plan as it is";
+pub const ALLOW: &str = "Allow";
+pub const NO: &str = "No";
+pub const ALLOW_EVERYONE: &str = "Allow for everyone";
 
 /// Why its boss never decides one, even at Act fully: so its answers are
 /// always offered.
@@ -39,6 +42,27 @@ const CARD_OFFERS: &[Offer] = &[
     Offer {
         label: DENY_ALL,
         then: "None of them runs, and the agent is told.",
+    },
+];
+
+const ALLOW_OFFER: Offer = Offer {
+    label: ALLOW,
+    then: "The helper may use its tools for you.",
+};
+
+const NO_OFFER: Offer = Offer {
+    label: NO,
+    then: "It may not use them.",
+};
+
+const GRANT_OFFERS: &[Offer] = &[ALLOW_OFFER, NO_OFFER];
+
+const GRANT_EVERYONE_OFFERS: &[Offer] = &[
+    ALLOW_OFFER,
+    NO_OFFER,
+    Offer {
+        label: ALLOW_EVERYONE,
+        then: "The helper may use its tools for everyone who can use it.",
     },
 ];
 
@@ -74,6 +98,29 @@ pub struct PlanRef {
     pub id: Uuid,
     pub revision: i32,
 }
+
+/// What a card asks: its requests approved or denied, or a skill's grant
+/// allowed, for everyone too when the person may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardAsks {
+    Requests,
+    Grant { everyone: bool },
+}
+
+/// What the person's answer to an item decided only by its own decisions
+/// says: its requests or plan approved or turned down, or a skill's grant
+/// allowed, for everyone too, or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Approve,
+    Deny,
+    Allow,
+    ForEveryone,
+    No,
+}
+
+/// What a grant card's item says to an answer it doesn't take.
+pub const GRANT_REFUSAL: &str = "Allow or No here, or answer it on its card.";
 
 /// What an item decided only by its own decisions is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,15 +169,18 @@ impl Decided {
         }
     }
 
-    /// Whether the person's `answer` allows it or turns it down; none for
-    /// an answer that is neither.
-    pub fn allows(&self, answer: &str) -> Option<bool> {
+    /// What the person's `answer` decides of it; none for an answer that
+    /// decides nothing.
+    pub fn verdict(&self, answer: &str) -> Option<Verdict> {
         let said = |label: &str| answer.trim().eq_ignore_ascii_case(label);
         match self {
-            Self::Card(_) if said(APPROVE_ALL) => Some(true),
-            Self::Card(_) if said(DENY_ALL) => Some(false),
-            Self::Plan(_) if said(APPROVE_PLAN) || said(APPROVE_CHANGE) => Some(true),
-            Self::Plan(_) if said(KEEP_PLAN) => Some(false),
+            Self::Card(_) if said(APPROVE_ALL) => Some(Verdict::Approve),
+            Self::Card(_) if said(DENY_ALL) => Some(Verdict::Deny),
+            Self::Card(_) if said(ALLOW) => Some(Verdict::Allow),
+            Self::Card(_) if said(NO) => Some(Verdict::No),
+            Self::Card(_) if said(ALLOW_EVERYONE) => Some(Verdict::ForEveryone),
+            Self::Plan(_) if said(APPROVE_PLAN) || said(APPROVE_CHANGE) => Some(Verdict::Approve),
+            Self::Plan(_) if said(KEEP_PLAN) => Some(Verdict::Deny),
             _ => None,
         }
     }
@@ -200,9 +250,14 @@ fn item(boss: &str, key: String, asked: &Asked<'_>, offers: &'static [Offer]) ->
     }
 }
 
-/// The item of `card`, kept by `boss`.
-pub fn card_item(boss: &str, card: &CardRef, asked: &Asked<'_>) -> NewItem {
-    item(boss, card.key(), asked, CARD_OFFERS)
+/// The item of `card`, asking what `asks` says, kept by `boss`.
+pub fn card_item(boss: &str, card: &CardRef, asked: &Asked<'_>, asks: CardAsks) -> NewItem {
+    let offers = match asks {
+        CardAsks::Requests => CARD_OFFERS,
+        CardAsks::Grant { everyone: false } => GRANT_OFFERS,
+        CardAsks::Grant { everyone: true } => GRANT_EVERYONE_OFFERS,
+    };
+    item(boss, card.key(), asked, offers)
 }
 
 /// The item of `plan` at its revision now, kept by its boss: approving it,
@@ -351,25 +406,34 @@ mod tests {
     #[test]
     fn a_card_is_answered_by_approving_or_denying_all_of_it() {
         let c = Decided::Card(card());
-        assert_eq!(c.allows("approve all"), Some(true));
-        assert_eq!(c.allows(" Deny all "), Some(false));
-        assert_eq!(c.allows("Only the first"), None);
+        assert_eq!(c.verdict("approve all"), Some(Verdict::Approve));
+        assert_eq!(c.verdict(" Deny all "), Some(Verdict::Deny));
+        assert_eq!(c.verdict("allow"), Some(Verdict::Allow));
+        assert_eq!(c.verdict("No"), Some(Verdict::No));
+        assert_eq!(c.verdict(ALLOW_EVERYONE), Some(Verdict::ForEveryone));
+        assert_eq!(c.verdict("Only the first"), None);
         let p = Decided::Plan(PlanRef {
             id: Uuid::new_v4(),
             revision: 1,
         });
-        assert_eq!(p.allows(APPROVE_PLAN), Some(true));
-        assert_eq!(p.allows(APPROVE_CHANGE), Some(true));
-        assert_eq!(p.allows(KEEP_PLAN), Some(false));
-        assert_eq!(p.allows(DENY_ALL), None);
+        assert_eq!(p.verdict(APPROVE_PLAN), Some(Verdict::Approve));
+        assert_eq!(p.verdict(APPROVE_CHANGE), Some(Verdict::Approve));
+        assert_eq!(p.verdict(ALLOW), None);
+        assert_eq!(p.verdict(KEEP_PLAN), Some(Verdict::Deny));
+        assert_eq!(p.verdict(DENY_ALL), None);
+        assert_eq!(p.verdict(ALLOW_EVERYONE), None);
     }
 
     #[test]
     fn a_cards_item_is_an_approval_that_holds_up_work_and_names_its_card() {
         let c = card();
-        let new = card_item("desk", &c, &asked());
+        let new = card_item("desk", &c, &asked(), CardAsks::Requests);
         assert_eq!(NeedsKind::of(&new), Some(NeedsKind::Approval));
         assert_eq!(new.options, [APPROVE_ALL, DENY_ALL]);
+        let grant =
+            |everyone| card_item("desk", &c, &asked(), CardAsks::Grant { everyone }).options;
+        assert_eq!(grant(false), [ALLOW, NO]);
+        assert_eq!(grant(true), [ALLOW, NO, ALLOW_EVERYONE]);
         assert_eq!(new.source.as_deref(), Some("Robin"));
         let mut i = crate::needs_you::test_item(Some(NeedsKind::Approval));
         i.dedupe_key = new.dedupe_key.clone();

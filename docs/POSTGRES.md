@@ -171,6 +171,9 @@ Current migration state per schema:
 - **`metabase_schema`** — `V001__init.sql` (instances, databases,
   table usage) and `V002__database_engine.sql` (adds `databases.engine`
   so every replica publishes the dialect hint).
+- **`scheduler`** — `V001__jobs.sql` (one row per scheduled job) and
+  `V002__job_runs.sql` (each job's newest 100 runs, deleted with the
+  job). Used with `[scheduler_store] backend = "postgres"`.
 - **`identity`**, **`pairing`**, **`codegraph`** — `V001__init.sql`
   embedded inside the respective crate.
 

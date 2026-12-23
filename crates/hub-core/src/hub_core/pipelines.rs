@@ -139,8 +139,9 @@ pub struct ScheduleFacts {
     pub enabled: bool,
     pub next_run: Option<DateTime<Utc>>,
     pub last_run: Option<DateTime<Utc>>,
-    /// The latest [`LAST_RUNS`] runs this hub holds, classified.
-    pub last_12: Outcomes,
+    /// The latest [`LAST_RUNS`] runs the job store holds, classified; `None`
+    /// when they can't be read.
+    pub last_12: Option<Outcomes>,
 }
 
 /// What this hub last heard from a runner daemon: its health and the
