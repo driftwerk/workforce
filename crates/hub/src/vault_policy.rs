@@ -101,6 +101,11 @@ pub enum AgentReadDenial {
     /// sets it, in Desk or with the account tools; an agent never reads or
     /// writes it through the vault tools.
     LlmAccount,
+    /// The path is an iCloud app-specific password Desk's calendars read
+    /// with (`calendars/icloud/...`, shared or per-user). The person
+    /// connects it in Desk; the calendar tools use it and no agent ever
+    /// reads, lists, writes or moves it.
+    CalendarLogin,
     /// On a hub running Desk, the path says where a connection sends its
     /// key (a Jira site, a GitHub or Datadog address, a Metabase site, a
     /// mailbox's server). The person sets it in Settings → Connections, or
@@ -167,6 +172,12 @@ impl std::fmt::Display for AgentReadDenial {
                 "vault path holds a model account, which says what pays for the \
                  agent's thinking, and is the person's to set, in Desk or with \
                  system.add_account; it is not read or written from the agent vault tool"
+            ),
+            AgentReadDenial::CalendarLogin => write!(
+                f,
+                "vault path holds an iCloud calendar password, which the calendar tools use \
+                 and no agent reads or writes; the person connects iCloud in Desk (Calendars \
+                 › Add a calendar › iCloud by password)"
             ),
             AgentReadDenial::ConnectionAddress => write!(
                 f,
@@ -238,6 +249,9 @@ pub fn agent_can_read(path: &str, current_uid: Option<&str>) -> Result<(), Agent
     }
     if is_llm_account(path) {
         return Err(AgentReadDenial::LlmAccount);
+    }
+    if is_calendar_login(path) {
+        return Err(AgentReadDenial::CalendarLogin);
     }
     if let Some(rest) = path.strip_prefix("users/") {
         let uid = rest.split('/').next().unwrap_or("");
@@ -403,6 +417,23 @@ pub fn is_llm_account(path: &str) -> bool {
         && logical.get(1).map(String::as_str) == Some("accounts")
 }
 
+/// Whether `path` is under `calendars/icloud`, shared or under
+/// `users/{uid}/`, however its case, slashes or `.` segments are spelled.
+pub fn is_calendar_login(path: &str) -> bool {
+    let segments: Vec<String> = path
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(str::to_lowercase)
+        .collect();
+    let logical = match segments.first().map(String::as_str) {
+        Some("users") => segments.get(2..).unwrap_or_default(),
+        _ => &segments[..],
+    };
+    logical.first().map(String::as_str) == Some("calendars")
+        && logical.get(1).map(String::as_str) == Some("icloud")
+}
+
 /// [`agent_can_read`] for a tool that hands the value back: never a
 /// subscription login's, whatever the redaction policy, since its token is
 /// its owner's plan.
@@ -459,6 +490,43 @@ mod tests {
         for path in ["llm/accountsx", "llm/notes", "skills/llm/accounts"] {
             assert!(!is_llm_account(path), "{path}");
         }
+    }
+
+    /// An iCloud calendar password is the calendar tools' alone: no agent
+    /// reads, lists, writes or moves it, shared or per-user, under any
+    /// identity.
+    #[test]
+    fn an_icloud_calendar_password_is_refused_to_every_agent() {
+        for path in [
+            "users/sam/calendars/icloud/sam@icloud.com",
+            "users/sam/calendars/icloud/",
+            "calendars/icloud/sam@icloud.com",
+            "calendars/icloud",
+            "Calendars/ICloud/sam@icloud.com",
+            "users/sam/calendars//icloud/sam@icloud.com",
+            "users/sam/./calendars/icloud/x",
+        ] {
+            for who in [Some("sam"), Some("system"), None, Some("bob")] {
+                assert_eq!(
+                    agent_can_read(path, who),
+                    Err(AgentReadDenial::CalendarLogin),
+                    "{path} as {who:?}"
+                );
+                assert!(agent_can_relocate(path, who, true).is_err(), "{path}");
+            }
+        }
+        for path in [
+            "calendars/notes",
+            "users/sam/calendars/icloudx",
+            "skills/calendars/icloud",
+        ] {
+            assert!(!is_calendar_login(path), "{path}");
+        }
+        assert_eq!(
+            crate::calendars::icloud::KEPT_UNDER,
+            "calendars/icloud/",
+            "the calendars keep their passwords where agents are refused"
+        );
     }
 
     #[test]

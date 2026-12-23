@@ -130,6 +130,35 @@ impl Fetch for Internet {
 
 pub const NOT_A_CALENDAR: &str = "That link didn't give a calendar.";
 
+/// What a calendar says of the time zones it names that Desk doesn't know.
+pub fn unknown_note(unknown: &[String]) -> Option<String> {
+    (!unknown.is_empty()).then(|| {
+        format!(
+            "It names time zones Desk doesn't know ({}), so their times are read as UTC.",
+            unknown.join(", ")
+        )
+    })
+}
+
+/// Whether the event `id` [`parse`] gave is of the UID `uid`: the series
+/// itself, or a changed occurrence of it kept alone (`{uid}/{start}`).
+pub fn of_uid(id: &str, uid: &str) -> bool {
+    id.strip_prefix(uid).is_some_and(|rest| {
+        rest.is_empty()
+            || rest
+                .strip_prefix('/')
+                .is_some_and(|ts| ts.parse::<i64>().is_ok())
+    })
+}
+
+/// The UID of the event `id` [`parse`] gave.
+pub fn uid_of(id: &str) -> &str {
+    match id.rsplit_once('/') {
+        Some((uid, ts)) if ts.parse::<i64>().is_ok() => uid,
+        _ => id,
+    }
+}
+
 /// The events `text` holds, each series with its changed occurrences, and
 /// the time zones it named that aren't known (read as UTC).
 pub fn parse(text: &str) -> Result<(Vec<Event>, Vec<String>), String> {
@@ -183,7 +212,11 @@ pub fn parse(text: &str) -> Result<(Vec<Event>, Vec<String>), String> {
     Ok((series.into_values().collect(), unknown))
 }
 
-fn read_event(vevent: &icalendar::Event, uid: &str, unknown: &mut Vec<String>) -> Option<Event> {
+pub(super) fn read_event(
+    vevent: &icalendar::Event,
+    uid: &str,
+    unknown: &mut Vec<String>,
+) -> Option<Event> {
     let start = vevent.get_start()?;
     let when = match start {
         DatePerhapsTime::Date(date) => {
@@ -407,7 +440,7 @@ fn instant_of(at: &CalendarDateTime, unknown: &mut Vec<String>) -> (DateTime<Utc
     }
 }
 
-fn key_of(at: &DatePerhapsTime, unknown: &mut Vec<String>) -> DateTime<Utc> {
+pub(super) fn key_of(at: &DatePerhapsTime, unknown: &mut Vec<String>) -> DateTime<Utc> {
     match at {
         DatePerhapsTime::Date(date) => When::AllDay {
             date: *date,

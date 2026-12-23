@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use super::when::When;
 use super::{
-    Calendar, CalendarStore, Change, Due, Kept, NewCalendar, OwnedRows, Refused, SavedView,
-    Settled, Snapshot, Source, Write,
+    Calendar, CalendarStore, Change, Due, Item, Kept, Mirrored, NewCalendar, OwnedRows, Refused,
+    SavedView, Settled, Snapshot, Source, Synced, Write,
 };
 
 #[derive(Debug, Clone)]
@@ -26,6 +26,8 @@ struct Held {
     events: Vec<Kept>,
     views: Vec<SavedView>,
     links: HashMap<Uuid, Fetching>,
+    items: HashMap<Uuid, Vec<Item>>,
+    mirrored: HashMap<Uuid, (Synced, Vec<Mirrored>)>,
 }
 
 impl Held {
@@ -55,6 +57,8 @@ impl Held {
         self.events
             .retain(|e| !series.contains(&e.id) && !e.series.is_some_and(|s| series.contains(&s)));
         self.links.retain(|id, _| !ids.contains(id));
+        self.items.retain(|id, _| !ids.contains(id));
+        self.mirrored.retain(|id, _| !ids.contains(id));
         self.calendars.retain(|c| !ids.contains(&c.id));
         for view in &mut self.views {
             view.calendars.retain(|c| !ids.contains(c));
@@ -126,7 +130,7 @@ impl CalendarStore for MemoryCalendars {
             created_at: at,
             updated_at: at,
         };
-        if matches!(calendar.source, Source::Ics { .. }) {
+        if calendar.source.fetched() {
             held.links.insert(
                 calendar.id,
                 Fetching {
@@ -403,7 +407,8 @@ impl CalendarStore for MemoryCalendars {
 
     async fn settle(&self, calendar: Uuid, settled: &Settled) -> Result<bool> {
         let mut held = self.held();
-        let Some(fetching) = held.links.get_mut(&calendar) else {
+        let Held { links, items, .. } = &mut *held;
+        let Some(fetching) = links.get_mut(&calendar) else {
             return Ok(false);
         };
         fetching.lease_until = None;
@@ -414,10 +419,14 @@ impl CalendarStore for MemoryCalendars {
                 note,
                 etag,
                 modified,
+                items: given,
                 at,
                 next_at,
             } => {
                 let changed = s.events.as_ref() != Some(events) || s.error != *note;
+                if let Some(given) = given {
+                    items.insert(calendar, given.clone());
+                }
                 s.events = Some(events.clone());
                 s.error.clone_from(note);
                 s.failures = 0;
@@ -443,6 +452,87 @@ impl CalendarStore for MemoryCalendars {
                 changed
             }
         })
+    }
+
+    async fn due_now(&self, calendar: Uuid, at: DateTime<Utc>) -> Result<()> {
+        if let Some(f) = self.held().links.get_mut(&calendar) {
+            f.snapshot.next_at = f.snapshot.next_at.min(at);
+        }
+        Ok(())
+    }
+
+    async fn items(&self, calendar: Uuid) -> Result<Vec<Item>> {
+        Ok(self
+            .held()
+            .items
+            .get(&calendar)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn every(&self, kind: &str) -> Result<Vec<Calendar>> {
+        Ok(self
+            .held()
+            .calendars
+            .iter()
+            .filter(|c| c.source.kind() == kind)
+            .cloned()
+            .collect())
+    }
+
+    async fn mirror(&self, synced: &Synced, events: &[Mirrored]) -> Result<bool> {
+        let mut held = self.held();
+        if !held.calendars.iter().any(|c| c.id == synced.calendar) {
+            return Ok(false);
+        }
+        let mut events = events.to_vec();
+        events.sort_by_key(Mirrored::key);
+        events.dedup_by_key(|m| m.key());
+        let changed = held
+            .mirrored
+            .get(&synced.calendar)
+            .is_none_or(|(_, was)| *was != events);
+        held.mirrored.insert(synced.calendar, (*synced, events));
+        Ok(changed)
+    }
+
+    async fn mirrored(
+        &self,
+        calendars: &[Uuid],
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<(Uuid, Mirrored)>> {
+        let day = Duration::days(1);
+        let held = self.held();
+        Ok(calendars
+            .iter()
+            .filter_map(|id| held.mirrored.get(id).map(|(_, events)| (*id, events)))
+            .flat_map(|(id, events)| {
+                events
+                    .iter()
+                    .filter(|m| {
+                        let (start, end) = m.event.when.span(super::when::Zone::UTC);
+                        start < to + day && end > from - day
+                    })
+                    .map(move |m| (id, m.clone()))
+            })
+            .collect())
+    }
+
+    async fn mirrored_at(&self, calendar: Uuid, key: &str) -> Result<Option<Mirrored>> {
+        Ok(self
+            .held()
+            .mirrored
+            .get(&calendar)
+            .and_then(|(_, events)| events.iter().find(|m| m.key() == key).cloned()))
+    }
+
+    async fn synced(&self, calendars: &[Uuid]) -> Result<Vec<Synced>> {
+        let held = self.held();
+        Ok(calendars
+            .iter()
+            .filter_map(|id| held.mirrored.get(id).map(|(s, _)| *s))
+            .collect())
     }
 }
 
