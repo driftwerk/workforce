@@ -54,7 +54,7 @@ use workforce_common::channels::{is_conversational, is_desk_conversation, DESK_C
 use workforce_common::session::{MessageRole, Session, SessionAttachment, SessionStore};
 use workforce_gateway_client::protocol::Attachment;
 
-use crate::gateway::{resolve_caller_context, GatewayState};
+use crate::gateway::{resolve_caller_context, AgentViewer, GatewayState};
 use crate::session_handlers::{lookup_owned_session, spool_to_disk, SessionAccess, SpoolError};
 
 /// The producer a file an agent sends into a Desk conversation is staged as.
@@ -1485,7 +1485,7 @@ fn safe_filename(name: &str) -> String {
 }
 
 /// `POST /api/agents/{id}/attachments`: stages one file for the caller's
-/// conversation with the agent.
+/// conversation with an agent the roster shows them.
 pub async fn upload(
     State(state): State<Arc<GatewayState>>,
     UrlPath(agent): UrlPath<String>,
@@ -1526,7 +1526,11 @@ pub async fn upload(
             "channel names no conversation: desk, desk:<slug>, ios, web or terminal",
         );
     }
-    let Some(service) = state.registry.get(&agent) else {
+    let Some(service) = state
+        .registry
+        .get(&agent)
+        .filter(|_| AgentViewer::new(&state, caller.clone()).can_see(&agent))
+    else {
         return refused(StatusCode::NOT_FOUND, "no such agent");
     };
     let agent_id = service.agent_id.as_str().to_string();
