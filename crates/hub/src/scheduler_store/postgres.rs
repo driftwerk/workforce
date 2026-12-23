@@ -18,7 +18,7 @@ use workforce_postgres::{
 };
 
 use super::{JobChange, JobStore, RUNS_KEPT};
-use crate::hub_core::schedules::MadeUnder;
+use crate::hub_core::schedules::{MadeUnder, RunsOwned};
 use crate::scheduler::{JobRunRecord, RunsOf, ScheduledJob};
 
 // Own directory, NOT a subdir of `migrations/`: the approvals store embeds
@@ -102,6 +102,8 @@ impl PostgresJobStore {
         Ok(store)
     }
 
+    /// Made before the change it goes with is committed, so one that fails
+    /// is made again with it.
     async fn rewrite_old_run_log(
         &self,
         keep: impl FnMut(&mut JobRunRecord) -> bool + Send,
@@ -151,45 +153,13 @@ impl PostgresJobStore {
         while_set: Option<&str>,
     ) -> Result<()> {
         let definition = serde_json::to_value(job).context("encode job")?;
-        let written = super::part_of(&definition, fields, true);
+        let written = super::part_of(&definition, fields);
         client
             .execute(
                 "UPDATE jobs SET definition = definition || $3, updated_at = $4
                  WHERE agent_id = $1 AND id = $2
                    AND ($5::text IS NULL OR definition -> $5::text = 'true'::jsonb)",
                 &[&self.agent_id, &job.id, &written, &Utc::now(), &while_set],
-            )
-            .await?;
-        Ok(())
-    }
-
-    /// Partial write: a missing row is inserted whole, an existing row takes
-    /// `fields` from `job` (or, with `keep` false, everything but them) and
-    /// keeps the rest.
-    async fn merge<C: deadpool_postgres::GenericClient>(
-        &self,
-        client: &C,
-        job: &ScheduledJob,
-        fields: &[&str],
-        keep: bool,
-    ) -> Result<()> {
-        let definition = serde_json::to_value(job).context("encode job")?;
-        let written = super::part_of(&definition, fields, keep);
-        client
-            .execute(
-                "INSERT INTO jobs (agent_id, id, definition, created_at, updated_at)
-             VALUES ($1, $2, $3, $5, $6)
-             ON CONFLICT (agent_id, id) DO UPDATE SET
-                 definition = jobs.definition || $4,
-                 updated_at = EXCLUDED.updated_at",
-                &[
-                    &self.agent_id,
-                    &job.id,
-                    &definition,
-                    &written,
-                    &job.created_at,
-                    &Utc::now(),
-                ],
             )
             .await?;
         Ok(())
@@ -215,16 +185,6 @@ fn run_of(row: &tokio_postgres::Row) -> Result<JobRunRecord> {
     })
 }
 
-/// The fields of a job's definition that the running scheduler owns; a
-/// [`JobChange::Refreshed`] leaves the stored values in place.
-const BOOKKEEPING_KEYS: [&str; 5] = [
-    "next_run",
-    "last_run",
-    "run_count",
-    "delivery_failures",
-    "enabled",
-];
-
 #[async_trait]
 impl JobStore for PostgresJobStore {
     async fn load_all(&self) -> Result<Vec<ScheduledJob>> {
@@ -244,7 +204,6 @@ impl JobStore for PostgresJobStore {
         let mut conn = self.pool.get().await?;
         match change {
             JobChange::Upserted(job) => self.upsert(&conn, job).await,
-            JobChange::Refreshed(job) => self.merge(&conn, job, &BOOKKEEPING_KEYS, false).await,
             JobChange::Fields(job, fields) => self.update_fields(&conn, job, fields, None).await,
             JobChange::FieldsWhile(job, fields, flag) => {
                 self.update_fields(&conn, job, fields, Some(flag)).await
@@ -259,12 +218,9 @@ impl JobStore for PostgresJobStore {
                     &[&self.agent_id, &names, &to],
                 )
                 .await?;
+                self.rewrite_old_run_log(|run| change.keeps(run)).await?;
                 tx.commit().await?;
-                self.rewrite_old_run_log(|run| {
-                    super::rename_owner(run, names, to);
-                    true
-                })
-                .await
+                Ok(())
             }
             JobChange::Erased { jobs, names } => {
                 let tx = conn.transaction().await?;
@@ -278,11 +234,9 @@ impl JobStore for PostgresJobStore {
                     &[&self.agent_id, &names],
                 )
                 .await?;
+                self.rewrite_old_run_log(|run| change.keeps(run)).await?;
                 tx.commit().await?;
-                self.rewrite_old_run_log(|run| {
-                    !jobs.contains(&run.job_id) && !super::owned_by_any(run, names)
-                })
-                .await
+                Ok(())
             }
             JobChange::Removed(ids) => {
                 conn.execute(
@@ -394,16 +348,25 @@ impl JobStore for PostgresJobStore {
         rows.iter().map(run_of).collect()
     }
 
-    async fn count_runs_owned(&self, names: &[String], besides: &[String]) -> Result<usize> {
+    async fn runs_owned(&self) -> Result<Vec<RunsOwned>> {
         let conn = self.pool.get().await?;
-        let row = conn
-            .query_one(
-                "SELECT count(*) FROM job_runs
-                 WHERE agent_id = $1 AND owner = ANY($2) AND job_id <> ALL($3)",
-                &[&self.agent_id, &names, &besides],
+        let rows = conn
+            .query(
+                "SELECT job_id, owner, count(*) FROM job_runs
+                 WHERE agent_id = $1 AND owner IS NOT NULL
+                 GROUP BY job_id, owner",
+                &[&self.agent_id],
             )
             .await?;
-        Ok(usize::try_from(row.try_get::<_, i64>(0)?)?)
+        rows.iter()
+            .map(|row| {
+                Ok(RunsOwned {
+                    job_id: row.try_get(0)?,
+                    owner: row.try_get(1)?,
+                    runs: usize::try_from(row.try_get::<_, i64>(2)?)?,
+                })
+            })
+            .collect()
     }
 
     /// The kept runs went with their jobs' rows; what is left is the old log.
@@ -539,7 +502,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn refreshed_keeps_the_rows_bookkeeping_and_takes_the_rest() {
+    async fn a_synced_definition_keeps_the_rows_bookkeeping_and_identities() {
         with_store(|store, _pool| async move {
             // The leader fired the 09:52 slot and advanced the row.
             let mut fired = job("wf", "workflow-schedule:pr-review:0");
@@ -553,13 +516,13 @@ mod tests {
                 .unwrap();
 
             // A booting follower syncs from its load-time copy: still at the
-            // 09:52 occurrence, but with a fresh payload and identity.
+            // 09:52 occurrence, and naming an identity the row no longer does.
             let mut stale = job("wf", "workflow-schedule:pr-review:0");
             stale.next_run = Some(now_micros() - chrono::Duration::seconds(20));
             stale.description = Some("refreshed".into());
             stale.run_as_identity_id = Some("identity-1".into());
             store
-                .persist(&[], JobChange::Refreshed(&stale))
+                .persist(&[], JobChange::Fields(&stale, &["description", "payload"]))
                 .await
                 .unwrap();
 
@@ -573,16 +536,7 @@ mod tests {
             assert_eq!(row.run_count, 7);
             assert!(!row.enabled, "a refresh never re-enables");
             assert_eq!(row.description.as_deref(), Some("refreshed"));
-            assert_eq!(row.run_as_identity_id.as_deref(), Some("identity-1"));
-
-            // No row yet: the refresh inserts the job whole.
-            let fresh = job("new", "workflow-schedule:new:0");
-            store
-                .persist(&[], JobChange::Refreshed(&fresh))
-                .await
-                .unwrap();
-            let loaded = store.load_all().await.unwrap();
-            assert!(loaded.iter().any(|j| j.id == "new" && j.enabled));
+            assert_eq!(row.run_as_identity_id, None);
         })
         .await;
     }

@@ -760,6 +760,14 @@ pub struct JobRunRecord {
     pub owner: Option<String>,
 }
 
+/// How many kept runs of a job one owner had.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunsOwned {
+    pub job_id: String,
+    pub owner: String,
+    pub runs: usize,
+}
+
 /// The runs of one job a reader may see.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunsOf {

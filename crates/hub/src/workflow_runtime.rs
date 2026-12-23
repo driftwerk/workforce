@@ -10771,6 +10771,8 @@ mod tests {
         let payload = crate::scheduler::JobPayload::WorkflowStart {
             workflow_id: "order-intake".into(),
             payload: serde_json::json!({}),
+            channel_id: None,
+            thread_id: None,
         };
         let id = scheduler
             .add_job_owned(

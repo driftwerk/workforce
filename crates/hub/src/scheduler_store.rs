@@ -13,7 +13,7 @@
 //! `{workspace}/scheduler/run-history.jsonl`), the Postgres backend keeps
 //! each job's latest runs in a table every instance reads.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,6 +22,7 @@ use eyre::{bail, Context, Result};
 use tracing::warn;
 use workforce_common::settings::WorkforceConfig;
 
+use crate::hub_core::schedules::RunsOwned;
 use crate::scheduler::{JobRunRecord, RunsOf, ScheduledJob};
 
 /// The latest runs kept: of all an agent's jobs in the file backend's
@@ -31,17 +32,11 @@ pub const RUNS_KEPT: usize = 100;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 
-/// What a persist call actually changed. The file backend ignores this and
-/// rewrites the full list; the Postgres backend applies exactly this change.
+/// What a persist call actually changed. The file backend rewrites the full
+/// list whatever it is, and the runs it changes; the Postgres backend applies
+/// exactly this change.
 pub enum JobChange<'a> {
     Upserted(&'a ScheduledJob),
-    /// The job's definition (name, description, schedule, payload,
-    /// identities) refreshed from a snapshot that may be stale on the run
-    /// bookkeeping. A shared store keeps the row's own `next_run`,
-    /// `last_run`, `run_count`, `delivery_failures` and `enabled`: those
-    /// belong to the leader's tick, and writing a follower's boot-time copy
-    /// over them re-arms an occurrence the leader has already fired.
-    Refreshed(&'a ScheduledJob),
     /// Only the named top-level fields of the job changed. A shared store
     /// writes those and keeps the rest of the row, so a write made from a
     /// snapshot a peer has since moved on from (an edit on a follower, the
@@ -65,8 +60,7 @@ pub enum JobChange<'a> {
     Removed(&'a [String]),
     /// Someone who went by `names` is being deleted: `jobs`, which are theirs,
     /// go with their runs, and so does every run they owned of a job that has
-    /// passed to someone else. All or nothing in a shared store, and safe to
-    /// repeat in any.
+    /// passed to someone else. All or nothing in a shared store.
     Erased {
         jobs: &'a [String],
         names: &'a [String],
@@ -74,6 +68,32 @@ pub enum JobChange<'a> {
     /// A bulk rewrite (load-time caps backfill): every job in the list is
     /// upserted; nothing is deleted.
     Replaced,
+}
+
+impl JobChange<'_> {
+    /// Whether it changes runs already kept, beyond those of a job that goes.
+    fn rewrites_runs(&self) -> bool {
+        matches!(self, Self::Merged { .. } | Self::Erased { .. })
+    }
+
+    /// Whether `run` is still kept after it, renaming its owner when it does.
+    pub(crate) fn keeps(&self, run: &mut JobRunRecord) -> bool {
+        let owned_by = |names: &[String]| {
+            run.owner
+                .as_ref()
+                .is_some_and(|owner| names.contains(owner))
+        };
+        match self {
+            Self::Merged { names, to, .. } => {
+                if owned_by(names) {
+                    run.owner = Some((*to).to_string());
+                }
+                true
+            }
+            Self::Erased { jobs, names } => !jobs.contains(&run.job_id) && !owned_by(names),
+            _ => true,
+        }
+    }
 }
 
 #[async_trait]
@@ -86,13 +106,13 @@ pub trait JobStore: Send + Sync {
     /// Keep `run`, dropping the oldest past [`RUNS_KEPT`]. A shared store
     /// keeps nothing for a job it no longer holds.
     async fn record_run(&self, run: &JobRunRecord) -> Result<()>;
-    /// The latest [`RUNS_KEPT`] runs of every job, oldest first.
+    /// The latest [`RUNS_KEPT`] runs across all the agent's jobs, oldest first.
     async fn runs(&self) -> Result<Vec<JobRunRecord>>;
     /// The latest `n` of the runs each of `asked` names, oldest first.
     async fn latest_runs(&self, asked: &[RunsOf], n: usize) -> Result<Vec<JobRunRecord>>;
-    /// How many runs anyone in `names` owned of jobs other than `besides`:
-    /// what a [`JobChange::Erased`] takes from other people's jobs.
-    async fn count_runs_owned(&self, names: &[String], besides: &[String]) -> Result<usize>;
+    /// How many kept runs each owner had of each job; those with no recorded
+    /// owner are left out.
+    async fn runs_owned(&self) -> Result<Vec<RunsOwned>>;
     /// Drop every run of `jobs`, which are being forgotten: a run's output is
     /// its person's.
     async fn forget_runs(&self, jobs: &[String]);
@@ -141,8 +161,8 @@ fn append_to_run_log(path: &Path, run: &JobRunRecord) -> Result<()> {
 }
 
 /// The run log at `path`; `None` when there is none.
-fn read_run_log(path: &Path) -> Result<Option<String>> {
-    match std::fs::read_to_string(path) {
+fn read_run_log(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
         Ok(raw) => Ok(Some(raw)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
@@ -155,23 +175,22 @@ fn rewrite_run_log(path: &Path, mut keep: impl FnMut(&mut JobRunRecord) -> bool)
     let Some(raw) = read_run_log(path)? else {
         return Ok(());
     };
-    let mut kept = String::with_capacity(raw.len());
-    for line in raw.lines() {
-        match serde_json::from_str::<JobRunRecord>(line) {
-            Ok(mut run) => {
-                let owner = run.owner.clone();
-                if !keep(&mut run) {
-                    continue;
-                }
-                if run.owner == owner {
-                    kept.push_str(line);
-                } else {
-                    kept.push_str(&serde_json::to_string(&run).context("encoding a run")?);
-                }
-            }
-            Err(_) => kept.push_str(line),
+    let mut kept = Vec::with_capacity(raw.len());
+    for line in raw.split_inclusive(|byte| *byte == b'\n') {
+        let Ok(mut run) = serde_json::from_slice::<JobRunRecord>(line) else {
+            kept.extend_from_slice(line);
+            continue;
+        };
+        let owner = run.owner.clone();
+        if !keep(&mut run) {
+            continue;
         }
-        kept.push('\n');
+        if run.owner == owner {
+            kept.extend_from_slice(line);
+        } else {
+            serde_json::to_writer(&mut kept, &run).context("encoding a run")?;
+            kept.push(b'\n');
+        }
     }
     if kept == raw {
         return Ok(());
@@ -182,7 +201,7 @@ fn rewrite_run_log(path: &Path, mut keep: impl FnMut(&mut JobRunRecord) -> bool)
         .write(true)
         .truncate(true)
         .open(&staged)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, kept.as_bytes()))
+        .and_then(|mut file| std::io::Write::write_all(&mut file, &kept))
         .and_then(|()| std::fs::rename(&staged, path))
         .with_context(|| format!("rewriting {}", path.display()))
 }
@@ -193,13 +212,6 @@ fn drop_jobs_from_run_log(path: &Path, gone: impl Fn(&str) -> bool) {
     if let Err(e) = rewrite_run_log(path, |run| !gone(&run.job_id)) {
         warn!(error = %format!("{e:#}"), "Rewriting scheduler run history failed");
     }
-}
-
-/// Whether anyone in `names` owned `run`.
-pub(crate) fn owned_by_any(run: &JobRunRecord, names: &[String]) -> bool {
-    run.owner
-        .as_ref()
-        .is_some_and(|owner| names.contains(owner))
 }
 
 #[async_trait]
@@ -213,7 +225,14 @@ impl JobStore for FileJobStore {
         serde_json::from_str(&content).with_context(|| format!("parsing {}", self.path.display()))
     }
 
+    /// The runs a change takes are rewritten in the log first and in memory
+    /// last, so one that fails between leaves the jobs as they were and can
+    /// be made again whole.
     async fn persist(&self, all: &[ScheduledJob], change: JobChange<'_>) -> Result<()> {
+        let mut runs = self.runs.lock().await;
+        if change.rewrites_runs() {
+            rewrite_run_log(&self.run_log(), |run| change.keeps(run))?;
+        }
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
@@ -223,26 +242,8 @@ impl JobStore for FileJobStore {
         std::fs::write(&tmp, json)
             .and_then(|()| std::fs::rename(&tmp, &self.path))
             .with_context(|| format!("writing {}", self.path.display()))?;
-        match change {
-            JobChange::Merged { names, to, .. } => {
-                let mut runs = self.runs.lock().await;
-                for run in runs.iter_mut() {
-                    rename_owner(run, names, to);
-                }
-                rewrite_run_log(&self.run_log(), |run| {
-                    rename_owner(run, names, to);
-                    true
-                })
-            }
-            JobChange::Erased { jobs, names } => {
-                let goes =
-                    |run: &JobRunRecord| jobs.contains(&run.job_id) || owned_by_any(run, names);
-                let mut runs = self.runs.lock().await;
-                runs.retain(|run| !goes(run));
-                rewrite_run_log(&self.run_log(), |run| !goes(run))
-            }
-            _ => Ok(()),
-        }
+        runs.retain_mut(|run| change.keeps(run));
+        Ok(())
     }
 
     fn is_shared(&self) -> bool {
@@ -269,27 +270,34 @@ impl JobStore for FileJobStore {
     }
 
     /// Counted in the log, which also holds what is no longer in memory.
-    async fn count_runs_owned(&self, names: &[String], besides: &[String]) -> Result<usize> {
+    async fn runs_owned(&self) -> Result<Vec<RunsOwned>> {
         let _writing = self.runs.lock().await;
         let raw = read_run_log(&self.run_log())?.unwrap_or_default();
-        Ok(raw
-            .lines()
-            .filter_map(|line| serde_json::from_str::<JobRunRecord>(line).ok())
-            .filter(|run| owned_by_any(run, names) && !besides.contains(&run.job_id))
-            .count())
+        let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for line in raw.split(|byte| *byte == b'\n') {
+            if let Ok(JobRunRecord {
+                job_id,
+                owner: Some(owner),
+                ..
+            }) = serde_json::from_slice(line)
+            {
+                *counts.entry((job_id, owner)).or_default() += 1;
+            }
+        }
+        Ok(counts
+            .into_iter()
+            .map(|((job_id, owner), runs)| RunsOwned {
+                job_id,
+                owner,
+                runs,
+            })
+            .collect())
     }
 
     async fn forget_runs(&self, jobs: &[String]) {
         let mut runs = self.runs.lock().await;
         runs.retain(|run| !jobs.contains(&run.job_id));
         drop_jobs_from_run_log(&self.run_log(), |id| jobs.iter().any(|job| job == id));
-    }
-}
-
-/// Make `run` `to`'s if anyone in `names` owned it.
-pub(crate) fn rename_owner(run: &mut JobRunRecord, names: &[String], to: &str) {
-    if owned_by_any(run, names) {
-        run.owner = Some(to.to_string());
     }
 }
 
@@ -315,18 +323,14 @@ pub(crate) fn latest_of_each<'a>(
 }
 
 /// The part of an encoded job a [`JobChange`] writes over an existing row:
-/// its `fields`, or everything but them.
-pub(crate) fn part_of(
-    definition: &serde_json::Value,
-    fields: &[&str],
-    keep: bool,
-) -> serde_json::Value {
+/// its `fields`.
+pub(crate) fn part_of(definition: &serde_json::Value, fields: &[&str]) -> serde_json::Value {
     definition
         .as_object()
         .map(|object| {
             object
                 .iter()
-                .filter(|(key, _)| fields.contains(&key.as_str()) == keep)
+                .filter(|(key, _)| fields.contains(&key.as_str()))
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect::<serde_json::Map<_, _>>()
         })
@@ -499,6 +503,32 @@ mod tests {
         assert_eq!(logged.lines().count(), RUNS_KEPT + 1);
         let restarted = FileJobStore::new(jobs_file_path(tmp.path()));
         assert!(restarted.runs().await.unwrap().is_empty());
+    }
+
+    /// A line cut short in the middle of a character is kept as it is, and
+    /// stops neither a count nor a rewrite.
+    #[tokio::test]
+    async fn a_damaged_line_in_the_run_log_stops_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FileJobStore::new(jobs_file_path(tmp.path()));
+        let anns = JobRunRecord {
+            owner: Some("ann".into()),
+            ..run("a", "ann's")
+        };
+        store.record_run(&anns).await.unwrap();
+        let log = run_log_path(&jobs_file_path(tmp.path()));
+        let mut raw = std::fs::read(&log).unwrap();
+        raw.extend_from_slice(b"{\"output\":\"\xe2\x82\n");
+        std::fs::write(&log, raw).unwrap();
+        assert_eq!(store.runs_owned().await.unwrap()[0].runs, 1);
+
+        let names = ["ann".to_string()];
+        let erased = JobChange::Erased {
+            jobs: &[],
+            names: &names,
+        };
+        store.persist(&[], erased).await.unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), b"{\"output\":\"\xe2\x82\n");
     }
 
     #[test]

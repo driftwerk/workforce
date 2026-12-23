@@ -213,7 +213,8 @@ impl Readers for AsPerson {
 
 /// The job `job_id` as `jobs` has it now; `None` when it is gone. How its
 /// latest run went is read only once it has finished more than `after` runs,
-/// and only where `person` may see it.
+/// and only where `person` may see it. Whether they are an administrator
+/// isn't known here, so one is told no more than anyone else would be.
 pub(crate) async fn seen(
     jobs: &dyn SchedulerHost,
     person: &str,

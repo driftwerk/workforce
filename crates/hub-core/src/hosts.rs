@@ -37,7 +37,8 @@ use crate::hub_core::monitors::{MonitorSummary, Probe};
 use crate::hub_core::pipelines::HubReads;
 use crate::hub_core::playbooks::{PlaybookOutcome, PlaybookResolution, PlaybookSummary};
 use crate::hub_core::schedules::{
-    EditRefused, JobEdit, JobPayload, JobRunRecord, Outcomes, RunsOf, Schedule, ScheduledJob,
+    EditRefused, JobEdit, JobPayload, JobRunRecord, Outcomes, RunsOf, RunsOwned, Schedule,
+    ScheduledJob,
 };
 use crate::hub_core::workflows::{
     AutomatedRunBlock, ConsolidationTemplateSummary, DecisionAsk, DecisionForm, DecisionMade,
@@ -495,12 +496,12 @@ pub trait SchedulerHost: Send + Sync {
     ) -> Result<HashMap<String, Outcomes>>;
     async fn current_jobs(&self) -> Vec<ScheduledJob>;
     async fn forget_jobs(&self, ids: &[String]) -> usize;
-    /// How many runs anyone in `names` owned of jobs other than `besides`.
-    async fn count_runs_owned(&self, names: &[String], besides: &[String]) -> Result<usize>;
-    /// Remove the jobs `ids` of someone who went by `names`, and every run
-    /// they owned of any job.
-    async fn erase_person(&self, names: &[String], ids: &[String]) -> Result<()>;
-    async fn release_jobs(&self, names: &[String]) -> Vec<String>;
+    /// How many kept runs each owner had of each job.
+    async fn runs_owned(&self) -> Result<Vec<RunsOwned>>;
+    /// Remove the jobs that anyone in `names` owns, and every run they owned
+    /// of any job.
+    async fn erase_person(&self, names: &[String]) -> Result<()>;
+    async fn release_jobs(&self, names: &[String]) -> Result<Vec<String>>;
     async fn hold_for_suspension(&self, names: &[String], apply: bool) -> Vec<ScheduledJob>;
     async fn reassign_jobs(
         &self,
@@ -527,7 +528,7 @@ pub trait SchedulerHost: Send + Sync {
         apply: bool,
     ) -> Vec<ScheduledJob>;
     /// The jobs that name any of `names` as owner, run-as or editor.
-    async fn jobs_naming(&self, names: &[String]) -> Vec<ScheduledJob>;
+    async fn jobs_naming(&self, names: &[String]) -> Result<Vec<ScheduledJob>>;
     async fn upsert_job(
         &self,
         name: &str,

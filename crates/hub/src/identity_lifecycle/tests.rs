@@ -1003,6 +1003,22 @@ async fn a_delete_without_a_recipient_takes_the_persons_runs_of_jobs_that_moved_
         assert_eq!(history().await, left);
         let kept = hub.scheduler().get_job(&job).await.unwrap();
         assert_eq!(kept.creator_identity_id, Some(bob.id.to_string()));
+
+        let scan = hub.lifecycle.orphans(&admin).await.unwrap();
+        let left_behind: Vec<_> = scan.orphans.iter().map(|orphan| orphan.id).collect();
+        if !handed_over {
+            assert!(left_behind.is_empty(), "{scan:#?}");
+            continue;
+        }
+        assert_eq!(left_behind, [alice.id], "what stayed can still be erased");
+        assert_eq!(scan.orphans[0].held[&Category::ScheduledJobs], 1);
+        let report = hub
+            .lifecycle
+            .delete_orphan(alice.id, &DeletePlan::default(), &admin, false)
+            .await
+            .unwrap();
+        assert!(report.complete, "{report:#?}");
+        assert_eq!(history().await, ["an earlier build's", "bob's"]);
     }
 }
 

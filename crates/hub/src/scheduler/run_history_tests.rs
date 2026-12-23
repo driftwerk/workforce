@@ -1,5 +1,5 @@
 //! Run history on the shared store: two hubs on one database, and a hub
-//! started afresh on it.
+//! started afresh on it. What holds in files too is run on both.
 
 use tower::ServiceExt;
 use workforce_agent::runner::CURRENT_USER_ID;
@@ -611,12 +611,24 @@ async fn a_deleted_persons_runs_go_from_every_job(a: Arc<Scheduler>, b: Arc<Sche
     assert_eq!(shown(&b, None, None).await.len(), 4, "a move deletes none");
 
     let host: &dyn crate::hosts::SchedulerHost = &*b;
-    let (ann, owns) = (names("ann"), names(&own));
-    assert_eq!(host.count_runs_owned(&ann, &owns).await.unwrap(), 1);
-    for _ in 0..2 {
-        host.erase_person(&ann, &owns).await.unwrap();
-        assert_eq!(host.count_runs_owned(&ann, &[]).await.unwrap(), 0);
-    }
+    let mut owned: Vec<_> = host
+        .runs_owned()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|of| (of.job_id, of.owner, of.runs))
+        .collect();
+    owned.sort();
+    let mut expected = [
+        (own.clone(), "ann".to_string(), 1),
+        (moved.clone(), "ann".to_string(), 1),
+        (moved.clone(), "bob".to_string(), 1),
+    ];
+    expected.sort();
+    assert_eq!(owned, expected);
+    host.erase_person(&names("ann")).await.unwrap();
+    let left = host.runs_owned().await.unwrap();
+    assert!(left.len() == 1 && left[0].owner == "bob", "{left:?}");
     for hub in [&a, &b] {
         assert_eq!(
             shown(hub, None, None).await,
@@ -660,11 +672,47 @@ async fn a_merge_or_delete_that_fails_changes_nothing_and_says_so() {
 
         let merged = a.reassign_jobs(None, &names("ann"), "anna", None).await;
         assert!(merged.is_err());
-        assert!(a.erase_person(&names("ann"), &names(&id)).await.is_err());
+        assert!(a.erase_person(&names("ann")).await.is_err());
         let kept = hub(&pool).await.get_job(&id).await.unwrap();
         assert_eq!(kept.owner(), Some("ann"));
     })
     .await;
+}
+
+/// In files, what fails part way is still there to be done again, whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_or_transfer_that_fails_in_files_is_finished_by_asking_again() {
+    let sched = Scheduler::new(test_service().await);
+    let jobs_file = jobs_file_path(&sched.data_dir);
+    let log = run_log_path(&jobs_file);
+    let erased = add_job(&sched, "erased", "ann").await;
+    sched.push_history(run(&erased, "an earlier build's")).await;
+    // A folder where the new copy is staged stops it being written.
+    for blocked in [
+        log.with_extension("jsonl.rewrite"),
+        jobs_file.with_extension("json.tmp"),
+    ] {
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(sched.erase_person(&names("ann")).await.is_err());
+        assert!(sched.get_job(&erased).await.is_some());
+        std::fs::remove_dir(&blocked).unwrap();
+    }
+    sched.erase_person(&names("ann")).await.unwrap();
+    assert!(sched.get_job(&erased).await.is_none());
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+
+    let moved = add_job(&sched, "moved", "ann").await;
+    let ids = names(&moved);
+    let ann = names("ann");
+    let transfer = || sched.reassign_jobs(Some(&ids), &ann, "bob", Some("root"));
+    let blocked = jobs_file.with_extension("json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    assert!(transfer().await.is_err());
+    let job = sched.get_job(&moved).await.unwrap();
+    assert_eq!(job.owner(), Some("ann"), "not moved until it is stored");
+    std::fs::remove_dir(&blocked).unwrap();
+    assert_eq!(transfer().await.unwrap(), ids);
+    assert!(std::fs::read_to_string(&jobs_file).unwrap().contains("bob"));
 }
 
 /// A hub that syncs a workflow's schedule from the list it loaded earlier
