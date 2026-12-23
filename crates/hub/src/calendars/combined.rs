@@ -78,7 +78,8 @@ pub async fn read(
 }
 
 /// What names an occurrence as the same event in another calendar: its
-/// iCalendar UID and start, or its title, time and guests.
+/// iCalendar UID and start, or its title, time and guests (where their
+/// organisers agree).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Name {
     Uid(String, DateTime<Utc>),
@@ -104,8 +105,14 @@ fn names(o: &Occurrence, zone: Zone) -> Vec<Name> {
         .collect()
 }
 
+/// Whether two organisers can be one: either isn't known, or they're the same.
+fn agree(a: Option<&str>, b: Option<&str>) -> bool {
+    a.is_none() || b.is_none() || a == b
+}
+
 /// `occurrences` with an event several calendars have (the same UID and
-/// start, or the same title, time and guests) shown once: from a calendar
+/// start, or the same title, time and guests with no other organiser)
+/// shown once: from a calendar
 /// read directly before the Mac's, one you can write to before one you
 /// can't, then in the calendars' order; it names the others.
 fn one_each(occurrences: Vec<Occurrence>, calendars: &[Calendar], zone: Zone) -> Vec<Occurrence> {
@@ -125,12 +132,15 @@ fn one_each(occurrences: Vec<Occurrence>, calendars: &[Calendar], zone: Zone) ->
         (Vec::<Occurrence>::new(), HashMap::<Name, usize>::new()),
         |(mut kept, mut seen), o| {
             let named = names(&o, zone);
-            let same = named
-                .iter()
-                .find_map(|n| seen.get(n).copied())
-                .filter(|&i| {
-                    kept[i].calendar != o.calendar && !kept[i].elsewhere.contains(&o.calendar)
-                });
+            let same = named.iter().find_map(|n| {
+                seen.get(n).copied().filter(|&i| {
+                    let k = &kept[i];
+                    k.calendar != o.calendar
+                        && !k.elsewhere.contains(&o.calendar)
+                        && (matches!(n, Name::Uid(..))
+                            || agree(k.organizer.as_deref(), o.organizer.as_deref()))
+                })
+            });
             let at = same.unwrap_or(kept.len());
             named.into_iter().for_each(|n| {
                 seen.entry(n).or_insert(at);
@@ -387,6 +397,43 @@ mod tests {
         assert!(read
             .iter()
             .all(|o| o.elsewhere.is_empty() && o.also.is_none()));
+    }
+
+    #[test]
+    fn events_alike_but_organised_by_different_people_stay_apart() {
+        let mine = google("Mine", true, 0);
+        let theirs = google("Theirs", false, 1);
+        let home = mac("Home", 2);
+        let away = |c: &Calendar, by: Option<&str>| {
+            on(c, "Out of office", at(13), None).with_organizer(by.map(str::to_string))
+        };
+        let read = one_each(
+            vec![
+                away(&mine, Some("me@example.com")),
+                away(&theirs, Some("Them@example.com")),
+            ],
+            &[mine.clone(), theirs.clone()],
+            Zone::UTC,
+        );
+        assert_eq!(read.len(), 2);
+        let read = one_each(
+            vec![
+                away(&mine, Some("me@example.com")),
+                away(&home, None),
+                away(&theirs, Some("ME@example.com ")),
+            ],
+            &[mine.clone(), theirs.clone(), home.clone()],
+            Zone::UTC,
+        );
+        assert_eq!(
+            shown(&read),
+            [(
+                "Out of office",
+                mine.id,
+                vec![theirs.id, home.id],
+                Some("Also on Theirs, Home")
+            )]
+        );
     }
 
     #[test]

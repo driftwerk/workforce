@@ -94,6 +94,9 @@ pub struct Occurrence {
     /// The iCalendar UID, which the same event has in every calendar app.
     #[serde(skip)]
     pub uid: Option<String>,
+    /// Who organised it, by address, where the source says.
+    #[serde(skip)]
+    pub organizer: Option<String>,
     /// Where else it is, in words, when it shows once for many calendars.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub also: Option<String>,
@@ -132,6 +135,7 @@ impl Occurrence {
             editable,
             revision: event.revision,
             uid: None,
+            organizer: None,
             also: None,
             elsewhere: Vec::new(),
         }
@@ -141,6 +145,15 @@ impl Occurrence {
     #[must_use]
     pub fn with_uid(self, uid: Option<String>) -> Self {
         Self { uid, ..self }
+    }
+
+    /// It as organised by `organizer`, an address.
+    #[must_use]
+    pub fn with_organizer(self, organizer: Option<String>) -> Self {
+        Self {
+            organizer: organizer.map(|o| o.trim().to_lowercase()),
+            ..self
+        }
     }
 }
 
