@@ -255,16 +255,18 @@ fn is_github_push(event: &WebhookEvent) -> bool {
     event.source == "github" && event.event_type == "push"
 }
 
-/// Prefers the canonical maintenance pass (one fresh index per repo); falls
-/// back to a root re-index only where no runner is wired (single-agent setups).
+/// Requests the hub-wide maintenance pass, which the leader runs once for a
+/// burst of pushes; falls back to a root re-index only where no schedule is
+/// wired (single-agent setups).
 async fn reindex_knowledge(state: &WebhookState) {
-    if let Some(runner) = crate::knowledge::maintenance_runner(&state.service) {
-        info!("Triggering canonical knowledge re-index from GitHub push webhook");
-        if let Err(e) = runner
-            .run_pass(crate::knowledge::IndexMode::Incremental)
-            .await
-        {
-            warn!(error = %e, "Knowledge re-index from webhook failed");
+    if let Some(shared) = crate::knowledge::maintenance_schedule(&state.service) {
+        let requested = async { shared.get().await?.request().await }.await;
+        match requested {
+            Ok(()) => info!("Knowledge re-index requested by GitHub push webhook"),
+            Err(e) => warn!(
+                error = %format!("{e:#}"),
+                "Knowledge re-index not requested; the next scheduled pass covers this push"
+            ),
         }
     } else if let Some(knowledge_service) = state.service.knowledge_service() {
         info!("Triggering knowledge re-index from GitHub push webhook");
@@ -1673,12 +1675,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_signed_push_is_admitted() {
+    async fn only_a_signed_push_requests_a_reindex() {
         let state = github_hub("hub-webhook-secret").await;
+        let schedule = Arc::new(crate::knowledge::pass_schedule::SharedPassSchedule::new(
+            state.service.config.as_ref().clone(),
+            std::time::Duration::from_secs(4 * 60 * 60),
+        ));
+        crate::knowledge::set_maintenance_schedule(&state.service, Arc::clone(&schedule));
+        let requested = || async { schedule.get().await.unwrap().requested().await.unwrap() };
+
+        for signature in [None, Some(github_signature("guess", b"{}"))] {
+            assert_eq!(
+                post_github_push(Arc::clone(&state), signature).await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert!(!requested().await);
+
         assert_eq!(
-            post_github_push(state, Some(github_signature("hub-webhook-secret", b"{}"))).await,
+            post_github_push(
+                Arc::clone(&state),
+                Some(github_signature("hub-webhook-secret", b"{}"))
+            )
+            .await,
             StatusCode::OK
         );
+        let _dispatched = state
+            .in_flight
+            .acquire_many(MAX_IN_FLIGHT_DELIVERIES as u32)
+            .await
+            .unwrap();
+        assert!(requested().await);
     }
 
     #[tokio::test]

@@ -13,7 +13,14 @@
 //! starts a pass meanwhile, and a pass whose hub died is claimed again once
 //! the lease runs out. A failed pass is not counted as completed and is
 //! tried again after [`RETRY_AFTER`], not at once.
+//!
+//! A verified GitHub push asks for a pass on whichever replica it reaches
+//! ([`PassSchedule::request`], DW-774): the leader's next check finds it due,
+//! at most once every [`REQUEST_SPACING`], and one pass serves every push
+//! made before it was claimed, unless it left a repo unindexed
+//! ([`PassSchedule::served`]).
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,7 +31,7 @@ use chrono::{DateTime, Utc};
 use eyre::{Context, Result};
 use tracing::{debug, info, warn};
 
-use super::global_index::PassReport;
+use super::global_index::{PassReport, TargetOutcome};
 use super::pass_state::PassRunOutcome;
 
 /// How often the leader asks whether a pass is due: so soon after boot and
@@ -39,6 +46,11 @@ pub const LEASE: Duration = Duration::from_secs(10 * 60);
 /// interval itself).
 pub const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
 
+/// How long after a completed pass a requested one may start (never longer
+/// than the interval itself), so that steady pushes don't run passes back to
+/// back.
+pub const REQUEST_SPACING: Duration = Duration::from_secs(5 * 60);
+
 /// How long after a draining hub stops its pass the slot frees: past the
 /// repo lease it leaves behind going stale, so the next leader's pass indexes
 /// that repo rather than skipping it.
@@ -49,12 +61,14 @@ pub const DRAIN_HANDOFF: Duration =
 /// one connection for their lock and asks for another.
 const SLOT_POOL_SIZE: usize = 2;
 
-/// What the slot keeps: when a pass last completed, and when the next may be
-/// claimed (a running pass's lease, or a failed one's backoff).
+/// What the slot keeps: when a pass last completed, when the next may be
+/// claimed (a running pass's lease, or a failed one's backoff), and whether
+/// one was requested that no completed pass has served.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SlotState {
     pub last_completed_at: Option<DateTime<Utc>>,
     pub not_before: Option<DateTime<Utc>>,
+    pub requested: bool,
 }
 
 /// The shared record of the pass. Every time is the caller's.
@@ -62,22 +76,30 @@ pub struct SlotState {
 pub trait PassSlot: Send + Sync {
     async fn state(&self) -> Result<SlotState>;
 
+    /// Ask for a pass. Leaves a running pass's claim and a failed one's
+    /// backoff as they are.
+    async fn request(&self, now: DateTime<Utc>) -> Result<()>;
+
     /// Take the slot for `token` until `lease_until` when it is free
     /// (`not_before <= now`) and no pass has completed after
-    /// `completed_before`. False when not due or held.
+    /// `completed_before`, or after `requested_completed_before` when one is
+    /// requested. Returns the requests made so far, for [`Self::completed`];
+    /// `None` when not due or held.
     async fn claim(
         &self,
         token: &str,
         now: DateTime<Utc>,
         lease_until: DateTime<Utc>,
         completed_before: DateTime<Utc>,
-    ) -> Result<bool>;
+        requested_completed_before: DateTime<Utc>,
+    ) -> Result<Option<i64>>;
 
     /// Hold the slot until `lease_until`, if `token` still holds it.
     async fn renew(&self, token: &str, lease_until: DateTime<Utc>) -> Result<bool>;
 
-    /// A pass completed at `at`. Frees the slot if `token` still holds it.
-    async fn completed(&self, token: &str, at: DateTime<Utc>) -> Result<()>;
+    /// A pass completed at `at`, serving the first `served` requests.
+    /// Frees the slot if `token` still holds it.
+    async fn completed(&self, token: &str, at: DateTime<Utc>, served: i64) -> Result<()>;
 
     /// No pass completed: free the slot from `retry_at`, if `token` still
     /// holds it.
@@ -113,6 +135,9 @@ pub struct PassSchedule {
     slot: Arc<dyn PassSlot>,
     interval: Duration,
     clock: Clock,
+    /// The requests this hub's last completed pass had seen, and the repos
+    /// that failed in it.
+    last_failed: parking_lot::Mutex<(i64, BTreeSet<String>)>,
 }
 
 impl PassSchedule {
@@ -125,6 +150,7 @@ impl PassSchedule {
             slot,
             interval,
             clock,
+            last_failed: parking_lot::Mutex::default(),
         }
     }
 
@@ -146,15 +172,60 @@ impl PassSchedule {
         let state = schedule.slot.state().await?;
         let due = state
             .last_completed_at
-            .map(|at| at + chrono_dur(interval))
+            .map(|at| {
+                at + chrono_dur(if state.requested {
+                    REQUEST_SPACING.min(interval)
+                } else {
+                    interval
+                })
+            })
             .max(state.not_before);
         info!(
             last_completed_at = ?state.last_completed_at,
             next_due_at = ?due,
+            requested = state.requested,
             interval_secs = interval.as_secs(),
             "knowledge maintenance schedule opened",
         );
         Ok(schedule)
+    }
+
+    /// Ask for a pass, on any replica: the leader runs it.
+    pub async fn request(&self) -> Result<()> {
+        self.slot.request((self.clock)()).await
+    }
+
+    /// Whether a pass is requested that no completed pass has served.
+    pub async fn requested(&self) -> Result<bool> {
+        Ok(self.slot.state().await?.requested)
+    }
+
+    /// How many of the `requests` made before a completed pass it serves: all
+    /// of them, or none when it skipped a repo another run was indexing, or a
+    /// repo failed that hadn't in the last pass for the same requests. The
+    /// next pass tries those again; a repo that fails twice for them is left
+    /// to the scheduled passes.
+    fn served(&self, report: &PassReport, requests: i64) -> i64 {
+        let failed = report
+            .targets
+            .iter()
+            .filter(|t| t.outcome.is_failure())
+            .map(|t| t.id.clone())
+            .collect();
+        let (last_requests, last_failed) =
+            std::mem::replace(&mut *self.last_failed.lock(), (requests, failed));
+        let serves = report.targets.iter().all(|t| match t.outcome {
+            TargetOutcome::Indexed { .. } => true,
+            TargetOutcome::AlreadyIndexing => false,
+            TargetOutcome::PullFailed { .. } | TargetOutcome::IndexFailed { .. } => {
+                last_requests == requests && last_failed.contains(&t.id)
+            }
+        });
+        if serves {
+            requests
+        } else {
+            0
+        }
     }
 
     /// One check: when leader and a pass is due, claim the slot, run `pass`
@@ -186,23 +257,24 @@ impl PassSchedule {
         }
         let token = uuid::Uuid::new_v4().simple().to_string();
         let now = (self.clock)();
-        match self
+        let requests = match self
             .slot
             .claim(
                 &token,
                 now,
                 now + chrono_dur(LEASE),
                 now - chrono_dur(self.interval),
+                now - chrono_dur(REQUEST_SPACING.min(self.interval)),
             )
             .await
         {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(Some(requests)) => requests,
+            Ok(None) => {
                 debug!("knowledge maintenance pass not due");
                 return Tick::NotDue;
             }
             Err(e) => return Tick::SlotError(format!("{e:#}")),
-        }
+        };
         info!("knowledge maintenance pass due — claimed, starting");
 
         let renew_every = LEASE / 5;
@@ -244,7 +316,8 @@ impl PassSchedule {
         let at = (self.clock)();
         match outcome {
             Ok(PassRunOutcome::Completed(report)) => {
-                if let Err(e) = self.slot.completed(&token, at).await {
+                let served = self.served(&report, requests);
+                if let Err(e) = self.slot.completed(&token, at, served).await {
                     warn!(error = %e, "recording the completed knowledge maintenance pass failed");
                 }
                 Tick::Completed(report)
@@ -273,6 +346,30 @@ fn chrono_dur(d: Duration) -> chrono::Duration {
     chrono::Duration::from_std(d)
         .unwrap_or(chrono::Duration::MAX)
         .min(chrono::Duration::days(100 * 365))
+}
+
+/// The hub's one [`PassSchedule`], opened by whichever of the leader's check
+/// and a push comes first; a failed opening is tried again by the next.
+pub struct SharedPassSchedule {
+    config: workforce_common::settings::WorkforceConfig,
+    interval: Duration,
+    opened: tokio::sync::OnceCell<PassSchedule>,
+}
+
+impl SharedPassSchedule {
+    pub fn new(config: workforce_common::settings::WorkforceConfig, interval: Duration) -> Self {
+        Self {
+            config,
+            interval,
+            opened: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    pub async fn get(&self) -> Result<&PassSchedule> {
+        self.opened
+            .get_or_try_init(|| PassSchedule::open(&self.config, self.interval))
+            .await
+    }
 }
 
 /// The slot as one row of the telemetry schema, shared by the replicas.
@@ -308,7 +405,8 @@ impl PassSlot for PostgresPassSlot {
         let conn = self.pool.get().await?;
         let row = conn
             .query_opt(
-                "SELECT last_completed_at, not_before FROM knowledge_pass_slot",
+                "SELECT last_completed_at, not_before, requests > requests_served
+                 FROM knowledge_pass_slot",
                 &[],
             )
             .await
@@ -317,8 +415,24 @@ impl PassSlot for PostgresPassSlot {
             .map(|r| SlotState {
                 last_completed_at: r.get(0),
                 not_before: Some(r.get(1)),
+                requested: r.get(2),
             })
             .unwrap_or_default())
+    }
+
+    async fn request(&self, now: DateTime<Utc>) -> Result<()> {
+        let conn = self.pool.get().await?;
+        conn.execute(
+            "INSERT INTO knowledge_pass_slot (only_one, not_before, requests, updated_at)
+             VALUES (1, $1, 1, $1)
+             ON CONFLICT (only_one) DO UPDATE SET
+                 requests = knowledge_pass_slot.requests + 1,
+                 updated_at = EXCLUDED.updated_at",
+            &[&now],
+        )
+        .await
+        .context("requesting a knowledge maintenance pass")?;
+        Ok(())
     }
 
     async fn claim(
@@ -327,7 +441,8 @@ impl PassSlot for PostgresPassSlot {
         now: DateTime<Utc>,
         lease_until: DateTime<Utc>,
         completed_before: DateTime<Utc>,
-    ) -> Result<bool> {
+        requested_completed_before: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
         let conn = self.pool.get().await?;
         let row = conn
             .query_opt(
@@ -339,13 +454,21 @@ impl PassSlot for PostgresPassSlot {
                      updated_at = EXCLUDED.updated_at
                  WHERE knowledge_pass_slot.not_before <= $2
                    AND (knowledge_pass_slot.last_completed_at IS NULL
-                        OR knowledge_pass_slot.last_completed_at <= $4)
-                 RETURNING only_one",
-                &[&token, &now, &lease_until, &completed_before],
+                        OR knowledge_pass_slot.last_completed_at <= $4
+                        OR (knowledge_pass_slot.requests > knowledge_pass_slot.requests_served
+                            AND knowledge_pass_slot.last_completed_at <= $5))
+                 RETURNING requests",
+                &[
+                    &token,
+                    &now,
+                    &lease_until,
+                    &completed_before,
+                    &requested_completed_before,
+                ],
             )
             .await
             .context("claiming the knowledge maintenance schedule")?;
-        Ok(row.is_some())
+        Ok(row.map(|r| r.get(0)))
     }
 
     async fn renew(&self, token: &str, lease_until: DateTime<Utc>) -> Result<bool> {
@@ -361,17 +484,18 @@ impl PassSlot for PostgresPassSlot {
         Ok(n == 1)
     }
 
-    async fn completed(&self, token: &str, at: DateTime<Utc>) -> Result<()> {
+    async fn completed(&self, token: &str, at: DateTime<Utc>, served: i64) -> Result<()> {
         let conn = self.pool.get().await?;
         // Every right-hand side reads the row as it was: the claim is freed
         // only if it is still this pass's.
         conn.execute(
             "UPDATE knowledge_pass_slot SET
                  last_completed_at = $2,
+                 requests_served = GREATEST(requests_served, $3),
                  not_before = CASE WHEN claimed_by = $1 THEN $2 ELSE not_before END,
                  claimed_by = CASE WHEN claimed_by = $1 THEN NULL ELSE claimed_by END,
                  updated_at = now()",
-            &[&token, &at],
+            &[&token, &at, &served],
         )
         .await
         .context("recording the completed knowledge maintenance pass")?;
@@ -392,8 +516,8 @@ impl PassSlot for PostgresPassSlot {
 }
 
 /// The slot on a hub without Postgres, which runs one instance: claims are
-/// held in memory, and when the last pass completed is kept in a file so a
-/// restart does not put the next off.
+/// held in memory, and when the last pass completed and whether one is
+/// requested are kept in a file, so a restart does not put the next off.
 pub struct LocalPassSlot {
     path: PathBuf,
     inner: parking_lot::Mutex<LocalState>,
@@ -403,26 +527,30 @@ pub struct LocalPassSlot {
 struct LocalState {
     state: SlotState,
     claimed_by: Option<String>,
+    requests: i64,
+    served: i64,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct LocalFile {
     last_completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    requested: bool,
 }
 
 impl LocalPassSlot {
     /// Reads `path` when it is there; an unreadable file counts as no pass
     /// completed, so one runs.
     pub fn open(path: PathBuf) -> Result<Self> {
-        let last_completed_at = match std::fs::read(&path) {
+        let kept = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<LocalFile>(&bytes) {
-                Ok(f) => f.last_completed_at,
+                Ok(kept) => kept,
                 Err(e) => {
                     warn!(path = %path.display(), error = %e, "unreadable knowledge maintenance schedule; a pass will run");
-                    None
+                    LocalFile::default()
                 }
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => LocalFile::default(),
             Err(e) => {
                 return Err(e).with_context(|| format!("reading {}", path.display()));
             }
@@ -431,21 +559,25 @@ impl LocalPassSlot {
             path,
             inner: parking_lot::Mutex::new(LocalState {
                 state: SlotState {
-                    last_completed_at,
+                    last_completed_at: kept.last_completed_at,
                     not_before: None,
+                    requested: kept.requested,
                 },
                 claimed_by: None,
+                requests: i64::from(kept.requested),
+                served: 0,
             }),
         })
     }
 
-    fn write(&self, last_completed_at: DateTime<Utc>) -> Result<()> {
+    fn write(&self, state: &SlotState) -> Result<()> {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         let tmp = self.path.with_extension("json.tmp");
         let body = serde_json::to_vec(&LocalFile {
-            last_completed_at: Some(last_completed_at),
+            last_completed_at: state.last_completed_at,
+            requested: state.requested,
         })?;
         std::fs::write(&tmp, body).with_context(|| format!("writing {}", tmp.display()))?;
         std::fs::rename(&tmp, &self.path)
@@ -460,25 +592,37 @@ impl PassSlot for LocalPassSlot {
         Ok(self.inner.lock().state)
     }
 
+    async fn request(&self, _now: DateTime<Utc>) -> Result<()> {
+        let mut inner = self.inner.lock();
+        let requested = SlotState {
+            requested: true,
+            ..inner.state
+        };
+        self.write(&requested)?;
+        inner.state = requested;
+        inner.requests += 1;
+        Ok(())
+    }
+
     async fn claim(
         &self,
         token: &str,
         now: DateTime<Utc>,
         lease_until: DateTime<Utc>,
         completed_before: DateTime<Utc>,
-    ) -> Result<bool> {
+        requested_completed_before: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
         let mut inner = self.inner.lock();
         let free = inner.state.not_before.is_none_or(|t| t <= now);
-        let due = inner
-            .state
-            .last_completed_at
-            .is_none_or(|t| t <= completed_before);
+        let due = inner.state.last_completed_at.is_none_or(|t| {
+            t <= completed_before || (inner.state.requested && t <= requested_completed_before)
+        });
         if !(free && due) {
-            return Ok(false);
+            return Ok(None);
         }
         inner.state.not_before = Some(lease_until);
         inner.claimed_by = Some(token.to_string());
-        Ok(true)
+        Ok(Some(inner.requests))
     }
 
     async fn renew(&self, token: &str, lease_until: DateTime<Utc>) -> Result<bool> {
@@ -490,16 +634,16 @@ impl PassSlot for LocalPassSlot {
         Ok(true)
     }
 
-    async fn completed(&self, token: &str, at: DateTime<Utc>) -> Result<()> {
-        {
-            let mut inner = self.inner.lock();
-            inner.state.last_completed_at = Some(at);
-            if inner.claimed_by.as_deref() == Some(token) {
-                inner.claimed_by = None;
-                inner.state.not_before = Some(at);
-            }
+    async fn completed(&self, token: &str, at: DateTime<Utc>, served: i64) -> Result<()> {
+        let mut inner = self.inner.lock();
+        inner.state.last_completed_at = Some(at);
+        inner.served = inner.served.max(served);
+        inner.state.requested = inner.requests > inner.served;
+        if inner.claimed_by.as_deref() == Some(token) {
+            inner.claimed_by = None;
+            inner.state.not_before = Some(at);
         }
-        self.write(at)
+        self.write(&inner.state)
     }
 
     async fn release(&self, token: &str, retry_at: DateTime<Utc>) -> Result<()> {

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use workforce_agent::tools::registry::ToolRegistry;
 use workforce_agent::tools::view::{approval_view, ApprovalView};
 use workforce_common::channels::desk::{DeliveryKind, DeskBatch, DeskTarget};
 
@@ -51,17 +52,7 @@ pub(crate) fn shown(
     row: &PendingApproval,
 ) -> (String, ApprovalView) {
     let service = super::resume::resume_service(registry, row);
-    let view = service.as_ref().map_or_else(
-        || {
-            ApprovalView::from_schema(
-                &row.tool_name,
-                "",
-                &serde_json::Value::Null,
-                &row.tool_input,
-            )
-        },
-        |s| approval_view(&s.tools, &row.tool_name, &row.tool_input),
-    );
+    let view = view_of(service.as_ref().map(|s| s.tools.as_ref()), row);
     let name = service
         .as_ref()
         .filter(|s| s.agent_id.as_str() == row.agent_id)
@@ -72,10 +63,36 @@ pub(crate) fn shown(
     (name, view)
 }
 
+/// How `row`'s card shows its call: a person's grant ask as the hub kept
+/// it, any other from the agent's own `tools`, else from its name alone.
+fn view_of(tools: Option<&ToolRegistry>, row: &PendingApproval) -> ApprovalView {
+    super::grant::Ask::of_row(row).map_or_else(
+        || {
+            tools.map_or_else(
+                || {
+                    ApprovalView::from_schema(
+                        &row.tool_name,
+                        "",
+                        &serde_json::Value::Null,
+                        &row.tool_input,
+                    )
+                },
+                |tools| approval_view(tools, &row.tool_name, &row.tool_input),
+            )
+        },
+        |ask| ask.view(),
+    )
+}
+
 /// How a request's card names the agent that asks and what it wants to
 /// do, where it came from and why it asks; in a boss's chat, that only the
 /// person decides it.
-fn asking(agent: &str, view: &ApprovalView, row: &PendingApproval, boss: Option<&str>) -> String {
+pub(crate) fn asking(
+    agent: &str,
+    view: &ApprovalView,
+    row: &PendingApproval,
+    boss: Option<&str>,
+) -> String {
     let from = row
         .source
         .as_ref()
@@ -103,7 +120,7 @@ pub(crate) async fn ask(
     person: Option<&str>,
     place: Place,
 ) -> bool {
-    let view = approval_view(&svc.tools, &row.tool_name, &row.tool_input);
+    let view = view_of(Some(&svc.tools), row);
     let batch = batch_id(
         person.unwrap_or(&row.requester_id),
         &row.agent_id,
@@ -162,8 +179,8 @@ pub(crate) async fn ask(
 }
 
 /// Post the message of `batch`'s card `card`, opened by `row`, saying
-/// `text`, in its conversation, weighed as `stamp` says, and record it
-/// posted: whether it was. One left unposted is posted again by [`repost`].
+/// `text`, in its conversation, weighed as `stamp` says ([`weighed`]), and
+/// record it posted: whether it was. One left unposted is posted again by [`repost`].
 async fn post(
     outbox: &Arc<AgentService>,
     store: &Arc<dyn PendingApprovalStore>,
@@ -180,7 +197,7 @@ async fn post(
             since: card.since,
             card: card.message_id.clone(),
         }),
-        stamp,
+        stamp: weighed(outbox, stamp).await,
         ..Delivery::text(DeliveryKind::Approval, text)
     };
     let target = DeskTarget {
@@ -209,6 +226,25 @@ async fn post(
             false
         }
     }
+}
+
+/// How a card of `outbox`'s weighed as `stamp` notifies: quietly while the
+/// person's Needs you list carries it, its item's popup the one alert of it.
+async fn weighed(outbox: &AgentService, stamp: Option<Stamp>) -> Option<Stamp> {
+    #[cfg(feature = "postgres")]
+    {
+        if let Some((crew, _)) = crate::desk_crew::for_agent(outbox) {
+            if crew.carries_approvals().await {
+                return Some(Stamp {
+                    notify: false,
+                    ..stamp.unwrap_or(Stamp::QUIET)
+                });
+            }
+        }
+    }
+    #[cfg(not(feature = "postgres"))]
+    let _ = outbox;
+    stamp
 }
 
 /// `row`, asked on no Desk card, kept in `batch` for the Floor to group.
@@ -257,10 +293,7 @@ pub(crate) async fn repost(
         let boss = (card.agent != opener.agent_id).then(|| {
             let stamp = super::resume::resume_service(registry, &opener)
                 .and_then(|asker| super::place::restamp(&asker, &card, now))
-                .unwrap_or(Stamp {
-                    notify: false,
-                    said: None,
-                });
+                .unwrap_or(Stamp::QUIET);
             (crate::desk_crew::name_of(&outbox), stamp)
         });
         let text = asking(

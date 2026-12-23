@@ -564,8 +564,17 @@ argument) and resolve to that repo's canonical index through the `RepoResolver`;
 with a single indexed repo the argument may be omitted. In single-agent setups
 (no canonical resolver) `repo` is instead a workspace-relative path, preserving
 the legacy behaviour; the old `path` key is still accepted as an alias. A GitHub
-push triggers a canonical maintenance pass rather than re-indexing the service
+push requests a canonical maintenance pass rather than re-indexing the service
 root, and only when its delivery is signed with a secret the operator holds
 for GitHub: a system workflow's GitHub webhook trigger secret, or the vault
 key `workflows/github/webhook`. With neither set, pushes re-index nothing and
 each one logs a warning naming that key.
+
+Pushes are coalesced across the hub's replicas. Whichever replica receives one
+counts it in the pass's shared slot, and the leader, which checks every minute,
+runs one pass for every push counted so far. A push that arrives while a pass
+runs gets one more pass, as does one whose pass skipped a repo another run was
+indexing or failed to pull or index a repo; a repo that fails twice in a row for
+the same pushes waits for the scheduled pass. A requested pass starts at least five minutes after
+the last one completed, and after a failed pass it waits out the same 30-minute
+backoff.

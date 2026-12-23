@@ -1895,6 +1895,10 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
             (deliveries && crate::calendars::installed().is_some())
                 .then(|| workforce_common::channels::desk::DeskSignal::Calendars.feature()),
         )
+        .chain(
+            (deliveries && talks_kept())
+                .then(|| workforce_common::channels::desk::DeskSignal::Talks.feature()),
+        )
         .chain(signals)
         .chain(reads)
         .chain(in_postgres.then_some(DESK_CLIENT_IDS))
@@ -1924,6 +1928,18 @@ fn conversation_features(of_a_person: bool, channel: &str) -> Vec<String> {
             .filter(|f| !DM_ALONE.contains(&f.as_str()))
             .collect(),
         false => offered,
+    }
+}
+
+/// Whether this hub keeps its people's talks between agents.
+fn talks_kept() -> bool {
+    #[cfg(feature = "postgres")]
+    {
+        crate::agent_talks::installed().is_some()
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        false
     }
 }
 
@@ -7749,6 +7765,12 @@ async fn delete_agent(
     if let Some(store) = crate::surface_allows::store() {
         if let Err(e) = store.forget_agent(&id).await {
             warn!(agent_id = %id, error = %format!("{e:#}"), "Failed to remove the agent's always-allows");
+        }
+    }
+    #[cfg(feature = "postgres")]
+    if let Some(store) = crate::agent_talks::installed() {
+        if let Err(e) = store.forget_agent(&id, chrono::Utc::now()).await {
+            warn!(agent_id = %id, error = %format!("{e:#}"), "Failed to end the agent's talks with other agents");
         }
     }
 
@@ -15703,7 +15725,7 @@ async fn schedule_history(
     Query(query): Query<ScheduleQuery>,
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<(StatusCode, Json<serde_json::Value>), StatusCode> {
     let caller = resolve_caller_context(&state, &headers, query.token.as_deref()).await;
     if !caller.is_authenticated() {
         return Err(StatusCode::UNAUTHORIZED);
@@ -15714,13 +15736,9 @@ async fn schedule_history(
     if !schedule_visible(&job, &caller) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let history: Vec<_> = scheduler
-        .job_run_history(&id)
-        .await
-        .iter()
-        .map(crate::api::serialize_run_record)
-        .collect();
-    Ok(Json(serde_json::json!({ "history": history })))
+    Ok(crate::api::run_history_answer(
+        scheduler.job_run_history(&id).await,
+    ))
 }
 
 #[cfg(test)]

@@ -338,11 +338,12 @@ const SANDBOX_CONTRACT: &str = "Call wasm_skill.guide FIRST — it is the comple
     typing `cmd: secret <name> <value>` then `cmd: skill grant <skill> <name>` in chat (or, \
     from their own Claude Code over remote MCP, vault.set then skill.grant) — the agent \
     cannot provision it via vault tools or tool arguments; (4) invoke platform \
-    tools declared in [[permissions]] only after the USER runs `cmd: skill grant <skill> \
-    tools`, and every call is capped by the invoking user's own capabilities. Grants pin \
-    the skill's CONSENT CONTRACT (capabilities, [network] allowed_hosts, [[credentials]], \
-    [[permissions]]): editing any of those invalidates every grant until the user re-runs \
-    `cmd: skill grant`, while pure code rebuilds keep them. Smoke-test without any grants \
+    tools declared in [[permissions]] only after the USER allows them on the Allow card \
+    `wasm_skill.ask_grant` puts in front of them (never ask them to type a command), and \
+    every call is capped by the invoking user's own capabilities. Grants pin the skill's \
+    CONSENT CONTRACT (capabilities, [network] allowed_hosts, [[credentials]], \
+    [[permissions]]): editing any of those invalidates every grant until the user \
+    approves again, while pure code rebuilds keep them. Smoke-test without any grants \
     via wasm_skill.test. A skill belongs to the user who installed it and is PRIVATE until \
     they share it (`cmd: skill share <skill> <@user> [manage]`) or publish it \
     (`cmd: skill visibility <skill> everyone`); another user's skill cannot be called, \
@@ -639,9 +640,10 @@ when it runs, not when it compiles. Carry it through in one go:
    tool, with a schedule trigger at the times asked for.
 4. Run it once and read the result.
 5. Report what is live: the skill, the workflow, when it next runs.
-Stop short only for what just the person can do: a `cmd: secret` or
-`cmd: skill grant` they type, or an approval. Then finish everything else
-first and name that one step exactly. A prototype, a plan or "not live yet"
+Stop short only for what just the person can do: a `cmd: secret` and
+credential `cmd: skill grant` they type, or an approval such as the Allow card
+`wasm_skill.ask_grant` raises for the skill's tools. Then finish everything
+else first and name that one step exactly. A prototype, a plan or "not live yet"
 is not an answer to a request to build and schedule.
 
 ## Where a skill project lives
@@ -737,13 +739,16 @@ input_schema = { type = "object", properties = { action = { type = "string" }, r
 2. The USER types two chat commands: `cmd: secret <name> <value>` then
    `cmd: skill grant <skill> <name>`. Do not ask for the value in plain chat
    and do not try vault.set — both are blocked.
-3. Tool permissions need their own approval: the USER types
-   `cmd: skill grant <skill> tools`.
+3. Tool permissions need their own approval: call `wasm_skill.ask_grant`
+   with the skill's name, and the USER allows it with one click on the card
+   it puts in the chat and in Needs you. Never ask them to type a command
+   for it.
 4. Grants pin the skill's CONSENT CONTRACT — capabilities, [network]
    allowed_hosts, [[credentials]] names+scopes, [[permissions]] tools+hosts.
    Rebuilding with an unchanged contract KEEPS every grant; editing any part
-   of the contract invalidates them all until the user re-runs
-   `cmd: skill grant` (`cmd: skill grants <skill>` shows status). Re-granting
+   of the contract invalidates them all until the user approves again (a
+   credential with `cmd: skill grant`, tools on a new `wasm_skill.ask_grant`
+   card; `cmd: skill grants <skill>` shows status). Re-granting
    a credential keeps its stored value. Grants approved before contract
    pinning migrate automatically on their next successful use — no action
    needed while the build they pinned is still installed.
@@ -767,8 +772,8 @@ Where there is nobody to ask, a gated tool does not run at all: a workflow tool
 step fails, a scheduled job fails, and other skills could never reach it
 anyway. `wasm_skill.test` still dry-runs it, so the gate stays testable.
 
-Adding or removing a gate changes the CONSENT CONTRACT and users re-run
-`cmd: skill grant`; rewording the summary does not.
+Adding or removing a gate changes the CONSENT CONTRACT and users approve
+again; rewording the summary does not.
 
 Every `cmd: skill …` command in this guide is also a `skill.*` tool on the
 user's own remote MCP connection (Claude Code): `skill.grant`, `skill.grants`,
@@ -805,11 +810,10 @@ user, never the agent. Scopes:
 - `scope = "shared"` credential: ONE value serves every caller, so the skill's
   OWNER provides it — `cmd: secret <name> <value>` then
   `cmd: skill grant <skill> <name>`.
-- Tools: each user grants their own with `cmd: skill grant <skill> tools`,
-  OR an admin covers everyone at once with
-  `cmd: skill grant <skill> tools shared` (that one is admin-only: it consents
-  on other users' behalf) — each call still runs with the invoking user's own
-  capability limits.
+- Tools: each user allows their own on the card `wasm_skill.ask_grant`
+  raises, OR an admin covers everyone at once with that card's "Allow for
+  everyone" (admin-only: it consents on other users' behalf) — each call still
+  runs with the invoking user's own capability limits.
 A contract change invalidates ALL grants (per-user and shared) at once;
 pure code rebuilds keep them.
 
@@ -835,10 +839,10 @@ installs by name with `system.install_catalog_skill`.
 (manifest + binary + provenance digest). They upload it in the other hub's
 chat and its agent runs `wasm_skill.import` with the uploaded attachment's
 artifact id — the recorded digest is verified before anything installs.
-Grants are per-hub: after import, users (or the skill's owner for shared
-scope) run
-`cmd: skill grant` there — unless that hub already granted the skill with
-the same consent contract, in which case its grants stay valid.
+Grants are per-hub: after import, users run `cmd: skill grant` there for
+credentials and allow its tools on a `wasm_skill.ask_grant` card — unless
+that hub already granted the skill with the same consent contract, in which
+case its grants stay valid.
 
 ## Publishing to the catalog — wasm_skill.publish
 `wasm_skill.publish {skill, catalog?, base?, summary?}` opens a pull request
@@ -894,9 +898,13 @@ there is nobody for it to ask.
 - "host not in manifest [network] allowed_hosts" → add the host, rebuild
   (a [network] edit changes the contract, so the user re-grants).
 - "has not been granted by the user" → the user runs the cmd: commands above.
-- "grant is stale: the skill's consent contract changed" → user re-runs
-  `cmd: skill grant`. Pure code rebuilds never cause this.
-- "not declared in [[permissions]]" → declare it, rebuild, user re-grants.
+- "grant is stale: the skill's consent contract changed" → a credential: the
+  user re-runs `cmd: skill grant`; tools: ask again with `wasm_skill.ask_grant`.
+  Pure code rebuilds never cause this.
+- "has not been granted tool access" → call `wasm_skill.ask_grant`; the
+  person allows it on its card.
+- "not declared in [[permissions]]" → declare it, rebuild, ask again with
+  `wasm_skill.ask_grant`.
 - "requires interactive approval" → admin pre-allows the capability.
 - "requires a human to approve every call" → the tool declares
   `requires_approval`; call it from a conversation with the agent, never from
@@ -2174,7 +2182,8 @@ impl Tool for WasmSkillImportTool {
         "Install a WASM skill from an uploaded export archive (.wfskill.zip produced by \
          wasm_skill.export on another hub). Pass the uploaded attachment's artifact id. \
          The archive's recorded digest is verified before anything installs; grants are \
-         per-hub, so users re-run cmd: skill grant here afterwards."
+         per-hub, so users re-run cmd: skill grant for credentials here afterwards, and \
+         tools are asked again with wasm_skill.ask_grant."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -2276,10 +2285,11 @@ impl Tool for WasmSkillImportTool {
                 "tool_names": tool_names,
                 "visibility": installed.visibility.word(),
                 "sharing": crate::skill_access::sharing_hint(&installed.manifest.name, &installed),
-                "note": "Grants are per-hub: users (or the skill's owner, for shared scope) \
-                         must run cmd: skill grant here before credentials or tools resolve — \
-                         unless this hub already granted the skill with the same consent \
-                         contract, in which case its grants stay valid.",
+                "note": "Grants are per-hub: users must run cmd: skill grant here before \
+                         credentials resolve, and allow its tools on the card \
+                         wasm_skill.ask_grant puts in front of them — unless this hub already \
+                         granted the skill with the same consent contract, in which case its \
+                         grants stay valid.",
             }),
             duration(),
         )
@@ -3106,7 +3116,7 @@ min_workforce_version = "0.1.0"
 
 # Platform tools this skill may invoke with tools::invoke (exact names, no
 # wildcards; requires `tools = true` under [capabilities]). The USER approves
-# the whole list with `cmd: skill grant {name} tools`; every call also passes
+# the whole list on the Allow card `wasm_skill.ask_grant` raises; every call also passes
 # the invoking user's own capability limits. Admin/vault/exec families and
 # other skills are never grantable.
 # [[permissions]]
@@ -3203,7 +3213,8 @@ workforce_skill_sdk::init!();
 //                                    — hosts from [network] allowed_hosts only.
 //   tools::invoke("slack.post_message", &json!({{"channel": c, "text": t}}))
 //                                    — tools from [[permissions]], after the
-//                                      user runs `cmd: skill grant <skill> tools`;
+//                                      user allows them on the card
+//                                      `wasm_skill.ask_grant` raises;
 //                                      429s are retried host-side with backoff.
 //   tools::invoke_many(&[("a.b", json!({{..}})), ("c.d", json!({{..}}))])
 //                                    — fan-out with bounded per-service
@@ -3226,8 +3237,8 @@ workforce_skill_sdk::init!();
                  (project_path, install=true); smoke-test without grants via \
                  `wasm_skill.test`. Grants pin the skill's consent contract \
                  (capabilities, network hosts, credentials, permissions): editing those \
-                 needs a re-run of `cmd: skill grant {name} …`, while pure code rebuilds \
-                 keep grants valid.\n\nThe skill belongs to whoever installs it and starts \
+                 needs the user's approval again (a new `wasm_skill.ask_grant` card for \
+                 its tools), while pure code rebuilds keep grants valid.\n\nThe skill belongs to whoever installs it and starts \
                  private. Share it with `cmd: skill share {name} <@user>` (add `manage` to \
                  let them edit it) or publish it to everyone with \
                  `cmd: skill visibility {name} everyone`.\n",
@@ -4531,7 +4542,7 @@ description = "ping"
             "pipeline::Shipped",
             "cmd: secret <name> <value>",
             "cmd: skill grant <skill> <name>",
-            "cmd: skill grant <skill> tools",
+            "call `wasm_skill.ask_grant`",
             "Grants pin the skill's CONSENT CONTRACT",
             "Rebuilding with an unchanged contract KEEPS every grant",
             "retried host-side with backoff",
@@ -4546,7 +4557,7 @@ description = "ping"
             "wasm_skill.test",
             "mock_credentials",
             "wasm_skill.*, vault.*",
-            "cmd: skill grant <skill> tools shared",
+            "\"Allow for\n  everyone\"",
             "Installs are hub-wide and INSTANT",
             "owner/repo@<40-hex-commit-sha>#subpath=my-skill",
             "wasm_skill.export <skill>",

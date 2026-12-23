@@ -8,10 +8,13 @@
 //! ([`card`]), resolved first-wins ([`decide`]), and the approved actions
 //! are re-executed deterministically by a fresh turn ([`resume`]). A background
 //! [`sweeper`] expires lapsed requests. A person may trust an agent with an
-//! undoable action for the rest of their day ([`trust`]).
+//! undoable action for the rest of their day ([`trust`]). A person's grant
+//! of a skill's tools is asked the same way ([`grant`]).
 
 pub(crate) mod card;
 pub mod decide;
+pub mod grant;
+pub mod grant_tool;
 pub(crate) mod place;
 pub(crate) mod remind;
 pub mod resume;
@@ -29,16 +32,27 @@ pub use store::{
 #[cfg(feature = "postgres")]
 pub use store::PostgresPendingApprovalStore;
 
+/// Whether deciding `row` carries on the run that asked it: not a linked
+/// engine's ask, nor a person's grant of a skill's tools, which nothing
+/// here ran and whose decision is all there is to it.
+pub(crate) fn resumes(row: &PendingApproval) -> bool {
+    ![crate::boss_links::asks::TOOL, grant::TOOL].contains(&row.tool_name.as_str())
+}
+
 /// What needs each of `approvers` changed: a request now asks them, or one
-/// that did is resolved. Their Desk floors are told.
+/// that did is resolved. Their Desk floors are told, and their Needs you
+/// lists synced.
 pub(crate) fn approvers_changed<'a>(approvers: impl IntoIterator<Item = &'a str>) {
     #[cfg(feature = "postgres")]
-    approvers.into_iter().for_each(|approver| {
-        crate::floor::signal::changed(
-            workforce_common::channels::desk::DeskSignal::Floor,
-            Some(approver),
-        )
-    });
+    {
+        approvers.into_iter().for_each(|approver| {
+            crate::floor::signal::changed(
+                workforce_common::channels::desk::DeskSignal::Floor,
+                Some(approver),
+            )
+        });
+        crate::desk_crew::approvals_moved();
+    }
     #[cfg(not(feature = "postgres"))]
     let _ = approvers.into_iter();
 }

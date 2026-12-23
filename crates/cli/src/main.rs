@@ -3491,6 +3491,7 @@ async fn spawn_and_wire_agent(
     workforce_hub::library::tools::register(&service);
     workforce_hub::library::dashboard_tools::register(&service);
     workforce_hub::calendars::tools::register(&service);
+    workforce_hub::approvals::grant_tool::register(&service);
     workforce_hub::agent_registry::AgentRegistry::wire_coding_session_tools_for(
         &service,
         Arc::clone(&ctx.project_store),
@@ -5853,6 +5854,7 @@ rules:
                     workforce_hub::library::tools::register(&agent_svc);
                     workforce_hub::library::dashboard_tools::register(&agent_svc);
                     workforce_hub::calendars::tools::register(&agent_svc);
+                    workforce_hub::approvals::grant_tool::register(&agent_svc);
                 }
 
                 // Build the hub-wide knowledge maintenance runner first so
@@ -5976,7 +5978,6 @@ rules:
                 // + the periodic background pass on top of the runner.
                 // `[knowledge].maintenance_interval_secs` sets the cadence.
                 if let Some(runner) = maintenance_runner {
-                    // The GitHub push webhook drives a canonical re-index pass.
                     workforce_hub::knowledge::set_maintenance_runner(
                         &default_service,
                         Arc::clone(&runner),
@@ -6060,13 +6061,20 @@ rules:
                     let bg_runner = Arc::clone(&runner);
                     let maintenance_flag = leader_flag.clone();
                     let recheck_config = wf_config.clone();
+                    let schedule = Arc::new(
+                        workforce_hub::knowledge::pass_schedule::SharedPassSchedule::new(
+                            wf_config.clone(),
+                            interval,
+                        ),
+                    );
+                    workforce_hub::knowledge::set_maintenance_schedule(
+                        &default_service,
+                        Arc::clone(&schedule),
+                    );
                     // DW-1004: due by when the last pass completed, kept where
                     // every replica and restart sees it — not by this hub's boot.
                     tokio::spawn(async move {
-                        use workforce_hub::knowledge::pass_schedule::{
-                            PassSchedule, Tick, CHECK_EVERY,
-                        };
-                        let mut schedule: Option<PassSchedule> = None;
+                        use workforce_hub::knowledge::pass_schedule::{Tick, CHECK_EVERY};
                         loop {
                             tokio::select! {
                                 _ = drain.cancelled() => break,
@@ -6080,20 +6088,15 @@ rules:
                             if !lead {
                                 continue;
                             }
-                            if schedule.is_none() {
-                                match PassSchedule::open(&recheck_config, interval).await {
-                                    Ok(s) => schedule = Some(s),
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            error = %e,
-                                            "knowledge maintenance schedule unavailable; retrying",
-                                        );
-                                        continue;
-                                    }
+                            let sched = match schedule.get().await {
+                                Ok(sched) => sched,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "knowledge maintenance schedule unavailable; retrying",
+                                    );
+                                    continue;
                                 }
-                            }
-                            let Some(sched) = schedule.as_ref() else {
-                                continue;
                             };
                             match sched
                                 .tick_until(lead, drain.cancelled(), || {
@@ -7924,9 +7927,9 @@ rules:
                 }
                 CronCommand::History { job_id } => {
                     let records = if let Some(ref id) = job_id {
-                        scheduler.job_run_history(id).await
+                        scheduler.job_run_history(id).await?
                     } else {
-                        scheduler.run_history().await
+                        scheduler.run_history().await?
                     };
 
                     if records.is_empty() {
@@ -12760,8 +12763,10 @@ struct RoleImportSkip {
 /// Parse the operator-edited role-scope CSV. Expected columns
 /// (header row required): `name,role,team_id,tool_pattern,action,
 /// priority`. The `name` and `role` columns are read for context only.
+/// The apostrophes `migrate` puts before formula-like text come off again.
 fn parse_role_import_csv(path: &Path) -> Result<RoleImportPlan> {
     use uuid::Uuid;
+    use workforce_core::formula_text;
     use workforce_permissions::types::{
         PermissionOrigin, PermissionRule, PermissionScope, PermissionState,
     };
@@ -12775,8 +12780,8 @@ fn parse_role_import_csv(path: &Path) -> Result<RoleImportPlan> {
         let row = row.map_err(|e| eyre::eyre!("row {}: {e}", row_idx + 2))?;
         if row.team_id.trim().is_empty() {
             skipped.push(RoleImportSkip {
-                name: row.name,
-                tool_pattern: row.tool_pattern,
+                name: formula_text::restore(&row.name),
+                tool_pattern: formula_text::restore(&row.tool_pattern),
             });
             continue;
         }
@@ -12803,7 +12808,7 @@ fn parse_role_import_csv(path: &Path) -> Result<RoleImportPlan> {
         importable.push(PermissionRule::new(
             PermissionScope::Team,
             row.team_id.trim(),
-            row.tool_pattern.trim(),
+            formula_text::restore(&row.tool_pattern).trim(),
             state,
             PermissionOrigin::Admin,
         ));
@@ -13878,6 +13883,35 @@ mod tests {
         assert!(plan.importable.is_empty());
         assert_eq!(plan.skipped.len(), 1);
         assert_eq!(plan.skipped[0].name, "needs-mapping");
+    }
+
+    #[test]
+    fn parse_role_import_csv_restores_the_cells_migrate_defused() {
+        let policy = workforce_policy::rules::PolicyConfig::from_yaml(
+            r#"
+rules:
+  - name: '=1+1'
+    scope: { role: developer }
+    tool: '@files.*'
+    action: deny
+"#,
+        )
+        .unwrap();
+        let written = workforce_permissions::migration::translate_rules(&policy.rules, None);
+        let team = uuid::Uuid::new_v4();
+        let with_team = |team: &str| {
+            let row = &written.role_csv[1];
+            format!("{},team_id\n{row},{team}\n", written.role_csv[0])
+        };
+
+        let f = write_csv(&with_team(&team.to_string()));
+        let plan = parse_role_import_csv(f.path()).unwrap();
+        assert_eq!(plan.importable[0].tool_pattern, "@files.*");
+
+        let f = write_csv(&with_team(""));
+        let plan = parse_role_import_csv(f.path()).unwrap();
+        assert_eq!(plan.skipped[0].name, "=1+1");
+        assert_eq!(plan.skipped[0].tool_pattern, "@files.*");
     }
 
     #[test]

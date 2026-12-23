@@ -31,7 +31,7 @@ pub use store::{
 };
 pub use stream::{
     download_filename, download_marker, export_csv, stage_file, staging_tempfile, CsvExport, Flow,
-    RowProducer, RowSink, StreamCaps,
+    RowProducer, RowSink, StreamCaps, FORMULA_TEXT_NOTE,
 };
 pub use tabular::{
     derive_schema, normalize_columns, rows_to_cells, stage_table, stage_table_with_ttl,

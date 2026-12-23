@@ -327,7 +327,7 @@ pub async fn view(
                 .is_empty();
             snapshot(store, reader, &entry)
                 .await?
-                .map(|s| data(&s, at, watched, Some(10)))
+                .map(|s| data(&s, at, watched, Some(10), entry.owner == reader))
         }
         Kind::Widget | Kind::App => None,
     };
@@ -379,17 +379,33 @@ async fn snapshot(
         .filter(|s| s.sealed_scopes.is_empty() || entry.owner == reader))
 }
 
-/// A snapshot as a reader is given it: its whole frame, or its first `rows`.
-pub fn data(snapshot: &Snapshot, at: DateTime<Utc>, watched: bool, rows: Option<usize>) -> Value {
+/// A snapshot as a reader is given it: its whole frame, or its first `rows`;
+/// for its feed's owner (`owned`) the skill whose tools grant it waits for,
+/// which only they can give, and for anyone else that it waits for it.
+pub fn data(
+    snapshot: &Snapshot,
+    at: DateTime<Utc>,
+    watched: bool,
+    rows: Option<usize>,
+    owned: bool,
+) -> Value {
     let frame = snapshot.frame.as_ref().map(|f| match rows {
         Some(n) => f.head(n),
         None => f.clone(),
     });
+    let grant = snapshot.needs_grant.as_deref();
+    let error = match (grant, owned) {
+        (Some(skill), false) => Some(format!(
+            "{skill} needs its owner's OK before it can fetch this."
+        )),
+        _ => snapshot.error.clone(),
+    };
     json!({
         "frame": frame,
         "rows": snapshot.frame.as_ref().map_or(0, |f| f.rows.len()),
         "fingerprint": snapshot.fingerprint,
-        "error": snapshot.error,
+        "error": error,
+        "grant": grant.filter(|_| owned),
         "fetched_at": snapshot.fetched_at,
         "refreshing": snapshot.refreshing(at, watched),
         "sealed": !snapshot.sealed_scopes.is_empty(),
@@ -438,13 +454,18 @@ pub async fn read_feeds(
         .watch(&watched, person, at + WATCH_FOR)
         .await
         .map_err(|e| unreadable(&e))?;
+    let owned = |id: Uuid| {
+        found
+            .iter()
+            .any(|(entry, _)| entry.id == id && entry.owner == person)
+    };
     let feeds: Vec<Value> = allowed
         .iter()
         .map(|ask| {
             let snapshot = snapshot_of(ask.id);
             let mut data = snapshot.map_or_else(
                 || json!({ "frame": null, "fingerprint": null, "refreshing": true }),
-                |s| data(s, at, true, None),
+                |s| data(s, at, true, None, owned(ask.id)),
             );
             if snapshot.is_some_and(|s| s.fingerprint.is_some() && s.fingerprint == ask.fingerprint)
             {
@@ -519,6 +540,28 @@ pub async fn publish(
         .ok_or_else(|| Refusal::Missing(NOT_YOURS.into()))?;
     super::changed(&[owner.to_string()]).await;
     Ok(entry)
+}
+
+/// The agent `owner`'s feed `id` runs in and the wasm skill whose tools
+/// grant it waits for from them.
+pub async fn waiting_grant(
+    store: &dyn LibraryStore,
+    owner: &str,
+    id: Uuid,
+) -> Result<(String, String), Refusal> {
+    let entry = store
+        .entry(id)
+        .await
+        .map_err(|e| unreadable(&e))?
+        .filter(|e| e.owner == owner && e.kind == Kind::Feed)
+        .ok_or_else(|| Refusal::Missing(NOT_YOURS.into()))?;
+    snapshot(store, owner, &entry)
+        .await?
+        .and_then(|s| s.needs_grant)
+        .map(|skill| (entry.agent, skill))
+        .ok_or_else(|| {
+            Refusal::Invalid(format!("\"{}\" isn't waiting for anyone's OK.", entry.name))
+        })
 }
 
 pub fn published_said(entry: &Entry) -> String {

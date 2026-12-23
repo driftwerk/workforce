@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use eyre::Result;
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -27,6 +27,18 @@ const INPUT_WAIT: TimeDelta = TimeDelta::seconds(15);
 /// How soon a suspended owner's feed looks again whether they're back.
 const HELD_WAIT: TimeDelta = TimeDelta::minutes(5);
 
+/// Whose a feed's tool is, as a failed run of it is said to the person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    /// A connector's, anything else that isn't a wasm skill's, or a skill's
+    /// whose grants couldn't be read: its failure said as it was.
+    NotASkill,
+    /// A wasm skill's, which may call the tools it declares.
+    Granted(String),
+    /// A wasm skill's, waiting for its owner's tools grant.
+    Ungranted(String),
+}
+
 /// What runs a feed's tool in its agent: the hub's agents, or a test's.
 #[async_trait]
 pub trait Runner: Send + Sync {
@@ -42,6 +54,10 @@ pub trait Runner: Send + Sync {
         inputs: BTreeMap<String, Frame>,
         inputs_sealed: Vec<String>,
     ) -> Result<Ran, String>;
+    /// Whose `tool` is, as `owner` runs it in `agent`.
+    fn standing(&self, _agent: &str, _owner: &str, _tool: &str) -> Standing {
+        Standing::NotASkill
+    }
 }
 
 /// This hub's agents, each running the feeds made with it.
@@ -87,6 +103,63 @@ impl Runner for HubRunner {
             inputs_sealed,
         )
         .await
+    }
+
+    fn standing(&self, agent: &str, owner: &str, tool: &str) -> Standing {
+        let Some(skill) = tool
+            .split_once('.')
+            .map(|(skill, _)| skill)
+            .filter(|skill| feed::installed_skill(skill).is_some())
+        else {
+            return Standing::NotASkill;
+        };
+        let grants = self.0.get(agent).map(|service| {
+            crate::skill_consent::Consent::for_service(
+                &service,
+                owner,
+                crate::skill_consent::Surface::Web,
+            )
+            .grants(Some(skill))
+        });
+        match grants {
+            Some(Ok(grants)) => match grants
+                .into_iter()
+                .next()
+                .and_then(|grants| grants.tools)
+                .is_none_or(|tools| tools.held())
+            {
+                true => Standing::Granted(skill.to_string()),
+                false => Standing::Ungranted(skill.to_string()),
+            },
+            Some(Err(_)) | None => Standing::NotASkill,
+        }
+    }
+}
+
+/// How a run that failed `error` settles, said to the person by whose tool
+/// it ran (`standing`): a skill waiting for its owner's tools grant says
+/// that, and names the skill so its Allow can be offered; any other skill's
+/// failure says it couldn't fetch, its runtime's words left to the agent
+/// that previews it; anything else's as it said it.
+pub(super) fn failed(error: String, standing: Standing, next_at: DateTime<Utc>) -> Settled {
+    match standing {
+        Standing::Ungranted(skill) => Settled::Failed {
+            error: format!("{skill} needs your OK before it can fetch this."),
+            needs_grant: Some(skill),
+            next_at,
+        },
+        Standing::Granted(skill) => Settled::Failed {
+            error: format!(
+                "{skill} couldn't fetch this. Ask the agent that made it to look into it."
+            ),
+            needs_grant: None,
+            next_at,
+        },
+        Standing::NotASkill => Settled::Failed {
+            error,
+            needs_grant: None,
+            next_at,
+        },
     }
 }
 
@@ -174,6 +247,7 @@ pub(super) async fn refresh(
     let settled = match feed::parse(&due.spec) {
         Err(error) => Settled::Failed {
             error,
+            needs_grant: None,
             next_at: Refresh::default().retry_at(due.failures, at),
         },
         Ok(spec) => match runner.held(agent, owner) {
@@ -188,6 +262,7 @@ pub(super) async fn refresh(
                 },
                 Err(Unready::Gone(error)) => Settled::Failed {
                     error,
+                    needs_grant: None,
                     next_at: spec.refresh.retry_at(due.failures, at),
                 },
                 Ok((inputs, sealed)) => match runner.run(agent, owner, &spec, inputs, sealed).await
@@ -198,10 +273,11 @@ pub(super) async fn refresh(
                         fetched_at: at,
                         next_at: at + spec.refresh.interval(),
                     },
-                    Err(error) => Settled::Failed {
+                    Err(error) => failed(
                         error,
-                        next_at: spec.refresh.retry_at(due.failures, at),
-                    },
+                        runner.standing(agent, owner, &spec.source.tool),
+                        spec.refresh.retry_at(due.failures, at),
+                    ),
                 },
             },
         },

@@ -24,6 +24,7 @@ use crate::agent_registry::AgentRegistry;
 use crate::boss::store::WatchKind;
 use crate::boss::watch::{ended, MAX_FAILED_READS};
 use crate::desk_crew::github::{self, GithubError};
+use crate::hosts::SchedulerHost;
 use crate::notices::send::Reach;
 use crate::notices::NoticeStore;
 use crate::serve::AgentService;
@@ -83,8 +84,8 @@ pub struct JobSeen {
     /// How many runs it has finished.
     pub runs: u64,
     pub enabled: bool,
-    /// When the latest run this replica saw finished, and whether it
-    /// succeeded.
+    /// When its latest run in the history finished, and whether it
+    /// succeeded; `None` too when that wasn't asked or can't be read.
     pub latest: Option<(DateTime<Utc>, bool)>,
 }
 
@@ -107,8 +108,14 @@ pub trait Readers: Send + Sync {
         id: &str,
     ) -> Result<String, Unread>;
     /// Job `job_id` of `service`'s, as every replica sees it; `None` when
-    /// it is gone.
-    async fn job(&self, service: &AgentService, job_id: &str) -> Result<Option<JobSeen>, Unread>;
+    /// it is gone. How its latest run went is read only once it has finished
+    /// more than `after` runs.
+    async fn job(
+        &self,
+        service: &AgentService,
+        job_id: &str,
+        after: u64,
+    ) -> Result<Option<JobSeen>, Unread>;
 }
 
 /// The readers of this hub: GitHub with the person's own key, as the
@@ -185,29 +192,51 @@ impl Readers for AsPerson {
             .ok_or_else(|| Unread::Other(format!("{} said no state for {id}", tracker.name())))
     }
 
-    async fn job(&self, service: &AgentService, job_id: &str) -> Result<Option<JobSeen>, Unread> {
+    async fn job(
+        &self,
+        service: &AgentService,
+        job_id: &str,
+        after: u64,
+    ) -> Result<Option<JobSeen>, Unread> {
         let jobs = service
             .scheduler
             .as_ref()
             .ok_or_else(|| Unread::Other("this agent has no scheduler".into()))?;
-        let Some(job) = jobs
-            .current_jobs()
-            .await
-            .into_iter()
-            .find(|j| j.id == job_id)
-        else {
-            return Ok(None);
-        };
-        let latest = jobs
-            .job_run_history(job_id)
-            .await
-            .last()
-            .map(|run| (run.finished_at, run.success));
-        Ok(Some(JobSeen {
-            runs: job.run_count,
-            enabled: job.enabled,
-            latest,
-        }))
+        Ok(seen(jobs.as_ref(), job_id, after).await)
+    }
+}
+
+/// The job `job_id` as `jobs` has it now; `None` when it is gone. How its
+/// latest run went is read only once it has finished more than `after` runs.
+pub(crate) async fn seen(jobs: &dyn SchedulerHost, job_id: &str, after: u64) -> Option<JobSeen> {
+    let job = jobs
+        .current_jobs()
+        .await
+        .into_iter()
+        .find(|j| j.id == job_id)?;
+    let latest = if job.run_count > after {
+        latest_run(jobs, job_id).await
+    } else {
+        None
+    };
+    Some(JobSeen {
+        runs: job.run_count,
+        enabled: job.enabled,
+        latest,
+    })
+}
+
+/// When the latest run of `job_id` finished, and whether it succeeded. "Its
+/// run finished" is still true without it, so a history that can't be read
+/// ends no promise.
+async fn latest_run(jobs: &dyn SchedulerHost, job_id: &str) -> Option<(DateTime<Utc>, bool)> {
+    match jobs.latest_runs(&[job_id.to_string()], 1).await {
+        Ok(runs) => runs.last().map(|run| (run.finished_at, run.success)),
+        Err(e) => {
+            let error = format!("{e:#}");
+            tracing::warn!(target: "notices", job_id, error, "a job's latest run couldn't be read");
+            None
+        }
     }
 }
 
@@ -303,7 +332,7 @@ async fn read(
                 .eq_ignore_ascii_case(state)
                 .then(|| Ending::Told(Some(format!("{id} is {} now.", now.trim())))))
         }
-        Condition::Job { job_id, runs } => Ok(match readers.job(service, job_id).await? {
+        Condition::Job { job_id, runs } => Ok(match readers.job(service, job_id, *runs).await? {
             None => Some(Ending::Failed(format!(
                 "job {job_id} no longer exists, so it won't run again."
             ))),
@@ -331,7 +360,7 @@ async fn read(
                 }));
             };
             let ends_soon = now + p.condition.every() >= p.expires_at;
-            Ok(match readers.job(service, job_id).await? {
+            Ok(match readers.job(service, job_id, u64::MAX).await? {
                 None => Some(Ending::Failed(
                     "the job that checked it was removed, so nothing checks it any more.".into(),
                 )),

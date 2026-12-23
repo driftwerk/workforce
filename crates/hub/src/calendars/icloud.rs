@@ -15,8 +15,10 @@ use serde::Serialize;
 use uuid::Uuid;
 use workforce_common::settings::{VaultActor, VaultSource};
 
+pub use super::mac::Change;
+
 use super::caldav::{self, Dav, Expect, Failed, Login, Resource};
-use super::ops::{self, nearest_colour, Fields, Refusal, Scope};
+use super::ops::{self, nearest_colour, Fields, Refusal};
 use super::recur::Event;
 use super::refresh::retry_at;
 use super::when::{When, Zone};
@@ -518,24 +520,6 @@ pub async fn settled(
     }
 }
 
-/// A change to an iCloud event an agent asks for, once the person let it
-/// go ahead.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Change {
-    Create(Fields),
-    Update {
-        event: String,
-        fields: Fields,
-        scope: Scope,
-        occurrence: Option<DateTime<Utc>>,
-    },
-    Delete {
-        event: String,
-        scope: Scope,
-        occurrence: Option<DateTime<Utc>>,
-    },
-}
-
 /// The form `key` takes beside a start written `like`.
 fn written(key: DateTime<Utc>, like: &DatePerhapsTime) -> DatePerhapsTime {
     match like {
@@ -751,6 +735,7 @@ fn rewritten(
                         .map(|(_, i)| *i),
                 );
             }
+            Write::Check { .. } => {}
         }
     }
     ical.components = ical

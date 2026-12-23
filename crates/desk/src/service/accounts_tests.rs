@@ -38,7 +38,9 @@ const REFUSED: &str = "sk-ant-oat01-good-refused-5555555555abcdefghijklmnopqr";
 /// (and by itself, unless the file `SIGNED_OUT_HERE` names is there: a
 /// computer it was never logged in on; one that says `garbled`, it says
 /// nothing readable; `key`, an API key), counts each look at its own sign-in in `own-reads`,
-/// runs `setup-token` as the real one shows it, and otherwise keeps its
+/// runs `setup-token` as the real one shows it (its page shortened unless
+/// asked for whole; with the code `slow` it stops for a while partway
+/// through the token, with `cut` it ends there), and otherwise keeps its
 /// environment and arguments where the test reads them.
 fn claude(dir: &Path) -> PathBuf {
     let path = dir.join("claude");
@@ -76,19 +78,26 @@ fn claude(dir: &Path) -> PathBuf {
                esac ;;\n\
              'setup-token ') [ -n \"$BROWSER\" ] && \"$BROWSER\" 'https://claude.ai/oauth/authorize?code=true&redirect_uri=http%3A%2F%2Flocalhost%3A45678%2Fcallback&state=s1'\n\
                echo 'Browser did not open? Use the url below to sign in:'\n\
-               echo 'https://claude.ai/oauth/authorize?code=true&state=s1'\n\
+               [ \"$CLAUDE_CODE_FULL_SIGN_IN_LINK\" = 1 ] && echo 'https://claude.ai/oauth/authorize?code=true&state=s1' || echo 'https://claude.ai/oauth/authorize?s1'\n\
                printf 'Paste code here if prompted > '\n\
                read code\n\
                echo\n\
                echo 'Your OAuth token (valid for 1 year):'\n\
-               echo \"sk-ant-oat01-good-$code-0123456789012345678901234567890123\"\n\
+               token=\"sk-ant-oat01-good-$code-0123456789012345678901234567890123\"\n\
+               case \"$code\" in\n\
+                 cut) printf '%s' \"${{token%0123}}\"; exit 1 ;;\n\
+                 slow) printf '%s' \"${{token%0123}}\"; sleep 1; echo 0123 ;;\n\
+                 *) echo \"$token\" ;;\n\
+               esac\n\
+               echo 'Store this token securely.'\n\
                sleep 30 ;;\n\
              *) t=; [ -n \"$CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR\" ] && read -r t <&3\n\
                again=$(sh -c 'cat <&3' 2>/dev/null)\n\
                env > '{d}/envtmp-'$$\n\
                echo \"TOKEN_ON_FD=$t\" >> '{d}/envtmp-'$$; echo \"CHILD_READ=$again\" >> '{d}/envtmp-'$$\n\
-               mv '{d}/envtmp-'$$ '{d}/env-'$$\n\
-               echo \"$@\" > '{d}/args-'$$; [ -n \"$IGNORE_HUP\" ] && trap '' HUP; exec sleep 60 ;;\n\
+               echo \"$@\" > '{d}/argstmp-'$$; mv '{d}/argstmp-'$$ '{d}/args-'$$\n\
+               [ -n \"$IGNORE_HUP\" ] && trap '' HUP\n\
+               mv '{d}/envtmp-'$$ '{d}/env-'$$; exec sleep 60 ;;\n\
              esac\n"
         ),
     )
@@ -141,7 +150,8 @@ fn session(dir: &Path, account: Option<Option<Uuid>>) -> NewSession {
 }
 
 /// What the stand-in CLI wrote of session `id`'s latest start: its
-/// environment and its arguments.
+/// environment and its arguments, which are there whole before its
+/// environment is.
 async fn started(dir: &Path, id: Uuid, after: usize) -> (BTreeMap<String, String>, String) {
     let hook = format!("/hook/{id}/");
     for _ in 0..400 {
@@ -162,14 +172,7 @@ async fn started(dir: &Path, id: Uuid, after: usize) -> (BTreeMap<String, String
                     .to_string_lossy()
                     .replace("env-", "args-"),
             );
-            let mut args = String::new();
-            for _ in 0..40 {
-                if let Ok(a) = std::fs::read_to_string(&args_path) {
-                    args = a;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
+            let args = std::fs::read_to_string(&args_path).unwrap();
             let env = env
                 .lines()
                 .filter_map(|l| l.split_once('='))
@@ -393,6 +396,58 @@ async fn signing_in_reads_the_page_takes_the_code_and_keeps_the_token_it_prints(
             assert!(!serde_json::to_string(&e).unwrap().contains(token));
         }
         assert!(d.sign_in_code(sign_in.id, "late").is_err(), "it has ended");
+    })
+    .await;
+}
+
+/// Signs in through the stand-in with `code`, to its end.
+async fn signs_in_with(d: &Desk, code: &str) -> SignInState {
+    let Added::SignIn { sign_in } = d
+        .add_account(NewAccount {
+            engine: Engine::Claude,
+            name: code.into(),
+            token: None,
+            make_default: false,
+            remote: false,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("no token: it signs in");
+    };
+    let state = || {
+        d.account_sign_ins()
+            .into_iter()
+            .find(|s| s.id == sign_in.id)
+            .unwrap()
+            .state
+    };
+    until(|| matches!(state(), SignInState::Code { .. }).then_some(())).await;
+    d.sign_in_code(sign_in.id, code).unwrap();
+    until(|| Some(state()).filter(SignInState::is_over)).await
+}
+
+#[tokio::test]
+async fn a_token_drawn_in_two_goes_is_kept_whole_and_one_never_finished_not_at_all() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(MemoryKeys::default());
+        let d = desk(pool, account_options(dir.path(), keys.clone())).await;
+        // The stand-in signs in by either token cut short too.
+        assert_eq!(
+            signs_in_with(&d, "cut").await,
+            SignInState::Failed {
+                why: crate::engine_accounts::SETUP_UNREAD.into()
+            }
+        );
+        assert!(d.accounts().is_empty());
+        let SignInState::Done { account } = signs_in_with(&d, "slow").await else {
+            panic!("it signs in once the token is whole");
+        };
+        assert_eq!(
+            keys.get(account).unwrap().map(|t| t.expose().to_string()),
+            Some("sk-ant-oat01-good-slow-0123456789012345678901234567890123".to_string())
+        );
     })
     .await;
 }

@@ -917,6 +917,7 @@ pub(super) async fn build_inner(
         approval_router,
         pending_approval_store: Arc::new(parking_lot::RwLock::new(None)),
         maintenance_runner: crate::hub_core::slot::Slot::new(),
+        maintenance_schedule: crate::hub_core::slot::Slot::new(),
         tool_access: Arc::new(parking_lot::RwLock::new(None)),
         mcp_manager: Arc::new(parking_lot::RwLock::new(None)),
         access_gate: parking_lot::RwLock::new(None),
@@ -2120,6 +2121,8 @@ impl Setup {
         crate::floor::install(config).await;
         #[cfg(feature = "postgres")]
         crate::surface_allows::install(config).await;
+        #[cfg(feature = "postgres")]
+        crate::agent_talks::install(config).await;
         #[cfg(feature = "postgres")]
         crate::email_journal::install(config).await;
         workforce_agent::security::monitor::know(crate::monitor::scope::knowledge());

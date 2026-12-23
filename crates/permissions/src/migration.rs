@@ -18,6 +18,7 @@
 use chrono::Utc;
 use uuid::Uuid;
 
+use workforce_core::formula_text;
 use workforce_policy::rules::{PolicyRule, PolicyScope, RuleAction};
 
 use crate::store::PermissionStore;
@@ -250,10 +251,11 @@ fn serialise_conditions(rule: &PolicyRule) -> Option<serde_json::Value> {
 }
 
 fn escape_csv(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    let cell = formula_text::defuse(s);
+    if cell.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", cell.replace('"', "\"\""))
     } else {
-        s.to_string()
+        cell
     }
 }
 
@@ -349,6 +351,23 @@ rules:
         assert_eq!(report.role_csv.len(), 2, "header + one row");
         assert!(report.role_csv[0].starts_with("name,role,tool_pattern,action,priority"));
         assert!(report.role_csv[1].contains("developer"));
+    }
+
+    #[test]
+    fn role_csv_cells_cannot_run_as_formulas() {
+        let yaml = r#"
+rules:
+  - name: '=HYPERLINK("https://example.com","open")'
+    scope: { role: '@SUM(1)' }
+    tool: '-2+3'
+    action: deny
+    priority: -5
+"#;
+        let report = translate_rules(&parse_yaml(yaml).rules, None);
+        assert_eq!(
+            report.role_csv[1],
+            r#""'=HYPERLINK(""https://example.com"",""open"")",'@SUM(1),'-2+3,deny,-5"#
+        );
     }
 
     #[test]

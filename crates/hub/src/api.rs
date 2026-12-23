@@ -19,6 +19,7 @@ use workforce_common::admin::{
     TeamsSummary,
 };
 use workforce_common::cost::TokenHistoryPoint;
+use workforce_core::formula_text;
 use workforce_orchestrator::task::TaskStatus;
 use workforce_orchestrator::workflow::instance::StepRecord;
 
@@ -1207,6 +1208,26 @@ async fn submit_task(
     )
 }
 
+fn audit_csv(entries: &[&AuditEntry]) -> String {
+    let rows = entries.iter().map(|e| {
+        let outcome = format!("{:?}", e.outcome).to_lowercase();
+        [
+            e.timestamp.as_str(),
+            &e.actor,
+            &e.action,
+            &e.resource,
+            e.detail.as_deref().unwrap_or(""),
+            &outcome,
+        ]
+        .map(|text| format!("\"{}\"", formula_text::defuse(text).replace('"', "\"\"")))
+        .join(",")
+    });
+    std::iter::once("timestamp,actor,action,resource,detail,outcome".to_string())
+        .chain(rows)
+        .map(|line| line + "\n")
+        .collect()
+}
+
 async fn audit_log(
     State(state): State<Arc<HubState>>,
     Query(query): Query<AuditQuery>,
@@ -1291,23 +1312,6 @@ async fn audit_log(
             .unwrap_or(false);
 
     if want_csv {
-        let mut csv = String::from("timestamp,actor,action,resource,detail,outcome\n");
-        for e in &page {
-            fn csv_field(s: &str) -> String {
-                format!("\"{}\"", s.replace('"', "\"\""))
-            }
-            let detail = e.detail.as_deref().unwrap_or("");
-            let outcome = format!("{:?}", e.outcome).to_lowercase();
-            csv.push_str(&format!(
-                "{},{},{},{},{},{}\n",
-                csv_field(&e.timestamp),
-                csv_field(&e.actor),
-                csv_field(&e.action),
-                csv_field(&e.resource),
-                csv_field(detail),
-                csv_field(&outcome),
-            ));
-        }
         let mut resp_headers = HeaderMap::new();
         resp_headers.insert(
             axum::http::header::CONTENT_TYPE,
@@ -1317,7 +1321,7 @@ async fn audit_log(
             axum::http::header::CONTENT_DISPOSITION,
             axum::http::HeaderValue::from_static("attachment; filename=\"audit.csv\""),
         );
-        return (StatusCode::OK, resp_headers, csv.into_bytes());
+        return (StatusCode::OK, resp_headers, audit_csv(&page).into_bytes());
     }
 
     // JSON response
@@ -1652,24 +1656,37 @@ async fn get_job_history(
         );
     }
 
-    let history = scheduler.job_run_history(&id).await;
-    let records: Vec<_> = history.iter().map(serialize_run_record).collect();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "history": records })),
-    )
+    run_history_answer(scheduler.job_run_history(&id).await)
+}
+
+/// How a history route answers what was read: the runs, or 500 when they
+/// can't be read, never as a job that has none.
+pub(crate) fn run_history_answer(
+    read: eyre::Result<Vec<crate::hub_core::schedules::JobRunRecord>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    match read {
+        Ok(runs) => {
+            let runs: Vec<_> = runs.iter().map(serialize_run_record).collect();
+            (StatusCode::OK, Json(serde_json::json!({ "history": runs })))
+        }
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "Reading the scheduler's run history failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "The run history can't be read right now" })),
+            )
+        }
+    }
 }
 
 /// `GET /api/scheduler/history` — Get global run history across all jobs.
-async fn get_global_history(State(state): State<Arc<HubState>>) -> Json<serde_json::Value> {
-    let history = if let Some(ref scheduler) = state.scheduler {
-        let records = scheduler.run_history().await;
-        records.iter().map(serialize_run_record).collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-
-    Json(serde_json::json!({ "history": history }))
+async fn get_global_history(
+    State(state): State<Arc<HubState>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    run_history_answer(match state.scheduler {
+        Some(ref scheduler) => scheduler.run_history().await,
+        None => Ok(Vec::new()),
+    })
 }
 
 // ─── Workflow endpoints ───
@@ -3224,6 +3241,37 @@ async fn system_logs(Query(query): Query<LogsQuery>) -> (StatusCode, Json<serde_
                 Json(serde_json::json!({ "entries": lines, "count": lines.len() })),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_csv_tests {
+    use workforce_common::admin::{AuditEntry, AuditOutcome};
+
+    #[test]
+    fn cells_cannot_run_as_formulas() {
+        let entry = AuditEntry {
+            timestamp: "2026-12-23T10:00:00Z".into(),
+            actor: "=HYPERLINK(\"https://example.com\")".into(),
+            action: "@call".into(),
+            resource: "+44 7700 900123".into(),
+            detail: Some("-2+3".into()),
+            outcome: AuditOutcome::Denied,
+        };
+        let bare = AuditEntry {
+            detail: None,
+            actor: "ann".into(),
+            action: "login".into(),
+            resource: "-5".into(),
+            ..entry.clone()
+        };
+        assert_eq!(
+            super::audit_csv(&[&entry, &bare]),
+            "timestamp,actor,action,resource,detail,outcome\n\
+             \"2026-12-23T10:00:00Z\",\"'=HYPERLINK(\"\"https://example.com\"\")\",\"'@call\",\
+             \"+44 7700 900123\",\"'-2+3\",\"denied\"\n\
+             \"2026-12-23T10:00:00Z\",\"ann\",\"login\",\"-5\",\"\",\"denied\"\n"
+        );
     }
 }
 

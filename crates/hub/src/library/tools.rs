@@ -122,7 +122,10 @@ inputs, a widget's feeds) and what uses it.";
 
 const GET: &str = "One item of the Library by its id: what it is, its definition as published \
 (or its draft when never published), the newer draft when there is one, and for a feed its data \
-as kept now: columns, the first rows, when it was fetched and any error.";
+as kept now: columns, the first rows, when it was fetched and any error. A feed whose `grant` \
+names a wasm skill waits for the person to let that skill use its tools: call \
+wasm_skill.ask_grant with it, never ask them to type a command; library.preview_feed shows why \
+any other skill's feed failed.";
 
 const DEFINE_FEED: &str = "Make the person a feed: a named source of live data that widgets \
 show. A feed reads with ONE of your tools that only reads (a connector's read like \
