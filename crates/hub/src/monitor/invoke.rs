@@ -267,16 +267,17 @@ impl GovernedInvoker {
             GateOutcome::RequireApproval { trustable, .. }
                 if go_ahead
                     && !moves_money(tool)
-                    && theirs_alone(
-                        &approval_route(
-                            router,
-                            gates.agent_id.as_str(),
-                            tool,
-                            &input,
-                            trustable.then_some(self.tools.as_ref()),
-                        ),
-                        owner,
-                    ) =>
+                    && (workforce_core::computer::person_only(tool)
+                        || theirs_alone(
+                            &approval_route(
+                                router,
+                                gates.agent_id.as_str(),
+                                tool,
+                                &input,
+                                trustable.then_some(self.tools.as_ref()),
+                            ),
+                            owner,
+                        )) =>
             {
                 Go::Approved
             }

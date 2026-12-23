@@ -254,6 +254,12 @@ pub async fn act(
     click: &Click,
 ) -> Result<Value, Refusal> {
     let entry = clickable(store, person, id).await?;
+    if entry.shown_version(person, click.version) != click.version {
+        return Err(Refusal::Invalid(format!(
+            "\u{201c}{}\u{201d} has changed since you opened it; open it again.",
+            entry.name
+        )));
+    }
     let version = store
         .version(id, click.version)
         .await

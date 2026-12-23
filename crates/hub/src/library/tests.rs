@@ -2193,6 +2193,38 @@ async fn a_click_never_stands_in_for_an_approver_the_hub_names() {
     assert_eq!(asked[0].approver_user_ids, vec![BOB.to_string()]);
 }
 
+#[tokio::test]
+async fn someone_an_app_is_shared_with_clicks_only_the_version_they_are_shown() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let mut shared_feed = daily();
+    shared_feed["shared"] = json!(true);
+    let lines = fx.call(ANN, "library.define_feed", shared_feed).await;
+    let feed: Uuid = serde_json::from_value(lines.output["item"]["id"].clone()).unwrap();
+    let mut shared_app = explain_app(feed);
+    shared_app["shared"] = json!(true);
+    let made = fx.call(ANN, "library.save_app", shared_app.clone()).await;
+    assert!(made.success, "{:?}", made.error);
+    let id: Uuid = serde_json::from_value(made.output["item"]["id"].clone()).unwrap();
+    ops::publish(store, ANN, id, None, false).await.unwrap();
+    shared_app["id"] = json!(id);
+    fx.call(ANN, "library.save_app", shared_app).await;
+    let actor = Clicking::over(fx.parts.runner.tools("atlas").unwrap());
+
+    let draft = act::act(
+        store,
+        &actor,
+        BOB,
+        id,
+        &a_click_on(2, "explain", two_lines()[..1].to_vec()),
+    )
+    .await
+    .unwrap_err();
+    assert!(String::from(draft).contains("open it again"));
+    assert!(actor.router.asked.lock().unwrap().is_empty());
+    assert!(written(&fx).is_empty());
+}
+
 fn a_widget_over(owner: &str, name: &str, feeds: &[Uuid]) -> Draft {
     let parts: Vec<Value> = feeds
         .iter()
