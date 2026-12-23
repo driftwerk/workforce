@@ -70,6 +70,12 @@ impl MyBackend {
     }
 }
 
+/// Closes a connection that must not go back to the pool, without waiting long
+/// for a server that doesn't answer.
+async fn close(conn: Conn) {
+    let _ = tokio::time::timeout(CLEANUP_SLACK, conn.disconnect()).await;
+}
+
 /// Has the server take `sql` as exactly one statement, and returns what runs
 /// it. A few statements can't be prepared (`EXPLAIN FOR CONNECTION`): the
 /// server says so only once it has parsed the whole of one, so it is safe to
@@ -221,18 +227,18 @@ impl Backend for MyBackend {
         match tokio::time::timeout(timeout + CLEANUP_SLACK, read).await {
             Ok(Ok((total, stopped))) => {
                 if stopped {
-                    conn.disconnect().await.ok();
+                    close(conn).await;
                 } else {
                     conn.query_drop("COMMIT").await.ok();
                 }
                 Ok(total)
             }
             Ok(Err(e)) => {
-                conn.disconnect().await.ok();
+                close(conn).await;
                 Err(e)
             }
             Err(_) => {
-                conn.disconnect().await.ok();
+                close(conn).await;
                 Err(eyre!(
                     "query exceeded the {}ms statement timeout",
                     timeout.as_millis()
@@ -271,7 +277,7 @@ impl Backend for MyBackend {
         let rows_affected = match ran {
             Ok(rows) => rows,
             Err(e) => {
-                conn.disconnect().await.ok();
+                close(conn).await;
                 return Err(match started && !only_changes_rows(sql) {
                     true => eyre!("{e}. {MAY_BE_SAVED}"),
                     false => e,
@@ -285,14 +291,14 @@ impl Backend for MyBackend {
                 // It may have changed the session in ways the pool's reset
                 // keeps, such as its database.
                 if !only_changes_rows(sql) {
-                    conn.disconnect().await.ok();
+                    close(conn).await;
                 }
                 return Ok(ExecOutcome { rows_affected });
             }
             Ok(Err(e)) => format!("the commit failed ({e})"),
             Err(_) => "the database did not answer the commit in time".to_string(),
         };
-        conn.disconnect().await.ok();
+        close(conn).await;
         Err(eyre!(
             "{why}: whether the write was saved is not known, so check before running it again"
         ))
