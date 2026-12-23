@@ -94,9 +94,12 @@ pub struct Occurrence {
     /// The iCalendar UID, which the same event has in every calendar app.
     #[serde(skip)]
     pub uid: Option<String>,
-    /// Where else it is, when it showed once for two calendars.
+    /// Where else it is, in words, when it shows once for many calendars.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub also: Option<String>,
+    /// The other calendars it shows once for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub elsewhere: Vec<Uuid>,
 }
 
 impl Occurrence {
@@ -130,6 +133,7 @@ impl Occurrence {
             revision: event.revision,
             uid: None,
             also: None,
+            elsewhere: Vec::new(),
         }
     }
 
