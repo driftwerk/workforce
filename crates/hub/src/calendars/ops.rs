@@ -14,7 +14,7 @@ use super::combined::{self, Combined};
 use super::free::{self, Slot, Wanted};
 use super::recur::{self, Occurrence};
 use super::sources::{self, Tools};
-use super::when::{When, Window};
+use super::when::{hub_zone, When, Window};
 use super::{
     changed, refresh, Calendar, CalendarStore, Change, Kept, NewCalendar, Refused, SavedView,
     Source, Write, COLOURS, MAX_NAME,
@@ -317,22 +317,35 @@ fn google_calendars(answer: &Value, added: &[Calendar], account: &str) -> Vec<Go
         .collect()
 }
 
-/// The Google accounts the person connected for `agent`, each with its
-/// calendars.
-pub async fn google_accounts(parts: &Parts, owner: &str, agent: &str) -> Done<Vec<Account>> {
-    let added = parts.store.calendars(owner).await.map_err(|e| broken(&e))?;
+/// What to say when the person's Google account `account` isn't connected.
+pub fn not_connected(account: &str) -> String {
+    format!(
+        "Your {account} Google account isn't connected. I can start its sign-in with \
+         `connection.setup`; you'll pick the account in your browser."
+    )
+}
+
+/// The names of the Google accounts the person connected for `agent`.
+async fn google_workspaces(parts: &Parts, owner: &str, agent: &str) -> Done<Vec<String>> {
     let listed = parts
         .tools
         .read(agent, owner, "google.workspaces", json!({}))
         .await
         .map_err(|e| Refusal::Invalid(format!("Your Google accounts couldn't be listed: {e}")))?;
-    let accounts: Vec<String> = listed
+    Ok(listed
         .get("workspaces")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|a| a.as_str().map(str::to_string))
-        .collect();
+        .collect())
+}
+
+/// The Google accounts the person connected for `agent`, each with its
+/// calendars.
+pub async fn google_accounts(parts: &Parts, owner: &str, agent: &str) -> Done<Vec<Account>> {
+    let added = parts.store.calendars(owner).await.map_err(|e| broken(&e))?;
+    let accounts = google_workspaces(parts, owner, agent).await?;
     let added = &added;
     Ok(
         futures::future::join_all(accounts.into_iter().map(|account| async move {
@@ -402,6 +415,12 @@ pub async fn add(parts: &Parts, owner: &str, agent: &str, adding: Adding) -> Don
             name,
             colour,
         } => {
+            if !google_workspaces(parts, owner, agent)
+                .await?
+                .contains(&account)
+            {
+                return Err(Refusal::Missing(not_connected(&account)));
+            }
             let answer = parts
                 .tools
                 .read(
@@ -474,6 +493,22 @@ pub async fn add(parts: &Parts, owner: &str, agent: &str, adding: Adding) -> Don
             }
         }
     };
+    if matches!(new.source, Source::Google { .. }) {
+        let moved = parts
+            .store
+            .calendars(owner)
+            .await
+            .map_err(|e| broken(&e))?
+            .into_iter()
+            .find(|c| c.source == new.source && c.agent != new.agent);
+        if let Some(was) = moved {
+            let change = Change {
+                agent: Some(new.agent),
+                ..Change::default()
+            };
+            return self::change(parts.store.as_ref(), owner, was.id, change).await;
+        }
+    }
     let added = parts
         .store
         .add(&new, Utc::now())
@@ -496,7 +531,7 @@ pub async fn change(
     let change = Change {
         name: change.name.as_deref().map(named).transpose()?,
         colour: change.colour.map(coloured).transpose()?,
-        shown: change.shown,
+        ..change
     };
     let calendar = store
         .change(owner, id, &change, Utc::now())
@@ -530,6 +565,32 @@ pub async fn save_view(
         .map_err(|e| broken(&e))??;
     changed(owner).await;
     Ok(view)
+}
+
+/// Renames the owner's view `id`, or changes its calendars, keeping what
+/// isn't given.
+pub async fn change_view(
+    store: &dyn CalendarStore,
+    owner: &str,
+    id: Uuid,
+    name: Option<&str>,
+    calendars: Option<&[Uuid]>,
+) -> Done<SavedView> {
+    let was = store
+        .views(owner)
+        .await
+        .map_err(|e| broken(&e))?
+        .into_iter()
+        .find(|v| v.id == id)
+        .ok_or_else(|| Refusal::Missing("There's no such view of yours.".into()))?;
+    save_view(
+        store,
+        owner,
+        Some(id),
+        name.unwrap_or(&was.name),
+        calendars.unwrap_or(&was.calendars),
+    )
+    .await
 }
 
 pub async fn remove_view(store: &dyn CalendarStore, owner: &str, id: Uuid) -> Done<()> {
@@ -672,11 +733,33 @@ fn bounded(text: &str, max: usize, what: &str) -> Done<String> {
         .ok_or_else(|| Refusal::Invalid(format!("Keep the {what} to {max} characters.")))
 }
 
+/// `when`, in the zone `was` is in (else the hub's) when it names none, so
+/// a repeat keeps its local time.
+fn zoned(when: When, was: When) -> When {
+    match when {
+        When::Timed {
+            start,
+            end,
+            zone: None,
+        } => When::Timed {
+            start,
+            end,
+            zone: Some(match was {
+                When::Timed {
+                    zone: Some(zone), ..
+                } => zone,
+                _ => hub_zone(),
+            }),
+        },
+        _ => when,
+    }
+}
+
 /// `kept` with `fields` given it; a rule is checked against its time.
 fn given(kept: Kept, fields: &Fields) -> Done<Kept> {
     let when = fields
         .when
-        .unwrap_or(kept.when)
+        .map_or(kept.when, |w| zoned(w, kept.when))
         .checked()
         .map_err(Refusal::Invalid)?;
     let title = match &fields.title {
@@ -782,6 +865,23 @@ pub async fn create_event(
     occurrence_of(calendar, kept, None)
 }
 
+/// `key` when it names an occurrence of the series `series` (its first is
+/// the series itself) that is still there.
+fn occurrence_in(series: &[Kept], master: &Kept, key: DateTime<Utc>) -> Done<DateTime<Utc>> {
+    let rule = recur::Rule {
+        lines: master.rrule.iter().cloned().collect(),
+        ..recur::Rule::default()
+    };
+    let there = !master.skipped.contains(&key)
+        && (series.iter().any(|k| k.occurrence == Some(key))
+            || recur::occurs(master.when, &rule, key));
+    there.then_some(key).ok_or_else(|| {
+        Refusal::Missing(
+            "That isn't one of the event's occurrences; calendar.events gives them.".into(),
+        )
+    })
+}
+
 /// The writes that make `fields` true of `scope` of the series `series`
 /// (its first is the series itself), at occurrence `key`.
 pub(super) fn edits(
@@ -796,10 +896,14 @@ pub(super) fn edits(
         .cloned()
         .ok_or_else(|| Refusal::from(Refused::Missing))?;
     let first = master.when.key();
-    let scope = match (master.rrule.is_some(), key) {
-        (false, _) | (true, None) => Scope::All,
-        (true, Some(k)) if k == first && scope == Scope::Following => Scope::All,
-        (true, Some(_)) => scope,
+    let key = match (master.rrule.is_some(), key) {
+        (true, Some(k)) => Some(occurrence_in(series, &master, k)?),
+        _ => None,
+    };
+    let scope = match key {
+        None => Scope::All,
+        Some(k) if k == first && scope == Scope::Following => Scope::All,
+        Some(_) => scope,
     };
     let key = key.unwrap_or(first);
     let occurrence_when = series
@@ -868,7 +972,7 @@ pub(super) fn edits(
                     given(
                         Kept {
                             id: Uuid::new_v4(),
-                            when: occurrence_when,
+                            when: master.when.moved_to(key),
                             rrule: Some(rest),
                             skipped: master
                                 .skipped
@@ -906,6 +1010,10 @@ pub(super) fn removals(
         .find(|k| k.series.is_none())
         .cloned()
         .ok_or_else(|| Refusal::from(Refused::Missing))?;
+    let key = match (master.rrule.is_some(), key) {
+        (true, Some(k)) => Some(occurrence_in(series, &master, k)?),
+        _ => None,
+    };
     Ok(match (master.rrule.as_deref(), key, scope) {
         (Some(_), Some(k), Scope::This) => vec![Write::Skip {
             series: master.id,
@@ -998,16 +1106,62 @@ pub async fn edit_event(
     )
 }
 
+/// Brings back the occurrence `key` of the series `id` that was removed on
+/// its own: what Undo of that removal does.
+pub async fn restore_occurrence(
+    store: &dyn CalendarStore,
+    owner: &str,
+    calendar: Uuid,
+    id: Uuid,
+    key: DateTime<Utc>,
+) -> Done<Occurrence> {
+    let series = series_at(store, owner, calendar, id, None).await?;
+    let master = series
+        .iter()
+        .find(|k| k.series.is_none())
+        .cloned()
+        .ok_or_else(|| Refusal::from(Refused::Missing))?;
+    if !master.skipped.contains(&key) {
+        return Err(Refusal::Missing(
+            "That occurrence wasn't removed, so there's nothing to bring back.".into(),
+        ));
+    }
+    let restored = Kept {
+        skipped: master
+            .skipped
+            .iter()
+            .copied()
+            .filter(|s| *s != key)
+            .collect(),
+        ..master
+    };
+    store
+        .apply(owner, calendar, &[Write::Update(restored)], Utc::now())
+        .await
+        .map_err(|e| broken(&e))??;
+    changed(owner).await;
+    let series = store.series(calendar, id).await.map_err(|e| broken(&e))?;
+    occurrence_of(calendar, series, Some(key))
+}
+
+/// Which occurrences of an event a removal is for, made only while it is
+/// still at `revision` when one is given.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Removal {
+    pub scope: Scope,
+    pub occurrence: Option<DateTime<Utc>>,
+    pub revision: Option<i32>,
+}
+
 pub async fn delete_event(
     store: &dyn CalendarStore,
     owner: &str,
     calendar: Uuid,
     id: Uuid,
-    scope: Scope,
-    key: Option<DateTime<Utc>>,
+    removal: Removal,
 ) -> Done<()> {
-    let series = series_at(store, owner, calendar, id, None).await?;
-    let writes = removals(&series, scope, key)?;
+    let series = series_at(store, owner, calendar, id, removal.revision).await?;
+    let writes = removals(&series, removal.scope, removal.occurrence)?;
     store
         .apply(owner, calendar, &writes, Utc::now())
         .await

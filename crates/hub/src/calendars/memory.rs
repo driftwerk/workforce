@@ -174,6 +174,9 @@ impl CalendarStore for MemoryCalendars {
                 if let Some(shown) = change.shown {
                     c.shown = shown;
                 }
+                if let Some(agent) = &change.agent {
+                    c.agent.clone_from(agent);
+                }
                 c.updated_at = at;
                 c.clone()
             }))
@@ -199,7 +202,13 @@ impl CalendarStore for MemoryCalendars {
             .events
             .iter()
             .filter(|e| e.series.is_none() && calendars.contains(&e.calendar))
-            .filter(|e| may_fall(e, from, to))
+            .filter(|e| {
+                may_fall(e, from, to)
+                    || held
+                        .events
+                        .iter()
+                        .any(|o| o.series == Some(e.id) && may_fall(o, from, to))
+            })
             .cloned()
             .collect();
         let changed = held
@@ -407,18 +416,19 @@ impl CalendarStore for MemoryCalendars {
         Ok(match settled {
             Settled::Fetched {
                 events,
+                note,
                 etag,
                 modified,
                 items: given,
                 at,
                 next_at,
             } => {
-                let changed = s.events.as_ref() != Some(events) || s.error.is_some();
+                let changed = s.events.as_ref() != Some(events) || s.error != *note;
                 if let Some(given) = given {
                     items.insert(calendar, given.clone());
                 }
                 s.events = Some(events.clone());
-                s.error = None;
+                s.error.clone_from(note);
                 s.failures = 0;
                 s.fetched_at = Some(*at);
                 s.next_at = *next_at;
@@ -544,28 +554,52 @@ impl OwnedRows for MemoryCalendars {
 
     async fn reassign(&self, from: &str, into: &str) -> Result<()> {
         let mut held = self.held();
-        let theirs: Vec<Uuid> = held
+        let same: HashMap<Uuid, Uuid> = held
             .calendars
             .iter()
             .filter(|c| c.owner == from)
-            .filter(|c| held.same_source(into, &c.source).is_some())
-            .map(|c| c.id)
+            .filter_map(|c| Some((c.id, held.same_source(into, &c.source)?.id)))
             .collect();
-        held.drop_calendars(&theirs);
+        for v in held.views.iter_mut().filter(|v| v.owner == from) {
+            for c in &mut v.calendars {
+                *c = same.get(c).copied().unwrap_or(*c);
+            }
+        }
+        held.drop_calendars(&same.keys().copied().collect::<Vec<_>>());
+        let next = |positions: &mut dyn Iterator<Item = i32>| positions.max().map_or(0, |p| p + 1);
+        let calendars_from = next(
+            &mut held
+                .calendars
+                .iter()
+                .filter(|c| c.owner == into)
+                .map(|c| c.position),
+        );
         for c in held.calendars.iter_mut().filter(|c| c.owner == from) {
             c.owner = into.to_string();
+            c.position += calendars_from;
         }
-        let taken: Vec<String> = held
+        let mut names: Vec<String> = held
             .views
             .iter()
             .filter(|v| v.owner == into)
             .map(|v| v.name.clone())
             .collect();
-        let mut names = taken;
-        for v in held.views.iter_mut().filter(|v| v.owner == from) {
+        let mut position = next(
+            &mut held
+                .views
+                .iter()
+                .filter(|v| v.owner == into)
+                .map(|v| v.position),
+        );
+        let mut moving: Vec<&mut SavedView> =
+            held.views.iter_mut().filter(|v| v.owner == from).collect();
+        moving.sort_by_key(|v| v.position);
+        for v in moving {
             v.name = crate::library::free_name(&v.name, &names);
             names.push(v.name.clone());
             v.owner = into.to_string();
+            v.position = position;
+            position += 1;
         }
         Ok(())
     }

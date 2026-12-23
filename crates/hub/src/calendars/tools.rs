@@ -15,7 +15,7 @@ use workforce_agent::tools::view::{ApprovalView, FieldKind, FieldSpec, Undo, Vie
 use workforce_agent::tools::{Reach, Tool, ToolResult};
 
 use super::free::Wanted;
-use super::ops::{self, reference, Adding, Edit, Parts, Scope, Teammates};
+use super::ops::{self, reference, Adding, Edit, Fields, Parts, Removal, Scope, Teammates};
 use super::recur::Occurrence;
 use super::sources::READ_FOR;
 use super::when::{hub_zone, instant, When, Window, Zone};
@@ -137,9 +137,9 @@ email in `people` and their Google free/busy counts too, read through the Google
 
 const CONNECT: &str = "Add a calendar to the person's Desk: `{desk: {name, colour}}` makes a new \
 calendar kept in Desk; `{google: {account, calendar, name?, colour?}}` adds one of a connected \
-Google account's calendars (calendar.list with google: true shows them; connect a Google account \
-with the connections tools first); `{ics: {url, name, every_secs?}}` subscribes to a calendar link \
-(webcal, https), checked every 900, 3600 (default) or 86400 seconds; `{mac: {calendar, name?, \
+Google account's calendars (with no `calendar`, it lists that account's calendars; connecting one \
+already added moves it to this agent); `{ics: {url, name, every_secs?}}` subscribes to a calendar \
+link (webcal, https), checked every 900, 3600 (default) or 86400 seconds; `{mac: {calendar, name?, \
 colour?}}` adds a calendar of the Mac Desk runs on (calendar.list with mac: true shows them); \
 `{icloud: {calendar, name?, colour?}}` adds one of their Apple ID's iCloud calendars, once they \
 connected iCloud in Desk (Calendars › Add a calendar › iCloud by password: never ask for the \
@@ -150,24 +150,30 @@ const CHANGE: &str = "Rename a calendar, give it another colour (1 to 8), show o
 stay where they are).";
 
 const SAVE_VIEW: &str = "Keep a named view of some of the person's calendars (their refs), shown \
-together in Desk. Pass `id` to change one, and `remove: true` to remove it.";
+together in Desk. Pass `id` to change one (only what's given changes), and `remove: true` to remove it.";
 
 const CREATE: &str = "Put an event on one of the person's calendars. `when` is {start, end, \
-zone?} with times, or {date, until} for whole days (until is the day after the last). A Desk \
-calendar can repeat it (`rrule`, like FREQ=WEEKLY;BYDAY=MO) and holds it at once; on a Google, \
-Mac or iCloud calendar it waits for the person's go-ahead, and on Google `invite` sends \
+zone?} with times (like 2026-12-24T14:00, read in `zone`, else the hub's), or {date, until} for \
+whole days (until is the day after the last). `hold: true` keeps the time as busy, titled \
+\"… (hold)\", with no guests. A Desk calendar can repeat it (`rrule`, like FREQ=WEEKLY;BYDAY=MO) \
+and saves it at once; on a Google, Mac or iCloud calendar it waits for the person's go-ahead, and \
+on Google `invite` sends \
 invitations to those emails.";
 
 const UPDATE: &str = "Change an event: give only what changes. For a repeating Desk event, \
 `occurrence` (its start as calendar.events gives it) with `scope` this, following or all; \
 `revision` stops it when the event changed meanwhile. On Google, `event` is the occurrence's id \
-for that one, or its `series` for all. On a Mac or iCloud calendar, `event` with `occurrence` and \
-`scope` as for Desk. Outside Desk it waits for the person's go-ahead.";
+to change that one, or `series` with `scope: all` to change every occurrence. On a Mac or iCloud \
+calendar, `event` with `occurrence` and `scope` as for Desk. Outside Desk it waits for the \
+person's go-ahead.";
 
-const DELETE: &str =
-    "Remove an event. For a repeating Desk event, `occurrence` with `scope` this, \
-following or all (Mac and iCloud alike). On Google, `event` is the occurrence's id or its \
-`series`. Outside Desk it waits for the person's go-ahead.";
+const DELETE: &str = "Remove an event. For a repeating Desk, Mac or iCloud event, `occurrence` \
+with `scope` this, following or all; `revision` stops it when a Desk event changed meanwhile. On \
+Google, `event` is the occurrence's id to remove that one, or `series` with `scope: all` to remove \
+every occurrence. Outside Desk it waits for the person's go-ahead.";
+
+const GOOGLE_FOLLOWING: &str = "On Google, change one occurrence (`event`, scope this) or every \
+occurrence (`series`, scope all); \"this and following\" is for Desk calendars.";
 
 const EVENT_VIEW: ViewSpec = ViewSpec {
     one: "add an event",
@@ -188,6 +194,8 @@ const UPDATE_VIEW: ViewSpec = ViewSpec {
     many: "change {n} events",
     fields: &[
         FieldSpec::new("Event", FieldKind::Ref, &["/event"]),
+        FieldSpec::new("Series", FieldKind::Ref, &["/series"]),
+        FieldSpec::new("Which", FieldKind::Text, &["/scope"]),
         FieldSpec::new("Title", FieldKind::Text, &["/title"]),
         FieldSpec::new("Starts", FieldKind::Date, &["/when/start", "/when/date"]),
         FieldSpec::new("Ends", FieldKind::Date, &["/when/end", "/when/until"]),
@@ -199,7 +207,11 @@ const UPDATE_VIEW: ViewSpec = ViewSpec {
 const DELETE_VIEW: ViewSpec = ViewSpec {
     one: "remove an event",
     many: "remove {n} events",
-    fields: &[FieldSpec::new("Event", FieldKind::Ref, &["/event"])],
+    fields: &[
+        FieldSpec::new("Event", FieldKind::Ref, &["/event"]),
+        FieldSpec::new("Series", FieldKind::Ref, &["/series"]),
+        FieldSpec::new("Which", FieldKind::Text, &["/scope"]),
+    ],
     undo: Undo::Delete,
     ..EVENT_VIEW
 };
@@ -259,8 +271,7 @@ struct ChangeInput {
 struct ViewInput {
     id: Option<Uuid>,
     name: Option<String>,
-    #[serde(default)]
-    calendars: Vec<String>,
+    calendars: Option<Vec<String>>,
     #[serde(default)]
     remove: bool,
 }
@@ -274,6 +285,8 @@ struct EventInput {
     edit: Edit,
     #[serde(default)]
     invite: Vec<String>,
+    #[serde(default)]
+    hold: bool,
 }
 
 fn input<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, String> {
@@ -287,6 +300,60 @@ fn ids(refs: &[String]) -> Result<Vec<Uuid>, String> {
 fn window(given: &WindowInput) -> Result<Window, String> {
     let zone = given.zone.unwrap_or_else(hub_zone);
     Window::new(instant(&given.from, zone)?, instant(&given.to, zone)?, zone)
+}
+
+/// `given` with its `when`'s times read in its zone (else the hub's), and
+/// that zone kept so a repeat holds its local time.
+fn with_instants(given: &Value) -> Result<Value, String> {
+    let mut given = given.clone();
+    if let Some(when) = given
+        .get_mut("when")
+        .and_then(Value::as_object_mut)
+        .filter(|w| w.contains_key("start"))
+    {
+        let zone = match when.get("zone").and_then(Value::as_str) {
+            Some(name) => name.parse::<Zone>()?,
+            None => hub_zone(),
+        };
+        for key in ["start", "end"] {
+            if let Some(text) = when.get(key).and_then(Value::as_str) {
+                let at = instant(text, zone)?;
+                when.insert(key.into(), json!(at.to_rfc3339()));
+            }
+        }
+        when.insert("zone".into(), json!(zone.name()));
+    }
+    Ok(given)
+}
+
+/// `ask` as the hold it asks for: busy, titled as a hold, with no guests.
+fn held(ask: EventInput, op: Op) -> Result<EventInput, String> {
+    match (ask.hold, op) {
+        (false, _) => Ok(ask),
+        (true, Op::Create) if ask.invite.is_empty() => {
+            let title = ask
+                .edit
+                .fields
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map_or_else(|| "Hold".to_string(), |t| format!("{t} (hold)"));
+            Ok(EventInput {
+                edit: Edit {
+                    fields: Fields {
+                        title: Some(title),
+                        busy: Some(true),
+                        ..ask.edit.fields
+                    },
+                    ..ask.edit
+                },
+                ..ask
+            })
+        }
+        (true, Op::Create) => Err("A hold has no guests; leave out `invite`.".into()),
+        (true, _) => Err("Only a new event can be a hold.".into()),
+    }
 }
 
 /// An occurrence as an agent reads it: its times in `zone`.
@@ -393,6 +460,22 @@ impl CalendarTool {
                 }))
             }
             Op::Connect => {
+                if let Some(account) = given
+                    .pointer("/google/account")
+                    .and_then(Value::as_str)
+                    .filter(|_| given.pointer("/google/calendar").is_none())
+                {
+                    let found = ops::google_accounts(parts, person, &self.agent)
+                        .await
+                        .map_err(ops::Refusal::said)?
+                        .into_iter()
+                        .find(|a| a.account == account)
+                        .ok_or_else(|| ops::not_connected(account))?;
+                    return Ok(json!({
+                        "account": found,
+                        "said": "Connect one of these with google: {account, calendar}.",
+                    }));
+                }
                 let adding: Adding = input(given)?;
                 let added = ops::add(parts, person, &self.agent, adding)
                     .await
@@ -426,9 +509,23 @@ impl CalendarTool {
                         Ok(json!({ "said": "Removed the view." }))
                     }
                     (true, None) => Err("Say which view to remove (`id`).".into()),
-                    (false, id) => {
+                    (false, Some(id)) => {
+                        let calendars = ask.calendars.as_deref().map(ids).transpose()?;
+                        let view = ops::change_view(
+                            store,
+                            person,
+                            id,
+                            ask.name.as_deref(),
+                            calendars.as_deref(),
+                        )
+                        .await
+                        .map_err(ops::Refusal::said)?;
+                        Ok(json!({ "view": view }))
+                    }
+                    (false, None) => {
                         let name = ask.name.unwrap_or_default();
-                        let view = ops::save_view(store, person, id, &name, &ids(&ask.calendars)?)
+                        let calendars = ids(ask.calendars.as_deref().unwrap_or_default())?;
+                        let view = ops::save_view(store, person, None, &name, &calendars)
                             .await
                             .map_err(ops::Refusal::said)?;
                         Ok(json!({ "view": view }))
@@ -452,7 +549,8 @@ impl CalendarTool {
     }
 
     async fn write(&self, person: &str, parts: &Parts, given: &Value) -> Result<Value, String> {
-        let ask: EventInput = input(given)?;
+        let ask = held(input::<EventInput>(&with_instants(given)?)?, self.op)?;
+        let scope = given.get("scope").map(|_| ask.edit.scope);
         let (claimed, id) = referred(&ask.calendar)?;
         let calendar = parts
             .store
@@ -475,10 +573,10 @@ impl CalendarTool {
         }
         match &calendar.source {
             Source::Desk => self.write_desk(person, parts, &calendar, ask).await,
-            Source::Google {
-                account,
-                calendar: remote,
-            } => self.write_google(person, parts, account, remote, ask).await,
+            Source::Google { .. } => {
+                self.write_google(person, parts, &calendar, ask, scope)
+                    .await
+            }
             Source::Mac { .. } | Source::Caldav { .. } => {
                 self.write_elsewhere(person, parts, &calendar, ask).await
             }
@@ -592,29 +690,37 @@ impl CalendarTool {
                 Ok(json!({ "occurrence": told(&changed, zone) }))
             }
             _ => {
-                ops::delete_event(
-                    store,
-                    person,
-                    calendar.id,
-                    event()?,
-                    ask.edit.scope,
-                    ask.edit.occurrence,
-                )
-                .await
-                .map_err(ops::Refusal::said)?;
+                let removal = Removal {
+                    scope: ask.edit.scope,
+                    occurrence: ask.edit.occurrence,
+                    revision: ask.edit.revision,
+                };
+                ops::delete_event(store, person, calendar.id, event()?, removal)
+                    .await
+                    .map_err(ops::Refusal::said)?;
                 Ok(json!({ "said": "Removed the event." }))
             }
         }
     }
 
+    /// Writes to the Google calendar `calendar` with the agent it reads
+    /// with, whose connection holds its account. `scope` is the one the
+    /// call named, if it did.
     async fn write_google(
         &self,
         person: &str,
         parts: &Parts,
-        account: &str,
-        remote: &str,
+        calendar: &Calendar,
         ask: EventInput,
+        scope: Option<Scope>,
     ) -> Result<Value, String> {
+        let Source::Google {
+            account,
+            calendar: remote,
+        } = &calendar.source
+        else {
+            return Err(format!("\"{}\" isn't a Google calendar.", calendar.name));
+        };
         let fields = &ask.edit.fields;
         if fields.rrule.is_some() {
             return Err(
@@ -643,12 +749,11 @@ impl CalendarTool {
             put("attendees", json!(ask.invite));
             put("send_updates", json!("all"));
         }
-        let event = || {
-            ask.series
-                .clone()
-                .filter(|_| ask.edit.scope == Scope::All)
-                .or_else(|| ask.event.clone())
-                .ok_or_else(|| "Say which event (`event`).".to_string())
+        let event = || match (scope, &ask.event, &ask.series) {
+            (Some(Scope::Following), _, _) => Err(GOOGLE_FOLLOWING.to_string()),
+            (Some(Scope::All), _, Some(series)) | (_, None, Some(series)) => Ok(series.clone()),
+            (_, Some(event), _) => Ok(event.clone()),
+            (_, None, None) => Err("Say which event (`event`).".to_string()),
         };
         let tool = match self.op {
             Op::Create => {
@@ -668,7 +773,10 @@ impl CalendarTool {
                 "google.calendar.delete"
             }
         };
-        let done = parts.tools.write(&self.agent, person, tool, args).await?;
+        let done = parts
+            .tools
+            .write(&calendar.agent, person, tool, args)
+            .await?;
         super::changed(person).await;
         Ok(json!({ "google": done, "said": "Done in Google Calendar." }))
     }
@@ -718,7 +826,8 @@ impl Tool for CalendarTool {
             "rrule": { "type": "string", "description": "Desk calendars: how it repeats, like FREQ=WEEKLY;BYDAY=MO; empty stops it repeating" },
             "invite": { "type": "array", "items": { "type": "string" }, "description": "Google calendars: emails to invite" },
             "event": text,
-            "series": { "type": "string", "description": "Google: the series id, to change every occurrence" },
+            "hold": { "type": "boolean", "description": "Keep the time as busy, titled as a hold, with no guests" },
+            "series": { "type": "string", "description": "Google: the series id, with scope all, to change every occurrence" },
             "occurrence": { "type": "string", "description": "Desk: the occurrence's start, as calendar.events gives it" },
             "scope": { "type": "string", "enum": ["this", "following", "all"] },
             "revision": { "type": "integer" }
@@ -754,7 +863,7 @@ impl Tool for CalendarTool {
             }
             Op::Connect => json!({ "type": "object", "properties": {
                 "desk": { "type": "object", "properties": { "name": text, "colour": { "type": "integer" } }, "required": ["name"] },
-                "google": { "type": "object", "properties": { "account": text, "calendar": text, "name": text, "colour": { "type": "integer" } }, "required": ["account", "calendar"] },
+                "google": { "type": "object", "properties": { "account": text, "calendar": text, "name": text, "colour": { "type": "integer" } }, "required": ["account"] },
                 "ics": { "type": "object", "properties": { "url": text, "name": text, "every_secs": { "type": "integer", "enum": [900, 3600, 86400] } }, "required": ["url", "name"] },
                 "mac": { "type": "object", "properties": { "calendar": text, "name": text, "colour": { "type": "integer" } }, "required": ["calendar"] },
                 "icloud": { "type": "object", "properties": { "calendar": text, "name": text, "colour": { "type": "integer" } }, "required": ["calendar"] }
@@ -770,13 +879,13 @@ impl Tool for CalendarTool {
                 "id": text, "name": text, "calendars": refs, "remove": { "type": "boolean" }
             } }),
             Op::Create => {
-                json!({ "type": "object", "properties": pick(&["calendar", "title", "when", "notes", "location", "busy", "rrule", "invite"]), "required": ["calendar", "title", "when"] })
+                json!({ "type": "object", "properties": pick(&["calendar", "title", "when", "notes", "location", "busy", "rrule", "invite", "hold"]), "required": ["calendar", "title", "when"] })
             }
             Op::Update => {
-                json!({ "type": "object", "properties": pick(&["calendar", "event", "series", "occurrence", "scope", "revision", "title", "when", "notes", "location", "busy", "rrule", "invite"]), "required": ["calendar", "event"] })
+                json!({ "type": "object", "properties": pick(&["calendar", "event", "series", "occurrence", "scope", "revision", "title", "when", "notes", "location", "busy", "rrule", "invite"]), "required": ["calendar"] })
             }
             Op::Delete => {
-                json!({ "type": "object", "properties": pick(&["calendar", "event", "series", "occurrence", "scope"]), "required": ["calendar", "event"] })
+                json!({ "type": "object", "properties": pick(&["calendar", "event", "series", "occurrence", "scope", "revision"]), "required": ["calendar"] })
             }
         }
     }

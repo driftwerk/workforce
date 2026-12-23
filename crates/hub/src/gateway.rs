@@ -1870,8 +1870,15 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         .chain(deliveries.then(|| workforce_common::channels::desk::DeskSignal::Notices.feature()))
         .chain(deliveries.then_some(crate::notices::HISTORY_FEATURE))
         .chain(
-            (deliveries && crate::desk_driver::desk().is_some())
-                .then_some(workforce_desk::needs_you::FEATURE),
+            (deliveries && crate::desk_driver::desk().is_some()).then_some(
+                [
+                    workforce_desk::needs_you::FEATURE,
+                    workforce_desk::needs_you::SOURCES_FEATURE,
+                ]
+                .into_iter(),
+            )
+            .into_iter()
+            .flatten(),
         )
         .chain((deliveries && crate::sealed::installed().is_some()).then_some(crate::sealed::FEATURE))
         .chain(

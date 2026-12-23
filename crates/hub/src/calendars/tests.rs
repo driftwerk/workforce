@@ -110,6 +110,14 @@ fn kept(calendar: Uuid, title: &str, when: When) -> Kept {
     }
 }
 
+fn removal(scope: Scope, occurrence: Option<DateTime<Utc>>) -> ops::Removal {
+    ops::Removal {
+        scope,
+        occurrence,
+        revision: None,
+    }
+}
+
 async fn added(store: &dyn CalendarStore, new: NewCalendar) -> Calendar {
     store.add(&new, at(0)).await.unwrap().unwrap()
 }
@@ -609,14 +617,16 @@ async fn contract(store: &dyn CalendarStore) {
             until: day(2026, 12, 26),
         },
     );
-    let fetched = |n: i64| Settled::Fetched {
+    let noting = |n: i64, note: Option<&str>| Settled::Fetched {
         events: vec![holiday.clone()],
+        note: note.map(str::to_string),
         etag: Some("v1".into()),
         modified: None,
         items: None,
         at: at(n),
         next_at: at(n + 60),
     };
+    let fetched = |n: i64| noting(n, None);
     assert!(store.settle(feed.id, &fetched(12)).await.unwrap());
     assert!(
         !store.settle(feed.id, &fetched(13)).await.unwrap(),
@@ -654,15 +664,49 @@ async fn contract(store: &dyn CalendarStore) {
         .unwrap();
     assert_eq!(due[0].etag.as_deref(), Some("v1"));
 
+    let noted = noting(
+        263,
+        Some("It names time zones Desk doesn't know (Mars), so their times are read as UTC."),
+    );
+    assert!(
+        store.settle(feed.id, &noted).await.unwrap(),
+        "a new note is a change"
+    );
+    let snap = store.snapshots(&[feed.id]).await.unwrap().remove(0);
+    assert_eq!((snap.failures, snap.error.is_some()), (0, true));
+
     let clash = added(store, new_calendar(BOB, Source::Desk, "Bob's")).await;
+    let bobs_work = store
+        .calendars(BOB)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.source == google("work", "primary"))
+        .unwrap();
     store
-        .save_view(BOB, None, "All", &[clash.id], at(14))
+        .save_view(BOB, None, "All", &[clash.id, bobs_work.id], at(14))
         .await
         .unwrap()
         .unwrap();
     store.reassign(BOB, ANN).await.unwrap();
     let mine = store.calendars(ANN).await.unwrap();
     assert!(mine.iter().any(|c| c.id == clash.id));
+    let moved_view = store
+        .views(ANN)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|v| v.name == "All (2)")
+        .unwrap();
+    assert_eq!(
+        moved_view.calendars,
+        [clash.id, work.id],
+        "a view of a calendar both had now shows the one kept"
+    );
+    assert!(
+        mine.iter().map(|c| c.position).max() > Some(2),
+        "what was handed on comes after what they had"
+    );
     assert_eq!(
         mine.iter()
             .filter(|c| c.source == google("work", "primary"))
@@ -758,7 +802,7 @@ async fn two_replicas_never_take_the_same_link() {
 #[derive(Default)]
 struct FakeTools {
     answers: HashMap<&'static str, Result<Value, String>>,
-    calls: Mutex<Vec<(String, Value)>>,
+    calls: Mutex<Vec<(String, String, Value)>>,
 }
 
 impl FakeTools {
@@ -774,13 +818,26 @@ impl FakeTools {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(t, _)| t == tool)
-            .map(|(_, args)| args.clone())
+            .filter(|(_, t, _)| t == tool)
+            .map(|(_, _, args)| args.clone())
             .collect()
     }
 
-    fn answer(&self, tool: &str, args: Value) -> Result<Value, String> {
-        self.calls.lock().unwrap().push((tool.to_string(), args));
+    fn agents(&self, tool: &str) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, t, _)| t == tool)
+            .map(|(agent, _, _)| agent.clone())
+            .collect()
+    }
+
+    fn answer(&self, agent: &str, tool: &str, args: Value) -> Result<Value, String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((agent.to_string(), tool.to_string(), args));
         self.answers
             .get(tool)
             .cloned()
@@ -790,12 +847,12 @@ impl FakeTools {
 
 #[async_trait]
 impl Tools for FakeTools {
-    async fn read(&self, _: &str, _: &str, tool: &str, args: Value) -> Result<Value, String> {
-        self.answer(tool, args)
+    async fn read(&self, agent: &str, _: &str, tool: &str, args: Value) -> Result<Value, String> {
+        self.answer(agent, tool, args)
     }
 
-    async fn write(&self, _: &str, _: &str, tool: &str, args: Value) -> Result<Value, String> {
-        self.answer(tool, args)
+    async fn write(&self, agent: &str, _: &str, tool: &str, args: Value) -> Result<Value, String> {
+        self.answer(agent, tool, args)
     }
 }
 
@@ -912,6 +969,14 @@ fn parts_at(tools: FakeTools, dav: Dav) -> (Parts, Arc<FakeTools>) {
         },
         tools,
     )
+}
+
+/// An iCloud no test's calendar reaches.
+fn no_icloud() -> Icloud {
+    Icloud {
+        dav: Dav::icloud(),
+        keys: Arc::new(HeldKeys::default()),
+    }
 }
 
 fn parts(tools: FakeTools) -> (Parts, Arc<FakeTools>) {
@@ -1071,7 +1136,7 @@ async fn a_repeating_desk_event_changes_for_one_the_rest_or_all() {
     );
     assert_eq!(titled(&all, "Review").len(), 3);
 
-    ops::delete_event(store, ANN, desk.id, id, Scope::This, Some(first))
+    ops::delete_event(store, ANN, desk.id, id, removal(Scope::This, Some(first)))
         .await
         .unwrap();
     let all = shown().await;
@@ -1108,10 +1173,10 @@ async fn a_repeating_desk_event_changes_for_one_the_rest_or_all() {
     assert!(titled(&all, "Review (long)").is_empty());
 
     assert!(matches!(
-        ops::delete_event(store, BOB, desk.id, id, Scope::All, None).await,
+        ops::delete_event(store, BOB, desk.id, id, removal(Scope::All, None)).await,
         Err(Refusal::Missing(_))
     ));
-    ops::delete_event(store, ANN, desk.id, id, Scope::All, None)
+    ops::delete_event(store, ANN, desk.id, id, removal(Scope::All, None))
         .await
         .unwrap();
     assert_eq!(shown().await.len(), 2);
@@ -1119,13 +1184,19 @@ async fn a_repeating_desk_event_changes_for_one_the_rest_or_all() {
 
 #[tokio::test]
 async fn adding_a_calendar_checks_its_name_colour_link_and_google_access() {
-    let (parts, tools) = parts(FakeTools::with([(
-        "google.calendar.calendars",
-        Ok(json!({ "items": [
-            { "id": "primary@example.com", "summary": "Me", "accessRole": "owner", "backgroundColor": "#4285f4", "primary": true },
-            { "id": "team@example.com", "summary": "Team", "accessRole": "reader", "backgroundColor": "#0b8043" }
-        ] })),
-    )]));
+    let (parts, tools) = parts(FakeTools::with([
+        (
+            "google.workspaces",
+            Ok(json!({ "workspaces": ["work"], "default": "work" })),
+        ),
+        (
+            "google.calendar.calendars",
+            Ok(json!({ "items": [
+                { "id": "primary@example.com", "summary": "Me", "accessRole": "owner", "backgroundColor": "#4285f4", "primary": true },
+                { "id": "team@example.com", "summary": "Team", "accessRole": "reader", "backgroundColor": "#0b8043" }
+            ] })),
+        ),
+    ]));
     let google_add = |calendar: &str| Adding::Google {
         account: "work".into(),
         calendar: calendar.into(),
@@ -1145,6 +1216,30 @@ async fn adding_a_calendar_checks_its_name_colour_link_and_google_access() {
     );
     let again = ops::add(&parts, ANN, "atlas", google_add("team@example.com")).await;
     assert!(matches!(again, Err(Refusal::Invalid(said)) if said.contains("already")));
+    let moved = ops::add(&parts, ANN, "scout", google_add("team"))
+        .await
+        .unwrap();
+    assert_eq!(
+        (moved.id, moved.agent.as_str()),
+        (team.id, "scout"),
+        "connecting it again moves it to the agent that did"
+    );
+    let home = ops::add(
+        &parts,
+        ANN,
+        "atlas",
+        Adding::Google {
+            account: "home".into(),
+            calendar: "team".into(),
+            name: None,
+            colour: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(&home, Err(Refusal::Missing(said)) if said.contains("home Google account isn't connected")),
+        "{home:?}"
+    );
     let ics = |url: &str, every_secs| Adding::Ics {
         url: url.into(),
         name: "Holidays".into(),
@@ -1216,10 +1311,7 @@ async fn a_link_is_fetched_kept_and_tried_again_later_when_it_fails() {
         etag: Some("v1".into()),
         modified: None,
     })]));
-    let icloud = Icloud {
-        dav: Dav::icloud(),
-        keys: Arc::new(HeldKeys::default()),
-    };
+    let icloud = no_icloud();
     assert_eq!(refresh::pass(&store, &links, &icloud).await.unwrap(), 1);
     let snap = store.snapshots(&[feed.id]).await.unwrap().remove(0);
     assert_eq!(snap.events.map(|e| e.len()), Some(3));
@@ -1426,6 +1518,703 @@ async fn agents_list_calendars_with_refs_and_the_google_calendars_they_could_add
     assert_eq!(accounts.len(), 2);
     assert_eq!(accounts[0]["calendars"][0]["added"], json!(work.id));
     assert!(accounts[1]["calendars"][0].get("added").is_none());
+}
+
+const REPEATS: &str = "BEGIN:VCALENDAR\r
+VERSION:2.0\r
+PRODID:-//test//EN\r
+BEGIN:VEVENT\r
+UID:birthday@example.com\r
+DTSTART;VALUE=DATE:20261225\r
+DTEND;VALUE=DATE:20261226\r
+RRULE:FREQ=YEARLY;UNTIL=20281225\r
+SUMMARY:Birthday\r
+END:VEVENT\r
+BEGIN:VEVENT\r
+UID:sync@example.com\r
+DTSTART;TZID=Europe/London:20261201T090000\r
+DTEND;TZID=Europe/London:20261201T093000\r
+RRULE:FREQ=WEEKLY;UNTIL=20261215T090000\r
+SUMMARY:Sync\r
+END:VEVENT\r
+BEGIN:VEVENT\r
+UID:outlook@example.com\r
+DTSTART;TZID=GMT Standard Time:20260701T090000\r
+DTEND;TZID=GMT Standard Time:20260701T100000\r
+SUMMARY:Outlook\r
+END:VEVENT\r
+BEGIN:VEVENT\r
+UID:mozilla@example.com\r
+DTSTART;TZID=/mozilla.org/20050126_1/America/New_York:20260701T090000\r
+DTEND;TZID=/mozilla.org/20050126_1/America/New_York:20260701T100000\r
+SUMMARY:Thunderbird\r
+END:VEVENT\r
+BEGIN:VEVENT\r
+UID:far@example.com\r
+DTSTART;TZID=Mars/Olympus:20260701T090000\r
+DTEND;TZID=Mars/Olympus:20260701T100000\r
+SUMMARY:Far\r
+END:VEVENT\r
+END:VCALENDAR\r
+";
+
+#[test]
+fn a_repeat_ends_on_its_last_day_however_its_end_is_written() {
+    let (events, unknown) = ics::parse(REPEATS).unwrap();
+    assert_eq!(unknown, ["Mars/Olympus"]);
+    let named = |id: &str| events.iter().find(|e| e.id == id).unwrap();
+    let keys = |e: &Event, from: DateTime<Utc>| {
+        let found = recur::expand(e, &window(from, 40));
+        assert!(found.problem.is_none(), "{:?}", found.problem);
+        found
+            .occurrences
+            .into_iter()
+            .map(|(e, _)| e.when.key())
+            .collect::<Vec<_>>()
+    };
+    let birthday = named("birthday@example.com");
+    assert_eq!(
+        keys(birthday, utc(2028, 12, 1, 0, 0)),
+        [utc(2028, 12, 25, 0, 0)],
+        "a date UNTIL includes that day"
+    );
+    assert!(keys(birthday, utc(2029, 12, 1, 0, 0)).is_empty());
+    assert_eq!(
+        keys(named("sync@example.com"), utc(2026, 11, 30, 0, 0)),
+        [
+            utc(2026, 12, 1, 9, 0),
+            utc(2026, 12, 8, 9, 0),
+            utc(2026, 12, 15, 9, 0)
+        ],
+        "a floating UNTIL is read in the series' zone"
+    );
+    assert_eq!(
+        named("outlook@example.com").when.key(),
+        utc(2026, 7, 1, 8, 0),
+        "Windows zone names are read as theirs"
+    );
+    assert_eq!(
+        named("mozilla@example.com").when.key(),
+        utc(2026, 7, 1, 13, 0),
+        "a prefixed zone name is read by its IANA name"
+    );
+
+    let first = london().at(day(2026, 12, 1), NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+    let when = When::Timed {
+        start: first,
+        end: first + Duration::minutes(30),
+        zone: Some(london()),
+    };
+    let rule = recur::checked_line(when, "FREQ=DAILY;UNTIL=20261203").unwrap();
+    let daily = Event {
+        rule: Some(Rule {
+            lines: vec![rule.clone()],
+            ..Rule::default()
+        }),
+        ..event("daily", when)
+    };
+    assert_eq!(keys(&daily, utc(2026, 11, 30, 0, 0)).len(), 3);
+    let rule = Rule {
+        lines: vec![rule],
+        ..Rule::default()
+    };
+    assert!(recur::occurs(when, &rule, utc(2026, 12, 2, 9, 0)));
+    assert!(!recur::occurs(when, &rule, utc(2026, 12, 2, 10, 0)));
+    for bad in [
+        "EXDATE:20261202T090000Z",
+        "FREQ=DAILY\nEXDATE:20261202T090000Z",
+        "RRULE:",
+    ] {
+        assert!(recur::checked_line(when, bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(
+        recur::checked_line(when, "RRULE:FREQ=WEEKLY").unwrap(),
+        "RRULE:FREQ=WEEKLY"
+    );
+}
+
+#[tokio::test]
+async fn a_link_naming_an_unknown_zone_says_so_beside_its_events() {
+    let store = MemoryCalendars::default();
+    let feed = added(
+        &store,
+        new_calendar(ANN, link("https://example.com/r.ics"), "Mixed"),
+    )
+    .await;
+    let links = Links(Mutex::new(vec![Ok(Fetched::Body {
+        text: REPEATS.into(),
+        etag: None,
+        modified: None,
+    })]));
+    assert_eq!(
+        refresh::pass(&store, &links, &no_icloud()).await.unwrap(),
+        1
+    );
+    let read = sources::read(
+        &store,
+        &FakeTools::default(),
+        &feed,
+        &window(utc(2026, 11, 30, 0, 0), 30),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read.occurrences.len(), 4, "the birthday and three syncs");
+    assert_eq!(read.problems.len(), 1);
+    assert!(
+        read.problems[0].contains("Mars/Olympus") && !read.problems[0].contains("Showing what"),
+        "{:?}",
+        read.problems
+    );
+}
+
+#[tokio::test]
+async fn a_desk_series_keeps_its_zone_and_changes_only_its_own_occurrences() {
+    let (parts, _) = parts(FakeTools::default());
+    let store = parts.store.as_ref();
+    let desk = added(store, new_calendar(ANN, Source::Desk, "Personal")).await;
+    let nine = |d: NaiveDate| london().at(d, NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+    let first = nine(day(2027, 3, 22));
+    let made = ops::create_event(
+        store,
+        ANN,
+        desk.id,
+        &Fields {
+            title: Some("Standup".into()),
+            when: Some(When::Timed {
+                start: first,
+                end: first + Duration::minutes(15),
+                zone: Some(london()),
+            }),
+            rrule: Some("FREQ=WEEKLY;COUNT=4".into()),
+            ..Fields::default()
+        },
+    )
+    .await
+    .unwrap();
+    let id: Uuid = made.id.parse().unwrap();
+    let edit = |fields: Fields, scope, occurrence, revision| Edit {
+        fields,
+        scope,
+        occurrence,
+        revision,
+    };
+    let later = ops::edit_event(
+        store,
+        ANN,
+        desk.id,
+        id,
+        &edit(
+            Fields {
+                when: Some(timed(first + Duration::minutes(30), 15)),
+                ..Fields::default()
+            },
+            Scope::All,
+            None,
+            made.revision,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(later.when, When::Timed { zone: Some(z), .. } if z == london()),
+        "a time given without a zone keeps the series' zone"
+    );
+    let shown = || async {
+        let chosen = ops::chosen(store, ANN, None, None).await.unwrap();
+        ops::events(&parts, &window(utc(2027, 3, 20, 0, 0), 30), &chosen)
+            .await
+            .occurrences
+    };
+    let local: Vec<(String, u32, u32)> = shown()
+        .await
+        .iter()
+        .map(|o| {
+            let t = o.when.key().with_timezone(&london().0);
+            (o.title.clone(), t.hour(), t.minute())
+        })
+        .collect();
+    assert_eq!(local, vec![("Standup".to_string(), 9, 30); 4]);
+
+    let second = nine(day(2027, 3, 29)) + Duration::minutes(30);
+    let not_one = first + Duration::hours(1);
+    assert!(matches!(
+        ops::edit_event(
+            store,
+            ANN,
+            desk.id,
+            id,
+            &edit(Fields::default(), Scope::This, Some(not_one), None)
+        )
+        .await,
+        Err(Refusal::Missing(_))
+    ));
+    assert!(matches!(
+        ops::delete_event(store, ANN, desk.id, id, removal(Scope::This, Some(not_one))).await,
+        Err(Refusal::Missing(_))
+    ));
+    ops::edit_event(
+        store,
+        ANN,
+        desk.id,
+        id,
+        &edit(
+            Fields {
+                when: Some(timed(second + Duration::hours(2), 15)),
+                ..Fields::default()
+            },
+            Scope::This,
+            Some(second),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    ops::edit_event(
+        store,
+        ANN,
+        desk.id,
+        id,
+        &edit(
+            Fields {
+                title: Some("Standup (new)".into()),
+                ..Fields::default()
+            },
+            Scope::Following,
+            Some(second),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    let third = second + Duration::days(7);
+    let rest: Uuid = shown()
+        .await
+        .iter()
+        .find(|o| o.when.key() == third)
+        .unwrap()
+        .id
+        .parse()
+        .unwrap();
+    ops::delete_event(store, ANN, desk.id, rest, removal(Scope::This, Some(third)))
+        .await
+        .unwrap();
+    assert!(!shown().await.iter().any(|o| o.when.key() == third));
+    let back = ops::restore_occurrence(store, ANN, desk.id, rest, third)
+        .await
+        .unwrap();
+    assert_eq!(back.occurrence, Some(third));
+    assert!(shown().await.iter().any(|o| o.when.key() == third));
+    assert!(matches!(
+        ops::restore_occurrence(store, ANN, desk.id, rest, third).await,
+        Err(Refusal::Missing(_))
+    ));
+    let renamed: Vec<DateTime<Utc>> = shown()
+        .await
+        .iter()
+        .filter(|o| o.title == "Standup (new)")
+        .map(|o| o.when.key())
+        .collect();
+    assert_eq!(
+        renamed.first(),
+        Some(&second),
+        "the rest start at the series' time, not one occurrence's own"
+    );
+    assert_eq!(renamed.len(), 3);
+    assert!(matches!(
+        ops::delete_event(
+            store,
+            ANN,
+            desk.id,
+            id,
+            ops::Removal {
+                revision: Some(made.revision.unwrap()),
+                ..removal(Scope::All, None)
+            }
+        )
+        .await,
+        Err(Refusal::Changed(_))
+    ));
+
+    let start = nine(day(2027, 4, 12));
+    let late = ops::create_event(
+        store,
+        ANN,
+        desk.id,
+        &Fields {
+            title: Some("Retro".into()),
+            when: Some(timed(start, 60)),
+            rrule: Some("FREQ=WEEKLY;COUNT=2".into()),
+            ..Fields::default()
+        },
+    )
+    .await
+    .unwrap();
+    let early = nine(day(2027, 4, 8));
+    ops::edit_event(
+        store,
+        ANN,
+        desk.id,
+        late.id.parse().unwrap(),
+        &edit(
+            Fields {
+                when: Some(timed(early, 60)),
+                ..Fields::default()
+            },
+            Scope::This,
+            Some(start),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    let chosen = ops::chosen(store, ANN, None, None).await.unwrap();
+    let before = ops::events(&parts, &window(nine(day(2027, 4, 7)), 2), &chosen).await;
+    assert!(
+        before
+            .occurrences
+            .iter()
+            .any(|o| o.title == "Retro" && o.when.key() == early),
+        "an occurrence moved before its series starts still shows"
+    );
+}
+
+#[tokio::test]
+async fn agents_hold_time_in_local_times_and_write_google_as_its_calendar_reads() {
+    let (parts, tools) = parts(FakeTools::with([
+        ("google.calendar.update", Ok(json!({ "id": "a5" }))),
+        (
+            "google.workspaces",
+            Ok(json!({ "workspaces": ["work"], "default": "work" })),
+        ),
+        (
+            "google.calendar.calendars",
+            Ok(json!({ "items": [{ "id": "primary", "summary": "Me", "accessRole": "owner" }] })),
+        ),
+    ]));
+    let store = parts.store.as_ref();
+    let desk = added(store, new_calendar(ANN, Source::Desk, "Personal")).await;
+    let work = added(
+        store,
+        NewCalendar {
+            agent: "scout".into(),
+            ..new_calendar(ANN, google("work", "primary"), "Work")
+        },
+    )
+    .await;
+    let create = tool(&parts, "calendar.create_event");
+    let hold = call(
+        &create,
+        json!({
+            "calendar": format!("desk:{}", desk.id),
+            "title": "Deep work",
+            "hold": true,
+            "busy": false,
+            "when": { "start": "2026-07-01T14:00", "end": "2026-07-01T15:00", "zone": "Europe/London" }
+        }),
+    )
+    .await;
+    assert!(hold.success, "{:?}", hold.error);
+    let made = &hold.output["occurrence"];
+    assert_eq!(
+        (
+            &made["title"],
+            &made["busy"],
+            &made["when"]["start"],
+            &made["when"]["zone"]
+        ),
+        (
+            &json!("Deep work (hold)"),
+            &json!(true),
+            &json!("2026-07-01T13:00:00Z"),
+            &json!("Europe/London")
+        )
+    );
+    let guests = call(
+        &create,
+        json!({
+            "calendar": format!("google:{}", work.id),
+            "title": "Deep work",
+            "hold": true,
+            "invite": ["sam@example.com"],
+            "when": { "start": "2026-07-01T14:00", "end": "2026-07-01T15:00" }
+        }),
+    )
+    .await;
+    assert!(guests.error.unwrap().contains("no guests"));
+
+    let update = tool(&parts, "calendar.update_event");
+    let google_ref = format!("google:{}", work.id);
+    let one = json!({ "calendar": google_ref, "event": "a5_1", "series": "a5", "title": "New" });
+    let card = update.approval_view(&one).unwrap();
+    assert!(card
+        .fields
+        .iter()
+        .any(|f| f.label == "Series" && f.value == "a5"));
+    assert!(call(&update, one).await.success);
+    assert!(
+        call(
+            &update,
+            json!({ "calendar": google_ref, "event": "a5_1", "series": "a5", "scope": "all", "title": "New" })
+        )
+        .await
+        .success
+    );
+    let following = call(
+        &update,
+        json!({ "calendar": google_ref, "event": "a5_1", "scope": "following", "title": "New" }),
+    )
+    .await;
+    assert!(following.error.unwrap().contains("this and following"));
+    let targets: Vec<Value> = tools
+        .called("google.calendar.update")
+        .into_iter()
+        .map(|args| args["event_id"].clone())
+        .collect();
+    assert_eq!(
+        targets,
+        [json!("a5_1"), json!("a5")],
+        "the series only when every occurrence is asked for"
+    );
+    assert_eq!(
+        tools.agents("google.calendar.update"),
+        ["scout", "scout"],
+        "written with the agent whose connection holds the account"
+    );
+
+    let connect = tool(&parts, "calendar.connect");
+    let listed = call(&connect, json!({ "google": { "account": "work" } })).await;
+    assert!(listed.success, "{:?}", listed.error);
+    assert_eq!(listed.output["account"]["calendars"][0]["id"], "primary");
+    let unknown = call(&connect, json!({ "google": { "account": "home" } })).await;
+    assert!(unknown.error.unwrap().contains("isn't connected"));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn desk_reads_and_changes_its_own_persons_calendars_alone() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (scout, _llm) = crate::desk_attachments::tests::agent(
+        dir.path(),
+        "scout",
+        "Seen.",
+        std::time::Duration::ZERO,
+    )
+    .await;
+    let (state, [(alice, alice_token), (_, bob_token)]) =
+        crate::desk_attachments::tests::gateway(&scout);
+    let (parts, _) = parts(FakeTools::default());
+    let app = routes::with(state, Some(parts.clone()));
+    let send = |token: &str, method: &str, uri: String, body: Option<Value>| {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let mut pushes = crate::session_push::subscribe_for_tests();
+
+    let (status, added) = send(
+        &alice_token,
+        "POST",
+        "/api/desk/calendars".into(),
+        Some(json!({ "desk": { "name": "Home", "colour": 3 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{added}");
+    let home = added["calendar"]["id"].as_str().unwrap().to_string();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Ok(m) = pushes.recv().await {
+            if m.msg_type == "calendars_changed"
+                && m.target_identity.as_deref() == Some(alice.as_str())
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the add signals its owner's Desks");
+
+    let (status, made) = send(
+        &alice_token,
+        "POST",
+        format!("/api/desk/calendars/{home}/events"),
+        Some(json!({
+            "title": "Dentist",
+            "when": { "start": "2026-12-22T10:00:00Z", "end": "2026-12-22T11:00:00Z", "zone": "Europe/London" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let event = made["occurrence"]["id"].as_str().unwrap().to_string();
+    let revision = made["occurrence"]["revision"].as_i64().unwrap();
+
+    let (status, read) = send(
+        &alice_token,
+        "GET",
+        "/api/desk/calendars/events?from=2026-12-21&to=2026-12-28&zone=Europe/London".into(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["occurrences"][0]["title"], "Dentist");
+    let (_, bobs) = send(
+        &bob_token,
+        "GET",
+        "/api/desk/calendars/events?from=2026-12-21&to=2026-12-28".into(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        bobs["occurrences"],
+        json!([]),
+        "Bob sees nothing of Alice's"
+    );
+    let (status, _) = send(
+        &bob_token,
+        "PATCH",
+        format!("/api/desk/calendars/{home}"),
+        Some(json!({ "name": "Mine" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, free) = send(
+        &alice_token,
+        "POST",
+        "/api/desk/calendars/free".into(),
+        Some(json!({ "from": "2026-12-22", "to": "2026-12-23", "zone": "Europe/London", "minutes": 60 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{free}");
+    assert_eq!(
+        free["slots"][0],
+        json!({ "start": "2026-12-22T09:00:00Z", "end": "2026-12-22T10:00:00Z" })
+    );
+
+    let (status, moved) = send(
+        &alice_token,
+        "PATCH",
+        format!("/api/desk/calendars/{home}/events/{event}"),
+        Some(json!({ "title": "Dentist (moved)", "revision": revision })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    let (status, stale) = send(
+        &alice_token,
+        "PATCH",
+        format!("/api/desk/calendars/{home}/events/{event}"),
+        Some(json!({ "title": "Too late", "revision": revision })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    let (status, _) = send(
+        &alice_token,
+        "DELETE",
+        format!("/api/desk/calendars/{home}/events/{event}?revision={revision}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a stale removal is refused too"
+    );
+    let (status, _) = send(
+        &alice_token,
+        "DELETE",
+        format!("/api/desk/calendars/{home}/events/{event}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, view) = send(
+        &alice_token,
+        "POST",
+        "/api/desk/calendars/views".into(),
+        Some(json!({ "name": "Family", "calendars": [home] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let view_id = view["view"]["id"].as_str().unwrap().to_string();
+    let (status, renamed) = send(
+        &alice_token,
+        "PATCH",
+        format!("/api/desk/calendars/views/{view_id}"),
+        Some(json!({ "name": "Home life" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(
+        renamed["view"]["calendars"],
+        json!([home]),
+        "what isn't given stays"
+    );
+    let (status, listed) = send(&alice_token, "GET", "/api/desk/calendars".into(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["views"][0]["name"], "Home life");
+    assert_eq!(listed["calendars"][0]["ref"], format!("desk:{home}"));
+    let (status, _) = send("not-a-token", "GET", "/api/desk/calendars".into(), None).await;
+    assert_ne!(status, StatusCode::OK);
+
+    assert_eq!(listed["sources"], json!({ "mac": false, "caldav": true }));
+    let (status, icloud) = send(
+        &alice_token,
+        "GET",
+        "/api/desk/calendars/icloud".into(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, icloud),
+        (StatusCode::OK, json!({ "calendars": [] }))
+    );
+    let (status, refused) = send(
+        &alice_token,
+        "POST",
+        "/api/desk/calendars/icloud".into(),
+        Some(json!({ "apple_id": "alice", "password": "abcd-efgh-ijkl-mnop" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, _) = send(&alice_token, "GET", "/api/desk/calendars/mac".into(), None).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "only the hub Desk runs on a Mac has its calendars"
+    );
+    for (method, uri) in [
+        ("GET", "/api/desk/calendars/mac/relay".to_string()),
+        (
+            "POST",
+            format!("/api/desk/calendars/mac/relay/{}", Uuid::new_v4()),
+        ),
+        ("POST", "/api/desk/calendars/mac/changed".to_string()),
+    ] {
+        let (status, _) = send(&alice_token, method, uri.clone(), Some(json!({ "ok": {} }))).await;
+        assert!(
+            status.is_client_error(),
+            "{uri} is Desk.app's own, not a person's"
+        );
+    }
 }
 
 mod icloud;

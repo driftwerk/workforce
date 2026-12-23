@@ -16,7 +16,7 @@
 
 use serde_json::{json, Value};
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::oversight::{Cadence, Oversight, Route, Runtime, PRESETS};
+use workforce_common::oversight::{clock_text, Cadence, Oversight, Route, Runtime, PRESETS};
 use workforce_desk::crew::{Crew, RoundupNow};
 use workforce_orchestrator::workflow_store::EditContext;
 
@@ -26,7 +26,7 @@ use crate::serve::AgentService;
 
 pub const NAME: &str = "crew.updates_cadence";
 
-pub const DESCRIPTION: &str = "Change how and when you tell the person what happened, when they say so in their own message to you (\"roundup every two hours\", \"nothing overnight\", \"only tell me when something's finished\"): a preset (as_it_happens, balanced, roundups_only, very_quiet), or any of needs_you, problems, finished, progress, routine and stopped (the boss itself stopping and coming back) (right_away, roundup, ask; needs_you ask is Off: what needs them waits on the Floor and is counted in the roundup), roundup (30m, 1h, 2h, meals, never), quiet_hours (\"22:00-07:00\", or \"\" for none), quiet_needs_you (whether what needs them still comes at once in quiet hours), decisions (important, important_right_away, all, ask), also_to (desk, slack, iphone) working_notes (off, important, all: which of your working notes they see), pointers (line, needs, off: what your main conversation shows of what your channels told or asked them) move (propose, auto, never: what becomes of their words in main about one channel's work), channels (on, off: whether the work you start sessions for gets a channel of its own) and max_parallel (1 to 8: how many channels work at once). roundup_now: true sends them their roundup now, or says nothing is new. With nothing to change it says the cadence as it is. It works only in a turn answering their own message; then tell them in one line what you changed.";
+pub const DESCRIPTION: &str = "Change how and when you tell the person what happened, when they say so in their own message to you (\"roundup every two hours\", \"nothing overnight\", \"only tell me when something's finished\"): a preset (as_it_happens, balanced, roundups_only, very_quiet), or any of needs_you, problems, finished, progress, routine and stopped (the boss itself stopping and coming back) (right_away, roundup, ask; needs_you ask is Off: what needs them waits on the Floor and is counted in the roundup), roundup (30m, 1h, 2h, meals, never), quiet_hours (\"22:00-07:00\", or \"\" for none), quiet_needs_you (whether what needs them still comes at once in quiet hours), decisions (important, important_right_away, all, ask), also_to (desk, slack, iphone) working_notes (off, important, all: which of your working notes they see), pointers (line, needs, off: what your main conversation shows of what your channels told or asked them) move (propose, auto, never: what becomes of their words in main about one channel's work), channels (on, off: whether the work you start sessions for gets a channel of its own) max_parallel (1 to 8: how many channels work at once) and needs_you_roundup (\"08:30\": when their morning roundup of what needs them comes, or \"\" for none). needs_you_from changes where their Needs you list looks, by source (sessions, agents, email, slack, calendar, promises, tickets), each with any of enabled, loudness (right_away: a popup and reminders; roundup: only in the morning roundup; ask: only in the list), and its scope: accounts (email, calendar), people (email, slack: only from them), dms and mentions (slack), channels (slack), boards (tickets); a list replaces the one kept, empty is all. \"stop making items from email\" is {\"email\": {\"enabled\": false}}; \"only Slack DMs from Ann\" is {\"slack\": {\"dms\": true, \"mentions\": false, \"channels\": [], \"people\": [\"Ann\"]}}. roundup_now: true sends them their roundup now, or says nothing is new. With nothing to change it says the cadence as it is. It works only in a turn answering their own message; then tell them in one line what you changed.";
 
 pub fn schema() -> Value {
     let route = json!({ "type": "string", "enum": ["right_away", "roundup", "ask"] });
@@ -44,8 +44,28 @@ pub fn schema() -> Value {
         "move": { "type": "string", "enum": ["propose", "auto", "never"] },
         "channels": { "type": "string", "enum": ["on", "off"] },
         "max_parallel": { "type": "integer", "minimum": 1, "maximum": 8 },
+        "needs_you_roundup": { "type": "string", "description": "\"08:30\", or \"\" for none" },
+        "needs_you_from": workforce_desk::needs_you::from_schema(),
         "roundup_now": { "type": "boolean", "description": "Send the person their roundup now; nothing else changes" }
     }})
+}
+
+/// Whether `input` changes nothing: no cadence key, and no change to
+/// where Needs you looks.
+pub(crate) fn looks_only(input: &Value) -> bool {
+    changes(input).is_ok_and(|c| c.is_empty())
+        && workforce_desk::needs_you::changes_of(&input[FROM]).is_ok_and(|c| c.is_empty())
+}
+
+/// The key of `input` that changes where Needs you looks.
+pub(crate) const FROM: &str = "needs_you_from";
+
+/// The boss `b`'s cadence as it is, in words.
+fn look(b: &Bound) -> Value {
+    json!(format!(
+        "Your cadence now: {}",
+        describe(&b.oversight.updates.cadence, b.oversight.runtime)
+    ))
 }
 
 /// The cadence keys `input` sets, as TOML values: a preset's first, then
@@ -193,6 +213,10 @@ pub fn describe(c: &Cadence, runtime: Runtime) -> String {
             Decided::Ask => "only when you ask",
         }
     ));
+    out.push(match c.needs_you_roundup {
+        None => "No morning roundup of what needs you".into(),
+        Some(at) => format!("Morning roundup of what needs you at {}", clock_text(at)),
+    });
     out.push(match c.quiet_hours {
         None => "No quiet hours".into(),
         Some(((fh, fm), (uh, um))) => format!(
@@ -241,11 +265,8 @@ impl CrewHub {
     pub(super) async fn cadence_tool(&self, b: &Bound, input: &Value) -> Result<Value, String> {
         let changes = changes(input)?;
         let now = input["roundup_now"].as_bool() == Some(true);
-        if changes.is_empty() && !now {
-            return Ok(json!(format!(
-                "Your cadence now: {}",
-                describe(&b.oversight.updates.cadence, b.oversight.runtime)
-            )));
+        if looks_only(input) && !now {
+            return Ok(look(b));
         }
         // Their word, in their own message this very turn answers: the
         // call runs in the DM's turn, one the person's message began, not
@@ -258,8 +279,11 @@ impl CrewHub {
         if !theirs {
             return Err("Only the person changes how you tell them things, or asks for their roundup now, in their own message to you: suggest it to them instead.".into());
         }
-        match (now, changes.is_empty()) {
-            (false, _) => self.keep_cadence(b, &changes).await,
+        match (now, looks_only(input)) {
+            (false, _) => {
+                self.with_needs_from(input, || self.keep_cadence(b, &changes))
+                    .await
+            }
             (true, false) => Err("Ask for the roundup now on its own, once the cadence is changed: nothing was changed.".into()),
             (true, true) => match Crew::roundup_now(self, b.service.agent_id.as_str()).await {
                 Some(RoundupNow::Asked) => Ok(json!("Asked: the roundup comes now.")),
@@ -270,12 +294,16 @@ impl CrewHub {
         }
     }
 
-    /// Keeps `changes` to the boss `b`'s cadence, on the person's word.
+    /// Keeps `changes` to the boss `b`'s cadence, on the person's word:
+    /// with none, the cadence as it is.
     pub(super) async fn keep_cadence(
         &self,
         b: &Bound,
         changes: &[(&'static str, toml_edit::Value)],
     ) -> Result<Value, String> {
+        if changes.is_empty() {
+            return Ok(look(b));
+        }
         let cadence = self.write_cadence(&b.service, None, changes).await?;
         Ok(json!(format!(
             "Changed. Your cadence now: {} Tell the person in one line what you changed.",
@@ -395,7 +423,7 @@ mod tests {
         assert!(quiet.also_to.slack);
         assert_eq!(
             describe(&quiet, Runtime::Conversation),
-            "Roundup every 2 hours: what needs you, problems, finished work and the boss stopping; Only if you ask: progress and routine things; Decisions made without you: every one, in the roundup; Quiet 21:00–06:00, except what needs you; Working notes: none."
+            "Roundup every 2 hours: what needs you, problems, finished work and the boss stopping; Only if you ask: progress and routine things; Decisions made without you: every one, in the roundup; Morning roundup of what needs you at 08:30; Quiet 21:00–06:00, except what needs you; Working notes: none."
         );
 
         let (_, off) = apply(&out, &changes(&json!({"needs_you": "ask"})).unwrap()).unwrap();

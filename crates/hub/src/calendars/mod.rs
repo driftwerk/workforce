@@ -172,6 +172,9 @@ pub struct Change {
     pub name: Option<String>,
     pub colour: Option<i16>,
     pub shown: Option<bool>,
+    /// The agent it reads with, moved by connecting it again.
+    #[serde(skip)]
+    pub agent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -243,6 +246,8 @@ impl Refused {
 pub struct Snapshot {
     pub calendar: Uuid,
     pub events: Option<Vec<Event>>,
+    /// Why the last fetch failed, or (with no failures) a note on what it
+    /// gave.
     pub error: Option<String>,
     pub failures: i32,
     pub fetched_at: Option<DateTime<Utc>>,
@@ -264,6 +269,8 @@ pub struct Due {
 pub enum Settled {
     Fetched {
         events: Vec<Event>,
+        /// What to say beside them, such as time zones read as UTC.
+        note: Option<String>,
         etag: Option<String>,
         modified: Option<String>,
         /// What a CalDAV calendar's resources now are; a link has none.

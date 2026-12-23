@@ -21,13 +21,25 @@ use workforce_desk::conversations::ConversationError;
 
 use super::free::Wanted;
 use super::mac::{self, Answer};
-use super::ops::{self, Adding, Edit, Fields, Parts, Refusal, Scope, Teammates};
+use super::ops::{self, Adding, Edit, Fields, Parts, Refusal, Removal, Scope, Teammates};
 use super::when::{hub_zone, instant, Window, Zone};
 use super::Change;
 use crate::desk_conversations::HubConversations;
 use crate::gateway::GatewayState;
 
+/// The hub's gateway, and the calendars its routes use: the hub's, or a
+/// test's.
+#[derive(Clone)]
+struct Routes {
+    gateway: Arc<GatewayState>,
+    parts: Option<Parts>,
+}
+
 pub fn router(state: Arc<GatewayState>) -> Router {
+    with(state, None)
+}
+
+pub(super) fn with(gateway: Arc<GatewayState>, parts: Option<Parts>) -> Router {
     Router::new()
         .route("/api/desk/calendars", get(list).post(add))
         .route("/api/desk/calendars/google", get(google))
@@ -55,7 +67,11 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             "/api/desk/calendars/{id}/events/{event}",
             patch(edit_event).delete(delete_event),
         )
-        .with_state(state)
+        .route(
+            "/api/desk/calendars/{id}/events/{event}/restore",
+            post(restore_occurrence),
+        )
+        .with_state(Routes { gateway, parts })
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -97,12 +113,24 @@ struct ViewBody {
     calendars: Vec<Uuid>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ViewChange {
+    name: Option<String>,
+    calendars: Option<Vec<Uuid>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Restore {
+    occurrence: chrono::DateTime<chrono::Utc>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct DeleteQuery {
     token: Option<String>,
     #[serde(default)]
     scope: Scope,
     occurrence: Option<chrono::DateTime<chrono::Utc>>,
+    revision: Option<i32>,
 }
 
 struct Caller {
@@ -112,16 +140,20 @@ struct Caller {
 }
 
 async fn caller(
-    state: &Arc<GatewayState>,
+    routes: &Routes,
     headers: &HeaderMap,
     token: Option<&str>,
 ) -> Result<Caller, ConversationError> {
-    let person = HubConversations(Arc::clone(state))
+    let person = HubConversations(Arc::clone(&routes.gateway))
         .person(headers, token)
         .await?;
-    let parts = Parts::of_hub()
+    let parts = routes
+        .parts
+        .clone()
+        .or_else(Parts::of_hub)
         .ok_or_else(|| ConversationError::Unavailable("this hub keeps no calendars".into()))?;
-    let agent = state
+    let agent = routes
+        .gateway
         .registry
         .default_agent()
         .map(|a| a.agent_id.as_str().to_string())
@@ -150,12 +182,12 @@ fn window(from: &str, to: &str, zone: Option<Zone>) -> Result<Window, Conversati
 }
 
 async fn list(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
     async {
-        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
         let listed = ops::listing(c.parts.store.as_ref(), &c.person)
             .await
             .map_err(refused)?;
@@ -166,13 +198,13 @@ async fn list(
 }
 
 async fn add(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
     Json(adding): Json<Adding>,
 ) -> Response {
     async {
-        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
         let added = ops::add(&c.parts, &c.person, &c.agent, adding)
             .await
             .map_err(refused)?;
@@ -183,14 +215,14 @@ async fn add(
 }
 
 async fn change(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     Query(q): Query<TokenQuery>,
     Json(body): Json<Change>,
 ) -> Response {
     async {
-        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
         let changed = ops::change(c.parts.store.as_ref(), &c.person, id, body)
             .await
             .map_err(refused)?;
@@ -201,13 +233,13 @@ async fn change(
 }
 
 async fn remove(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     Query(q): Query<TokenQuery>,
 ) -> Response {
     async {
-        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
         ops::remove(c.parts.store.as_ref(), &c.person, id)
             .await
             .map_err(refused)?;
@@ -218,12 +250,12 @@ async fn remove(
 }
 
 async fn google(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
     async {
-        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
         let accounts = ops::google_accounts(&c.parts, &c.person, &c.agent)
             .await
             .map_err(refused)?;
@@ -234,12 +266,12 @@ async fn google(
 }
 
 async fn events(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Query(q): Query<WindowQuery>,
 ) -> Response {
     async {
-        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
         let window = window(&q.from, &q.to, q.zone)?;
         let chosen = ops::chosen(c.parts.store.as_ref(), &c.person, q.view, None)
             .await
@@ -251,13 +283,13 @@ async fn events(
 }
 
 async fn free(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
     Json(body): Json<FreeBody>,
 ) -> Response {
     async {
-        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
         let window = window(&body.from, &body.to, body.zone)?;
         let chosen = ops::chosen(c.parts.store.as_ref(), &c.person, body.view, None)
             .await
@@ -287,13 +319,13 @@ async fn free(
 }
 
 async fn add_view(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
     Json(body): Json<ViewBody>,
 ) -> Response {
     async {
-        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
         let view = ops::save_view(
             c.parts.store.as_ref(),
             &c.person,
@@ -310,20 +342,20 @@ async fn add_view(
 }
 
 async fn change_view(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     Query(q): Query<TokenQuery>,
-    Json(body): Json<ViewBody>,
+    Json(body): Json<ViewChange>,
 ) -> Response {
     async {
-        let c = caller(&state, &headers, q.token.as_deref()).await?;
-        let view = ops::save_view(
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
+        let view = ops::change_view(
             c.parts.store.as_ref(),
             &c.person,
-            Some(id),
-            &body.name,
-            &body.calendars,
+            id,
+            body.name.as_deref(),
+            body.calendars.as_deref(),
         )
         .await
         .map_err(refused)?;
@@ -334,13 +366,13 @@ async fn change_view(
 }
 
 async fn remove_view(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     Query(q): Query<TokenQuery>,
 ) -> Response {
     async {
-        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
         ops::remove_view(c.parts.store.as_ref(), &c.person, id)
             .await
             .map_err(refused)?;
@@ -351,14 +383,14 @@ async fn remove_view(
 }
 
 async fn create_event(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     Query(q): Query<TokenQuery>,
     Json(fields): Json<Fields>,
 ) -> Response {
     async {
-        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
         let made = ops::create_event(c.parts.store.as_ref(), &c.person, id, &fields)
             .await
             .map_err(refused)?;
@@ -369,14 +401,14 @@ async fn create_event(
 }
 
 async fn edit_event(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Path((id, event)): Path<(Uuid, Uuid)>,
     Query(q): Query<TokenQuery>,
     Json(edit): Json<Edit>,
 ) -> Response {
     async {
-        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
         let changed = ops::edit_event(c.parts.store.as_ref(), &c.person, id, event, &edit)
             .await
             .map_err(refused)?;
@@ -387,36 +419,58 @@ async fn edit_event(
 }
 
 async fn delete_event(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Path((id, event)): Path<(Uuid, Uuid)>,
     Query(q): Query<DeleteQuery>,
 ) -> Response {
     async {
-        let c = caller(&state, &headers, q.token.as_deref()).await?;
-        ops::delete_event(
-            c.parts.store.as_ref(),
-            &c.person,
-            id,
-            event,
-            q.scope,
-            q.occurrence,
-        )
-        .await
-        .map_err(refused)?;
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
+        let removal = Removal {
+            scope: q.scope,
+            occurrence: q.occurrence,
+            revision: q.revision,
+        };
+        ops::delete_event(c.parts.store.as_ref(), &c.person, id, event, removal)
+            .await
+            .map_err(refused)?;
         Ok::<_, ConversationError>(Json(json!({ "removed": true })))
     }
     .await
     .into_response()
 }
 
+async fn restore_occurrence(
+    State(routes): State<Routes>,
+    headers: HeaderMap,
+    Path((id, event)): Path<(Uuid, Uuid)>,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<Restore>,
+) -> Response {
+    async {
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
+        let back = ops::restore_occurrence(
+            c.parts.store.as_ref(),
+            &c.person,
+            id,
+            event,
+            body.occurrence,
+        )
+        .await
+        .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(json!({ "occurrence": back })))
+    }
+    .await
+    .into_response()
+}
+
 async fn on_mac(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
     async {
-        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
         if !mac::offered_here() {
             return Err(ConversationError::Invalid(
                 "This hub isn't the one Desk runs on a Mac, so it has no Mac calendars.".into(),
@@ -430,12 +484,12 @@ async fn on_mac(
 }
 
 async fn icloud(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
     async {
-        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
         let account = super::icloud::account(&c.parts.icloud, c.parts.store.as_ref(), &c.person)
             .await
             .map_err(refused)?;
@@ -446,13 +500,13 @@ async fn icloud(
 }
 
 async fn connect_icloud(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
     Json(body): Json<LoginBody>,
 ) -> Response {
     async {
-        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
         let login = super::icloud::login_of(&body.apple_id, &body.password).map_err(refused)?;
         let account =
             super::icloud::connect(&c.parts.icloud, c.parts.store.as_ref(), &c.person, login)
@@ -465,12 +519,12 @@ async fn connect_icloud(
 }
 
 async fn forget_icloud(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
     async {
-        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
         super::icloud::forget(&c.parts.icloud, &c.person).map_err(refused)?;
         super::changed(&c.person).await;
         Ok::<_, ConversationError>(Json(json!({ "removed": true })))
@@ -479,9 +533,9 @@ async fn forget_icloud(
     .into_response()
 }
 
-/// This hub's parts, for Desk.app's own routes.
-fn native_parts() -> Result<Parts, Response> {
-    Parts::of_hub().ok_or_else(|| {
+/// The calendars' parts, for Desk.app's own routes.
+fn native_parts(routes: &Routes) -> Result<Parts, Response> {
+    routes.parts.clone().or_else(Parts::of_hub).ok_or_else(|| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "this hub keeps no calendars" })),
@@ -492,15 +546,16 @@ fn native_parts() -> Result<Parts, Response> {
 
 /// Desk.app takes the asks waiting for the Mac's calendars.
 async fn take(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Some(refused) = crate::desk_crew::relay::not_native(&state, &headers, q.token.as_deref())
+    if let Some(refused) =
+        crate::desk_crew::relay::not_native(&routes.gateway, &headers, q.token.as_deref())
     {
         return refused;
     }
-    match native_parts() {
+    match native_parts(&routes) {
         Ok(parts) => Json(json!({ "calls": parts.mac.take().await })).into_response(),
         Err(unavailable) => unavailable,
     }
@@ -508,17 +563,18 @@ async fn take(
 
 /// Desk.app's answer to one ask, once.
 async fn answer(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
     Path(id): Path<Uuid>,
     body: Bytes,
 ) -> Response {
-    if let Some(refused) = crate::desk_crew::relay::not_native(&state, &headers, q.token.as_deref())
+    if let Some(refused) =
+        crate::desk_crew::relay::not_native(&routes.gateway, &headers, q.token.as_deref())
     {
         return refused;
     }
-    let parts = match native_parts() {
+    let parts = match native_parts(&routes) {
         Ok(parts) => parts,
         Err(unavailable) => return unavailable,
     };
@@ -541,15 +597,16 @@ async fn answer(
 
 /// Desk.app says the Mac's calendars changed: they are sent again.
 async fn mac_changed(
-    State(state): State<Arc<GatewayState>>,
+    State(routes): State<Routes>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Some(refused) = crate::desk_crew::relay::not_native(&state, &headers, q.token.as_deref())
+    if let Some(refused) =
+        crate::desk_crew::relay::not_native(&routes.gateway, &headers, q.token.as_deref())
     {
         return refused;
     }
-    match native_parts() {
+    match native_parts(&routes) {
         Ok(parts) => {
             mac::resend(&parts);
             StatusCode::NO_CONTENT.into_response()

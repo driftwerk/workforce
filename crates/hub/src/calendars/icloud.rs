@@ -436,6 +436,7 @@ pub async fn settled(
             ctag,
         }) => Settled::Fetched {
             events,
+            note: None,
             etag: token,
             modified: ctag,
             items: Some(items),

@@ -228,14 +228,15 @@ pub async fn read(
                     (None, Some(error)) => Err(error),
                     (events, error) => Ok(Read {
                         problems: error
-                            .map(|e| {
-                                format!(
+                            .map(|e| match s.failures {
+                                0 => e,
+                                _ => format!(
                                     "{e} Showing what it had{}.",
                                     s.fetched_at.map_or_else(String::new, |at| format!(
                                         " at {}",
                                         at.with_timezone(&window.zone.0).format("%d %b %H:%M")
                                     ))
-                                )
+                                ),
                             })
                             .into_iter()
                             .collect(),

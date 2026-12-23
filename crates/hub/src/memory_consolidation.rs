@@ -1075,7 +1075,7 @@ mod tests {
 
     #[test]
     fn a_session_that_read_the_person_s_bank_is_never_consolidated() {
-        let mut banked = workforce_common::session::Session::new("desk", "kings", "kat");
+        let mut banked = workforce_common::session::Session::new("desk", "kings", "robin");
         banked.mark_read_personal();
         assert!(!consolidatable(&banked));
     }

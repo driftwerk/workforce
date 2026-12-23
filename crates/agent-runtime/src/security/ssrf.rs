@@ -24,6 +24,42 @@ const MAX_REDIRECTS: usize = 10;
 /// redirect, so following one would hand the credential to whatever host the
 /// target names.
 pub fn ssrf_safe_client(timeout: Duration, follow_redirects: bool) -> reqwest::Client {
+    builder(timeout, follow_redirects)
+        .build()
+        .expect("failed to build HTTP client")
+}
+
+/// [`ssrf_safe_client`] that also connects only to the public addresses a
+/// host resolves to, so a name that resolves to a private address after it
+/// was checked (DNS rebinding) is never reached. For fetches made on a
+/// schedule, unattended, where a name's answer can change between checks.
+pub fn ssrf_pinned_client(timeout: Duration, follow_redirects: bool) -> reqwest::Client {
+    builder(timeout, follow_redirects)
+        .dns_resolver(std::sync::Arc::new(PublicOnly))
+        .build()
+        .expect("failed to build HTTP client")
+}
+
+/// Resolves a host to its public addresses alone.
+struct PublicOnly;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str().to_string();
+            let public: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|addr| !is_private_ip(&addr.ip()))
+                .collect();
+            if public.is_empty() {
+                return Err(format!("{host} resolves to no public address").into());
+            }
+            Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn builder(timeout: Duration, follow_redirects: bool) -> reqwest::ClientBuilder {
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static(BOT_USER_AGENT));
 
@@ -45,8 +81,6 @@ pub fn ssrf_safe_client(timeout: Duration, follow_redirects: bool) -> reqwest::C
         .default_headers(headers)
         .timeout(timeout)
         .redirect(redirect_policy)
-        .build()
-        .expect("failed to build HTTP client")
 }
 
 /// Check if a URL's resolved IP address is in a private/internal range.
@@ -214,6 +248,25 @@ fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_pinned_client_never_connects_to_a_name_that_resolves_privately() {
+        use reqwest::dns::Resolve as _;
+        let refused = PublicOnly
+            .resolve("localhost".parse().unwrap())
+            .await
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(
+            refused.as_deref(),
+            Some("localhost resolves to no public address")
+        );
+        let blocked = ssrf_pinned_client(Duration::from_secs(5), false)
+            .get("http://localhost:9/")
+            .send()
+            .await;
+        assert!(blocked.is_err());
+    }
 
     #[test]
     fn blocks_loopback_v4() {

@@ -57,12 +57,13 @@ pub trait Fetch: Send + Sync {
 }
 
 /// The public internet, through the same guard the web tools use: no
-/// private, loopback or link-local address, before or after a redirect.
+/// private, loopback or link-local address, before or after a redirect,
+/// nor when a name resolves to one later.
 pub struct Internet(reqwest::Client);
 
 impl Default for Internet {
     fn default() -> Self {
-        Self(workforce_agent::security::ssrf::ssrf_safe_client(
+        Self(workforce_agent::security::ssrf::ssrf_pinned_client(
             FETCH_FOR, true,
         ))
     }
@@ -300,11 +301,101 @@ fn iso8601_duration(text: &str) -> Option<Duration> {
     Some(if negative { -total } else { total })
 }
 
+/// Windows' names for time zones, which Outlook and Exchange links use, as
+/// IANA names.
+const WINDOWS_ZONES: &[(&str, &str)] = &[
+    ("Dateline Standard Time", "Etc/GMT+12"),
+    ("UTC-11", "Etc/GMT+11"),
+    ("Hawaiian Standard Time", "Pacific/Honolulu"),
+    ("Alaskan Standard Time", "America/Anchorage"),
+    ("Pacific Standard Time (Mexico)", "America/Tijuana"),
+    ("Pacific Standard Time", "America/Los_Angeles"),
+    ("US Mountain Standard Time", "America/Phoenix"),
+    ("Mountain Standard Time (Mexico)", "America/Mazatlan"),
+    ("Mountain Standard Time", "America/Denver"),
+    ("Central America Standard Time", "America/Guatemala"),
+    ("Central Standard Time (Mexico)", "America/Mexico_City"),
+    ("Central Standard Time", "America/Chicago"),
+    ("Canada Central Standard Time", "America/Regina"),
+    ("SA Pacific Standard Time", "America/Bogota"),
+    ("Eastern Standard Time (Mexico)", "America/Cancun"),
+    ("Eastern Standard Time", "America/New_York"),
+    ("US Eastern Standard Time", "America/Indiana/Indianapolis"),
+    ("Venezuela Standard Time", "America/Caracas"),
+    ("Atlantic Standard Time", "America/Halifax"),
+    ("SA Western Standard Time", "America/La_Paz"),
+    ("Pacific SA Standard Time", "America/Santiago"),
+    ("Newfoundland Standard Time", "America/St_Johns"),
+    ("E. South America Standard Time", "America/Sao_Paulo"),
+    ("Argentina Standard Time", "America/Argentina/Buenos_Aires"),
+    ("SA Eastern Standard Time", "America/Cayenne"),
+    ("UTC-02", "Etc/GMT+2"),
+    ("Azores Standard Time", "Atlantic/Azores"),
+    ("Cape Verde Standard Time", "Atlantic/Cape_Verde"),
+    ("UTC", "Etc/UTC"),
+    ("Coordinated Universal Time", "Etc/UTC"),
+    ("GMT Standard Time", "Europe/London"),
+    ("Greenwich Standard Time", "Atlantic/Reykjavik"),
+    ("W. Europe Standard Time", "Europe/Berlin"),
+    ("Central Europe Standard Time", "Europe/Budapest"),
+    ("Romance Standard Time", "Europe/Paris"),
+    ("Central European Standard Time", "Europe/Warsaw"),
+    ("W. Central Africa Standard Time", "Africa/Lagos"),
+    ("GTB Standard Time", "Europe/Bucharest"),
+    ("Middle East Standard Time", "Asia/Beirut"),
+    ("Egypt Standard Time", "Africa/Cairo"),
+    ("South Africa Standard Time", "Africa/Johannesburg"),
+    ("FLE Standard Time", "Europe/Helsinki"),
+    ("Israel Standard Time", "Asia/Jerusalem"),
+    ("E. Europe Standard Time", "Europe/Chisinau"),
+    ("Arabic Standard Time", "Asia/Baghdad"),
+    ("Turkey Standard Time", "Europe/Istanbul"),
+    ("Arab Standard Time", "Asia/Riyadh"),
+    ("Russian Standard Time", "Europe/Moscow"),
+    ("E. Africa Standard Time", "Africa/Nairobi"),
+    ("Iran Standard Time", "Asia/Tehran"),
+    ("Arabian Standard Time", "Asia/Dubai"),
+    ("Afghanistan Standard Time", "Asia/Kabul"),
+    ("Pakistan Standard Time", "Asia/Karachi"),
+    ("India Standard Time", "Asia/Kolkata"),
+    ("Sri Lanka Standard Time", "Asia/Colombo"),
+    ("Nepal Standard Time", "Asia/Kathmandu"),
+    ("Bangladesh Standard Time", "Asia/Dhaka"),
+    ("SE Asia Standard Time", "Asia/Bangkok"),
+    ("China Standard Time", "Asia/Shanghai"),
+    ("Singapore Standard Time", "Asia/Singapore"),
+    ("Taipei Standard Time", "Asia/Taipei"),
+    ("W. Australia Standard Time", "Australia/Perth"),
+    ("Tokyo Standard Time", "Asia/Tokyo"),
+    ("Korea Standard Time", "Asia/Seoul"),
+    ("Cen. Australia Standard Time", "Australia/Adelaide"),
+    ("AUS Central Standard Time", "Australia/Darwin"),
+    ("E. Australia Standard Time", "Australia/Brisbane"),
+    ("AUS Eastern Standard Time", "Australia/Sydney"),
+    ("Tasmania Standard Time", "Australia/Hobart"),
+    ("West Pacific Standard Time", "Pacific/Port_Moresby"),
+    ("New Zealand Standard Time", "Pacific/Auckland"),
+    ("Fiji Standard Time", "Pacific/Fiji"),
+    ("Tonga Standard Time", "Pacific/Tongatapu"),
+];
+
+/// The zone a `TZID` names: an IANA name, perhaps after a prefix such as
+/// `/mozilla.org/20050126_1/`, or a Windows name; else it is noted unknown.
 fn zone_named(tzid: &str, unknown: &mut Vec<String>) -> Option<Zone> {
-    tzid.trim_matches('"')
-        .parse::<Zone>()
-        .inspect_err(|_| unknown.push(tzid.to_string()))
-        .ok()
+    let name = tzid.trim_matches('"').trim();
+    let segments: Vec<&str> = name.split('/').filter(|s| !s.is_empty()).collect();
+    (0..segments.len())
+        .find_map(|from| segments[from..].join("/").parse::<Zone>().ok())
+        .or_else(|| {
+            WINDOWS_ZONES
+                .iter()
+                .find(|(windows, _)| windows.eq_ignore_ascii_case(name))
+                .and_then(|(_, iana)| iana.parse().ok())
+        })
+        .or_else(|| {
+            unknown.push(name.to_string());
+            None
+        })
 }
 
 fn instant_of(at: &CalendarDateTime, unknown: &mut Vec<String>) -> (DateTime<Utc>, Option<Zone>) {

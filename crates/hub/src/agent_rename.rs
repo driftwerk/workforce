@@ -639,8 +639,8 @@ mod tests {
     #[test]
     fn identity_says_its_name_once_one_is_set() {
         assert_eq!(
-            identity_name("# Identity\n- **Name:** Kat\n").as_deref(),
-            Some("Kat")
+            identity_name("# Identity\n- **Name:** Robin\n").as_deref(),
+            Some("Robin")
         );
         assert_eq!(identity_name("# Identity\n- **Name:**\n"), None);
         assert_eq!(identity_name("# Identity\n"), None);
