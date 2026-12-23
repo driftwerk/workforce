@@ -63,7 +63,7 @@ pub struct Internet(reqwest::Client);
 
 impl Default for Internet {
     fn default() -> Self {
-        Self(workforce_agent::security::ssrf::ssrf_pinned_client(
+        Self(workforce_agent::security::ssrf::ssrf_safe_client(
             FETCH_FOR, true,
         ))
     }
@@ -85,10 +85,12 @@ impl Fetch for Internet {
             .fold(self.0.get(url.clone()), |r, (name, value)| {
                 r.header(name, value)
             });
-        let mut response = request
-            .send()
-            .await
-            .map_err(|e| format!("The link couldn't be reached: {}.", e.without_url()))?;
+        let mut response = request.send().await.map_err(|e| {
+            format!(
+                "The link couldn't be reached: {}.",
+                workforce_common::errors::causes(&e.without_url())
+            )
+        })?;
         if response.status() == StatusCode::NOT_MODIFIED {
             return Ok(Fetched::Unchanged);
         }
