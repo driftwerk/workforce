@@ -110,6 +110,12 @@ impl Ask {
         }
     }
 
+    /// Its question in one sentence, as a list of asks heads it: "Allow
+    /// Desk's helper pr-board to use its tools?"
+    pub fn headline(&self, agent: &str) -> String {
+        format!("Allow {agent}’s helper {} to use its tools?", self.skill)
+    }
+
     /// What it may do and who can use it, a line each.
     pub fn lines(&self) -> Vec<String> {
         let tools = self.tools.iter().map(|t| {
@@ -178,13 +184,18 @@ impl Ask {
 }
 
 /// `description` as the rest of "a helper that …": its first letter lower
-/// unless it starts a word in capitals, its last full stop gone.
+/// unless its first word is a name with capitals of its own ("GitHub",
+/// "PRs"), its last full stop gone.
 fn that_clause(description: &str) -> Option<String> {
     let said = description.trim().trim_end_matches('.').trim();
     let mut chars = said.chars();
     let first = chars.next()?;
     let rest = chars.as_str();
-    Some(match rest.chars().next().is_some_and(char::is_uppercase) {
+    let named = rest
+        .split(char::is_whitespace)
+        .next()
+        .is_some_and(|word| word.chars().any(char::is_uppercase));
+    Some(match named {
         true => said.to_string(),
         false => format!("{}{rest}", first.to_lowercase()),
     })
@@ -425,6 +436,10 @@ mod tests {
             ask.view().action.sentence(1),
             "let the helper pr-board use its tools"
         );
+        assert_eq!(
+            ask.headline("Desk"),
+            "Allow Desk’s helper pr-board to use its tools?"
+        );
     }
 
     #[test]
@@ -448,6 +463,8 @@ mod tests {
     fn a_description_reads_on_from_that() {
         assert_eq!(that_clause("Reads PRs."), Some("reads PRs".into()));
         assert_eq!(that_clause("GitHub pulls"), Some("GitHub pulls".into()));
+        assert_eq!(that_clause("PRs to review"), Some("PRs to review".into()));
+        assert_eq!(that_clause("A board of PRs"), Some("a board of PRs".into()));
         assert_eq!(that_clause("  "), None);
         let none = Ask {
             description: String::new(),

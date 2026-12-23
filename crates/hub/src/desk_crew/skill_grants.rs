@@ -5,7 +5,7 @@
 //! anywhere, the item closes.
 
 use workforce_core::policy::PermissionChoice;
-use workforce_desk::crew::one_line;
+use workforce_desk::crew::clip;
 use workforce_desk::needs_you::NeedsKind;
 use workforce_desk::open_item::{AskLayout, ClosedBy, NewItem, OpenItem, OpenKind, QUESTION_CHARS};
 
@@ -48,7 +48,11 @@ pub(super) fn choice_of(item: &OpenItem, answer: &str) -> Option<PermissionChoic
 /// The item `row`, a grant ask of `ask` made by `agent`, opens for the boss
 /// `boss`: its answers the card's, for everyone only when `everyone`.
 fn item_of(boss: &str, agent: &str, row: &PendingApproval, ask: &Ask, everyone: bool) -> NewItem {
-    let mut new = NewItem::ask(boss, OpenKind::Ask, None, &ask.lines().join("\n"));
+    let text = std::iter::once(ask.question(agent))
+        .chain(ask.lines())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut new = NewItem::ask(boss, OpenKind::Ask, None, &text);
     new.dedupe_key = key_of(&row.request_id);
     new.needs = Some(NeedsKind::Approval);
     new.source = Some(agent.to_string());
@@ -59,7 +63,7 @@ fn item_of(boss: &str, agent: &str, row: &PendingApproval, ask: &Ask, everyone: 
         .collect();
     new.cant_decide = Some("Only the person allows a helper to use its tools.".into());
     new.layout = AskLayout {
-        question: Some(one_line(&ask.question(agent), QUESTION_CHARS)),
+        question: Some(clip(&ask.headline(agent), QUESTION_CHARS)),
         ..AskLayout::default()
     };
     new
@@ -196,8 +200,11 @@ mod tests {
         assert_eq!(plain.needs, Some(NeedsKind::Approval));
         assert_eq!(
             plain.layout.question.as_deref(),
-            Some("Desk made a helper, pr-board, that reads pull requests from GitHub. Allow it?")
+            Some("Allow Desk’s helper pr-board to use its tools?")
         );
+        assert!(plain
+            .text
+            .starts_with("Desk made a helper, pr-board, that reads pull requests from GitHub."));
         let admin = item_of("desk", "Desk", &row, &ask(), true);
         assert_eq!(admin.options, [ALLOW, NO, EVERYONE]);
     }
