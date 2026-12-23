@@ -69,7 +69,7 @@ fn stamp(at: DateTime<Utc>) -> Value {
 
 /// What runs now: who, what it's doing, and whether it waits on work of its
 /// own, as the Floor's tiles say it.
-pub fn sessions(working: &[Work]) -> Frame {
+fn sessions(working: &[Work]) -> Frame {
     Stream::Sessions.frame(working.iter().map(|work| {
         let (state, tone) = match &work.background {
             Some(waiting) => (
@@ -99,7 +99,7 @@ pub fn sessions(working: &[Work]) -> Frame {
 }
 
 /// What waits on the person, oldest first.
-pub fn needs(asks: &[Need]) -> Frame {
+fn needs(asks: &[Need]) -> Frame {
     Stream::Needs.frame(asks.iter().map(|need| {
         vec![
             json!(need.who.name),
@@ -125,7 +125,7 @@ const MINUTES_A_DAY: u32 = 1440;
 
 /// "5-hour window", "Weekly", else "3-hour" or "2-day", as the Floor's plan
 /// cards say it.
-pub fn window_label(minutes: u32) -> String {
+fn window_label(minutes: u32) -> String {
     match minutes {
         300 => "5-hour window".into(),
         10_080 => "Weekly".into(),
@@ -155,7 +155,7 @@ fn used_now(window: &Window, now: DateTime<Utc>) -> (f64, Option<DateTime<Utc>>)
 
 /// Each window of each of the person's plans: how full it is now, and when
 /// it resets. Two plans of a kind are told apart by "(2)".
-pub fn plans(usage: &UsageView, now: DateTime<Utc>) -> Frame {
+fn plans(usage: &UsageView, now: DateTime<Utc>) -> Frame {
     let windows: Vec<(PlanKind, &Window)> = usage
         .readings
         .iter()
@@ -193,7 +193,7 @@ fn whose(scope: &crate::hub_core::pipelines::Scope) -> String {
 
 /// Each pipeline the person may read: how many of its items are still
 /// moving through its lanes and how many reached its end or left it.
-pub fn pipelines(found: &[Readable]) -> Frame {
+fn pipelines(found: &[Readable]) -> Frame {
     Stream::Pipelines.frame(found.iter().map(|pipeline| {
         let ends = pipeline.def.ends();
         let (moving, finished) =
