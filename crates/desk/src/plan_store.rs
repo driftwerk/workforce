@@ -13,6 +13,7 @@ use chrono::{DateTime, Utc};
 use eyre::{Context, Result};
 use tokio_postgres::Row;
 use uuid::Uuid;
+use workforce_postgres::HeldTransaction;
 
 use crate::board::{Ticket, TicketState};
 use crate::engine::{Engine, View};
@@ -298,24 +299,21 @@ const PLAN_WRITES_WAIT: &str = "30s";
 /// connection given back to the pool. One that can't end it is closed, so
 /// the lock never stays held.
 pub struct PlanWrites {
-    held: Option<deadpool_postgres::Object>,
+    held: Option<HeldTransaction>,
 }
 
 impl Drop for PlanWrites {
     fn drop(&mut self) {
-        let Some(client) = self.held.take() else {
+        let Some(held) = self.held.take() else {
             return;
         };
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn(async move {
-                    if let Err(e) = client.batch_execute("COMMIT").await {
-                        tracing::warn!(error = %e, "plan writes weren't let go; their connection is closed");
-                        drop(deadpool_postgres::Object::take(client));
-                    }
-                });
-            }
-            Err(_) => drop(deadpool_postgres::Object::take(client)),
+        // Outside a runtime, `held` drops here, which closes its connection.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Err(e) = held.commit().await {
+                    tracing::warn!(error = %e, "plan writes weren't let go; their connection is closed");
+                }
+            });
         }
     }
 }
@@ -323,22 +321,19 @@ impl Drop for PlanWrites {
 impl DeskStore {
     /// Waits until no other hub writes a plan, and holds plan writes until
     /// the [`PlanWrites`] returned drops: a plan is written whole from one
-    /// read, so two hubs writing one at once would undo one another.
+    /// read, so two hubs writing one at once would undo one another. Given
+    /// up while it waits, it leaves no connection inside a transaction.
     pub async fn hold_plan_writes(&self) -> Result<PlanWrites> {
-        let client = self.pool().get().await?;
-        let held = client
-            .batch_execute(&format!(
+        let held = HeldTransaction::begin(
+            self.pool().get().await?,
+            &format!(
                 "BEGIN; SET LOCAL lock_timeout = '{PLAN_WRITES_WAIT}'; \
                  SELECT pg_advisory_xact_lock(hashtext('desk_plan_writes'))"
-            ))
-            .await;
-        match held {
-            Ok(()) => Ok(PlanWrites { held: Some(client) }),
-            Err(e) => {
-                drop(deadpool_postgres::Object::take(client));
-                Err(e).context("holding plan writes")
-            }
-        }
+            ),
+        )
+        .await
+        .context("holding plan writes")?;
+        Ok(PlanWrites { held: Some(held) })
     }
 
     /// Writes `p` whole, new or changed.
@@ -974,6 +969,59 @@ pub(crate) mod tests {
             goal_ticket: None,
             met: None,
         }
+    }
+
+    /// A plan write given up while it waits for another hub's leaves no
+    /// connection of the pool inside its transaction, where what the next
+    /// borrower wrote would be answered as done and never be committed.
+    #[tokio::test]
+    async fn plan_writes_given_up_while_they_wait_lose_no_later_write() {
+        let config = std::sync::Arc::new(std::sync::OnceLock::new());
+        let set = config.clone();
+        with_test_pool(
+            move |c| {
+                set.set(c.clone()).unwrap();
+                crate::store::build_pool(c)
+            },
+            |pool| async move {
+                let here = DeskStore::with_pool(pool.clone()).await.unwrap();
+                let there = crate::store::build_pool(config.get().unwrap()).unwrap();
+                let there = DeskStore::with_pool(there).await.unwrap();
+
+                let writing = there.hold_plan_writes().await.unwrap();
+                let wait = std::time::Duration::from_millis(300);
+                tokio::time::timeout(wait, here.hold_plan_writes())
+                    .await
+                    .err()
+                    .expect("given up while the other hub writes");
+                drop(writing);
+
+                // One write on every connection this hub's pool can hold.
+                let mut held = vec![];
+                for _ in 0..config.get().unwrap().small().pool_size {
+                    held.push(pool.get().await.unwrap());
+                }
+                let b = board(&there).await;
+                let mut written = vec![];
+                for client in &held {
+                    let mut p = new_plan(&b);
+                    p.goal = format!("Plan {}", written.len());
+                    put_plan_in(&***client, &p).await.unwrap();
+                    written.push(p);
+                }
+                for p in &written {
+                    assert_eq!(there.plan(p.id).await.unwrap().as_ref(), Some(p));
+                }
+                drop(held);
+                // And nothing goes on holding plan writes.
+                let next = std::time::Duration::from_secs(10);
+                tokio::time::timeout(next, there.hold_plan_writes())
+                    .await
+                    .expect("plan writes are free")
+                    .unwrap();
+            },
+        )
+        .await;
     }
 
     #[tokio::test]

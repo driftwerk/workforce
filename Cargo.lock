@@ -11840,6 +11840,7 @@ dependencies = [
  "workforce-core",
  "workforce-nats",
  "workforce-policy",
+ "workforce-postgres",
  "workforce-sift",
  "x509-cert",
  "zip",
