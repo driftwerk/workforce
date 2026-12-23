@@ -783,7 +783,8 @@ impl Desk {
     /// no longer naming the session or the boss. Its turn is ended and what
     /// the boss queued for it withdrawn ([`Desk::release_lapsed`]). Then
     /// each session a live plan's grant holds is its boss's again
-    /// ([`Self::plan_take`]). One still being placed is judged once it is.
+    /// ([`Self::plan_take`]). One still being placed is judged once it is,
+    /// and one running without Desk's closed check once it is stopped.
     /// Desk runs this as grants change, and the hub's crew on its tick.
     pub async fn served_settle(&self) {
         let lapsed: Vec<Uuid> = self
@@ -808,7 +809,7 @@ impl Desk {
             .into_iter()
             .filter(|(g, not_live)| not_live.is_none() && grant::plan_of(&g.group).is_some())
             .flat_map(|(g, _)| g.members.into_iter().chain(g.born))
-            .filter(|id| !self.charge_placing(*id))
+            .filter(|id| !self.charge_placing(*id) && self.servable_launch(*id))
             .filter(|id| {
                 self.view(*id)
                     .is_ok_and(|v| v.state != crate::model::SessionState::Closed)
