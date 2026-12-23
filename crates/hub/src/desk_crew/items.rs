@@ -55,7 +55,7 @@ use workforce_desk::Speaker;
 use super::tools::Bound;
 use super::waiting;
 use super::CrewHub;
-use crate::boss::deliver::{unsent_answer, Delivered};
+use crate::boss::deliver::{card_said, unsent_answer, Delivered, CARD_SHOWN};
 
 pub const ASK: &str = "crew.ask_person";
 pub const CLOSE: &str = "crew.close_item";
@@ -234,6 +234,17 @@ pub(crate) fn needs_you(i: &OpenItem) -> String {
     match i.kind {
         OpenKind::Todo => format!("**For you.** {}", i.headline()),
         _ => format!("**Needs you.** {}", i.headline()),
+    }
+}
+
+/// How the person answers item `i` on its card, its boss at Act fully
+/// (`full`) or not: by the buttons it shows them.
+fn answered_with(i: &OpenItem, full: bool) -> String {
+    let m = i.mention_at(full);
+    match (m.for_you, m.options.as_slice()) {
+        (true, _) => "with its Done button".into(),
+        (false, []) => "in a reply to you".into(),
+        (false, options) => format!("with its buttons: {}", options.join(", ")),
     }
 }
 
@@ -719,20 +730,30 @@ impl CrewHub {
                     None => i,
                 };
                 let delivered = self.post_item(boss, &i, needs_you(&i), Vec::new()).await;
-                if let Some(unsent) = delivered
-                    .filter(|_| !classic)
-                    .and_then(|d| d.card_unsent(tz))
-                {
-                    return Ok(unsent_answer(format!("Asked, as item {}. {unsent}", i.id)));
-                }
-                let asked = format!("Asked: it is with the person now, as item {}.", i.id);
                 let card = crate::boss::slack::Post::Card(&i);
-                let slack = match (classic, &asking) {
-                    (true, _) => None,
-                    (false, Some(c)) => crate::boss::slack::post(self, c, card).await,
-                    (false, None) => crate::boss::slack::post_as(self, boss, card).await,
+                let slack = match (classic, delivered, &asking) {
+                    (true, ..) | (false, Some(Delivered::Held(_) | Delivered::Kept), _) => None,
+                    (false, _, Some(c)) => crate::boss::slack::post(self, c, card).await,
+                    (false, _, None) => crate::boss::slack::post_as(self, boss, card).await,
                 };
-                Ok(json!(crate::boss::slack::said_with(&asked, slack)))
+                // A card in their Slack thread is one in a chat with them.
+                let in_chat = match (delivered, &slack) {
+                    (None | Some(Delivered::AfterTyping(_)), Some(Ok(()))) => Some(Delivered::Now),
+                    (d, _) => d,
+                };
+                let (shown, on_card) =
+                    card_said(in_chat, &answered_with(&i, self.acts_fully(boss)), tz);
+                let asked = crate::boss::slack::said_with(
+                    &format!("Asked, as item {}. {shown}", i.id),
+                    slack,
+                );
+                // Held, or waiting on their typing: nothing new before them now.
+                let mut said = match in_chat {
+                    Some(_) if !on_card && !classic => unsent_answer(asked),
+                    _ => json!({ "said": asked }),
+                };
+                said[CARD_SHOWN] = json!(on_card);
+                Ok(said)
             }
             Opened::Again(i) => Ok(unsent_answer(format!(
                 "You already asked this at {} (item {}), so nothing new was said; it is updated.",
@@ -1514,10 +1535,7 @@ impl CrewHub {
             ..Default::default()
         };
         match i.is_offer() {
-            true => self
-                .card_now(boss, Some(i.id), text, extras)
-                .await
-                .then_some(Delivered::Now),
+            true => self.card_now(boss, Some(i.id), text, extras).await,
             false => self.card(boss, Some(i.id), text, extras).await,
         }
     }
