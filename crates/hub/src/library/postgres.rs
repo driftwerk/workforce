@@ -16,6 +16,7 @@ use super::{
     free_name, Draft, Due, Entry, Filter, Frame, Kind, LibraryStore, Refused, Settled, Snapshot,
     Status, Version,
 };
+use crate::identity_lifecycle::OwnedRows;
 
 mod embedded {
     refinery::embed_migrations!("migrations_library");
@@ -512,7 +513,10 @@ impl LibraryStore for PostgresLibrary {
             .execute("DELETE FROM feed_watches WHERE until < $1", &[&before])
             .await?)
     }
+}
 
+#[async_trait]
+impl OwnedRows for PostgresLibrary {
     async fn people(&self) -> Result<Vec<(String, u64)>> {
         Ok(self
             .pool

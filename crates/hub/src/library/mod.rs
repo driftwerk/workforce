@@ -210,7 +210,7 @@ pub enum Settled {
 }
 
 #[async_trait]
-pub trait LibraryStore: Send + Sync {
+pub trait LibraryStore: crate::identity_lifecycle::OwnedRows {
     /// Keeps `draft` as the entry's newest version at `at`: a new entry, or
     /// the next version of the owner's entry `draft.id`. One saver at a time
     /// per entry, on every replica. A feed's data is due again at once.
@@ -247,13 +247,6 @@ pub trait LibraryStore: Send + Sync {
     async fn settle(&self, feed: Uuid, version: i32, settled: &Settled) -> Result<bool>;
     /// Deletes watches that ended before `before`; how many.
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
-    /// Everyone with entries or watches, and how many rows each.
-    async fn people(&self) -> Result<Vec<(String, u64)>>;
-    async fn held(&self, owner: &str) -> Result<u64>;
-    /// Moves what `from` has to `into`, renaming entries whose names `into`
-    /// has taken.
-    async fn reassign(&self, from: &str, into: &str) -> Result<()>;
-    async fn forget(&self, owner: &str) -> Result<()>;
 }
 
 /// The name `name` takes when its owner already has it: "name (2)" and on.

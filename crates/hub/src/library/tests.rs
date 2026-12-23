@@ -726,6 +726,7 @@ fn fixture_with(gate: Option<OnlyFor>, held: Option<&str>) -> Fixture {
             json!({ "columns": [{ "key": "gbp", "label": "GBP", "type": "number" }], "rows": [[24310]] }),
         ),
         ("email.inbox", true, json!({ "messages": [] })),
+        ("calendar.events", true, json!({ "occurrences": [] })),
     ] {
         tools.register(Arc::new(Fixed {
             name,
@@ -1278,6 +1279,14 @@ async fn a_new_version_keeps_what_it_wasn_t_told_to_change() {
         )
         .await;
     assert!(mail.error.unwrap().contains("can't be shared"));
+    let diary = fx
+        .call(
+            ANN,
+            "library.define_feed",
+            json!({ "name": "Diary", "shared": true, "source": { "tool": "calendar.events" }, "select": { "rows": "/occurrences", "columns": [{ "key": "title", "type": "text", "at": "/title" }] } }),
+        )
+        .await;
+    assert!(diary.error.unwrap().contains("can't be shared"));
 }
 
 #[tokio::test]

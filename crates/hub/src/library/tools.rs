@@ -126,7 +126,7 @@ answers {columns, rows} already. `refresh`: {mode: live, every_secs >= 15} while
 every, every_secs >= 60}, or {mode: on_open, max_age_secs >= 60}. Run library.preview_feed first \
 to see what it gives. Pass `id` to save a new version of one of the person's feeds. It is saved \
 as a draft: publish it with library.publish when the person is happy. `shared: true` lets \
-everyone on this hub see it (never for the person's own bank or mail).";
+everyone on this hub see it (never for the person's own bank, mail or calendar).";
 
 const SAVE_WIDGET: &str = "Make the person a widget: a `title` and up to 12 `parts`, each \
 showing ONE of the person's feeds (`feed`: its id) through a `view` that names that feed's \
@@ -288,7 +288,11 @@ async fn reads_the_persons_own(
     spec: &FeedSpec,
 ) -> Result<bool, String> {
     let tool = &spec.source.tool;
-    if workforce_common::connector_binding::is_personal(tool) || tool.starts_with("email.") {
+    if workforce_common::connector_binding::is_personal(tool)
+        || ["email.", "calendar.", "google.calendar."]
+            .iter()
+            .any(|own| tool.starts_with(own))
+    {
         return Ok(true);
     }
     let roots: Vec<Uuid> = id
@@ -459,8 +463,8 @@ impl LibraryTool {
             .await?;
         if saving.shared && reads_the_persons_own(store, saving.ask.id, &spec).await? {
             return Err(
-                "This feed reads the person's own data (their bank or mail), so it stays theirs \
-                 alone and can't be shared."
+                "This feed reads the person's own data (their bank, mail or calendar), so it \
+                 stays theirs alone and can't be shared."
                     .into(),
             );
         }
