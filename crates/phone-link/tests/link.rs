@@ -214,6 +214,12 @@ fn the_words_cant_be_chosen_by_the_phone() {
         "the phone has no words while the computer lacks its last message"
     );
     computer.receive(&last, now).unwrap();
+    assert!(
+        pass(&mut computer, &mut phone, now).unwrap().is_empty(),
+        "nor before the computer has told its caller of the phone"
+    );
+    let introduced = pass(&mut phone, &mut computer, now).unwrap();
+    assert!(matches!(introduced.as_slice(), [Event::Introduced { .. }]));
     let events = pass(&mut computer, &mut phone, now).unwrap();
     assert!(matches!(events.as_slice(), [Event::Words(_)]));
 }

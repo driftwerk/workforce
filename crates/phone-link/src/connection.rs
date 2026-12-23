@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::frame::{Frame, Priority, ResetReason, StreamId};
-use crate::handshake::{Access, Admission, Handshake, Introduction, Pairing, Shaken, Step};
+use crate::handshake::{Access, Admission, Handshake, Introduction, Shaken, Step};
 use crate::keys::{LinkKeys, PublicKey, RoomId, Secret};
 use crate::session::Session;
 use crate::streams::Streams;
@@ -70,7 +70,9 @@ pub enum Event {
     Words(Words),
     /// On the computer: a phone holding the offer's secret asks to be paired,
     /// and waits for a [`Connection::welcome`]. It is a stranger until the
-    /// person has compared the words and allowed it.
+    /// person has compared the words and allowed it. The offer is claimed now,
+    /// before the words are sent: a second phone introduced by it is declined,
+    /// and never takes the first one's place on the screen.
     Introduced {
         key: PublicKey,
         introduction: Introduction,
@@ -142,7 +144,7 @@ struct Live {
 
 enum Pending {
     Words([u8; 32]),
-    Hello(Words, PublicKey, Introduction),
+    Hello([u8; 32], PublicKey, Introduction),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -233,7 +235,8 @@ impl Connection {
     }
 
     /// Takes the next message from the other end. An error ends the
-    /// connection.
+    /// connection. `now` stops on many devices while they sleep, so one that
+    /// has slept should connect again rather than go on.
     pub fn receive(&mut self, message: &[u8], now: Instant) -> Result<Option<Event>, LinkError> {
         let taken = match std::mem::replace(&mut self.stage, Stage::Over) {
             Stage::Shaking(handshake) => self.shake(handshake, message).map(|stage| (stage, None)),
@@ -347,26 +350,14 @@ impl Connection {
 impl Live {
     fn new(shaken: Shaken, hello: Option<Frame>, phone: bool) -> Self {
         let pairing = shaken.pairing.is_some();
-        let (adding, pending) = match shaken.pairing {
-            Some(Pairing {
-                hash,
-                introduced: Some((key, introduction)),
-            }) => {
-                let mut added = [0; 32];
-                rand::rngs::OsRng.fill_bytes(&mut added);
-                let words = Words::of(&hash, &added);
-                (
-                    Some(Frame::Compare(added)),
-                    Some(Pending::Hello(words, key, introduction)),
-                )
-            }
-            Some(Pairing { hash, .. }) => (None, Some(Pending::Words(hash))),
-            None => (None, None),
-        };
+        let pending = shaken.pairing.map(|pairing| match pairing.introduced {
+            Some((key, introduction)) => Pending::Hello(pairing.hash, key, introduction),
+            None => Pending::Words(pairing.hash),
+        });
         Self {
             session: Session::new(shaken.transport),
             streams: Streams::new(phone),
-            greeting: hello.into_iter().chain(adding).collect(),
+            greeting: hello.into_iter().collect(),
             progress: Progress::Waiting,
             pairing,
             pending,
@@ -385,12 +376,17 @@ impl Live {
                 self.progress = Progress::Greeted;
                 let hello = read(&body)?;
                 Ok(Some(match self.pending.take() {
-                    Some(Pending::Hello(words, key, introduction)) => Event::Introduced {
-                        key,
-                        introduction,
-                        words,
-                        hello,
-                    },
+                    Some(Pending::Hello(hash, key, introduction)) => {
+                        let mut added = [0; 32];
+                        rand::rngs::OsRng.fill_bytes(&mut added);
+                        self.greeting.push_back(Frame::Compare(added));
+                        Event::Introduced {
+                            key,
+                            introduction,
+                            words: Words::of(&hash, &added),
+                            hello,
+                        }
+                    }
                     _ => Event::Greeted(hello),
                 }))
             }
@@ -576,6 +572,26 @@ mod tests {
 
         let (mut phone, mut computer) = shaken(false);
         assert!(said(&mut computer, &mut phone, compare()).is_err());
+    }
+
+    #[test]
+    fn the_computer_adds_something_new_to_the_words_and_only_once_greeted() {
+        let added = || {
+            let (mut phone, mut computer) = shaken(true);
+            assert_eq!(computer.outgoing(Instant::now()), Ok(None));
+            let introduced = said(&mut phone, &mut computer, hello()).unwrap();
+            assert!(matches!(introduced, Some(Event::Introduced { .. })));
+            let Stage::Live(live) = &computer.stage else {
+                panic!("still connected");
+            };
+            match live.greeting.front() {
+                Some(Frame::Compare(added)) => *added,
+                other => panic!("{other:?}"),
+            }
+        };
+        let (first, second) = (added(), added());
+        assert_ne!(first, second);
+        assert!(![first, second].contains(&[0; 32]));
     }
 
     #[test]

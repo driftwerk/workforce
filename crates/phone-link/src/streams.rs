@@ -284,6 +284,8 @@ impl Streams {
             .remove(&id)
             .inspect(|stream| {
                 self.ready[stream.priority as usize].retain(|waiting| *waiting != id);
+                self.control
+                    .retain(|frame| !matches!(frame, Frame::Credit(to, _) if *to == id));
             })
             .is_some()
     }
@@ -524,6 +526,16 @@ mod tests {
         }
         assert!(!computer.has_next());
         assert!(computer.ready.iter().all(VecDeque::is_empty));
+
+        let mut computer = Streams::new(false);
+        computer.receive(opening(1)).unwrap();
+        computer
+            .receive(Frame::Data(StreamId(1), bytes(WINDOW)))
+            .unwrap();
+        computer.took(StreamId(1), WINDOW);
+        let cancelled = Frame::Reset(StreamId(1), ResetReason::Cancelled);
+        computer.receive(cancelled).unwrap();
+        assert!(!computer.has_next(), "credit for a stream that is over");
     }
 
     #[test]
@@ -555,6 +567,34 @@ mod tests {
         assert_eq!(open(&mut phone, largest + 1), Err(LinkError::TooLarge));
         open(&mut phone, largest).unwrap();
         assert_eq!(phone.next().unwrap().encode().len(), MAX_FRAME);
+    }
+
+    /// The most an honest phone can leave unread: a reset for every stream
+    /// its own end crossed, then one for every stream it opened in their place.
+    #[test]
+    fn an_honest_phone_never_leaves_too_many_resets_unread() {
+        let (mut phone, mut computer) = both();
+        let open_all = |phone: &mut Streams, computer: &mut Streams| -> Vec<_> {
+            (0..MAX_STREAMS)
+                .map(|_| opened(phone, computer, Priority::Normal))
+                .collect()
+        };
+        let first = open_all(&mut phone, &mut computer);
+        for id in &first {
+            computer.end(*id).unwrap();
+        }
+        pass(&mut computer, &mut phone);
+        for id in &first {
+            computer.reset(*id, ResetReason::Failed);
+            phone.end(*id).unwrap();
+        }
+        pass(&mut phone, &mut computer);
+        for id in open_all(&mut phone, &mut computer) {
+            computer.reset(id, ResetReason::Failed);
+        }
+        assert_eq!(computer.unheard(), MAX_UNHEARD);
+        pass(&mut computer, &mut phone);
+        assert_eq!(open_all(&mut phone, &mut computer).len(), MAX_STREAMS);
     }
 
     /// Something one end does, or some of what it sent arriving.

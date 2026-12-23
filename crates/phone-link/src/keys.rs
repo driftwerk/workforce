@@ -133,7 +133,9 @@ impl Secret {
 
     /// What proves a phone holds this one-time secret, mixed into the pairing
     /// handshake. The computer keeps it for the one phone the offer lets in:
-    /// claiming the offer once is the caller's to do.
+    /// the caller claims
+    /// the offer, once, when [`Event::Introduced`](crate::Event::Introduced)
+    /// says so.
     pub fn offer_key(&self) -> OfferKey {
         OfferKey(Zeroizing::new(blake3::derive_key(
             "desk phone link 2026-12 offer key",

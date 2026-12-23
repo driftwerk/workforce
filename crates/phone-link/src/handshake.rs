@@ -44,7 +44,7 @@ pub enum Admission {
 
 /// What a phone says of itself while pairing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Introduction {
     pub name: String,
     /// None on a phone with no passcode.
@@ -52,6 +52,24 @@ pub struct Introduction {
 }
 
 impl Introduction {
+    /// Introduces a phone by the name its owner gave it, less anything that
+    /// couldn't be shown.
+    pub fn new(name: &str, approval_key: Option<ApprovalKey>) -> Self {
+        let shown: String = name.chars().filter(|c| !misleads(*c)).collect();
+        let shown: String = shown.trim().chars().take(MAX_NAME).collect();
+        let named = Self {
+            name: shown,
+            approval_key,
+        };
+        match named.check() {
+            Ok(()) => named,
+            Err(_) => Self {
+                name: "Phone".into(),
+                ..named
+            },
+        }
+    }
+
     fn encode(&self) -> Result<Vec<u8>, LinkError> {
         self.check()?;
         serde_json::to_vec(self)
@@ -77,8 +95,8 @@ impl Introduction {
     }
 }
 
-/// What emoji are joined with: unseen, and in many phones' names.
-const JOINERS: [char; 2] = ['\u{200d}', '\u{fe0f}'];
+/// Unseen, but part of how emoji and some languages are written.
+const JOINERS: [char; 3] = ['\u{200c}', '\u{200d}', '\u{fe0f}'];
 
 /// Whether a character could make a name on the approval screen read as
 /// something else: one that isn't seen, or that turns or breaks the line.
@@ -86,10 +104,10 @@ fn misleads(c: char) -> bool {
     c.is_control()
         || matches!(c,
             '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200c}' | '\u{200e}'..='\u{200f}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}' | '\u{200e}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
             | '\u{fe00}'..='\u{fe0e}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
-            | '\u{e0000}'..='\u{e0fff}')
+            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// What a handshake ended with.
@@ -426,7 +444,9 @@ mod tests {
             "\u{3164}",
             "a\u{2028}b",
             "a\u{202e}b",
-            "\u{200d}\u{fe0f}",
+            "\u{200d}\u{fe0f}\u{200c}",
+            "\u{1d173}",
+            "\u{1bca0}",
         ] {
             assert_eq!(named(misleading), Err(LinkError::Name), "{misleading:?}");
         }
@@ -434,7 +454,28 @@ mod tests {
         let read = |json: &str| Introduction::decode(json.as_bytes()).is_ok();
         assert!(read(r#"{"name":"A phone","approvalKey":null}"#));
         assert!(!read(r#"{"name":"","approvalKey":null}"#));
-        assert!(!read(r#"{"name":"A phone","approvalKey":null,"more":1}"#));
+        assert!(read(r#"{"name":"A phone","approvalKey":null,"later":1}"#));
+    }
+
+    #[test]
+    fn a_phone_pairs_whatever_its_owner_calls_it() {
+        let long = "é".repeat(MAX_NAME + 1);
+        for (given, shown) in [
+            ("Kitchen phone", "Kitchen phone"),
+            (" a\u{202e}b\n", "ab"),
+            ("\u{6cc}\u{200c}\u{647}", "\u{6cc}\u{200c}\u{647}"),
+            (
+                "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+                "\u{1f3f4}",
+            ),
+            (&long, &long[..MAX_NAME * 2]),
+            ("\u{3164}", "Phone"),
+            ("", "Phone"),
+        ] {
+            let introduction = Introduction::new(given, None);
+            assert_eq!(introduction.name, shown);
+            assert!(introduction.encode().is_ok());
+        }
     }
 
     #[test]
