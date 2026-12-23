@@ -699,8 +699,12 @@ impl ChatTool {
     async fn run(&self, args: ChatArgs) -> Result<ToolResult, ToolResult> {
         let uid = caller()?;
         let service = reach_agent(&self.ctx, &uid, args.agent_id.as_deref())?;
-        let slot = self.ctx.turns.admit(&uid)?;
         let channel = session_channel(&uid);
+        // The person's client writes the message, not the person.
+        if let Some(why) = crate::commands::not_run(&args.message, &channel, &uid) {
+            return Err(ToolResult::failure(why, 0));
+        }
+        let slot = self.ctx.turns.admit(&uid)?;
         let resume = match args.session_choice() {
             SessionChoice::Continue => None,
             SessionChoice::New => {
@@ -827,7 +831,7 @@ impl Tool for ChatTool {
     }
 
     fn description(&self) -> &str {
-        "Send a message to a workforce agent as yourself and get its reply. Continues your persistent session with that agent by default; session=\"new\" starts a fresh one, or pass a session_id from agent.history. Waits up to wait_seconds (hub default) — a longer turn returns status \"running\" with a turn_id for agent.poll, and a turn that needs your say-so on a tool call returns status \"approval_required\" with prompts to answer through approval.decide. If the call itself times out, the reply still lands in the session (agent.history)."
+        "Send a message to a workforce agent as yourself and get its reply. Continues your persistent session with that agent by default; session=\"new\" starts a fresh one, or pass a session_id from agent.history. Waits up to wait_seconds (hub default) — a longer turn returns status \"running\" with a turn_id for agent.poll, and a turn that needs your say-so on a tool call returns status \"approval_required\" with prompts to answer through approval.decide. If the call itself times out, the reply still lands in the session (agent.history). A message that is a hub command (cmd: or /) is refused: the person types those themselves."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -2115,6 +2119,29 @@ pub(super) mod tests {
             )
             .await;
             assert!(history.success, "{:?}", history.error);
+        }
+
+        /// The client writes the message, so it runs none of the person's
+        /// commands, and the reply says which it was.
+        #[tokio::test]
+        async fn a_chat_runs_no_command() {
+            let tmp = tempfile::tempdir().unwrap();
+            let ctx = hub(tmp.path()).await;
+            for (name, message) in [
+                ("secret", "cmd: secret bank_key hunter2"),
+                ("env", "cmd: env create work"),
+                ("remote-mcp", "cmd: remote-mcp token laptop"),
+            ] {
+                let input = serde_json::json!({ "message": message });
+                let refused = call_as(&ctx, "alice", "agent.chat", input).await;
+                let why = refused.error.unwrap_or_default();
+                assert!(
+                    why.contains(&format!("Not run: `cmd: {name}` is a command")),
+                    "{why}"
+                );
+                assert!(!why.contains("hunter2"), "{why}");
+            }
+            assert_eq!(ctx.turns.len(), 0, "no turn was started or kept");
         }
 
         #[tokio::test]

@@ -7,7 +7,7 @@ use workforce_identity::types::{Identity, IdentityRole};
 
 use workforce_hub::gateway::router;
 
-use crate::support::{agent_service, send, token_for, Gateway, GATEWAY_TOKEN};
+use crate::support::{agent_on_mock_llm, agent_service, send, token_for, Gateway, GATEWAY_TOKEN};
 
 fn post(path: &str, bearer: &str) -> Request<Body> {
     Request::builder()
@@ -62,4 +62,48 @@ async fn an_administrator_stops_but_never_runs_a_turn_in_anothers_session() {
         session.messages.len(),
         "no refused retry truncated the owner's history"
     );
+}
+
+/// A command that ran is never kept, so one kept in a conversation was
+/// words to the agent; retried, it is words again.
+#[tokio::test]
+async fn a_retried_message_runs_no_command() {
+    let data = tempfile::tempdir().unwrap();
+    let (service, llm) = agent_on_mock_llm(data.path()).await;
+    // A retry isn't streamed, unlike the turns that mock answers.
+    wiremock::Mock::given(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "c1", "object": "chat.completion", "model": "mock",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": "done"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+            })),
+        )
+        .with_priority(1)
+        .mount(&llm)
+        .await;
+    let gateway = Gateway::new(vec![("default", service.clone())], None);
+    let alice = Identity::new("Alice", IdentityRole::Member);
+    let mut session = service
+        .sessions
+        .get_or_create("rest", &alice.id.to_string(), "default")
+        .unwrap();
+    let message_id = session.add_user_message("cmd: help", None);
+    service.sessions.save(&session).unwrap();
+
+    let retry = format!("/api/sessions/{}/messages/{message_id}/retry", session.id);
+    let app = router(gateway.state.clone());
+    let (status, _, text) = send(app, post(&retry, &token_for(&alice))).await;
+
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("done"), "the agent answered: {text}");
+    let asked = llm.received_requests().await.unwrap();
+    let given = asked.iter().any(|request| {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        body["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "user" && message["content"].to_string().contains("cmd: help")
+        })
+    });
+    assert!(given, "the agent was given it as words");
 }
