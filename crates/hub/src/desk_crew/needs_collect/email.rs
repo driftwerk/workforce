@@ -63,6 +63,9 @@ const CALENDAR_SUBJECTS: [&str; 8] = [
     "new event:",
 ];
 
+/// What an email item's key starts with.
+const KEY: &str = "email:";
+
 pub(in crate::desk_crew) struct Email;
 
 /// Where each account was read up to, by its inbox's validity and uid.
@@ -134,12 +137,12 @@ struct Keyed {
 }
 
 fn key_of(account: &str, m: &Mail) -> String {
-    format!("email:{account}:{}:{}", m.validity, m.uid)
+    format!("{KEY}{account}:{}:{}", m.validity, m.uid)
 }
 
 /// The message an item keyed `key` is about, when the email source made it.
 fn keyed(key: &str) -> Option<Keyed> {
-    let rest = key.strip_prefix("email:")?;
+    let rest = key.strip_prefix(KEY)?;
     let (rest, uid) = rest.rsplit_once(':')?;
     let (account, validity) = rest.rsplit_once(':')?;
     Some(Keyed {
@@ -198,6 +201,7 @@ fn found(account: &str, mail: &Mail) -> Found {
         ),
         source: format!("Email from {}", mail.who()),
         offers: OFFERS,
+        session: None,
     }
 }
 
@@ -333,6 +337,10 @@ impl Email {
 impl Collector for Email {
     fn source(&self) -> NeedsFrom {
         NeedsFrom::Email
+    }
+
+    fn key(&self) -> &'static str {
+        KEY
     }
 
     fn every(&self) -> Duration {

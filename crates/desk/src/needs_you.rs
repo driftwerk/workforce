@@ -36,6 +36,8 @@ text_enum!(NeedsKind {
     Stalled => "stalled",
     Email => "email",
     Message => "message",
+    Invite => "invite",
+    Ticket => "ticket",
 });
 
 text_enum!(NeedsState {

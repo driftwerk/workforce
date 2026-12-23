@@ -377,3 +377,57 @@ async fn two_hubs_make_one_item_one_popup_and_settle_it_once() {
     })
     .await;
 }
+
+/// What the person said they'd do by a time is one promise, from the
+/// promises source, out of sight until its check-in; said again, it is
+/// the same one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promise_waits_out_of_sight_until_its_check_in() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        notices().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, crew, d, _llm) = overseeing(
+            dir.path(),
+            pool,
+            "ok",
+            "[oversight]\nenabled = true\nlevel = \"watch\"\n",
+            &[],
+        )
+        .await;
+        let at = chrono::Utc::now() + chrono::Duration::hours(20);
+        let promise = |check_in: &str| {
+            workforce_agent::tools::Tool::execute(
+                &tool(&crew, super::super::items::ASK),
+                json!({"text": "Send the contract to the landlord", "kind": "promise", "check_in": check_in}),
+            )
+        };
+        let r = promise(&at.to_rfc3339()).await.unwrap();
+        assert!(r.success, "{:?}", r.error);
+        assert!(promise(&at.to_rfc3339()).await.unwrap().success);
+        let items: Vec<OpenItem> = d
+            .store()
+            .items_not_closed(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.dedupe_key.starts_with("follow:"))
+            .collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].dedupe_key, "follow:send the contract to the landlord");
+        assert_eq!(items[0].needs, Some(NeedsKind::Promise));
+        assert_eq!(
+            items[0].snoozed_until.map(|t| t.timestamp()),
+            Some(at.timestamp())
+        );
+        assert_eq!(popups(items[0].id).await, 0, "nothing pops before its check-in");
+
+        let refused = workforce_agent::tools::Tool::execute(
+            &tool(&crew, super::super::items::ASK),
+            json!({"text": "Which plan?", "check_in": at.to_rfc3339()}),
+        )
+        .await
+        .unwrap();
+        assert!(!refused.success, "a question has no check-in");
+    })
+    .await;
+}

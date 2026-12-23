@@ -34,12 +34,19 @@ pub struct Found {
     /// Who it is from, in words: "Email from Ann Lee".
     pub source: String,
     pub offers: &'static [Offer],
+    /// The session it is about, when it waits on one.
+    pub session: Option<Uuid>,
 }
 
 impl Found {
     /// The item it opens for `boss`.
     pub fn item(&self, boss: &str) -> NewItem {
-        let mut new = NewItem::ask(boss, OpenKind::Ask, None, &one_line(&self.what, WHAT_CHARS));
+        let mut new = NewItem::ask(
+            boss,
+            OpenKind::Ask,
+            self.session,
+            &one_line(&self.what, WHAT_CHARS),
+        );
         new.dedupe_key = self.key.clone();
         new.needs = Some(self.kind);
         new.source = Some(self.source.clone());
@@ -108,6 +115,7 @@ mod tests {
             what: "Hi, the landlord needs\nyour signature by Friday.".into(),
             source: "Email from Ann Lee".into(),
             offers: OFFERS,
+            session: None,
         }
     }
 

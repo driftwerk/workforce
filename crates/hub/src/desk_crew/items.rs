@@ -37,10 +37,10 @@ use workforce_desk::crew::By;
 use workforce_desk::crew::{self, Card, Extras, ItemRefused, MentionedApproval};
 use workforce_desk::line::{Asked, Delivery, LineKind, LineMessage};
 use workforce_desk::model::{DeskEvent, SessionState};
-use workforce_desk::needs_you::{follows, SourceSetting};
+use workforce_desk::needs_you::{follows, NeedsKind, SourceSetting};
 use workforce_desk::open_item::{
     self, ClosedBy, NewItem, OpenItem, OpenKind, OpenState, DONE_WHY, DROPPED_WHY, FIRST_RESTATE,
-    LAPSE_AFTER, RESTATED_AT_ONCE, SWEEP_AFTER,
+    FOLLOW_KEY, LAPSE_AFTER, RESTATED_AT_ONCE, SWEEP_AFTER,
 };
 
 use super::actions::{Action, Handout, Target, STATUS_QUESTION};
@@ -159,7 +159,8 @@ pub fn schema(name: &str) -> Value {
     match name {
         ASK => json!({ "type": "object", "properties": {
             "text": { "type": "string", "description": "What you ask, in full, readable cold" },
-            "kind": { "type": "string", "enum": ["ask", "confirm", "todo"], "description": "ask (default), confirm a decision you took, or todo: what only the person can physically do (one line, no answers; they mark it Done)" },
+            "kind": { "type": "string", "enum": ["ask", "confirm", "todo", "promise"], "description": "ask (default), confirm a decision you took, todo: what only the person can physically do (one line, no answers; they mark it Done), or promise: what the person said they'd do by a time, or asked for that isn't done now (one line, with check_in); never what you can do yourself" },
+            "check_in": { "type": "string", "description": "With todo or promise: when to bring it back to the person, as an ISO 8601 time; it waits out of sight until then" },
             "cant_decide": { "type": "string", "description": "At Act fully: why the person's own instructions (their orders, preferences, the session's instructions) don't cover this and you can't decide it yourself. Touching production or staging is no reason by itself. Without it, at Act fully you decide and act instead of asking" },
             "session_id": { "type": "string", "description": "The session it is about, if one (from crew.overview)" },
             "options": { "type": "array", "items": { "type": "string" }, "description": "The answers to offer, as buttons. A question with a proposal is answered Yes or No: those are its buttons" },
@@ -417,8 +418,23 @@ impl CrewHub {
         let kind = match input["kind"].as_str() {
             None | Some("ask") => OpenKind::Ask,
             Some("confirm") => OpenKind::Confirm,
-            Some("todo") => OpenKind::Todo,
-            Some(_) => return Err("kind is ask, confirm or todo.".into()),
+            Some("todo" | "promise") => OpenKind::Todo,
+            Some(_) => return Err("kind is ask, confirm, todo or promise.".into()),
+        };
+        let promise = input["kind"].as_str() == Some("promise");
+        let check_in = match input["check_in"].as_str().map(str::trim) {
+            None | Some("") => None,
+            Some(_) if kind != OpenKind::Todo => {
+                return Err("check_in is for a todo or a promise.".into())
+            }
+            Some(at) => Some(
+                DateTime::parse_from_rfc3339(at)
+                    .map_err(|_| {
+                        "check_in is an ISO 8601 time, like 2026-12-24T09:00:00Z.".to_string()
+                    })?
+                    .with_timezone(&Utc),
+            )
+            .filter(|at| *at > Utc::now()),
         };
         let some_of = |k: &str| {
             input[k]
@@ -551,6 +567,10 @@ impl CrewHub {
             }
         }
         let mut new = NewItem::ask(boss, kind, session, text).generalizing(some("generalizes"));
+        if promise {
+            new.dedupe_key = format!("{FOLLOW_KEY}{}", open_item::normalised(text));
+            new.needs = Some(NeedsKind::Promise);
+        }
         new.holding_up = some("holding_up");
         // At Act fully an ask is rare and its buttons stand alone: no
         // recommendation essay beside them (the one it would pick can be
@@ -687,6 +707,16 @@ impl CrewHub {
         let tz = self.desk.timezone();
         match opened {
             Opened::New(i) => {
+                let i = match check_in {
+                    Some(at) => self
+                        .desk
+                        .store()
+                        .item_snooze(i.id, Some(at))
+                        .await
+                        .map_err(Self::item_err)?
+                        .unwrap_or(i),
+                    None => i,
+                };
                 let delivered = self.post_item(boss, &i, needs_you(&i), Vec::new()).await;
                 if let Some(unsent) = delivered
                     .filter(|_| !classic)

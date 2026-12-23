@@ -39,6 +39,9 @@ const OFFERS: &[Offer] = &[
     },
 ];
 
+/// What a Slack item's key starts with.
+const KEY: &str = "slack:";
+
 pub(super) struct Slack;
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -120,7 +123,7 @@ fn ts_at(ts: &str) -> Option<DateTime<Utc>> {
 }
 
 fn key_of(m: &Message) -> String {
-    format!("slack:{}:{}:{}", m.channel_id, m.thread(), m.ts)
+    format!("{KEY}{}:{}:{}", m.channel_id, m.thread(), m.ts)
 }
 
 /// A Slack item's message: its channel, its thread and its own time.
@@ -132,7 +135,7 @@ struct Keyed {
 }
 
 fn keyed(key: &str) -> Option<Keyed> {
-    let mut parts = key.strip_prefix("slack:")?.split(':');
+    let mut parts = key.strip_prefix(KEY)?.split(':');
     let keyed = Keyed {
         channel: parts.next()?.to_string(),
         thread: parts.next()?.to_string(),
@@ -176,6 +179,7 @@ fn found(m: &Message) -> Found {
         what: format!("{} wrote in {}: {}", m.who(), m.place(), m.text.trim()),
         source: format!("Slack message from {}", m.who()),
         offers: OFFERS,
+        session: None,
     }
 }
 
@@ -204,6 +208,10 @@ fn failed(why: String) -> String {
 impl Collector for Slack {
     fn source(&self) -> NeedsFrom {
         NeedsFrom::Slack
+    }
+
+    fn key(&self) -> &'static str {
+        KEY
     }
 
     fn every(&self) -> Duration {
