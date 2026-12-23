@@ -257,6 +257,14 @@ pub struct ShadowSettingsReport {
     pub live: bool,
 }
 
+/// What became of [`McpServerManager::write_config`].
+enum ConfigWrite {
+    Stored,
+    /// Another hub changed the row first; this is it now.
+    Changed(McpServerRecord),
+    Gone,
+}
+
 impl McpServerManager {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -350,49 +358,78 @@ impl McpServerManager {
                 private_hosts: Some(hosts),
                 ..cfg
             };
-            if self.store.replace_config(
-                &self.agent_id,
-                &server,
-                &record.config,
-                &serde_json::to_value(&cfg)?,
-            )? {
-                return Ok(Some(cfg));
+            match self.write_config(&record, &cfg) {
+                Ok(ConfigWrite::Stored) => return Ok(Some(cfg)),
+                Ok(ConfigWrite::Changed(now)) => record = now,
+                Ok(ConfigWrite::Gone) => return Ok(None),
+                Err(e) => {
+                    warn!(%server, error = %e, "MCP server's private hosts not recorded; the next start tries again");
+                    return Ok(Some(cfg));
+                }
             }
-            match self.store.get(&self.agent_id, &server)? {
-                Some(changed) => record = changed,
-                None => return Ok(None),
+        }
+    }
+
+    /// Store `cfg` as `record`'s config unless another hub changed or removed
+    /// the row since `record` was read.
+    fn write_config(&self, record: &McpServerRecord, cfg: &McpServerConfig) -> Result<ConfigWrite> {
+        let (agent_id, server_id) = (&record.agent_id, &record.server_id);
+        let to = serde_json::to_value(cfg)?;
+        if self
+            .store
+            .replace_config(agent_id, server_id, &record.config, &to)?
+        {
+            return Ok(ConfigWrite::Stored);
+        }
+        match self.store.get(agent_id, server_id)? {
+            None => Ok(ConfigWrite::Gone),
+            Some(now) if now.config == record.config => {
+                Err(eyre!("the store didn't take the change"))
             }
+            Some(now) => Ok(ConfigWrite::Changed(now)),
         }
     }
 
     /// Give a server the config file installed the `private_hosts` the file
     /// lists now, restarting it when they changed.
-    async fn follow_listed_hosts(&self, record: McpServerRecord, listed: &[String]) -> Result<()> {
-        let server_id = &record.server_id;
-        let stored: McpServerConfig = serde_json::from_value(record.config.clone())
-            .map_err(|e| eyre!("malformed config: {e}"))?;
-        let before = stored.private_hosts.clone();
-        let listing = McpServerConfig {
-            private_hosts: Some(listed.to_vec()),
-            ..stored
+    async fn follow_listed_hosts(
+        &self,
+        mut record: McpServerRecord,
+        listed: &[String],
+    ) -> Result<()> {
+        let server_id = record.server_id.clone();
+        let mut changed_elsewhere = false;
+        let cfg = loop {
+            let stored: McpServerConfig = serde_json::from_value(record.config.clone())
+                .map_err(|e| eyre!("malformed config: {e}"))?;
+            let hosts = Some(private_hosts::relisted(&stored, listed)?);
+            if stored.private_hosts == hosts {
+                if changed_elsewhere {
+                    break stored;
+                }
+                return Ok(());
+            }
+            let cfg = McpServerConfig {
+                private_hosts: hosts,
+                ..stored
+            };
+            match self.write_config(&record, &cfg)? {
+                ConfigWrite::Stored => break cfg,
+                ConfigWrite::Changed(now) => {
+                    record = now;
+                    changed_elsewhere = true;
+                }
+                ConfigWrite::Gone => {
+                    self.unwire_locally(&server_id);
+                    return Ok(());
+                }
+            }
         };
-        let cfg = private_hosts::decide(server_id, listing, None, Installer::ConfigFile).await?;
-        if cfg.private_hosts == before {
-            return Ok(());
+        self.unwire_locally(&server_id);
+        if let Err(e) = self.spawn_in_registry(&server_id, &cfg).await {
+            warn!(server = %server_id, error = %e, "MCP server failed to start with its new private hosts");
         }
-        self.store.replace_config(
-            &self.agent_id,
-            server_id,
-            &record.config,
-            &serde_json::to_value(&cfg)?,
-        )?;
-        // Another hub may have changed the row first: run what is stored.
-        let Some(now) = self.store.get(&self.agent_id, server_id)? else {
-            return Ok(());
-        };
-        let cfg: McpServerConfig = serde_json::from_value(now.config)?;
-        self.unwire_locally(server_id);
-        self.spawn_in_registry(server_id, &cfg).await.map(drop)
+        Ok(())
     }
 
     /// Reconcile `[mcp.servers.*]` TOML entries into the store. New

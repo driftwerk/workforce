@@ -174,7 +174,7 @@ impl McpServerStore for PostgresMcpServerStore {
             let conn = self.pool.get().await?;
             let n = conn
                 .execute(
-                    "UPDATE mcp_servers SET config = $4 \
+                    "UPDATE mcp_servers SET config = $4, updated_at = now() \
                      WHERE agent_id = $1 AND server_id = $2 AND config = $3",
                     &[&agent_id, &server_id, from, to],
                 )

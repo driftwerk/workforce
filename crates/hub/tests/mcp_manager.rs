@@ -1539,9 +1539,10 @@ async fn changing_the_tool_filter_keeps_the_private_hosts() {
     );
 }
 
-/// Another hub's view of a store: rows it listed before they were removed.
+/// A store whose rows were listed before others changed them.
 struct ListedEarlier {
     rows: Vec<workforce_mcp_store::McpServerRecord>,
+    takes_changes: bool,
     now: Arc<dyn McpServerStore>,
 }
 
@@ -1569,7 +1570,7 @@ impl McpServerStore for ListedEarlier {
         from: &Value,
         to: &Value,
     ) -> eyre::Result<bool> {
-        self.now.replace_config(agent_id, server_id, from, to)
+        Ok(self.takes_changes && self.now.replace_config(agent_id, server_id, from, to)?)
     }
     fn delete(&self, agent_id: &str, server_id: &str) -> eyre::Result<bool> {
         self.now.delete(agent_id, server_id)
@@ -1592,6 +1593,7 @@ async fn a_start_follows_what_another_hub_did_to_a_server_meanwhile() {
     seed(&f, "changed", &narrowed);
     f.store = Arc::new(ListedEarlier {
         rows,
+        takes_changes: true,
         now: Arc::clone(&f.store),
     });
 
@@ -1603,6 +1605,24 @@ async fn a_start_follows_what_another_hub_did_to_a_server_meanwhile() {
         Some(vec!["127.0.0.1".to_string()])
     );
     assert_eq!(f.tools.names(), ["mcp.changed.issue_create"]);
+}
+
+#[tokio::test]
+async fn a_server_starts_though_the_store_does_not_take_its_private_hosts() {
+    let server = MockServer::start().await;
+    mount_initialize_and_tools(&server, echo_tools()).await;
+    let mut f = fixture();
+    seed(&f, "test", &pat_config(&server.uri()));
+    f.store = Arc::new(ListedEarlier {
+        rows: f.store.list("test-agent").unwrap(),
+        takes_changes: false,
+        now: Arc::clone(&f.store),
+    });
+
+    f.manager("test-agent").hydrate_from_store().await.unwrap();
+
+    assert!(f.tools.get("mcp.test.echo").is_some());
+    assert_eq!(stored_private_hosts(&f, "test"), None);
 }
 
 #[tokio::test]

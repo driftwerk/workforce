@@ -141,6 +141,25 @@ pub(super) async fn of_installed(config: &McpServerConfig) -> Result<Vec<String>
     }
 }
 
+/// The private hosts of a server from the config file once the file lists
+/// `listed`: those, and the ones its own addresses were already allowed on.
+pub(super) fn relisted(config: &McpServerConfig, listed: &[String]) -> Result<Vec<String>> {
+    let listed = as_in_urls(listed)?;
+    let own: Vec<String> = addresses(config, None)
+        .iter()
+        .filter_map(|url| url.host_str().map(str::to_string))
+        .collect();
+    let kept: Vec<String> = config
+        .private_hosts
+        .as_ref()
+        .unwrap_or(&own)
+        .iter()
+        .filter(|h| own.contains(h) && !listed.contains(h))
+        .cloned()
+        .collect();
+    Ok([listed, kept].concat())
+}
+
 /// The client `config`'s requests go through; `unguarded` while the private
 /// hosts it may reach are undecided.
 pub(super) fn client(
@@ -331,6 +350,36 @@ mod tests {
             .await
             .unwrap_err();
         assert!(refused.to_string().contains("in brackets"), "{refused}");
+    }
+
+    #[test]
+    fn a_changed_list_replaces_what_was_listed_and_keeps_the_servers_own_hosts() {
+        let hosts = |hosts: &[&str]| hosts.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let on = |endpoint, private_hosts| McpServerConfig {
+            private_hosts,
+            ..config(endpoint)
+        };
+        let private = "http://10.0.0.5/mcp";
+        for (config, listed, relisted_to) in [
+            (
+                on(private, Some(hosts(&["old.example", "10.0.0.5"]))),
+                hosts(&["New.example"]),
+                hosts(&["new.example", "10.0.0.5"]),
+            ),
+            (
+                on(private, Some(hosts(&["old.example", "10.0.0.5"]))),
+                hosts(&[]),
+                hosts(&["10.0.0.5"]),
+            ),
+            (
+                on(UNRESOLVED, Some(hosts(&[]))),
+                hosts(&["new.example"]),
+                hosts(&["new.example"]),
+            ),
+            (on(UNRESOLVED, None), hosts(&[]), hosts(&["mcp.invalid"])),
+        ] {
+            assert_eq!(relisted(&config, &listed).unwrap(), relisted_to);
+        }
     }
 
     #[tokio::test]

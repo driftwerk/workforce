@@ -976,7 +976,7 @@ private_hosts = ["auth.internal.example"]
 auth = { kind = "pat", vault_path = "skills/wiki/token" }
 ```
 
-Write an IPv6 address in brackets. For a server installed from this file, a changed list applies at the next start.
+Write an IPv6 address in brackets. For a server installed from this file, a changed list applies at the next start; to clear it, leave an empty list (`private_hosts = []`) rather than removing the line.
 
 Servers installed before this rule are settled at the next start: those on private addresses keep them, and one whose name can't be resolved stays as it was until a start can resolve it. If a server's name later moves from a public address to a private one, an admin has to install it again.
 

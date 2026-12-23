@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use eyre::{eyre, Result, WrapErr};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use tracing::info;
 
 use crate::model::{InstalledVia, McpServerRecord};
@@ -171,20 +171,35 @@ impl McpServerStore for SqliteMcpServerStore {
         from: &serde_json::Value,
         to: &serde_json::Value,
     ) -> Result<bool> {
-        let conn = self.lock()?;
-        let n = conn
-            .execute(
-                "UPDATE mcp_servers SET config = ?4 \
-                 WHERE agent_id = ?1 AND server_id = ?2 AND config = ?3",
-                params![
-                    agent_id,
-                    server_id,
-                    serde_json::to_string(from)?,
-                    serde_json::to_string(to)?,
-                ],
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored: Option<String> = tx
+            .query_row(
+                "SELECT config FROM mcp_servers WHERE agent_id = ?1 AND server_id = ?2",
+                params![agent_id, server_id],
+                |row| row.get(0),
             )
-            .wrap_err("Failed to replace mcp server config")?;
-        Ok(n > 0)
+            .optional()
+            .wrap_err("Failed to fetch mcp server config")?;
+        let is_from = stored
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .is_some_and(|config| config == *from);
+        if !is_from {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE mcp_servers SET config = ?3, updated_at = ?4 \
+             WHERE agent_id = ?1 AND server_id = ?2",
+            params![
+                agent_id,
+                server_id,
+                serde_json::to_string(to)?,
+                Utc::now().to_rfc3339(),
+            ],
+        )
+        .wrap_err("Failed to replace mcp server config")?;
+        tx.commit()?;
+        Ok(true)
     }
 
     fn delete(&self, agent_id: &str, server_id: &str) -> Result<bool> {
@@ -390,6 +405,30 @@ mod tests {
 
         let s2 = SqliteMcpServerStore::new(&db).unwrap();
         assert!(s2.get("allan", "linear").unwrap().is_some());
+    }
+
+    #[test]
+    fn replace_config_compares_what_the_config_says_not_how_it_is_written() {
+        let s = store();
+        s.put(&McpServerRecord::new(
+            "allan",
+            "linear",
+            json!({}),
+            InstalledVia::Toml,
+        ))
+        .unwrap();
+        s.lock()
+            .unwrap()
+            .execute(
+                "UPDATE mcp_servers SET config = '{ \"b\": 1,  \"a\": 2 }'",
+                [],
+            )
+            .unwrap();
+        let from = s.get("allan", "linear").unwrap().unwrap().config;
+
+        assert!(s
+            .replace_config("allan", "linear", &from, &sample_config("new"))
+            .unwrap());
     }
 
     #[test]
