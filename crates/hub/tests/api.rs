@@ -71,6 +71,9 @@ mod picture_routes;
 #[path = "api/schedule_routes.rs"]
 mod schedule_routes;
 
+#[path = "api/team_routes.rs"]
+mod team_routes;
+
 #[path = "api/session_routes.rs"]
 mod session_routes;
 

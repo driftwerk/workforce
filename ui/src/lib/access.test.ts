@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   VISIBILITIES,
+  canManageTeam,
   canTransfer,
   definitionLabel,
   definitionReach,
@@ -104,5 +105,18 @@ describe("canTransfer", () => {
     expect(canTransfer(owner, null)).toBe(false);
     expect(canTransfer(owner, undefined)).toBe(false);
     expect(canTransfer(admin, null)).toBe(false);
+  });
+});
+
+describe("canManageTeam", () => {
+  it("offers a team's controls to its creator, a manager, an administrator and the hub's own token", () => {
+    expect(canManageTeam({ id: "creator-1", role: "member" }, "creator-1")).toBe(true);
+    expect(canManageTeam({ id: "other-1", role: "manager" }, "creator-1")).toBe(true);
+    expect(canManageTeam({ id: "other-1", role: "system_admin" }, "creator-1")).toBe(true);
+    expect(canManageTeam(null, "creator-1")).toBe(true);
+  });
+
+  it("withholds them from any other member", () => {
+    expect(canManageTeam({ id: "other-1", role: "member" }, "creator-1")).toBe(false);
   });
 });

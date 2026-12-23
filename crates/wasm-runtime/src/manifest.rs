@@ -206,37 +206,15 @@ pub fn host_matches_allowlist(allowed: &[String], host: &str) -> bool {
     })
 }
 
-/// True if an IP must never be reachable from a skill's `wf_http_fetch`:
-/// loopback, RFC1918 / CGNAT private space, link-local (incl. the cloud
-/// metadata endpoint `169.254.169.254`), unspecified, broadcast, and the IPv6
-/// equivalents. Used to block SSRF into the host / internal network (audit W1).
+/// True if an IP must never be reachable from a skill's `wf_http_fetch`: every
+/// address the web tools refuse, and the IPv4 "this network" and documentation
+/// ranges. Used to block SSRF into the host / internal network (audit W1).
 pub(crate) fn ip_is_disallowed(ip: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || v4.octets()[0] == 0
-                // CGNAT 100.64.0.0/10
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                // unique-local fc00::/7
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                // link-local fe80::/10
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-                // IPv4-mapped (::ffff:a.b.c.d) — re-check the embedded v4
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|m| ip_is_disallowed(IpAddr::V4(m)))
-        }
-    }
+    workforce_agent::security::ssrf::is_private_ip(&ip)
+        || matches!(
+            ip.to_canonical(),
+            std::net::IpAddr::V4(v4) if v4.is_documentation() || v4.octets()[0] == 0
+        )
 }
 
 /// Reject malformed `allowed_hosts` entries at parse time so misconfiguration
@@ -653,7 +631,10 @@ mod tests {
             "::1",
             "fc00::1",
             "fe80::1",
-            "::ffff:169.254.169.254", // IPv4-mapped metadata
+            "::ffff:169.254.169.254",   // IPv4-mapped metadata
+            "64:ff9b::169.254.169.254", // NAT64 metadata
+            "0.1.2.3",
+            "203.0.113.7", // documentation
         ] {
             assert!(
                 ip_is_disallowed(s.parse::<IpAddr>().unwrap()),
