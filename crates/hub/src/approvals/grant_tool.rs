@@ -19,8 +19,9 @@ declares in [[permissions]]: what to do when a skill \"has not been granted tool
 tools grant is stale, or a feed or widget waits for that grant. It puts an Allow card in this \
 conversation and in their Needs you list, saying in plain words what each declared tool does, \
 whether the skill only reads, and who can use it; they allow it with one click (an admin can \
-allow it for everyone). Never ask them to type a command for it. Answers whether it was asked \
-or the skill may already use its tools. Nothing resumes when they answer: a feed waiting for \
+allow it for everyone). Never ask them to type a command for it. Answers whether it was asked, \
+whether its card is in your chat with them (card_shown), or that the skill may already use its \
+tools. Nothing resumes when they answer: a feed waiting for \
 the grant is fetched again at once, so check back afterwards.";
 
 #[derive(Debug, Deserialize)]
@@ -58,14 +59,23 @@ impl AskGrantTool {
                 "asked": false,
                 "said": format!("{skill} may already use its tools for them: nothing to ask."),
             })),
-            Ok(Raised::Asked(request_id)) => Ok(json!({
+            Ok(Raised::Asked { shown, .. }) => Ok(json!({
                 "asked": true,
-                "request_id": request_id,
-                "said": format!(
-                    "Asked them on an Allow card, in this conversation and in Needs you: when \
-                     they allow it, {skill} may use its tools and its feeds are fetched again. \
-                     Tell them in a sentence what it's for; never ask them to type a command."
-                ),
+                "card_shown": shown,
+                "said": match shown {
+                    true => format!(
+                        "It is an Allow card in your chat with them now, and in their Needs you \
+                         list: they answer it Allow or No. When they allow it, {skill} may use \
+                         its tools and its feeds are fetched again. Tell them in a sentence \
+                         what it's for; never ask them to type a command."
+                    ),
+                    false => format!(
+                        "It waits for their Allow on Desk, but no card of it is in your chat \
+                         with them, so never point them to one: tell them in words what \
+                         {skill} is for and that it waits for their OK; never ask them to type \
+                         a command."
+                    ),
+                },
             })),
             Err(refusal) => Err(refusal.to_string()),
         }

@@ -571,12 +571,14 @@ impl Consent {
         }
     }
 
-    fn grant_tools_as(
+    /// The skill [`Self::grant_tools_pinned`] would grant, refused as it
+    /// would refuse, with nothing recorded.
+    pub fn check_tools_grant(
         &self,
         skill_name: &str,
         shared: bool,
         contract: Option<&str>,
-    ) -> Result<ToolsGrant, Refusal> {
+    ) -> Result<InstalledWasmSkill, Refusal> {
         let installed = self.declares_tools(skill_name)?;
         if contract.is_some_and(|shown| shown != installed.contract_fingerprint()) {
             return Err(Refusal::Changed(skill_name.to_string()));
@@ -589,6 +591,16 @@ impl Consent {
                  SystemAdmin can make it.",
             )?;
         }
+        Ok(installed)
+    }
+
+    fn grant_tools_as(
+        &self,
+        skill_name: &str,
+        shared: bool,
+        contract: Option<&str>,
+    ) -> Result<ToolsGrant, Refusal> {
+        let installed = self.check_tools_grant(skill_name, shared, contract)?;
         let record = grant_record(&installed, &self.uid)?;
         let vault = self.vault()?;
         let grant_path = match shared {

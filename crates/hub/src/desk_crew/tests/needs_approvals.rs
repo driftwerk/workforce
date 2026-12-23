@@ -7,6 +7,7 @@
 //! person once, by its item's popup, its own card quiet.
 
 use super::*;
+use crate::approvals::grant;
 use crate::approvals::store::{
     ApprovalCard, ApprovalOutcome, PendingApprovalStore, SqlitePendingApprovalStore,
 };
@@ -14,7 +15,7 @@ use workforce_agent::runner::{PendingApprovalCore, RunKind, RunSource};
 use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget};
 use workforce_desk::crew::{Extras, ItemRefused, MentionedPlan, NeedsAct};
 use workforce_desk::needs_you::approvals::{
-    Decided, APPROVE_ALL, APPROVE_PLAN, CARD_KEY, PLAN_KEY,
+    Decided, ALLOW, ALLOW_EVERYONE, APPROVE_ALL, APPROVE_PLAN, CARD_KEY, NO, PLAN_KEY,
 };
 use workforce_desk::needs_you::{default_setting, NeedsFrom, NeedsKind, NeedsState};
 use workforce_desk::needs_you_store::ChangedBy;
@@ -273,6 +274,82 @@ async fn a_card_of_asks_is_one_item_decided_only_by_its_decisions() {
         let again = item_of(&d, &next).await.expect("the new card's item");
         assert_ne!(again.id, item.id, "a new card is an item of its own");
         assert_eq!(again.state, OpenState::Open);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_ask_raised_in_a_conversation_lands_in_needs_you_with_its_answers() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let person = uuid::Uuid::new_v4().to_string();
+        let (overseer, crew, d, store) = approvals_hub(&base, pool, &person).await;
+        let ask = grant::Ask {
+            skill: "pr-board".into(),
+            contract: "c1".into(),
+            description: "Reads pull requests from GitHub.".into(),
+            tools: vec![grant::AskedTool {
+                tool: "github.pulls_list".into(),
+                does: "List open pull requests.".into(),
+                reads: true,
+            }],
+            hosts: vec![],
+            reach: "yours, visible to private".into(),
+        };
+        let row =
+            grant::kept(&overseer, store.as_ref(), &person, &ask, ask.reason("Desk")).unwrap();
+        let dm = DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
+        assert!(
+            crate::approvals::card::ask(
+                &overseer,
+                &store,
+                &row,
+                Some(&person),
+                crate::approvals::place::Place::Conversation(dm),
+            )
+            .await,
+            "its card is in the conversation"
+        );
+        let card = store
+            .get(&row.request_id)
+            .unwrap()
+            .unwrap()
+            .card
+            .expect("its card");
+
+        crew.sync_approvals().await;
+        let item = item_of(&d, &card).await.expect("its item in Needs you");
+        assert_eq!(
+            item.options,
+            [ALLOW, NO],
+            "a non-admin is offered Allow and No"
+        );
+        let n = crew
+            .needs_listed()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id == item.id)
+            .expect("in the list");
+        assert_eq!((n.kind, n.state), (NeedsKind::Approval, NeedsState::Open));
+        assert!(
+            crew.needs_act(item.id, NeedsAct::Answer(ALLOW_EVERYONE.into()))
+                .await
+                .is_err(),
+            "Allow for everyone isn't theirs to give"
+        );
+        assert!(store.get(&row.request_id).unwrap().unwrap().is_pending());
+        let answered = crew
+            .needs_act(item.id, NeedsAct::Answer(NO.into()))
+            .await
+            .unwrap();
+        assert_eq!(answered.state, NeedsState::Answered);
+        let decided = store.get(&row.request_id).unwrap().unwrap();
+        assert_eq!(
+            (decided.status.as_str(), decided.resolved_by.as_deref()),
+            ("denied", Some(person.as_str()))
+        );
     })
     .await;
 }

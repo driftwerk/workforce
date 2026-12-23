@@ -169,15 +169,19 @@ fn claim_decision(
             return Err(DecideError::NotOffered(why));
         }
     }
-    // A grant of a skill's tools: made by the person, before the decision
-    // is claimed, only as they answer it in Desk.
-    if row.tool_name == super::grant::TOOL {
-        let Decider::Person(person) = decider else {
-            return Err(DecideError::NotOffered("Decide this in Desk."));
-        };
-        let asker = super::resume::resume_service(registry, &row).ok_or(DecideError::Unknown)?;
-        super::grant::grant(&asker, &row, person, choice)?;
-    }
+    // A grant of a skill's tools: checked before the decision is claimed,
+    // made only by the person's decision that wins it.
+    let granting = match row.tool_name == super::grant::TOOL {
+        true => {
+            let Decider::Person(person) = decider else {
+                return Err(DecideError::NotOffered("Decide this in Desk."));
+            };
+            let asker =
+                super::resume::resume_service(registry, &row).ok_or(DecideError::Unknown)?;
+            super::grant::check(&asker, &row, person, choice)?
+        }
+        false => None,
+    };
     let won = store
         .claim(request_id, outcome_of(choice), &decider.resolver_id(svc))
         .map_err(DecideError::Failed)?;
@@ -186,6 +190,9 @@ fn claim_decision(
         return Ok(Decided::AlreadyResolved(row));
     }
     super::approvers_changed(targets.iter().map(|t| t.approver_id.as_str()));
+    granting
+        .as_ref()
+        .map_or(Ok(()), super::grant::Granting::make)?;
     Ok(Decided::Resolved(row))
 }
 

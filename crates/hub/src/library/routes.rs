@@ -238,7 +238,7 @@ async fn allow(
                 super::granted(&skill, Some(&person)).await;
                 return Ok(Json(json!({ "ask": null })));
             }
-            grant::Raised::Asked(request_id) => request_id,
+            grant::Raised::Asked { request_id, .. } => request_id,
         };
         let ask = service
             .pending_approval_store

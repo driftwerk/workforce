@@ -7,14 +7,20 @@
 //! answered there and then, so it has no card and no item.
 //!
 //! - What the card shows is the hub's, read from the installed skill when it
-//!   is asked: its declared tools, whether each only reads, the hosts it may
-//!   reach and who can use it. Only the skill's name comes from the agent.
+//!   is asked: its declared tools, whether each only reads whatever it is
+//!   asked, the hosts it may reach and who can use it. Only the skill's name
+//!   comes from the agent.
 //! - Allow does exactly what `cmd: skill grant <skill> tools` does, as the
 //!   person deciding it ([`Surface::Approval`]); an admin's Allow for
-//!   everyone what `… tools shared` does. Both only while the skill's
-//!   consent contract is still the one the card showed.
-//! - The grant is made before the decision is claimed, so a decision recorded
-//!   as allowed always granted; one that couldn't grant records nothing.
+//!   everyone what `… tools shared` does. Both only while what the card
+//!   says is still what the hub reads of the skill, so a held call kept
+//!   under the same name, or a skill changed since, grants nothing.
+//! - Every refusal is checked before the decision is claimed and the grant
+//!   is made only by the decision that won it, so the first decision wins
+//!   across replicas and a decided or lapsed ask never grants. A grant that
+//!   fails after winning (its vault unreachable, the skill changed in that
+//!   instant) grants nothing and says so; the agent asks again.
+//! - A newer ask for the same skill lapses the ones it replaces.
 //! - No run resumes from it, nothing trusts it for the day, and Slack never
 //!   carries it.
 
@@ -31,7 +37,7 @@ use workforce_core::policy::PermissionChoice;
 
 use super::decide::DecideError;
 use super::place::Place;
-use super::store::{PendingApproval, PendingApprovalStore};
+use super::store::{ApprovalOutcome, PendingApproval, PendingApprovalStore};
 use crate::serve::AgentService;
 use crate::skill_consent::{Consent, Refusal, Surface, ToolsAsk};
 
@@ -83,6 +89,13 @@ impl Ask {
         }
     }
 
+    /// What the hub reads of `asked` for its card.
+    pub fn read(asked: &ToolsAsk) -> Self {
+        Self::of(asked, |tool| {
+            crate::library::feed::reads_whatever_asked(&crate::library::feed::installed_skill, tool)
+        })
+    }
+
     /// The ask `row` keeps, when it is a grant ask.
     pub fn of_row(row: &PendingApproval) -> Option<Self> {
         (row.tool_name == TOOL)
@@ -105,6 +118,15 @@ impl Ask {
             ),
             None => format!("{agent} made a helper, {}. Allow it?", self.skill),
         }
+    }
+
+    /// Its question, then what it may do, a line each: what its card says,
+    /// as `agent` made the skill.
+    pub fn reason(&self, agent: &str) -> String {
+        std::iter::once(self.question(agent))
+            .chain(self.lines())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// What it may do and who can use it, a line each.
@@ -195,8 +217,9 @@ fn that_clause(description: &str) -> Option<String> {
 /// How a grant ask was raised.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Raised {
-    /// Asked, or already waiting on them, as this request.
-    Asked(String),
+    /// Asked, or already waiting on them, as `request_id`: `shown` when its
+    /// card is in the asking agent's chat with them now.
+    Asked { request_id: String, shown: bool },
     /// The skill may already call its tools for them.
     Held,
 }
@@ -209,25 +232,82 @@ pub enum Asking<'a> {
     Floor,
 }
 
-/// The pending grant ask of `person` for `skill` under `contract`, if one
-/// waits on them.
+/// Whether `row` asks exactly `ask`, saying `reason`.
+fn asks_so(row: &PendingApproval, ask: &Ask, reason: &str) -> bool {
+    Ask::of_row(row).as_ref() == Some(ask) && row.reason == reason
+}
+
+/// The pending grant ask of `person` that asks `ask` saying `reason`, if one
+/// waits on them; any other of theirs for the same skill lapses.
 fn waiting(
     store: &dyn PendingApprovalStore,
     person: &str,
-    skill: &str,
-    contract: &str,
+    ask: &Ask,
+    reason: &str,
 ) -> eyre::Result<Option<PendingApproval>> {
-    Ok(store
+    let (same, replaced): (Vec<_>, Vec<_>) = store
         .pending_for(person, Utc::now())?
         .into_iter()
-        .find(|row| {
-            Ask::of_row(row).is_some_and(|ask| ask.skill == skill && ask.contract == contract)
-        }))
+        .filter(|row| Ask::of_row(row).is_some_and(|kept| kept.skill == ask.skill))
+        .partition(|row| asks_so(row, ask, reason));
+    replaced.iter().try_for_each(|row| {
+        store
+            .claim(&row.request_id, ApprovalOutcome::Expired, "")
+            .map(drop)
+    })?;
+    if !replaced.is_empty() {
+        super::approvers_changed([person]);
+    }
+    Ok(same.into_iter().next())
+}
+
+/// Keeps a new grant ask of `person`'s, `ask` saying `reason`, as `svc`'s
+/// agent.
+pub(crate) fn kept(
+    svc: &AgentService,
+    store: &dyn PendingApprovalStore,
+    person: &str,
+    ask: &Ask,
+    reason: String,
+) -> eyre::Result<PendingApproval> {
+    let core = PendingApprovalCore {
+        request_id: Uuid::new_v4().to_string(),
+        agent_id: svc.agent_id.as_str().to_string(),
+        session_key: String::new(),
+        channel_id: String::new(),
+        requester_user_id: person.to_string(),
+        tool_name: TOOL.to_string(),
+        tool_input: serde_json::to_value(ask)?,
+        reason,
+        allow_self_approval: true,
+        approver_user_ids: vec![person.to_string()],
+        ttl: LIVES.to_std().unwrap_or_default(),
+        chat: false,
+        origin: None,
+        content_scope: None,
+        source: None,
+    };
+    store.insert_core(&core, None, None, Utc::now() + LIVES)?;
+    store
+        .get(&core.request_id)?
+        .ok_or_else(|| eyre::eyre!("the ask wasn't kept"))
+}
+
+/// The channel of `svc`'s own chat with the person that `place` asks in.
+fn own_chat<'a>(svc: &AgentService, place: &'a Place) -> Option<&'a str> {
+    match place {
+        Place::Conversation(target) => Some(target.channel.as_str()),
+        Place::Chat { outbox, target, .. } if outbox.agent_id.as_str() == svc.agent_id.as_str() => {
+            Some(target.channel.as_str())
+        }
+        Place::Chat { .. } | Place::Floor => None,
+    }
 }
 
 /// Asks `person` whether `skill` may call the tools it declares, as `svc`'s
 /// agent, `asking` where: none when it already may, the request waiting on
-/// them when one does for the same contract, else a new one.
+/// them when one asks the same, placed when it has no card yet, else a new
+/// one.
 pub async fn raise(
     svc: &Arc<AgentService>,
     person: &str,
@@ -242,52 +322,33 @@ pub async fn raise(
     if asked.standing.held() {
         return Ok(Raised::Held);
     }
+    let ask = Ask::read(&asked);
+    let reason = ask.reason(&crate::desk_crew::name_of(svc));
     let unkept = |e: eyre::Report| Refusal::Denied(format!("The ask couldn't be kept: {e:#}"));
-    if let Some(row) = waiting(store.as_ref(), person, skill, &asked.contract).map_err(unkept)? {
-        return Ok(Raised::Asked(row.request_id));
-    }
-    let ask = Ask::of(&asked, |tool| {
-        crate::library::feed::reads_only(
-            &svc.tools,
-            &crate::library::feed::installed_skill,
-            tool,
-            &json!({}),
-        )
-    });
-    let agent = crate::desk_crew::name_of(svc);
-    let core = PendingApprovalCore {
-        request_id: Uuid::new_v4().to_string(),
-        agent_id: svc.agent_id.as_str().to_string(),
-        session_key: String::new(),
-        channel_id: String::new(),
-        requester_user_id: person.to_string(),
-        tool_name: TOOL.to_string(),
-        tool_input: serde_json::to_value(&ask).map_err(|e| Refusal::Denied(e.to_string()))?,
-        reason: std::iter::once(ask.question(&agent))
-            .chain(ask.lines())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        allow_self_approval: true,
-        approver_user_ids: vec![person.to_string()],
-        ttl: LIVES.to_std().unwrap_or_default(),
-        chat: false,
-        origin: None,
-        content_scope: None,
-        source: None,
+    let (row, new) = match waiting(store.as_ref(), person, &ask, &reason).map_err(unkept)? {
+        Some(row) => (row, false),
+        None => (
+            kept(svc, store.as_ref(), person, &ask, reason).map_err(unkept)?,
+            true,
+        ),
     };
-    store
-        .insert_core(&core, None, None, Utc::now() + LIVES)
-        .map_err(unkept)?;
-    let row = store
-        .get(&core.request_id)
-        .map_err(unkept)?
-        .ok_or_else(|| Refusal::Denied("The ask couldn't be kept.".into()))?;
     let place = match asking {
         Asking::Turn(desk) => super::place::placed(svc, &row, person, desk).await,
         Asking::Floor => Place::Floor,
     };
-    super::card::ask(svc, &store, &row, Some(person), place).await;
-    Ok(Raised::Asked(row.request_id))
+    let chat = own_chat(svc, &place).map(str::to_string);
+    let shown = match &row.card {
+        Some(card) => chat
+            .is_some_and(|channel| card.agent == svc.agent_id.as_str() && card.channel == channel),
+        None if new || chat.is_some() => {
+            super::card::ask(svc, &store, &row, Some(person), place).await && chat.is_some()
+        }
+        None => false,
+    };
+    Ok(Raised::Asked {
+        request_id: row.request_id,
+        shown,
+    })
 }
 
 /// Whether the person's `choice` grants, and for everyone: none for No.
@@ -300,39 +361,100 @@ fn granting(choice: PermissionChoice) -> Result<Option<bool>, DecideError> {
     }
 }
 
-/// The grant `person`'s `choice` on `row`, a grant ask they approve, makes,
-/// before anything is recorded: none for No; refused when it isn't one of
-/// its answers, isn't theirs to give, or the skill changed since it was
-/// asked.
-pub(crate) fn grant(
+/// The grant a decision that won a grant ask makes.
+pub(crate) struct Granting {
+    consent: Consent,
+    request_id: String,
+    skill: String,
+    contract: String,
+    shared: bool,
+}
+
+impl Granting {
+    /// Grants it, as the decision that won its ask.
+    pub(crate) fn make(&self) -> Result<(), DecideError> {
+        self.consent
+            .grant_tools_pinned(&self.skill, self.shared, &self.contract)
+            .map(drop)
+            .map_err(|refusal| {
+                tracing::warn!(request = %self.request_id, skill = %self.skill, %refusal, "a grant ask's Allow won but granted nothing");
+                refused(&self.request_id, &self.skill, refusal)
+            })
+    }
+}
+
+/// The grant `person`'s `choice` on `row`, a grant ask they approve, would
+/// make, checked before anything is recorded: none for No; refused when it
+/// isn't one of its answers, isn't theirs to give, or the card no longer
+/// says what the hub reads of the skill.
+pub(crate) fn check(
     svc: &Arc<AgentService>,
     row: &PendingApproval,
     person: &str,
     choice: PermissionChoice,
-) -> Result<(), DecideError> {
-    let Some(shared) = granting(choice)? else {
-        return Ok(());
-    };
+) -> Result<Option<Granting>, DecideError> {
+    granting(choice)?
+        .map(|shared| {
+            checked(
+                Consent::for_service(svc, person, Surface::Approval),
+                row,
+                shared,
+                &crate::desk_crew::name_of(svc),
+            )
+        })
+        .transpose()
+}
+
+/// [`check`] of an Allow, for everyone when `shared`, by the person
+/// `consent` is of, on `row`, raised by `agent`.
+fn checked(
+    consent: Consent,
+    row: &PendingApproval,
+    shared: bool,
+    agent: &str,
+) -> Result<Granting, DecideError> {
     let ask = Ask::of_row(row)
         .ok_or_else(|| DecideError::Failed(eyre::eyre!("a grant ask without its skill")))?;
-    Consent::for_service(svc, person, Surface::Approval)
-        .grant_tools_pinned(&ask.skill, shared, &ask.contract)
-        .map(drop)
-        .map_err(|refusal| match refusal {
-            Refusal::AdminOnly(_) => {
-                DecideError::NotOffered("Only an admin can allow it for everyone.")
-            }
-            Refusal::Changed(_) => DecideError::NotOffered(
-                "The helper changed since you were asked, so it has to ask again.",
-            ),
-            Refusal::NoStore | Refusal::VaultUnavailable => {
-                DecideError::Failed(eyre::eyre!("{refusal}"))
-            }
-            refusal => {
-                tracing::info!(request = %row.request_id, skill = %ask.skill, %refusal, "a grant ask's Allow granted nothing");
-                DecideError::NotOffered("This helper can't be allowed for you now.")
-            }
-        })
+    let fresh = consent
+        .tools_ask(&ask.skill)
+        .map(|asked| Ask::read(&asked))
+        .map_err(|refusal| refused(&row.request_id, &ask.skill, refusal))?;
+    if !asks_so(row, &fresh, &fresh.reason(agent)) {
+        return Err(refused(
+            &row.request_id,
+            &ask.skill,
+            Refusal::Changed(ask.skill.clone()),
+        ));
+    }
+    consent
+        .check_tools_grant(&ask.skill, shared, Some(&ask.contract))
+        .map_err(|refusal| refused(&row.request_id, &ask.skill, refusal))?;
+    Ok(Granting {
+        consent,
+        request_id: row.request_id.clone(),
+        skill: ask.skill,
+        contract: ask.contract,
+        shared,
+    })
+}
+
+/// How a grant ask's Allow refused by `refusal` is said to the person.
+fn refused(request_id: &str, skill: &str, refusal: Refusal) -> DecideError {
+    match refusal {
+        Refusal::AdminOnly(_) => {
+            DecideError::NotOffered("Only an admin can allow it for everyone.")
+        }
+        Refusal::Changed(_) => DecideError::NotOffered(
+            "The helper changed since you were asked, so it has to ask again.",
+        ),
+        Refusal::NoStore | Refusal::VaultUnavailable => {
+            DecideError::Failed(eyre::eyre!("{refusal}"))
+        }
+        refusal => {
+            tracing::info!(request = %request_id, %skill, %refusal, "a grant ask's Allow can't grant");
+            DecideError::NotOffered("This helper can't be allowed for you now.")
+        }
+    }
 }
 
 /// The answers `person` is offered on a grant ask, as the card shows them.
@@ -343,6 +465,7 @@ pub(crate) fn offered(svc: &AgentService, person: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::skill_consent::tests::Harness;
     use crate::skill_consent::{GrantStatus, GrantedPermission, ToolsStatus};
 
     fn asked() -> ToolsAsk {
@@ -441,6 +564,86 @@ mod tests {
         ] {
             assert!(matches!(granting(other), Err(DecideError::NotOffered(_))));
         }
+    }
+
+    /// The grant ask Alice is asked of the harness's skill, as Desk.
+    fn kept_ask(h: &Harness) -> PendingApproval {
+        let ask = Ask::read(&h.consent("alice", false).tools_ask("enabler").unwrap());
+        let mut row = super::super::store::pending_fixture("r1");
+        row.tool_name = TOOL.into();
+        row.reason = ask.reason("Desk");
+        row.tool_input = serde_json::to_value(&ask).unwrap();
+        row
+    }
+
+    /// `row` asking `ask` instead, its card saying so.
+    fn asking(row: &PendingApproval, ask: &Ask) -> PendingApproval {
+        PendingApproval {
+            tool_input: serde_json::to_value(ask).unwrap(),
+            reason: ask.reason("Desk"),
+            ..row.clone()
+        }
+    }
+
+    #[test]
+    fn an_allow_grants_only_what_its_card_truthfully_says() {
+        let h = Harness::new();
+        let row = kept_ask(&h);
+        let ask = Ask::of_row(&row).unwrap();
+        let held_call = PendingApproval {
+            reason: "Desk made a helper, enabler, that only reads. Allow it?".into(),
+            ..row.clone()
+        };
+        let reads = asking(
+            &row,
+            &Ask {
+                tools: ask
+                    .tools
+                    .iter()
+                    .map(|t| AskedTool {
+                        reads: true,
+                        ..t.clone()
+                    })
+                    .collect(),
+                ..ask.clone()
+            },
+        );
+        let stale = asking(
+            &row,
+            &Ask {
+                contract: "an older contract".into(),
+                ..ask.clone()
+            },
+        );
+        for forged in [held_call, reads, stale] {
+            assert!(
+                matches!(
+                    checked(h.consent("alice", false), &forged, false, "Desk"),
+                    Err(DecideError::NotOffered(_))
+                ),
+                "{}",
+                forged.reason
+            );
+        }
+        assert!(
+            matches!(
+                checked(h.consent("alice", false), &row, true, "Desk"),
+                Err(DecideError::NotOffered(_))
+            ),
+            "only an admin allows it for everyone"
+        );
+        let held = || {
+            h.consent("alice", false)
+                .tools_ask("enabler")
+                .unwrap()
+                .standing
+                .held()
+        };
+        let granting = checked(h.consent("alice", false), &row, false, "Desk").unwrap();
+        assert!(!held(), "checking grants nothing");
+        granting.make().unwrap();
+        assert!(held());
+        assert!(checked(h.consent("alice", true), &row, true, "Desk").is_ok());
     }
 
     #[test]
