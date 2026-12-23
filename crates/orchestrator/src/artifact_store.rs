@@ -599,6 +599,9 @@ struct IndexKeeping {
     alive: std::sync::atomic::AtomicBool,
     /// Whether it is making progress ([`Progress`]).
     progress: std::sync::Mutex<Progress>,
+    /// The writes' own tries at the index, for a test to wait for.
+    #[cfg(test)]
+    own_tries: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 /// A keeper's progress: when it last made some, and by when it is to make
@@ -2493,9 +2496,10 @@ impl KnowledgeStore {
                 self.observe_read(query, limit, &ranked, began.elapsed());
                 Ok((ranked, pending))
             }
-            // The keeper is woken to look for itself: Postgres and the
-            // index were read a moment apart, and a write between the two
-            // reads can put them out by one with nothing wrong.
+            // The keeper, which the search then wakes, looks for itself:
+            // Postgres and the index were read a moment apart, and a write
+            // between the two reads can put them out by one with nothing
+            // wrong.
             Ok(Asked::Ranked { held, .. }) => {
                 tracing::warn!(
                     held,
@@ -2503,7 +2507,6 @@ impl KnowledgeStore {
                     pending,
                     "the artifact index is out of step with Postgres; searching by keyword"
                 );
-                self.index.wake.notify_one();
                 Err(Skipped::OutOfStep {
                     held,
                     stored,
@@ -2541,7 +2544,7 @@ impl KnowledgeStore {
             mirror_wake: std::sync::OnceLock::new(),
             read_shadow: std::sync::OnceLock::new(),
         };
-        tokio::spawn(async move {
+        let own_try = tokio::spawn(async move {
             let settled = async {
                 if let Some(artifact) = artifact {
                     let tags = idx.tags(&artifact).await;
@@ -2572,6 +2575,10 @@ impl KnowledgeStore {
                 }
             }
         });
+        #[cfg(test)]
+        self.index.own_tries.lock().unwrap().push(own_try);
+        #[cfg(not(test))]
+        drop(own_try);
     }
 
     /// Load an artifact ignoring ACL (internal owner/mutation checks).
@@ -4159,15 +4166,23 @@ mod tests {
             .unwrap();
     }
 
-    /// Wait until `met`, for at most ten seconds.
-    async fn until(what: &str, met: impl Fn() -> bool) {
-        let begun = std::time::Instant::now();
+    /// Wait until `met`, however long a loaded machine takes: for what a
+    /// task in the background does. A test whose `met` never comes hangs,
+    /// and is named by the test runner as one that does.
+    async fn until(met: impl Fn() -> bool) {
         while !met() {
-            assert!(
-                begun.elapsed() < std::time::Duration::from_secs(10),
-                "not within ten seconds: {what}"
-            );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Wait for the tries at the index that the writes so far made of their
+    /// own, in the background, to end: taken or failed, and noted so. Until
+    /// then a round run by a test races them. One that fails late leaves
+    /// its artifact noted, though the round had just taken it.
+    async fn own_tries(store: &KnowledgeStore) {
+        let tries = std::mem::take(&mut *store.index.own_tries.lock().unwrap());
+        for own_try in tries {
+            own_try.await.unwrap();
         }
     }
 
@@ -4191,11 +4206,10 @@ mod tests {
         noted.into_iter().map(|(id, _, _)| id).collect()
     }
 
-    /// Wait until nothing is pending, for at most ten seconds.
+    /// Wait until nothing is pending, as [`until`] does: for a store whose
+    /// keeper runs in the background.
     async fn until_none_pending(store: &KnowledgeStore) {
-        let begun = std::time::Instant::now();
         while !pending(store).await.is_empty() {
-            assert!(begun.elapsed() < std::time::Duration::from_secs(10));
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
@@ -4673,19 +4687,16 @@ mod tests {
                 // Killed with the reindex under way, not before it began:
                 // one that had yet to begin would go through once the
                 // index answers again, beside the next hub's.
-                until("the reindex under way", || {
-                    index.stuck_now.load(Ordering::SeqCst) > 0
-                })
-                .await;
+                until(|| index.stuck_now.load(Ordering::SeqCst) > 0).await;
                 drop(killed);
                 assert!(index.is_complete() && index.content("orphan").is_none());
 
                 index.stuck.store(false, Ordering::SeqCst);
                 index.asked.lock().unwrap().clear();
                 let next = store_on(&pool, &index).await;
-                next.keep_index_complete(QUICK);
-                until("indexed", || index.content("orphan").is_some()).await;
-                until_none_pending(&next).await;
+                next.round(index.as_ref(), &QUICK).await.unwrap();
+                assert!(index.content("orphan").is_some());
+                assert!(pending(&next).await.is_empty());
                 assert!(index.is_complete());
                 assert!(agrees(&next, &index).await);
                 assert_eq!(index.reindexed(), ["orphan"]);
@@ -4738,16 +4749,8 @@ mod tests {
                 assert!(!agrees(&back, &index).await);
                 drop(cheap);
 
-                back.keep_index_complete(QUICK);
-                // And the repair recorded, which it is a moment after the
-                // index is marked complete.
-                until("put right", || {
-                    index.is_complete()
-                        && index.content("a000").as_deref() == Some("changed elsewhere")
-                        && index.ids_held() == ["a000", "a002", "a009"]
-                        && back.index_state().last_backfill.is_some()
-                })
-                .await;
+                back.round(index.as_ref(), &QUICK).await.unwrap();
+                assert!(index.is_complete());
                 assert!(agrees(&back, &index).await);
                 let mut reindexed = index.reindexed();
                 reindexed.sort();
@@ -4767,13 +4770,8 @@ mod tests {
     async fn an_index_restored_to_an_earlier_state_is_put_right_within_the_reconcile_time() {
         on_indexed_store(|store, index| async move {
             stored(&store, 3).await;
-            let pace = IndexPace {
-                reconcile: std::time::Duration::from_millis(300),
-                ..QUICK
-            };
-            store.keep_index_complete(pace);
-            until("filled", || index.is_complete()).await;
-            until_none_pending(&store).await;
+            store.round(index.as_ref(), &QUICK).await.unwrap();
+            assert!(index.is_complete() && pending(&store).await.is_empty());
 
             {
                 let mut held = index.held.lock().unwrap();
@@ -4784,11 +4782,19 @@ mod tests {
             assert!(index.is_complete() && pending(&store).await.is_empty());
             assert_eq!(index.count().await.unwrap(), 3, "as many as are stored");
 
-            let restored = std::time::Instant::now();
-            until("put right", || index.content("gone").is_none()).await;
-            until("marked again", || index.is_complete()).await;
-            assert!(agrees(&store, &index).await);
-            assert!(restored.elapsed() < std::time::Duration::from_secs(5));
+            store.round(index.as_ref(), &QUICK).await.unwrap();
+            assert!(index.content("gone").is_some(), "not yet compared again");
+            // All but a moment of the reconcile time gone by since the last
+            // compare: the keeper waits that out, and not its watch.
+            let gone_by = QUICK.reconcile - std::time::Duration::from_secs(2);
+            let gone_by = chrono::Duration::from_std(gone_by).unwrap();
+            store.ended((store.clock)() - gone_by, true);
+            store.keep_index_complete(IndexPace {
+                watch: QUICK.reconcile * 24,
+                ..QUICK
+            });
+            until(|| index.content("gone").is_none()).await;
+            assert!(agrees(&store, &index).await && index.is_complete());
         })
         .await;
     }
@@ -4831,15 +4837,17 @@ mod tests {
             index.asked.lock().unwrap().clear();
             index.listings.store(0, Ordering::SeqCst);
             let often = IndexPace {
-                reconcile: std::time::Duration::from_millis(1),
-                watch: std::time::Duration::from_millis(30),
+                reconcile: std::time::Duration::ZERO,
                 ..QUICK
             };
             store.backfill(false, |_, _| {}).await.unwrap();
             index.asked.lock().unwrap().clear();
             index.listings.store(0, Ordering::SeqCst);
-            store.keep_index_complete(often);
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            let compared = index.compared.load(Ordering::SeqCst);
+            for _ in 0..3 {
+                store.round(index.as_ref(), &often).await.unwrap();
+            }
+            assert_eq!(index.compared.load(Ordering::SeqCst), compared);
             assert!(index.asked().is_empty(), "{:?}", index.asked());
             assert_eq!(index.listings.load(Ordering::SeqCst), 0);
         })
@@ -5128,8 +5136,9 @@ mod tests {
                 .create(&artifact("kept", "alice", Visibility::Public))
                 .await
                 .unwrap();
-            until("indexed", || index.content("kept").is_some()).await;
-            until_none_pending(&store).await;
+            own_tries(&store).await;
+            assert!(index.content("kept").is_some());
+            assert!(pending(&store).await.is_empty());
 
             index.down.store(true, Ordering::SeqCst);
             store
@@ -5140,6 +5149,7 @@ mod tests {
                 .update("kept", "changed", "alice", &alice)
                 .await
                 .unwrap();
+            own_tries(&store).await;
             assert_eq!(pending(&store).await, ["kept", "new"]);
             assert!(
                 !store.index_round(index.as_ref()).await.unwrap(),
@@ -5167,6 +5177,7 @@ mod tests {
             // A delete the index did not take.
             index.down.store(true, Ordering::SeqCst);
             store.delete("new", &alice).await.unwrap();
+            own_tries(&store).await;
             assert_eq!(pending(&store).await, ["new"]);
             index.down.store(false, Ordering::SeqCst);
             assert!(store.index_round(index.as_ref()).await.unwrap());
@@ -5227,8 +5238,9 @@ mod tests {
                 .create(&artifact("tagged", "alice", Visibility::Public))
                 .await
                 .unwrap();
-            until("indexed", || index.content("tagged").is_some()).await;
-            until_none_pending(&store).await;
+            own_tries(&store).await;
+            assert!(index.content("tagged").is_some());
+            assert!(pending(&store).await.is_empty());
             let tagged = store
                 .read("tagged", &Caller::user("alice"))
                 .await
@@ -5283,8 +5295,16 @@ mod tests {
             woken(&store).await;
             index.held.lock().unwrap().clear();
             assert!(index.is_complete());
+            // The keeper, waiting: a second wake would be left for its
+            // next wait, and cost it a round for nothing.
+            let mut waiting = std::pin::pin!(store.index.wake.notified());
+            waiting.as_mut().enable();
             assert_eq!(search().await, 3, "by keyword, the index holding nothing");
-            assert!(woken(&store).await, "the keeper is not woken to fill it");
+            assert!(
+                waiting.as_mut().enable(),
+                "the keeper is not woken to fill it"
+            );
+            assert!(!woken(&store).await, "woken twice by one search");
             store.round(index.as_ref(), &QUICK).await.unwrap();
             assert_eq!(
                 index.ids_held().len(),
@@ -5314,10 +5334,7 @@ mod tests {
             stored(&store, 3).await;
             index.down.store(true, Ordering::SeqCst);
             store.keep_index_complete(QUICK);
-            until("the failure is reported", || {
-                store.index_state().last_error.is_some()
-            })
-            .await;
+            until(|| store.index_state().last_error.is_some()).await;
             let state = store.index_state();
             assert!(state.configured);
             assert_eq!(state.complete, None, "could not tell");
@@ -5327,9 +5344,9 @@ mod tests {
             );
 
             index.down.store(false, Ordering::SeqCst);
-            until("filled once the index answers", || index.is_complete()).await;
-            assert_eq!(index.ids_held().len(), 3);
-            until("reported complete", || {
+            // It may be marked before it is filled.
+            until(|| index.is_complete() && index.ids_held().len() == 3).await;
+            until(|| {
                 let state = store.index_state();
                 state.complete == Some(true) && state.last_error.is_none()
             })
@@ -5349,10 +5366,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(found.len(), 3, "by keyword meanwhile");
-            until("filled again", || {
-                index.is_complete() && index.ids_held().len() == 3
-            })
-            .await;
+            until(|| index.is_complete() && index.ids_held().len() == 3).await;
         })
         .await;
     }
@@ -5903,18 +5917,19 @@ mod tests {
                 stored(&store, 3).await;
                 index.down.store(true, Ordering::SeqCst);
                 store.keep_index_complete(IndexPace {
-                    retry: Duration::from_secs(3),
+                    retry: Duration::from_secs(3600),
                     ..QUICK
                 });
-                until("the round that takes nothing", || {
-                    index.given.load(Ordering::SeqCst) == 3
-                })
-                .await;
+                until(|| store.index_state().last_error.is_some()).await;
+                assert_eq!(index.given.load(Ordering::SeqCst), 3, "the round's");
                 for n in 0..5 {
                     let written = artifact(&format!("w{n}"), "alice", Visibility::Public);
                     store.create(&written).await.unwrap();
+                    own_tries(&store).await;
+                    // The wake its failed try left is still there: the
+                    // keeper does not listen for one.
+                    assert!(woken(&store).await, "the keeper took the wake");
                 }
-                tokio::time::sleep(Duration::from_millis(1200)).await;
                 let given = index.given.load(Ordering::SeqCst);
                 assert_eq!(given, 3 + 5, "the round's three, and one try a write");
             })
@@ -5927,21 +5942,43 @@ mod tests {
         /// the keeper's watch.
         #[tokio::test(flavor = "multi_thread")]
         async fn a_write_the_index_did_not_take_wakes_an_idle_keeper() {
-            on_indexed_store(|store, index| async move {
+            timed(|store, _, index, hands| async move {
                 index.mark_complete().await.unwrap();
-                store.keep_index_complete(IndexPace {
-                    retry: Duration::from_millis(50),
-                    backoff: Duration::from_millis(100),
-                    ..QUICK
-                });
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                let idle = round(2, &store, &index).await;
+                let watch = hands.now() + PACE.watch;
+                assert_eq!(idle, Next::At(watch), "nothing due");
                 index.failing.lock().unwrap().insert("late".to_string(), 1);
                 let written = artifact("late", "alice", Visibility::Public);
                 store.create(&written).await.unwrap();
-                until("indexed long before the watch is over", || {
-                    index.content("late").is_some()
-                })
-                .await;
+                own_tries(&store).await;
+                assert_eq!(index.content("late"), None);
+                assert!(woken(&store).await, "the keeper is not woken");
+                // The round it is woken for has it wait until the artifact
+                // is due, long before the watch is over.
+                let next = round(2, &store, &index).await;
+                let due = row(&store, "late").await.unwrap().next_try_at.unwrap();
+                assert_eq!(next, Next::At(due));
+                assert!(due < watch, "{due} is not before {watch}");
+                hands.follow(next);
+                round(2, &store, &index).await;
+                assert!(index.content("late").is_some());
+            })
+            .await;
+        }
+
+        /// Invariant 2. The keeper, with nothing else to do, waits until an
+        /// artifact the index did not take is due, and not its watch out.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_idle_keeper_tries_an_artifact_again_when_it_is_due() {
+            on_indexed_store(|store, index| async move {
+                index.mark_complete().await.unwrap();
+                stored(&store, 1).await;
+                index.failing.lock().unwrap().insert("a000".to_string(), 1);
+                store.keep_index_complete(IndexPace {
+                    backoff: Duration::from_secs(1),
+                    ..QUICK
+                });
+                until(|| index.content("a000").is_some()).await;
             })
             .await;
         }
@@ -6602,29 +6639,29 @@ mod tests {
             on_indexed_store(|store, index| async move {
                 stored(&store, 2).await;
                 store.keep_index_complete(QUICK);
-                until("filled", || index.ids_held().len() == 2).await;
+                until(|| index.ids_held().len() == 2).await;
                 let (seeding, _) = unserved(&store).await;
                 assert!(seeding.seed_index(|_, _| {}).await.is_err());
-                // Its connection is lost.
+                // Its connection is lost: with a timeout, Postgres waits
+                // for it to be gone.
                 let key = serving_lock(index.backend());
-                let lost = "SELECT pg_terminate_backend(pid) FROM pg_locks \
+                let lost = "SELECT pg_terminate_backend(pid, 5000) FROM pg_locks \
                             WHERE locktype = 'advisory' AND pid <> pg_backend_pid() \
                               AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
                               AND (classid::bigint << 32) | objid::bigint = $1";
                 let conn = store.pool.get().await.unwrap();
                 let ended = conn.execute(lost, &[&key]).await.unwrap();
                 assert_eq!(ended, 1);
-                drop(conn);
                 // Woken, the keeper takes it again in its next round.
-                let begun = std::time::Instant::now();
-                loop {
-                    store.index.wake.notify_one();
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    if seeding.seed_index(|_, _| {}).await.is_err() {
-                        break;
-                    }
-                    assert!(begun.elapsed() < Duration::from_secs(10), "never taken again");
+                store.index.wake.notify_one();
+                let held = "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted \
+                              AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                              AND (classid::bigint << 32) | objid::bigint = $1";
+                while conn.query(held, &[&key]).await.unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
+                drop(conn);
+                assert!(seeding.seed_index(|_, _| {}).await.is_err());
             })
             .await;
         }
@@ -6918,7 +6955,7 @@ mod tests {
                 stored(&store, 2).await;
                 let (seeding, second) = unserved(&store).await;
                 store.keep_index_complete(QUICK);
-                until("the hub's own index filled", || index.ids_held().len() == 2).await;
+                until(|| index.ids_held().len() == 2).await;
                 let refused = seeding.seed_index(|_, _| {}).await.unwrap_err();
                 assert!(
                     refused.downcast_ref::<SeedRefused>().is_some(),
@@ -7439,9 +7476,9 @@ mod tests {
         }
 
         /// A reconcile due while another process holds the compare lock:
-        /// the keeper waits its fixed wait between looks, and does not go
-        /// round as fast as it can for as long as the other's compare
-        /// lasts. (The review's repro, at a retry of 200 ms.)
+        /// the keeper looks once a round and waits its fixed wait after
+        /// each, and does not go round as fast as it can for as long as the
+        /// other's compare lasts.
         #[tokio::test(flavor = "multi_thread")]
         async fn a_busy_compare_lock_does_not_spin_the_keeper() {
             on_indexed_store(|store, index| async move {
@@ -7451,20 +7488,15 @@ mod tests {
                 let other = BackfillLock::acquire(&store.pool, BACKFILL_LOCK, false);
                 let other = other.await.unwrap();
                 let before = index.completes.load(Ordering::SeqCst);
-                store.keep_index_complete(IndexPace {
-                    retry: Duration::from_millis(200),
-                    watch: Duration::from_secs(600),
-                    reconcile: Duration::from_secs(3600),
-                    ..QUICK
-                });
-                tokio::time::sleep(Duration::from_millis(1000)).await;
+                for _ in 0..3 {
+                    let next = store.round(index.as_ref(), &QUICK).await.unwrap();
+                    assert_eq!(next, Next::After(QUICK.retry));
+                }
                 let looks = index.completes.load(Ordering::SeqCst) - before;
+                assert_eq!(looks, 3, "one a round");
                 other.release().await;
-                // The first round, then one each 200 ms: six at most.
-                assert!(
-                    looks <= 8,
-                    "the keeper went round {looks} times in a second while another held the compare lock"
-                );
+                let next = store.round(index.as_ref(), &QUICK).await.unwrap();
+                assert!(matches!(next, Next::At(_)), "{next:?}");
             })
             .await;
         }

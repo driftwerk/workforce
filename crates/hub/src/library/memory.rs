@@ -1,6 +1,6 @@
 //! The Library in this process's memory, for a hub without Postgres.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -32,6 +32,8 @@ struct Kept {
     watches: HashMap<(Uuid, String), DateTime<Utc>>,
     actions: Vec<(ActionLog, Option<DateTime<Utc>>)>,
     dashboards: Vec<Dashboard>,
+    /// Whoever was ever kept a dashboard.
+    started: HashSet<String>,
 }
 
 impl Kept {
@@ -117,6 +119,54 @@ impl Kept {
                     .is_some_and(|spec| matches!(spec.refresh, Refresh::Every { .. }))
             })
             .collect()
+    }
+
+    fn save_dashboard(
+        &mut self,
+        owner: &str,
+        at_revision: Option<(Uuid, i32)>,
+        plan: &Plan,
+        at: DateTime<Utc>,
+    ) -> Result<Dashboard, Clash> {
+        let was = match at_revision {
+            None => None,
+            Some((id, revision)) => {
+                match self
+                    .dashboards
+                    .iter()
+                    .find(|d| d.id == id && d.owner == owner)
+                {
+                    None => return Err(Clash::Missing),
+                    Some(d) if d.revision != revision => {
+                        return Err(Clash::Stale(Box::new(d.clone())))
+                    }
+                    Some(d) => Some(d.clone()),
+                }
+            }
+        };
+        let id = was.as_ref().map(|d| d.id);
+        if self.dashboards.iter().any(|d| {
+            d.owner == owner
+                && d.name.to_lowercase() == plan.name.to_lowercase()
+                && Some(d.id) != id
+        }) {
+            return Err(Clash::NameTaken(plan.name.clone()));
+        }
+        let saved = Dashboard {
+            id: id.unwrap_or_else(Uuid::new_v4),
+            owner: owner.to_string(),
+            name: plan.name.clone(),
+            areas: plan.areas.clone(),
+            placements: plan.placements.clone(),
+            theme: plan.theme.clone(),
+            revision: was.as_ref().map_or(1, |d| d.revision + 1),
+            created_at: was.as_ref().map_or(at, |d| d.created_at),
+            updated_at: at,
+        };
+        self.dashboards.retain(|d| d.id != saved.id);
+        self.dashboards.push(saved.clone());
+        self.started.insert(owner.to_string());
+        Ok(saved)
     }
 
     fn remove(&mut self, ids: &[Uuid]) {
@@ -512,45 +562,20 @@ impl LibraryStore for MemoryLibrary {
         plan: &Plan,
         at: DateTime<Utc>,
     ) -> Result<Result<Dashboard, Clash>> {
+        Ok(self.kept().save_dashboard(owner, at_revision, plan, at))
+    }
+
+    async fn start_dashboards(
+        &self,
+        owner: &str,
+        plan: &Plan,
+        at: DateTime<Utc>,
+    ) -> Result<Option<Dashboard>> {
         let mut kept = self.kept();
-        let was = match at_revision {
-            None => None,
-            Some((id, revision)) => {
-                match kept
-                    .dashboards
-                    .iter()
-                    .find(|d| d.id == id && d.owner == owner)
-                {
-                    None => return Ok(Err(Clash::Missing)),
-                    Some(d) if d.revision != revision => {
-                        return Ok(Err(Clash::Stale(Box::new(d.clone()))))
-                    }
-                    Some(d) => Some(d.clone()),
-                }
-            }
-        };
-        let id = was.as_ref().map(|d| d.id);
-        if kept.dashboards.iter().any(|d| {
-            d.owner == owner
-                && d.name.to_lowercase() == plan.name.to_lowercase()
-                && Some(d.id) != id
-        }) {
-            return Ok(Err(Clash::NameTaken(plan.name.clone())));
-        }
-        let saved = Dashboard {
-            id: id.unwrap_or_else(Uuid::new_v4),
-            owner: owner.to_string(),
-            name: plan.name.clone(),
-            areas: plan.areas.clone(),
-            placements: plan.placements.clone(),
-            theme: plan.theme.clone(),
-            revision: was.as_ref().map_or(1, |d| d.revision + 1),
-            created_at: was.as_ref().map_or(at, |d| d.created_at),
-            updated_at: at,
-        };
-        kept.dashboards.retain(|d| d.id != saved.id);
-        kept.dashboards.push(saved.clone());
-        Ok(Ok(saved))
+        Ok(match kept.started.contains(owner) {
+            true => None,
+            false => kept.save_dashboard(owner, None, plan, at).ok(),
+        })
     }
 
     async fn delete_dashboard(&self, owner: &str, id: Uuid) -> Result<bool> {
@@ -670,6 +695,9 @@ impl OwnedRows for MemoryLibrary {
                 d.owner = into.to_string();
             }
         }
+        if kept.started.remove(from) {
+            kept.started.insert(into.to_string());
+        }
         Ok(())
     }
 
@@ -685,6 +713,7 @@ impl OwnedRows for MemoryLibrary {
         kept.watches.retain(|(_, p), _| p != owner);
         kept.actions.retain(|(log, _)| log.owner != owner);
         kept.dashboards.retain(|d| d.owner != owner);
+        kept.started.remove(owner);
         Ok(())
     }
 }

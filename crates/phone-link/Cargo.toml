@@ -1,0 +1,28 @@
+[package]
+name = "workforce-phone-link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "The encrypted link between a phone and the person's own computer: handshakes, frames and streams, without I/O"
+
+[dependencies]
+base64 = { workspace = true }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+snow = { version = "=0.10.3", default-features = false, features = [
+    "use-blake2",
+    "use-chacha20poly1305",
+    "use-curve25519",
+    "use-getrandom",
+] }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+zeroize = "1"
+
+[dev-dependencies]
+proptest = "1.12"

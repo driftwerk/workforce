@@ -399,7 +399,7 @@ function JobHistoryDialog({ jobId, jobName }: { jobId: string; jobName: string }
             {("message" in refusal && refusal.message) || "The run history can't be loaded."}
           </p>
         ) : history.length === 0 ? (
-          <p className="text-sm text-muted-foreground py-8 text-center">No runs yet.</p>
+          <p className="text-sm text-muted-foreground py-8 text-center">No runs to show.</p>
         ) : (
           <div className="max-h-80 overflow-y-auto">
             <table className="w-full text-sm">

@@ -11,9 +11,10 @@ use workforce_common::settings::SecretStore;
 use workforce_orchestrator::workflow::definition::WorkflowDefinition;
 use workforce_wasm_runtime::InstalledWasmSkill;
 
-use crate::hub_core::pipelines::WorkerFacts;
+use crate::hub_core::pipelines::{Caller, WorkerFacts};
 pub use crate::hub_core::pipelines::{Facts, Grant, ScheduleFacts, SkillFacts, WorkflowFacts};
-use crate::hub_core::schedules::{JobPayload, Outcomes, Schedule, ScheduledJob};
+use crate::hub_core::schedules::{JobPayload, Outcomes, RunsOf, Schedule, ScheduledJob};
+use crate::scheduler::schedule_visible_to;
 use crate::skill_consent::{grant_status_of, shared_tools_grant_path, tools_grant_path};
 use crate::wasm_skill_tools::source_commit;
 
@@ -37,7 +38,8 @@ pub struct Inputs<'a> {
     pub workflows: Vec<Workflow<'a>>,
     /// The installed skills the reader may run.
     pub skills: Vec<InstalledWasmSkill>,
-    /// Every schedule that starts a workflow, with how its latest runs went, when they could be read.
+    /// Every schedule that starts a workflow, with how its latest runs went, when they
+    /// could be read and are the reader's to know.
     pub schedules: Vec<(ScheduledJob, Option<Outcomes>)>,
     pub workers: Vec<WorkerFacts>,
     pub build: Value,
@@ -147,6 +149,13 @@ fn tools_of(def: &WorkflowDefinition) -> impl Iterator<Item = &str> {
         .filter_map(|step| step.tool.as_deref())
         .collect::<BTreeSet<_>>()
         .into_iter()
+}
+
+/// The runs of `job` that `caller` is told the outcomes of; `None` when they
+/// may not see the job.
+pub fn runs_told(job: &ScheduledJob, caller: &Caller) -> Option<RunsOf> {
+    let all = caller.admin || caller.system;
+    schedule_visible_to(job, caller.identity.as_deref(), all).then(|| job.runs_shown(all))
 }
 
 fn starts(job: &ScheduledJob, key: &str) -> bool {
@@ -298,6 +307,40 @@ mod tests {
             "contract_fingerprint": contract,
         })
         .to_string()
+    }
+
+    /// A reader is told how a schedule's runs went under the owner it has,
+    /// and nothing of one they may not see; an administrator, of every run.
+    #[test]
+    fn a_reader_is_told_of_the_runs_they_may_see() {
+        let shared = job("shared", "order-intake");
+        let mut anns = job("anns", "order-intake");
+        anns.creator_identity_id = Some("ann".into());
+        let reader = |identity: &str| Caller {
+            identity: Some(identity.into()),
+            ..Caller::default()
+        };
+        for all in [
+            Caller {
+                admin: true,
+                ..reader("root")
+            },
+            Caller {
+                system: true,
+                ..Caller::default()
+            },
+        ] {
+            assert_eq!(runs_told(&anns, &all), Some(RunsOf::every("anns")));
+        }
+        assert_eq!(
+            runs_told(&anns, &reader("ann")),
+            Some(anns.runs_shown(false))
+        );
+        assert_eq!(runs_told(&anns, &reader("bob")), None);
+        assert_eq!(
+            runs_told(&shared, &reader("bob")),
+            Some(shared.runs_shown(false))
+        );
     }
 
     #[test]

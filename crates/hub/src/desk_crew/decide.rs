@@ -664,13 +664,20 @@ impl CrewHub {
                 );
             }
             // Only Claude Code's own permission prompts are cleared: a
-            // question, Codex's request, an MCP server's dialog wait for the
+            // question, Codex's request, an MCP server's dialog, its own
+            // dialog before it starts (trusting its folder) wait for the
             // person, said once.
             let prompt = view.engine == workforce_desk::engine::Engine::Claude
                 && !self.desk.asks_in_dialog(view.id)
+                && !p.cli_dialog()
                 && (p.tool != "Input" || p.detail.contains("permission"));
             if !prompt {
                 return waits(match view.engine {
+                    _ if p.cli_dialog() => {
+                        "it waits on its terminal's own dialog before it starts, which only you \
+                         can answer there"
+                            .into()
+                    }
                     // Desk holds nothing it answers while Codex waits: what
                     // waits is its TUI's own, or a request Desk doesn't know.
                     workforce_desk::engine::Engine::Codex => {

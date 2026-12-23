@@ -3674,18 +3674,35 @@ impl CrewHub {
         action: &Action,
         by: &By,
     ) -> Result<crew::Suggestion, String> {
+        self.suggest_told(tool, input, action, by)
+            .await
+            .map(|(s, _)| s)
+    }
+
+    /// [`Self::suggest`], with what its boss is told of its card and
+    /// whether it is in their chat ([`Self::card_told`]): none for a boss
+    /// that doesn't run as one conversation, whose suggestions go beside
+    /// its next message.
+    pub(crate) async fn suggest_told(
+        &self,
+        tool: &str,
+        input: &Value,
+        action: &Action,
+        by: &By,
+    ) -> Result<(crew::Suggestion, Option<(String, bool)>), String> {
         let conversing = self.conversing_boss(&by.party.id).await.map_err(|e| {
             tracing::warn!(error = %format!("{e:#}"), "a boss's conversation wasn't read: its suggestion isn't made");
             "The suggestion could not be made: its boss's conversation couldn't be read.".to_string()
         })?;
         let Some((service, c)) = conversing else {
-            return self.suggest_for(tool, input, action, by, None).await;
+            let s = self.suggest_for(tool, input, action, by, None).await?;
+            return Ok((s, None));
         };
         let s = self
             .suggest_for(tool, input, action, by, Some(MadeIn::Conversation(c.id)))
             .await?;
-        self.post_card(&service, &c, &s).await;
-        Ok(s)
+        let told = self.card_told(self.post_card(&service, &c, &s).await);
+        Ok((s, Some(told)))
     }
 
     /// [`Self::suggest`], made by a boss where `made_in` says, whose answer

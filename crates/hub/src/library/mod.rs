@@ -5,6 +5,7 @@
 
 pub mod act;
 pub mod app;
+pub mod builtin;
 pub mod dashboard;
 pub mod dashboard_tools;
 pub mod feed;
@@ -17,6 +18,8 @@ pub mod postgres;
 pub mod refresh;
 #[cfg(feature = "postgres")]
 pub mod routes;
+#[cfg(feature = "postgres")]
+pub mod streams;
 pub mod tools;
 pub mod widget;
 
@@ -347,6 +350,16 @@ pub trait LibraryStore: crate::identity_lifecycle::OwnedRows {
         plan: &Plan,
         at: DateTime<Utc>,
     ) -> Result<Result<Dashboard, Clash>>;
+    /// Keeps `plan` at `at` as the owner's first dashboard, unless they
+    /// ever had one: a new dashboard marks its owner started, so this keeps
+    /// at most one per person, on every replica, and never after they
+    /// removed theirs. The dashboard kept, if one was.
+    async fn start_dashboards(
+        &self,
+        owner: &str,
+        plan: &Plan,
+        at: DateTime<Utc>,
+    ) -> Result<Option<Dashboard>>;
     /// Removes the owner's dashboard `id`; whether it was there.
     async fn delete_dashboard(&self, owner: &str, id: Uuid) -> Result<bool>;
     /// Every dashboard placing any of `items`, which are this hub's.
@@ -395,13 +408,14 @@ pub fn installed() -> Option<Arc<dyn LibraryStore>> {
     INSTALLED.get().cloned()
 }
 
-/// Opens the hub's Library once: Postgres when it is on, else this
-/// process's memory. From then on it deletes old watches and clicks hourly
-/// on every replica alike (by age, so twice is harmless).
+/// Opens the hub's Library once, its built-in items beside what it keeps:
+/// Postgres when it is on, else this process's memory. From then on it
+/// deletes old watches and clicks hourly on every replica alike (by age, so
+/// twice is harmless).
 pub async fn install(config: &WorkforceConfig) -> Option<Arc<dyn LibraryStore>> {
     INSTALLED
         .get_or_try_init(|| async {
-            let store = open(config).await?;
+            let store: Arc<dyn LibraryStore> = Arc::new(builtin::Builtins::over(open(config).await?));
             let pruned = Arc::clone(&store);
             tokio::spawn(async move {
                 let mut every = tokio::time::interval(PRUNE_EVERY);
