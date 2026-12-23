@@ -1096,6 +1096,9 @@ pub trait Crew: Send + Sync {
     async fn answer_item(&self, _id: uuid::Uuid, _answer: &str) -> Result<String, ItemRefused> {
         Err(ItemRefused::Cant("There is no boss here to answer.".into()))
     }
+    /// Questions the person had answered are asked of them again: every Desk
+    /// of theirs shows it.
+    async fn asked_again(&self) {}
     /// The person's Needs you list, in the order it is shown.
     async fn needs_listed(&self) -> Result<Vec<crate::needs_you::NeedsItem>, String> {
         Ok(Vec::new())

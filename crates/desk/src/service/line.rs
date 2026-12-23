@@ -7,7 +7,7 @@
 //! One entry point serves every engine's tools: [`Desk::line_call`],
 //! behind the plugin's `/line/…/call` and the MCP endpoint `/mcp/…`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -85,11 +85,20 @@ pub(crate) struct Lines {
     told: HashMap<Uuid, Stance>,
     /// What phones said that lately went into each session, until its
     /// prompt shows it ([`Desk::line_phoned`]).
-    phoned: HashMap<Uuid, VecDeque<String>>,
+    phoned: HashMap<Uuid, Vec<Phoned>>,
 }
 
-/// The most of a session's [`Lines::phoned`] kept.
-const PHONED_MAX: usize = 8;
+/// A phone's words as they went into a session.
+#[derive(Debug)]
+struct Phoned {
+    row: Uuid,
+    text: String,
+    at: Instant,
+}
+
+/// How long a session's prompt may take to show a phone's words that went
+/// in: past it, the same words are the person's own at the computer.
+const PHONED_FOR: Duration = Duration::from_secs(10 * 60);
 
 /// Words of the person's on a line, before they go.
 #[derive(Debug, Clone, Copy)]
@@ -962,35 +971,51 @@ impl Desk {
     /// Whether the prompt `p` in session `id` is what a phone said, sent in
     /// by Desk: its bosses were told of it as the phone's when it went.
     pub(super) fn line_phoned(&self, id: Uuid, p: &str) -> bool {
+        let p = line::submitted(p);
         let mut st = self.0.state.lock();
         let Some(said) = st.lines.phoned.get_mut(&id) else {
             return false;
         };
-        let at = said.iter().position(|text| p.trim().ends_with(text));
-        at.and_then(|at| said.remove(at)).is_some()
+        said.retain(|s| s.at.elapsed() < PHONED_FOR);
+        let at = said.iter().position(|s| s.text == p);
+        at.map(|at| said.remove(at)).is_some()
     }
 
-    /// `m` goes into its session: a phone's words are kept to know its
-    /// prompt by.
-    fn line_goes_in(st: &mut super::State, m: &LineMessage) {
-        if let (Some(_), Some(id)) = (m.via, m.to_session()) {
-            let said = st.lines.phoned.entry(id).or_default();
-            let text = m.text.trim();
-            if !said.iter().any(|s| s == text) {
-                said.push_back(text.to_string());
-            }
-            if said.len() > PHONED_MAX {
-                said.pop_front();
-            }
+    /// `m` goes into its session as `text`: a phone's words are kept to know
+    /// its prompt by.
+    fn line_goes_in(&self, m: &LineMessage, text: &str) {
+        let (Some(_), Some(id)) = (m.via, m.to_session()) else {
+            return;
+        };
+        let mut st = self.0.state.lock();
+        let said = st.lines.phoned.entry(id).or_default();
+        said.retain(|s| s.row != m.id && s.at.elapsed() < PHONED_FOR);
+        said.push(Phoned {
+            row: m.id,
+            text: line::submitted(&line::typable(text)).to_string(),
+            at: Instant::now(),
+        });
+    }
+
+    /// Row `m` didn't go into its session after all.
+    fn line_kept_out(st: &mut super::State, m: &LineMessage) {
+        if let Some(said) = m.to_session().and_then(|id| st.lines.phoned.get_mut(&id)) {
+            said.retain(|s| s.row != m.id);
         }
     }
 
     /// Withdraws what phones sent that they may no longer send: a removed
     /// phone's, and commands of one that may no longer run things.
     pub async fn line_phones_changed(&self) -> eyre::Result<()> {
-        for m in self.0.store.line_withdraw_phones().await? {
+        let changed = self.0.store.line_withdraw_phones().await?;
+        for m in &changed {
             tracing::info!(row = %m.id, delivery = m.delivery.as_str(), "a phone's waiting message was withdrawn, or its question asked again");
-            self.line_announce(&m);
+            self.line_announce(m);
+        }
+        if changed.iter().any(|m| m.kind == LineKind::Ask) {
+            if let Some(crew) = self.reader() {
+                crew.asked_again().await;
+            }
         }
         Ok(())
     }
@@ -1016,8 +1041,8 @@ impl Desk {
                 true => st.lines.went_ahead.insert(m.id, m.clone()),
                 false => st.lines.went_ahead.remove(&m.id),
             };
-            if m.delivery == Delivery::Handed {
-                Self::line_goes_in(&mut st, m);
+            if !matches!(m.delivery, Delivery::Handed | Delivery::Delivered) {
+                Self::line_kept_out(&mut st, m);
             }
             // A hand-off is judged while it is one, and a retry until it
             // has gone for good.
@@ -1323,7 +1348,11 @@ impl Desk {
     }
 
     /// Says the person's `m` into its recipient's running turn now.
-    async fn line_steer(&self, m: &mut LineMessage, how: Steering) -> Result<(), LineError> {
+    pub(super) async fn line_steer(
+        &self,
+        m: &mut LineMessage,
+        how: Steering,
+    ) -> Result<(), LineError> {
         let Some(id) = m.to_session() else {
             return Ok(());
         };
@@ -1333,9 +1362,12 @@ impl Desk {
                     if !self.0.store.line_may_go(m.id).await? {
                         return Ok(());
                     }
-                    Self::line_goes_in(&mut self.0.state.lock(), m);
+                    self.line_goes_in(m, &m.text);
                 }
-                self.type_prompt(id, &m.text, Some(&By::you()))?;
+                if let Err(e) = self.type_prompt(id, &m.text, Some(&By::you())) {
+                    Self::line_kept_out(&mut self.0.state.lock(), m);
+                    return Err(e.into());
+                }
             }
             Steering::TurnSteer => {
                 // Said before it is sent: a refusal can come back at once,
@@ -1344,7 +1376,7 @@ impl Desk {
                     return Ok(());
                 };
                 *m = taken;
-                Self::line_goes_in(&mut self.0.state.lock(), m);
+                self.line_goes_in(m, &m.text);
                 self.line_announce(m);
                 let sent = self
                     .0
@@ -1565,7 +1597,7 @@ impl Desk {
     /// Waits up to `wait` for the answer to `ask` a tool call waits on,
     /// and takes it as the call's result. The question stays the call's
     /// until `until`, so its answer isn't also sent as a message.
-    async fn line_wait_answer(
+    pub(super) async fn line_wait_answer(
         &self,
         ask: Uuid,
         wait: Duration,
@@ -1621,6 +1653,10 @@ impl Desk {
                 self.line_announce(&taken);
                 return Ok(Some(taken));
             }
+            // Kept back since it was read (its phone may no longer send it),
+            // or gone in another way.
+            let now = self.0.store.line_message(answer.id).await?;
+            return Ok(now.filter(|a| a.delivery == Delivery::Delivered));
         }
         Ok(Some(answer))
     }
@@ -2337,7 +2373,9 @@ impl Desk {
             }
             self.line_handed(caller, taken.id);
             self.line_announce(&taken);
-            next = Some(json!({ "id": taken.id, "text": self.rendered(&taken).await }));
+            let text = self.rendered(&taken).await;
+            self.line_goes_in(&taken, &text);
+            next = Some(json!({ "id": taken.id, "text": text }));
             break;
         }
         self.line_kept(caller, kept);
@@ -2766,9 +2804,8 @@ impl Desk {
             if how == Delivery::Handed {
                 self.line_handed(id, taken.id);
                 self.line_announce(&taken);
-            } else {
-                Self::line_goes_in(&mut self.0.state.lock(), &taken);
             }
+            self.line_goes_in(&taken, &text);
             if let Err(e) = self.type_prompt(id, &text, Self::typed_by(&taken).as_ref()) {
                 // Not typed in: it waits on.
                 if let Some(back) = self.untake(id, &taken, how).await? {
@@ -2949,6 +2986,7 @@ impl Desk {
         st.lines.typing.remove(&id);
         st.lines.wakes.remove(&id);
         st.lines.told.remove(&id);
+        st.lines.phoned.remove(&id);
         st.lines
             .for_you
             .retain(|_, m| m.from_session() != Some(id) && m.to_session() != Some(id));

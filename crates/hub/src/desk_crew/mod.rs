@@ -45,7 +45,7 @@ pub(crate) mod context;
 pub(crate) mod conversing;
 pub(crate) mod decide;
 mod decisions;
-mod deliver;
+pub(crate) mod deliver;
 mod directives;
 mod down;
 mod extras;
@@ -85,7 +85,7 @@ mod notifications;
 mod observe;
 mod orchestrator;
 mod own_settings;
-mod phone_words;
+pub(crate) mod phone_words;
 mod picture;
 mod plan;
 mod plan_conversing;
@@ -324,7 +324,9 @@ pub struct CrewHub {
     /// the person's, so never their order.
     relayed_turns: Mutex<std::collections::HashSet<String>>,
     /// The turns running on words from the person's phone.
-    phone_turns: deliver::PhoneTurns,
+    phone_turns: Arc<deliver::PhoneTurns>,
+    /// The turns running of bosses that run as one conversation.
+    boss_turns: Arc<phone_words::BossTurns>,
     /// What each boss last told each session on its line, in plain form,
     /// and when: the same instruction again soon after isn't sent twice.
     told_lines: Mutex<ToldLines>,
@@ -1098,7 +1100,8 @@ impl CrewHub {
             turn_acts: Mutex::default(),
             person_turns: Mutex::default(),
             relayed_turns: Mutex::default(),
-            phone_turns: Mutex::default(),
+            phone_turns: Arc::default(),
+            boss_turns: Arc::default(),
             told_lines: Mutex::default(),
             turn_bases: Mutex::default(),
             lanes: Mutex::default(),
@@ -2290,6 +2293,12 @@ impl Crew for CrewHub {
         me.show_asks().await;
         me.needs_moved().await;
         answered
+    }
+
+    async fn asked_again(&self) {
+        let me = self.me();
+        me.show_asks().await;
+        me.needs_moved().await;
     }
 
     async fn needs_listed(&self) -> Result<Vec<workforce_desk::needs_you::NeedsItem>, String> {

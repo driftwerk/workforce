@@ -4,7 +4,8 @@
 
 use uuid::Uuid;
 use workforce_desk::needs_you::approvals::Decided;
-use workforce_desk::open_item::OpenItem;
+use workforce_desk::needs_you::NeedsKind;
+use workforce_desk::open_item::{OpenItem, OpenKind};
 use workforce_desk::preference::PrefState;
 
 /// What an answer to an item does.
@@ -59,9 +60,30 @@ pub(super) fn does(item: &OpenItem, answer: &str) -> Does {
     if let Some((_, ends)) = super::plan::ending_answered(item, answer) {
         return Does::Ends { ends };
     }
-    match super::preferences::overrule_of(item, answer) {
-        Some((pref, state)) => Does::Prefers(pref, state),
-        None => Does::TellsBoss,
+    if let Some((pref, state)) = super::preferences::overrule_of(item, answer) {
+        return Does::Prefers(pref, state);
+    }
+    // Each kind named: whoever adds one says here what answering it does.
+    match (item.kind, item.needs) {
+        (
+            OpenKind::Ask
+            | OpenKind::Confirm
+            | OpenKind::Promise
+            | OpenKind::Order
+            | OpenKind::Todo,
+            None
+            | Some(
+                NeedsKind::Decision
+                | NeedsKind::Approval
+                | NeedsKind::Followup
+                | NeedsKind::Promise
+                | NeedsKind::Stalled
+                | NeedsKind::Email
+                | NeedsKind::Message
+                | NeedsKind::Invite
+                | NeedsKind::Ticket,
+            ),
+        ) => Does::TellsBoss,
     }
 }
 

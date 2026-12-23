@@ -20,6 +20,7 @@ use workforce_common::session::{
 };
 use workforce_common::trust::TrustLevel;
 use workforce_desk::attachments::MAX_PER_MESSAGE;
+use workforce_desk::phone::speaker;
 
 use super::store::{Conversation, NewNotice, NoticeKind, PauseWhy};
 use super::{conversation, notices, Bosses};
@@ -416,7 +417,15 @@ pub(crate) async fn spoke_after(
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's message to their boss wasn't kept");
         UNKEPT.to_string()
     })?;
-    let limits = crew.and_then(CrewHub::conversation_limits).filter(|_| new);
+    // Letting a boss past its limit runs work: a phone's word does only
+    // while that phone may.
+    let lets = match (crew, speaker()) {
+        (Some(crew), Some(phone)) => crew.phone_runs(phone).await == Ok(true),
+        _ => true,
+    };
+    let limits = crew
+        .and_then(CrewHub::conversation_limits)
+        .filter(|_| new && lets);
     if let Some(limits) = limits {
         match limits.person_wrote(&c.key, said).await {
             Ok(Some(id)) => bosses.bus.kick(id).await,

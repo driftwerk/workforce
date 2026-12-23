@@ -370,6 +370,8 @@ pub struct Notice {
     /// Whether the watch a `watch_end` ends ended as it was waited for
     /// ([`BossStore::end_watch`]): unsaid on any other.
     pub ended_well: Option<bool>,
+    /// The person's phone it came from, if one.
+    pub phone: Option<Uuid>,
 }
 
 text_enum!(WatchKind {

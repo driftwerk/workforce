@@ -67,24 +67,44 @@ pub fn given_to_turn(given: &str, turn: &str) -> bool {
 
 /// The person's words bearing on an action on `about` that the boss of
 /// `conversation` hadn't seen when its call began (`since`, on the store's
-/// clock): given to its running turn now, as it reads them in this
-/// result. None when there are none.
+/// clock).
+pub async fn unseen(
+    store: &dyn BossStore,
+    conversation: Uuid,
+    since: DateTime<Utc>,
+    about: &[String],
+) -> eyre::Result<Vec<Notice>> {
+    let words = store.person_words(conversation, since).await?;
+    Ok(bearing(&words, about).into_iter().cloned().collect())
+}
+
+/// Gives `words` to `conversation`'s running turn, which reads them in the
+/// result of its call.
+pub async fn heard(
+    store: &dyn BossStore,
+    conversation: Uuid,
+    words: &[Notice],
+) -> eyre::Result<()> {
+    if let Some(c) = store.conversation(conversation).await? {
+        let seqs: Vec<i64> = words.iter().map(|n| n.seq).collect();
+        store.give(conversation, &seqs, &c.latest_turn()).await?;
+    }
+    Ok(())
+}
+
+/// What the boss of `conversation` hasn't [`unseen`], [`heard`] now. None
+/// when there is none.
 pub async fn check(
     store: &dyn BossStore,
     conversation: Uuid,
     since: DateTime<Utc>,
     about: &[String],
 ) -> eyre::Result<Option<Vec<Notice>>> {
-    let words = store.person_words(conversation, since).await?;
-    let held: Vec<Notice> = bearing(&words, about).into_iter().cloned().collect();
+    let held = unseen(store, conversation, since, about).await?;
     if held.is_empty() {
         return Ok(None);
     }
-    let Some(c) = store.conversation(conversation).await? else {
-        return Ok(Some(held));
-    };
-    let seqs: Vec<i64> = held.iter().map(|n| n.seq).collect();
-    store.give(conversation, &seqs, &c.latest_turn()).await?;
+    heard(store, conversation, &held).await?;
     Ok(Some(held))
 }
 

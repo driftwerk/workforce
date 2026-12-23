@@ -14,6 +14,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
 use workforce_agent::runner::{ProgressEvent, RunResult, StreamDiscardReason, ToolInvocation};
 use workforce_agent::security::monitor::keeps_its_own;
 use workforce_common::channels::desk::{DeskMark, Weight};
@@ -42,6 +43,8 @@ pub(crate) struct BossTurn {
     thread: Mutex<Option<String>>,
     /// When they said the words it was given last.
     heard_at: Mutex<Option<DateTime<Utc>>>,
+    /// The phones whose words it was given.
+    phones: Mutex<HashSet<Uuid>>,
     /// Whether it was given a notice that matters ([`super::dm::weight`]).
     given_important: AtomicBool,
     /// The words it is saying between its calls, as they stream.
@@ -149,6 +152,7 @@ impl BossTurn {
             heard: Mutex::default(),
             thread: Mutex::default(),
             heard_at: Mutex::default(),
+            phones: Mutex::default(),
             given_important: AtomicBool::default(),
             saying: Mutex::default(),
             said: Mutex::default(),
@@ -166,6 +170,7 @@ impl BossTurn {
             answers_for: Some((unanswered.id.clone(), owed)),
             thread: Mutex::new(unanswered.thread()),
             heard_at: Mutex::new(unanswered.heard_at()),
+            phones: Mutex::new(unanswered.phones()),
             given_important: AtomicBool::new(unanswered.given_important.load(Ordering::Relaxed)),
             ..Self::bare(id)
         })
@@ -183,6 +188,16 @@ impl BossTurn {
     /// When the person said the words it was given last.
     pub(crate) fn heard_at(&self) -> Option<DateTime<Utc>> {
         *self.heard_at.lock()
+    }
+
+    /// Notes the phones `words`, given to the turn, came from.
+    pub(crate) fn spoken_from(&self, words: &[Notice]) {
+        self.phones.lock().extend(super::inbox::phones(words));
+    }
+
+    /// The phones whose words it was given.
+    pub(crate) fn phones(&self) -> HashSet<Uuid> {
+        self.phones.lock().clone()
     }
 
     /// The turns whose given words it answers: its own, and those of the
@@ -268,6 +283,7 @@ impl BossTurn {
     /// `follow_up` names or at its start, where it answers them, and
     /// whether it carries a notice that matters.
     fn given(&self, follow_up: Option<&str>, given: &[Notice]) {
+        self.spoken_from(given);
         let person: Vec<&Notice> = given
             .iter()
             .filter(|n| n.notice.kind == NoticeKind::Person)
@@ -521,6 +537,7 @@ pub(crate) mod tests {
             waited_at: None,
             wait_claimed_at: None,
             ended_well: None,
+            phone: None,
         }
     }
 

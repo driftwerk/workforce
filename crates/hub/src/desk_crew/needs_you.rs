@@ -18,6 +18,7 @@ use workforce_desk::needs_you::{
     KEPT_SETTLED,
 };
 use workforce_desk::open_item::{ClosedBy, OpenItem, OpenState, DELEGATED_WHY};
+use workforce_desk::phone::speaking;
 
 use super::CrewHub;
 use crate::notices::send::{ride, send, NeedsRef, Reach, Ride, Sending};
@@ -414,15 +415,18 @@ impl CrewHub {
             item.id,
             item.closed_at.unwrap_or_default().timestamp_millis()
         );
-        let told = self
-            .notice_conversing(
+        // Desk's own words, not a phone's.
+        let told = speaking(
+            None,
+            self.notice_conversing(
                 &item.boss,
                 Some(item.id),
                 item.session.map(|s| format!("session:{s}")),
                 how,
                 said,
-            )
-            .await;
+            ),
+        )
+        .await;
         if told.is_ok() {
             return Ok(());
         }
@@ -430,7 +434,7 @@ impl CrewHub {
             item.closed_by.unwrap_or(ClosedBy::Person),
             item.closed_why.as_deref().unwrap_or_default(),
         );
-        if let Err(e) = store.item_close(item.id, by, why).await {
+        if let Err(e) = store.item_close_again(item.id, by, why).await {
             tracing::warn!(item = %item.id, error = %format!("{e:#}"), "an item taken back that its boss wasn't told of didn't close again");
         }
         Err(ItemRefused::Cant(

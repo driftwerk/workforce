@@ -249,6 +249,23 @@ async fn line_standing(crew: &CrewHub, m: &LineMessage, l: &Linked) -> LineStand
     }
 }
 
+/// Whether the boss `boss` of `group` elsewhere is shown the words of `m`.
+#[cfg(test)]
+pub(crate) async fn shows_words(
+    crew: &CrewHub,
+    group: &str,
+    boss: &workforce_desk::grant::BossRef,
+    m: &LineMessage,
+) -> bool {
+    let l = Linked {
+        link: Uuid::nil(),
+        party: boss.party_id(),
+        grant: crew.serving(group, boss).unwrap(),
+        cards: false,
+    };
+    !line_standing(crew, m, &l).await.status_only
+}
+
 /// The notice for the boss of `link`, served by `g`, that `view` waits on
 /// its request `p`: its words only where Sees shows its question.
 pub(crate) fn request(link: Uuid, g: &Grant, view: &SessionView, p: &PendingApproval) -> Outgoing {

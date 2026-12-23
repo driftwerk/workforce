@@ -85,6 +85,8 @@ struct Fake {
     idle_compacts: Mutex<bool>,
     /// How long its sessions' turn ends settle.
     settle: Mutex<Duration>,
+    /// The phones that may not run things.
+    limited_phones: Mutex<HashSet<Uuid>>,
 }
 
 impl Fake {
@@ -113,6 +115,7 @@ impl Fake {
             compaction_gate: Notify::new(),
             idle_compacts: Mutex::new(false),
             settle: Mutex::new(Duration::ZERO),
+            limited_phones: Mutex::default(),
         })
     }
 
@@ -192,6 +195,11 @@ impl Hands for Fake {
             Some(limits) => limits.sweep().await,
             None => Vec::new(),
         }
+    }
+
+    async fn limited(&self, phones: HashSet<Uuid>) -> HashSet<Uuid> {
+        let limited = self.limited_phones.lock();
+        phones.intersection(&limited).copied().collect()
     }
 
     async fn show(&self, _: &Conversation, given: &[Notice]) -> Result<()> {
@@ -418,6 +426,45 @@ pub(super) async fn what_arrives_mid_run_goes_into_the_running_turn(store: Arc<d
         "no second turn: it was taken mid-run"
     );
     assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+}
+
+pub(super) async fn a_limited_phones_words_have_a_turn_of_their_own(store: Arc<dyn BossStore>) {
+    let phone = Uuid::new_v4();
+    for limited in [true, false] {
+        let fleet = Fleet::default();
+        let fake = Fake::new(&fleet, true, []);
+        if limited {
+            fake.limited_phones.lock().insert(phone);
+        }
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        let phoned = |text: &'static str| {
+            workforce_desk::phone::speaking(Some(phone), notice(store.as_ref(), &c, text))
+        };
+        notice(store.as_ref(), &c, "alpha at the computer").await;
+        phoned("bravo by phone").await;
+        notice(store.as_ref(), &c, "charlie at the computer").await;
+        fake.hold();
+        let task = begun(&r, &fake, &c).await;
+        phoned("delta by phone").await;
+        r.woken(c.id).await.unwrap();
+        let followed = fake.followed.lock().len();
+        fake.open();
+        task.await.unwrap();
+
+        let inputs = fake.inputs();
+        let holds = |input: &str, words: &[&str]| words.iter().all(|w| input.contains(w));
+        let computers = ["alpha at", "charlie at"];
+        assert!(holds(&inputs[0], &computers), "{inputs:?}");
+        assert_eq!(inputs[0].contains("bravo by"), !limited, "{inputs:?}");
+        assert_eq!(followed, usize::from(!limited));
+        assert_eq!(inputs.len(), 1 + usize::from(limited), "{inputs:?}");
+        if limited {
+            assert!(holds(&inputs[1], &["bravo by", "delta by"]), "{inputs:?}");
+            assert!(!computers.iter().any(|w| inputs[1].contains(w)));
+        }
+        assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+    }
 }
 
 pub(super) async fn a_codex_boss_is_given_what_came_mid_run_once_its_run_ends(
@@ -1573,6 +1620,7 @@ contract!(
     a_context_started_over_is_given_the_channels_whole,
     notices_are_given_oldest_first_and_done_once_kept,
     what_arrives_mid_run_goes_into_the_running_turn,
+    a_limited_phones_words_have_a_turn_of_their_own,
     a_codex_boss_is_given_what_came_mid_run_once_its_run_ends,
     a_cancelled_runner_begins_no_turn_and_leaves_its_notices_to_the_next,
     two_replicas_run_one_turn_and_give_no_notice_twice,

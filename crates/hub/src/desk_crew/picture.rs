@@ -456,22 +456,10 @@ impl CrewHub {
     /// left out: the turn that reads them isn't held to that phone's say.
     fn said_as_heard(&self, rows: Vec<Happened>) -> Vec<Happened> {
         let phones: HashSet<Uuid> = rows.iter().filter_map(|r| r.via).collect();
-        if phones.is_empty() {
-            return rows;
-        }
-        let running = crate::desk_computer::block_on(async {
-            let mut running = HashSet::new();
-            for id in phones {
-                if self.phone_runs(id).await == Ok(true) {
-                    running.insert(id);
-                }
-            }
-            Ok(running)
-        })
-        .unwrap_or_default();
+        let limited = self.limited_now(phones);
         rows.into_iter()
             .map(|r| match r.via {
-                Some(phone) if !running.contains(&phone) => Happened {
+                Some(phone) if limited.contains(&phone) => Happened {
                     text: SAID_FROM_PHONE.into(),
                     ..r
                 },

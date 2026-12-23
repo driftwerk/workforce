@@ -1408,6 +1408,16 @@ pub fn is_delivery(prompt: &str) -> Option<String> {
         .then(|| mark.to_string())
 }
 
+/// What Claude Code says before a prompt Desk's plugin submitted.
+const PLUGIN_SENT: &str = "The desk plugin sent a message:";
+
+/// What was submitted as `prompt`, without what Claude Code says before one
+/// of Desk's plugin's, however often it is said there.
+pub fn submitted(prompt: &str) -> &str {
+    let prompt = prompt.trim();
+    prompt.strip_prefix(PLUGIN_SENT).map_or(prompt, submitted)
+}
+
 /// Which question a reply answers: its whole id, or the mark its message
 /// opens with (the first characters of its id), as the session read it.
 #[derive(Debug, Clone, PartialEq, Eq)]

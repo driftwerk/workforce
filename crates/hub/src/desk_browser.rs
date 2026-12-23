@@ -898,6 +898,15 @@ pub fn equip(service: &crate::serve::AgentService) {
     }
 }
 
+/// Has every call of a boss's of `state`'s hub held to the phones whose
+/// words its turn answers ([`crate::desk_crew::phone_words`]).
+pub(crate) fn hold_to_phones(state: &Arc<GatewayState>) {
+    let state = Arc::downgrade(state);
+    crate::desk_computer::withhold_with(Box::new(move |agent, tool, input| {
+        crate::desk_crew::for_state(&state.upgrade()?)?.phone_withholds(agent, tool, input)
+    }));
+}
+
 /// Installs Desk's browser hooks and returns its routes. Where the hub's
 /// data isn't Desk's, screenshots go beside the hub's data.
 pub fn install(
@@ -946,12 +955,7 @@ pub fn install(
             acts_fully(&state, agent)
         }));
     }
-    {
-        let state = Arc::downgrade(state);
-        crate::desk_computer::withhold_with(Box::new(move |agent, tool, input| {
-            crate::desk_crew::for_state(&state.upgrade()?)?.phone_withholds(agent, tool, input)
-        }));
-    }
+    hold_to_phones(state);
     {
         // Only the person whose Desk this is uses their Chrome, and its
         // cards are theirs alone.

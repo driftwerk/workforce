@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::boss_notice::{Addressed, Listening, Noticed};
 use crate::crew::Party;
 use crate::line::{Asked, Delivery, LineKind, LineMessage, Urgency};
+use crate::open_item_store::{ALONE, REOPEN};
 use crate::store::{record_notices, DeskStore};
 
 const COLUMNS: &str = "id, at, sender, recipient, kind, text, in_reply_to, hop, delivery, \
@@ -368,8 +369,8 @@ impl DeskStore {
     }
 
     /// Withdraws what phones sent sessions that waits and they may no longer
-    /// send, and asks again each question an answer of theirs didn't reach:
-    /// every row changed.
+    /// send, and asks again each question an answer of theirs didn't reach,
+    /// its item in the person's Needs you with it: every row changed.
     pub async fn line_withdraw_phones(&self) -> Result<Vec<LineMessage>> {
         let listening = self.listening().await;
         let mut client = self.pool().get().await?;
@@ -407,6 +408,14 @@ impl DeskStore {
             for row in &reopened {
                 changed.push(message(row)?);
             }
+            tx.execute(
+                &format!(
+                    "{REOPEN} WHERE line_message = ANY($1) AND state = 'closed' \
+                     AND closed_by = 'person' AND {ALONE}"
+                ),
+                &[&asks],
+            )
+            .await?;
         }
         let notices = notice_lines(&mut tx, listening.as_deref(), &changed).await?;
         tx.commit().await?;
@@ -447,7 +456,7 @@ impl DeskStore {
             .collect::<Result<Vec<_>>>()?;
         // Another engine may act on what this one only read.
         for m in moved.iter().filter(|m| m.via.is_some()) {
-            put_line_on(&tx, m).await?;
+            put_line_on(&*tx, m).await?;
         }
         tx.commit().await?;
         Ok(moved)
@@ -1000,7 +1009,7 @@ impl DeskStore {
         ) {
             return Ok(Err(NotAnswered::Already));
         }
-        put_line_on(&tx, answer).await?;
+        put_line_on(&*tx, answer).await?;
         tx.execute(
             "UPDATE line_messages SET asked = 'answered', updated_at = now() WHERE id = $1",
             &[&ask],
@@ -1051,7 +1060,7 @@ impl DeskStore {
             return Ok(None);
         };
         let edited = message(&row)?;
-        put_line_on(&tx, &edited).await?;
+        put_line_on(&*tx, &edited).await?;
         tx.commit().await?;
         Ok(Some(edited))
     }

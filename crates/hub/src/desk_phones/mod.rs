@@ -10,7 +10,7 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use uuid::Uuid;
 use workforce_desk::crew::Crew;
@@ -26,6 +26,7 @@ use crate::gateway::{resolve_caller_context, AuthFailure, CallerContext, Gateway
 pub(crate) mod approvals;
 mod owned;
 pub mod routes;
+mod say;
 #[cfg(test)]
 mod tests;
 
@@ -102,6 +103,7 @@ impl DeskPhones {
             .merge(
                 Router::new()
                     .route("/api/agents", get(crate::gateway::list_phone_agents))
+                    .route("/api/desk/dm/{agent}/say", post(say::say))
                     .route("/ws/desk", get(crate::desk_surface::link::phone_handler))
                     .with_state((Arc::clone(&self.state), phone.clone())),
             );

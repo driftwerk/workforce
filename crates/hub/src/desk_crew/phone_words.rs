@@ -5,13 +5,16 @@
 //! the phone may do then; a phone that may run things holds a boss to
 //! nothing.
 //!
-//! A turn's phone is known by the notices it was given
-//! ([`crate::boss::store::BossStore::phones_in`]) for a boss that runs as
+//! A turn's phones are known by what it was given, for a boss that runs as
 //! one conversation, and by its session for one that runs in turns of its
-//! own.
+//! own: kept in memory while the turn runs, so a call of a turn no phone
+//! spoke in reads nothing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
+use parking_lot::Mutex;
 use serde_json::Value;
 use uuid::Uuid;
 use workforce_agent::runner::CURRENT_SESSION_ID;
@@ -21,17 +24,24 @@ use workforce_desk::model::Decision;
 use workforce_desk::phone::{self, PhoneRefused};
 
 use super::conversing::{route, Call};
-use super::deliver::phone_of;
+use super::deliver::{phone_of, Phoned};
 use super::tools::only_looks;
 use super::CrewHub;
 use crate::approvals::resume::APPROVAL_DIRECTIVE;
+use crate::boss::closing::BossTurn;
+use crate::boss::store::{BossStore, Conversation, Notice};
+use crate::boss::{inbox, newer_word};
 use crate::desk_computer::block_on;
+use crate::serve::AgentService;
 use crate::turn_loop::carry_on::continues;
 
 /// Why such a turn's call isn't made, for the boss to pass on.
-const MAY_NOT_RUN: &str = "Not done: this turn answers words from the person's phone, and that phone isn't allowed to start or run work, so you aren't for it, now or in a later turn. Tell them so plainly: they can do it in Desk on their computer, or let the phone run work in Desk's Settings, Phones. You can still read, answer them, pass plain words to a session, interrupt one, and turn a request down.";
+const MAY_NOT_RUN: &str = "Not done: this turn answers words from the person's phone, and that phone isn't allowed to start or run work, so you don't for it: not what it asked, whichever turn you are in. Work they asked for at their computer goes on as before. Tell them so plainly: they can ask for it in Desk on their computer, or let the phone run work in Desk's Settings, Phones. You can still read, answer them, pass plain words to a session, interrupt one, and turn a request down.";
 /// Why such a turn's approval isn't given.
 const MAY_NOT_ALLOW: &str = "Not allowed: this turn answers words from the person's phone, and that phone may allow only what Desk knows is safe, once. Leave the request waiting and tell them plainly: they can allow it in Desk on their computer.";
+
+/// Why a call isn't made while Desk can't read what holds it.
+const CANT_CHECK: &str = "Not done yet: Desk couldn't check just now whether the person's phone, whose words this turn answers, may have this done. Try again in a moment.";
 
 /// What a boss's call does, as far as a phone's words may have it done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,17 +117,49 @@ fn crew_doing(tool: &str, input: &Value) -> Doing {
     }
 }
 
-/// The phone whose words the turn `session` is on answers, by the person's
-/// message that began it: what a turn picked up again after a restart is
-/// known by.
-fn phone_asked(session: &Session) -> Option<Uuid> {
+/// The phone whose words the turn of `session` running at `at` answered, by
+/// the message that began it; a pass that carries a request on answers what
+/// the request did.
+pub(crate) fn phone_asked(session: &Session, at: DateTime<Utc>) -> Option<Uuid> {
     session
         .messages
         .iter()
         .rev()
-        .filter(|m| m.role == MessageRole::User)
-        .find(|m| !continues(&m.content) && !m.content.starts_with(APPROVAL_DIRECTIVE))
+        .filter(|m| m.role == MessageRole::User && m.timestamp <= at)
+        .find(|m| !continues(&m.content))
         .and_then(|m| phone_of(m.external_id.as_deref()?))
+}
+
+/// Holds the turn of `session` on `message`, its message kept there, to the
+/// phone whose words it goes on with, for as long as what this gives lives:
+/// a turn picked up again after a restart, or once an approval was decided.
+pub(crate) fn picked_up(
+    service: &AgentService,
+    session: &Session,
+    message: &str,
+) -> Option<Phoned> {
+    if !continues(message) && !message.starts_with(APPROVAL_DIRECTIVE) {
+        return None;
+    }
+    let phone = phone_asked(session, Utc::now())?;
+    let (crew, _) = super::for_agent(service)?;
+    Some(Phoned::mark(&crew.phone_turns, &session.id, phone))
+}
+
+/// The turns of bosses that run as one conversation, by its session, while
+/// each runs.
+pub(super) type BossTurns = Mutex<HashMap<String, Arc<BossTurn>>>;
+
+/// A boss's turn, known by its session for as long as this lives.
+pub(crate) struct Running(Arc<BossTurns>, String, Arc<BossTurn>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut turns = self.0.lock();
+        if turns.get(&self.1).is_some_and(|t| Arc::ptr_eq(t, &self.2)) {
+            turns.remove(&self.1);
+        }
+    }
 }
 
 impl CrewHub {
@@ -130,11 +172,72 @@ impl CrewHub {
             .map(|a| a.may_run)
     }
 
+    /// Of `phones`, those that may not run things now, or that Desk can't
+    /// tell of.
+    pub(crate) async fn limited(&self, phones: HashSet<Uuid>) -> HashSet<Uuid> {
+        let mut limited = HashSet::new();
+        for id in phones {
+            if self.phone_runs(id).await != Ok(true) {
+                limited.insert(id);
+            }
+        }
+        limited
+    }
+
+    /// [`Self::limited`] from synchronous code; all of them when they can't
+    /// be looked at from there.
+    pub(super) fn limited_now(&self, phones: HashSet<Uuid>) -> HashSet<Uuid> {
+        if phones.is_empty() {
+            return phones;
+        }
+        block_on(async { Ok(self.limited(phones.clone()).await) }).unwrap_or(phones)
+    }
+
+    /// The person's words bearing on an action on `about` that the turn of
+    /// `c` running hadn't seen when its call began ([`newer_word::unseen`]),
+    /// given to it now. A phone's that may not run things wait for a turn of
+    /// their own, and the turn on them leaves the rest to the next.
+    pub(super) async fn newer_words(
+        &self,
+        store: &dyn BossStore,
+        c: &Conversation,
+        since: DateTime<Utc>,
+        about: &[String],
+    ) -> eyre::Result<Option<Vec<Notice>>> {
+        let unseen = newer_word::unseen(store, c.id, since, about).await?;
+        let turn = self.boss_turns.lock().get(&c.id.to_string()).cloned();
+        let on = turn.as_ref().map(|t| t.phones()).unwrap_or_default();
+        let limited = self
+            .limited(inbox::phones(&unseen).union(&on).copied().collect())
+            .await;
+        let words = inbox::alike(&unseen, &on, &limited);
+        if words.is_empty() {
+            return Ok(None);
+        }
+        newer_word::heard(store, c.id, &words).await?;
+        if let Some(turn) = turn {
+            turn.spoken_from(&words);
+        }
+        Ok(Some(words))
+    }
+
+    /// `turn` runs in conversation `id`, while what this gives lives.
+    pub(crate) fn running_turn(&self, id: Uuid, turn: &Arc<BossTurn>) -> Running {
+        let (session, turn) = (id.to_string(), Arc::clone(turn));
+        self.boss_turns
+            .lock()
+            .insert(session.clone(), Arc::clone(&turn));
+        Running(Arc::clone(&self.boss_turns), session, turn)
+    }
+
     /// Why the boss `agent` may not call `tool` with `input` in the turn in
     /// scope, when that turn holds words from a phone that may not have it
     /// done. None for every other call.
     pub(crate) fn phone_withholds(&self, agent: &str, tool: &str, input: &Value) -> Option<String> {
-        let (service, oversight) = self.overseer_named(agent)?;
+        let oversight = self.oversight_of(&self.service(agent)?);
+        if !oversight.enabled {
+            return None;
+        }
         let doing = doing(oversight.runtime, tool, input);
         if doing == Doing::Harmless {
             return None;
@@ -147,20 +250,19 @@ impl CrewHub {
                 .get(&session)
                 .map(|(phone, _)| *phone),
         );
-        if oversight.runtime != Runtime::Conversation && phones.is_empty() {
-            match service.sessions.get(&session) {
-                Ok(kept) => phones.extend(kept.as_ref().and_then(phone_asked)),
-                Err(e) => return Some(unread(agent, &e)),
+        let running = self.boss_turns.lock().get(&session).cloned();
+        match (running, oversight.runtime) {
+            (Some(turn), _) => phones.extend(turn.phones()),
+            // Not a turn its runner runs here: what it was given says.
+            (None, Runtime::Conversation) => {
+                let given = session.parse::<Uuid>().ok().zip(self.bosses());
+                match given.map(|(id, bosses)| block_on(bosses.store.phones_in(id))) {
+                    Some(Ok(given)) => phones.extend(given),
+                    Some(Err(e)) => return Some(unread(agent, &e)),
+                    None => {}
+                }
             }
-        }
-        let conversation = (oversight.runtime == Runtime::Conversation)
-            .then(|| session.parse::<Uuid>().ok())
-            .flatten();
-        if let (Some(id), Some(bosses)) = (conversation, self.bosses()) {
-            match block_on(bosses.store.phones_in(id)) {
-                Ok(given) => phones.extend(given),
-                Err(e) => return Some(unread(agent, &e)),
-            }
+            (None, Runtime::Classic) => {}
         }
         if phones.is_empty() {
             return None;
@@ -171,12 +273,16 @@ impl CrewHub {
 
     /// Why words from `phones` may not have `doing` done.
     async fn held_to(&self, phones: &HashSet<Uuid>, doing: Doing) -> Option<String> {
-        let mut limited = false;
+        let (mut limited, mut unknown) = (false, false);
         for id in phones {
-            limited |= self.phone_runs(*id).await != Ok(true);
+            match self.phone_runs(*id).await {
+                Ok(true) => {}
+                Err(PhoneRefused::Unavailable) => unknown = true,
+                Ok(false) | Err(_) => limited = true,
+            }
         }
         if !limited {
-            return None;
+            return unknown.then(|| CANT_CHECK.into());
         }
         let Doing::Allows { session, approval } = doing else {
             return Some(MAY_NOT_RUN.into());
@@ -188,6 +294,7 @@ impl CrewHub {
         match may {
             // One that no longer waits is the approval's own to say.
             Ok(Ok(())) | Err(_) => None,
+            Ok(Err(PhoneRefused::Unavailable)) => Some(CANT_CHECK.into()),
             Ok(Err(_)) => Some(MAY_NOT_ALLOW.into()),
         }
     }
@@ -195,8 +302,7 @@ impl CrewHub {
 
 fn unread(agent: &str, e: &eyre::Report) -> String {
     tracing::warn!(%agent, error = %format!("{e:#}"), "whether a boss's turn holds a phone's words couldn't be read");
-    "Not done: Desk couldn't check whose words this turn answers just now. Try again in a moment."
-        .into()
+    CANT_CHECK.into()
 }
 
 #[cfg(test)]

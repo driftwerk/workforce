@@ -81,6 +81,9 @@ tokio::task_local! {
     /// Set around a crew turn whose caller is told once its prompt is kept
     /// in the session, before it runs ([`told_when_asked`]).
     static ASKED: std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>>;
+    /// Set around a crew turn on a message that has an id of its own: what
+    /// it is kept under in the DM, after its mark.
+    static SAID_AS: String;
 }
 
 /// Runs `turn`, sending on `asked` once the crew turn in it has kept its
@@ -111,6 +114,58 @@ impl CrewHub {
     ) -> Result<(String, String)> {
         self.run_turn(service, owner, DESK_CHANNEL, prompt, hop, listed, author)
             .await
+    }
+
+    /// Has the boss of `service` answer `text`, which the person sent it
+    /// from the phone speaking as message `id`, in a turn of its own once
+    /// its DM is free: the turn is what holds the boss to what that phone
+    /// may have done. Tells `kept` once the DM holds it. One it holds
+    /// already isn't said again, nor any of a phone removed meanwhile.
+    pub(crate) async fn person_said(
+        &self,
+        service: &Arc<AgentService>,
+        owner: &str,
+        id: Uuid,
+        text: &str,
+        kept: &tokio::sync::Notify,
+    ) -> Result<()> {
+        let (me, id) = (self, id.to_string());
+        let (id, mark) = (id.as_str(), theirs_mark(speaker(), &id));
+        let mark = mark.as_str();
+        let held = move || -> Result<bool> {
+            let dm = service.sessions.find(DESK_CHANNEL, owner)?;
+            Ok(dm.is_some_and(|dm| {
+                dm.messages
+                    .iter()
+                    .any(|m| m.external_id.as_deref() == Some(mark))
+            }))
+        };
+        // Held already: said so at once, though its turn may still run.
+        if held()? {
+            kept.notify_one();
+            return Ok(());
+        }
+        self.run_dm_turn_queued(service, owner, move || async move {
+            if held()? {
+                kept.notify_one();
+                return Ok(());
+            }
+            if let Some(phone) = speaker() {
+                me.phone_runs(phone)
+                    .await
+                    .map_err(|why| eyre::eyre!("{}", why.said()))?;
+            }
+            let (asked, heard) = tokio::sync::oneshot::channel();
+            let turn = me.run_dm_turn(service, owner, text, 0, None, Some(Speaker::you()));
+            let turn = told_when_asked(asked, SAID_AS.scope(id.to_string(), turn));
+            let told = async {
+                if heard.await.is_ok() {
+                    kept.notify_one();
+                }
+            };
+            tokio::join!(turn, told).0.map(drop)
+        })
+        .await
     }
 
     /// Runs `turn` in `service`'s DM with `owner`, and again each time
@@ -229,15 +284,13 @@ impl CrewHub {
         let theirs = theirs.filter(|_| by_overseer);
         // A message of the DM is found again by a mark of its own.
         let relay = author.as_ref().map(|a| {
-            let mark = if a.kind == workforce_desk::conversations::SpeakerKind::You {
-                THEIRS_MARK
-            } else {
-                SENT_ON_MARK
-            };
-            let phone = speaker()
-                .map(|p| format!("{PHONE_MARK}{p}:"))
-                .unwrap_or_default();
-            format!("{mark}{phone}{}", workforce_desk::crew::new_id())
+            let id = SAID_AS
+                .try_with(String::clone)
+                .unwrap_or_else(|_| workforce_desk::crew::new_id().to_string());
+            match a.kind {
+                workforce_desk::conversations::SpeakerKind::You => theirs_mark(speaker(), &id),
+                _ => sent_on_mark(speaker(), &id),
+            }
         });
         let tx = self.state.broadcast_tx.clone();
         // Theirs, relayed: in this boss's picture as their word, before
@@ -527,24 +580,41 @@ pub(super) type PhoneTurns = parking_lot::Mutex<HashMap<String, (Uuid, Uuid)>>;
 
 /// A turn on a phone's words, known as one until it is done, in whatever
 /// session it runs on in.
-struct Phoned<'a>(&'a PhoneTurns, Uuid);
+pub(crate) struct Phoned(Arc<PhoneTurns>, Uuid);
 
-impl<'a> Phoned<'a> {
-    fn mark(turns: &'a PhoneTurns, sid: &str, phone: Uuid) -> Self {
+impl Phoned {
+    pub(super) fn mark(turns: &Arc<PhoneTurns>, sid: &str, phone: Uuid) -> Self {
         let turn = Uuid::new_v4();
         turns.lock().insert(sid.to_string(), (phone, turn));
-        Self(turns, turn)
+        Self(Arc::clone(turns), turn)
     }
 }
 
-impl Drop for Phoned<'_> {
+impl Drop for Phoned {
     fn drop(&mut self) {
         self.0.lock().retain(|_, (_, turn)| *turn != self.1);
     }
 }
 
+/// What the person's own words, sent as `id`, are kept in the DM under, from
+/// `phone` when they came from one.
+pub(crate) fn theirs_mark(phone: Option<Uuid>, id: &str) -> String {
+    marked(THEIRS_MARK, phone, id)
+}
+
+/// What a message `id` of someone else's is kept under in the DM, sent on
+/// `phone`'s words when one asked for it.
+pub(crate) fn sent_on_mark(phone: Option<Uuid>, id: &str) -> String {
+    marked(SENT_ON_MARK, phone, id)
+}
+
+fn marked(mark: &str, phone: Option<Uuid>, id: &str) -> String {
+    let phone = phone.map(|p| format!("{PHONE_MARK}{p}:"));
+    format!("{mark}{}{id}", phone.unwrap_or_default())
+}
+
 /// The phone a DM message kept under `mark` came from, if one.
-pub(super) fn phone_of(mark: &str) -> Option<Uuid> {
+pub(crate) fn phone_of(mark: &str) -> Option<Uuid> {
     let said = [THEIRS_MARK, SENT_ON_MARK]
         .into_iter()
         .find_map(|theirs| mark.strip_prefix(theirs))?;

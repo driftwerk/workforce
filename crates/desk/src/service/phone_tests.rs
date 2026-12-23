@@ -20,8 +20,10 @@ use workforce_postgres::PostgresPool;
 use super::tests::{desk_on, new_session, options, post};
 use super::{Desk, NewTerminal};
 use crate::api::{sessions_router, Authorize, Signed};
-use crate::line::Delivery;
-use crate::phone::{Phone, PhoneRefused};
+use crate::crew::Party;
+use crate::line::{Asked, Delivery, LineKind, LineMessage, Steering};
+use crate::open_item::{ClosedBy, NewItem, OpenKind, OpenState};
+use crate::phone::{speaking, Phone, PhoneRefused};
 use crate::store::{build_pool, DeskStore};
 use crate::testing::{allow_all, paired_phone};
 
@@ -444,6 +446,182 @@ async fn a_phones_waiting_words_go_in_only_while_it_may_send_them() {
         for id in [runs, reads] {
             assert_eq!(delivery(id).await, Delivery::Withdrawn);
         }
+    })
+    .await;
+}
+
+/// Each message of a phone's is known by its own prompt, once: the same
+/// words typed at the computer after it, or others that end with them, are
+/// the person's there.
+#[tokio::test]
+async fn a_phones_words_are_told_from_the_same_ones_typed_at_the_computer() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        let prompt = json!({ "hook_event_name": "UserPromptSubmit", "prompt": "build it" });
+        post(&d, s.id, prompt).await;
+        let id = paired_phone(d.store(), PERSON, true).await.id;
+        let says = async |phone: Option<Uuid>, text: &str| -> LineMessage {
+            let mut m = speaking(phone, async {
+                LineMessage::new(
+                    Party::you(),
+                    Party::session(&s),
+                    LineKind::Tell,
+                    text.into(),
+                    0,
+                )
+            })
+            .await;
+            d.store().put_line(&m).await.unwrap();
+            d.line_steer(&mut m, Steering::PasteNow).await.unwrap();
+            m
+        };
+
+        for _ in 0..2 {
+            assert_eq!(says(Some(id), "now").await.delivery, Delivery::Delivered);
+        }
+        assert!(!d.line_phoned(s.id, "do it now"), "typed at the computer");
+        assert!(d.line_phoned(s.id, "now"));
+        assert!(d.line_phoned(s.id, "The desk plugin sent a message: now\n"));
+        assert!(!d.line_phoned(s.id, "now"), "each of its messages once");
+        says(None, "now").await;
+        assert!(!d.line_phoned(s.id, "now"), "sent from the computer");
+
+        // Turned off as it went: what would run stays out and its words are
+        // no phone's, while plain ones go in.
+        d.store().set_phones_may_run(PERSON, false).await.unwrap();
+        let kept_out = says(Some(id), "!touch pwned").await;
+        assert_eq!(kept_out.delivery, Delivery::Queued);
+        assert!(!d.line_phoned(s.id, "!touch pwned"));
+        assert_eq!(
+            says(Some(id), "carry on").await.delivery,
+            Delivery::Delivered
+        );
+        assert!(d.line_phoned(s.id, "carry on"));
+        assert!(!d.terminal_text(s.id, 4000).unwrap().contains("touch"));
+    })
+    .await;
+}
+
+/// Whoever changed waiting words last is who they are from, and they stay
+/// so when another session takes over the work they wait for.
+#[tokio::test]
+async fn waiting_words_keep_whose_they_are_through_an_edit_and_a_move() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let (s, other) = (
+            new_session(&d, dir.path()).await,
+            new_session(&d, dir.path()).await,
+        );
+        let prompt = json!({ "hook_event_name": "UserPromptSubmit", "prompt": "build it" });
+        post(&d, s.id, prompt).await;
+        let id = paired_phone(d.store(), PERSON, true).await.id;
+        let app = routes(&d, &connected(&d, id).await);
+        let window = sessions_router(d.clone(), allow_all());
+        let line = format!("/api/desk/sessions/{}/line", s.id);
+        let waits = async |app: &Router, text: &str| -> Uuid {
+            let (status, said) = send(app, "POST", &line, json!({ "text": text })).await;
+            assert_eq!(status, StatusCode::CREATED, "{said}");
+            said["id"].as_str().unwrap().parse().unwrap()
+        };
+        let edits = async |app: &Router, row: Uuid, text: &str| {
+            let at = format!("/api/desk/line/{row}");
+            let (status, said) = send(app, "PATCH", &at, json!({ "text": text })).await;
+            assert!(status.is_success(), "{said}");
+        };
+        let store = d.store();
+        let via = async |row: Uuid| store.line_message(row).await.unwrap().unwrap().via;
+
+        let phones = waits(&app, "try the other one").await;
+        let windows = waits(&window, "then the docs").await;
+        assert_eq!((via(phones).await, via(windows).await), (Some(id), None));
+        edits(&window, phones, "try the first one").await;
+        edits(&app, windows, "!touch docs").await;
+        assert_eq!((via(phones).await, via(windows).await), (None, Some(id)));
+
+        let to = Party::session(&other);
+        let moved = store.line_readdress(&s.id.to_string(), &to).await.unwrap();
+        assert_eq!(moved.len(), 2);
+        assert_eq!((via(phones).await, via(windows).await), (None, Some(id)));
+        store.set_phones_may_run(PERSON, false).await.unwrap();
+        assert!(store.line_may_go(phones).await.unwrap());
+        assert!(
+            !store.line_may_go(windows).await.unwrap(),
+            "still held to the phone that wrote it"
+        );
+    })
+    .await;
+}
+
+/// An answer a removed phone left waiting is given to nobody: its question
+/// is asked again, in Needs you too. One given at the computer stands.
+#[tokio::test]
+async fn a_removed_phones_waiting_answer_is_never_heard_and_its_question_is_asked_again() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        let prompt = json!({ "hook_event_name": "UserPromptSubmit", "prompt": "build it" });
+        post(&d, s.id, prompt).await;
+        let id = paired_phone(d.store(), PERSON, true).await.id;
+        let store = d.store();
+        let answered = async |phone: Option<Uuid>, text: &str| -> (Uuid, Uuid) {
+            let (you, asker) = (Party::you(), Party::session(&s));
+            let ask = LineMessage::new(
+                asker.clone(),
+                you.clone(),
+                LineKind::Ask,
+                text.to_string(),
+                0,
+            );
+            store.put_line(&ask).await.unwrap();
+            let item = NewItem {
+                line_message: Some(ask.id),
+                ..NewItem::ask("desk", OpenKind::Ask, Some(s.id), text)
+            };
+            let item = store.item_open(&item).await.unwrap().item().id;
+            speaking(phone, async {
+                let answer = LineMessage {
+                    in_reply_to: Some(ask.id),
+                    ..LineMessage::new(you, asker, LineKind::Answer, "yes".into(), 0)
+                };
+                store.line_answer(ask.id, &answer).await.unwrap().unwrap();
+                store
+                    .item_close_of_line(ask.id, ClosedBy::Person, "You answered: yes")
+                    .await
+                    .unwrap()
+                    .unwrap();
+            })
+            .await;
+            (ask.id, item)
+        };
+        let from_phone = answered(Some(id), "Ship it?").await;
+        let from_window = answered(None, "Rename it?").await;
+        let hears = async |ask: Uuid| {
+            let wait = Duration::from_millis(200);
+            d.line_wait_answer(ask, wait, std::time::Instant::now() + wait)
+                .await
+                .unwrap()
+                .map(|a| a.text)
+        };
+        store.phone_remove(PERSON, id).await.unwrap();
+        assert_eq!(hears(from_phone.0).await, None);
+        assert_eq!(hears(from_window.0).await.as_deref(), Some("yes"));
+
+        d.line_phones_changed().await.unwrap();
+        let now = async |(ask, item): (Uuid, Uuid)| {
+            (
+                store.line_message(ask).await.unwrap().unwrap().asked,
+                store.open_item(item).await.unwrap().unwrap().state,
+            )
+        };
+        assert_eq!(now(from_phone).await, (Some(Asked::Open), OpenState::Open));
+        assert_eq!(
+            now(from_window).await,
+            (Some(Asked::Answered), OpenState::Closed)
+        );
     })
     .await;
 }

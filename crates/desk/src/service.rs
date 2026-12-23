@@ -8280,7 +8280,7 @@ impl Desk {
     }
 
     /// The hub's crew, to read replies with, while it is there.
-    fn reader(&self) -> Option<Arc<dyn crew::Crew>> {
+    pub(super) fn reader(&self) -> Option<Arc<dyn crew::Crew>> {
         self.0.reader.lock().as_ref().and_then(Weak::upgrade)
     }
 

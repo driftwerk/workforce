@@ -24,23 +24,20 @@ use crate::phone_store::Standing;
 use crate::service::{Desk, DeskError, ALREADY_ANSWERED};
 
 tokio::task_local! {
-    /// The phone whose words or doing what runs here carries out.
-    static SPEAKING: Uuid;
+    /// The phone whose words or doing what runs here carries out, if one's.
+    static SPEAKING: Option<Uuid>;
 }
 
-/// Runs `f` as what `phone` asked for; as anyone else's with none. What it
-/// spawns carries that on only when run under this too.
+/// Runs `f` as what `phone` asked for; with none, as no phone's, whatever it
+/// runs within. What it spawns carries that on only when run under this too.
 pub async fn speaking<F: Future>(phone: Option<Uuid>, f: F) -> F::Output {
-    match phone {
-        Some(phone) => SPEAKING.scope(phone, f).await,
-        None => f.await,
-    }
+    SPEAKING.scope(phone, f).await
 }
 
 /// The phone that asked for what runs here, if one did: whatever keeps the
 /// person's words keeps it with them.
 pub fn speaker() -> Option<Uuid> {
-    SPEAKING.try_with(|phone| *phone).ok()
+    SPEAKING.try_with(|phone| *phone).ok().flatten()
 }
 
 /// How often a connected phone's standing is read again, for a change made

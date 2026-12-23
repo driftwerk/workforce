@@ -401,6 +401,13 @@ impl Hands for HubHands {
         }
     }
 
+    async fn limited(&self, phones: HashSet<Uuid>) -> HashSet<Uuid> {
+        match self.crew.upgrade() {
+            Some(crew) => crew.limited(phones).await,
+            None => phones,
+        }
+    }
+
     async fn show(&self, c: &Conversation, given: &[Notice]) -> Result<()> {
         let (_, service, _) = self
             .boss(c)
@@ -431,6 +438,7 @@ impl Hands for HubHands {
             broadcast: crew.broadcast_tx(),
             free_within: crew.timing().free_within,
         };
+        let _running = crew.running_turn(c.id, turn);
         self.turns.run(&service, c, input, turn, work, seat).await
     }
 

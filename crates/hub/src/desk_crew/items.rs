@@ -49,6 +49,7 @@ use super::answers::{does, goes_to_boss, Does};
 use super::conversing::Untold;
 use super::decisions::Done;
 use workforce_desk::open_item_store::Opened;
+use workforce_desk::phone::{speaker, speaking};
 use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::EventKind;
 use workforce_desk::Speaker;
@@ -1690,8 +1691,7 @@ impl CrewHub {
             crate::shutdown::Settling::begin(),
             Delivering::begin(&closed),
         );
-        let phone = workforce_desk::phone::speaker();
-        tokio::spawn(workforce_desk::phone::speaking(phone, async move {
+        tokio::spawn(speaking(speaker(), async move {
             let _held = held;
             crew.answer_delivered(&service, &owner, &closed, &answer)
                 .await;
@@ -1702,7 +1702,9 @@ impl CrewHub {
     /// Tells the conversation of `closed`'s boss `text`, what the person did
     /// with it (`how`, once for each different thing they do). Closed first,
     /// so of two at once only one is told; when it doesn't reach the boss,
-    /// `closed` opens again and the person is told why.
+    /// `closed` opens again and the person is told why. Desk's own words of
+    /// it (dropped, done) are no phone's; what the person answered from one
+    /// is.
     pub(super) async fn closed_noticed(
         &self,
         closed: &OpenItem,
@@ -1770,7 +1772,7 @@ impl CrewHub {
                 let held = || reached(service, owner, closed, answer).unwrap_or(false);
                 // A phone's words get a turn of their own: the turn is what
                 // holds a boss to what they may have done.
-                let phone = workforce_desk::phone::speaker().is_some();
+                let phone = speaker().is_some();
                 if held() || (!phone && me.offered(service, owner, closed, message).await) || held()
                 {
                     return Ok(true);
@@ -1964,7 +1966,7 @@ impl CrewHub {
                 "The person dropped what you asked them, unanswered: {}",
                 crate::boss::notices::quoted_item(&closed, &closed.text, "your question")
             );
-            self.closed_noticed(&closed, "dropped", said).await?;
+            speaking(None, self.closed_noticed(&closed, "dropped", said)).await?;
         }
         Ok("Dropped.".into())
     }
@@ -1997,7 +1999,7 @@ impl CrewHub {
                 "The person did what you left to them: {}",
                 crate::boss::notices::quoted_item(&closed, &closed.text, "your note")
             );
-            self.closed_noticed(&closed, "done", said).await?;
+            speaking(None, self.closed_noticed(&closed, "done", said)).await?;
         }
         Ok("Done.".into())
     }

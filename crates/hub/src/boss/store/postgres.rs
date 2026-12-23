@@ -324,6 +324,7 @@ fn notice_of(row: &Row) -> Result<Notice> {
         waited_at: row.try_get("waited_at")?,
         wait_claimed_at: row.try_get("wait_claimed_at")?,
         ended_well: row.try_get("ended_well")?,
+        phone: row.try_get("phone")?,
     })
 }
 

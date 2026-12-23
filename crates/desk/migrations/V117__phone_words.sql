@@ -9,3 +9,6 @@ ALTER TABLE line_messages
 CREATE INDEX line_phones ON line_messages (via)
     WHERE via IS NOT NULL AND delivery IN ('queued', 'held');
 ALTER TABLE picture_events ADD COLUMN via UUID;
+-- The phone the person last closed it from: an answer of theirs stands as
+-- their word only while that phone may run things.
+ALTER TABLE boss_open_items ADD COLUMN closed_via UUID;

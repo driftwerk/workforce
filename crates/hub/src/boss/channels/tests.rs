@@ -951,6 +951,7 @@ async fn the_persons_words_in_main_move_to_a_channel_with_the_answer_once() {
         .collect();
     assert_eq!(handed.len(), 1, "the channel is handed them once");
     assert!(handed[0].notice.text.ends_with("Use semicolons for DE."));
+    assert_eq!(handed[0].phone, None);
     assert!(moved(&bosses, &sessions, &channel, "row-gone")
         .await
         .is_err());
@@ -960,7 +961,9 @@ async fn the_persons_words_in_main_move_to_a_channel_with_the_answer_once() {
         .await
         .unwrap()
         .unwrap();
-    let later = SessionMessage::user("And for AT too.", None, None, None);
+    let phone = Uuid::new_v4();
+    let mark = crate::desk_crew::deliver::theirs_mark(Some(phone), "m2");
+    let later = SessionMessage::user("And for AT too.", Some(&mark), None, None);
     dm::keep_once(&sessions, main.id, &later).unwrap();
     moved(&bosses, &sessions, &closed, &later.id).await.unwrap();
     assert_eq!(
@@ -973,6 +976,11 @@ async fn the_persons_words_in_main_move_to_a_channel_with_the_answer_once() {
         Some(ChannelState::Open),
         "moving words into a closed channel reopens it, as writing there would"
     );
+    let handed = store.pending(channel.id, 10).await.unwrap();
+    let of_phone: Vec<&Notice> = handed.iter().filter(|n| n.phone.is_some()).collect();
+    assert_eq!(of_phone.len(), 1);
+    assert_eq!(of_phone[0].notice.dedupe, format!("moved:{}", later.id));
+    assert_eq!(of_phone[0].phone, Some(phone), "still the phone's words");
 }
 
 #[tokio::test]

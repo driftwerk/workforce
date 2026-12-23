@@ -15,6 +15,8 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
 use workforce_common::channels::desk::DeskSignal;
+use workforce_common::channels::DESK_CHANNEL;
+use workforce_common::session::MessageRole;
 use workforce_desk::floor::DecideRef;
 use workforce_desk::phone_store::NewPhone;
 use workforce_desk::store::build_pool;
@@ -27,8 +29,11 @@ use super::*;
 use crate::agent_registry::AgentRegistry;
 use crate::approvals::store::{PendingApprovalStore, SqlitePendingApprovalStore};
 use crate::approvals::trust::testing::{Books, EXPLAIN};
+use crate::boss::store::{MemoryBossStore, NoticeKind};
+use crate::boss::{BossKey, Bosses};
 use crate::broadcast::BroadcastMessage;
-use crate::desk_crew::tests::{agent, desk, hub_with};
+use crate::desk_crew::deliver::theirs_mark;
+use crate::desk_crew::tests::{agent, desk, hub_with, write_config};
 use crate::desk_floor::Choice;
 
 struct Hub {
@@ -38,12 +43,23 @@ struct Hub {
     other: Desk,
     /// How many of its next looks at who a person is fail.
     unknown: Arc<AtomicUsize>,
+    /// Scout's model.
+    _llm: wiremock::MockServer,
 }
 
 /// A hub running Desk with one agent, Scout, held by one person.
 async fn hub(pool: PostgresPool, dir: &std::path::Path) -> Hub {
-    let (scout, _llm) = agent(dir, "scout", "ok").await;
-    let state = Arc::try_unwrap(hub_with(&[scout], None))
+    hub_overseen(pool, dir, "").await
+}
+
+/// [`hub`], Scout overseeing as `oversight` says.
+async fn hub_overseen(pool: PostgresPool, dir: &std::path::Path, oversight: &str) -> Hub {
+    let (scout, _llm) = agent(dir, "scout", "Shipped.").await;
+    let bosses = (!oversight.is_empty()).then(|| {
+        write_config(&scout, oversight);
+        Bosses::local(Arc::new(MemoryBossStore::default()))
+    });
+    let state = Arc::try_unwrap(hub_with(&[scout], bosses))
         .ok()
         .expect("the hub's only handle");
     let unknown = Arc::new(AtomicUsize::new(0));
@@ -78,6 +94,7 @@ async fn hub(pool: PostgresPool, dir: &std::path::Path) -> Hub {
         person: person.id.to_string(),
         other,
         unknown,
+        _llm,
     }
 }
 
@@ -191,6 +208,118 @@ async fn a_phone_reaches_what_is_marked_for_it_as_its_person_and_nothing_else() 
             hub.phones.connect(id).await.err(),
             Some(PhoneRefused::Removed)
         );
+    })
+    .await;
+}
+
+impl Hub {
+    /// The person's messages in their DM with Scout, and Scout's replies.
+    fn dm(&self) -> Vec<(MessageRole, String, Option<String>)> {
+        let scout = self.phones.state.registry.get("scout").unwrap();
+        let dm = scout.sessions.find(DESK_CHANNEL, &self.person).unwrap();
+        dm.map(|dm| dm.messages)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| (m.role, m.content, m.external_id))
+            .collect()
+    }
+}
+
+const SAY: &str = "/api/desk/dm/scout/say";
+
+/// Whatever a phone may do, its person talks with their boss from it: kept
+/// once as theirs from that phone, and answered in the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_talks_with_their_boss_from_a_phone_that_may_run_nothing() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), "[oversight]\nenabled = true\n").await;
+        let phone = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let id = Uuid::new_v4();
+        let body = json!({ "id": id, "text": "How is the release going?" });
+        for _ in 0..2 {
+            let (status, said) = ask(&app, "POST", SAY, body.clone()).await;
+            assert_eq!((status, said), (StatusCode::OK, json!({ "kept": true })));
+        }
+        for _ in 0..500 {
+            if hub.dm().iter().any(|(_, said, _)| said == "Shipped.") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let dm = hub.dm();
+        let mark = theirs_mark(Some(phone), &id.to_string());
+        let theirs: Vec<_> = dm
+            .iter()
+            .filter(|(role, ..)| *role == MessageRole::User)
+            .collect();
+        assert_eq!(theirs.len(), 1, "{dm:?}");
+        assert_eq!(theirs[0].1, "How is the release going?");
+        assert_eq!(theirs[0].2.as_deref(), Some(mark.as_str()));
+        assert!(dm.iter().any(|(_, said, _)| said == "Shipped."), "{dm:?}");
+
+        for (path, text, refused) in [
+            (SAY, " ", StatusCode::BAD_REQUEST),
+            (SAY, "/new", StatusCode::FORBIDDEN),
+            ("/api/desk/dm/ghost/say", "hi", StatusCode::NOT_FOUND),
+        ] {
+            let body = json!({ "id": Uuid::new_v4(), "text": text });
+            let (status, said) = ask(&app, "POST", path, body).await;
+            assert_eq!(status, refused, "{path} {text:?}: {said}");
+        }
+        let long = json!({ "id": Uuid::new_v4(), "text": "a".repeat(20_001) });
+        assert_eq!(
+            ask(&app, "POST", SAY, long).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    })
+    .await;
+}
+
+/// A boss that runs as one conversation is given a phone's words as that
+/// phone's, once however often they are sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversing_boss_is_given_a_phones_words_as_that_phones() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let on = "[oversight]\nenabled = true\nruntime = \"conversation\"\n";
+        let hub = hub_overseen(pool, dir.path(), on).await;
+        let state = &hub.phones.state;
+        let scout = state.registry.get("scout").unwrap();
+        let dm = scout
+            .sessions
+            .get_or_create(DESK_CHANNEL, &hub.person, "scout")
+            .unwrap();
+        let conversation: Uuid = dm.id.parse().unwrap();
+        let store = Arc::clone(&state.boss.as_ref().unwrap().store);
+        store
+            .ensure(conversation, &BossKey::main("scout", &hub.person))
+            .await
+            .unwrap();
+        let phone = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let id = Uuid::new_v4();
+        let body = json!({ "id": id, "text": "How is the release going?" });
+        for _ in 0..2 {
+            let (status, said) = ask(&app, "POST", SAY, body.clone()).await;
+            assert_eq!((status, said), (StatusCode::OK, json!({ "kept": true })));
+        }
+        let mark = theirs_mark(Some(phone), &id.to_string());
+        let kept = store
+            .noticed(conversation, &format!("dm:{mark}"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.notice.kind, NoticeKind::Person);
+        assert_eq!(kept.phone, Some(phone));
+        let theirs: Vec<_> = hub
+            .dm()
+            .into_iter()
+            .filter(|(role, ..)| *role == MessageRole::User)
+            .collect();
+        let said = "How is the release going?".to_string();
+        assert_eq!(theirs, [(MessageRole::User, said, Some(mark))]);
     })
     .await;
 }

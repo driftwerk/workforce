@@ -1,7 +1,10 @@
 //! What a round of a boss conversation is given: its pending notices,
 //! oldest first, as many as one round holds, rendered as one input.
 
+use std::collections::HashSet;
+
 use chrono_tz::Tz;
+use uuid::Uuid;
 
 use super::store::{Notice, NoticeKind};
 use super::work::asks::ask_handle;
@@ -42,6 +45,24 @@ pub fn next_batch(pending: &[Notice]) -> usize {
         .take_while(|&chars| chars <= ROUND_CHARS)
         .count();
     taken.max(usize::from(!pending.is_empty()))
+}
+
+/// The phones any of `notices` came from.
+pub fn phones(notices: &[Notice]) -> HashSet<Uuid> {
+    notices.iter().filter_map(|n| n.phone).collect()
+}
+
+/// What of `notices` goes in a turn on words from `phones`, `limited` being
+/// those that may not run things now. One holds its turn to what it may do,
+/// so its words get a turn of their own: nothing else is held for them, and
+/// nothing they ask is done for another.
+pub fn alike(notices: &[Notice], phones: &HashSet<Uuid>, limited: &HashSet<Uuid>) -> Vec<Notice> {
+    let held = phones.iter().find(|p| limited.contains(p));
+    notices
+        .iter()
+        .filter(|n| n.phone.as_ref().filter(|p| limited.contains(p)) == held)
+        .cloned()
+        .collect()
 }
 
 /// A round's input: Desk's mark that it isn't the person's own message,
@@ -116,6 +137,7 @@ mod tests {
             waited_at: None,
             wait_claimed_at: None,
             ended_well: None,
+            phone: None,
         }
     }
 
