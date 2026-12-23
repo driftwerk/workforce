@@ -419,7 +419,7 @@ pub(crate) async fn remote_hub(
     allow: &[&str],
     except: &[&str],
 ) -> RemoteHub {
-    let (fx, devices) = crate::remote_mcp::testing::fixture_with_devices(true);
+    let fx = fixture(true);
     with_agents(&fx, dir, &["default"]).await;
     let jira: Shared = Arc::default();
     let service = fx.state.registry.default_agent().unwrap();
@@ -427,7 +427,7 @@ pub(crate) async fn remote_hub(
     for name in workforce_desk::board_sync::LINEAR_TOOLS {
         service.tools.register(Arc::new(FakeLinearTool(name)));
     }
-    serve_remote(fx, allow, jira, Some(devices)).await
+    serve_remote(fx, allow, jira, None).await
 }
 
 /// A remote hub of two agents, each with tools of its own: the default
@@ -671,13 +671,11 @@ impl LocalHub {
     }
 
     /// Links the remote hub as `atlas`, with its member's token.
-    /// Link `remote` as Desk links a hub it signed in to: under the token
-    /// a Desk paired to it mints.
     pub(crate) async fn link_atlas(&self, remote: &RemoteHub) -> (StatusCode, Value) {
         self.send(
             "PUT",
             "/api/desk/sync-hubs/atlas",
-            json!({ "name": "Atlas", "url": remote.url, "token": remote.device_token }),
+            json!({ "name": "Atlas", "url": remote.url, "token": remote.token }),
         )
         .await
     }
@@ -757,7 +755,7 @@ async fn a_hub_s_token_is_tried_then_kept_in_the_vault_only() {
         let key = token_key(&local.person.id.to_string(), "atlas");
         assert_eq!(
             local.vault.get(&key).as_deref(),
-            Some(remote.device_token.as_str())
+            Some(remote.token.as_str())
         );
         assert!(
             crate::vault_policy::agent_can_read(&key, Some(&local.person.id.to_string())).is_err()
@@ -765,7 +763,7 @@ async fn a_hub_s_token_is_tried_then_kept_in_the_vault_only() {
         let (_, listed) = local.send("GET", "/api/desk/sync-hubs", json!(null)).await;
         assert_eq!(listed["hubs"][0]["hasToken"], true);
         for said in [body.to_string(), listed.to_string()] {
-            assert!(!said.contains(&remote.device_token), "{said}");
+            assert!(!said.contains(&remote.token), "{said}");
             assert!(!said.contains("wfr_"), "{said}");
         }
         // A token the hub refuses is never kept.

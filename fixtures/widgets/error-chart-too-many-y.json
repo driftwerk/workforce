@@ -1,0 +1,29 @@
+{
+  "input": {
+    "parts": [
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "chart",
+          "chart": "line",
+          "x": "a",
+          "y": [
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9"
+          ]
+        }
+      }
+    ]
+  },
+  "result": {
+    "ok": false,
+    "error": "part 1: a chart plots at most 8 columns"
+  }
+}

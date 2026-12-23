@@ -1,0 +1,46 @@
+{
+  "input": {
+    "title": "﻿",
+    "parts": [
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "title": "",
+        "view": {
+          "kind": "stat",
+          "value": "n",
+          "unit": "﻿£﻿"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "custom",
+          "html": ""
+        }
+      }
+    ]
+  },
+  "result": {
+    "ok": true,
+    "spec": {
+      "parts": [
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "title": "",
+          "view": {
+            "kind": "stat",
+            "value": "n",
+            "unit": "£"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "custom",
+            "html": ""
+          }
+        }
+      ]
+    }
+  }
+}

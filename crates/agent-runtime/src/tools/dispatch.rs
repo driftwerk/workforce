@@ -58,11 +58,6 @@ pub struct ToolGates {
     pub on_its_own: bool,
     pub arguments: ArgumentValidation,
     pub content_guard: Option<Arc<ContentGuard>>,
-    /// The caller is Desk's board sync under a paired device's token, the
-    /// person's own program: the hub's defaults never ask about its board's
-    /// calls ([`workforce_core::desk::syncs_a_board`]); its rules still
-    /// decide.
-    pub board_sync: bool,
 }
 
 impl From<&RunnerConfig> for ToolGates {
@@ -78,7 +73,6 @@ impl From<&RunnerConfig> for ToolGates {
             on_its_own: crate::runner::acting_on_its_own(),
             arguments: config.arguments,
             content_guard: None,
-            board_sync: false,
         }
     }
 }
@@ -209,22 +203,16 @@ fn gate_with(
     decision: Option<&Decision>,
     gating: Gating,
 ) -> GateOutcome {
-    let request = policy_request(
-        gates.agent_id.clone(),
-        gates.team_id.clone(),
-        gates.role.clone(),
-        tools,
-        tool_name,
-        input,
-    );
     let request = PolicyRequest {
+        agent_id: gates.agent_id.clone(),
+        tool_name: tool_name.to_string(),
+        parameters: input.clone(),
         context: PolicyContext {
-            defaults_lifted: (gates.board_sync && workforce_core::desk::syncs_a_board(tool_name))
-                .then_some(workforce_core::policy::DefaultsLifted::BoardSync)
-                .or(request.context.defaults_lifted),
-            ..request.context
+            node_id: None,
+            team_id: gates.team_id.clone(),
+            task_id: None,
+            role: gates.role.clone(),
         },
-        ..request
     };
     let response = policy.evaluate(&request);
     let response = apply_capability_gate(gates, response, tool_name, input);
@@ -360,46 +348,6 @@ fn gate_with(
             }
             outcome
         }
-    }
-}
-
-/// The policy request for `agent_id`'s call of `tool_name` with `input`,
-/// saying whether the call writes as its live tool says of it, and who
-/// approved its writes when the run it is part of was set up.
-pub fn policy_request(
-    agent_id: AgentId,
-    team_id: Option<String>,
-    role: Option<String>,
-    tools: &ToolRegistry,
-    tool_name: &str,
-    input: &Value,
-) -> PolicyRequest {
-    PolicyRequest {
-        agent_id,
-        tool_name: tool_name.to_string(),
-        parameters: input.clone(),
-        context: PolicyContext {
-            team_id,
-            role,
-            writes: said_writes(tools, tool_name, input),
-            defaults_lifted: crate::runner::current_run_source()
-                .and_then(|source| source.writes_approved_by)
-                .map(workforce_core::policy::DefaultsLifted::ApprovedBy),
-            ..PolicyContext::empty()
-        },
-    }
-}
-
-/// Whether a connector's call writes, as its tool says: a call it holds
-/// for a person does, else its effect or its reach say.
-fn said_writes(tools: &ToolRegistry, tool_name: &str, input: &Value) -> Option<bool> {
-    let tool = tools
-        .get(tool_name)
-        .filter(|_| workforce_core::connector::reaches_a_service(tool_name))?;
-    match (tool.approval_requirement_for(input), tool.effect(input)) {
-        (Some(_), _) => Some(true),
-        (None, crate::tools::CallEffect::Connector { write, .. }) => Some(write),
-        (None, _) => tool.reach(input).map(|_| false),
     }
 }
 
@@ -1487,7 +1435,6 @@ mod tests {
             computer_gate: None,
             arguments: ArgumentValidation::default(),
             content_guard: None,
-            board_sync: false,
         }
     }
 
@@ -3093,109 +3040,6 @@ mod tests {
                     "{tool}, on its own"
                 );
             }
-        }
-
-        struct ByMethod;
-
-        #[async_trait::async_trait]
-        impl Tool for ByMethod {
-            fn name(&self) -> &str {
-                "freeagent.api"
-            }
-            fn description(&self) -> &str {
-                "by method"
-            }
-            fn input_schema(&self) -> Value {
-                serde_json::json!({"type": "object"})
-            }
-            fn effect(&self, input: &Value) -> crate::tools::CallEffect {
-                crate::tools::CallEffect::Connector {
-                    connector: "freeagent".into(),
-                    write: input["method"] != "GET",
-                }
-            }
-            async fn execute(&self, input: Value) -> eyre::Result<ToolResult> {
-                Ok(ToolResult::success(input, 1))
-            }
-        }
-
-        /// On a hub without Desk, the hub's default asks an agent that acts
-        /// on its own before a connector write, and a call its tool says
-        /// only reads runs. Desk's board sync is never asked about its
-        /// board's calls, and is about any other; a job set up before the
-        /// hub asked first runs on its creator's say, and one set up since
-        /// asks.
-        #[test]
-        fn a_team_hubs_default_asks_an_agent_on_its_own_before_a_connector_write() {
-            let tools = registry();
-            tools.register(Arc::new(ByMethod));
-            let policy =
-                permissive_policy().with_defaults(vec![workforce_policy::rules::PolicyRule {
-                    name: "connector-writes-ask".into(),
-                    scope: workforce_policy::rules::PolicyScope::Global,
-                    tool: workforce_policy::rules::CONNECTOR_WRITE_PATTERN.into(),
-                    action: workforce_policy::rules::RuleAction::Ask,
-                    conditions: Vec::new(),
-                    priority: 0,
-                    constitutional: false,
-                }]);
-            let outcome = |tool: &str, input: Value| {
-                as_user(|| gate_tool_call(&acting(true), &policy, &tools, tool, &input))
-            };
-            for (tool, input) in [
-                ("linear.issue_create", serde_json::json!({})),
-                ("freeagent.api", serde_json::json!({"method": "POST"})),
-            ] {
-                match outcome(tool, input) {
-                    GateOutcome::RequireApproval { reason, .. } => {
-                        assert_eq!(reason, workforce_policy::engine::DEFAULT_ASK, "{tool}")
-                    }
-                    other => panic!("{tool} should ask: {other:?}"),
-                }
-            }
-            for (tool, input) in [
-                ("linear.issue_get", serde_json::json!({})),
-                ("freeagent.api", serde_json::json!({"method": "GET"})),
-            ] {
-                assert!(
-                    matches!(outcome(tool, input), GateOutcome::Execute { .. }),
-                    "{tool} should run"
-                );
-            }
-            let syncing = ToolGates {
-                board_sync: true,
-                ..acting(true)
-            };
-            let synced = |tool: &str, input: Value| {
-                as_user(|| gate_tool_call(&syncing, &policy, &tools, tool, &input))
-            };
-            assert!(matches!(
-                synced("linear.issue_create", serde_json::json!({})),
-                GateOutcome::Execute { .. }
-            ));
-            assert!(matches!(
-                synced("freeagent.api", serde_json::json!({"method": "POST"})),
-                GateOutcome::RequireApproval { .. }
-            ));
-            let in_a_job = |approved_by: Option<&str>| {
-                let source = crate::runner::RunSource::new(
-                    crate::runner::RunKind::Job,
-                    "nightly",
-                    "Nightly triage",
-                )
-                .writes_approved_by(approved_by.map(str::to_string));
-                crate::runner::CURRENT_RUN_SOURCE.sync_scope(Some(source), || {
-                    outcome("linear.issue_create", serde_json::json!({}))
-                })
-            };
-            assert!(
-                matches!(in_a_job(Some("scheduler")), GateOutcome::Execute { .. }),
-                "a job set up before the hub asked runs on its creator's say"
-            );
-            assert!(
-                matches!(in_a_job(None), GateOutcome::RequireApproval { .. }),
-                "a job set up since asks"
-            );
         }
 
         struct Kinded(&'static str, Requirement);

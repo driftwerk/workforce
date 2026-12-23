@@ -1,0 +1,47 @@
+{
+  "input": {
+    "title": "A title that runs on far longer than any label a widget will ever show, past the limit",
+    "parts": [
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "title": "A title that runs on far longer than any label a widget will ever show, past the limit",
+        "view": {
+          "kind": "chart",
+          "chart": "line",
+          "x": "at",
+          "y": [
+            "a"
+          ],
+          "series_labels": [
+            "A title that runs on far longer than any label a widget will ever show, past the limit"
+          ]
+        }
+      }
+    ]
+  },
+  "result": {
+    "ok": true,
+    "spec": {
+      "title": "A title that runs on far longer than any label a widget will ever show, past th…",
+      "parts": [
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "title": "A title that runs on far longer than any label a widget will ever show, past th…",
+          "view": {
+            "kind": "chart",
+            "chart": "line",
+            "x": "at",
+            "y": [
+              "a"
+            ],
+            "series_labels": [
+              "A title that runs on far longer than any label a widget will ever show, past th…"
+            ],
+            "stacked": false,
+            "horizontal": false
+          }
+        }
+      ]
+    }
+  }
+}
