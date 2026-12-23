@@ -635,6 +635,7 @@ async fn items_contract(store: &dyn CalendarStore) {
         href: href.into(),
         etag: etag.into(),
         uid: href.trim_end_matches(".ics").into(),
+        unknown: Vec::new(),
     };
     let settled = |items: Option<Vec<Item>>| Settled::Fetched {
         events: Vec::new(),
@@ -740,12 +741,9 @@ async fn several_apple_ids_are_kept_side_by_side_and_each_calendar_reads_with_it
         },
     )
     .await
-    .unwrap_err();
-    assert!(
-        refused.said().contains("isn't connected"),
-        "{}",
-        refused.said()
-    );
+    .unwrap_err()
+    .said();
+    assert!(refused.contains("isn't connected"), "{refused}");
     let club = ops::add(
         &parts,
         ANN,
@@ -770,4 +768,78 @@ async fn several_apple_ids_are_kept_side_by_side_and_each_calendar_reads_with_it
         .map(|l| l.apple_id)
         .collect();
     assert_eq!(left, [APPLE_ID], "forgetting one Apple ID keeps the other");
+}
+
+#[tokio::test]
+async fn an_unknown_time_zone_is_said_as_links_say_it_and_stays_said_while_other_resources_change()
+{
+    let server = MockServer::start().await;
+    let on_mars = lunch().replace("TZID=Europe/London", "TZID=Mars/Olympus");
+    Mock::given(method("PROPFIND"))
+        .and(path(HOME))
+        .and(body_string_contains("getctag"))
+        .respond_with(versions(Some("https://example.com/sync/1"), "c1"))
+        .mount(&server)
+        .await;
+    Mock::given(method("REPORT"))
+        .and(path(HOME))
+        .and(body_string_contains("calendar-query"))
+        .respond_with(multistatus(
+            &[
+                data(&format!("{HOME}a.ics"), "\"e1\"", &on_mars),
+                data(&format!("{HOME}b.ics"), "\"e2\"", &standup()),
+            ]
+            .concat(),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("REPORT"))
+        .and(path(HOME))
+        .and(body_string_contains("sync-collection"))
+        .respond_with(multistatus(&format!(
+            "{}<sync-token>https://example.com/sync/2</sync-token>",
+            ok(&format!("{HOME}b.ics"), "<getetag>\"e3\"</getetag>"),
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("REPORT"))
+        .and(path(HOME))
+        .and(body_string_contains("calendar-multiget"))
+        .respond_with(multistatus(&data(
+            &format!("{HOME}b.ics"),
+            "\"e3\"",
+            &standup().replace("COUNT=5", "COUNT=3"),
+        )))
+        .mount(&server)
+        .await;
+    let (parts, home) = icloud_home(&server).await;
+    let said = |parts: &Parts| {
+        let parts = parts.clone();
+        let id = home.id;
+        async move {
+            parts.store.snapshots(&[id]).await.unwrap()[0]
+                .error
+                .clone()
+                .unwrap_or_default()
+        }
+    };
+    assert!(fetched(&parts, &home, None, None).await);
+    let first = said(&parts).await;
+    assert_eq!(
+        Some(first.clone()),
+        ics::unknown_note(&["Mars/Olympus".to_string()]),
+        "the words a link says"
+    );
+    fetched(
+        &parts,
+        &home,
+        Some("https://example.com/sync/1"),
+        Some("c1"),
+    )
+    .await;
+    assert_eq!(
+        said(&parts).await,
+        first,
+        "a.ics wasn't read again, and still names the zone"
+    );
 }

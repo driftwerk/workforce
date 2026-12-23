@@ -2234,7 +2234,7 @@ async fn desk_reads_and_changes_its_own_persons_calendars_alone() {
         let (status, said) = send(&hub_token, method, uri.clone(), Some(json!({ "ok": {} }))).await;
         assert_eq!(
             (status, said["error"].as_str()),
-            (StatusCode::NOT_FOUND, Some(mac::NOT_HERE)),
+            (StatusCode::NOT_FOUND, Some(super::mac::NOT_HERE)),
             "{uri} carries nothing on a hub that isn't Desk's on a Mac"
         );
     }
