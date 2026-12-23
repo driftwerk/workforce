@@ -2,8 +2,9 @@
 //! one Allow (DW-1057). The ask is a routed approval of that person alone,
 //! raised by an agent's `wasm_skill.ask_grant` or by the person's own Allow
 //! on a feed waiting for it, and asked where its other approvals are: a card
-//! in the conversation, an item of their Needs you list as every card is,
-//! and the Floor.
+//! in the conversation, its item in their Needs you list offering the same
+//! answers, and the Floor. One raised by their Allow in the Library is
+//! answered there and then, so it has no card and no item.
 //!
 //! - What the card shows is the hub's, read from the installed skill when it
 //!   is asked: its declared tools, whether each only reads, the hosts it may
