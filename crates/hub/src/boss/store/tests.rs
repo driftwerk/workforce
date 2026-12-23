@@ -296,6 +296,53 @@ pub(super) async fn heard(store: &dyn BossStore) {
         "given to a follow-up of it"
     );
     assert!(!store.heard(c, "c:31").await.unwrap());
+
+    let words = record(c, NoticeKind::Person, "words 4").await;
+    let ended = record(c, NoticeKind::TurnEnd, "ended 4").await;
+    store.give(c, &[words], "c:4").await.unwrap();
+    store.give(c, &[ended], "c:4:1").await.unwrap();
+    assert!(
+        !store.heard(c, "c:4").await.unwrap(),
+        "a follow-up of it wasn't theirs"
+    );
+    store.withdraw(c, "c:4:1").await.unwrap();
+    assert!(
+        store.heard(c, "c:4").await.unwrap(),
+        "theirs alone: the follow-up never reached it"
+    );
+    store.give(c, &[ended], "c:4:1").await.unwrap();
+    for turn in ["c:4", "c:4:1"] {
+        store.settle(c, turn).await.unwrap();
+    }
+    assert!(!store.heard(c, "c:4").await.unwrap(), "nor once done");
+    store.regive(c, "c:4", "c:5:answering").await.unwrap();
+    assert!(
+        !store.heard(c, "c:5").await.unwrap(),
+        "nor the turn that answers for it"
+    );
+
+    let ended = record(c, NoticeKind::TurnEnd, "ended 6").await;
+    let words = record(c, NoticeKind::Person, "words 6").await;
+    store.give(c, &[ended, words], "c:6").await.unwrap();
+    assert!(!store.heard(c, "c:6").await.unwrap(), "given both at once");
+
+    let ended = record(c, NoticeKind::TurnEnd, "ended 7").await;
+    let words = record(c, NoticeKind::Person, "words 7").await;
+    store.give(c, &[ended], "c:7").await.unwrap();
+    store.give(c, &[words], "c:7:1").await.unwrap();
+    assert!(
+        !store.heard(c, "c:7").await.unwrap(),
+        "whichever came first"
+    );
+
+    let words = record(c, NoticeKind::Person, "words 8").await;
+    store.give(c, &[words], "c:8").await.unwrap();
+    store.settle(c, "c:8").await.unwrap();
+    store.regive(c, "c:8", "c:9:answering").await.unwrap();
+    assert!(
+        store.heard(c, "c:9").await.unwrap(),
+        "answering for a turn given theirs alone"
+    );
 }
 
 pub(super) async fn asks(store: &dyn BossStore) {
