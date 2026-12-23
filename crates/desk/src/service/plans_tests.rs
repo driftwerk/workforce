@@ -370,6 +370,158 @@ async fn the_boss_keeps_a_running_plan_current_and_asks_before_changing_its_scop
     .await;
 }
 
+/// Changes plan `id` to `tickets` as `by`, while a write of `ticket` that
+/// `sql` makes lands between the change's read of it and its own write:
+/// the write is held open until the change waits on it.
+async fn changed_as_written(
+    d: &Desk,
+    pool: &workforce_postgres::PostgresPool,
+    (ticket, sql): (Uuid, &str),
+    id: Uuid,
+    tickets: Vec<DraftTicket>,
+    by: By,
+) -> Changed {
+    let mut client = pool.get().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    assert_eq!(tx.execute(sql, &[&ticket]).await.unwrap(), 1);
+    let changing = tokio::spawn({
+        let d = d.clone();
+        async move {
+            let edit = PlanEdit {
+                tickets: Some(tickets),
+                ..Default::default()
+            };
+            d.change_plan(id, edit, Engine::Claude, false, &by).await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let waits: bool = tx
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted \
+                     AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waits {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the change waits on the ticket's write");
+    tx.commit().await.unwrap();
+    changing.await.unwrap().unwrap()
+}
+
+/// A plan's ticket that starts, or is written by anyone, as its boss
+/// changes the plan never refuses the change, and keeps what was written.
+#[tokio::test]
+async fn a_change_applies_over_a_ticket_that_starts_or_is_edited_meanwhile() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool.clone(), dir.path()).await;
+        let p = d
+            .propose_plan(
+                new_plan(dir.path(), &[("a", &[]), ("b", &[]), ("c", &[])]),
+                &sarah(),
+                &by_sarah(),
+            )
+            .await
+            .unwrap();
+        let id = p.summary.plan.id;
+        let p = d.approve_plan(id, 1, &By::you()).await.unwrap();
+        let of = |p: &PlanDetail, title: &str| {
+            p.tickets
+                .iter()
+                .map(|t| t.ticket.ticket.clone())
+                .find(|t| t.title.starts_with(title))
+                .unwrap()
+        };
+        let (a, b, c) = (of(&p, "a"), of(&p, "b"), of(&p, "c"));
+
+        // Reordered as its first ticket starts: the ones still queued swap
+        // places, and the one started stays started.
+        let mut turned = kept(&p);
+        turned.reverse();
+        let started = "UPDATE tickets SET state = 'doing', version = version + 1 WHERE id = $1";
+        let done = changed_as_written(&d, &pool, (a.id, started), id, turned, by_sarah()).await;
+        assert!(done.applied);
+        let p = d.plan(id).await.unwrap();
+        assert_eq!(of(&p, "a").state, TicketState::Doing);
+        assert!(of(&p, "c").rank < of(&p, "b").rank, "{p:?}");
+
+        // Renamed as the person pins it, and the plan still changes after
+        // the change before it: both stay.
+        let pinned = "UPDATE tickets SET pinned = true, version = version + 1 WHERE id = $1";
+        let mut renamed = kept(&p);
+        for t in renamed.iter_mut().filter(|t| t.id == Some(b.id)) {
+            t.title = "b, with tests".into();
+        }
+        let done = changed_as_written(&d, &pool, (b.id, pinned), id, renamed, by_sarah()).await;
+        assert!(done.applied);
+        let p = d.plan(id).await.unwrap();
+        let now = of(&p, "b");
+        assert_eq!((now.title.as_str(), now.pinned), ("b, with tests", true));
+
+        // Dropped by the person as it is pinned.
+        let mut fewer = kept(&p);
+        fewer.retain(|t| t.id != Some(c.id));
+        let done = changed_as_written(&d, &pool, (c.id, pinned), id, fewer, By::you()).await;
+        assert!(done.applied);
+        let now = d.ticket(c.id).await.unwrap().ticket;
+        assert_eq!((now.state, now.pinned), (TicketState::Dropped, true));
+        let plan = d.plan(id).await.unwrap().summary.plan;
+        assert_eq!((plan.revision, plan.approved_revision), (4, Some(4)));
+    })
+    .await;
+}
+
+/// A revision left by a change that failed before the plan took it up
+/// gives way to the next change: the plan isn't stuck for good.
+#[tokio::test]
+async fn a_revision_a_failed_change_left_never_stops_the_next() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let p = d
+            .propose_plan(new_plan(dir.path(), &[("a", &[])]), &sarah(), &by_sarah())
+            .await
+            .unwrap();
+        let id = p.summary.plan.id;
+        let first = d.0.store.revision(id, 1).await.unwrap().unwrap();
+        let left = Revision {
+            revision: 2,
+            summary: "Left".into(),
+            ..first.clone()
+        };
+        assert!(d.0.store.add_revision(&left).await.unwrap());
+
+        let mut renamed = kept(&p);
+        renamed[0].title = "a, with tests".into();
+        let edit = PlanEdit {
+            tickets: Some(renamed),
+            ..Default::default()
+        };
+        let done = d
+            .change_plan(id, edit, Engine::Claude, false, &by_sarah())
+            .await
+            .unwrap();
+        assert!(done.applied);
+        assert_eq!(done.plan.summary.plan.revision, 2);
+        let kept = d.0.store.revision(id, 2).await.unwrap().unwrap();
+        assert_ne!(kept.summary, "Left");
+        assert_eq!(kept.snapshot.tickets[0].title, "a, with tests");
+        // One the plan has is never written again.
+        assert!(!d.0.store.add_revision(&left).await.unwrap());
+        assert!(!d.0.store.add_revision(&first).await.unwrap());
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn the_persons_edit_from_an_old_revision_is_refused_and_their_own_applies() {
     with_test_pool(build_pool, |pool| async move {
