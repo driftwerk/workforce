@@ -102,7 +102,7 @@ async fn free_time_says_each_teammate_in_order_and_who_google_cannot_see() {
         "atlas",
         &window,
         Wanted::default(),
-        &[desk.clone()],
+        std::slice::from_ref(&desk),
         Teammates {
             people: vec!["lee@example.com".into(), "sam@example.com".into()],
             account: Some("work".into()),
