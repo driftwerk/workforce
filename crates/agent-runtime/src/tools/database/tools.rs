@@ -65,11 +65,16 @@ fn instance_arg(input: &Value) -> Option<&str> {
 }
 
 fn sql_arg(input: &Value) -> Result<&str> {
-    input["sql"]
+    let sql = input["sql"]
         .as_str()
         .map(|s| s.trim().trim_end_matches(';').trim())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| eyre!("`sql` is required and must be a non-empty string"))
+        .ok_or_else(|| eyre!("`sql` is required and must be a non-empty string"))?;
+    // MySQL reads one as the end of the text, and drops what follows.
+    match sql.contains('\0') {
+        true => Err(eyre!("`sql` can't contain a NUL character")),
+        false => Ok(sql),
+    }
 }
 
 fn str_arg<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
@@ -717,6 +722,7 @@ mod tests {
         );
         assert!(sql_arg(&json!({"sql": "  "})).is_err());
         assert!(sql_arg(&json!({"sql": ";"})).is_err());
+        assert!(sql_arg(&json!({"sql": "SELECT 1;\0SELECT 2"})).is_err());
         assert!(sql_arg(&json!({})).is_err());
     }
 

@@ -21,8 +21,8 @@ use tokio_postgres::{NoTls, SimpleQueryMessage};
 use workforce_postgres::HeldTransaction;
 
 use super::{
-    refuse_session_statement, text_to_json, Backend, Engine, ExecOutcome, Flow, QueryResult,
-    RowSink, ONE_STATEMENT,
+    leading_keyword, refuse_session_statement, text_to_json, Backend, Engine, ExecOutcome, Flow,
+    QueryResult, RowSink, ONE_STATEMENT,
 };
 
 const POOL_SIZE: usize = 4;
@@ -167,8 +167,9 @@ async fn failed(tx: HeldTransaction, e: tokio_postgres::Error) -> eyre::Report {
         return e.into();
     };
     let _ = tokio::time::timeout(CLEANUP_TIMEOUT, tx.rollback()).await;
-    // The server's answer to several statements, whose words it translates.
-    match e.code() == Some(&SqlState::SYNTAX_ERROR) {
+    // The server's answer to several statements, whose words it translates. One
+    // from inside a function names where it was.
+    match e.code() == Some(&SqlState::SYNTAX_ERROR) && db.where_().is_none() {
         true => eyre!("{db}. {ONE_STATEMENT}"),
         false => eyre!("{db}"),
     }
@@ -280,23 +281,36 @@ impl Backend for PgBackend {
     async fn execute(&self, sql: &str, timeout: Duration) -> Result<ExecOutcome> {
         refuse_session_statement(sql)?;
         let client = connect(&self.pool).await?;
+        let mut started = false;
         let drive = async {
             let tx = HeldTransaction::begin(client, "BEGIN").await?;
             tx.batch_execute(&timeout_stmt(timeout)).await?;
+            started = true;
             match tx.execute_typed(sql, &[]).await {
                 Ok(rows_affected) => Ok((tx, ExecOutcome { rows_affected })),
                 Err(e) => Err(failed(tx, e).await),
             }
         };
         // Failed or given up, the transaction is dropped, and so rolled back.
-        let (tx, outcome) = match tokio::time::timeout(timeout + CLEANUP_TIMEOUT, drive).await {
-            Ok(ran) => ran?,
-            Err(_) => {
+        let ran = match tokio::time::timeout(timeout + CLEANUP_TIMEOUT, drive).await {
+            Ok(ran) => ran,
+            Err(_) => Err(eyre!(
+                "statement exceeded the {}ms timeout",
+                timeout.as_millis()
+            )),
+        };
+        let commits_itself = self.engine == Engine::Redshift
+            && matches!(leading_keyword(sql).as_deref(), Some("truncate" | "call"));
+        let (tx, outcome) = match ran {
+            Ok(ran) => ran,
+            Err(e) if started && commits_itself => {
                 return Err(eyre!(
-                    "statement exceeded the {}ms timeout and was rolled back",
-                    timeout.as_millis()
+                    "{e}. Redshift can save this kind of statement without waiting for the \
+                     commit, so some or all of it may have been saved: check before running it \
+                     again."
                 ))
             }
+            Err(e) => return Err(e),
         };
         // The write is done only once Postgres says so: a deferred constraint
         // is checked here, and the connection can fail here.

@@ -287,30 +287,40 @@ fn leading_keyword(sql: &str) -> Option<String> {
     first_words(sql).next()
 }
 
-fn second_word(sql: &str) -> Option<String> {
-    first_words(sql).nth(1)
-}
-
-/// The words of `sql` after any leading comments, lowercased. MySQL and MariaDB
-/// run what is inside `/*! … */` and `/*M! … */`, so those are statement text,
-/// not comments.
+/// The words of `sql` after any leading comments, lowercased, or [`COMMENT`]
+/// where one starts that the servers don't all skip alike.
 fn first_words(sql: &str) -> impl Iterator<Item = String> + '_ {
     let mut rest = sql.trim_start();
+    let mut unclear = false;
     loop {
-        if let Some(after) = rest.strip_prefix("--") {
-            rest = after.split_once('\n').map_or("", |(_, r)| r).trim_start();
-        } else if rest.starts_with("/*!") || rest.starts_with("/*M!") {
-            break;
+        // Only MySQL has `#` comments; elsewhere no statement starts with one.
+        if rest.starts_with("--") || rest.starts_with('#') {
+            rest = rest.split_once('\n').map_or("", |(_, r)| r).trim_start();
         } else if let Some(after) = rest.strip_prefix("/*") {
-            rest = after.split_once("*/").map_or("", |(_, r)| r).trim_start();
+            let (comment, r) = after.split_once("*/").unwrap_or((after, ""));
+            // MySQL and MariaDB run what is inside `/*! … */` and `/*M! … */`,
+            // and only Postgres nests comments.
+            if ["!", "M!"].iter().any(|c| comment.starts_with(c)) || comment.contains("/*") {
+                unclear = true;
+                break;
+            }
+            rest = r.trim_start();
         } else {
             break;
         }
     }
-    rest.split(|c: char| c.is_whitespace() || c == '(')
+    let words = rest
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '@')))
         .filter(|w| !w.is_empty())
-        .map(|w| w.to_ascii_lowercase())
+        .map(|w| w.to_ascii_lowercase());
+    unclear
+        .then(|| COMMENT.to_string())
+        .into_iter()
+        .chain(words)
 }
+
+/// Stands for the first word of a statement whose leading comment may be run.
+const COMMENT: &str = "/*";
 
 const READ_KEYWORDS: &[&str] = &["select", "with", "explain", "show", "values", "table"];
 
@@ -333,55 +343,69 @@ pub fn classify_read_only(sql: &str) -> Result<()> {
 
 /// What a caller is told when the database can't parse its SQL as one statement.
 pub const ONE_STATEMENT: &str =
-    "Nothing was saved. Each call takes one statement: if this was several, none of them ran, so \
-     send one per call.";
+    "Nothing ran. Each call takes exactly one statement: send several one per call.";
 
-/// Statements that only steer the session or the transaction.
-const SESSION_KEYWORDS: &[&str] = &[
-    "begin",
-    "start",
-    "commit",
-    "end",
-    "rollback",
-    "abort",
-    "savepoint",
-    "release",
-    "xa",
-    "set",
-    "reset",
-    "use",
-    "lock",
-    "unlock",
+/// Statements that only steer the session or the transaction, each with the
+/// words after it that make it a change to the server.
+const SESSION_KEYWORDS: &[(&str, &[&str])] = &[
+    ("begin", &["not"]),
+    ("start", &["replica", "slave", "group_replication"]),
+    ("commit", &[]),
+    ("end", &[]),
+    ("rollback", &[]),
+    ("abort", &[]),
+    ("savepoint", &[]),
+    ("release", &[]),
+    ("xa", &[]),
+    ("prepare", &[]),
+    ("deallocate", &[]),
+    (
+        "set",
+        &[
+            "global",
+            "@@global",
+            "persist",
+            "@@persist",
+            "persist_only",
+            "@@persist_only",
+            "password",
+            "default",
+            "statement",
+        ],
+    ),
+    (
+        "reset",
+        &["persist", "replica", "slave", "master", "binary"],
+    ),
+    ("use", &[]),
+    ("lock", &[]),
+    ("unlock", &[]),
 ];
 
-/// Refuse a statement that saves nothing by itself, so that it is never
-/// reported as a change: `database.execute` runs one statement in a
-/// transaction it commits. MySQL's `SET` of a server-wide value or a password
-/// is a change.
+/// Refuse a statement that only steers the session or the transaction, so that
+/// it is never reported as a change: `database.execute` runs one statement in
+/// a transaction it commits.
 pub fn refuse_session_statement(sql: &str) -> Result<()> {
-    let keyword = leading_keyword(sql).ok_or_else(|| eyre!("empty SQL statement"))?;
-    if keyword.starts_with("/*") {
+    let mut words = first_words(sql);
+    let word = words.next().ok_or_else(|| eyre!("empty SQL statement"))?;
+    if word == COMMENT {
         return Err(eyre!(
-            "nothing ran: a statement can't start with an executable comment. Send it without one."
+            "nothing ran: a statement can't start with an executable or nested comment. Send it \
+             without one."
         ));
     }
-    let word = keyword.trim_end_matches(';');
-    let saves = word == "set"
-        && SAVING_SET
-            .iter()
-            .any(|what| second_word(sql).is_some_and(|w| w.starts_with(what)));
-    if SESSION_KEYWORDS.contains(&word) && !saves {
-        return Err(eyre!(
-            "nothing ran: '{word}' saves nothing by itself. Each call runs one statement in a \
-             transaction of its own, which is committed for you, so send only the statement that \
-             makes the change."
-        ));
+    let Some((_, changes)) = SESSION_KEYWORDS.iter().find(|(kw, _)| *kw == word) else {
+        return Ok(());
+    };
+    if words.next().is_some_and(|w| changes.contains(&w.as_str())) {
+        return Ok(());
     }
-    Ok(())
+    Err(eyre!(
+        "nothing ran: database.execute doesn't take this '{word}' statement. Each call runs one \
+         statement in a transaction that is committed for you, so send only the statement that \
+         makes the change."
+    ))
 }
-
-/// What a `SET` that outlives its session names first.
-const SAVING_SET: &[&str] = &["global", "@@global", "persist", "@@persist", "password"];
 
 #[cfg(test)]
 mod tests {
@@ -487,6 +511,12 @@ mod tests {
             "SET autocommit = 0",
             "SET SESSION sql_mode = ''",
             "/*! COMMIT */",
+            "/* /* */ insert */ ROLLBACK",
+            "# c\nCOMMIT",
+            "ROLLBACK/**/",
+            "SET/**/autocommit=0",
+            "SET password_encryption = 'md5'",
+            "PREPARE TRANSACTION 'x'",
             "",
         ] {
             assert!(refuse_session_statement(sql).is_err(), "{sql}");
@@ -496,7 +526,12 @@ mod tests {
             "WITH a AS (SELECT 1) DELETE FROM t",
             "CREATE TABLE commits (v int)",
             "SET GLOBAL max_connections = 9",
+            "SET @@GLOBAL.max_connections = 9",
             "SET PASSWORD FOR u = 'x'",
+            "SET DEFAULT ROLE NONE TO u",
+            "SET STATEMENT max_statement_time=5 FOR INSERT INTO t VALUES (1)",
+            "RESET PERSIST",
+            "BEGIN NOT ATOMIC INSERT INTO t VALUES (1); END",
         ] {
             assert!(refuse_session_statement(sql).is_ok(), "{sql}");
         }

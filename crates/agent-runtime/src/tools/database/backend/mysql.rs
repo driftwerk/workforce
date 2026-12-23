@@ -30,6 +30,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CLEANUP_SLACK: Duration = Duration::from_secs(5);
 /// The server's `ER_UNSUPPORTED_PS`.
 const UNSUPPORTED_PS: u16 = 1295;
+/// The server's `ER_PARSE_ERROR`.
+const PARSE_ERROR: u16 = 1064;
 
 pub struct MyBackend {
     pool: Pool,
@@ -85,21 +87,18 @@ async fn one_statement<'a>(conn: &mut Conn, sql: &'a str) -> mysql_async::Result
 }
 
 /// What is added to the failure of a statement that MySQL may have saved.
-const MAY_BE_SAVED: &str = "MySQL commits this kind of statement by itself, so some or all of it \
-    may have been saved: check before running it again.";
+const MAY_BE_SAVED: &str = "MySQL can save this kind of statement without waiting for the commit, \
+    so some or all of it may have been saved: check before running it again.";
 
-/// Whether `sql`, which failed with `e` once it was running, may be saved
-/// though the tool never committed it. A statement that changes rows waits for
-/// that commit. A procedure can commit what it likes before it fails, and a
-/// schema change commits by itself, so it is undone only if the server says it
-/// failed.
-fn may_be_saved(sql: &str, e: &eyre::Report) -> bool {
-    let refused = matches!(e.downcast_ref(), Some(mysql_async::Error::Server(_)));
-    match leading_keyword(sql).as_deref() {
-        Some("insert" | "update" | "delete" | "replace" | "with" | "select" | "load") => false,
-        Some("call") => true,
-        _ => !refused,
-    }
+/// Whether `sql`, which failed once it was running, may be saved though the
+/// tool never committed it. Only a statement that changes rows is known to wait
+/// for that commit: a schema change commits by itself, in parts on some
+/// servers, and a procedure can commit what it likes before it fails.
+fn may_be_saved(sql: &str) -> bool {
+    !matches!(
+        leading_keyword(sql).as_deref(),
+        Some("insert" | "update" | "delete" | "replace" | "with" | "select" | "load")
+    )
 }
 
 fn pad2(n: u8) -> String {
@@ -247,10 +246,16 @@ impl Backend for MyBackend {
         let mut conn = self.conn().await?;
         let mut started = false;
         let write = async {
-            conn.query_drop("START TRANSACTION").await?;
+            // Some server settings can't be set inside a transaction.
+            if leading_keyword(sql).as_deref() != Some("set") {
+                conn.query_drop("START TRANSACTION").await?;
+            }
             let run = match one_statement(&mut conn, sql).await {
                 Ok(run) => run,
-                Err(e) => return Err(eyre!("{e}. {ONE_STATEMENT}")),
+                Err(mysql_async::Error::Server(e)) if e.code == PARSE_ERROR => {
+                    return Err(eyre!("{e}. {ONE_STATEMENT}"))
+                }
+                Err(e) => return Err(e.into()),
             };
             started = true;
             conn.query_drop(run).await?;
@@ -267,14 +272,15 @@ impl Backend for MyBackend {
             Ok(rows) => rows,
             Err(e) => {
                 conn.disconnect().await.ok();
-                return Err(match started && may_be_saved(sql, &e) {
+                return Err(match started && may_be_saved(sql) {
                     true => eyre!("{e}. {MAY_BE_SAVED}"),
                     false => e,
                 });
             }
         };
         // The write is done only once the server says so.
-        let why = match tokio::time::timeout(CLEANUP_SLACK, conn.query_drop("COMMIT")).await {
+        let commit = conn.query_drop("COMMIT");
+        let why = match tokio::time::timeout(timeout + CLEANUP_SLACK, commit).await {
             Ok(Ok(())) => return Ok(ExecOutcome { rows_affected }),
             Ok(Err(e)) => format!("the commit failed ({e})"),
             Err(_) => "the database did not answer the commit in time".to_string(),
@@ -427,6 +433,9 @@ mod tests {
             for nothing in ["ROLLBACK", "COMMIT", "SET autocommit = 0"] {
                 assert!(db.execute(nothing, LIMIT).await.is_err(), "{nothing}");
             }
+            // Refused by the server inside a transaction.
+            let setting = "SET GLOBAL read_only = 0";
+            db.execute(setting, LIMIT).await.unwrap();
             let failed = "INSERT INTO t VALUES (3), (1)";
             assert!(db.execute(failed, LIMIT).await.is_err());
             assert_eq!(saved(&url).await, [1, 2]);
@@ -446,9 +455,12 @@ mod tests {
         let procedure = "CREATE PROCEDURE p() BEGIN \
                          INSERT INTO t VALUES (1); COMMIT; INSERT INTO t VALUES (1); END";
         db.execute(procedure, LIMIT).await.unwrap();
-        let failed = db.execute("CALL p()", LIMIT).await.unwrap_err();
-        assert!(failed.to_string().contains(MAY_BE_SAVED), "{failed}");
-        assert_eq!(saved(&url).await, [1]);
+        for call in ["CALL p()", "CALL`p`()", "# c\nCALL/**/p()"] {
+            db.execute("DELETE FROM t", LIMIT).await.unwrap();
+            let failed = db.execute(call, LIMIT).await.unwrap_err().to_string();
+            assert!(failed.contains(MAY_BE_SAVED), "{call}: {failed}");
+            assert_eq!(saved(&url).await, [1]);
+        }
     }
 
     /// A commit whose answer is lost is reported as neither done nor undone.
