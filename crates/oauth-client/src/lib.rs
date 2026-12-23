@@ -21,7 +21,7 @@ mod registration;
 mod state_store;
 mod token_store;
 
-pub use discovery::{discover, AuthServerMetadata};
+pub use discovery::{issuer_of, server_metadata, AuthServerMetadata};
 pub use error::OAuthError;
 pub use flow::{OAuthClient, OAuthClientCreds, RefreshResult, StoredTokens, WebFlowStart};
 pub use pkce::{code_challenge_s256, gen_random_url_safe};
