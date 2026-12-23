@@ -1,0 +1,205 @@
+{
+  "input": {
+    "title": "Bank lines",
+    "parts": [
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "stat",
+          "value": "count"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "table",
+          "columns": [
+            "date",
+            "amount",
+            "id"
+          ]
+        }
+      }
+    ],
+    "actions": [
+      {
+        "name": "a0",
+        "label": "Explain",
+        "tool": "freeagent.explain_transaction"
+      },
+      {
+        "name": "a1",
+        "label": "Explain",
+        "tool": "freeagent.explain_transaction"
+      },
+      {
+        "name": "a2",
+        "label": "Explain",
+        "tool": "freeagent.explain_transaction"
+      },
+      {
+        "name": "a3",
+        "label": "Explain",
+        "tool": "freeagent.explain_transaction"
+      },
+      {
+        "name": "a4",
+        "label": "Explain",
+        "tool": "freeagent.explain_transaction"
+      },
+      {
+        "name": "a5",
+        "label": "Explain",
+        "tool": "freeagent.explain_transaction"
+      },
+      {
+        "name": "a6",
+        "label": "Explain",
+        "tool": "freeagent.explain_transaction"
+      },
+      {
+        "name": "a7",
+        "label": "Explain",
+        "tool": "freeagent.explain_transaction"
+      },
+      {
+        "name": "a8",
+        "label": "Explain",
+        "tool": "freeagent.explain_transaction"
+      },
+      {
+        "name": "a9",
+        "label": "Explain",
+        "tool": "freeagent.explain_transaction"
+      },
+      {
+        "name": "a10",
+        "label": "Explain",
+        "tool": "freeagent.explain_transaction"
+      },
+      {
+        "name": "a11",
+        "label": "Explain",
+        "tool": "freeagent.explain_transaction"
+      }
+    ]
+  },
+  "result": {
+    "ok": true,
+    "spec": {
+      "title": "Bank lines",
+      "parts": [
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "stat",
+            "value": "count"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "table",
+            "columns": [
+              {
+                "key": "date"
+              },
+              {
+                "key": "amount"
+              },
+              {
+                "key": "id"
+              }
+            ]
+          }
+        }
+      ],
+      "actions": [
+        {
+          "name": "a0",
+          "label": "Explain",
+          "tool": "freeagent.explain_transaction",
+          "for": "none",
+          "args": {}
+        },
+        {
+          "name": "a1",
+          "label": "Explain",
+          "tool": "freeagent.explain_transaction",
+          "for": "none",
+          "args": {}
+        },
+        {
+          "name": "a2",
+          "label": "Explain",
+          "tool": "freeagent.explain_transaction",
+          "for": "none",
+          "args": {}
+        },
+        {
+          "name": "a3",
+          "label": "Explain",
+          "tool": "freeagent.explain_transaction",
+          "for": "none",
+          "args": {}
+        },
+        {
+          "name": "a4",
+          "label": "Explain",
+          "tool": "freeagent.explain_transaction",
+          "for": "none",
+          "args": {}
+        },
+        {
+          "name": "a5",
+          "label": "Explain",
+          "tool": "freeagent.explain_transaction",
+          "for": "none",
+          "args": {}
+        },
+        {
+          "name": "a6",
+          "label": "Explain",
+          "tool": "freeagent.explain_transaction",
+          "for": "none",
+          "args": {}
+        },
+        {
+          "name": "a7",
+          "label": "Explain",
+          "tool": "freeagent.explain_transaction",
+          "for": "none",
+          "args": {}
+        },
+        {
+          "name": "a8",
+          "label": "Explain",
+          "tool": "freeagent.explain_transaction",
+          "for": "none",
+          "args": {}
+        },
+        {
+          "name": "a9",
+          "label": "Explain",
+          "tool": "freeagent.explain_transaction",
+          "for": "none",
+          "args": {}
+        },
+        {
+          "name": "a10",
+          "label": "Explain",
+          "tool": "freeagent.explain_transaction",
+          "for": "none",
+          "args": {}
+        },
+        {
+          "name": "a11",
+          "label": "Explain",
+          "tool": "freeagent.explain_transaction",
+          "for": "none",
+          "args": {}
+        }
+      ]
+    }
+  }
+}

@@ -28,9 +28,15 @@ use std::sync::Arc;
 use crate::hub_core::skill_loads::{Settled, SkillLoads};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use workforce_agent::runner::{CURRENT_AGENT_ID, CURRENT_AUTOMATED_ORIGIN};
+use workforce_agent::runner::{
+    route_approval, ApprovalRouter, RouteResolution, CURRENT_AGENT_ID, CURRENT_AUTOMATED_ORIGIN,
+    UNREACHABLE_APPROVER,
+};
 use workforce_agent::tools::access::ToolAccessSnapshot;
-use workforce_agent::tools::dispatch::{execute_gated, unattended_refusal, GateOutcome, ToolGates};
+use workforce_agent::tools::dispatch::{
+    execute_approved, execute_gated, gate_tool_call_decided, moves_money, unattended_refusal,
+    GateOutcome, ToolExecution, ToolGates,
+};
 use workforce_agent::tools::registry::ToolRegistry;
 use workforce_common::session::TurnPrincipal;
 use workforce_common::settings::WorkforceConfig;
@@ -89,6 +95,23 @@ impl InvokeError {
             Self::Denied(m) | Self::Failed(m) | Self::RateLimited(m) | Self::Unavailable(m) => m,
         }
     }
+}
+
+/// How a call a person clicked for came out: it ran, with its answer, or it
+/// was asked of whoever gives its go-ahead.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Clicked {
+    Ran(Value),
+    Asked {
+        request_id: String,
+        approvers: Vec<String>,
+    },
+}
+
+/// What a clicked call runs as once the gates let it.
+enum Go {
+    Gated(Option<Value>),
+    Approved,
 }
 
 /// How a monitor's tool was found on its agent.
@@ -197,6 +220,114 @@ impl GovernedInvoker {
         };
         crate::user_config::as_principal(&principal, self.run(call.actor, call.tool, call.input))
             .await
+    }
+
+    /// Puts a call a person clicked for, to a tool [`Self::resolve_for`]
+    /// found, through the gauntlet an agent's call faces with them there,
+    /// and runs it as `call.owner`. Where it would ask them, `go_ahead` (their
+    /// click on exactly this call) is the answer, unless it moves money; else
+    /// it is asked through `router` as a turn's ask is, from the routing
+    /// scope the caller set.
+    pub async fn run_clicked(
+        &self,
+        call: ToolCall<'_>,
+        go_ahead: bool,
+        router: Option<&dyn ApprovalRouter>,
+    ) -> Result<Clicked, InvokeError> {
+        let principal = TurnPrincipal {
+            run_as: call.owner.map(str::to_string),
+            bill_to: None,
+        };
+        crate::user_config::as_principal(
+            &principal,
+            self.clicked(call.actor, call.tool, call.input, go_ahead, router),
+        )
+        .await
+    }
+
+    async fn clicked(
+        &self,
+        actor: &str,
+        tool: &str,
+        input: Value,
+        go_ahead: bool,
+        router: Option<&dyn ApprovalRouter>,
+    ) -> Result<Clicked, InvokeError> {
+        if let Some(refusal) = workforce_agent::tools::access::program_only_refusal(tool) {
+            return Err(InvokeError::Denied(refusal));
+        }
+        let gates = (self.gates)();
+        let go = match gate_tool_call_decided(&gates, &self.policy, &self.tools, tool, &input).0 {
+            GateOutcome::Execute { exec_input, .. } => Go::Gated(exec_input),
+            GateOutcome::Blocked { reason, .. } => {
+                tracing::warn!(target: "sentinel.audit", actor = %actor, tool = %tool, reason = %reason, "clicked tool call denied");
+                return Err(InvokeError::Denied(reason));
+            }
+            GateOutcome::RequireApproval { .. } if go_ahead && !moves_money(tool) => Go::Approved,
+            GateOutcome::RequireApproval {
+                reason, trustable, ..
+            } => match route_approval(
+                router,
+                gates.agent_id.as_str(),
+                tool,
+                &reason,
+                &input,
+                None,
+                trustable.then_some(self.tools.as_ref()),
+            ) {
+                RouteResolution::Trusted => Go::Approved,
+                RouteResolution::Routed {
+                    request_id,
+                    approver_user_ids,
+                    ..
+                } => {
+                    return Ok(Clicked::Asked {
+                        request_id,
+                        approvers: approver_user_ids,
+                    })
+                }
+                RouteResolution::DenyUnreachable => {
+                    return Err(InvokeError::Denied(UNREACHABLE_APPROVER.to_string()))
+                }
+                RouteResolution::SelfServe => {
+                    return Err(InvokeError::Denied(format!(
+                    "{tool} needs a go-ahead ({reason}), and nobody can be asked for it from here"
+                )))
+                }
+            },
+        };
+        let access = (self.access)();
+        if let Some(reason) = access.block_reason(tool) {
+            tracing::warn!(target: "sentinel.audit", actor = %actor, tool = %tool, reason = %reason, "clicked tool call denied");
+            return Err(InvokeError::Denied(reason.to_string()));
+        }
+        tracing::info!(target: "sentinel.audit", actor = %actor, tool = %tool, go_ahead, "clicked tool call dispatched");
+        let run = async {
+            match go {
+                Go::Gated(exec_input) => {
+                    execute_gated(&self.tools, &access, tool, &input, exec_input).await
+                }
+                Go::Approved => {
+                    execute_approved(
+                        &gates,
+                        &self.policy,
+                        &self.tools,
+                        &access,
+                        tool,
+                        &input,
+                        None,
+                    )
+                    .await
+                }
+            }
+        };
+        let ran = CURRENT_AGENT_ID
+            .scope(
+                gates.agent_id.as_str().to_string(),
+                CURRENT_AUTOMATED_ORIGIN.scope(self.origin.to_string(), run),
+            )
+            .await;
+        settled(ran).map(Clicked::Ran)
     }
 
     /// How long what a load came to, or a refusal, is answered from memory.
@@ -430,17 +561,22 @@ impl GovernedInvoker {
                 ),
             )
             .await;
-        if let Some(reason) = run.deny_reason {
-            return Err(InvokeError::Denied(reason));
-        }
-        if run.success {
-            return Ok(run.output);
-        }
-        Err(match run.rate_limited {
-            Some(_) => InvokeError::RateLimited(run.output_text),
-            None => InvokeError::Failed(run.output_text),
-        })
+        settled(run)
     }
+}
+
+/// A run's answer, or how it failed.
+fn settled(run: ToolExecution) -> Result<Value, InvokeError> {
+    if let Some(reason) = run.deny_reason {
+        return Err(InvokeError::Denied(reason));
+    }
+    if run.success {
+        return Ok(run.output);
+    }
+    Err(match run.rate_limited {
+        Some(_) => InvokeError::RateLimited(run.output_text),
+        None => InvokeError::Failed(run.output_text),
+    })
 }
 
 #[async_trait]

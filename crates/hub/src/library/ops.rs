@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{feed, widget, Entry, Filter, Kind, LibraryStore, Snapshot, Status};
+use super::{app, feed, widget, Entry, Filter, Kind, LibraryStore, Snapshot, Status};
 
 /// How long a read keeps a feed watched: Desk reads again well before.
 pub const WATCH_FOR: TimeDelta = TimeDelta::minutes(2);
@@ -116,7 +116,30 @@ fn feed_wire(id: Uuid, feeds: &[(Entry, Value)]) -> Value {
     })
 }
 
-/// What `entry` reads with: a feed's tool and its inputs, a widget's feeds.
+/// What an app's actions run: each one's label, tool, what it's run on, and
+/// whether it can be undone.
+fn actions_wired(spec: &Value) -> Vec<Value> {
+    app::validate(spec)
+        .map(|app| {
+            app.actions
+                .iter()
+                .map(|action| {
+                    json!({
+                        "kind": "action",
+                        "name": action.name,
+                        "label": action.label,
+                        "tool": action.tool,
+                        "for": action.binds,
+                        "undo": action.undo.as_ref().map(|u| &u.tool),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What `entry` reads with: a feed's tool and its inputs, a widget's feeds,
+/// and an app's feeds and actions.
 fn wired(entry: &Entry, spec: &Value, feeds: &[(Entry, Value)]) -> Vec<Value> {
     match entry.kind {
         Kind::Feed => feed::parse(spec)
@@ -134,9 +157,14 @@ fn wired(entry: &Entry, spec: &Value, feeds: &[(Entry, Value)]) -> Vec<Value> {
                 .collect()
             })
             .unwrap_or_default(),
-        Kind::Widget | Kind::App => reads(entry.kind, spec)
+        Kind::Widget => reads(entry.kind, spec)
             .into_iter()
             .map(|id| feed_wire(id, feeds))
+            .collect(),
+        Kind::App => reads(entry.kind, spec)
+            .into_iter()
+            .map(|id| feed_wire(id, feeds))
+            .chain(actions_wired(spec))
             .collect(),
     }
 }

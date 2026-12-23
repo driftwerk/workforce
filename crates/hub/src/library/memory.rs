@@ -11,7 +11,8 @@ use uuid::Uuid;
 
 use super::frame::fingerprint;
 use super::{
-    free_name, Draft, Due, Entry, Filter, Kind, LibraryStore, Refused, Settled, Snapshot, Version,
+    free_name, ActionLog, Call, Draft, Due, Entry, Filter, Kind, LibraryStore, Refused, Settled,
+    Snapshot, Version,
 };
 use crate::identity_lifecycle::OwnedRows;
 
@@ -27,6 +28,7 @@ struct Kept {
     versions: HashMap<(Uuid, i32), Version>,
     snapshots: HashMap<Uuid, Row>,
     watches: HashMap<(Uuid, String), DateTime<Utc>>,
+    actions: Vec<(ActionLog, Option<DateTime<Utc>>)>,
 }
 
 impl Kept {
@@ -73,6 +75,7 @@ impl Kept {
         self.versions.retain(|(id, _), _| !ids.contains(id));
         self.snapshots.retain(|id, _| !ids.contains(id));
         self.watches.retain(|(id, _), _| !ids.contains(id));
+        self.actions.retain(|(log, _)| !ids.contains(&log.app));
     }
 }
 
@@ -337,11 +340,62 @@ impl LibraryStore for MemoryLibrary {
         })
     }
 
+    async fn due_now(&self, feeds: &[Uuid], at: DateTime<Utc>) -> Result<()> {
+        let mut kept = self.kept();
+        feeds
+            .iter()
+            .filter_map(|feed| kept.snapshots.get_mut(feed))
+            .for_each(|row| row.snapshot.next_at = row.snapshot.next_at.min(at));
+        Ok(())
+    }
+
+    async fn log_action(&self, log: &ActionLog) -> Result<()> {
+        self.kept().actions.push((log.clone(), None));
+        Ok(())
+    }
+
+    async fn claim_undo(
+        &self,
+        owner: &str,
+        id: Uuid,
+        since: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> Result<Option<ActionLog>> {
+        let mut kept = self.kept();
+        Ok(kept
+            .actions
+            .iter_mut()
+            .find(|(log, undone)| {
+                log.id == id
+                    && log.owner == owner
+                    && undone.is_none()
+                    && log.done_at > since
+                    && !log.undo.is_empty()
+            })
+            .map(|(log, undone)| {
+                *undone = Some(at);
+                log.clone()
+            }))
+    }
+
+    async fn undo_left(&self, id: Uuid, left: &[Call]) -> Result<()> {
+        if left.is_empty() {
+            return Ok(());
+        }
+        let mut kept = self.kept();
+        if let Some((log, undone)) = kept.actions.iter_mut().find(|(log, _)| log.id == id) {
+            log.undo = left.to_vec();
+            *undone = None;
+        }
+        Ok(())
+    }
+
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {
         let mut kept = self.kept();
-        let was = kept.watches.len();
+        let was = kept.watches.len() + kept.actions.len();
         kept.watches.retain(|_, until| *until >= before);
-        Ok(u64::try_from(was - kept.watches.len()).unwrap_or(u64::MAX))
+        kept.actions.retain(|(log, _)| log.done_at >= before);
+        Ok(u64::try_from(was - kept.watches.len() - kept.actions.len()).unwrap_or(u64::MAX))
     }
 }
 
@@ -354,6 +408,7 @@ impl OwnedRows for MemoryLibrary {
             .iter()
             .map(|e| &e.owner)
             .chain(kept.watches.keys().map(|(_, person)| person))
+            .chain(kept.actions.iter().map(|(log, _)| &log.owner))
             .for_each(|person| *held.entry(person.clone()).or_default() += 1);
         let mut people: Vec<(String, u64)> = held.into_iter().collect();
         people.sort();
@@ -364,7 +419,12 @@ impl OwnedRows for MemoryLibrary {
         let kept = self.kept();
         let entries = kept.entries.iter().filter(|e| e.owner == owner).count();
         let watches = kept.watches.keys().filter(|(_, p)| p == owner).count();
-        Ok(u64::try_from(entries + watches).unwrap_or(u64::MAX))
+        let actions = kept
+            .actions
+            .iter()
+            .filter(|(log, _)| log.owner == owner)
+            .count();
+        Ok(u64::try_from(entries + watches + actions).unwrap_or(u64::MAX))
     }
 
     async fn reassign(&self, from: &str, into: &str) -> Result<()> {
@@ -404,6 +464,10 @@ impl OwnedRows for MemoryLibrary {
                 .or_insert(until);
             *was = (*was).max(until);
         }
+        kept.actions
+            .iter_mut()
+            .filter(|(log, _)| log.owner == from)
+            .for_each(|(log, _)| log.owner = into.to_string());
         Ok(())
     }
 
@@ -417,6 +481,7 @@ impl OwnedRows for MemoryLibrary {
             .collect();
         kept.remove(&theirs);
         kept.watches.retain(|(_, p), _| p != owner);
+        kept.actions.retain(|(log, _)| log.owner != owner);
         Ok(())
     }
 }

@@ -15,7 +15,7 @@ pub const MAX_PARTS: usize = 12;
 pub const MAX_KEY: usize = 64;
 pub const MAX_HTML: usize = 65536;
 const MAX_SERIES: usize = 8;
-const VIEW_KINDS: [&str; 9] = [
+pub const VIEW_KINDS: [&str; 9] = [
     "stat", "chart", "table", "bars", "chips", "text", "stages", "flow", "custom",
 ];
 const CHART_KINDS: [&str; 5] = ["pie", "bar", "line", "area", "scatter"];
@@ -136,10 +136,6 @@ impl View {
             Self::Custom { .. } => Vec::new(),
         }
     }
-
-    pub const fn custom(&self) -> bool {
-        matches!(self, Self::Custom { .. })
-    }
 }
 
 impl WidgetSpec {
@@ -155,7 +151,7 @@ impl WidgetSpec {
 }
 
 /// A trimmed label cut to `MAX_LABEL` characters, or none when there's no text.
-fn label(v: Option<&Value>) -> Option<String> {
+pub(super) fn label(v: Option<&Value>) -> Option<String> {
     let trimmed = v?.as_str()?.trim();
     match trimmed.chars().count() {
         0 => None,
@@ -171,7 +167,7 @@ fn label(v: Option<&Value>) -> Option<String> {
 }
 
 /// A column key as feeds make them: letters, digits and _ only.
-fn key(v: &Value) -> Option<String> {
+pub(super) fn key(v: &Value) -> Option<String> {
     v.as_str()
         .filter(|k| {
             (1..=MAX_KEY).contains(&k.len())
@@ -407,7 +403,11 @@ pub fn validate(value: &Value) -> Result<WidgetSpec, String> {
 /// The keys of the columns `feed` gives as kept now: its latest data's, when
 /// that was made from the version it runs, else what its select takes, else
 /// unknown until it first fetches.
-fn schema(feed: &Entry, spec: &Value, snapshot: Option<&Snapshot>) -> Option<Vec<String>> {
+pub(super) fn schema(
+    feed: &Entry,
+    spec: &Value,
+    snapshot: Option<&Snapshot>,
+) -> Option<Vec<String>> {
     snapshot
         .filter(|s| s.version == feed.live())
         .and_then(|s| s.frame.as_ref())

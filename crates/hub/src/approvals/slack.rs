@@ -449,7 +449,13 @@ pub async fn deliver_routed_for_invocations(
     svc: &Arc<AgentService>,
     invocations: &[ToolInvocation],
 ) {
-    let routed = routed_requests(invocations);
+    deliver_routed(svc, routed_requests(invocations)).await;
+}
+
+/// Asks the approvers of each of `routed`, durable rows of `svc`'s agent, on
+/// Desk where its run answers to and in Slack, as
+/// [`deliver_routed_for_invocations`] does for a run's.
+pub(crate) async fn deliver_routed(svc: &Arc<AgentService>, routed: Vec<RoutedRequest>) {
     if routed.is_empty() {
         return;
     }

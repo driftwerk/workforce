@@ -13,8 +13,8 @@ use workforce_postgres::{
 
 use super::frame::fingerprint;
 use super::{
-    free_name, Draft, Due, Entry, Filter, Frame, Kind, LibraryStore, Refused, Settled, Snapshot,
-    Status, Version,
+    free_name, ActionLog, Call, Draft, Due, Entry, Filter, Frame, Kind, LibraryStore, Refused,
+    Settled, Snapshot, Status, Version,
 };
 use crate::identity_lifecycle::OwnedRows;
 
@@ -39,6 +39,25 @@ const ENTRY: &str = "e.id, e.owner, e.kind, e.name, e.description, e.shared, e.a
 
 const SNAPSHOT: &str =
     "feed, version, frame, fingerprint, error, failures, sealed_scopes, fetched_at, next_at";
+
+const ACTION: &str = "id, owner, app, version, action, agent, call, undo, done_at";
+
+fn action(row: &tokio_postgres::Row) -> Result<ActionLog> {
+    let calls = |column: &str| -> Result<Vec<Call>> {
+        serde_json::from_value(row.get(column)).context("reading a click's calls")
+    };
+    Ok(ActionLog {
+        id: row.get("id"),
+        owner: row.get("owner"),
+        app: row.get("app"),
+        version: row.get("version"),
+        action: row.get("action"),
+        agent: row.get("agent"),
+        calls: calls("call")?,
+        undo: calls("undo")?,
+        done_at: row.get("done_at"),
+    })
+}
 
 pub struct PostgresLibrary {
     pool: PostgresPool,
@@ -505,13 +524,91 @@ impl LibraryStore for PostgresLibrary {
         Ok(row.is_some_and(|row| row.get("changed")))
     }
 
-    async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {
-        Ok(self
-            .pool
+    async fn due_now(&self, feeds: &[Uuid], at: DateTime<Utc>) -> Result<()> {
+        self.pool
             .get()
             .await?
+            .execute(
+                "UPDATE feed_snapshots SET next_at = $2 WHERE feed = ANY($1) AND next_at > $2",
+                &[&feeds, &at],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn log_action(&self, log: &ActionLog) -> Result<()> {
+        self.pool
+            .get()
+            .await?
+            .execute(
+                &format!(
+                    "INSERT INTO action_log ({ACTION}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
+                ),
+                &[
+                    &log.id,
+                    &log.owner,
+                    &log.app,
+                    &log.version,
+                    &log.action,
+                    &log.agent,
+                    &serde_json::to_value(&log.calls)?,
+                    &serde_json::to_value(&log.undo)?,
+                    &log.done_at,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn claim_undo(
+        &self,
+        owner: &str,
+        id: Uuid,
+        since: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> Result<Option<ActionLog>> {
+        self.pool
+            .get()
+            .await?
+            .query_opt(
+                &format!(
+                    "UPDATE action_log SET undone_at = $4 \
+                     WHERE id = $1 AND owner = $2 AND undone_at IS NULL AND done_at > $3 \
+                       AND undo <> '[]'::jsonb \
+                     RETURNING {ACTION}"
+                ),
+                &[&id, &owner, &since, &at],
+            )
+            .await?
+            .as_ref()
+            .map(action)
+            .transpose()
+    }
+
+    async fn undo_left(&self, id: Uuid, left: &[Call]) -> Result<()> {
+        if left.is_empty() {
+            return Ok(());
+        }
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE action_log SET undo = $2, undone_at = NULL WHERE id = $1",
+                &[&id, &serde_json::to_value(left)?],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {
+        let conn = self.pool.get().await?;
+        let watches = conn
             .execute("DELETE FROM feed_watches WHERE until < $1", &[&before])
-            .await?)
+            .await?;
+        let clicks = conn
+            .execute("DELETE FROM action_log WHERE done_at < $1", &[&before])
+            .await?;
+        Ok(watches + clicks)
     }
 }
 
@@ -525,7 +622,8 @@ impl OwnedRows for PostgresLibrary {
             .query(
                 "SELECT person, count(*)::bigint AS held FROM ( \
                    SELECT owner AS person FROM entries \
-                   UNION ALL SELECT person FROM feed_watches) rows \
+                   UNION ALL SELECT person FROM feed_watches \
+                   UNION ALL SELECT owner FROM action_log) rows \
                  GROUP BY person ORDER BY person",
                 &[],
             )
@@ -545,7 +643,8 @@ impl OwnedRows for PostgresLibrary {
             .await?
             .query_one(
                 "SELECT (SELECT count(*) FROM entries WHERE owner = $1) \
-                      + (SELECT count(*) FROM feed_watches WHERE person = $1) AS held",
+                      + (SELECT count(*) FROM feed_watches WHERE person = $1) \
+                      + (SELECT count(*) FROM action_log WHERE owner = $1) AS held",
                 &[&owner],
             )
             .await?
@@ -597,6 +696,11 @@ impl OwnedRows for PostgresLibrary {
         .await?;
         tx.execute("DELETE FROM feed_watches WHERE person = $1", &[&from])
             .await?;
+        tx.execute(
+            "UPDATE action_log SET owner = $2 WHERE owner = $1",
+            &[&from, &into],
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -607,6 +711,8 @@ impl OwnedRows for PostgresLibrary {
         tx.execute("DELETE FROM entries WHERE owner = $1", &[&owner])
             .await?;
         tx.execute("DELETE FROM feed_watches WHERE person = $1", &[&owner])
+            .await?;
+        tx.execute("DELETE FROM action_log WHERE owner = $1", &[&owner])
             .await?;
         tx.commit().await?;
         Ok(())

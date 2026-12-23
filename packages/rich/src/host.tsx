@@ -118,6 +118,12 @@ export interface RichHost {
    *  wf-learn video, or `null` when it can't be played here. The id is a
    *  request, never a grant, as with `fetchFile`. */
   mediaUrl?(artifactId: string): string | null;
+  /** The address of a page, on an origin of its own, that draws a widget's
+   *  custom code: sent `{html}` once it posts `{ready: "page"}`, it writes that
+   *  document over itself. Its policy must let inline script and style run and
+   *  nothing load. Absent, the code is drawn from `srcdoc`, under the host
+   *  page's own policy. */
+  customFrame?: string;
 }
 
 /** The staged artifact is gone (TTL-swept); the block shows an expiry note. */
@@ -146,6 +152,8 @@ interface HostHandle {
   /** The directive names read, comma-joined: the host's `directiveNames`
    *  when it draws directives (`directive`), else none. */
   directives: string;
+  /** `customFrame`, or none. */
+  customFrame: string;
 }
 
 const NO_HOST: HostHandle = {
@@ -162,6 +170,7 @@ const NO_HOST: HostHandle = {
   schemes: "",
   imageSchemes: "",
   directives: "",
+  customFrame: "",
 };
 
 const HostContext = createContext<HostHandle>(NO_HOST);
@@ -181,9 +190,10 @@ export function RichHostProvider({ host, children }: { host: RichHost; children:
   const schemes = (host.linkSchemes ?? []).join(",");
   const imageSchemes = (host.imageSchemes ?? []).join(",");
   const directives = host.directive ? directiveNameList((host.directiveNames ?? []).join(",")).join(",") : "";
+  const customFrame = host.customFrame ?? "";
   const handle = useMemo(
-    () => ({ latest, tables, files, forms, answered, remoteImages, remoteImageSlot, speech, listening, media, schemes, imageSchemes, directives }),
-    [tables, files, forms, answered, remoteImages, remoteImageSlot, speech, listening, media, schemes, imageSchemes, directives],
+    () => ({ latest, tables, files, forms, answered, remoteImages, remoteImageSlot, speech, listening, media, schemes, imageSchemes, directives, customFrame }),
+    [tables, files, forms, answered, remoteImages, remoteImageSlot, speech, listening, media, schemes, imageSchemes, directives, customFrame],
   );
   return <HostContext.Provider value={handle}>{children}</HostContext.Provider>;
 }

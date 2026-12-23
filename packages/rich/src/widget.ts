@@ -84,13 +84,13 @@ export interface WidgetSpec {
 const CHART_KINDS: readonly ChartKind[] = ["pie", "bar", "line", "area", "scatter"];
 const FEED_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const isRecord = (v: unknown): v is Record<string, unknown> =>
+export const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
 const chars = (s: string): number => Array.from(s).length;
 
 /** A trimmed label cut to `MAX_LABEL` characters, or nothing when there is no text. */
-function toLabel(v: unknown): string | undefined {
+export function toLabel(v: unknown): string | undefined {
   if (typeof v !== "string") return undefined;
   const trimmed = v.trim();
   if (!trimmed) return undefined;
@@ -101,14 +101,25 @@ function toLabel(v: unknown): string | undefined {
 const KEY = new RegExp(`^[A-Za-z0-9_]{1,${MAX_KEY}}$`);
 
 /** A column key as feeds make them: letters, digits and _ only. */
-const isKey = (v: unknown): v is string => typeof v === "string" && KEY.test(v);
+export const isKey = (v: unknown): v is string => typeof v === "string" && KEY.test(v);
 
 class Refusal {
   constructor(readonly error: string) {}
 }
 
-function refuse(error: string): never {
+/** Refuses what is being read, saying why: `validated` answers with it. */
+export function refuse(error: string): never {
   throw new Refusal(error);
+}
+
+/** What `read` makes, or the first refusal it met. */
+export function validated<T>(read: () => T): Validated<T> {
+  try {
+    return { ok: true, spec: read() };
+  } catch (e) {
+    if (e instanceof Refusal) return { ok: false, error: e.error };
+    throw e;
+  }
 }
 
 /** One part's view, read field by field; a refusal says which part and why. */
@@ -215,19 +226,18 @@ function readPart(part: unknown, index: number): WidgetPart {
   return { feed: part.feed.toLowerCase(), ...(title ? { title } : {}), view: readView(at, part.view) };
 }
 
-export function validateWidget(value: unknown): Validated<WidgetSpec> {
-  try {
-    if (!isRecord(value)) return refuse("a widget is a JSON object");
-    const parts = value.parts;
-    if (!Array.isArray(parts) || parts.length === 0) return refuse('a widget needs "parts", at least one');
-    if (parts.length > MAX_PARTS) return refuse(`a widget has at most ${MAX_PARTS} parts`);
-    const title = toLabel(value.title);
-    return { ok: true, spec: { ...(title ? { title } : {}), parts: parts.map(readPart) } };
-  } catch (e) {
-    if (e instanceof Refusal) return { ok: false, error: e.error };
-    throw e;
-  }
+/** `value` read as a widget; a refusal throws, for a reader that goes on to
+ *  read more of it. */
+export function readWidget(value: unknown): WidgetSpec {
+  if (!isRecord(value)) return refuse("a widget is a JSON object");
+  const parts = value.parts;
+  if (!Array.isArray(parts) || parts.length === 0) return refuse('a widget needs "parts", at least one');
+  if (parts.length > MAX_PARTS) return refuse(`a widget has at most ${MAX_PARTS} parts`);
+  const title = toLabel(value.title);
+  return { ...(title ? { title } : {}), parts: parts.map(readPart) };
 }
+
+export const validateWidget = (value: unknown): Validated<WidgetSpec> => validated(() => readWidget(value));
 
 /** The keys of the columns a view reads from its feed's frame. */
 export function viewColumns(view: WidgetView): string[] {

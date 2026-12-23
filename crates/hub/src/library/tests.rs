@@ -287,7 +287,18 @@ async fn contract(store: &dyn LibraryStore) {
 
     let clash = saved(store, &draft(BOB, "Spend", spec("fake.read")), 12).await;
     saved(store, &draft(ANN, "Spend", spec("fake.read")), 12).await;
+    let bobs = a_click(BOB, clash.id, 12);
+    store.log_action(&bobs).await.unwrap();
     store.reassign(BOB, ANN).await.unwrap();
+    assert_eq!(
+        store
+            .claim_undo(ANN, bobs.id, at(11), at(12))
+            .await
+            .unwrap()
+            .map(|log| log.owner),
+        Some(ANN.to_string()),
+        "a merged person's clicks are the one they're merged into"
+    );
     let mut names: Vec<String> = store
         .list(ANN, &Filter::default(), 200)
         .await
@@ -336,8 +347,91 @@ async fn contract(store: &dyn LibraryStore) {
             .is_empty(),
         "a draft saved while its published version is fetched keeps that fetch's lease"
     );
+    store.due_now(&[quiet.id], at(1)).await.unwrap();
+    store.due_now(&[quiet.id], at(30)).await.unwrap();
+    assert_eq!(
+        store.snapshots(&[quiet.id]).await.unwrap()[0].next_at,
+        at(1),
+        "a click makes a feed due at once, never later than it was"
+    );
+
+    let clicked = a_click(ANN, quiet.id, 16);
+    store.log_action(&clicked).await.unwrap();
+    assert!(store
+        .claim_undo(BOB, clicked.id, at(10), at(17))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        store
+            .claim_undo(ANN, clicked.id, at(16), at(17))
+            .await
+            .unwrap()
+            .is_none(),
+        "a click made before the window can't be undone"
+    );
+    assert_eq!(
+        store
+            .claim_undo(ANN, clicked.id, at(10), at(17))
+            .await
+            .unwrap(),
+        Some(clicked.clone())
+    );
+    assert!(
+        store
+            .claim_undo(ANN, clicked.id, at(10), at(17))
+            .await
+            .unwrap()
+            .is_none(),
+        "one taker undoes a click"
+    );
+    let left = vec![clicked.undo[1].clone()];
+    store.undo_left(clicked.id, &left).await.unwrap();
+    assert_eq!(
+        store
+            .claim_undo(ANN, clicked.id, at(10), at(18))
+            .await
+            .unwrap()
+            .map(|log| log.undo),
+        Some(left)
+    );
+    store.undo_left(clicked.id, &[]).await.unwrap();
+    assert!(store
+        .claim_undo(ANN, clicked.id, at(10), at(18))
+        .await
+        .unwrap()
+        .is_none());
+    let stale = a_click(ANN, quiet.id, 1);
+    store.log_action(&stale).await.unwrap();
+    assert!(store.prune(at(2)).await.unwrap() >= 1);
+    assert!(
+        store
+            .claim_undo(ANN, stale.id, at(0), at(3))
+            .await
+            .unwrap()
+            .is_none(),
+        "a day's old clicks are pruned"
+    );
     store.forget(ANN).await.unwrap();
     assert_eq!(store.held(ANN).await.unwrap(), 0);
+}
+
+fn a_click(owner: &str, app: Uuid, minute: u32) -> ActionLog {
+    let call = |tool: &str, id: i64| Call {
+        tool: tool.into(),
+        args: json!({ "id": id }),
+    };
+    ActionLog {
+        id: Uuid::new_v4(),
+        owner: owner.into(),
+        app,
+        version: 1,
+        action: "explain".into(),
+        agent: "atlas".into(),
+        calls: vec![call("fake.write", 1), call("fake.write", 2)],
+        undo: vec![call("fake.unwrite", 1), call("fake.unwrite", 2)],
+        done_at: at(minute),
+    }
 }
 
 #[tokio::test]
@@ -719,7 +813,8 @@ fn fixture_with(gate: Option<OnlyFor>, held: Option<&str>) -> Fixture {
         json!({ "data": [{ "day": "2026-12-21", "n": 4 }, { "day": "2026-12-22", "n": "7" }] });
     for (name, reads, answer) in [
         ("fake.read", true, points),
-        ("fake.write", false, json!({})),
+        ("fake.write", false, json!({ "explained": true })),
+        ("fake.unwrite", false, json!({})),
         (
             "bank.balances",
             true,
@@ -1470,7 +1565,6 @@ async fn a_widget_over_a_feed_with_no_data_yet_is_kept_and_says_so() {
         "{said}"
     );
     assert_eq!(said.matches("hasn't fetched").count(), 1);
-    assert!(said.contains("custom code"), "{said}");
 
     store.settle(raw.id, 1, &fetched(3, &[], 1)).await.unwrap();
     let checked = fx
@@ -1543,4 +1637,447 @@ async fn the_list_says_what_each_item_is_wired_to_and_what_uses_it() {
     assert_eq!(chart["wired"][0]["name"], Value::Null);
     assert!(chart.get("spec").is_none());
     assert!(after.iter().any(|i| i.entry.id == shaped.id));
+}
+
+#[test]
+fn every_app_golden_validates_exactly_as_desk_does() {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/apps");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .collect();
+    files.sort();
+    assert!(files.len() >= 20, "the app corpus is missing");
+    for file in files {
+        let body: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let ours = match app::validate(&body["input"]) {
+            Ok(spec) => json!({ "ok": true, "spec": spec }),
+            Err(error) => json!({ "ok": false, "error": error }),
+        };
+        assert_eq!(ours, body["result"], "{}", file.display());
+        if let Ok(spec) = app::validate(&body["input"]) {
+            let kept = serde_json::to_value(&spec).unwrap();
+            assert_eq!(app::validate(&kept).unwrap(), spec, "{}", file.display());
+        }
+    }
+}
+
+fn a_row(value: Value) -> serde_json::Map<String, Value> {
+    value.as_object().unwrap().clone()
+}
+
+#[test]
+fn a_click_fills_an_action_s_holes_and_nothing_else() {
+    let row = a_row(json!({ "id": 7, "name": "Rent", "gone": null }));
+    let form = a_row(json!({ "note": "hi" }));
+    let result = json!({ "made": "x-1" });
+    let bound = app::Bound {
+        row: Some(&row),
+        form: Some(&form),
+        result: Some(&result),
+    };
+    assert_eq!(
+        app::fill(
+            &json!({
+                "id": "{row.id}",
+                "say": "{row.name} #{row.id}{row.gone}",
+                "list": ["{form.note}", 3, "{result.made}"],
+                "plain": "{other.x} {row.id"
+            }),
+            &bound
+        )
+        .unwrap(),
+        json!({ "id": 7, "say": "Rent #7", "list": ["hi", 3, "x-1"], "plain": "{other.x} {row.id" })
+    );
+    assert!(app::fill(&json!("{row.missing}"), &bound)
+        .unwrap_err()
+        .contains("{row.missing}"));
+}
+
+#[test]
+fn a_click_acts_on_the_rows_its_action_is_for() {
+    let spec = app::validate(&json!({
+        "parts": [
+            { "feed": ANN, "view": { "kind": "stat", "value": "n" } },
+            { "feed": ANN, "view": { "kind": "table", "columns": ["day", "n"] } }
+        ],
+        "actions": [
+            { "name": "all", "label": "Refresh all", "tool": "fake.write" },
+            { "name": "one", "label": "Explain", "tool": "fake.write", "for": "row", "args": { "d": "{row.day}" } },
+            { "name": "many", "label": "Explain picked", "tool": "fake.write", "for": "picked" }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(
+        spec.actions.iter().map(|a| a.part).collect::<Vec<_>>(),
+        vec![None, Some(2), Some(2)]
+    );
+    let rows: Vec<_> = (0..3).map(|n| a_row(json!({ "n": n }))).collect();
+    let count = |name: &str, rows: &[serde_json::Map<String, Value>]| {
+        app::rows_for(spec.action(name).unwrap(), rows).map(|r| r.len())
+    };
+    assert_eq!(count("all", &rows), Ok(1));
+    assert_eq!(count("one", &rows[..1]), Ok(1));
+    assert!(count("one", &rows)
+        .unwrap_err()
+        .contains("one row at a time"));
+    assert_eq!(count("many", &rows), Ok(3));
+    assert!(count("many", &[])
+        .unwrap_err()
+        .contains("Pick at least one"));
+    let too_many: Vec<_> = (0..=app::MAX_PICKED)
+        .map(|n| a_row(json!({ "n": n })))
+        .collect();
+    assert!(count("many", &too_many).unwrap_err().contains("at most"));
+}
+
+/// Asks every approval of the person alone, keeping what it was asked.
+#[derive(Default)]
+struct Asking(Mutex<Vec<workforce_agent::runner::PendingApprovalCore>>);
+
+impl workforce_agent::runner::ApprovalRouter for Asking {
+    fn route(
+        &self,
+        ctx: &workforce_agent::runner::ApprovalRouteCtx<'_>,
+    ) -> workforce_agent::runner::ApprovalDecision {
+        workforce_agent::runner::ApprovalDecision::Routed(workforce_agent::runner::ApprovalRoute {
+            approver_user_ids: vec![ctx.user_id.to_string()],
+            allow_self_approval: true,
+            ttl: std::time::Duration::from_secs(600),
+        })
+    }
+
+    fn defer(&self, record: &workforce_agent::runner::PendingApprovalCore) -> eyre::Result<()> {
+        self.0.lock().unwrap().push(record.clone());
+        Ok(())
+    }
+}
+
+/// Runs an app's calls through the gauntlet over a test registry, as the
+/// hub's actor does over an agent's: writes ask, everything else runs.
+struct Clicking {
+    invoker: GovernedInvoker,
+    router: Arc<Asking>,
+}
+
+impl Clicking {
+    fn over(tools: Arc<ToolRegistry>) -> Self {
+        let invoker = GovernedInvoker::new(
+            tools,
+            Arc::new(
+                workforce_policy::engine::PolicyEngine::from_yaml(
+                    "rules:\n  - name: ask-writes\n    scope: global\n    tool: \"fake.write\"\n    action: ask\n  - name: allow-all\n    scope: global\n    tool: \"*\"\n    action: allow\n",
+                )
+                .unwrap(),
+            ),
+            Arc::new(|| ToolGates {
+                agent_id: AgentId::new("atlas"),
+                team_id: None,
+                role: None,
+                capability_gate: None,
+                permission_gate: None,
+                surface_allows: None,
+                on_its_own: false,
+                computer_gate: None,
+                arguments: ArgumentValidation::Off,
+                content_guard: None,
+            }),
+            Arc::new(ToolAccessSnapshot::default),
+            None,
+        )
+        .from_origin(act::ACTOR);
+        Self {
+            invoker,
+            router: Arc::default(),
+        }
+    }
+}
+
+#[async_trait]
+impl act::Actor for Clicking {
+    async fn run(
+        &self,
+        agent: &str,
+        person: &str,
+        call: &Call,
+        go_ahead: bool,
+    ) -> Result<act::Ran, String> {
+        if agent != "atlas" {
+            return Err(refresh::gone(agent));
+        }
+        let router: &dyn workforce_agent::runner::ApprovalRouter = self.router.as_ref();
+        let clicked = self.invoker.run_clicked(
+            crate::monitor::ToolCall {
+                owner: Some(person),
+                actor: act::ACTOR,
+                tool: &call.tool,
+                input: call.args.clone(),
+            },
+            go_ahead,
+            Some(router),
+        );
+        match act::in_their_dm(person, clicked).await {
+            Ok(crate::monitor::Clicked::Ran(answer)) => Ok(act::Ran::Done(answer)),
+            Ok(crate::monitor::Clicked::Asked { .. }) => Ok(act::Ran::Asked),
+            Err(e) => Err(e.message().to_string()),
+        }
+    }
+}
+
+fn explain_app(feed: Uuid) -> Value {
+    json!({
+        "name": "Explain lines",
+        "title": "Lines to explain",
+        "parts": [{ "feed": feed, "view": { "kind": "table", "columns": ["day", "n"] } }],
+        "actions": [
+            {
+                "name": "explain", "label": "Explain picked lines", "tool": "fake.write", "for": "picked",
+                "args": { "day": "{row.day}", "n": "{row.n}", "note": "n is {row.n}" },
+                "undo": { "tool": "fake.unwrite", "args": { "day": "{row.day}", "was": "{result.explained}" } }
+            },
+            { "name": "nudge", "label": "Nudge", "tool": "fake.unwrite" }
+        ]
+    })
+}
+
+fn two_lines() -> Vec<serde_json::Map<String, Value>> {
+    vec![
+        a_row(json!({ "day": "2026-12-21", "n": 4 })),
+        a_row(json!({ "day": "2026-12-22", "n": 7 })),
+    ]
+}
+
+fn a_click_on(version: i32, action: &str, rows: Vec<serde_json::Map<String, Value>>) -> act::Click {
+    act::Click {
+        version,
+        action: action.into(),
+        rows,
+        form: serde_json::Map::new(),
+    }
+}
+
+/// The calls a fake write was made with.
+fn written(fx: &Fixture) -> Vec<Value> {
+    fx.asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|input| input.get("note").is_some() || input.get("was").is_some())
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn an_agent_saves_an_app_whose_actions_it_may_run() {
+    let fx = fixture();
+    let lines = fx.call(ANN, "library.define_feed", daily()).await;
+    let feed: Uuid = serde_json::from_value(lines.output["item"]["id"].clone()).unwrap();
+    let made = fx.call(ANN, "library.save_app", explain_app(feed)).await;
+    assert!(made.success, "{:?}", made.error);
+    let said = made.output["said"].as_str().unwrap();
+    assert!(
+        said.contains("\u{201c}Nudge\u{201d} can\u{2019}t be undone"),
+        "{said}"
+    );
+    assert!(said.contains("Needs you"), "{said}");
+
+    let with = |tool: &str, arg: &str| {
+        let mut app = explain_app(feed);
+        app["name"] = json!(format!("App {tool} {arg}"));
+        app["actions"][0]["tool"] = json!(tool);
+        app["actions"][0]["args"] = json!({ "x": arg });
+        app
+    };
+    for (app, says) in [
+        (with("library.delete", "1"), "can't run library.delete"),
+        (with("nope.missing", "1"), "no tool called nope.missing"),
+        (with("vault.get", "1"), "out of reach of a click"),
+        (
+            with("fake.write", "{row.amount}"),
+            "binds the column 'amount'",
+        ),
+    ] {
+        let error = fx.call(ANN, "library.save_app", app).await.error.unwrap();
+        assert!(error.contains(says), "{error}");
+    }
+
+    let items = ops::list(fx.store.as_ref(), ANN, &Filter::default())
+        .await
+        .unwrap();
+    let app = items
+        .iter()
+        .find(|i| i.entry.kind == Kind::App)
+        .unwrap()
+        .json(false);
+    assert_eq!(app["wired"][0]["id"], json!(feed));
+    assert_eq!(
+        app["wired"][1],
+        json!({ "kind": "action", "name": "explain", "label": "Explain picked lines", "tool": "fake.write", "for": "picked", "undo": "fake.unwrite" })
+    );
+    assert_eq!(app["wired"][2]["undo"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_click_on_a_published_app_is_the_go_ahead_and_can_be_undone() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let lines = fx.call(ANN, "library.define_feed", daily()).await;
+    let feed: Uuid = serde_json::from_value(lines.output["item"]["id"].clone()).unwrap();
+    let made = fx.call(ANN, "library.save_app", explain_app(feed)).await;
+    let id: Uuid = serde_json::from_value(made.output["item"]["id"].clone()).unwrap();
+    ops::publish(store, ANN, id, None, false).await.unwrap();
+    let actor = Clicking::over(fx.parts.runner.tools("atlas").unwrap());
+    let later = Utc::now() + TimeDelta::hours(1);
+    store
+        .settle(
+            feed,
+            1,
+            &Settled::Fetched {
+                frame: a_frame(1),
+                sealed_scopes: Vec::new(),
+                fetched_at: Utc::now(),
+                next_at: later,
+            },
+        )
+        .await
+        .unwrap();
+
+    let missing = act::act(
+        store,
+        &actor,
+        BOB,
+        id,
+        &a_click_on(1, "explain", two_lines()),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(missing, ops::Refusal::Missing(_)));
+    let wrong = act::act(store, &actor, ANN, id, &a_click_on(1, "nope", two_lines()))
+        .await
+        .unwrap_err();
+    assert!(String::from(wrong).contains("no action called"));
+
+    let done = act::act(
+        store,
+        &actor,
+        ANN,
+        id,
+        &a_click_on(1, "explain", two_lines()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (done["done"].clone(), done["asked"].clone()),
+        (json!(2), json!(0))
+    );
+    assert!(
+        done["said"].as_str().unwrap().contains("is done for all 2"),
+        "{done}"
+    );
+    assert_eq!(
+        written(&fx),
+        vec![
+            json!({ "day": "2026-12-21", "n": 4, "note": "n is 4" }),
+            json!({ "day": "2026-12-22", "n": 7, "note": "n is 7" })
+        ]
+    );
+    assert!(
+        actor.router.0.lock().unwrap().is_empty(),
+        "nobody was asked"
+    );
+    assert!(
+        store.snapshots(&[feed]).await.unwrap()[0].next_at < later,
+        "the app's feed is fetched again"
+    );
+
+    let click: Uuid = serde_json::from_value(done["undo"].clone()).unwrap();
+    let undone = act::undo(store, &actor, ANN, click).await.unwrap();
+    assert!(
+        undone["said"]
+            .as_str()
+            .unwrap()
+            .contains("undone for all 2"),
+        "{undone}"
+    );
+    assert_eq!(
+        written(&fx)[2..],
+        [
+            json!({ "day": "2026-12-21", "was": true }),
+            json!({ "day": "2026-12-22", "was": true })
+        ]
+    );
+    let again = act::undo(store, &actor, ANN, click).await.unwrap_err();
+    assert!(String::from(again).contains("nothing to undo"));
+
+    let nudged = act::act(store, &actor, ANN, id, &a_click_on(1, "nudge", Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(
+        (nudged["done"].clone(), nudged["undo"].clone()),
+        (json!(1), Value::Null)
+    );
+}
+
+#[tokio::test]
+async fn a_click_on_a_draft_or_a_changed_version_waits_in_needs_you() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let lines = fx.call(ANN, "library.define_feed", daily()).await;
+    let feed: Uuid = serde_json::from_value(lines.output["item"]["id"].clone()).unwrap();
+    let made = fx.call(ANN, "library.save_app", explain_app(feed)).await;
+    let id: Uuid = serde_json::from_value(made.output["item"]["id"].clone()).unwrap();
+    let actor = Clicking::over(fx.parts.runner.tools("atlas").unwrap());
+
+    let drafted = act::act(
+        store,
+        &actor,
+        ANN,
+        id,
+        &a_click_on(1, "explain", two_lines()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (drafted["done"].clone(), drafted["asked"].clone()),
+        (json!(0), json!(2))
+    );
+    assert_eq!(drafted["undo"], Value::Null);
+    assert!(drafted["said"].as_str().unwrap().contains("Needs you"));
+    assert!(written(&fx).is_empty(), "nothing ran before its go-ahead");
+    let asked = actor.router.0.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    assert!(asked.iter().all(|core| core.requester_user_id == ANN
+        && core.session_key == workforce_common::channels::desk::DESK_CHANNEL
+        && core.tool_name == "fake.write"));
+    assert_eq!(asked[0].tool_input["note"], "n is 4");
+
+    ops::publish(store, ANN, id, None, false).await.unwrap();
+    let mut next = explain_app(feed);
+    next["id"] = json!(id);
+    fx.call(ANN, "library.save_app", next).await;
+    let stale = act::act(
+        store,
+        &actor,
+        ANN,
+        id,
+        &a_click_on(2, "explain", two_lines()[..1].to_vec()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stale["asked"],
+        json!(1),
+        "the version shown isn't the one published"
+    );
+    let published = act::act(
+        store,
+        &actor,
+        ANN,
+        id,
+        &a_click_on(1, "explain", two_lines()[..1].to_vec()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(published["done"], json!(1));
 }

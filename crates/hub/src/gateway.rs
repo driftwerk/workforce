@@ -1883,7 +1883,14 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         .chain((deliveries && crate::sealed::installed().is_some()).then_some(crate::sealed::FEATURE))
         .chain(
             (deliveries && crate::library::installed().is_some())
-                .then(|| workforce_common::channels::desk::DeskSignal::Library.feature()),
+                .then(|| {
+                    [
+                        workforce_common::channels::desk::DeskSignal::Library.feature(),
+                        crate::library::APPS_FEATURE,
+                    ]
+                })
+                .into_iter()
+                .flatten(),
         )
         .chain(
             (deliveries && crate::calendars::installed().is_some())

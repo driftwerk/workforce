@@ -1,6 +1,7 @@
 //! Desk's routes for the person's Library on this hub: what it holds, one
-//! item, the data of the feeds on their screen (which they so watch), and
-//! publishing or removing their own items.
+//! item, the data of the feeds on their screen (which they so watch),
+//! publishing or removing their own items, and running an app's action
+//! with a click, or undoing one.
 
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ use serde_json::json;
 use uuid::Uuid;
 use workforce_desk::conversations::ConversationError;
 
+use super::act::{self, Actor, Click};
 use super::ops::{self, Ask, Refusal};
 use super::{Filter, Kind, LibraryStore, Status};
 use crate::desk_conversations::HubConversations;
@@ -26,6 +28,8 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/desk/library/feeds/read", post(read))
         .route("/api/desk/library/{id}", get(one).delete(remove))
         .route("/api/desk/library/{id}/publish", post(publish))
+        .route("/api/desk/library/apps/{id}/act", post(click))
+        .route("/api/desk/library/undo/{action}", post(undo))
         .with_state(state)
 }
 
@@ -65,6 +69,10 @@ async fn caller(
     let store = super::installed()
         .ok_or_else(|| ConversationError::Unavailable("this hub keeps no Library".into()))?;
     Ok((person, store))
+}
+
+fn acting() -> Result<Arc<dyn Actor>, ConversationError> {
+    act::actor().ok_or_else(|| ConversationError::Unavailable("this hub runs no apps yet".into()))
 }
 
 fn refused(refusal: Refusal) -> ConversationError {
@@ -164,6 +172,41 @@ async fn remove(
             .await
             .map_err(refused)?;
         Ok::<_, ConversationError>(Json(json!({ "removed": true })))
+    }
+    .await
+    .into_response()
+}
+
+async fn click(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<Click>,
+) -> Response {
+    async {
+        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let done = act::act(store.as_ref(), acting()?.as_ref(), &person, id, &body)
+            .await
+            .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(done))
+    }
+    .await
+    .into_response()
+}
+
+async fn undo(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(action): Path<Uuid>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    async {
+        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let undone = act::undo(store.as_ref(), acting()?.as_ref(), &person, action)
+            .await
+            .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(undone))
     }
     .await
     .into_response()

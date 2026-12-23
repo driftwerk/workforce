@@ -14,8 +14,8 @@ and Desk shows it beside Boards and Grids.
   can also shape other feeds: their data is handed to it as its inputs.
 - A **widget** shows feeds. Desk draws it in its own theme, and agent-written
   code never runs in Desk.
-- An **app** is a widget with actions. Apps come in a later release of this
-  feature.
+- An **app** is a widget with actions the person runs with a click, such as
+  explaining the bank lines they picked in FreeAgent.
 
 ## Feeds
 
@@ -67,6 +67,7 @@ data, so the widget always shows what its feeds have now.
 | `text` | `text` | Markdown from the first row. |
 | `stages` | `name`, `state`, and optionally `order` | A pipeline's steps, left to right. A step is green when `passed`, accented when `running` and red when `failed`. |
 | `flow` | `from`, `to`, and optionally `label` and `tone` | A graph with one edge for each row. A row's tone colours the step it points at. |
+| `custom` | none: it holds `html` | The agent's own HTML and script, drawn in a sandbox. |
 
 A tone is one of `good`, `warn`, `bad` or `accent`; anything else is shown
 plainly. Colours always come from the theme.
@@ -78,6 +79,43 @@ the rest of the widget still shows.
 
 A shared widget shows its feeds to everyone on the hub, so each of them must
 be shared too.
+
+A `custom` view is drawn inside a sandboxed frame. It can't reach Desk, its
+storage, its sign-in or the network. It's sent its feeds' data and the
+theme's colours, and it can only send back how tall it is. The Library marks
+such a widget "Made with custom code".
+
+## Apps
+
+An app is a widget with up to 12 **actions**. Each action runs one of its
+agent's tools, which may change things, with arguments the agent wrote. Those
+arguments can hold the values the person's click gives, and nothing else:
+
+| `for` | The person clicks | The arguments can use |
+|---|---|---|
+| `none` | a button | nothing |
+| `row` | a button on a row of a table part | `{row.k}`, the row's column `k` |
+| `picked` | a button for the rows they ticked in a table part, one call for each row | `{row.k}` |
+| `form` | a button, after filling in the form the action asks | `{form.k}`, the form's field `k` |
+
+An argument that is only a hole, like `"{row.amount}"`, keeps its value's
+type; anything else gets the value's text in its place.
+
+An action can name an **undo**: the call that puts it back, which may also use
+`{result.k}` from the action's answer. An action without one says "This can't
+be undone" before it's clicked.
+
+**Your click is the go-ahead.** An action runs as you, in the app's agent,
+through every check your agent's own calls face: your permissions, the hub's
+policy and the tool's own rules. When you click an action in the published
+version of an app, the click counts as the go-ahead for exactly that call, so
+it runs at once and you can undo it for ten minutes. A click on a draft's
+action, or on a version that has since changed, waits for a go-ahead in
+**Needs you**, like any other ask from that agent. The app's feeds are fetched
+again after a click, so what it changed shows.
+
+An app on a team hub always runs its actions on that hub, through that hub's
+checks. Desk only passes the click on.
 
 In Desk, the **Library** lists widgets, apps and feeds. You can filter them by
 status and search them by name, description, tool or column. Each item shows
@@ -99,6 +137,7 @@ the item is published again.
 | `library.define_feed` | Makes a feed, or a new version of one. |
 | `library.preview_feed` | Runs a feed's definition once without saving it. |
 | `library.save_widget` | Makes a widget, or a new version of one. |
+| `library.save_app` | Makes an app, or a new version of one. |
 | `library.publish` | Publishes a version, or takes an item back to a draft. |
 | `library.delete` | Removes an item. |
 

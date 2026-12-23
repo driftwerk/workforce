@@ -1,6 +1,6 @@
-//! `library.*`: an agent makes the person feeds and the widgets that show
-//! them, previews what a feed would give, publishes and removes them, and
-//! finds what the Library holds.
+//! `library.*`: an agent makes the person feeds, the widgets that show
+//! them and the apps that act on them, previews what a feed would give,
+//! publishes and removes them, and finds what the Library holds.
 //! Every call is the turn's person's, about their own Library on this hub.
 
 use std::collections::BTreeMap;
@@ -14,17 +14,19 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_agent::tools::{Reach, Tool, ToolResult};
 
+use super::app::{self, AppSpec};
 use super::feed::{self, FeedSpec, Skills};
 use super::refresh::{gone, Runner};
 use super::widget::{self, WidgetSpec};
 use super::{ops, Draft, Entry, Filter, Kind, LibraryStore, Refused, Status};
 
-const OPS: [(&str, Op); 7] = [
+const OPS: [(&str, Op); 8] = [
     ("library.list", Op::List),
     ("library.get", Op::Get),
     ("library.define_feed", Op::DefineFeed),
     ("library.preview_feed", Op::PreviewFeed),
     ("library.save_widget", Op::SaveWidget),
+    ("library.save_app", Op::SaveApp),
     ("library.publish", Op::Publish),
     ("library.delete", Op::Delete),
 ];
@@ -41,6 +43,7 @@ enum Op {
     DefineFeed,
     PreviewFeed,
     SaveWidget,
+    SaveApp,
     Publish,
     Delete,
 }
@@ -137,10 +140,27 @@ chart: pie|bar|line|area|scatter, x, y: [columns], series_labels?, stacked?, hor
 unit?}]}; {kind: bars, label, value, max?} (a bar per row); {kind: chips, label, tone?}; {kind: \
 text, text} (markdown from the first row); {kind: stages, name, state, order?} (a pipeline's \
 steps left to right; state passed, running, failed or waiting); {kind: flow, from, to, label?, \
-tone?} (a graph, one edge per row). Every column must be one its feed gives: library.get on a \
-feed shows them. Colours come from the person's theme. Pass `id` to save a new version of one of \
+tone?} (a graph, one edge per row); {kind: custom, html} (your own HTML and script, drawn in a \
+sandbox with no network: it is sent {frames, theme} by postMessage, frames by feed id and theme as \
+the person's colours by CSS variable, and posts {height} back to size itself). Every column must \
+be one its feed gives: library.get on a feed shows them. Colours come from the person's theme. Pass `id` to save a new version of one of \
 the person's widgets. It is saved as a draft: publish it with library.publish when the person is \
 happy. `shared: true` lets everyone on this hub see it, once each of its feeds is shared.";
+
+const SAVE_APP: &str = "Make the person an app: a widget (`title` and `parts`, exactly as \
+library.save_widget takes them) with up to 12 `actions` they run with a click. Each action: \
+`name` (letters, digits and _), `label` (what its button says), `tool` (one of your tools, which \
+may change things), `for`: none (a button), row (a button on each row of a table part), picked \
+(the rows the person ticks in a table part, one call per row) or form (a form it asks first, \
+`form`: {fields: [{name, label, type: text|textarea|email|number|date|select|checkbox|radio|\
+hidden, options?, required?}], submit_label?}); `part` (the table part's number, counted from 1; \
+the first table when left out); `args`, the tool's arguments, where \"{row.k}\" puts in the row's \
+column k and \"{form.k}\" the form's field k (a string that is only that keeps the value's type); \
+and `undo` {tool, args}, the call that puts it back, which may also use \"{result.k}\" from the \
+action's answer. Without `undo` the person is told it can't be undone. Once published, the \
+person's click is the go-ahead for exactly that call and they can undo it for ten minutes; while \
+it's a draft each click waits for a go-ahead in Needs you. Pass `id` to save a new version of one \
+of the person's apps.";
 
 const PREVIEW_FEED: &str = "Run a feed's definition once, as library.define_feed takes it, \
 without saving anything: its columns, the first rows, how many rows in all, how many cells didn't \
@@ -174,12 +194,32 @@ fn widget_schema() -> Value {
             "feed": { "type": "string", "description": "The id of one of the person's feeds" },
             "title": { "type": "string", "description": "What this part is, when the widget has several" },
             "view": { "type": "object", "properties": {
-                "kind": { "type": "string", "enum": ["stat", "chart", "table", "bars", "chips", "text", "stages", "flow"] }
+                "kind": { "type": "string", "enum": widget::VIEW_KINDS }
             }, "required": ["kind"], "description": "How the feed is shown, naming its columns by key" }
         }, "required": ["feed", "view"] } }
     });
     naming(&mut properties, "widget");
     json!({ "type": "object", "properties": properties, "required": ["name", "parts"] })
+}
+
+fn app_schema() -> Value {
+    let mut schema = widget_schema();
+    schema["properties"]["id"]["description"] =
+        json!("An app of the person's to save a new version of");
+    schema["properties"]["actions"] = json!({ "type": "array", "maxItems": app::MAX_ACTIONS, "items": { "type": "object", "properties": {
+        "name": { "type": "string" },
+        "label": { "type": "string", "description": "What its button says" },
+        "tool": { "type": "string", "description": "The tool it runs, one of yours" },
+        "for": { "type": "string", "enum": ["none", "row", "picked", "form"] },
+        "part": { "type": "integer", "description": "The table part whose rows it takes, counted from 1" },
+        "args": { "type": "object", "description": "The tool's arguments, with {row.k} and {form.k} holes" },
+        "undo": { "type": "object", "properties": {
+            "tool": { "type": "string" }, "args": { "type": "object" }
+        }, "required": ["tool"], "description": "The call that puts it back; may use {result.k}" },
+        "form": { "type": "object", "description": "For `for: form`: {fields: [...], submit_label?}" }
+    }, "required": ["name", "label", "tool"] } });
+    schema["required"] = json!(["name", "parts", "actions"]);
+    schema
 }
 
 fn feed_schema(with_name: bool) -> Value {
@@ -264,6 +304,7 @@ struct Saving {
 
 const FEED_KEYS: [&str; 3] = ["source", "select", "refresh"];
 const WIDGET_KEYS: [&str; 2] = ["title", "parts"];
+const APP_KEYS: [&str; 3] = ["title", "parts", "actions"];
 
 fn the_spec(input: &Value, keys: &[&str]) -> Value {
     Value::Object(
@@ -348,6 +389,7 @@ impl LibraryTool {
             Op::DefineFeed => self.define(person, parts, given).await,
             Op::PreviewFeed => self.preview(person, parts, given).await,
             Op::SaveWidget => self.save_widget(person, store, given).await,
+            Op::SaveApp => self.save_app(person, parts, given).await,
             Op::Publish => {
                 let ask: PublishInput = input(given)?;
                 let entry = ops::publish(store, person, ask.id, ask.version, ask.draft).await?;
@@ -486,14 +528,43 @@ impl LibraryTool {
         let spec: WidgetSpec = widget::validate(&the_spec(given, &WIDGET_KEYS))
             .map_err(|e| format!("That isn't a widget this hub can keep: {e}."))?;
         let unknown = widget::checked(store, person, &spec, saving.shared).await?;
-        let custom = spec.parts.iter().any(|p| p.view.custom()).then(|| {
-            "Its custom code isn't drawn by Desk yet, so that part says so for now.".to_string()
-        });
+        let kept = serde_json::to_value(&spec).map_err(|e| e.to_string())?;
+        let entry = self.keep(person, store, saving, kept).await?;
+        let said: Vec<String> = std::iter::once(saved_said(&entry)).chain(unknown).collect();
+        Ok(json!({ "item": ops::summary(&entry), "said": said.join(" ") }))
+    }
+
+    async fn save_app(&self, person: &str, parts: &Parts, given: &Value) -> Result<Value, String> {
+        let store = parts.store.as_ref();
+        let saving = self.saving(person, store, Kind::App, given).await?;
+        let spec: AppSpec = app::validate(&the_spec(given, &APP_KEYS))
+            .map_err(|e| format!("That isn't an app this hub can keep: {e}."))?;
+        let tools = parts
+            .runner
+            .tools(&self.agent)
+            .ok_or_else(|| gone(&self.agent))?;
+        let unknown = app::checked(store, &tools, person, &spec, saving.shared).await?;
+        let lasting = spec
+            .actions
+            .iter()
+            .filter(|a| a.undo.is_none())
+            .map(|a| {
+                format!(
+                    "\u{201c}{}\u{201d} can\u{2019}t be undone, and its button says so.",
+                    a.label
+                )
+            })
+            .collect::<Vec<_>>();
         let kept = serde_json::to_value(&spec).map_err(|e| e.to_string())?;
         let entry = self.keep(person, store, saving, kept).await?;
         let said: Vec<String> = std::iter::once(saved_said(&entry))
+            .chain(std::iter::once(
+                "Once it's published, the person's click is the go-ahead for its actions; a click on a \
+                 draft waits for a go-ahead in Needs you."
+                    .to_string(),
+            ))
+            .chain(lasting)
             .chain(unknown)
-            .chain(custom)
             .collect();
         Ok(json!({ "item": ops::summary(&entry), "said": said.join(" ") }))
     }
@@ -532,6 +603,7 @@ impl Tool for LibraryTool {
             Op::DefineFeed => DEFINE_FEED,
             Op::PreviewFeed => PREVIEW_FEED,
             Op::SaveWidget => SAVE_WIDGET,
+            Op::SaveApp => SAVE_APP,
             Op::Publish => PUBLISH,
             Op::Delete => DELETE,
         }
@@ -551,6 +623,7 @@ impl Tool for LibraryTool {
             Op::DefineFeed => feed_schema(true),
             Op::PreviewFeed => feed_schema(false),
             Op::SaveWidget => widget_schema(),
+            Op::SaveApp => app_schema(),
             Op::Publish => json!({ "type": "object", "properties": {
                 "id": id,
                 "version": { "type": "integer", "description": "The version to publish; the latest when left out" },
