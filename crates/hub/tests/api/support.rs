@@ -116,7 +116,6 @@ impl GatewayParts {
             destructive_baseline_active: self.destructive_baseline_active,
             telemetry_store: self.telemetry_store,
             jwt_config: Some(jwt()),
-            rate_limiter: None,
             pairing_limits: self.pairing_limits,
             login_limits: self.login_limits,
             password_checks: Default::default(),

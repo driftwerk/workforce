@@ -152,19 +152,13 @@ pub struct GatewayState {
     pub telemetry_store: Option<Arc<dyn workforce_common::telemetry::TelemetryStore>>,
     /// JWT config for auth login/refresh endpoints.
     pub jwt_config: Option<crate::jwt::JwtConfig>,
-    /// Rate limiter for password logins, keyed on the attempted account
-    /// scoped to the client IP. Per-account keying keeps one user's failed
-    /// logins from locking out everyone when a proxy collapses all clients
-    /// to one source IP. OIDC endpoints are deliberately not gated by this:
-    /// they verify no user-supplied password.
-    pub rate_limiter:
-        Option<crate::rate_limit::SharedRateLimiter<crate::rate_limit::CredentialKey>>,
     /// The limits on pairing a device: codes asked for, guessed and polled per
     /// client address, and approvals per person. `None` skips them — test
     /// harnesses can omit it.
     pub pairing_limits: Option<Arc<crate::rate_limit::PairingLimits>>,
-    /// Password sign-in failures per client address and a backoff per
-    /// account. `None` skips them — test harnesses can omit it.
+    /// The limits on password sign-in. OIDC endpoints are deliberately not
+    /// gated by them: they verify no user-supplied password. `None` skips
+    /// them — test harnesses can omit it.
     pub login_limits: Option<Arc<crate::rate_limit::LoginLimits>>,
     /// The argon2 verifications password sign-in may run at once.
     pub password_checks: Arc<crate::jwt::PasswordChecks>,
@@ -9340,7 +9334,9 @@ async fn pair_device_request_unauthenticated(
     Json(req): Json<InitiateDeviceRequest>,
 ) -> Result<Json<serde_json::Value>, axum::response::Response> {
     let client = state.trusted_proxies.limit_key(Some(peer), &headers);
-    pairing_limit(&state, |limits| limits.ask(client)).map_err(rate_limited_response)?;
+    pairing_limit(&state, |limits| limits.ask(client))
+        .await
+        .map_err(rate_limited_response)?;
     issue_device_code(&state, &headers, client, req)
         .await
         .map_err(IntoResponse::into_response)
@@ -9431,11 +9427,17 @@ fn initiate_refused(e: &eyre::Report) -> StatusCode {
 }
 
 /// `limit` applied to the hub's pairing limits; always allowed without them.
-pub(crate) fn pairing_limit(
-    state: &GatewayState,
-    limit: impl FnOnce(&crate::rate_limit::PairingLimits) -> Result<(), u64>,
-) -> Result<(), u64> {
-    state.pairing_limits.as_deref().map_or(Ok(()), limit)
+pub(crate) async fn pairing_limit<'a, F>(
+    state: &'a GatewayState,
+    limit: impl FnOnce(&'a crate::rate_limit::PairingLimits) -> F,
+) -> Result<(), u64>
+where
+    F: std::future::Future<Output = Result<(), u64>>,
+{
+    match state.pairing_limits.as_deref() {
+        Some(limits) => limit(limits).await,
+        None => Ok(()),
+    }
 }
 
 /// The longest name a workspace gives itself; longer is cut.
@@ -9621,10 +9623,12 @@ async fn pair_device_status(
     State(state): State<Arc<GatewayState>>,
 ) -> Result<Json<serde_json::Value>, axum::response::Response> {
     let client = state.trusted_proxies.limit_key(Some(peer), &headers);
-    pairing_limit(&state, |limits| limits.poll(client)).map_err(rate_limited_response)?;
+    pairing_limit(&state, |limits| limits.poll(client))
+        .await
+        .map_err(rate_limited_response)?;
     let status = device_status(&state, code).await;
     if let (Err(StatusCode::NOT_FOUND), Some(limits)) = (&status, state.pairing_limits.as_deref()) {
-        limits.miss(client);
+        limits.miss(client).await;
     }
     status.map_err(IntoResponse::into_response)
 }
@@ -15118,20 +15122,6 @@ pub(crate) async fn require_admin_action(
     Ok(caller)
 }
 
-/// Check a rate limiter, returning `Err(retry_after_secs)` if the caller
-/// should be rejected with 429. `None` skips the check — handy because
-/// every limiter on `GatewayState` is optional (test harnesses and
-/// minimal embed configurations omit them).
-fn check_rate_limit<K: crate::rate_limit::RateLimitKey>(
-    limiter: Option<&crate::rate_limit::SharedRateLimiter<K>>,
-    key: &K,
-) -> Result<(), u64> {
-    match limiter {
-        Some(limiter) => limiter.check(key),
-        None => Ok(()),
-    }
-}
-
 async fn auth_login(
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: axum::http::HeaderMap,
@@ -15139,17 +15129,14 @@ async fn auth_login(
     axum::Json(req): axum::Json<crate::jwt::LoginRequest>,
 ) -> Result<Json<crate::jwt::LoginResponse>, (StatusCode, Json<crate::jwt::ErrorBody>)> {
     let client = state.trusted_proxies.limit_key(Some(peer), &headers);
-    let key = crate::rate_limit::CredentialKey::new(client, &req.email);
     let account = crate::rate_limit::AccountDigest::of(
         &digest_key(&state, "workforce sign-in account v1"),
         &req.email,
     );
-    let limited = check_rate_limit(state.rate_limiter.as_ref(), &key).and_then(|()| {
-        state
-            .login_limits
-            .as_deref()
-            .map_or(Ok(()), |limits| limits.check(client, &account))
-    });
+    let limited = match state.login_limits.as_deref() {
+        Some(limits) => limits.check(client, &account).await,
+        None => Ok(()),
+    };
     if let Err(retry_after) = limited {
         debug!(account = %account, "Password sign-in held back by its limits");
         return Err((
@@ -15180,15 +15167,12 @@ async fn auth_login(
     match &result {
         Ok(_) => {
             if let Some(limits) = &state.login_limits {
-                limits.succeeded(client, account);
+                limits.succeeded(client, &account).await;
             }
         }
         Err((StatusCode::UNAUTHORIZED, _)) => {
-            if let Some(limiter) = &state.rate_limiter {
-                limiter.record_failure(key);
-            }
             if let Some(limits) = &state.login_limits {
-                limits.failed(client, account.clone());
+                limits.failed(client, &account).await;
             }
             crate::jwt::record_failed_login(&account, client);
         }

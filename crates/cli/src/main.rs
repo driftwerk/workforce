@@ -5150,37 +5150,27 @@ rules:
                 });
             let jwt_config = Some(workforce_hub::jwt::JwtConfig::new(jwt_secret, 86400)?);
 
-            // Password logins bucket per `(account, client IP)` so one user's
-            // failures never lock out everyone behind a shared proxy IP. 10
-            // attempts per 5-minute window before a 5-minute cooldown leaves
-            // ample room for typos while still throttling per-account brute
-            // force. OIDC / token logins are unaffected.
-            let rate_limiter = {
-                let limiter = std::sync::Arc::new(workforce_hub::rate_limit::RateLimiter::<
-                    workforce_hub::rate_limit::CredentialKey,
-                >::new(
-                    workforce_hub::rate_limit::RateLimitConfig {
-                        max_attempts: 10,
-                        window: std::time::Duration::from_secs(300),
-                        lockout: std::time::Duration::from_secs(300),
-                        exempt_loopback: true,
-                    },
-                ));
-                workforce_hub::rate_limit::spawn_cleanup_task(std::sync::Arc::clone(&limiter));
-                limiter
-            };
-
-            // Password sign-in: failures per address and a backoff per
-            // account (see `LoginLimits::default`).
-            let login_limits =
-                std::sync::Arc::new(workforce_hub::rate_limit::LoginLimits::default());
-            workforce_hub::rate_limit::spawn_cleanup_task(std::sync::Arc::clone(&login_limits));
-
-            // Pairing: codes asked for and guessed, status polls, and
-            // approvals, each limited (see `PairingLimits::default`).
-            let pairing_limits =
-                std::sync::Arc::new(workforce_hub::rate_limit::PairingLimits::default());
-            workforce_hub::rate_limit::spawn_cleanup_task(std::sync::Arc::clone(&pairing_limits));
+            // Password sign-in and device pairing, limited as one hub however
+            // many instances there are (see `LoginLimitsConfig::default` and
+            // `PairingLimitsConfig::default`). OIDC / token logins are
+            // unaffected.
+            let limit_store = std::sync::Arc::new(
+                workforce_hub::rate_limit::LimitStore::open(
+                    &wf_config,
+                    jwt_config
+                        .as_ref()
+                        .map_or(&[][..], |jwt| jwt.secret.as_bytes()),
+                )
+                .await?,
+            );
+            workforce_hub::rate_limit::spawn_cleanup_task(std::sync::Arc::clone(&limit_store));
+            let login_limits = std::sync::Arc::new(workforce_hub::rate_limit::LoginLimits::new(
+                &limit_store,
+                Default::default(),
+            ));
+            let pairing_limits = std::sync::Arc::new(
+                workforce_hub::rate_limit::PairingLimits::new(&limit_store, Default::default()),
+            );
 
             // Per-identity action limiter for expensive authenticated
             // operations (chat, vault writes, session mutations, agent
@@ -5379,7 +5369,6 @@ rules:
                     && wf_config.permissions.destructive_baseline,
                 telemetry_store: Some(Arc::clone(&hub_state_for_gateway.telemetry_store)),
                 jwt_config,
-                rate_limiter: Some(rate_limiter),
                 login_limits: Some(login_limits),
                 password_checks: Default::default(),
                 pairing_limits: Some(pairing_limits),
