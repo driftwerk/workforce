@@ -145,6 +145,7 @@ pub(crate) struct At<'a> {
 }
 
 /// Something the person did in a Slack DM thread, to which message.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Heard<'a> {
     pub at: At<'a>,
@@ -582,16 +583,20 @@ pub(crate) struct Bound {
     t: SlackThread,
 }
 
-/// The boss conversation of `service`'s that the thread `at` is had in, when
-/// it is `at`'s own person's: `None` when it isn't, so what is done there is
-/// the DM's, else what they are answered when that couldn't be read.
+/// The boss conversation of `agent`'s, on `crew`'s hub, that the thread `at`
+/// is had in, when it is `at`'s own person's: `None` when it isn't, so what
+/// is done there is the DM's, else what they are answered when that couldn't
+/// be read. While the agent isn't live it is still its boss's, who the
+/// person is on Slack read from `identities`.
 pub(crate) async fn bound(
-    service: &Arc<AgentService>,
+    crew: &Arc<CrewHub>,
+    agent: &str,
+    identities: Option<&Arc<dyn workforce_identity::store::IdentityStore>>,
     at: At<'_>,
 ) -> Option<Result<Bound, String>> {
-    let crew = crate::desk_crew::for_service(service)?;
     let bosses = crew.bosses()?.clone();
     let store = bosses.store.as_ref();
+    let service = crew.service(agent);
     let read: eyre::Result<Option<(SlackThread, Conversation)>> = async {
         let t = store
             .slack_thread_at(at.workspace, at.channel, at.thread)
@@ -605,53 +610,47 @@ pub(crate) async fn bound(
     let (t, c) = match read {
         Ok(found) => found?,
         Err(e) => {
-            // Only a boss has threads: any other agent's DM is as ever.
-            crew.overseer_named(service.agent_id.as_str())?;
+            // Only a boss has threads: any other agent's DM is as ever. One
+            // that isn't live may be a boss.
+            if service.is_some() {
+                crew.overseer_named(agent)?;
+            }
             tracing::warn!(error = %format!("{e:#}"), "whether a Slack thread is a boss's couldn't be read: its person is asked to say it again");
             return Some(Err(person::UNKEPT.into()));
         }
     };
     // The thread is one this hub opened in the person's DM, and Slack says
     // it is their account as linked now that spoke in it.
-    let person = service.resolve_platform_user_id(&c.key.person);
-    if c.key.agent != service.agent_id.as_str() || person.is_empty() || at.user != person {
+    let person = match &service {
+        Some(service) => service.resolve_platform_user_id(&c.key.person),
+        None => crate::serve::platform_user_id(&c.key.person, identities.cloned()),
+    };
+    if c.key.agent != agent || person.is_empty() || at.user != person {
         return None;
     }
-    if in_slack(&crew, &c).is_none() {
-        let_go(service, store, &t).await;
-        return None;
+    if let Some(service) = &service {
+        if in_slack(crew, &c).is_none() && crew.oversight_read(agent) {
+            let_go(service, store, &t).await;
+            return None;
+        }
     }
+    let crew = Arc::clone(crew);
     Some(Ok(Bound { crew, bosses, c, t }))
-}
-
-/// Whether the thread `thread` of the DM `channel` is one a boss
-/// conversation of this hub's is had in, whoever serves it now.
-pub(crate) async fn is_bound(
-    crew: &CrewHub,
-    workspace: &str,
-    channel: &str,
-    thread: &str,
-) -> eyre::Result<bool> {
-    match crew.bosses() {
-        Some(bosses) => Ok(bosses
-            .store
-            .slack_thread_at(workspace, channel, thread)
-            .await?
-            .is_some()),
-        None => Ok(false),
-    }
 }
 
 /// Gives what the person did in a boss's Slack thread to its conversation:
 /// `None` when the thread isn't one now, so it is the DM's as before, else
 /// what they are answered when it wasn't kept.
+#[cfg(test)]
 pub(crate) async fn heard(service: &Arc<AgentService>, h: Heard<'_>) -> Option<Result<(), String>> {
     if let Change::Wrote { text, files } = h.change {
         if crate::commands::command_of(text, !files.is_empty()).is_some() {
             return None;
         }
     }
-    Some(match bound(service, h.at).await? {
+    let crew = crate::desk_crew::for_service(service)?;
+    let agent = service.agent_id.as_str();
+    Some(match bound(&crew, agent, None, h.at).await? {
         Ok(bound) => bound.heard(h.ts, h.change).await,
         Err(why) => Err(why),
     })
@@ -662,7 +661,7 @@ impl Bound {
     /// before anything else, so no restart loses it, then gives what waits
     /// there oldest first: at once, unless that waits on files, or another
     /// replica is giving it. Else what the person is answered with.
-    pub(crate) async fn heard(self, ts: &str, change: Change<'_>) -> Result<(), String> {
+    pub(crate) async fn heard(&self, ts: &str, change: Change<'_>) -> Result<(), String> {
         let Self { crew, bosses, c, t } = self;
         let id = format!("{}:{}:{ts}", t.workspace, t.channel);
         let (key, at, done) = match change {
@@ -689,29 +688,56 @@ impl Bound {
             conversation: c.id,
             key,
             said_at: ts_instant(at).unwrap_or_else(chrono::Utc::now),
-            workspace: t.workspace,
-            channel: t.channel,
-            thread: t.ts.unwrap_or_default(),
+            workspace: t.workspace.clone(),
+            channel: t.channel.clone(),
+            thread: t.ts.clone().unwrap_or_default(),
             done,
         };
         if let Err(e) = bosses.store.put_line(&line).await {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "what the person did in a boss's Slack thread wasn't kept");
             return Err(person::UNKEPT.into());
         }
-        while let Some(held) = Held::next(&crew, &bosses, c.id).await {
+        while let Some(held) = Held::next(crew, bosses, c.id).await {
+            let (crew, bosses, id) = (Arc::clone(crew), bosses.clone(), c.id);
             if held.waits_on_files() {
                 tokio::spawn(async move {
-                    if held.give().await {
-                        give_waiting(crew, bosses, c.id).await;
-                    }
+                    let then = held.give().await;
+                    give_on(crew, bosses, id, then).await;
                 });
                 break;
             }
-            if !held.give().await {
-                break;
+            match held.give().await {
+                Then::Next => {}
+                Then::Leave => break,
+                again => {
+                    tokio::spawn(give_on(crew, bosses, id, again));
+                    break;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Whether the boss's agent is live here.
+    pub(crate) fn is_live(&self) -> bool {
+        self.crew.service(&self.c.key.agent).is_some()
+    }
+
+    /// Gives what waits once the boss's agent, which isn't live, is, when it
+    /// is starting and that takes no longer than `within`: `false` when it
+    /// isn't back by then. A stopping hub leaves it to another, and is done.
+    pub(crate) async fn given_once_back(self, within: Duration) -> bool {
+        let Self {
+            crew, bosses, c, ..
+        } = self;
+        let back = tokio::select! {
+            () = crew.stopping().cancelled() => return true,
+            back = crew.once_serving(&c.key.agent, within) => back,
+        };
+        if back {
+            give_waiting(crew, bosses, c.id).await;
+        }
+        back
     }
 }
 
@@ -732,8 +758,8 @@ pub(crate) const SWEPT_AFTER: chrono::Duration = chrono::Duration::seconds(10);
 const LINE_WITHIN: Duration = Duration::from_secs(10 * 60);
 /// The longest a message's files are given to download.
 const FILES_WITHIN: Duration = Duration::from_secs(5 * 60);
-/// How often a message is tried with its files before it is given without
-/// those not fetched by then.
+/// How often fetching a message's files may be cut short before it is given
+/// without them.
 const FETCH_TRIES: i32 = 3;
 /// How long a message's files wait for a replica that can reach Slack,
 /// from when one first couldn't.
@@ -742,35 +768,70 @@ const REACHED_WITHIN: chrono::Duration = chrono::Duration::minutes(10);
 /// is told it couldn't be.
 const GIVE_TRIES: i32 = 6;
 const GIVEN_WITHIN: chrono::Duration = chrono::Duration::hours(1);
+/// How long the person is tried to be told something couldn't be given,
+/// before what waits behind it goes ahead.
+const TOLD_WITHIN: chrono::Duration = chrono::Duration::days(1);
+/// How long after a try that failed the next is, times how many failed, and
+/// the longest that gets.
+const AGAIN_AFTER: Duration = Duration::from_secs(5);
+const AGAIN_WITHIN: Duration = Duration::from_secs(60);
 /// The most of the person's words quoted back to them.
 const QUOTED: usize = 120;
 
 /// Gives what waits in the Slack line of each conversation this hub's
 /// bosses run and no replica is giving, once it has waited `waited`: what a
-/// replica that stopped left, each apart from the others.
-pub(crate) async fn sweep(crew: &Arc<CrewHub>, bosses: &Bosses, waited: chrono::Duration) {
+/// replica that stopped left, each in a task of its own, returned.
+pub(crate) async fn sweep(
+    crew: &Arc<CrewHub>,
+    bosses: &Bosses,
+    waited: chrono::Duration,
+) -> Vec<tokio::task::JoinHandle<()>> {
     let store = bosses.store.as_ref();
     let waiting = async { store.lines_waiting(store.now().await? - waited).await };
     match waiting.await {
-        Ok(waiting) => {
-            for conversation in waiting {
-                tokio::spawn(give_waiting(Arc::clone(crew), bosses.clone(), conversation));
-            }
-        }
+        Ok(waiting) => waiting
+            .into_iter()
+            .map(|c| tokio::spawn(give_waiting(Arc::clone(crew), bosses.clone(), c)))
+            .collect(),
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "what waits in bosses' Slack threads couldn't be read");
+            Vec::new()
         }
     }
 }
 
 /// Gives what waits in `conversation`'s Slack line, oldest first, until
-/// nothing does, or it is another replica's or a later try's to give.
+/// nothing does, or it is another replica's or a later sweep's to give.
 async fn give_waiting(crew: Arc<CrewHub>, bosses: Bosses, conversation: Uuid) {
-    while let Some(held) = Held::next(&crew, &bosses, conversation).await {
-        if !held.give().await {
-            return;
+    give_on(crew, bosses, conversation, Then::Next).await;
+}
+
+/// [`give_waiting`], after a try that said what comes `then`.
+async fn give_on(crew: Arc<CrewHub>, bosses: Bosses, conversation: Uuid, mut then: Then) {
+    loop {
+        match then {
+            Then::Next => {}
+            Then::Again(after) => tokio::select! {
+                () = crew.stopping().cancelled() => return,
+                () = tokio::time::sleep(after) => {}
+            },
+            Then::Leave => return,
         }
+        let Some(held) = Held::next(&crew, &bosses, conversation).await else {
+            return;
+        };
+        then = held.give().await;
     }
+}
+
+/// What comes after a try at giving what waits.
+enum Then {
+    /// What waits behind it.
+    Next,
+    /// It again, this long from now: it failed.
+    Again(Duration),
+    /// Nothing here: it is another replica's, or a later sweep's.
+    Leave,
 }
 
 /// Who gives what waits in a conversation's Slack line, here.
@@ -782,12 +843,16 @@ enum Giver {
 }
 
 impl Giver {
-    /// `None` while its agent isn't live here, as while it restarts: another
-    /// replica's to give, or this one's once it is back.
+    /// `None` while its agent isn't live here, as while it restarts, or
+    /// whether it runs it can't be read: another replica's to give, or this
+    /// one's once it can.
     fn of(crew: &CrewHub, c: &Conversation) -> Option<Self> {
         match conversation::running(crew, c) {
             Some((service, _)) => Some(Self::Boss(service)),
-            None => crew.service(&c.key.agent).map(Self::Left),
+            None => crew
+                .service(&c.key.agent)
+                .filter(|_| crew.oversight_read(&c.key.agent))
+                .map(Self::Left),
         }
     }
 
@@ -868,9 +933,9 @@ impl Held {
     }
 
     /// Gives it, its claim renewed meanwhile, and drops it from the line:
-    /// whether what waits behind it is next. What failed stays, its claim
-    /// left to lapse, so it is tried again and nothing goes ahead of it.
-    async fn give(self) -> bool {
+    /// what comes then. What failed stays, claimed until it is tried again,
+    /// so nothing goes ahead of it.
+    async fn give(self) -> Then {
         let conversation = self.c.id;
         let giving: BoxFuture<'_, _> = Box::pin(AssertUnwindSafe(self.given()).catch_unwind());
         let came = tokio::select! {
@@ -878,34 +943,45 @@ impl Held {
             () = self.lapsed() => Ok(Ok(Ok(Came::Lost))),
         };
         let (id, holder) = (self.line.id, self.line.holder);
-        let kept = match came {
-            Ok(Ok(Ok(Came::Given))) => self.store().drop_line(id, holder).await.map(|_| true),
+        let then = match came {
+            Ok(Ok(Ok(Came::Given))) => self.store().drop_line(id, holder).await.map(|_| Then::Next),
             Ok(Ok(Ok(Came::Left { unreached }))) => self
                 .store()
                 .leave_line(id, holder, unreached)
                 .await
-                .map(|_| false),
+                .map(|_| Then::Leave),
             Ok(Ok(Ok(Came::Lost))) => {
                 tracing::warn!(%conversation, "another replica gives what this one was giving a boss from Slack");
-                Ok(false)
+                Ok(Then::Leave)
             }
             Ok(Ok(Err(e))) => {
                 tracing::warn!(%conversation, tries = self.line.tries, error = %format!("{e:#}"), "what the person did in a boss's Slack thread wasn't given: it is tried again");
-                Ok(false)
+                let tries = u32::try_from(self.line.tries).unwrap_or(1);
+                let after = AGAIN_AFTER.saturating_mul(tries).min(AGAIN_WITHIN);
+                self.store()
+                    .renew_line(id, holder, after)
+                    .await
+                    .map(|held| {
+                        if held {
+                            Then::Again(after)
+                        } else {
+                            Then::Leave
+                        }
+                    })
             }
             Ok(Err(_)) => {
                 tracing::error!(%conversation, tries = self.line.tries, "giving what the person did in a boss's Slack thread panicked");
-                Ok(false)
+                Ok(Then::Leave)
             }
             Err(_) => {
                 tracing::error!(%conversation, tries = self.line.tries, "giving what the person did in a boss's Slack thread took too long");
-                Ok(false)
+                Ok(Then::Leave)
             }
         };
-        kept.unwrap_or_else(|e| {
+        then.unwrap_or_else(|e| {
             // Given again once the claim lapses, it is told once all the same.
             tracing::warn!(%conversation, error = %format!("{e:#}"), "a boss's Slack line wasn't brought up to date");
-            false
+            Then::Leave
         })
     }
 
@@ -952,7 +1028,8 @@ impl Held {
     }
 
     /// Tells the person, in the thread, `why` what they did wasn't given,
-    /// quoting it: it stays unless Slack took that.
+    /// quoting it: it stays unless Slack took that, or hasn't for
+    /// [`TOLD_WITHIN`], as when the thread is gone.
     async fn refused(&self, why: &str) -> eyre::Result<Came> {
         let line = &self.line.line;
         let what = match &line.done {
@@ -973,9 +1050,15 @@ impl Held {
             claimed_at: self.line.taken_in_at,
         };
         let text = format!("{why}: “{}”", plain(&clip(&safe(&what), QUOTED)));
-        send(self.giver.service(), &thread, &text, Vec::new())
-            .await
-            .map_err(|e| eyre::eyre!("its person couldn't be told it wasn't given: {e}"))?;
+        if let Err(e) = send(self.giver.service(), &thread, &text, Vec::new()).await {
+            let waited = self.store().now().await? - self.line.taken_in_at;
+            eyre::ensure!(
+                self.line.tries > GIVE_TRIES && waited > TOLD_WITHIN,
+                "its person couldn't be told it wasn't given: {e}"
+            );
+            tracing::error!(conversation = %self.c.id, why, error = %e, "something the person did in a boss's Slack thread was dropped: neither its boss nor its person could be told");
+            return Ok(Came::Given);
+        }
         tracing::warn!(conversation = %self.c.id, why, "something the person did in a boss's Slack thread was told as not given");
         Ok(Came::Given)
     }
@@ -1060,9 +1143,6 @@ impl Held {
             files: Vec::new(),
             missed: files.iter().map(|f| unfetched(&f.name, why)).collect(),
         };
-        if self.line.tries > FETCH_TRIES {
-            return Ok(Ok(none("fetching it was cut short each time")));
-        }
         let key = workforce_common::channels::SurfaceKey::workspace(
             "slack",
             self.line.line.workspace.as_str(),
@@ -1076,6 +1156,17 @@ impl Held {
                 false => Err(Came::Left { unreached: true }),
             });
         };
+        let begun = self
+            .store()
+            .fetching_line(self.line.id, self.line.holder)
+            .await?;
+        match begun {
+            None => return Ok(Err(Came::Lost)),
+            Some(begun) if begun > FETCH_TRIES => {
+                return Ok(Ok(none("fetching it was cut short each time")));
+            }
+            Some(_) => {}
+        }
         let (sent, over) = files.split_at(files.len().min(MAX_PER_MESSAGE));
         let (agent, person) = (&self.c.key.agent, &self.c.key.person);
         let fetching =

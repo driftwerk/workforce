@@ -342,7 +342,7 @@ impl Hands for HubHands {
         let Some(crew) = self.crew.upgrade() else {
             return;
         };
-        super::slack::sweep(&crew, &self.bosses, super::slack::SWEPT_AFTER).await;
+        let _giving = super::slack::sweep(&crew, &self.bosses, super::slack::SWEPT_AFTER).await;
         if let Some(notices) = crew.conversation_notices().cloned() {
             drop(crew);
             notices.sweep().await;

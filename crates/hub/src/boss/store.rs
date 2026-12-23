@@ -1020,11 +1020,17 @@ pub trait BossStore: Send + Sync {
     /// Has `holder`'s claim on the line `id` hold for `lease` from now;
     /// whether it still held.
     async fn renew_line(&self, id: i64, holder: Uuid, lease: Duration) -> Result<bool>;
+    /// Counts that `holder` begins to fetch the files of the line `id`: how
+    /// often that was begun, now included, and neither let go of nor followed
+    /// by [`Self::note_line`]. `None` when `holder` no longer claims it.
+    async fn fetching_line(&self, id: i64, holder: Uuid) -> Result<Option<i32>>;
     /// Keeps what the conversation is to be told of the files of the line
-    /// `id` it can't see; whether `holder` still claims it.
+    /// `id` it can't see, their fetching over; whether `holder` still claims
+    /// it.
     async fn note_line(&self, id: i64, holder: Uuid, missed: &[String]) -> Result<bool>;
-    /// Lets `holder`'s claim on the line `id` go, its try not counted:
-    /// `unreached` when Slack couldn't be reached for its files. Whether
+    /// Lets `holder`'s claim on the line `id` go, its try not counted, nor
+    /// the fetching it had begun: `unreached` when Slack couldn't be reached
+    /// for its files, so none was. Whether
     /// `holder` still claimed it.
     async fn leave_line(&self, id: i64, holder: Uuid, unreached: bool) -> Result<bool>;
     /// Drops the line `id`, given; whether `holder` still claimed it.

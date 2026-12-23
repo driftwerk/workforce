@@ -131,6 +131,8 @@ struct Rows {
     /// its holder's claim holds.
     slack_line: BTreeMap<i64, (SlackLine, Option<DateTime<Utc>>)>,
     line: i64,
+    /// How often fetching a line's files was begun and cut short.
+    fetches: HashMap<i64, i32>,
     update_settings: HashMap<Uuid, UpdateSettings>,
     owed: HashSet<(Uuid, String)>,
     held: BTreeMap<Uuid, Held>,
@@ -1934,28 +1936,39 @@ impl BossStore for MemoryBossStore {
             .is_some())
     }
 
+    async fn fetching_line(&self, id: i64, holder: Uuid) -> Result<Option<i32>> {
+        let mut rows = self.rows.lock();
+        if rows.claimed(id, holder).is_none() {
+            return Ok(None);
+        }
+        let begun = rows.fetches.entry(id).or_default();
+        *begun += 1;
+        Ok(Some(*begun))
+    }
+
     async fn note_line(&self, id: i64, holder: Uuid, missed: &[String]) -> Result<bool> {
-        Ok(self
-            .rows
-            .lock()
-            .claimed(id, holder)
-            .map(|(l, _)| l.missed = Some(missed.to_vec()))
-            .is_some())
+        let mut rows = self.rows.lock();
+        let Some((line, _)) = rows.claimed(id, holder) else {
+            return Ok(false);
+        };
+        line.missed = Some(missed.to_vec());
+        rows.fetches.remove(&id);
+        Ok(true)
     }
 
     async fn leave_line(&self, id: i64, holder: Uuid, unreached: bool) -> Result<bool> {
-        Ok(self
-            .rows
-            .lock()
-            .claimed(id, holder)
-            .map(|(l, held)| {
-                *held = None;
-                l.tries -= 1;
-                if unreached {
-                    l.unfetched_since.get_or_insert_with(Utc::now);
-                }
-            })
-            .is_some())
+        let mut rows = self.rows.lock();
+        let Some((line, held)) = rows.claimed(id, holder) else {
+            return Ok(false);
+        };
+        *held = None;
+        line.tries -= 1;
+        if unreached {
+            line.unfetched_since.get_or_insert_with(Utc::now);
+        } else if let Some(begun) = rows.fetches.get_mut(&id) {
+            *begun = (*begun - 1).max(0);
+        }
+        Ok(true)
     }
 
     async fn drop_line(&self, id: i64, holder: Uuid) -> Result<bool> {
@@ -1963,6 +1976,7 @@ impl BossStore for MemoryBossStore {
         let held = rows.claimed(id, holder).is_some();
         if held {
             rows.slack_line.remove(&id);
+            rows.fetches.remove(&id);
         }
         Ok(held)
     }

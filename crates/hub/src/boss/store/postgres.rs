@@ -2210,10 +2210,24 @@ impl BossStore for PostgresBossStore {
             == 1)
     }
 
+    async fn fetching_line(&self, id: i64, holder: Uuid) -> Result<Option<i32>> {
+        let begun = self
+            .pool
+            .get()
+            .await?
+            .query_opt(
+                "UPDATE slack_line SET fetches = fetches + 1 WHERE id = $1 AND holder = $2 \
+                 RETURNING fetches",
+                &[&id, &holder],
+            )
+            .await?;
+        Ok(begun.map(|row| row.try_get(0)).transpose()?)
+    }
+
     async fn note_line(&self, id: i64, holder: Uuid, missed: &[String]) -> Result<bool> {
         Ok(self
             .changed(
-                "UPDATE slack_line SET missed = $3 WHERE id = $1 AND holder = $2",
+                "UPDATE slack_line SET missed = $3, fetches = 0 WHERE id = $1 AND holder = $2",
                 &[&id, &holder, &serde_json::to_value(missed)?],
             )
             .await?
@@ -2224,6 +2238,7 @@ impl BossStore for PostgresBossStore {
         Ok(self
             .changed(
                 "UPDATE slack_line SET holder = NULL, held_until = NULL, tries = tries - 1, \
+                     fetches = CASE WHEN $3 THEN fetches ELSE GREATEST(fetches - 1, 0) END, \
                      unfetched_since = CASE WHEN $3 THEN COALESCE(unfetched_since, now()) \
                                             ELSE unfetched_since END \
                  WHERE id = $1 AND holder = $2",

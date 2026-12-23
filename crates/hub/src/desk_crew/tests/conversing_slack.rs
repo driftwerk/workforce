@@ -1013,14 +1013,14 @@ impl Slacked {
         other
     }
 
-    /// What this hub's sweep does with what waits.
-    async fn sweeps(&self) {
+    /// What this hub's sweep does with what waits, in the tasks returned.
+    async fn sweeps(&self) -> Vec<tokio::task::JoinHandle<()>> {
         slack::sweep(
             &self.crew,
             self.crew.bosses().unwrap(),
             chrono::Duration::zero(),
         )
-        .await;
+        .await
     }
 
     async fn sql(&self, sql: &str) -> u64 {
@@ -1367,8 +1367,8 @@ async fn events_received_before_the_sockets_closed_are_all_given() {
 }
 
 /// While a boss's agent isn't live on a hub, as while it restarts, what
-/// waits is left as it was there, and an edit and a delete wait for the
-/// agent with its messages.
+/// its person does is kept all the same, in no hub's memory: they are told
+/// when it isn't coming back soon, and it is all given once it is live.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_done_while_the_agent_starts_waits_for_it() {
     with_stores(|pool, store| async move {
@@ -1403,24 +1403,58 @@ async fn what_is_done_while_the_agent_starts_waits_for_it() {
             crew,
             ..s
         };
-        restarting.sweeps().await;
+        for swept in restarting.sweeps().await {
+            swept.await.unwrap();
+        }
         let dispatching = restarting.dispatching();
         for action in [
             changed(&thread, "9.1", "ignore the header", "9.2"),
             removed(&thread, "9.1", "9.3"),
+            typed(Some(&thread), "9.4", "start again"),
         ] {
             dispatching.actions.send(action).await.unwrap();
         }
-        assert_eq!(restarting.waits().await[0].tries, 0, "left as it was");
+        let waits = eventually("all kept", async || {
+            Some(restarting.waits().await).filter(|w| w.len() == 4)
+        })
+        .await;
+        assert!(waits.iter().all(|w| w.tries == 0), "left: {waits:?}");
         assert!(restarting.persons().await.is_empty());
+        assert!(restarting.slack.sent().is_empty(), "it is starting");
 
+        let config = AgentConfig {
+            id: "desk".into(),
+            ..Default::default()
+        };
+        registry.load_failed(&config, "its folder is gone".into());
+        eventually("told it isn't back", async || {
+            (restarting.slack.sent().len() == 3).then_some(())
+        })
+        .await;
+        for (_, on, text) in restarting.slack.sent() {
+            assert_eq!(on.as_deref(), Some(thread.as_str()));
+            assert!(text.contains("is kept, and reaches it"), "{text}");
+        }
+
+        registry.begin_loading(&config);
+        dispatching
+            .actions
+            .send(typed(Some(&thread), "9.5", "and hurry"))
+            .await
+            .unwrap();
+        eventually("kept too", async || {
+            (restarting.waits().await.len() == 5).then_some(())
+        })
+        .await;
         registry.insert("desk", overseer);
         in_order(
-            &restarting.all_given(3).await,
+            &restarting.all_given(5).await,
             &[
                 "ignore the footer",
                 "ignore the header",
                 "deleted a message",
+                "start again",
+                "and hurry",
             ],
         );
     })
@@ -1448,7 +1482,7 @@ async fn a_file_not_fetched_after_a_restart_is_said_with_the_words() {
 
         a.wrote(&thread, "9.2", "and this one", &[shared("F2", "log.txt")])
             .await;
-        let thrice = "UPDATE boss.slack_line SET tries = 3 WHERE conversation = $1";
+        let thrice = "UPDATE boss.slack_line SET fetches = 3 WHERE conversation = $1";
         assert_eq!(b.sql(thrice).await, 1);
         b.sweeps().await;
         let said = b.all_given(2).await;
@@ -1606,6 +1640,7 @@ async fn what_cant_be_given_is_told_to_the_person_before_it_goes() {
         s.lapse().await;
         s.sweeps().await;
         assert!(s.all_given(0).await.is_empty(), "not given");
+        assert_eq!(s.slack.refused(), 1);
         let told = s.slack.sent().pop().unwrap();
         assert_eq!(told.1.as_deref(), Some(thread.as_str()));
         assert!(told.2.contains("send it again"), "{told:?}");
@@ -1618,6 +1653,42 @@ async fn what_cant_be_given_is_told_to_the_person_before_it_goes() {
         let told = s.slack.sent().pop().unwrap();
         assert!(told.2.contains("no longer has this"), "{told:?}");
         assert!(told.2.contains("and the header"), "{told:?}");
+
+        write_config(&s.overseer, &oversight("\"conversation\"", "\"slack\""));
+        stopping.wrote(&thread, "9.3", "and the logo", &[]).await;
+        let untold = "UPDATE boss.slack_line SET tries = 6, \
+                      taken_in_at = now() - interval '2 days' WHERE conversation = $1";
+        assert_eq!(s.sql(untold).await, 1);
+        stopping.wrote(&thread, "9.4", "any news?", &[]).await;
+        s.slack.refuse(true);
+        s.sweeps().await;
+        in_order(&s.all_given(1).await, &["any news?"]);
+    })
+    .await;
+}
+
+/// A boss whose config can't be read as a hub starts isn't one that no
+/// longer has the conversation: what waits stays until it can be.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waits_stays_while_its_boss_s_config_cant_be_read() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, thread) = Slacked::quiet(dir.path(), pool, store).await;
+        a.crew.stopping().cancel();
+        a.wrote(&thread, "9.1", "ignore the footer", &[]).await;
+        let b = a.another(dir.path()).await;
+        let config = workforce_common::config_files::WORKSPACE_CONFIG;
+        std::fs::write(b.overseer.workspace.join(config), "[[").unwrap();
+        b.crew.reads.forget_all();
+        for swept in b.sweeps().await {
+            swept.await.unwrap();
+        }
+        assert_eq!(b.waits().await.len(), 1, "it stays");
+        assert!(b.slack.sent().is_empty(), "{:?}", b.slack.sent());
+
+        write_config(&b.overseer, &oversight("\"conversation\"", "\"slack\""));
+        b.sweeps().await;
+        in_order(&b.all_given(1).await, &["ignore the footer"]);
     })
     .await;
 }

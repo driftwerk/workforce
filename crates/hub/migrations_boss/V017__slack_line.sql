@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS slack_line (
     done            JSONB NOT NULL,
     missed          JSONB,
     tries           INT NOT NULL DEFAULT 0,
+    fetches         INT NOT NULL DEFAULT 0,
     taken_in_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     unfetched_since TIMESTAMPTZ,
     holder          UUID,

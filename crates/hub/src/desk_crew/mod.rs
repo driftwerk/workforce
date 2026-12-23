@@ -1016,6 +1016,12 @@ impl OversightReads {
         }
     }
 
+    /// Whether `agent`'s was ever read, so what [`Self::of`] says of it is
+    /// what its config says, not that it couldn't be read.
+    pub(crate) fn read(&self, agent: &str) -> bool {
+        self.read.lock().contains_key(agent)
+    }
+
     /// Reads `agent`'s again next time.
     pub(crate) fn forget(&self, agent: &str) {
         self.read.lock().remove(agent);
@@ -1310,6 +1316,21 @@ impl CrewHub {
                 false
             }
         }
+    }
+
+    /// Whether `agent`, live here, says in its config.toml how it oversees,
+    /// or that it doesn't: `false` while that can't be read.
+    pub(crate) fn oversight_read(&self, agent: &str) -> bool {
+        self.service(agent).is_some_and(|service| {
+            self.reads.of(&service);
+            self.reads.read(agent)
+        })
+    }
+
+    /// Whether `agent` is live here, waiting up to `within` while it starts.
+    pub(crate) async fn once_serving(&self, agent: &str, within: std::time::Duration) -> bool {
+        let registry = &self.state.registry;
+        registry.wait_until_serving(agent, within).await.is_some()
     }
 
     /// Cancelled once this hub is stopping: it takes on nothing it might

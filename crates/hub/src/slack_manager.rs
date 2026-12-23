@@ -2588,6 +2588,7 @@ pub fn spawn_slack_dispatch_loop(
             sentinel_config: sentinel_config.clone(),
             identity_store: identity_store.clone(),
             claude_chat: claude_chat.is_some(),
+            claims: slack_claim_store.clone(),
         };
         (
             Some(tx),
@@ -2643,20 +2644,7 @@ pub fn spawn_slack_dispatch_loop(
                     &dm_routing,
                 )
                 .filter(|agent| registry.get(agent).is_none());
-                let absent = match absent {
-                    Some(agent) if !drain_token.is_cancelled() => Some(agent),
-                    // Words to a boss are never dropped untold.
-                    #[cfg(feature = "postgres")]
-                    Some(agent) => {
-                        let to_a_boss = match threads::thread_of(&action) {
-                            Some(at) => threads::is_a_boss_s(&registry, at).await,
-                            None => false,
-                        };
-                        to_a_boss.then_some(agent)
-                    }
-                    _ => None,
-                };
-                if let Some(agent) = absent {
+                if let Some(agent) = absent.filter(|_| !drain_token.is_cancelled()) {
                     // In a channel several agents share, another agent may
                     // answer: only a message naming this one hears back.
                     let tells_sender = channel_coordinator.addressed_to(channel, raw_text, &agent);
@@ -2679,38 +2667,6 @@ pub fn spawn_slack_dispatch_loop(
                     };
                     held.hold(&agent, action, reply);
                     continue;
-                }
-            }
-            // A change of a message to a boss whose agent isn't live waits
-            // for it with its messages.
-            #[cfg(feature = "postgres")]
-            if let SlackAction::MessageChanged { .. } | SlackAction::MessageDeleted { .. } = &action
-            {
-                if let Some(at) = threads::thread_of(&action) {
-                    let absent = resolve_agent_for_slack(
-                        true,
-                        at.user,
-                        at.channel,
-                        at.workspace,
-                        &bindings,
-                        &dm_routing,
-                    )
-                    .filter(|agent| registry.get(agent).is_none());
-                    if let Some(agent) = absent {
-                        if threads::is_a_boss_s(&registry, at).await {
-                            let reply = crate::slack_held::Reply {
-                                surface: workspace_surfaces
-                                    .get(at.workspace)
-                                    .or_else(|| surfaces.first())
-                                    .cloned(),
-                                channel: at.channel.to_string(),
-                                thread: Some(at.thread.to_string()),
-                                claim: None,
-                            };
-                            held.hold(&agent, action, reply);
-                            continue;
-                        }
-                    }
                 }
             }
             match action {
