@@ -1061,6 +1061,7 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/identities/{id}/elevate", post(crate::api_handlers::identity::elevate_identity))
         .route("/api/identities/{id}/set-password", post(crate::api_handlers::identity::set_password))
         .route("/api/auth/link-device", post(crate::api_handlers::identity::link_device))
+        .route("/api/identity/directory", get(crate::api_handlers::identity::list_directory))
         .route("/api/identity/teams", get(crate::api_handlers::identity::list_teams).post(crate::api_handlers::identity::create_team))
         .route("/api/identity/teams/{id}", get(crate::api_handlers::identity::get_team).put(crate::api_handlers::identity::update_team).delete(crate::api_handlers::identity::delete_team))
         .route("/api/identity/teams/{id}/members", post(crate::api_handlers::identity::add_team_member))
@@ -13087,21 +13088,15 @@ fn config_refused(
 }
 
 /// `GET /api/agents/{id}/config` — Read agent workspace config.toml, tagged
-/// with the `ETag` a later `If-Match` write names it by.
+/// with the `ETag` a later `If-Match` write names it by, for whoever may read
+/// the agent's detail.
 async fn agent_config_get(
     Path(id): Path<String>,
     Query(query): Query<WsQuery>,
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
-    let _caller = require_scope(
-        &state,
-        &headers,
-        query.token.as_deref(),
-        crate::jwt::SCOPE_AGENTS,
-    )
-    .await?;
-    let service = resolve_agent(&state, &id)?;
+    let service = authorise_agent_read(&state, &headers, query.token.as_deref(), &id).await?;
     let content = read_agent_config(&id, &service.workspace)?.unwrap_or_default();
     Ok((
         [
@@ -13196,7 +13191,7 @@ async fn agent_config_put(
 }
 
 /// `GET /api/agents/{id}/config/revisions` — revision metadata for the
-/// agent's workspace config.toml, newest first. Same scope as the config read.
+/// agent's workspace config.toml, newest first. Same auth as the config read.
 async fn agent_config_revisions_list(
     Path(id): Path<String>,
     Query(query): Query<WsQuery>,
@@ -13204,14 +13199,7 @@ async fn agent_config_revisions_list(
     State(state): State<Arc<GatewayState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     use workforce_orchestrator::workflow_store as ws;
-    let _caller = require_scope(
-        &state,
-        &headers,
-        query.token.as_deref(),
-        crate::jwt::SCOPE_AGENTS,
-    )
-    .await?;
-    let _service = resolve_agent(&state, &id)?;
+    authorise_agent_read(&state, &headers, query.token.as_deref(), &id).await?;
     let store = state.def_store.as_ref().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         Json(serde_json::json!({"error": "revision history requires Postgres"})),
@@ -13236,14 +13224,7 @@ async fn agent_config_revision_get(
     State(state): State<Arc<GatewayState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     use workforce_orchestrator::workflow_store as ws;
-    let _caller = require_scope(
-        &state,
-        &headers,
-        query.token.as_deref(),
-        crate::jwt::SCOPE_AGENTS,
-    )
-    .await?;
-    let _service = resolve_agent(&state, &id)?;
+    authorise_agent_read(&state, &headers, query.token.as_deref(), &id).await?;
     let store = state.def_store.as_ref().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         Json(serde_json::json!({"error": "revision history requires Postgres"})),

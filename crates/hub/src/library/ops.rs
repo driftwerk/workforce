@@ -82,11 +82,12 @@ pub fn reads(kind: Kind, spec: &Value) -> Vec<Uuid> {
     }
 }
 
-/// An item as a reader finds it: what it is, its live spec, what it's wired
-/// to, and the reader's items that use it.
+/// An item as a reader finds it: what it is, whether it's theirs, its live
+/// spec, what it's wired to, and the reader's items that use it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listed {
     pub entry: Entry,
+    pub mine: bool,
     pub spec: Value,
     pub wired: Vec<Value>,
     pub used_by: Vec<Value>,
@@ -97,6 +98,7 @@ impl Listed {
         let mut item = summary(&self.entry);
         item["wired"] = json!(self.wired);
         item["used_by"] = json!(self.used_by);
+        item["mine"] = json!(self.mine);
         if with_spec {
             item["spec"] = self.spec.clone();
         }
@@ -193,6 +195,7 @@ async fn wiring(
     Ok(items
         .into_iter()
         .map(|(entry, spec)| Listed {
+            mine: entry.owner == reader,
             wired: wired(&entry, &spec, &feeds),
             used_by: users
                 .iter()
@@ -239,10 +242,10 @@ fn shown_version(entry: &Entry, reader: &str, asked: i32) -> i32 {
     }
 }
 
-/// `reader`'s view of entry `id`: what it is, whether it's theirs, what
-/// it's wired to and what uses it, its live spec, its latest draft when
-/// that is newer, a feed's data as it is kept now, and when `asked` names
-/// a version, the one of it they're shown.
+/// `reader`'s view of entry `id`: what it is, what it's wired to and what
+/// uses it, its live spec, its latest draft when that is newer, a feed's
+/// data as it is kept now, and when `asked` names a version, the one of it
+/// they're shown.
 pub async fn view(
     store: &dyn LibraryStore,
     reader: &str,
@@ -268,7 +271,6 @@ pub async fn view(
             .map(|spec| json!({ "version": version, "spec": spec })),
         None => None,
     };
-    let mine = entry.owner == reader;
     let data = match entry.kind {
         Kind::Feed => {
             let at = Utc::now();
@@ -294,7 +296,6 @@ pub async fn view(
     .ok_or_else(|| Refusal::Missing(MISSING.into()))?;
     Ok(json!({
         "entry": listed.json(false),
-        "mine": mine,
         "spec": live,
         "draft": draft,
         "shown": shown,
@@ -413,8 +414,9 @@ pub async fn read_feeds(
 }
 
 /// The owner publishes `version` of entry `id` (its latest when none), or
-/// takes it back to draft. A feed's inputs are checked again, as the
-/// version it will run may read others than the one it runs now.
+/// takes it back to draft. A feed's inputs and a widget's feeds are
+/// checked again, as the version published may read others than the one
+/// live now, and its feeds may have changed since it was saved.
 pub async fn publish(
     store: &dyn LibraryStore,
     owner: &str,
@@ -437,6 +439,18 @@ pub async fn publish(
             "\"{}\" has versions 1 to {}; there's no version {v}.",
             entry.name, entry.head
         )));
+    }
+    if let (Kind::Widget, Some(v)) = (entry.kind, version) {
+        let spec = store
+            .version(id, v)
+            .await
+            .map_err(|e| unreadable(&e))?
+            .ok_or_else(|| Refusal::Missing(NOT_YOURS.into()))?
+            .spec;
+        let spec = widget::validate(&spec).map_err(Refusal::Invalid)?;
+        widget::checked(store, owner, &spec, entry.shared)
+            .await
+            .map_err(Refusal::Invalid)?;
     }
     if let (Kind::Feed, Some(v)) = (entry.kind, version) {
         let spec = store

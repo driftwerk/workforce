@@ -1559,6 +1559,57 @@ async fn the_list_says_what_each_item_is_wired_to_and_what_uses_it() {
     assert!(after.iter().any(|i| i.entry.id == shaped.id));
 }
 
+#[tokio::test]
+async fn a_widget_s_feeds_are_checked_again_as_it_is_published() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let base = saved(
+        store,
+        &Draft {
+            shared: true,
+            ..draft(ANN, "Base", counted())
+        },
+        0,
+    )
+    .await;
+    ops::publish(store, ANN, base.id, None, false)
+        .await
+        .unwrap();
+    let made = fx
+        .call(ANN, "library.save_widget", json!({ "name": "Chart", "shared": true, "parts": [{ "feed": base.id, "view": { "kind": "bars", "label": "day", "value": "n" } }] }))
+        .await;
+    assert!(made.success, "{:?}", made.error);
+    let id = Uuid::parse_str(made.output["item"]["id"].as_str().unwrap()).unwrap();
+
+    let mine = |items: &[ops::Listed]| {
+        items
+            .iter()
+            .find(|i| i.entry.id == base.id)
+            .map(|i| i.json(false)["mine"].clone())
+    };
+    let anns = ops::list(store, ANN, &Filter::default()).await.unwrap();
+    assert_eq!(mine(&anns), Some(json!(true)));
+    let bobs = ops::list(store, BOB, &Filter::default()).await.unwrap();
+    assert_eq!(mine(&bobs), Some(json!(false)));
+
+    saved(
+        store,
+        &Draft {
+            id: Some(base.id),
+            ..draft(ANN, "Base", counted())
+        },
+        1,
+    )
+    .await;
+    let unshared = ops::publish(store, ANN, id, None, false).await.unwrap_err();
+    assert!(String::from(unshared).contains("isn't shared"));
+
+    store.delete(ANN, base.id, at(2)).await.unwrap();
+    let gone = ops::publish(store, ANN, id, None, false).await.unwrap_err();
+    assert!(String::from(gone).contains("isn't one of yours"));
+    assert!(ops::publish(store, ANN, id, None, true).await.is_ok());
+}
+
 /// A published widget of Ann's over a feed of hers, both shared when
 /// `shared`.
 async fn a_shown_widget(fx: &Fixture, shared: bool) -> (Uuid, Entry) {
@@ -1693,7 +1744,7 @@ async fn others_are_shown_what_is_published_and_its_owner_the_version_asked() {
     .await;
 
     let theirs = ops::view(store, BOB, widget.id, Some(2)).await.unwrap();
-    assert_eq!(theirs["mine"], false);
+    assert_eq!(theirs["entry"]["mine"], false);
     assert_eq!(theirs["shown"]["version"], 1);
     assert_eq!(theirs["shown"]["spec"]["parts"][0]["view"]["x"], "day");
     let shown = inline::show(store, BOB, widget.id, Some(2), true)
@@ -1702,7 +1753,7 @@ async fn others_are_shown_what_is_published_and_its_owner_the_version_asked() {
     assert!(shown["line"].as_str().unwrap().ends_with(" v=1}"));
 
     let own = ops::view(store, ANN, widget.id, Some(2)).await.unwrap();
-    assert_eq!(own["mine"], true);
+    assert_eq!(own["entry"]["mine"], true);
     assert_eq!(own["shown"]["version"], 2);
     assert_eq!(own["shown"]["spec"]["parts"][0]["view"]["x"], "n");
     assert!(ops::view(store, ANN, widget.id, None).await.unwrap()["shown"].is_null());

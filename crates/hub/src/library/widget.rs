@@ -15,7 +15,7 @@ pub const MAX_PARTS: usize = 12;
 pub const MAX_KEY: usize = 64;
 pub const MAX_HTML: usize = 65536;
 const MAX_SERIES: usize = 8;
-const VIEW_KINDS: [&str; 9] = [
+pub const VIEW_KINDS: [&str; 9] = [
     "stat", "chart", "table", "bars", "chips", "text", "stages", "flow", "custom",
 ];
 const CHART_KINDS: [&str; 5] = ["pie", "bar", "line", "area", "scatter"];
@@ -154,9 +154,15 @@ impl WidgetSpec {
     }
 }
 
+/// `s` trimmed as JavaScript's `String.prototype.trim` trims it: Rust's
+/// `trim` also takes U+0085 and leaves U+FEFF.
+fn js_trim(s: &str) -> &str {
+    s.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+}
+
 /// A trimmed label cut to `MAX_LABEL` characters, or none when there's no text.
 fn label(v: Option<&Value>) -> Option<String> {
-    let trimmed = v?.as_str()?.trim();
+    let trimmed = js_trim(v?.as_str()?);
     match trimmed.chars().count() {
         0 => None,
         n if n > MAX_LABEL => Some(
@@ -274,7 +280,7 @@ fn view(at: &str, given: Option<&Value>) -> Result<View, String> {
 fn custom(at: &str, html: Option<&Value>) -> Result<View, String> {
     let html = html
         .and_then(Value::as_str)
-        .filter(|h| !h.trim().is_empty())
+        .filter(|h| !js_trim(h).is_empty())
         .ok_or_else(|| format!("{at}: a custom view needs its \"html\""))?;
     match html.chars().count() > MAX_HTML {
         true => Err(format!(

@@ -3,6 +3,7 @@
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 
+import { RichHostProvider } from "./host";
 import styles from "./styles.css?raw";
 import { WfWidget } from "./WfWidget";
 import { validateWidget, type FeedFrame, type WidgetSpec } from "./widget";
@@ -73,6 +74,18 @@ describe("WfWidget", () => {
     expect(screen.getByText("This widget needs the column ‘month’, which its feed no longer has.")).not.toBeNull();
     expect(screen.getByText(/made with custom code/)).not.toBeNull();
     expect(screen.getAllByText("Showing the first 2,000 rows.")).toHaveLength(2);
+  });
+
+  it("never fetches a remote image a feed's text names, even where the host draws them", () => {
+    const spec = widget([{ feed: MONEY, view: { kind: "text", text: "summary" } }]);
+    const frame: FeedFrame = { ...money, rows: [["", 0, "", "Look ![a pixel](https://example.com/pixel.png)"]] };
+    const { container } = render(
+      <RichHostProvider host={{ remoteImages: "render" }}>
+        <WfWidget spec={spec} frames={{ [MONEY]: frame }} />
+      </RichHostProvider>,
+    );
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("a.wf-remote-image")?.getAttribute("href")).toBe("https://example.com/pixel.png");
   });
 
   it("draws a chart part with the chart block", async () => {
