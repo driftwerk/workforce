@@ -238,7 +238,7 @@ impl Holding for ScheduledJobs {
     ) -> Result<Tally> {
         let mut tally = Self::jobs_held(cx, who).await?;
         match to {
-            Some(_) => tally.items.extend(Self::runs_kept(cx, who).await?),
+            Some(_) => tally.notes = Self::runs_kept(cx, who).await?,
             None => tally.absorb(Self::runs_elsewhere(cx, who).await?),
         }
         if !apply {

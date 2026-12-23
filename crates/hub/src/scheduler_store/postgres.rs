@@ -210,6 +210,9 @@ impl JobStore for PostgresJobStore {
             }
             JobChange::Merged { jobs, names, to } => {
                 let tx = conn.transaction().await?;
+                // Locked by id, as an erase locks them.
+                let mut jobs: Vec<_> = jobs.iter().collect();
+                jobs.sort_by(|(a, _), (b, _)| a.id.cmp(&b.id));
                 for (job, fields) in jobs {
                     self.update_fields(&tx, job, fields, None).await?;
                 }
@@ -250,7 +253,11 @@ impl JobStore for PostgresJobStore {
                     &[&self.agent_id, &names],
                 )
                 .await?;
-                self.rewrite_old_run_log(|run| change.keeps(run)).await?;
+                let gone = JobChange::Erased {
+                    jobs: &theirs,
+                    names,
+                };
+                self.rewrite_old_run_log(|run| gone.keeps(run)).await?;
                 tx.commit().await?;
                 Ok(())
             }
