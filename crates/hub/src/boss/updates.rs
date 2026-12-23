@@ -373,8 +373,8 @@ pub(crate) async fn said(
     )))
 }
 
-/// Whether the turn of `c` now running was given the person's own words:
-/// a change of theirs, or their roundup now, is theirs to ask for alone.
+/// Whether the turn of `c` now running was given the person's own words
+/// alone: a change of theirs, or their roundup now, is theirs to ask for.
 pub(crate) async fn heard(store: &dyn BossStore, c: &Conversation) -> bool {
     store
         .heard(c.id, &c.latest_turn())

@@ -845,14 +845,17 @@ impl BossStore for MemoryBossStore {
                 .notices(conversation)
                 .filter(|n| {
                     n.state == NoticeState::Done
-                        && n.notice.kind == NoticeKind::Person
                         && n.given_turn.as_deref().is_some_and(|given| {
                             crate::boss::newer_word::given_to_turn(given, from)
                         })
                 })
                 .map(|n| {
-                    n.state = NoticeState::Given;
                     n.given_turn = Some(to.into());
+                    n
+                })
+                .filter(|n| n.notice.kind == NoticeKind::Person)
+                .map(|n| {
+                    n.state = NoticeState::Given;
                     n.done_at = None;
                 })
                 .count(),
@@ -894,13 +897,19 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn heard(&self, conversation: Uuid, turn: &str) -> Result<bool> {
-        Ok(self.rows.lock().inbox.values().any(|n| {
-            n.notice.conversation == conversation
-                && n.notice.kind == NoticeKind::Person
-                && n.given_turn
-                    .as_deref()
-                    .is_some_and(|given| super::super::newer_word::given_to_turn(given, turn))
-        }))
+        let rows = self.rows.lock();
+        let mut given = rows
+            .inbox
+            .values()
+            .filter(|n| {
+                n.notice.conversation == conversation
+                    && n.given_turn
+                        .as_deref()
+                        .is_some_and(|given| super::super::newer_word::given_to_turn(given, turn))
+            })
+            .map(|n| n.notice.kind)
+            .peekable();
+        Ok(given.peek().is_some() && given.all(|kind| kind == NoticeKind::Person))
     }
 
     async fn person_words(&self, conversation: Uuid, since: DateTime<Utc>) -> Result<Vec<Notice>> {
