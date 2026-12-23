@@ -1,8 +1,9 @@
-//! Approvals and plans in the person's Needs you list (DW-972 §6): one item
-//! a card of an agent's grouped asks, one a plan's revision waiting on
-//! their go-ahead. Each is decided only by its own decisions: answered
-//! with them, never dismissed, left to Desk or taken back, and settled
-//! once nothing of it waits.
+//! Approvals, plans and requests to talk in the person's Needs you list
+//! (DW-972 §6, DW-1020): one item a card of an agent's grouped asks, one a
+//! plan's revision waiting on their go-ahead, one an agent's request to
+//! talk to an agent on another hub. Each is decided only by its own
+//! decisions: answered with them, never dismissed, left to Desk or taken
+//! back, and settled once nothing of it waits.
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -16,6 +17,8 @@ use crate::plan::{Plan, PlanState};
 pub const CARD_KEY: &str = "approval-card:";
 /// What the key of a plan revision's item starts with.
 pub const PLAN_KEY: &str = "plan:";
+/// What the key of a request to talk's item starts with.
+pub const TALK_KEY: &str = "agent-talk:";
 
 pub const APPROVE_ALL: &str = "Approve all";
 pub const DENY_ALL: &str = "Deny all";
@@ -25,6 +28,8 @@ pub const KEEP_PLAN: &str = "Keep the plan as it is";
 pub const ALLOW: &str = "Allow";
 pub const NO: &str = "No";
 pub const ALLOW_EVERYONE: &str = "Allow for everyone";
+pub const ALLOW_ONCE: &str = "Allow once";
+pub const ALLOW_PAIR: &str = "Allow for this pair";
 
 /// Why its boss never decides one, even at Act fully: so its answers are
 /// always offered.
@@ -82,6 +87,21 @@ const CHANGE_OFFERS: &[Offer] = &[
     },
 ];
 
+const TALK_OFFERS: &[Offer] = &[
+    Offer {
+        label: ALLOW_ONCE,
+        then: "They talk this once.",
+    },
+    Offer {
+        label: ALLOW_PAIR,
+        then: "These two may talk from now on, without asking.",
+    },
+    Offer {
+        label: NO,
+        then: "They don't talk, and the agent doesn't ask again today.",
+    },
+];
+
 /// One card of grouped asks: its batch, its message, and when it began.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,15 +127,24 @@ pub enum CardAsks {
     Grant { everyone: bool },
 }
 
+/// A request to talk: its talk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TalkRef {
+    pub id: Uuid,
+}
+
 /// What the person's answer to an item decided only by its own decisions
-/// says: its requests or plan approved or turned down, or a skill's grant
-/// allowed, for everyone too, or not.
+/// says: its requests or plan approved or turned down, a skill's grant
+/// allowed, for everyone too, or not, or a request to talk allowed once,
+/// for its pair, or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Approve,
     Deny,
     Allow,
     ForEveryone,
+    ForThePair,
     No,
 }
 
@@ -127,6 +156,7 @@ pub const GRANT_REFUSAL: &str = "Allow or No here, or answer it on its card.";
 pub enum Decided {
     Card(CardRef),
     Plan(PlanRef),
+    Talk(TalkRef),
 }
 
 impl CardRef {
@@ -159,14 +189,24 @@ impl PlanRef {
     }
 }
 
+impl TalkRef {
+    /// Its item's key, one word after its family as a card's is.
+    pub fn key(&self) -> String {
+        format!("{TALK_KEY}_{}", self.id.simple())
+    }
+}
+
 impl Decided {
     /// What the item keyed `key` is about, when it is decided only by its
     /// own decisions.
     pub fn of(key: &str) -> Option<Self> {
-        match key.strip_prefix(CARD_KEY) {
-            Some(rest) => card_of(rest).map(Self::Card),
-            None => plan_of(key.strip_prefix(PLAN_KEY)?).map(Self::Plan),
+        if let Some(rest) = key.strip_prefix(CARD_KEY) {
+            return card_of(rest).map(Self::Card);
         }
+        if let Some(rest) = key.strip_prefix(TALK_KEY) {
+            return talk_of(rest).map(Self::Talk);
+        }
+        plan_of(key.strip_prefix(PLAN_KEY)?).map(Self::Plan)
     }
 
     /// What the person's `answer` decides of it; none for an answer that
@@ -181,6 +221,9 @@ impl Decided {
             Self::Card(_) if said(ALLOW_EVERYONE) => Some(Verdict::ForEveryone),
             Self::Plan(_) if said(APPROVE_PLAN) || said(APPROVE_CHANGE) => Some(Verdict::Approve),
             Self::Plan(_) if said(KEEP_PLAN) => Some(Verdict::Deny),
+            Self::Talk(_) if said(ALLOW_ONCE) => Some(Verdict::Allow),
+            Self::Talk(_) if said(ALLOW_PAIR) => Some(Verdict::ForThePair),
+            Self::Talk(_) if said(NO) => Some(Verdict::No),
             _ => None,
         }
     }
@@ -190,6 +233,7 @@ impl Decided {
         match self {
             Self::Card(_) => "Approve all or deny all here, or pick some on the card.",
             Self::Plan(_) => "Approve it here, or open the plan to change it.",
+            Self::Talk(_) => "Allow it once, for this pair, or say no.",
         }
     }
 }
@@ -212,6 +256,12 @@ fn plan_of(rest: &str) -> Option<PlanRef> {
     Some(PlanRef {
         id: Uuid::parse_str(id).ok()?,
         revision: revision.parse().ok()?,
+    })
+}
+
+fn talk_of(rest: &str) -> Option<TalkRef> {
+    Some(TalkRef {
+        id: Uuid::try_parse(rest.strip_prefix('_')?).ok()?,
     })
 }
 
@@ -273,6 +323,33 @@ pub fn plan_item(plan: &Plan, asked: &Asked<'_>) -> NewItem {
         Some(_) => CHANGE_OFFERS,
     };
     item(&plan.boss, at.key(), asked, offers)
+}
+
+/// The item of the request to talk `talk`, kept by `boss`.
+pub fn talk_item(boss: &str, talk: TalkRef, asked: &Asked<'_>) -> NewItem {
+    item(boss, talk.key(), asked, TALK_OFFERS)
+}
+
+/// Where a request to talk that no longer waits went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TalkSettled {
+    Declined,
+    Lapsed,
+    AllowedOnce,
+    AllowedPair,
+    Gone,
+}
+
+/// How a request to talk closes, settled as `settled` says.
+pub fn talk_settled(settled: TalkSettled) -> (ClosedBy, String) {
+    let (by, why) = match settled {
+        TalkSettled::Declined => (ClosedBy::Person, "You said no."),
+        TalkSettled::AllowedOnce => (ClosedBy::Person, "You allowed it once."),
+        TalkSettled::AllowedPair => (ClosedBy::Person, "You allowed this pair."),
+        TalkSettled::Lapsed => (ClosedBy::Lapsed, "It lapsed."),
+        TalkSettled::Gone => (ClosedBy::Lapsed, "The request is gone."),
+    };
+    (by, why.into())
 }
 
 /// How a card whose requests are all settled closes: the person's, when
@@ -497,6 +574,55 @@ mod tests {
             Decided::of(&change.dedupe_key),
             Some(Decided::Plan(PlanRef { revision: 3, .. }))
         ));
+    }
+
+    #[test]
+    fn a_request_to_talk_is_allowed_once_for_its_pair_or_not() {
+        let at = TalkRef { id: Uuid::new_v4() };
+        assert_eq!(Decided::of(&at.key()), Some(Decided::Talk(at)));
+        assert_eq!(Decided::of("agent-talk:_nope"), None);
+        assert_eq!(Decided::of("agent-talk:"), None);
+        assert_eq!(
+            workforce_common::financial::masked_text(&at.key()),
+            at.key()
+        );
+        assert_eq!(NeedsFrom::of(&at.key()), NeedsFrom::Agents);
+        let t = Decided::Talk(at);
+        assert_eq!(t.verdict(" allow once"), Some(Verdict::Allow));
+        assert_eq!(t.verdict(ALLOW_PAIR), Some(Verdict::ForThePair));
+        assert_eq!(t.verdict("no"), Some(Verdict::No));
+        assert_eq!(t.verdict(ALLOW), None);
+        assert_eq!(t.verdict(APPROVE_ALL), None);
+        assert_eq!(Decided::Card(card()).verdict(ALLOW_PAIR), None);
+
+        let new = talk_item("desk", at, &asked());
+        assert_eq!(NeedsKind::of(&new), Some(NeedsKind::Approval));
+        assert_eq!(new.options, [ALLOW_ONCE, ALLOW_PAIR, NO]);
+        assert!(new.cant_decide.is_some(), "only the person decides it");
+        let mut i = crate::needs_you::test_item(Some(NeedsKind::Approval));
+        i.dedupe_key = new.dedupe_key.clone();
+        let n = needs_item(&i, true, Utc::now()).unwrap();
+        assert_eq!((n.talk, n.approval, n.plan), (Some(at), None, None));
+        let v = serde_json::to_value(&n).unwrap();
+        assert_eq!(v["talk"]["id"], at.id.to_string());
+    }
+
+    #[test]
+    fn a_settled_request_to_talk_closes_saying_what_became_of_it() {
+        assert_eq!(
+            talk_settled(TalkSettled::AllowedPair),
+            (ClosedBy::Person, "You allowed this pair.".into())
+        );
+        assert_eq!(
+            talk_settled(TalkSettled::AllowedOnce),
+            (ClosedBy::Person, "You allowed it once.".into())
+        );
+        assert_eq!(
+            talk_settled(TalkSettled::Declined),
+            (ClosedBy::Person, "You said no.".into())
+        );
+        assert_eq!(talk_settled(TalkSettled::Lapsed).0, ClosedBy::Lapsed);
+        assert_eq!(talk_settled(TalkSettled::Gone).0, ClosedBy::Lapsed);
     }
 
     #[test]

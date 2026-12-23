@@ -25,7 +25,7 @@ use tracing::warn;
 use uuid::Uuid;
 use workforce_desk::Desk;
 
-use super::{changed, linked, By, Choice, PgTalks, Settings, Stop, TalkError};
+use super::{decided, By, Choice, PgTalks, Settings, Stop, TalkError};
 use crate::gateway::{resolve_caller_context, AuthFailure, GatewayState};
 
 struct Routes {
@@ -147,9 +147,8 @@ macro_rules! reader {
     };
 }
 
-/// `done`'s answer, `key` naming it, once the person's Desks are told
-/// their talks changed and this replica's driver is woken for what it may
-/// now send.
+/// `done`'s answer, `key` naming it, once what the person did is
+/// [`decided`].
 async fn told<T: serde::Serialize>(
     person: &str,
     key: &str,
@@ -157,8 +156,7 @@ async fn told<T: serde::Serialize>(
 ) -> Response {
     match done {
         Ok(value) => {
-            changed(person).await;
-            super::driver::kick();
+            decided(person).await;
             Json(json!({ key: value })).into_response()
         }
         Err(e) => failed(e),
@@ -189,18 +187,17 @@ async fn decide(
     Json(body): Json<Decide>,
 ) -> Response {
     let (person, store) = reader!(r, h, q);
-    let now = Utc::now();
-    let origin = match body.choice {
-        Choice::No => None,
-        Choice::Once | Choice::Pair => match store.talk(&person, id, i32::MAX, now).await {
-            Ok((talk, _)) => linked(&r.state, &r.desk, &person, &talk.hub).await,
-            Err(e) => return failed(e),
-        },
-    };
-    let decided = store
-        .decide(&person, id, body.choice, body.until, origin.as_deref(), now)
-        .await;
-    told(&person, "talk", decided).await
+    let answered = super::decide(
+        &r.state,
+        &r.desk,
+        &store,
+        &person,
+        id,
+        body.choice,
+        body.until,
+    )
+    .await;
+    told(&person, "talk", answered).await
 }
 
 async fn say(

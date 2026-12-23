@@ -523,3 +523,36 @@ pub(crate) async fn changed(person: &str) {
         .await;
     }
 }
+
+/// [`changed`] by the person: their requests to talk in Needs you kept in
+/// step, and this replica's driver woken for what it may now send.
+pub(crate) async fn decided(person: &str) {
+    changed(person).await;
+    crate::desk_crew::approvals_moved();
+    driver::kick();
+}
+
+/// `person`'s answer `choice` to their request `id`, a pair's OK running
+/// `until` then: allowing needs the request's hub linked, its origin the
+/// pair's.
+pub(crate) async fn decide(
+    state: &crate::gateway::GatewayState,
+    desk: &workforce_desk::Desk,
+    store: &PgTalks,
+    person: &str,
+    id: Uuid,
+    choice: Choice,
+    until: Option<DateTime<Utc>>,
+) -> Result<Talk, TalkError> {
+    let now = Utc::now();
+    let origin = match choice {
+        Choice::No => None,
+        Choice::Once | Choice::Pair => {
+            let (talk, _) = store.talk(person, id, i32::MAX, now).await?;
+            linked(state, desk, person, &talk.hub).await
+        }
+    };
+    store
+        .decide(person, id, choice, until, origin.as_deref(), now)
+        .await
+}
