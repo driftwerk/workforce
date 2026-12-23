@@ -69,6 +69,8 @@ pub enum Category {
     IdentityRecord,
     RemoteMcpTokens,
     Devices,
+    /// The phones paired with the person's Desk, and offers to pair one.
+    DeskPhones,
     ChannelAllowlist,
     Teams,
     RoleGrants,
@@ -118,10 +120,11 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 39] = [
+    pub const ALL: [Category; 40] = [
         Self::IdentityRecord,
         Self::RemoteMcpTokens,
         Self::Devices,
+        Self::DeskPhones,
         Self::ChannelAllowlist,
         Self::Teams,
         Self::RoleGrants,
@@ -168,7 +171,7 @@ impl Category {
         let (merge, delete) = match self {
             Self::IdentityRecord => (M::Move, D::Erase),
             Self::RemoteMcpTokens => (M::Revoke, D::Erase),
-            Self::Devices => (M::Move, D::Erase),
+            Self::Devices | Self::DeskPhones => (M::Move, D::Erase),
             Self::ChannelAllowlist => (M::Keep, D::Erase),
             Self::Teams => (M::Move, D::Erase),
             Self::RoleGrants
@@ -227,6 +230,7 @@ impl Category {
             Self::IdentityRecord
             | Self::RemoteMcpTokens
             | Self::Devices
+            | Self::DeskPhones
             | Self::ChannelAllowlist
             | Self::Teams
             | Self::RoleGrants
@@ -253,6 +257,7 @@ impl Category {
             Self::Sessions | Self::SubagentJobs => SuspendRule::Stop,
             Self::RemoteMcpTokens
             | Self::Devices
+            | Self::DeskPhones
             | Self::Approvals
             | Self::HeartbeatChecks
             | Self::LearningPlans => SuspendRule::Refuse,
@@ -299,6 +304,7 @@ impl Category {
             Self::IdentityRecord => "identity_record",
             Self::RemoteMcpTokens => "remote_mcp_tokens",
             Self::Devices => "devices",
+            Self::DeskPhones => "desk_phones",
             Self::ChannelAllowlist => "channel_allowlist",
             Self::Teams => "teams",
             Self::RoleGrants => "role_grants",
@@ -854,29 +860,6 @@ pub trait OwnedRows: Send + Sync {
     /// Moves what `from` has to `into`, renaming what `into` has taken.
     async fn reassign(&self, from: &str, into: &str) -> Result<()>;
     async fn forget(&self, owner: &str) -> Result<()>;
-
-    /// How many rows `who` has, by every name they go by.
-    async fn held_by(&self, who: &Person) -> Result<usize> {
-        let mut held = 0u64;
-        for name in &who.names {
-            held += self.held(name).await?;
-        }
-        Ok(usize::try_from(held).unwrap_or(usize::MAX))
-    }
-
-    async fn reassign_all(&self, from: &Person, into: &Person) -> Result<()> {
-        for name in &from.names {
-            self.reassign(name, &into.key()).await?;
-        }
-        Ok(())
-    }
-
-    async fn forget_all(&self, who: &Person) -> Result<()> {
-        for name in &who.names {
-            self.forget(name).await?;
-        }
-        Ok(())
-    }
 }
 
 /// One store keyed by identity.
@@ -930,6 +913,7 @@ pub fn pausable(category: Category) -> Option<&'static dyn Pausable> {
         Category::IdentityRecord
         | Category::RemoteMcpTokens
         | Category::Devices
+        | Category::DeskPhones
         | Category::ChannelAllowlist
         | Category::Teams
         | Category::RoleGrants
@@ -971,6 +955,7 @@ pub fn holding(category: Category) -> &'static dyn Holding {
         Category::IdentityRecord => &access::IdentityRecord,
         Category::RemoteMcpTokens => &access::RemoteMcpTokens,
         Category::Devices => &access::Devices,
+        Category::DeskPhones => &records::DESK_PHONES,
         Category::ChannelAllowlist => &access::ChannelAllowlist,
         Category::Teams => &access::Teams,
         Category::RoleGrants => &access::RoleGrants,

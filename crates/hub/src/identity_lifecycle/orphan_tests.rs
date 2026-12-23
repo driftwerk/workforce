@@ -744,6 +744,7 @@ fn a_hand_over_moves_personal_content_only_when_asked_and_never_carries_access()
         Category::LlmRoutes,
         Category::RemoteMcpTokens,
         Category::Devices,
+        Category::DeskPhones,
         Category::ChannelAllowlist,
         Category::Teams,
     ] {

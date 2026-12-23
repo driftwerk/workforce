@@ -932,10 +932,12 @@ async fn a_delete_moves_only_the_persons_own_jobs_and_releases_others_that_name_
     assert!(crate::scheduler::is_own(&untouched));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_merge_revokes_a_device_the_target_already_has_one_of() {
+/// The install's paired devices, and how to pair one more.
+fn pairing() -> (
+    Arc<workforce_pairing::DevicePairingService>,
+    impl Fn(&str) -> workforce_pairing::ApprovedDevice,
+) {
     use workforce_pairing::{DevicePairingService, PairingConfig, SqlitePairingStore};
-    let mut hub = hub().await;
     let devices = Arc::new(DevicePairingService::new(
         Arc::new(SqlitePairingStore::in_memory().unwrap()),
         PairingConfig {
@@ -943,12 +945,20 @@ async fn a_merge_revokes_a_device_the_target_already_has_one_of() {
             ..PairingConfig::default()
         },
     ));
-    let pair = |name: &str| {
-        let request = devices
+    let pairs = Arc::clone(&devices);
+    let pair = move |name: &str| {
+        let request = pairs
             .initiate(name, vec![], None, None, None, None)
             .unwrap();
-        devices.approve(&request.code, "admin").unwrap().0
+        pairs.approve(&request.code, "admin").unwrap().0
     };
+    (devices, pair)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_revokes_a_device_the_target_already_has_one_of() {
+    let mut hub = hub().await;
+    let (devices, pair) = pairing();
     let (phone, theirs) = (pair("alice's phone"), pair("bob's phone"));
     hub.lifecycle_mut().devices = Some(Arc::clone(&devices));
     let alice =
@@ -1690,11 +1700,13 @@ async fn a_delete_erases_desks_activity_and_its_screenshots_at_once() {
 }
 
 /// Phones paired with Desk follow a merge with their keys, and a delete
-/// erases them; a dry run touches neither.
+/// erases them, removed ones too, and nobody else's; a dry run touches
+/// neither.
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn a_merge_moves_a_persons_phones_and_a_delete_erases_them() {
-    use workforce_desk::phone_store::{hash_secret, NewPhone, PhoneKeys};
+    use workforce_desk::phone_store::NewPhone;
+    use workforce_phone_link::{LinkKeys, Secret};
     workforce_postgres::test_support::with_test_pool(
         workforce_desk::store::build_pool,
         |pool| async move {
@@ -1703,31 +1715,38 @@ async fn a_merge_moves_a_persons_phones_and_a_delete_erases_them() {
             crate::desk_driver::install_desk_for_test(desk.clone());
             let store = desk.store();
             hub.lifecycle_mut().desk_phones = Some(Arc::new(crate::desk_phones::LifecyclePhones));
-            let (alice, bob) = (hub.person("Alice", "U-A"), hub.person("Bob", "U-B"));
+            let (alice, bob, carol) = (
+                hub.person("Alice", "U-A"),
+                hub.person("Bob", "U-B"),
+                hub.person("Carol", "U-C"),
+            );
             let admin = hub.admin();
-            let secret = hash_secret(b"one time");
-            let offer = store
-                .phone_offer_put(&alice.id.to_string(), &secret)
+            let paired = async |person: &Identity| {
+                let person = person.id.to_string();
+                let offer = store.phone_offer_put(&person, &Secret::generate()).await;
+                let offer = offer.unwrap().id;
+                store.phone_offer_claim(offer).await.unwrap();
+                let new = NewPhone {
+                    name: "Pocket".into(),
+                    link_key: LinkKeys::generate().unwrap().public(),
+                    approval_key: None,
+                    pass: Secret::generate(),
+                    may_run: false,
+                };
+                store
+                    .phone_pair(&person, offer, &new)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            let removed = paired(&alice).await;
+            assert!(store
+                .phone_remove(&removed.person, removed.id)
                 .await
-                .unwrap();
-            store.phone_offer_claim(offer.id, &secret).await.unwrap();
-            let phone = store
-                .phone_pair(
-                    offer.id,
-                    &NewPhone {
-                        name: "Pocket".into(),
-                        keys: PhoneKeys {
-                            link: [1; 32],
-                            approval: None,
-                        },
-                        pass_hash: hash_secret(b"pass"),
-                        may_run: false,
-                    },
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            let devices = |report: &Report| Hub::category(report, Category::Devices).tally.count;
+                .unwrap());
+            let phone = paired(&alice).await;
+            let carols = paired(&carol).await;
+            let phones = |report: &Report| Hub::category(report, Category::DeskPhones).tally.count;
 
             let merged = hub
                 .lifecycle
@@ -1735,10 +1754,15 @@ async fn a_merge_moves_a_persons_phones_and_a_delete_erases_them() {
                 .await
                 .unwrap();
             assert!(merged.complete, "{merged:#?}");
-            assert_eq!(devices(&merged), 2, "the phone and its offer");
-            let moved = store.phone(phone.id).await.unwrap().unwrap();
-            assert_eq!(moved.person, bob.id.to_string());
-            assert_eq!(moved.keys, phone.keys);
+            assert_eq!(phones(&merged), 1, "only the phone still paired is counted");
+            for id in [phone.id, removed.id] {
+                let moved = store.phone(id).await.unwrap().unwrap();
+                assert_eq!(moved.person, bob.id.to_string());
+            }
+            assert_eq!(
+                store.phone(phone.id).await.unwrap().unwrap().link_key,
+                phone.link_key
+            );
 
             for (dry_run, left) in [(true, true), (false, false)] {
                 let report = hub
@@ -1746,13 +1770,41 @@ async fn a_merge_moves_a_persons_phones_and_a_delete_erases_them() {
                     .delete(bob.id, &DeletePlan::default(), &admin, dry_run)
                     .await
                     .unwrap();
-                assert_eq!(devices(&report), 2);
-                assert_eq!(store.phone(phone.id).await.unwrap().is_some(), left);
+                assert_eq!(phones(&report), 1);
+                for id in [phone.id, removed.id] {
+                    assert_eq!(store.phone(id).await.unwrap().is_some(), left);
+                }
             }
-            assert!(store.phone_people().await.unwrap().is_empty());
+            assert_eq!(store.phone(carols.id).await.unwrap(), Some(carols));
         },
     )
     .await;
+}
+
+/// While Desk isn't up, a delete still revokes the person's own devices,
+/// and says their phones are left to do.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_desk_not_up_yet_leaves_only_the_phones_of_a_delete_undone() {
+    let mut hub = hub().await;
+    let (devices, pair) = pairing();
+    let phone = pair("alice's phone");
+    let lifecycle = hub.lifecycle_mut();
+    lifecycle.devices = Some(Arc::clone(&devices));
+    lifecycle.desk_phones = Some(Arc::new(crate::desk_phones::LifecyclePhones));
+    let alice =
+        Identity::new("Alice", IdentityRole::Member).with_linked_id("ios_device", &phone.id);
+    hub.identities.create(&alice).unwrap();
+    let admin = hub.admin();
+    let report = hub
+        .lifecycle
+        .delete(alice.id, &DeletePlan::default(), &admin, false)
+        .await
+        .unwrap();
+    assert!(!report.complete);
+    assert!(Hub::category(&report, Category::DeskPhones).error.is_some());
+    assert!(Hub::category(&report, Category::Devices).error.is_none());
+    assert!(devices.list_devices().unwrap().iter().all(|d| d.revoked));
 }
 
 /// A merge moves a verified email only together with the sign-in it came

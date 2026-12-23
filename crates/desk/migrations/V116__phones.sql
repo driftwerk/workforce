@@ -1,17 +1,18 @@
--- The phones a person paired with this computer, and the offers they are
+-- The phones people paired with this computer, and the offers they are
 -- paired from (DW-1074). A removed phone keeps its row and link key, so it
--- can be told it was removed; its approval key goes with the removal. A
--- phone with no passcode has no approval key. `may_run` is always said by
--- whoever pairs the phone, so it has no default. An offer keeps the hash of
--- its one-time secret, never the secret.
+-- can be told it was removed; its approval key goes with the removal. An
+-- offer keeps the key its phone's handshake is made with, never the QR
+-- code's secret, and only while it may be claimed.
 -- Additive: new tables.
 CREATE TABLE desk_phones (
     id           UUID        PRIMARY KEY,
     person       TEXT        NOT NULL CHECK (person <> ''),
     name         TEXT        NOT NULL CHECK (name <> ''),
     link_key     BYTEA       NOT NULL CHECK (octet_length(link_key) = 32),
+    -- None on a phone with no passcode.
     approval_key BYTEA       CHECK (octet_length(approval_key) = 65 AND get_byte(approval_key, 0) = 4),
     pass_hash    BYTEA       NOT NULL CHECK (octet_length(pass_hash) = 32),
+    -- Said by whoever pairs it, so no default.
     may_run      BOOLEAN     NOT NULL,
     paired_at    TIMESTAMPTZ NOT NULL,
     last_seen_at TIMESTAMPTZ,
@@ -19,13 +20,28 @@ CREATE TABLE desk_phones (
     CHECK (removed_at IS NULL OR approval_key IS NULL)
 );
 CREATE UNIQUE INDEX desk_phones_link_key ON desk_phones (link_key) WHERE removed_at IS NULL;
+CREATE INDEX desk_phones_person ON desk_phones (person);
 
 CREATE TABLE desk_phone_pairings (
     id          UUID        PRIMARY KEY,
     person      TEXT        NOT NULL CHECK (person <> ''),
-    secret_hash BYTEA       NOT NULL CHECK (octet_length(secret_hash) = 32),
+    offer_key   BYTEA       CHECK (octet_length(offer_key) = 32),
+    pass_hash   BYTEA       NOT NULL CHECK (octet_length(pass_hash) = 32),
     expires_at  TIMESTAMPTZ NOT NULL,
     claimed_at  TIMESTAMPTZ,
     paired_at   TIMESTAMPTZ,
-    CHECK (paired_at IS NULL OR claimed_at IS NOT NULL)
+    declined_at TIMESTAMPTZ,
+    -- A newer offer took its place.
+    ended_at    TIMESTAMPTZ,
+    CHECK (offer_key IS NULL OR num_nonnulls(claimed_at, declined_at, ended_at) = 0),
+    CHECK (paired_at IS NULL OR claimed_at IS NOT NULL),
+    CHECK (num_nonnulls(paired_at, declined_at, ended_at) <= 1)
+);
+CREATE INDEX desk_phone_pairings_person ON desk_phone_pairings (person);
+
+-- Each person's one switch over all their phones' `may_run`; with no row,
+-- each phone's own applies.
+CREATE TABLE desk_phone_switches (
+    person  TEXT    PRIMARY KEY CHECK (person <> ''),
+    may_run BOOLEAN NOT NULL
 );

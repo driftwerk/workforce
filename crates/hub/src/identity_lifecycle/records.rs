@@ -16,7 +16,7 @@ use workforce_orchestrator::workflow::definition::{TriggerDefinition, WorkflowDe
 use workforce_training::model::CorpusScope;
 use workforce_wasm_runtime::types::OwnedSkill;
 
-use super::{Context, Holding, OwnedRows, Owners, Person, Tally};
+use super::{Context, Holding, Lifecycle, OwnedRows, Owners, Person, Tally};
 use crate::hub_core::pipelines::Scope;
 use crate::skill_access::SkillRegistry;
 use crate::vault::{Vault as SecretVault, VaultOp};
@@ -1105,22 +1105,26 @@ impl Holding for Notifications {
 
 /// A store of [`OwnedRows`], when this hub keeps it: a merge hands the
 /// rows to the one merged into, a delete erases them.
-pub struct ByOwner(fn() -> Option<Arc<dyn OwnedRows>>);
+pub struct ByOwner(fn(&Lifecycle) -> Option<Arc<dyn OwnedRows>>);
 
 /// The feeds, widgets and apps agents made the person, the feeds they
 /// watch, and their dashboards, renaming any whose name the one merged into
 /// has taken.
 pub const LIBRARY: ByOwner =
-    ByOwner(|| crate::library::installed().map(|s| s as Arc<dyn OwnedRows>));
+    ByOwner(|_| crate::library::installed().map(|s| s as Arc<dyn OwnedRows>));
 
 /// The person's calendars, their events and saved views.
 pub const CALENDARS: ByOwner =
-    ByOwner(|| crate::calendars::installed().map(|s| s as Arc<dyn OwnedRows>));
+    ByOwner(|_| crate::calendars::installed().map(|s| s as Arc<dyn OwnedRows>));
+
+/// The phones paired with the person's Desk, removed ones too, and offers
+/// to pair one.
+pub const DESK_PHONES: ByOwner = ByOwner(|lifecycle| lifecycle.desk_phones.clone());
 
 #[async_trait]
 impl Holding for ByOwner {
-    async fn owners(&self, _cx: &Context<'_>) -> Result<Owners> {
-        let Some(store) = (self.0)() else {
+    async fn owners(&self, cx: &Context<'_>) -> Result<Owners> {
+        let Some(store) = (self.0)(cx) else {
             return Ok(Owners::default());
         };
         Ok(Owners::counted(store.people().await?.into_iter().map(
@@ -1128,11 +1132,15 @@ impl Holding for ByOwner {
         )))
     }
 
-    async fn held(&self, _cx: &Context<'_>, who: &Person) -> Result<Tally> {
-        let Some(store) = (self.0)() else {
+    async fn held(&self, cx: &Context<'_>, who: &Person) -> Result<Tally> {
+        let Some(store) = (self.0)(cx) else {
             return Ok(Tally::default());
         };
-        Ok(Tally::counted(store.held_by(who).await?))
+        let mut held = 0u64;
+        for name in &who.names {
+            held += store.held(name).await?;
+        }
+        Ok(Tally::counted(usize::try_from(held).unwrap_or(usize::MAX)))
     }
 
     async fn merge(
@@ -1143,8 +1151,10 @@ impl Holding for ByOwner {
         apply: bool,
     ) -> Result<Tally> {
         let tally = self.held(cx, from).await?;
-        if let (true, Some(store)) = (apply, (self.0)()) {
-            store.reassign_all(from, into).await?;
+        if let (true, Some(store)) = (apply, (self.0)(cx)) {
+            for name in &from.names {
+                store.reassign(name, &into.key()).await?;
+            }
         }
         Ok(tally)
     }
@@ -1157,8 +1167,10 @@ impl Holding for ByOwner {
         apply: bool,
     ) -> Result<Tally> {
         let tally = self.held(cx, who).await?;
-        if let (true, Some(store)) = (apply, (self.0)()) {
-            store.forget_all(who).await?;
+        if let (true, Some(store)) = (apply, (self.0)(cx)) {
+            for name in &who.names {
+                store.forget(name).await?;
+            }
         }
         Ok(tally)
     }

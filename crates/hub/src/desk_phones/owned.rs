@@ -18,11 +18,10 @@ pub fn lifecycle_phones(config: &WorkforceConfig) -> Option<Arc<dyn OwnedRows>> 
         .then(|| Arc::new(LifecyclePhones) as Arc<dyn OwnedRows>)
 }
 
-/// The phones in the hub's Desk's store.
 pub(crate) struct LifecyclePhones;
 
-/// The hub's Desk's store: until Desk is up this fails, to be run again,
-/// rather than say nobody has a phone.
+/// Until Desk is up this fails, to be run again, rather than say nobody has
+/// a phone.
 fn store() -> eyre::Result<&'static DeskStore> {
     crate::desk_driver::desk()
         .map(|desk| desk.store())
@@ -36,12 +35,7 @@ impl OwnedRows for LifecyclePhones {
     }
 
     async fn held(&self, owner: &str) -> eyre::Result<u64> {
-        Ok(self
-            .people()
-            .await?
-            .into_iter()
-            .find_map(|(person, held)| (person == owner).then_some(held))
-            .unwrap_or_default())
+        store()?.phones_held(owner).await
     }
 
     async fn reassign(&self, from: &str, into: &str) -> eyre::Result<()> {

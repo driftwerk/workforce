@@ -106,9 +106,9 @@ impl DeskStore {
     }
 }
 
-/// Keys the hub keeps for itself: where the groups' boundaries are, and
-/// what phones may do, which no route may read over, change or clear.
-const RESERVED: [&str; 2] = ["desk.groups.", "desk.phones."];
+/// Keys the hub keeps for itself: where the groups' boundaries are, which
+/// no route may read over, change or clear.
+const RESERVED: &str = "desk.groups.";
 
 fn check_key(key: &str) -> Result<(), DeskError> {
     if key.is_empty() || key.chars().count() > MAX_KEY_CHARS || key.chars().any(char::is_control) {
@@ -116,9 +116,9 @@ fn check_key(key: &str) -> Result<(), DeskError> {
             "a key is 1 to {MAX_KEY_CHARS} characters, none of them control characters"
         )));
     }
-    if let Some(reserved) = RESERVED.iter().find(|r| key.starts_with(**r)) {
+    if key.starts_with(RESERVED) {
         return Err(DeskError::Invalid(format!(
-            "keys starting {reserved} are the hub's own"
+            "keys starting {RESERVED} are the hub's own"
         )));
     }
     Ok(())
@@ -156,7 +156,9 @@ impl Desk {
     }
 
     pub async fn list_state(&self, prefix: &str, values: bool) -> Result<Vec<Listed>, DeskError> {
-        Ok(self.store().list_state(prefix, values).await?)
+        let mut listed = self.store().list_state(prefix, values).await?;
+        listed.retain(|e| !e.key.starts_with(RESERVED));
+        Ok(listed)
     }
 }
 
@@ -286,12 +288,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_hubs_own_keys_are_no_routes_to_change() {
+    fn the_groups_boundaries_are_no_routes_to_change() {
         for key in [
             "desk.groups.bounded",
             "desk.groups.opened",
             "desk.groups.anything",
-            crate::phone_store::MAY_RUN,
         ] {
             assert!(check_key(key).is_err(), "{key}");
         }
@@ -381,6 +382,14 @@ mod tests {
             assert_eq!((status, &got["value"]), (StatusCode::OK, &layout));
             assert!(got["updatedAt"].is_string());
 
+            fresh
+                .put_state("desk.groups.bounded", &json!(true))
+                .await
+                .unwrap();
+            for all in ["/api/desk/state", "/api/desk/state?prefix=desk.groups."] {
+                let (_, listed) = call(&app, "GET", all, None).await;
+                assert!(!listed.to_string().contains("desk.groups."), "{listed}");
+            }
             let (_, listed) = call(&app, "GET", "/api/desk/state?prefix=layout/", None).await;
             let keys: Vec<_> = listed
                 .as_array()
