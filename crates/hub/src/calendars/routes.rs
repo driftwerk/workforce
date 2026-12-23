@@ -1,11 +1,15 @@
 //! Desk's routes for the person's calendars on this hub: the calendars and
-//! views they keep, the Google calendars they could add, what their
-//! calendars show together, free time, and the events of Desk calendars.
+//! views they keep, the Google, Mac and iCloud calendars they could add,
+//! their iCloud login, what their calendars show together, free time, and
+//! the events of Desk calendars. And Desk.app's own, with the hub's token
+//! alone: the asks it carries to the Mac's calendars, and word that they
+//! changed.
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
@@ -16,6 +20,7 @@ use uuid::Uuid;
 use workforce_desk::conversations::ConversationError;
 
 use super::free::Wanted;
+use super::mac::{self, Answer};
 use super::ops::{self, Adding, Edit, Fields, Parts, Refusal, Scope, Teammates};
 use super::when::{hub_zone, instant, Window, Zone};
 use super::Change;
@@ -26,6 +31,17 @@ pub fn router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .route("/api/desk/calendars", get(list).post(add))
         .route("/api/desk/calendars/google", get(google))
+        .route("/api/desk/calendars/mac", get(on_mac))
+        .route(
+            "/api/desk/calendars/icloud",
+            get(icloud).post(connect_icloud).delete(forget_icloud),
+        )
+        .route("/api/desk/calendars/mac/relay", get(take))
+        .route(
+            "/api/desk/calendars/mac/relay/{id}",
+            post(answer).layer(DefaultBodyLimit::max(mac::MOST_ANSWER)),
+        )
+        .route("/api/desk/calendars/mac/changed", post(mac_changed))
         .route("/api/desk/calendars/events", get(events))
         .route("/api/desk/calendars/free", post(free))
         .route("/api/desk/calendars/views", post(add_view))
@@ -67,6 +83,12 @@ struct FreeBody {
     #[serde(default)]
     weekends: bool,
     view: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginBody {
+    apple_id: String,
+    password: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -386,4 +408,152 @@ async fn delete_event(
     }
     .await
     .into_response()
+}
+
+async fn on_mac(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    async {
+        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        if !mac::offered_here() {
+            return Err(ConversationError::Invalid(
+                "This hub isn't the one Desk runs on a Mac, so it has no Mac calendars.".into(),
+            ));
+        }
+        let offer = mac::offer(&c.parts, &c.person).await.map_err(refused)?;
+        Ok::<_, ConversationError>(Json(offer))
+    }
+    .await
+    .into_response()
+}
+
+async fn icloud(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    async {
+        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        let account = super::icloud::account(&c.parts.icloud, c.parts.store.as_ref(), &c.person)
+            .await
+            .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(account))
+    }
+    .await
+    .into_response()
+}
+
+async fn connect_icloud(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<LoginBody>,
+) -> Response {
+    async {
+        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        let login = super::icloud::login_of(&body.apple_id, &body.password).map_err(refused)?;
+        let account =
+            super::icloud::connect(&c.parts.icloud, c.parts.store.as_ref(), &c.person, login)
+                .await
+                .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(account))
+    }
+    .await
+    .into_response()
+}
+
+async fn forget_icloud(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    async {
+        let c = caller(&state, &headers, q.token.as_deref()).await?;
+        super::icloud::forget(&c.parts.icloud, &c.person).map_err(refused)?;
+        super::changed(&c.person).await;
+        Ok::<_, ConversationError>(Json(json!({ "removed": true })))
+    }
+    .await
+    .into_response()
+}
+
+/// This hub's parts, for Desk.app's own routes.
+fn native_parts() -> Result<Parts, Response> {
+    Parts::of_hub().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "this hub keeps no calendars" })),
+        )
+            .into_response()
+    })
+}
+
+/// Desk.app takes the asks waiting for the Mac's calendars.
+async fn take(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Some(refused) = crate::desk_crew::relay::not_native(&state, &headers, q.token.as_deref())
+    {
+        return refused;
+    }
+    match native_parts() {
+        Ok(parts) => Json(json!({ "calls": parts.mac.take().await })).into_response(),
+        Err(unavailable) => unavailable,
+    }
+}
+
+/// Desk.app's answer to one ask, once.
+async fn answer(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Path(id): Path<Uuid>,
+    body: Bytes,
+) -> Response {
+    if let Some(refused) = crate::desk_crew::relay::not_native(&state, &headers, q.token.as_deref())
+    {
+        return refused;
+    }
+    let parts = match native_parts() {
+        Ok(parts) => parts,
+        Err(unavailable) => return unavailable,
+    };
+    let Ok(answer) = serde_json::from_slice::<Answer>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "that isn't an answer" })),
+        )
+            .into_response();
+    };
+    match parts.mac.answer(id, answer) {
+        true => StatusCode::NO_CONTENT.into_response(),
+        false => (
+            StatusCode::GONE,
+            Json(json!({ "error": "no ask waits for that answer" })),
+        )
+            .into_response(),
+    }
+}
+
+/// Desk.app says the Mac's calendars changed: they are sent again.
+async fn mac_changed(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Some(refused) = crate::desk_crew::relay::not_native(&state, &headers, q.token.as_deref())
+    {
+        return refused;
+    }
+    match native_parts() {
+        Ok(parts) => {
+            mac::resend(&parts);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(unavailable) => unavailable,
+    }
 }

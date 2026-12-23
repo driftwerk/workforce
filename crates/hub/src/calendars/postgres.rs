@@ -15,8 +15,8 @@ use workforce_postgres::{
 use super::recur::Event;
 use super::when::{When, Zone};
 use super::{
-    Calendar, CalendarStore, Change, Due, Kept, NewCalendar, OwnedRows, Refused, SavedView,
-    Settled, Snapshot, Source, Write,
+    Calendar, CalendarStore, Change, Due, Item, Kept, Mirrored, NewCalendar, OwnedRows, Refused,
+    SavedView, Settled, Snapshot, Source, Synced, Write,
 };
 
 mod embedded {
@@ -140,7 +140,7 @@ fn times(when: When) -> Times {
     }
 }
 
-fn fingerprint(events: &[Event]) -> Result<String> {
+fn fingerprint<T: serde::Serialize>(events: &[T]) -> Result<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(events)?)))
 }
 
@@ -376,7 +376,7 @@ impl CalendarStore for PostgresCalendars {
             )
             .await?;
         let added = calendar(&row)?;
-        if kind == "ics" {
+        if added.source.fetched() {
             tx.execute(
                 "INSERT INTO ics_snapshots (calendar, next_at) VALUES ($1, $2)",
                 &[&added.id, &at],
@@ -676,15 +676,20 @@ impl CalendarStore for PostgresCalendars {
     }
 
     async fn settle(&self, id: Uuid, settled: &Settled) -> Result<bool> {
-        let conn = self.pool.get().await?;
+        let mut conn = self.pool.get().await?;
+        let conn = conn.transaction().await?;
         let row = match settled {
             Settled::Fetched {
                 events,
                 etag,
                 modified,
+                items,
                 at,
                 next_at,
             } => {
+                if let Some(items) = items {
+                    keep_items(&conn, id, items).await?;
+                }
                 let print = fingerprint(events)?;
                 conn.query_opt(
                     "WITH was AS (SELECT fingerprint, error FROM ics_snapshots \
@@ -728,8 +733,202 @@ impl CalendarStore for PostgresCalendars {
                 .await?
             }
         };
+        conn.commit().await?;
         Ok(row.is_some_and(|row| row.get("changed")))
     }
+
+    async fn due_now(&self, calendar: Uuid, at: DateTime<Utc>) -> Result<()> {
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE ics_snapshots SET next_at = LEAST(next_at, $2) WHERE calendar = $1",
+                &[&calendar, &at],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn items(&self, calendar: Uuid) -> Result<Vec<Item>> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .query(
+                "SELECT href, etag, uid FROM caldav_items WHERE calendar = $1 ORDER BY href",
+                &[&calendar],
+            )
+            .await?
+            .iter()
+            .map(|row| Item {
+                href: row.get("href"),
+                etag: row.get("etag"),
+                uid: row.get("uid"),
+            })
+            .collect())
+    }
+
+    async fn every(&self, kind: &str) -> Result<Vec<Calendar>> {
+        self.pool
+            .get()
+            .await?
+            .query(
+                &format!(
+                    "SELECT {CALENDAR} FROM calendars c WHERE kind = $1 \
+                     ORDER BY owner, position, created_at"
+                ),
+                &[&kind],
+            )
+            .await?
+            .iter()
+            .map(calendar)
+            .collect()
+    }
+
+    async fn mirror(&self, synced: &Synced, events: &[Mirrored]) -> Result<bool> {
+        let mut events = events.to_vec();
+        events.sort_by_key(Mirrored::key);
+        events.dedup_by_key(|m| m.key());
+        let print = fingerprint(&events)?;
+        let mut conn = self.pool.get().await?;
+        let tx = conn.transaction().await?;
+        if tx
+            .query_opt(
+                "SELECT 1 FROM calendars WHERE id = $1 FOR SHARE",
+                &[&synced.calendar],
+            )
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let was: Option<String> = tx
+            .query_opt(
+                "SELECT fingerprint FROM mirror_state WHERE calendar = $1 FOR UPDATE",
+                &[&synced.calendar],
+            )
+            .await?
+            .map(|row| row.get("fingerprint"));
+        tx.execute(
+            "DELETE FROM mirrored WHERE calendar = $1",
+            &[&synced.calendar],
+        )
+        .await?;
+        let spans: Vec<(DateTime<Utc>, DateTime<Utc>)> = events
+            .iter()
+            .map(|m| m.event.when.span(Zone::UTC))
+            .collect();
+        tx.execute(
+            "INSERT INTO mirrored (calendar, key, uid, occurrence, event, starts_at, ends_at) \
+             SELECT $1, * FROM UNNEST($2::text[], $3::text[], $4::timestamptz[], $5::jsonb[], \
+               $6::timestamptz[], $7::timestamptz[])",
+            &[
+                &synced.calendar,
+                &events.iter().map(Mirrored::key).collect::<Vec<_>>(),
+                &events.iter().map(|m| m.uid.clone()).collect::<Vec<_>>(),
+                &events.iter().map(|m| m.occurrence).collect::<Vec<_>>(),
+                &events
+                    .iter()
+                    .map(|m| serde_json::to_value(&m.event))
+                    .collect::<Result<Vec<_>, _>>()?,
+                &spans.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+                &spans.iter().map(|(_, e)| *e).collect::<Vec<_>>(),
+            ],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO mirror_state (calendar, synced_from, synced_to, synced_at, fingerprint) \
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (calendar) DO UPDATE SET \
+               synced_from = EXCLUDED.synced_from, synced_to = EXCLUDED.synced_to, \
+               synced_at = EXCLUDED.synced_at, fingerprint = EXCLUDED.fingerprint",
+            &[
+                &synced.calendar,
+                &synced.from,
+                &synced.to,
+                &synced.at,
+                &print,
+            ],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(was.as_deref() != Some(print.as_str()))
+    }
+
+    async fn mirrored(
+        &self,
+        calendars: &[Uuid],
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<(Uuid, Mirrored)>> {
+        let day = Duration::days(1);
+        self.pool
+            .get()
+            .await?
+            .query(
+                "SELECT calendar, uid, occurrence, event FROM mirrored \
+                 WHERE calendar = ANY($1) AND starts_at < $3 AND ends_at > $2 \
+                 ORDER BY starts_at, key",
+                &[&calendars, &(from - day), &(to + day)],
+            )
+            .await?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.get("calendar"),
+                    Mirrored {
+                        uid: row.get("uid"),
+                        occurrence: row.get("occurrence"),
+                        event: serde_json::from_value(row.get("event"))
+                            .context("reading a Mac calendar's event")?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    async fn synced(&self, calendars: &[Uuid]) -> Result<Vec<Synced>> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .query(
+                "SELECT calendar, synced_from, synced_to, synced_at FROM mirror_state \
+                 WHERE calendar = ANY($1)",
+                &[&calendars],
+            )
+            .await?
+            .iter()
+            .map(|row| Synced {
+                calendar: row.get("calendar"),
+                from: row.get("synced_from"),
+                to: row.get("synced_to"),
+                at: row.get("synced_at"),
+            })
+            .collect())
+    }
+}
+
+/// Keeps `items` as all a CalDAV calendar's resources.
+async fn keep_items(
+    tx: &tokio_postgres::Transaction<'_>,
+    calendar: Uuid,
+    items: &[Item],
+) -> Result<()> {
+    tx.execute("DELETE FROM caldav_items WHERE calendar = $1", &[&calendar])
+        .await?;
+    tx.execute(
+        "INSERT INTO caldav_items (calendar, href, etag, uid) \
+         SELECT $1, * FROM UNNEST($2::text[], $3::text[], $4::text[]) \
+         ON CONFLICT (calendar, href) DO NOTHING",
+        &[
+            &calendar,
+            &items.iter().map(|i| i.href.clone()).collect::<Vec<_>>(),
+            &items.iter().map(|i| i.etag.clone()).collect::<Vec<_>>(),
+            &items.iter().map(|i| i.uid.clone()).collect::<Vec<_>>(),
+        ],
+    )
+    .await?;
+    Ok(())
 }
 
 #[async_trait]

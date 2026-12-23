@@ -91,6 +91,12 @@ pub struct Occurrence {
     pub editable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<i32>,
+    /// The iCalendar UID, which the same event has in every calendar app.
+    #[serde(skip)]
+    pub uid: Option<String>,
+    /// Where else it is, when it showed once for two calendars.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub also: Option<String>,
 }
 
 impl Occurrence {
@@ -122,7 +128,15 @@ impl Occurrence {
             link: event.link.clone(),
             editable,
             revision: event.revision,
+            uid: None,
+            also: None,
         }
+    }
+
+    /// It as named by its iCalendar UID.
+    #[must_use]
+    pub fn with_uid(self, uid: Option<String>) -> Self {
+        Self { uid, ..self }
     }
 }
 

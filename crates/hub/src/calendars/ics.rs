@@ -180,7 +180,11 @@ pub fn parse(text: &str) -> Result<(Vec<Event>, Vec<String>), String> {
     Ok((series.into_values().collect(), unknown))
 }
 
-fn read_event(vevent: &icalendar::Event, uid: &str, unknown: &mut Vec<String>) -> Option<Event> {
+pub(super) fn read_event(
+    vevent: &icalendar::Event,
+    uid: &str,
+    unknown: &mut Vec<String>,
+) -> Option<Event> {
     let start = vevent.get_start()?;
     let when = match start {
         DatePerhapsTime::Date(date) => {
@@ -314,7 +318,7 @@ fn instant_of(at: &CalendarDateTime, unknown: &mut Vec<String>) -> (DateTime<Utc
     }
 }
 
-fn key_of(at: &DatePerhapsTime, unknown: &mut Vec<String>) -> DateTime<Utc> {
+pub(super) fn key_of(at: &DatePerhapsTime, unknown: &mut Vec<String>) -> DateTime<Utc> {
     match at {
         DatePerhapsTime::Date(date) => When::AllDay {
             date: *date,

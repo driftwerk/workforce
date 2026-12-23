@@ -9,7 +9,9 @@ use workforce_agent::runner::CURRENT_USER_ID;
 use workforce_agent::tools::{Tool, ToolResult};
 use workforce_common::channels::desk::DeskSignal;
 
+use super::caldav::{Dav, Login};
 use super::free::{self, Wanted};
+use super::icloud::{Icloud, Keys};
 use super::ics::{self, Fetch, Fetched};
 use super::ops::{self, Adding, Edit, Fields, Parts, Refusal, Scope};
 use super::recur::{self, Event, Rule};
@@ -611,6 +613,7 @@ async fn contract(store: &dyn CalendarStore) {
         events: vec![holiday.clone()],
         etag: Some("v1".into()),
         modified: None,
+        items: None,
         at: at(n),
         next_at: at(n + 60),
     };
@@ -875,15 +878,44 @@ fn google_events_are_read_with_free_declined_cancelled_and_repeats_as_google_say
     assert!(!read.cut);
 }
 
-fn parts(tools: FakeTools) -> (Parts, Arc<FakeTools>) {
+/// Each person's Apple ID and app-specific password, as a test keeps them.
+#[derive(Default)]
+struct HeldKeys(Mutex<HashMap<String, Login>>);
+
+impl Keys for HeldKeys {
+    fn login(&self, owner: &str) -> Option<Login> {
+        self.0.lock().unwrap().get(owner).cloned()
+    }
+
+    fn keep(&self, owner: &str, login: Option<&Login>) -> Result<(), String> {
+        let mut held = self.0.lock().unwrap();
+        match login {
+            Some(l) => held.insert(owner.into(), l.clone()),
+            None => held.remove(owner),
+        };
+        Ok(())
+    }
+}
+
+/// Parts with an iCloud at `dav`.
+fn parts_at(tools: FakeTools, dav: Dav) -> (Parts, Arc<FakeTools>) {
     let tools = Arc::new(tools);
     (
         Parts {
             store: Arc::new(MemoryCalendars::default()),
             tools: Arc::clone(&tools) as Arc<dyn Tools>,
+            mac: Arc::new(mac::Link::default()),
+            icloud: Arc::new(Icloud {
+                dav,
+                keys: Arc::new(HeldKeys::default()),
+            }),
         },
         tools,
     )
+}
+
+fn parts(tools: FakeTools) -> (Parts, Arc<FakeTools>) {
+    parts_at(tools, Dav::icloud())
 }
 
 #[tokio::test]
@@ -1152,7 +1184,7 @@ async fn adding_a_calendar_checks_its_name_colour_link_and_google_access() {
     let listed = ops::listing(parts.store.as_ref(), ANN).await.unwrap();
     assert_eq!(listed["calendars"][0]["ref"], format!("google:{}", team.id));
     assert_eq!(listed["calendars"][1]["group"], "Subscribed");
-    assert_eq!(listed["sources"], json!({ "mac": false, "caldav": false }));
+    assert_eq!(listed["sources"], json!({ "mac": false, "caldav": true }));
     assert_eq!(ops::nearest_colour("#d50000"), 2);
     assert_eq!(ops::nearest_colour("#616161"), 8);
 }
@@ -1184,12 +1216,16 @@ async fn a_link_is_fetched_kept_and_tried_again_later_when_it_fails() {
         etag: Some("v1".into()),
         modified: None,
     })]));
-    assert_eq!(refresh::pass(&store, &links).await.unwrap(), 1);
+    let icloud = Icloud {
+        dav: Dav::icloud(),
+        keys: Arc::new(HeldKeys::default()),
+    };
+    assert_eq!(refresh::pass(&store, &links, &icloud).await.unwrap(), 1);
     let snap = store.snapshots(&[feed.id]).await.unwrap().remove(0);
     assert_eq!(snap.events.map(|e| e.len()), Some(3));
     assert_eq!(snap.etag.as_deref(), Some("v1"));
     assert_eq!(
-        refresh::pass(&store, &links).await.unwrap(),
+        refresh::pass(&store, &links, &icloud).await.unwrap(),
         0,
         "not due again for an hour"
     );
@@ -1209,12 +1245,15 @@ async fn a_link_is_fetched_kept_and_tried_again_later_when_it_fails() {
         }),
         Ok(Fetched::Unchanged),
     ]));
-    assert!(refresh::refresh(&store, &fails, due.clone()).await.unwrap());
+    assert!(refresh::refresh(&store, &fails, &icloud, due.clone())
+        .await
+        .unwrap());
     let snap = store.snapshots(&[feed.id]).await.unwrap().remove(0);
     assert_eq!((snap.failures, snap.events.map(|e| e.len())), (1, Some(3)));
     refresh::refresh(
         &store,
         &fails,
+        &icloud,
         Due {
             failures: 1,
             ..due.clone()
@@ -1224,7 +1263,9 @@ async fn a_link_is_fetched_kept_and_tried_again_later_when_it_fails() {
     .unwrap();
     let snap = store.snapshots(&[feed.id]).await.unwrap().remove(0);
     assert_eq!(snap.error.as_deref(), Some(ics::NOT_A_CALENDAR));
-    refresh::refresh(&store, &fails, due).await.unwrap();
+    refresh::refresh(&store, &fails, &icloud, due)
+        .await
+        .unwrap();
     let snap = store.snapshots(&[feed.id]).await.unwrap().remove(0);
     assert_eq!((snap.failures, snap.error), (0, None));
 
@@ -1386,3 +1427,6 @@ async fn agents_list_calendars_with_refs_and_the_google_calendars_they_could_add
     assert_eq!(accounts[0]["calendars"][0]["added"], json!(work.id));
     assert!(accounts[1]["calendars"][0].get("added").is_none());
 }
+
+mod icloud;
+mod mac;

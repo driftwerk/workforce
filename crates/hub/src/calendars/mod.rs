@@ -3,9 +3,12 @@
 //! calendars and what links last gave are kept here, shared by every
 //! replica; Google is read when asked. Everything is its owner's alone.
 
+pub mod caldav;
 pub mod combined;
 pub mod free;
+pub mod icloud;
 pub mod ics;
+pub mod mac;
 pub mod memory;
 pub mod ops;
 #[cfg(feature = "postgres")]
@@ -46,8 +49,25 @@ pub const MAX_NAME: usize = 80;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Source {
     Desk,
-    Google { account: String, calendar: String },
-    Ics { url: String, every_secs: i32 },
+    Google {
+        account: String,
+        calendar: String,
+    },
+    Ics {
+        url: String,
+        every_secs: i32,
+    },
+    /// A calendar of the Mac Desk runs on, by its EventKit identifier, and
+    /// the account the Mac keeps it in (iCloud, Google, Exchange…).
+    Mac {
+        source: String,
+        calendar: String,
+    },
+    /// An iCloud calendar of the Apple ID `account`, by its CalDAV address.
+    Caldav {
+        account: String,
+        calendar: String,
+    },
 }
 
 impl Source {
@@ -56,7 +76,14 @@ impl Source {
             Self::Desk => "desk",
             Self::Google { .. } => "google",
             Self::Ics { .. } => "ics",
+            Self::Mac { .. } => "mac",
+            Self::Caldav { .. } => "caldav",
         }
+    }
+
+    /// Whether what it shows is fetched in the background and kept.
+    pub const fn fetched(&self) -> bool {
+        matches!(self, Self::Ics { .. } | Self::Caldav { .. })
     }
 
     /// Where it comes from, in words.
@@ -65,6 +92,8 @@ impl Source {
             Self::Desk => "Desk calendar".into(),
             Self::Google { account, .. } => format!("Google · {account}"),
             Self::Ics { .. } => "Calendar link (.ics), read-only".into(),
+            Self::Mac { source, .. } => format!("This Mac · {source}"),
+            Self::Caldav { account, .. } => format!("iCloud · {account}"),
         }
     }
 
@@ -74,6 +103,8 @@ impl Source {
             Self::Desk => "Desk".into(),
             Self::Google { account, .. } => format!("Google · {account}"),
             Self::Ics { .. } => "Subscribed".into(),
+            Self::Mac { .. } => "This Mac".into(),
+            Self::Caldav { account, .. } => format!("iCloud · {account}"),
         }
     }
 
@@ -82,6 +113,8 @@ impl Source {
             Self::Desk => (String::new(), String::new(), None),
             Self::Google { account, calendar } => (account.clone(), calendar.clone(), None),
             Self::Ics { url, every_secs } => (String::new(), url.clone(), Some(*every_secs)),
+            Self::Mac { source, calendar } => (source.clone(), calendar.clone(), None),
+            Self::Caldav { account, calendar } => (account.clone(), calendar.clone(), None),
         }
     }
 
@@ -95,6 +128,14 @@ impl Source {
             "ics" => Some(Self::Ics {
                 url: remote,
                 every_secs: every.unwrap_or(refresh::DEFAULT_EVERY_SECS),
+            }),
+            "mac" => Some(Self::Mac {
+                source: account,
+                calendar: remote,
+            }),
+            "caldav" => Some(Self::Caldav {
+                account,
+                calendar: remote,
             }),
             _ => None,
         }
@@ -225,6 +266,8 @@ pub enum Settled {
         events: Vec<Event>,
         etag: Option<String>,
         modified: Option<String>,
+        /// What a CalDAV calendar's resources now are; a link has none.
+        items: Option<Vec<Item>>,
         at: DateTime<Utc>,
         next_at: DateTime<Utc>,
     },
@@ -236,6 +279,50 @@ pub enum Settled {
         error: String,
         next_at: DateTime<Utc>,
     },
+}
+
+/// One occurrence of a Mac calendar as Desk.app last sent it: the Mac
+/// expands repeats itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mirrored {
+    /// The iCalendar UID, which the same event has in every calendar app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
+    /// The original start of an occurrence of a repeating event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<DateTime<Utc>>,
+    pub event: Event,
+}
+
+impl Mirrored {
+    /// What names it among its calendar's: its event and its start.
+    pub fn key(&self) -> String {
+        format!(
+            "{}/{}",
+            self.event.id,
+            self.occurrence
+                .unwrap_or_else(|| self.event.when.key())
+                .timestamp()
+        )
+    }
+}
+
+/// The stretch of a Mac calendar Desk.app last sent, and when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Synced {
+    pub calendar: Uuid,
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    pub at: DateTime<Utc>,
+}
+
+/// One resource of a CalDAV calendar as last fetched: where it is, its
+/// version, and the UID of the event it holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Item {
+    pub href: String,
+    pub etag: String,
+    pub uid: String,
 }
 
 #[async_trait]
@@ -298,6 +385,25 @@ pub trait CalendarStore: OwnedRows {
     /// Keeps how a fetch ended and lets the link go; whether what it shows
     /// changed.
     async fn settle(&self, calendar: Uuid, settled: &Settled) -> Result<bool>;
+    /// Makes a fetched calendar due at `at`, without waiting for its turn.
+    async fn due_now(&self, calendar: Uuid, at: DateTime<Utc>) -> Result<()>;
+    /// The resources a CalDAV calendar last gave.
+    async fn items(&self, calendar: Uuid) -> Result<Vec<Item>>;
+    /// Every owner's calendars of `kind` on this hub.
+    async fn every(&self, kind: &str) -> Result<Vec<Calendar>>;
+    /// Keeps `events` as all a Mac calendar shows over `synced`; whether
+    /// that changed what it shows.
+    async fn mirror(&self, synced: &Synced, events: &[Mirrored]) -> Result<bool>;
+    /// The kept occurrences of `calendars` that may fall within
+    /// `[from, to)`, give or take a day, each with its calendar.
+    async fn mirrored(
+        &self,
+        calendars: &[Uuid],
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<(Uuid, Mirrored)>>;
+    /// When each of `calendars` was last sent from the Mac.
+    async fn synced(&self, calendars: &[Uuid]) -> Result<Vec<Synced>>;
 }
 
 /// Tells every Desk of `owner` their calendars changed.
