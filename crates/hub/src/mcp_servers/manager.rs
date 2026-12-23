@@ -38,12 +38,13 @@ use workforce_common::settings::{DiscoveredMetadata, McpAuthConfig, McpConfig, M
 use workforce_mcp_client::{McpToolDef, ToolNameInfo, ToolNameSurvey};
 use workforce_mcp_store::{InstalledVia, McpServerRecord, McpServerStore};
 use workforce_oauth_client::{
-    discover, register_client, ClientRegistrationRequest, OAuthClient, OAuthStates, StateEntry,
-    LAPSED_AT,
+    issuer_of, register_client, server_metadata, ClientRegistrationRequest, OAuthClient,
+    OAuthError, OAuthStates, StateEntry, LAPSED_AT,
 };
 
 use super::access::{render_sign_ins, McpToolAccess};
 use super::oauth_bridge::provider_for_config;
+use super::private_hosts::{self, Installer};
 use super::registry::{McpServerRegistry, ServerSummary};
 use super::server::{build_client, start_one, ShadowPlan};
 use super::tool_allowlist::validate_patterns;
@@ -307,18 +308,55 @@ impl McpServerManager {
             "hydrating MCP servers from store"
         );
         for record in records {
-            let cfg: McpServerConfig = match serde_json::from_value(record.config.clone()) {
+            let mut cfg: McpServerConfig = match serde_json::from_value(record.config.clone()) {
                 Ok(c) => c,
                 Err(e) => {
                     warn!(server = %record.server_id, error = %e, "skipping malformed mcp store row");
                     continue;
                 }
             };
+            if cfg.private_hosts.is_none() {
+                self.settle_private_hosts(&record, &mut cfg).await;
+            }
             if let Err(e) = self.spawn_in_registry(&record.server_id, &cfg).await {
                 warn!(server = %record.server_id, error = %e, "hydrate skipped server");
             }
         }
         Ok(())
+    }
+
+    /// Record which private hosts a server installed before they were
+    /// recorded may reach. One whose hosts can't be resolved now is left as
+    /// it is until the next start.
+    async fn settle_private_hosts(&self, record: &McpServerRecord, cfg: &mut McpServerConfig) {
+        let server = &record.server_id;
+        let hosts = match private_hosts::of_installed(cfg).await {
+            Ok(hosts) => hosts,
+            Err(unresolved) => {
+                warn!(%server, ?unresolved, "MCP server not limited to public addresses yet: its hosts can't be resolved");
+                return;
+            }
+        };
+        if !hosts.is_empty() {
+            info!(%server, private_hosts = ?hosts, "MCP server keeps the private hosts it was installed on");
+        }
+        cfg.private_hosts = Some(hosts);
+        // Another hub may have changed the row while the names were resolved.
+        let stored = serde_json::to_value(&*cfg)
+            .map_err(|e| eyre!("{e}"))
+            .and_then(|config| {
+                let now = self.store.get(&self.agent_id, server);
+                match now.map_err(|e| eyre!("{e}"))? {
+                    Some(row) if row.config == record.config => self
+                        .store
+                        .put(&McpServerRecord { config, ..row })
+                        .map_err(|e| eyre!("{e}")),
+                    _ => Ok(()),
+                }
+            });
+        if let Err(e) = stored {
+            warn!(%server, error = %e, "MCP server's private hosts not recorded; the next start tries again");
+        }
     }
 
     /// Reconcile `[mcp.servers.*]` TOML entries into the store. New
@@ -337,9 +375,11 @@ impl McpServerManager {
             {
                 continue;
             }
-            let config_json = serde_json::to_value(cfg)
+            let installer = Installer::ConfigFile;
+            let cfg = private_hosts::decide(id, cfg.clone(), None, installer).await?;
+            let config_json = serde_json::to_value(&cfg)
                 .map_err(|e| eyre!("serialising TOML config for `{id}`: {e}"))?;
-            let record = McpServerRecord::new(&self.agent_id, id, config_json, InstalledVia::Toml);
+            let record = McpServerRecord::new(&self.agent_id, id, config_json, installer.via());
             self.store
                 .put(&record)
                 .map_err(|e| eyre!("persisting TOML import for `{id}`: {e}"))?;
@@ -348,7 +388,7 @@ impl McpServerManager {
             // re-import — but TOML imports are skipped above when
             // the row exists, so this is a fresh add).
             if self.registry.get(id).is_none() {
-                if let Err(e) = self.spawn_in_registry(id, cfg).await {
+                if let Err(e) = self.spawn_in_registry(id, &cfg).await {
                     warn!(server = %id, error = %e, "TOML-imported server failed to spawn");
                 }
             }
@@ -361,7 +401,20 @@ impl McpServerManager {
     /// credentials returns a `NeedsCredentials` report instead of
     /// failing — the caller is expected to seed the vault and call
     /// `authorize_start` to complete setup.
+    ///
+    /// Refused when the server is on a private address and `installer` isn't
+    /// an administrator.
     pub async fn install(
+        &self,
+        server_id: &str,
+        config: McpServerConfig,
+        installer: Installer,
+    ) -> Result<InstallReport> {
+        let config = private_hosts::decide(server_id, config, None, installer).await?;
+        self.put_and_start(server_id, config, installer.via()).await
+    }
+
+    async fn put_and_start(
         &self,
         server_id: &str,
         config: McpServerConfig,
@@ -422,7 +475,7 @@ impl McpServerManager {
         base_url_var: Option<&str>,
         public_url: Option<&str>,
         discovery_issuer: Option<&str>,
-        installed_via: InstalledVia,
+        installer: Installer,
     ) -> Result<InstallReport> {
         validate_patterns(&config.tools_allow, &config.tools_deny)
             .map_err(|e| eyre!("server `{server_id}`: {e}"))?;
@@ -469,18 +522,37 @@ impl McpServerManager {
             public_url.trim_end_matches('/')
         );
 
+        let mut config =
+            private_hosts::decide(server_id, config, discovery_issuer, installer).await?;
+        let http = private_hosts::client(&config, &self.http)?;
+
         // Discover against the OAuth issuer when it differs from the MCP
         // endpoint — e.g. a Keycloak-fronted server whose API lives at
         // `api.example` but whose OIDC issuer is `auth.example/realms/x`.
         // Without `issuer`, discovery targets the MCP endpoint (correct for
         // servers that serve their own `.well-known`, like Metabase).
         let discovery_target = discovery_issuer.unwrap_or(&config.endpoint);
-        let metadata = discover(&self.http, discovery_target).await.map_err(|e| {
+        let discovery_failed = |e: OAuthError| {
             eyre!(
                 "OAuth discovery failed for `{server_id}` at {}: {e}",
                 redact_url_str(discovery_target)
             )
-        })?;
+        };
+        let not_reachable = |e: eyre::Report| eyre!("`{server_id}` can't be installed: {e}");
+        let issuer = issuer_of(&http, discovery_target)
+            .await
+            .map_err(discovery_failed)?;
+        private_hosts::require_reachable(&config, &[&issuer])
+            .await
+            .map_err(not_reachable)?;
+        let metadata = server_metadata(&http, &issuer)
+            .await
+            .map_err(discovery_failed)?;
+        let mut endpoints = vec![metadata.token_endpoint.as_str()];
+        endpoints.extend(metadata.registration_endpoint.as_deref());
+        private_hosts::require_reachable(&config, &endpoints)
+            .await
+            .map_err(not_reachable)?;
 
         // Obtain an OAuth client for this server. A fresh one is needed when
         // none is stored yet, or when the instance now points at a different
@@ -506,7 +578,7 @@ impl McpServerManager {
                         redirect_uri.clone(),
                         scope,
                     );
-                    match register_client(&self.http, registration_endpoint, &request).await {
+                    match register_client(&http, registration_endpoint, &request).await {
                         Ok(reg) => Some(reg),
                         Err(e) => {
                             warn!(
@@ -570,7 +642,7 @@ impl McpServerManager {
             });
         }
 
-        self.install(server_id, config, installed_via).await
+        self.put_and_start(server_id, config, installer.via()).await
     }
 
     /// Patch just the per-server tool allow/deny lists on an already
@@ -597,9 +669,9 @@ impl McpServerManager {
             .map_err(|e| eyre!("stored config for `{server_id}` is malformed: {e}"))?;
         config.tools_allow = tools_allow;
         config.tools_deny = tools_deny;
-        // `install` validates the globs, persists, and hot-swaps the
-        // running server (unwire old tools → spawn with the new filter).
-        self.install(server_id, config, installed_via).await
+        // Validates the globs, persists, and hot-swaps the running server
+        // (unwire old tools → spawn with the new filter).
+        self.put_and_start(server_id, config, installed_via).await
     }
 
     /// Change how an installed server shadows built-in tools, in place:
@@ -717,7 +789,7 @@ impl McpServerManager {
         let (client, discovery) = build_client(
             server_id,
             &cfg,
-            Arc::clone(&self.http),
+            private_hosts::client(&cfg, &self.http)?,
             &self.agent_vault,
             &self.global_vault,
         )?;
@@ -878,6 +950,7 @@ impl McpServerManager {
             .ok_or_else(|| eyre!("mcp server `{server_id}` is not installed"))?;
         let cfg: McpServerConfig = serde_json::from_value(record.config)
             .map_err(|e| eyre!("malformed config for `{server_id}`: {e}"))?;
+        let http = private_hosts::client(&cfg, &self.http)?;
         let (provider, scopes, discovery) = match cfg.auth {
             McpAuthConfig::Oauth2 {
                 provider,
@@ -905,7 +978,7 @@ impl McpServerManager {
             eyre!("vault `mcp/v1/{server_id}/redirect_uri` is required for OAuth flow")
         })?;
         let provider_impl = provider_for_config(&provider, discovery.as_ref())?;
-        let client = OAuthClient::new(provider_impl, creds, reqwest::Client::clone(&self.http));
+        let client = OAuthClient::new(provider_impl, creds, reqwest::Client::clone(&http));
         let scope_refs: Vec<&str> = scopes.iter().map(|s| s.as_str()).collect();
         let started = client.start_web_flow(&redirect_uri, &scope_refs);
         // Persist (state → flow context). `workspace` carries the
@@ -993,7 +1066,8 @@ impl McpServerManager {
             McpAuthConfig::Pat { .. } => None,
         };
         let provider_impl = provider_for_config(&provider, discovery)?;
-        let client = OAuthClient::new(provider_impl, creds, reqwest::Client::clone(&self.http));
+        let http = private_hosts::client(&cfg, &self.http)?;
+        let client = OAuthClient::new(provider_impl, creds, reqwest::Client::clone(&http));
         let tokens = client
             .exchange_web_code(code, &entry.verifier, &redirect_uri)
             .await
@@ -1037,7 +1111,7 @@ impl McpServerManager {
             server_id,
             &self.agent_id,
             cfg,
-            Arc::clone(&self.http),
+            private_hosts::client(cfg, &self.http)?,
             Arc::clone(&self.tools),
             self.agent_vault.clone(),
             self.global_vault.clone(),

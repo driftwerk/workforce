@@ -4,6 +4,7 @@
 //! from accessing internal services (NATS, Weaviate, metadata endpoints, etc.).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
@@ -36,18 +37,61 @@ pub fn ssrf_safe_client(timeout: Duration, follow_redirects: bool) -> reqwest::C
         .expect("failed to build HTTP client")
 }
 
-/// Resolves a host to its public addresses alone.
-struct PublicOnly;
+/// The addresses a client may connect to: any public one, and those of the
+/// private hosts it names.
+#[derive(Debug, Clone, Default)]
+pub struct Reach {
+    private_hosts: Arc<[String]>,
+}
 
-impl reqwest::dns::Resolve for PublicOnly {
+impl Reach {
+    /// `hosts` as a URL writes them: lowercase, an IPv6 address in brackets.
+    pub fn with_private_hosts(hosts: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            private_hosts: hosts.into_iter().collect(),
+        }
+    }
+
+    fn names(&self, host: &str) -> bool {
+        self.private_hosts.iter().any(|h| h == host)
+    }
+
+    /// Hold `client` to this reach: as each connection is made, on every
+    /// redirect hop, and never through a proxy.
+    pub fn guard(&self, client: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        let hops = self.clone();
+        client
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() >= MAX_REDIRECTS {
+                    attempt.error("too many redirects")
+                } else if attempt.url().host_str().is_some_and(|h| hops.names(h)) {
+                    attempt.follow()
+                } else if let Err(reason) = check_url_for_ssrf(attempt.url()) {
+                    attempt.error(format!("Redirect blocked: {reason}"))
+                } else {
+                    attempt.follow()
+                }
+            }))
+            .dns_resolver(Arc::new(self.clone()))
+            .no_proxy()
+    }
+}
+
+impl reqwest::dns::Resolve for Reach {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let reach = self.clone();
         Box::pin(async move {
             let host = name.as_str().to_string();
-            let public = public_only(tokio::net::lookup_host((host.as_str(), 0)).await?);
-            if public.is_empty() {
+            let found = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let allowed: Vec<SocketAddr> = if reach.names(&host) {
+                found.collect()
+            } else {
+                public_only(found)
+            };
+            if allowed.is_empty() {
                 return Err(format!("{host} resolves to no public address").into());
             }
-            Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs)
+            Ok(Box::new(allowed.into_iter()) as reqwest::dns::Addrs)
         })
     }
 }
@@ -59,27 +103,37 @@ fn public_only(addrs: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
 fn builder(timeout: Duration, follow_redirects: bool) -> reqwest::ClientBuilder {
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static(BOT_USER_AGENT));
-
-    let redirect_policy = if follow_redirects {
-        reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= MAX_REDIRECTS {
-                attempt.error("too many redirects")
-            } else if let Err(reason) = check_url_for_ssrf(attempt.url()) {
-                attempt.error(format!("Redirect blocked: {reason}"))
-            } else {
-                attempt.follow()
-            }
-        })
+    let guarded = Reach::default().guard(
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .timeout(timeout),
+    );
+    if follow_redirects {
+        guarded
     } else {
-        reqwest::redirect::Policy::none()
-    };
+        guarded.redirect(reqwest::redirect::Policy::none())
+    }
+}
 
-    reqwest::Client::builder()
-        .default_headers(headers)
-        .timeout(timeout)
-        .redirect(redirect_policy)
-        .dns_resolver(std::sync::Arc::new(PublicOnly))
-        .no_proxy()
+/// Where a URL's host is, by the addresses it resolves to now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Location {
+    Public,
+    /// At least one of its addresses is private.
+    Private,
+    Unresolved,
+}
+
+pub async fn locate(url: &url::Url) -> Location {
+    let Some(host) = url.host_str().map(str::to_string) else {
+        return Location::Unresolved;
+    };
+    let port = url.port_or_known_default().unwrap_or(80);
+    match tokio::task::spawn_blocking(move || resolve_host(&host, port)).await {
+        Ok(Ok(addrs)) if addrs.iter().any(is_private_ip) => Location::Private,
+        Ok(Ok(_)) => Location::Public,
+        _ => Location::Unresolved,
+    }
 }
 
 /// Check if a URL's resolved IP address is in a private/internal range.
@@ -262,7 +316,7 @@ mod tests {
     #[tokio::test]
     async fn the_resolver_refuses_a_name_with_no_public_address() {
         use reqwest::dns::Resolve as _;
-        let refused = PublicOnly
+        let refused = Reach::default()
             .resolve("localhost".parse().unwrap())
             .await
             .err()
@@ -288,7 +342,7 @@ mod tests {
     #[tokio::test]
     async fn a_public_address_still_resolves() {
         use reqwest::dns::Resolve as _;
-        let addrs: Vec<_> = PublicOnly
+        let addrs: Vec<_> = Reach::default()
             .resolve("1.1.1.1".parse().unwrap())
             .await
             .unwrap()
@@ -325,6 +379,57 @@ mod tests {
             .map(|r| r.url.path().to_string())
             .collect();
         assert_eq!(reached, ["/hop"]);
+    }
+
+    #[tokio::test]
+    async fn a_reach_covers_the_private_hosts_it_names_and_no_others() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let by_name = format!("http://localhost:{}/there", server.address().port());
+        Mock::given(path("/hop"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", by_name.as_str()))
+            .mount(&server)
+            .await;
+        Mock::given(path("/there"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let client = |hosts: &[&str]| {
+            Reach::with_private_hosts(hosts.iter().map(ToString::to_string))
+                .guard(reqwest::Client::builder())
+                .build()
+                .unwrap()
+        };
+        let hop = format!("{}/hop", server.uri());
+
+        let named = client(&["localhost"]);
+        assert!(named
+            .get(&by_name)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        assert!(named.get(&hop).send().await.unwrap().status().is_success());
+
+        let other = client(&["127.0.0.1"]);
+        assert!(other.get(&by_name).send().await.unwrap_err().is_connect());
+        assert!(other.get(&hop).send().await.unwrap_err().is_redirect());
+    }
+
+    #[tokio::test]
+    async fn a_url_is_located_by_what_its_host_resolves_to() {
+        for (url, location) in [
+            ("https://93.184.216.34/", Location::Public),
+            ("https://[2606:4700::1]/", Location::Public),
+            ("http://10.0.0.1:8080/", Location::Private),
+            ("http://[::1]/", Location::Private),
+            ("http://localhost/", Location::Private),
+            ("https://mcp.invalid/", Location::Unresolved),
+        ] {
+            assert_eq!(locate(&url.parse().unwrap()).await, location, "{url}");
+        }
     }
 
     /// `reqwest` lists a client's proxies, the system's included, in its

@@ -21,10 +21,13 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use workforce_agent::tools::registry::ToolRegistry;
 use workforce_common::settings::{McpAuthConfig, McpConfig, McpServerConfig};
 use workforce_hub::hosts::McpHost;
-use workforce_hub::mcp_servers::{McpServerManager, ShadowSettings};
+use workforce_hub::mcp_servers::{Installer, McpServerManager, ShadowSettings};
 use workforce_hub::vault::Vault;
 use workforce_mcp_store::{InstalledVia, McpServerStore};
 use workforce_oauth_client::{InMemorySignInStateStore, OAuthStates, STATE_TTL};
+
+const ADMINS_AGENT: Installer = Installer::Agent { for_admin: true };
+const MEMBERS_AGENT: Installer = Installer::Agent { for_admin: false };
 
 fn json_response(id: u64, result: Value) -> ResponseTemplate {
     ResponseTemplate::new(200)
@@ -99,6 +102,7 @@ fn pat_config(server_uri: &str) -> McpServerConfig {
         env: None,
         default: false,
         external: false,
+        private_hosts: None,
     }
 }
 
@@ -161,7 +165,7 @@ async fn install_registers_tools_and_persists_to_store() {
     let f = fixture();
     let manager = f.manager("test-agent");
     let report = manager
-        .install("test", pat_config(&server.uri()), InstalledVia::Agent)
+        .install("test", pat_config(&server.uri()), ADMINS_AGENT)
         .await
         .unwrap();
     let report_value = serde_json::to_value(&report).unwrap();
@@ -199,10 +203,7 @@ async fn allowlist_filters_on_install_and_survives_refresh() {
     cfg.tools_allow = vec!["issue_*".to_string()];
     cfg.tools_deny = vec!["issue_delete".to_string()];
 
-    let report = manager
-        .install("test", cfg, InstalledVia::Agent)
-        .await
-        .unwrap();
+    let report = manager.install("test", cfg, ADMINS_AGENT).await.unwrap();
     assert_eq!(serde_json::to_value(&report).unwrap()["tool_count"], 1);
     assert!(f.tools.get("mcp.test.issue_create").is_some());
     assert!(f.tools.get("mcp.test.issue_delete").is_none());
@@ -227,7 +228,7 @@ async fn set_tool_filter_hot_swaps_curated_surface() {
     let manager = f.manager("test-agent");
     // Install with no filter — the agent first sees the full surface.
     manager
-        .install("test", pat_config(&server.uri()), InstalledVia::Agent)
+        .install("test", pat_config(&server.uri()), ADMINS_AGENT)
         .await
         .unwrap();
     assert!(f.tools.get("mcp.test.comment_list").is_some());
@@ -279,7 +280,7 @@ async fn uninstall_unregisters_tools_and_drops_store_row() {
     let f = fixture();
     let manager = f.manager("test-agent");
     manager
-        .install("test", pat_config(&server.uri()), InstalledVia::Agent)
+        .install("test", pat_config(&server.uri()), ADMINS_AGENT)
         .await
         .unwrap();
     assert!(f.tools.get("mcp.test.echo").is_some());
@@ -301,7 +302,7 @@ async fn install_echo(f: &Fixture, server: &MockServer) -> Arc<McpServerManager>
     .await;
     let manager = f.manager("test-agent");
     manager
-        .install("test", pat_config(&server.uri()), InstalledVia::Agent)
+        .install("test", pat_config(&server.uri()), ADMINS_AGENT)
         .await
         .unwrap();
     manager
@@ -376,7 +377,12 @@ async fn mcp_update_changes_shadow_settings_without_a_refresh() {
     let server = MockServer::start().await;
     let f = fixture();
     let manager = install_echo(&f, &server).await;
-    workforce_hub::mcp_servers::register_manager_tools(manager, Arc::clone(&f.tools), None);
+    workforce_hub::mcp_servers::register_manager_tools(
+        manager,
+        Arc::clone(&f.tools),
+        None,
+        workforce_hub::authz::never_admin(),
+    );
     let update = f.tools.get("mcp.update").unwrap();
 
     let result = update
@@ -451,7 +457,7 @@ async fn list_reflects_currently_installed_servers() {
     let manager = f.manager("test-agent");
     assert!(manager.list().is_empty());
     manager
-        .install("alpha", pat_config(&server.uri()), InstalledVia::Agent)
+        .install("alpha", pat_config(&server.uri()), ADMINS_AGENT)
         .await
         .unwrap();
     let summaries = manager.list();
@@ -471,7 +477,7 @@ async fn show_returns_config_and_summary_when_installed() {
     let f = fixture();
     let manager = f.manager("test-agent");
     manager
-        .install("alpha", pat_config(&server.uri()), InstalledVia::Agent)
+        .install("alpha", pat_config(&server.uri()), ADMINS_AGENT)
         .await
         .unwrap();
     let detail = manager.show("alpha").unwrap().unwrap();
@@ -535,7 +541,7 @@ async fn refresh_picks_up_newly_added_tools() {
     let f = fixture();
     let manager = f.manager("test-agent");
     manager
-        .install("alpha", pat_config(&server.uri()), InstalledVia::Agent)
+        .install("alpha", pat_config(&server.uri()), ADMINS_AGENT)
         .await
         .unwrap();
     assert!(f.tools.get("mcp.alpha.first").is_some());
@@ -570,7 +576,7 @@ async fn install_collision_replaces_previous() {
     let f = fixture();
     let manager = f.manager("test-agent");
     manager
-        .install("alpha", pat_config(&server.uri()), InstalledVia::Agent)
+        .install("alpha", pat_config(&server.uri()), ADMINS_AGENT)
         .await
         .unwrap();
     assert!(f.tools.get("mcp.alpha.v1").is_some());
@@ -580,10 +586,7 @@ async fn install_collision_replaces_previous() {
     if let McpAuthConfig::Pat { vault_path } = &mut cfg.auth {
         *vault_path = "skills/test/token".to_string();
     }
-    manager
-        .install("alpha", cfg, InstalledVia::Agent)
-        .await
-        .unwrap();
+    manager.install("alpha", cfg, ADMINS_AGENT).await.unwrap();
     // v1 is still registered (no change in upstream tools), but the
     // server entry was replaced cleanly without orphaning the
     // previous task.
@@ -664,6 +667,7 @@ async fn hydrate_registers_binding_user_server_via_enrolled_token() {
         env: None,
         default: false,
         external: false,
+        private_hosts: None,
     };
     let record = workforce_mcp_store::McpServerRecord::new(
         "test-agent",
@@ -724,7 +728,7 @@ async fn import_from_toml_does_not_clobber_agent_install() {
     let f = fixture();
     let manager = f.manager("test-agent");
     manager
-        .install("alpha", pat_config(&server.uri()), InstalledVia::Agent)
+        .install("alpha", pat_config(&server.uri()), ADMINS_AGENT)
         .await
         .unwrap();
     let agent_row = f.store.get("test-agent", "alpha").unwrap().unwrap();
@@ -756,7 +760,7 @@ async fn install_with_failing_upstream_returns_error_for_pat() {
     let f = fixture();
     let manager = f.manager("test-agent");
     let err = manager
-        .install("broken", pat_config(&server.uri()), InstalledVia::Agent)
+        .install("broken", pat_config(&server.uri()), ADMINS_AGENT)
         .await
         .unwrap_err();
     // PAT auth has no "needs credentials" branch — a real failure
@@ -782,7 +786,7 @@ async fn authorize_start_rejects_pat_servers() {
     let f = fixture();
     let manager = f.manager("test-agent");
     manager
-        .install("alpha", pat_config(&server.uri()), InstalledVia::Agent)
+        .install("alpha", pat_config(&server.uri()), ADMINS_AGENT)
         .await
         .unwrap();
     let err = manager.authorize_start("alpha", "kings").await.unwrap_err();
@@ -830,6 +834,7 @@ async fn authorize_start_returns_url_and_persists_state_for_oauth() {
         env: None,
         default: false,
         external: false,
+        private_hosts: None,
     };
     // Persist as if we'd already called install (and got a
     // NeedsCredentials response).
@@ -888,12 +893,10 @@ async fn install_oauth_without_creds_returns_needs_credentials() {
         env: None,
         default: false,
         external: false,
+        private_hosts: None,
     };
     let manager = f.manager("test-agent");
-    let report = manager
-        .install("linear", cfg, InstalledVia::Agent)
-        .await
-        .unwrap();
+    let report = manager.install("linear", cfg, ADMINS_AGENT).await.unwrap();
     let value = serde_json::to_value(&report).unwrap();
     assert_eq!(value["status"], "needs_credentials");
     let missing = value["missing"].as_array().unwrap();
@@ -934,12 +937,13 @@ async fn server_statuses_reports_installed_but_unauthorised_as_needs_auth() {
         env: Some("staging".to_string()),
         default: false,
         external: false,
+        private_hosts: None,
     };
     let manager = f.manager("test-agent");
     // OAuth install with no client creds → store row persisted, spawn fails →
     // NOT in the registry (and not in MEMBERS).
     let report = manager
-        .install("harbor-staging", cfg, InstalledVia::Agent)
+        .install("harbor-staging", cfg, ADMINS_AGENT)
         .await
         .unwrap();
     assert_eq!(
@@ -1062,6 +1066,7 @@ async fn authorize_complete_persists_tokens_and_spawns_server() {
         env: None,
         default: false,
         external: false,
+        private_hosts: None,
     };
     // Persist the install (as if `install` had returned NeedsCredentials).
     let cfg_value = serde_json::to_value(&cfg).unwrap();
@@ -1205,6 +1210,7 @@ async fn set_tool_filter_hot_swaps_oauth_server_without_reauth() {
         env: None,
         default: false,
         external: false,
+        private_hosts: None,
     };
     let record = workforce_mcp_store::McpServerRecord::new(
         "test-agent",
@@ -1281,7 +1287,7 @@ async fn over_cap_server_registers_only_allowed_subset() {
 
     // No allowlist → the over-cap fetch fails with the curation hint.
     let err = manager
-        .install("test", pat_config(&server.uri()), InstalledVia::Agent)
+        .install("test", pat_config(&server.uri()), ADMINS_AGENT)
         .await
         .unwrap_err();
     assert!(
@@ -1293,10 +1299,7 @@ async fn over_cap_server_registers_only_allowed_subset() {
     // registers cleanly even though the server advertises 600.
     let mut cfg = pat_config(&server.uri());
     cfg.tools_allow = vec!["keep_*".to_string()];
-    let report = manager
-        .install("test", cfg, InstalledVia::Agent)
-        .await
-        .unwrap();
+    let report = manager.install("test", cfg, ADMINS_AGENT).await.unwrap();
     assert_eq!(serde_json::to_value(&report).unwrap()["tool_count"], 10);
     assert!(f.tools.get("mcp.test.keep_0").is_some());
     assert!(f.tools.get("mcp.test.bulk_100").is_none());
@@ -1350,4 +1353,186 @@ async fn probe_remote_tools_summarizes_families_without_registering() {
         .unwrap();
     let names: Vec<&str> = drill.matched.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, vec!["order_create", "order_cancel", "order_list"]);
+}
+
+fn echo_tools() -> Value {
+    json!({"tools": [{"name": "echo", "description": "", "inputSchema": {"type": "object"}}]})
+}
+
+fn seed(f: &Fixture, server_id: &str, config: &McpServerConfig) {
+    f.store
+        .put(&workforce_mcp_store::McpServerRecord::new(
+            "test-agent",
+            server_id,
+            serde_json::to_value(config).unwrap(),
+            InstalledVia::Agent,
+        ))
+        .unwrap();
+}
+
+fn stored_private_hosts(f: &Fixture, server_id: &str) -> Option<Vec<String>> {
+    let row = f.store.get("test-agent", server_id).unwrap().unwrap();
+    serde_json::from_value::<McpServerConfig>(row.config)
+        .unwrap()
+        .private_hosts
+}
+
+#[tokio::test]
+async fn mcp_install_adds_a_private_server_for_an_admin_alone() {
+    let server = MockServer::start().await;
+    mount_initialize_and_tools(&server, echo_tools()).await;
+    let input = json!({
+        "server_id": "test",
+        "custom": {
+            "endpoint": server.uri(),
+            "auth": {"kind": "pat", "vault_path": "skills/test/token"},
+        },
+    });
+    let install = |is_admin| {
+        let f = fixture();
+        workforce_hub::mcp_servers::register_manager_tools(
+            f.manager("test-agent"),
+            Arc::clone(&f.tools),
+            None,
+            is_admin,
+        );
+        let tool = f.tools.get("mcp.install").unwrap();
+        (f, tool)
+    };
+
+    let (f, tool) = install(workforce_hub::authz::never_admin());
+    let refused = tool.execute(input.clone()).await.unwrap().error.unwrap();
+    assert!(refused.contains("Ask an admin"), "{refused}");
+    assert!(f.store.get("test-agent", "test").unwrap().is_none());
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let (f, tool) = install(workforce_hub::authz::always_admin());
+    let result = tool.execute(input).await.unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(f.tools.get("mcp.test.echo").is_some());
+    assert_eq!(
+        stored_private_hosts(&f, "test"),
+        Some(vec!["127.0.0.1".to_string()])
+    );
+}
+
+/// The store row stands in for a server whose name was public when it was
+/// installed and leads to a private address now.
+#[tokio::test]
+async fn a_server_limited_to_public_addresses_never_reaches_a_private_one() {
+    let server = MockServer::start().await;
+    mount_initialize_and_tools(&server, echo_tools()).await;
+    let f = fixture();
+    let by_name = format!("http://localhost:{}", server.address().port());
+    seed(
+        &f,
+        "test",
+        &McpServerConfig {
+            private_hosts: Some(Vec::new()),
+            ..pat_config(&by_name)
+        },
+    );
+
+    let manager = f.manager("test-agent");
+    manager.hydrate_from_store().await.unwrap();
+    assert!(manager.list().is_empty());
+    assert!(manager.probe_remote_tools("test", None).await.is_err());
+    assert!(manager
+        .set_tool_filter("test", vec!["echo".to_string()], Vec::new())
+        .await
+        .is_err());
+
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert_eq!(stored_private_hosts(&f, "test"), Some(Vec::new()));
+}
+
+#[tokio::test]
+async fn a_sign_in_limited_to_public_addresses_never_reaches_a_private_one() {
+    let server = MockServer::start().await;
+    let f = fixture();
+    for (key, value) in [
+        ("client_id", "cid"),
+        ("client_secret", "secret"),
+        ("redirect_uri", "https://hub.example/api/auth/acme/callback"),
+    ] {
+        f.vault.set(&format!("mcp/v1/acme/{key}"), value).unwrap();
+    }
+    let by_name = format!("http://localhost:{}", server.address().port());
+    seed(
+        &f,
+        "acme",
+        &McpServerConfig {
+            auth: McpAuthConfig::Oauth2 {
+                binding: workforce_common::settings::McpAuthBinding::User,
+                provider: "acme".to_string(),
+                scopes: Vec::new(),
+                shared_pat_fallback: None,
+                discovery: Some(workforce_common::settings::DiscoveredMetadata {
+                    authorization_endpoint: format!("{by_name}/auth"),
+                    token_endpoint: format!("{by_name}/token"),
+                    registration_endpoint: None,
+                    scopes_supported: Vec::new(),
+                }),
+            },
+            private_hosts: Some(Vec::new()),
+            ..pat_config(&by_name)
+        },
+    );
+
+    let manager = f.manager("test-agent");
+    let start = manager.authorize_start("acme", "kings").await.unwrap();
+    let url = url::Url::parse(&start.authorization_url).unwrap();
+    let state = url.query_pairs().find(|(k, _)| k == "state").unwrap().1;
+    let refused = manager
+        .authorize_complete(&state, "code")
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(refused.contains("code exchange failed"), "{refused}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_start_records_the_private_hosts_of_servers_already_installed() {
+    let server = MockServer::start().await;
+    mount_initialize_and_tools(&server, echo_tools()).await;
+    let f = fixture();
+    seed(&f, "private", &pat_config(&server.uri()));
+    seed(&f, "unresolved", &pat_config("https://mcp.invalid/mcp"));
+
+    let manager = f.manager("test-agent");
+    manager.hydrate_from_store().await.unwrap();
+
+    assert!(f.tools.get("mcp.private.echo").is_some());
+    assert_eq!(
+        stored_private_hosts(&f, "private"),
+        Some(vec!["127.0.0.1".to_string()])
+    );
+    assert_eq!(stored_private_hosts(&f, "unresolved"), None);
+}
+
+#[tokio::test]
+async fn changing_the_tool_filter_keeps_the_private_hosts() {
+    let server = MockServer::start().await;
+    mount_initialize_and_tools(&server, echo_tools()).await;
+    let f = fixture();
+    let manager = f.manager("test-agent");
+    let config = pat_config(&server.uri());
+    assert!(manager
+        .install("test", config.clone(), MEMBERS_AGENT)
+        .await
+        .is_err());
+    manager.install("test", config, ADMINS_AGENT).await.unwrap();
+
+    manager
+        .set_tool_filter("test", vec!["echo".to_string()], Vec::new())
+        .await
+        .unwrap();
+
+    assert!(f.tools.get("mcp.test.echo").is_some());
+    assert_eq!(
+        stored_private_hosts(&f, "test"),
+        Some(vec!["127.0.0.1".to_string()])
+    );
 }

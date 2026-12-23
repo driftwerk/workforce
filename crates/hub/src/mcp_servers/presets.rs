@@ -153,6 +153,7 @@ impl Preset {
             default: false,
             // A vendor's server returns what other people wrote.
             external: true,
+            private_hosts: None,
         }
     }
 
