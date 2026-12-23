@@ -860,6 +860,18 @@ impl CalendarStore for PostgresCalendars {
             .transpose()
     }
 
+    async fn untake_undo(&self, id: Uuid) -> Result<()> {
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE undo SET state = 'done', undone_at = NULL WHERE id = $1 AND state = 'undone'",
+                &[&id],
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn tidy_acts(
         &self,
         stale: DateTime<Utc>,

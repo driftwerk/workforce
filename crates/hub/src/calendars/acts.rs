@@ -202,7 +202,7 @@ impl Acted {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ended {
     Done {
-        inverse: Option<Inverse>,
+        inverse: Option<Box<Inverse>>,
         said: Option<String>,
     },
     Refused(String),
@@ -225,9 +225,9 @@ impl Ended {
         }
     }
 
-    pub const fn inverse(&self) -> Option<&Inverse> {
+    pub fn inverse(&self) -> Option<&Inverse> {
         match self {
-            Self::Done { inverse, .. } => inverse.as_ref(),
+            Self::Done { inverse, .. } => inverse.as_deref(),
             Self::Refused(_) | Self::Failed(_) => None,
         }
     }
@@ -435,25 +435,32 @@ pub async fn undo(parts: &Parts, owner: &str, agent: &str, id: Uuid) -> Done<Ans
         .await
         .map_err(|e| broken(&e))?
         .ok_or_else(|| Refusal::Missing(TOO_LATE.into()))?;
-    match acted.inverse {
+    let undone = match acted.inverse {
         Some(Inverse::Desk(writes)) => {
-            store
-                .apply(owner, acted.act.calendar(), &writes, now)
-                .await
-                .map_err(|e| broken(&e))?
-                .map_err(|refused| match refused {
-                    Refused::Changed | Refused::Missing => Refusal::Changed(CHANGED_SINCE.into()),
-                    other => other.into(),
-                })?;
-            changed(owner).await;
-            Ok(Answer::Done {
-                act: id,
-                undo: false,
-            })
+            match store.apply(owner, acted.act.calendar(), &writes, now).await {
+                Ok(Ok(_)) => {
+                    changed(owner).await;
+                    Ok(Answer::Done {
+                        act: id,
+                        undo: false,
+                    })
+                }
+                Ok(Err(Refused::Changed | Refused::Missing)) => {
+                    return Err(Refusal::Changed(CHANGED_SINCE.into()))
+                }
+                Ok(Err(other)) => Err(other.into()),
+                Err(e) => Err(broken(&e)),
+            }
         }
         Some(Inverse::Ask(back)) => act(parts, owner, agent, back).await,
-        None => Err(Refusal::Missing(TOO_LATE.into())),
+        None => return Err(Refusal::Missing(TOO_LATE.into())),
+    };
+    if undone.is_err() {
+        if let Err(e) = store.untake_undo(id).await {
+            tracing::warn!(target: "calendars", error = %format!("{e:#}"), act = %id, "a change couldn't be given back to take back");
+        }
     }
+    undone
 }
 
 /// The owner's change `id`, as Desk reads it.
@@ -540,7 +547,7 @@ pub async fn made(parts: &Parts, owner: &str, agent: &str, id: Uuid) -> Ended {
             Ended::Done {
                 said: (inverse.is_none() && matches!(acted.act, Act::Delete { .. }))
                     .then(|| REPEATS_STAY.to_string()),
-                inverse: inverse.map(Inverse::Ask),
+                inverse: inverse.map(|back| Box::new(Inverse::Ask(back))),
             }
         }
         Err(said) => Ended::Failed(said),

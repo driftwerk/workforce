@@ -519,6 +519,15 @@ impl CalendarStore for MemoryCalendars {
             }))
     }
 
+    async fn untake_undo(&self, id: Uuid) -> Result<()> {
+        self.held()
+            .acts
+            .iter_mut()
+            .filter(|a| a.id == id && a.state == State::Undone)
+            .for_each(|a| a.state = State::Done);
+        Ok(())
+    }
+
     async fn tidy_acts(
         &self,
         stale: DateTime<Utc>,

@@ -331,6 +331,9 @@ pub trait CalendarStore: OwnedRows {
         since: DateTime<Utc>,
         at: DateTime<Utc>,
     ) -> Result<Option<Acted>>;
+    /// Gives the change `id` back to be taken back, when taking it back
+    /// failed for a reason that may pass.
+    async fn untake_undo(&self, id: Uuid) -> Result<()>;
     /// Ends as failed, saying `said`, every change still waiting that was
     /// asked before `stale`, and forgets every change made before
     /// `before`: the owners of those ended.

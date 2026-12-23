@@ -175,8 +175,11 @@ async fn each_change_to_a_repeating_desk_event_is_taken_back_whole() {
             .unwrap();
         assert!(matches!(answer, Answer::Done { undo: true, .. }), "{what}");
         assert_ne!(
-            everything(store, desk.id).await,
-            all,
+            (
+                shape(store, desk.id, id).await,
+                everything(store, desk.id).await
+            ),
+            (was.clone(), all.clone()),
             "{what} changed something"
         );
         let back = acts::undo(&parts, ANN, "atlas", act_id(&answer))
@@ -628,6 +631,12 @@ async fn changes_contract(store: &dyn CalendarStore) {
         store.act(ANN, done.id).await.unwrap().unwrap().state,
         State::Undone
     );
+    store.untake_undo(done.id).await.unwrap();
+    assert_eq!(
+        taken(ANN, 0).await,
+        Some((done.id, done.inverse.clone())),
+        "given back when taking it back failed"
+    );
 
     let asking = acted(work.id, State::Asking, 5);
     store.keep_act(ANN, &asking).await.unwrap();
@@ -638,7 +647,7 @@ async fn changes_contract(store: &dyn CalendarStore) {
     );
     let back = Inverse::Ask(asking.act.clone());
     let ended = Ended::Done {
-        inverse: Some(back.clone()),
+        inverse: Some(Box::new(back.clone())),
         said: None,
     };
     assert!(store.end_act(asking.id, &ended, at(7)).await.unwrap());
