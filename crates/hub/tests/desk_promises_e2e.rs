@@ -62,7 +62,13 @@ impl Readers for Merged {
         Err(Unread::Other("not asked".into()))
     }
 
-    async fn job(&self, _: &AgentService, _: &str, _: u64) -> Result<Option<JobSeen>, Unread> {
+    async fn job(
+        &self,
+        _: &AgentService,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<Option<JobSeen>, Unread> {
         Err(Unread::Other("not asked".into()))
     }
 }

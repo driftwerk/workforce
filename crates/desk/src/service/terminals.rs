@@ -693,6 +693,8 @@ impl Desk {
             own_key: None,
             started_at: chrono::Utc::now(),
             breaker: Default::default(),
+            after_dialog: None,
+            untrusted: false,
         };
         if existing.is_some_and(|id| self.0.state.lock().live.contains_key(&id)) {
             // Already running here: nothing to take back.
@@ -838,6 +840,8 @@ impl Desk {
                             own_key: None,
                             started_at: chrono::Utc::now(),
                             breaker: Default::default(),
+                            after_dialog: None,
+                            untrusted: false,
                         },
                     );
                     self.publish(id);

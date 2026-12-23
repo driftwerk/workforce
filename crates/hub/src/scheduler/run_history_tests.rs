@@ -1,5 +1,5 @@
 //! Run history on the shared store: two hubs on one database, and a hub
-//! started afresh on it.
+//! started afresh on it. What holds in files too is run on both.
 
 use tower::ServiceExt;
 use workforce_agent::runner::CURRENT_USER_ID;
@@ -7,7 +7,7 @@ use workforce_agent::tools::Tool;
 use workforce_postgres::test_support::with_test_pool;
 use workforce_postgres::PostgresPool;
 
-use super::tests::{hourly, reminder_payload, test_service};
+use super::tests::{hourly, reminder_payload, run_under, test_service, turn_payload};
 use super::*;
 use crate::monitor::wire::register_sweep;
 use crate::notices::promises;
@@ -95,18 +95,9 @@ async fn over_http(sched: &Arc<Scheduler>, path: &str) -> serde_json::Value {
     serde_json::from_slice(&body).unwrap()
 }
 
+/// A run with no owner recorded, as an earlier build keeps them.
 fn run(job_id: &str, output: &str) -> JobRunRecord {
-    JobRunRecord {
-        job_id: job_id.into(),
-        job_name: "nightly".into(),
-        started_at: Utc::now(),
-        finished_at: Utc::now(),
-        duration_ms: 7,
-        success: true,
-        output: output.into(),
-        delivered: true,
-        note: None,
-    }
+    run_under(None, job_id, output)
 }
 
 fn outputs(runs: &[JobRunRecord]) -> Vec<&str> {
@@ -129,15 +120,15 @@ async fn a_run_is_seen_by_the_other_hub_and_after_a_restart() {
         fire(&a, &id).await;
         fire(&a, &id).await;
 
-        let ran = a.job_run_history(&id).await.unwrap();
+        let ran = a.job_run_history(&RunsOf::every(&id)).await.unwrap();
         assert_eq!(ran.len(), 2);
         assert!(ran[0].finished_at <= ran[1].started_at, "oldest first");
         let ran = serde_json::to_value(&ran).unwrap();
-        let ids = [id.clone()];
+        let ids = [RunsOf::every(&id)];
 
         let restarted = hub(&pool).await;
         for other in [&b, &restarted] {
-            let seen = other.job_run_history(&id).await.unwrap();
+            let seen = other.job_run_history(&RunsOf::every(&id)).await.unwrap();
             assert_eq!(serde_json::to_value(&seen).unwrap(), ran);
             let all = other.run_history().await.unwrap();
             assert_eq!(serde_json::to_value(&all).unwrap(), ran);
@@ -171,16 +162,16 @@ async fn each_job_keeps_its_own_latest_runs() {
             a.push_history(run(&busy, &n.to_string())).await;
         }
 
-        let kept = b.job_run_history(&busy).await.unwrap();
+        let kept = b.job_run_history(&RunsOf::every(&busy)).await.unwrap();
         assert_eq!(kept.len(), RUNS_KEPT);
         assert_eq!(outputs(&kept)[0], "3");
         assert_eq!(outputs(&kept)[RUNS_KEPT - 1], (RUNS_KEPT + 2).to_string());
         assert_eq!(rows(&pool).await, RUNS_KEPT as i64 + 1, "the rest are gone");
 
-        let own = b.job_run_history(&quiet).await.unwrap();
+        let own = b.job_run_history(&RunsOf::every(&quiet)).await.unwrap();
         assert_eq!(outputs(&own), ["quiet"], "a busy job never pushes it out");
         assert_eq!(b.run_history().await.unwrap().len(), RUNS_KEPT);
-        let ids = [quiet.clone(), busy.clone()];
+        let ids = [&quiet, &busy].map(RunsOf::every);
         let outcomes = b.recent_outcomes(&ids, 12).await.unwrap();
         assert_eq!(
             (outcomes[&quiet].considered, outcomes[&busy].considered),
@@ -210,7 +201,11 @@ async fn a_forgotten_jobs_runs_go_and_a_late_one_is_not_kept() {
 
         assert_eq!(b.forget_jobs(std::slice::from_ref(&id)).await, 1);
         a.push_history(run(&id, "late")).await;
-        assert!(a.job_run_history(&id).await.unwrap().is_empty());
+        assert!(a
+            .job_run_history(&RunsOf::every(&id))
+            .await
+            .unwrap()
+            .is_empty());
         assert_eq!(outputs(&a.run_history().await.unwrap()), ["kept"]);
         let left = std::fs::read_to_string(&log).unwrap();
         assert!(!left.contains("private") && left.contains("kept"), "{left}");
@@ -323,7 +318,7 @@ async fn a_restart_keeps_the_monitor_sweep_and_its_runs() {
         let restarted = hub(&pool).await;
         assert_eq!(register_sweep(restarted.as_ref()).await.unwrap(), sweep);
         assert_eq!(restarted.current_jobs().await.len(), 1);
-        let runs = a.job_run_history(&sweep).await.unwrap();
+        let runs = a.job_run_history(&RunsOf::every(&sweep)).await.unwrap();
         assert_eq!(outputs(&runs), ["swept"]);
 
         let anns = restarted
@@ -354,9 +349,11 @@ async fn on_the_other_hub_a_member_reads_only_the_runs_of_jobs_they_may_see() {
         let (a, b) = (hub(&pool).await, hub(&pool).await);
         let anns = add_job(&a, "anns", "ann").await;
         let bobs = add_job(&a, "bobs", "bob").await;
-        a.push_history(run(&anns, "ann's output")).await;
+        a.push_history(run_under(Some("ann"), &anns, "ann's output"))
+            .await;
         for _ in 0..RUNS_KEPT {
-            a.push_history(run(&bobs, "bob's output")).await;
+            a.push_history(run_under(Some("bob"), &bobs, "bob's output"))
+                .await;
         }
         b.current_jobs().await;
 
@@ -387,22 +384,30 @@ async fn runs_are_kept_per_agent_with_their_note_and_without_nuls() {
         let id = add_job(&a, "nightly", "ann").await;
         a.push_history(JobRunRecord {
             note: Some(RAN_FRESH_BY_POLICY.into()),
-            ..run(&id, "bin\0ary")
+            ..run_under(Some("ann"), &id, "bin\0ary")
         })
         .await;
 
-        let kept = a.job_run_history(&id).await.unwrap().remove(0);
+        let kept = a
+            .job_run_history(&RunsOf::every(&id))
+            .await
+            .unwrap()
+            .remove(0);
         assert_eq!(kept.output, "binary");
         assert_eq!(kept.note.as_deref(), Some(RAN_FRESH_BY_POLICY));
+        assert_eq!(kept.owner.as_deref(), Some("ann"));
         assert_eq!(
             (kept.duration_ms, kept.success, kept.delivered),
             (7, true, true)
         );
 
         let another = PostgresJobStore::new(pool, "borealis".into());
-        assert!(another.runs(None).await.unwrap().is_empty());
-        assert!(another.runs(Some(&id)).await.unwrap().is_empty());
-        assert!(another.latest_runs(&[id], 12).await.unwrap().is_empty());
+        assert!(another.runs().await.unwrap().is_empty());
+        assert!(another
+            .latest_runs(&[RunsOf::every(id)], 12)
+            .await
+            .unwrap()
+            .is_empty());
     })
     .await;
 }
@@ -413,9 +418,11 @@ async fn a_history_that_cannot_be_read_is_said_never_shown_as_no_runs() {
         let a = hub(&pool).await;
         let id = add_job(&a, "nightly", "ann").await;
         fire(&a, &id).await;
-        let waiting = promises::poll::seen(a.as_ref(), &id, 1).await.unwrap();
+        let waiting = promises::poll::seen(a.as_ref(), "ann", &id, 1)
+            .await
+            .unwrap();
         assert_eq!((waiting.runs, waiting.latest), (1, None), "not asked yet");
-        let latest = promises::poll::seen(a.as_ref(), &id, 0)
+        let latest = promises::poll::seen(a.as_ref(), "ann", &id, 0)
             .await
             .unwrap()
             .latest;
@@ -424,17 +431,18 @@ async fn a_history_that_cannot_be_read_is_said_never_shown_as_no_runs() {
         conn.batch_execute("DROP TABLE job_runs").await.unwrap();
         drop(conn);
 
-        let job = promises::poll::seen(a.as_ref(), &id, 0).await;
+        let job = promises::poll::seen(a.as_ref(), "ann", &id, 0).await;
         assert_eq!(
             job.expect("a promise still sees its job").latest,
             None,
             "only how its run went is unknown"
         );
         assert!(a.run_history().await.is_err());
-        assert!(a.job_run_history(&id).await.is_err());
-        let (status, _) = crate::api::run_history_answer(a.job_run_history(&id).await);
+        assert!(a.job_run_history(&RunsOf::every(&id)).await.is_err());
+        let (status, _) =
+            crate::api::run_history_answer(a.job_run_history(&RunsOf::every(&id)).await);
         assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
-        let ids = [id.clone()];
+        let ids = [RunsOf::every(&id)];
         assert!(a.recent_outcomes(&ids, 12).await.is_err());
         let tool = SchedulerTool::new(a).with_admin_policy(crate::authz::never_admin());
         for input in [
@@ -447,6 +455,334 @@ async fn a_history_that_cannot_be_read_is_said_never_shown_as_no_runs() {
                 .unwrap();
             assert!(!answer.success);
             assert!(answer.error.unwrap().contains("can't be read"));
+        }
+    })
+    .await;
+}
+
+/// The outputs `history` shows `person` on `sched`, newest first; with no
+/// person, an administrator.
+async fn shown(sched: &Arc<Scheduler>, person: Option<&str>, job_id: Option<&str>) -> Vec<String> {
+    let policy = match person {
+        Some(_) => crate::authz::never_admin(),
+        None => crate::authz::always_admin(),
+    };
+    let tool = SchedulerTool::new(Arc::clone(sched)).with_admin_policy(policy);
+    let answer = CURRENT_USER_ID
+        .scope(
+            person.unwrap_or("root").to_string(),
+            tool.execute(serde_json::json!({ "action": "history", "job_id": job_id })),
+        )
+        .await
+        .unwrap();
+    assert!(answer.success, "{:?}", answer.error);
+    answer.output["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run["output"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn names(name: &str) -> [String; 1] {
+    [name.to_string()]
+}
+
+/// A job made on `a` passes from ann to bob on `b`: bob is shown the runs
+/// made since, whether he asks for the job's or for every job's, and an
+/// administrator all of them.
+async fn a_new_owner_is_shown_only_what_ran_since(a: Arc<Scheduler>, b: Arc<Scheduler>) {
+    let id = add_job(&a, "nightly", "ann").await;
+    a.push_history(run(&id, "an earlier build's")).await;
+    a.push_history(run_under(Some("ann"), &id, "ann's")).await;
+    assert_eq!(shown(&a, Some("ann"), Some(&id)).await, ["ann's"]);
+
+    let started = a.get_job(&id).await.unwrap();
+    b.current_jobs().await;
+    let ids = names(&id);
+    let moved = b
+        .reassign_jobs(Some(&ids), &names("ann"), "bob", Some("root"))
+        .await
+        .unwrap();
+    assert_eq!(moved, ids);
+    let midway = Box::pin(a.execute_job(&started)).await;
+    assert_eq!(midway.owner.as_deref(), Some("ann"), "as it started");
+    a.push_history(midway).await;
+    a.current_jobs().await;
+    for hub in [&a, &b] {
+        for job in [Some(id.as_str()), None] {
+            assert!(shown(hub, Some("bob"), job).await.is_empty());
+            assert_eq!(shown(hub, None, job).await.len(), 3);
+        }
+        assert!(shown(hub, Some("ann"), None).await.is_empty());
+    }
+
+    a.push_history(run_under(Some("bob"), &id, "bob's")).await;
+    let job = b.get_job(&id).await.unwrap();
+    for hub in [&a, &b] {
+        for job in [Some(id.as_str()), None] {
+            assert_eq!(shown(hub, Some("bob"), job).await, ["bob's"]);
+            let all = shown(hub, None, job).await;
+            assert!(all.len() == 4 && all[0] == "bob's" && all[2] == "ann's");
+        }
+        for (is_admin, considered) in [(false, 1), (true, 4)] {
+            let asked = [job.runs_shown(is_admin)];
+            let outcomes = hub.recent_outcomes(&asked, 12).await.unwrap();
+            assert_eq!(outcomes[&id].considered, considered);
+        }
+    }
+}
+
+/// Merged identities are one person: their runs stay theirs, on a job that
+/// passed to someone else too.
+async fn a_merged_person_keeps_their_runs(a: Arc<Scheduler>, b: Arc<Scheduler>) {
+    let id = add_job(&a, "nightly", "ann").await;
+    let other = add_job(&a, "other", "cat").await;
+    a.push_history(run_under(Some("ann"), &id, "ann's")).await;
+    a.push_history(run_under(Some("cat"), &other, "cat's"))
+        .await;
+    a.push_history(run_under(Some("ann"), &other, "ann's too"))
+        .await;
+
+    assert_eq!(
+        b.reassign_jobs(None, &names("ann"), "anna", None)
+            .await
+            .unwrap(),
+        names(&id)
+    );
+    a.current_jobs().await;
+    for hub in [&a, &b] {
+        assert_eq!(shown(hub, Some("anna"), Some(&id)).await, ["ann's"]);
+        assert_eq!(shown(hub, Some("cat"), Some(&other)).await, ["cat's"]);
+        let runs = hub.run_history().await.unwrap();
+        let owners: Vec<_> = runs.iter().map(|run| run.owner.as_deref()).collect();
+        assert_eq!(owners, [Some("anna"), Some("cat"), Some("anna")]);
+    }
+}
+
+/// A job everyone may see shows them what it did for the owner it has, and
+/// one nobody owns all it did.
+async fn a_shared_job_shows_everyone_its_owners_runs(sched: Arc<Scheduler>) {
+    let sweep = register_sweep(sched.as_ref()).await.unwrap();
+    let shared = sched
+        .add_job_owned(
+            "shared",
+            None,
+            hourly(),
+            turn_payload(),
+            Some("ann".into()),
+            Some(VISIBILITY_GLOBAL.into()),
+        )
+        .await
+        .unwrap();
+    sched.push_history(run(&sweep, "swept")).await;
+    sched
+        .push_history(run_under(Some("ann"), &shared, "ann's"))
+        .await;
+    assert_eq!(shown(&sched, Some("cat"), None).await, ["ann's", "swept"]);
+
+    sched
+        .reassign_jobs(Some(&names(&shared)), &names("ann"), "bob", Some("root"))
+        .await
+        .unwrap();
+    assert_eq!(shown(&sched, Some("cat"), None).await, ["swept"]);
+    sched
+        .push_history(run_under(Some("bob"), &shared, "bob's"))
+        .await;
+    for person in ["ann", "bob", "cat"] {
+        assert_eq!(shown(&sched, Some(person), None).await, ["bob's", "swept"]);
+    }
+}
+
+/// Someone deleted leaves none of their runs, on a job that passed to someone
+/// else either; that job, and the runs not known to be theirs, stay.
+async fn a_deleted_persons_runs_go_from_every_job(a: Arc<Scheduler>, b: Arc<Scheduler>) {
+    let own = add_job(&a, "own", "ann").await;
+    let moved = add_job(&a, "moved", "ann").await;
+    a.push_history(run_under(Some("ann"), &own, "ann's")).await;
+    a.push_history(run(&moved, "an earlier build's")).await;
+    a.push_history(run_under(Some("ann"), &moved, "ann's too"))
+        .await;
+    b.reassign_jobs(Some(&names(&moved)), &names("ann"), "bob", Some("root"))
+        .await
+        .unwrap();
+    a.push_history(run_under(Some("bob"), &moved, "bob's"))
+        .await;
+    assert_eq!(shown(&b, None, None).await.len(), 4, "a move deletes none");
+
+    let host: &dyn crate::hosts::SchedulerHost = &*b;
+    let mut owned: Vec<_> = host
+        .runs_owned()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|of| (of.job_id, of.owner, of.runs))
+        .collect();
+    owned.sort();
+    let mut expected = [
+        (own.clone(), "ann".to_string(), 1),
+        (moved.clone(), "ann".to_string(), 1),
+        (moved.clone(), "bob".to_string(), 1),
+    ];
+    expected.sort();
+    assert_eq!(owned, expected);
+    host.erase_person(&names("ann")).await.unwrap();
+    let left = host.runs_owned().await.unwrap();
+    assert!(left.len() == 1 && left[0].owner == "bob", "{left:?}");
+    for hub in [&a, &b] {
+        assert_eq!(
+            shown(hub, None, None).await,
+            ["bob's", "an earlier build's"]
+        );
+        let jobs = hub.current_jobs().await;
+        assert!(jobs.len() == 1 && jobs[0].owner() == Some("bob"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_go_by_owner_in_postgres() {
+    with_pool(|pool| async move {
+        a_new_owner_is_shown_only_what_ran_since(hub(&pool).await, hub(&pool).await).await;
+    })
+    .await;
+    with_pool(|pool| async move {
+        a_merged_person_keeps_their_runs(hub(&pool).await, hub(&pool).await).await;
+    })
+    .await;
+    with_pool(|pool| async move {
+        a_shared_job_shows_everyone_its_owners_runs(hub(&pool).await).await;
+    })
+    .await;
+    with_pool(|pool| async move {
+        a_deleted_persons_runs_go_from_every_job(hub(&pool).await, hub(&pool).await).await;
+    })
+    .await;
+}
+
+/// What can't be stored whole is an error and changes nothing, so a merge or
+/// a delete is run again rather than finished.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_or_delete_that_fails_changes_nothing_and_says_so() {
+    with_pool(|pool| async move {
+        let a = hub(&pool).await;
+        let id = add_job(&a, "nightly", "ann").await;
+        let conn = pool.get().await.unwrap();
+        conn.batch_execute("DROP TABLE job_runs").await.unwrap();
+        drop(conn);
+
+        let merged = a.reassign_jobs(None, &names("ann"), "anna", None).await;
+        assert!(merged.is_err());
+        assert!(a.erase_person(&names("ann")).await.is_err());
+        let kept = hub(&pool).await.get_job(&id).await.unwrap();
+        assert_eq!(kept.owner(), Some("ann"));
+    })
+    .await;
+}
+
+/// In files, what fails part way is still there to be done again, whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_or_transfer_that_fails_in_files_is_finished_by_asking_again() {
+    let sched = Scheduler::new(test_service().await);
+    let jobs_file = jobs_file_path(&sched.data_dir);
+    let log = run_log_path(&jobs_file);
+    let erased = add_job(&sched, "erased", "ann").await;
+    sched.push_history(run(&erased, "an earlier build's")).await;
+    // A folder where the new copy is staged stops it being written.
+    for blocked in [
+        log.with_extension("jsonl.rewrite"),
+        jobs_file.with_extension("json.tmp"),
+    ] {
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(sched.erase_person(&names("ann")).await.is_err());
+        assert!(sched.get_job(&erased).await.is_some());
+        std::fs::remove_dir(&blocked).unwrap();
+    }
+    sched.erase_person(&names("ann")).await.unwrap();
+    assert!(sched.get_job(&erased).await.is_none());
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+
+    let moved = add_job(&sched, "moved", "ann").await;
+    let ids = names(&moved);
+    let ann = names("ann");
+    let transfer = || sched.reassign_jobs(Some(&ids), &ann, "bob", Some("root"));
+    let blocked = jobs_file.with_extension("json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    assert!(transfer().await.is_err());
+    let job = sched.get_job(&moved).await.unwrap();
+    assert_eq!(job.owner(), Some("ann"), "not moved until it is stored");
+    std::fs::remove_dir(&blocked).unwrap();
+    assert_eq!(transfer().await.unwrap(), ids);
+    assert!(std::fs::read_to_string(&jobs_file).unwrap().contains("bob"));
+}
+
+/// A hub that syncs a workflow's schedule from the list it loaded earlier
+/// doesn't give the job back to who had it then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_synced_from_an_older_copy_keeps_its_new_owner() {
+    with_pool(|pool| async move {
+        let a = hub(&pool).await;
+        let id = add_job(&a, "synced", "ann").await;
+        let b = hub(&pool).await;
+        a.reassign_jobs(Some(&names(&id)), &names("ann"), "bob", Some("root"))
+            .await
+            .unwrap();
+        let synced = b
+            .upsert_job("synced", Some("synced"), hourly(), reminder_payload())
+            .await
+            .unwrap();
+        assert_eq!(synced, id);
+        let job = hub(&pool).await.get_job(&id).await.unwrap();
+        assert_eq!(job.description.as_deref(), Some("synced"));
+        assert_eq!(job.owner(), Some("bob"));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_go_by_owner_in_files() {
+    let hub = || async { Arc::new(Scheduler::new(test_service().await)) };
+    let a = hub().await;
+    a_new_owner_is_shown_only_what_ran_since(Arc::clone(&a), a).await;
+    let a = hub().await;
+    let logged = |sched: &Scheduler| {
+        std::fs::read_to_string(run_log_path(&jobs_file_path(&sched.data_dir))).unwrap()
+    };
+    a_merged_person_keeps_their_runs(Arc::clone(&a), Arc::clone(&a)).await;
+    let log = logged(&a);
+    assert!(
+        log.contains(r#""anna""#) && !log.contains(r#""ann""#),
+        "{log}"
+    );
+    a_shared_job_shows_everyone_its_owners_runs(hub().await).await;
+    let a = hub().await;
+    a_deleted_persons_runs_go_from_every_job(Arc::clone(&a), Arc::clone(&a)).await;
+    let log = logged(&a);
+    assert!(log.contains("bob's") && !log.contains("ann's"), "{log}");
+}
+
+/// A promise on a job that changed hands still sees that it ran, and says
+/// how it went only to someone who may see that run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promise_is_told_how_only_its_persons_run_went() {
+    with_pool(|pool| async move {
+        let a = hub(&pool).await;
+        let id = add_job(&a, "nightly", "ann").await;
+        fire(&a, &id).await;
+        a.reassign_jobs(Some(&names(&id)), &names("ann"), "bob", Some("root"))
+            .await
+            .unwrap();
+        for person in ["ann", "bob"] {
+            let job = promises::poll::seen(a.as_ref(), person, &id, 0)
+                .await
+                .unwrap();
+            assert_eq!((job.runs, job.latest), (1, None), "{person}");
+        }
+        fire(&a, &id).await;
+        for (person, told) in [("ann", false), ("bob", true)] {
+            let job = promises::poll::seen(a.as_ref(), person, &id, 1)
+                .await
+                .unwrap();
+            assert_eq!((job.runs, job.latest.is_some()), (2, told), "{person}");
         }
     })
     .await;

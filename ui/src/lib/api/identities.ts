@@ -61,6 +61,7 @@ export interface CategoryReport {
   orphan?: OrphanAction;
   count: number;
   items?: string[];
+  notes?: string[];
   conflicts?: string[];
   blocking?: string[];
   movable?: { label: string; item: TransferItem }[];

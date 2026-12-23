@@ -20,10 +20,11 @@ use workforce_desk::conversations::ConversationError;
 use super::dashboard::{self, Plan};
 use super::inline::{self, CopyAsk};
 use super::ops::{self, Ask, Refusal};
+use super::streams::HubStreams;
 use super::{Filter, Kind, LibraryStore, Status};
 use crate::approvals::grant;
-use crate::desk_conversations::HubConversations;
-use crate::gateway::GatewayState;
+use crate::desk_conversations::desk_person;
+use crate::gateway::{resolve_caller_context, GatewayState};
 
 pub fn router(state: Arc<GatewayState>) -> Router {
     Router::new()
@@ -93,17 +94,27 @@ struct PublishBody {
     draft: bool,
 }
 
+/// Who asks, and the Library they ask of.
+struct Caller {
+    person: String,
+    store: Arc<dyn LibraryStore>,
+    streams: HubStreams,
+}
+
 async fn caller(
     state: &Arc<GatewayState>,
     headers: &HeaderMap,
     token: Option<&str>,
-) -> Result<(String, Arc<dyn LibraryStore>), ConversationError> {
-    let person = HubConversations(Arc::clone(state))
-        .person(headers, token)
-        .await?;
+) -> Result<Caller, ConversationError> {
+    let context = resolve_caller_context(state, headers, token).await;
+    let person = desk_person(state, &context)?;
     let store = super::installed()
         .ok_or_else(|| ConversationError::Unavailable("this hub keeps no Library".into()))?;
-    Ok((person, store))
+    Ok(Caller {
+        person,
+        store,
+        streams: HubStreams::new(Arc::clone(state), context),
+    })
 }
 
 fn refused(refusal: Refusal) -> ConversationError {
@@ -120,7 +131,7 @@ async fn list(
     Query(q): Query<ListQuery>,
 ) -> Response {
     async {
-        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let Caller { person, store, .. } = caller(&state, &headers, q.token.as_deref()).await?;
         let filter = Filter {
             kind: q.kind,
             status: q.status,
@@ -144,8 +155,12 @@ async fn one(
     Query(q): Query<OneQuery>,
 ) -> Response {
     async {
-        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
-        let view = ops::view(store.as_ref(), &person, id, q.v)
+        let Caller {
+            person,
+            store,
+            streams,
+        } = caller(&state, &headers, q.token.as_deref()).await?;
+        let view = ops::view(store.as_ref(), &streams, &person, id, q.v)
             .await
             .map_err(refused)?;
         Ok::<_, ConversationError>(Json(view))
@@ -161,8 +176,12 @@ async fn read(
     Json(body): Json<ReadBody>,
 ) -> Response {
     async {
-        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
-        let read = ops::read_feeds(store.as_ref(), &person, &body.feeds, Utc::now())
+        let Caller {
+            person,
+            store,
+            streams,
+        } = caller(&state, &headers, q.token.as_deref()).await?;
+        let read = ops::read_feeds(store.as_ref(), &streams, &person, &body.feeds, Utc::now())
             .await
             .map_err(refused)?;
         Ok::<_, ConversationError>(Json(read))
@@ -178,7 +197,7 @@ async fn copy(
     Json(body): Json<CopyAsk>,
 ) -> Response {
     async {
-        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let Caller { person, store, .. } = caller(&state, &headers, q.token.as_deref()).await?;
         let hub = body.hub.clone();
         let entry = inline::copy(store.as_ref(), &person, body)
             .await
@@ -199,7 +218,7 @@ async fn publish(
     Json(body): Json<PublishBody>,
 ) -> Response {
     async {
-        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let Caller { person, store, .. } = caller(&state, &headers, q.token.as_deref()).await?;
         let entry = ops::publish(store.as_ref(), &person, id, body.version, body.draft)
             .await
             .map_err(refused)?;
@@ -223,7 +242,7 @@ async fn allow(
     Query(q): Query<TokenQuery>,
 ) -> Response {
     async {
-        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let Caller { person, store, .. } = caller(&state, &headers, q.token.as_deref()).await?;
         let (agent, skill) = ops::waiting_grant(store.as_ref(), &person, id)
             .await
             .map_err(refused)?;
@@ -267,7 +286,7 @@ async fn remove(
     Query(q): Query<RemoveQuery>,
 ) -> Response {
     async {
-        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let Caller { person, store, .. } = caller(&state, &headers, q.token.as_deref()).await?;
         ops::delete(store.as_ref(), &person, id, q.force)
             .await
             .map_err(refused)?;
@@ -283,8 +302,8 @@ async fn dashboards(
     Query(q): Query<TokenQuery>,
 ) -> Response {
     async {
-        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
-        let found = ops::dashboards(store.as_ref(), &person)
+        let Caller { person, store, .. } = caller(&state, &headers, q.token.as_deref()).await?;
+        let found = ops::dashboards_from_overview(store.as_ref(), &person)
             .await
             .map_err(refused)?;
         Ok::<_, ConversationError>(Json(json!({ "dashboards": found })))
@@ -300,7 +319,7 @@ async fn new_dashboard(
     Json(body): Json<NewDashboardBody>,
 ) -> Response {
     async {
-        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let Caller { person, store, .. } = caller(&state, &headers, q.token.as_deref()).await?;
         let preset = dashboard::preset(body.preset.as_deref().unwrap_or(dashboard::NEW_PRESET))
             .ok_or_else(|| {
                 ConversationError::Invalid(format!(
@@ -324,7 +343,7 @@ async fn one_dashboard(
     Query(q): Query<TokenQuery>,
 ) -> Response {
     async {
-        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let Caller { person, store, .. } = caller(&state, &headers, q.token.as_deref()).await?;
         let found = ops::dashboard(store.as_ref(), &person, id)
             .await
             .map_err(refused)?;
@@ -342,7 +361,7 @@ async fn save_dashboard(
     Json(body): Json<SaveDashboardBody>,
 ) -> Response {
     async {
-        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let Caller { person, store, .. } = caller(&state, &headers, q.token.as_deref()).await?;
         let kept = ops::save_dashboard(
             store.as_ref(),
             &person,
@@ -364,7 +383,7 @@ async fn remove_dashboard(
     Query(q): Query<TokenQuery>,
 ) -> Response {
     async {
-        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let Caller { person, store, .. } = caller(&state, &headers, q.token.as_deref()).await?;
         ops::delete_dashboard(store.as_ref(), &person, id)
             .await
             .map_err(refused)?;

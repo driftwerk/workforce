@@ -528,12 +528,13 @@ async fn a_card_is_answered_from_slack_only_with_what_goes_to_the_boss() {
             .await
             .unwrap();
         assert!(
-            asked
+            asked["said"]
                 .as_str()
                 .unwrap()
                 .ends_with("It is in your Slack thread with them too."),
             "{asked}"
         );
+        assert_eq!(asked["card_shown"], true, "{asked}");
         let thread = s.thread().await;
         let blocks = s.slack.blocks().last().cloned().flatten().unwrap();
         let buttons = blocks.iter().find(|b| b["type"] == "actions").unwrap()["elements"]

@@ -15,14 +15,14 @@ use uuid::Uuid;
 use workforce_common::channels::desk::{DeskCard, DeskPlace, DeskTarget};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Oversight, Runtime};
-use workforce_common::session::SessionStore;
+use workforce_common::session::{Session, SessionStore};
 use workforce_desk::boss_outbox::Owed;
 use workforce_desk::crew::{Suggestion, SuggestionState};
 use workforce_desk::open_item::OpenState;
 use workforce_desk::update_store::HeldCard;
 
 use super::super::CrewHub;
-use crate::boss::deliver::{Carded, Delivered};
+use crate::boss::deliver::{card_said, Carded, Delivered, CARD_SHOWN};
 use crate::boss::store::Conversation;
 use crate::serve::AgentService;
 
@@ -82,14 +82,18 @@ pub(crate) fn made_in(s: &Suggestion) -> Option<MadeIn> {
         })
 }
 
+/// How the person answers a boss's card in their chat: by its buttons.
+const ANSWERED_WITH: &str = "with its Do it and Dismiss buttons";
+
 /// What the boss is told of its card `id`, saying `text`, put before the
-/// person as `why` leaves it to them.
-pub(crate) fn said(id: &str, text: &str, why: &str) -> Value {
+/// person as `why` leaves it to them, and what `told` says of where it is.
+pub(crate) fn said(id: &str, text: &str, why: &str, told: Option<&str>) -> Value {
+    let told = told.map(|t| format!(" {t}")).unwrap_or_default();
     json!({
         "suggested": text,
         "card": id,
         "said": format!(
-            "Suggested to the person (card {id}); nothing done yet: {why}. Their accepting or dismissing it comes back to you here."
+            "Suggested to the person (card {id}); nothing done yet: {why}.{told} Their accepting or dismissing it comes back to you here."
         ),
     })
 }
@@ -122,15 +126,25 @@ pub(crate) fn dm_target() -> DeskTarget {
     DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false)
 }
 
-/// Whether `person`'s conversation on `channel` in `sessions` has the row
-/// `row`.
-pub(crate) fn has_row(sessions: &dyn SessionStore, channel: &str, person: &str, row: Uuid) -> bool {
-    let row = row.to_string();
+/// `person`'s conversation on `channel` in `sessions`, with its messages:
+/// a store's head of it may carry none.
+pub(crate) fn conversation_of(
+    sessions: &dyn SessionStore,
+    channel: &str,
+    person: &str,
+) -> Option<Session> {
     sessions
         .find(channel, person)
         .ok()
         .flatten()
         .and_then(|head| sessions.get(&head.id).ok().flatten())
+}
+
+/// Whether `person`'s conversation on `channel` in `sessions` has the row
+/// `row`.
+pub(crate) fn has_row(sessions: &dyn SessionStore, channel: &str, person: &str, row: Uuid) -> bool {
+    let row = row.to_string();
+    conversation_of(sessions, channel, person)
         .is_some_and(|c| c.messages.iter().any(|m| m.id == row))
 }
 
@@ -167,7 +181,8 @@ impl CrewHub {
     }
 
     /// Posts `s`, the card the boss `service` made in its conversation `c`
-    /// as `why` leaves it to the person, and says so to the boss.
+    /// as `why` leaves it to the person, and says to the boss what it is
+    /// and whether it is in their chat.
     pub(crate) async fn carded(
         &self,
         service: &AgentService,
@@ -175,15 +190,16 @@ impl CrewHub {
         s: &Suggestion,
         why: &str,
     ) -> Value {
-        let unsent = self
-            .post_card(service, c, s)
-            .await
-            .and_then(|d| d.card_unsent(self.desk.timezone()));
-        let mut said = said(&s.id, &s.text, why);
-        if let Some(unsent) = unsent {
-            said["kept"] = json!(unsent);
-        }
+        let (shown, on_card) = self.card_told(self.post_card(service, c, s).await);
+        let mut said = said(&s.id, &s.text, why, Some(shown.as_str()));
+        said[CARD_SHOWN] = json!(on_card);
         said
+    }
+
+    /// What a boss is told of its card that `posted` says became of, and
+    /// whether it is in its chat with the person.
+    pub(crate) fn card_told(&self, posted: Option<Delivered>) -> (String, bool) {
+        card_said(posted, ANSWERED_WITH, self.desk.timezone())
     }
 
     /// Puts `s` in the DM of `c`'s person with `service` as their update
@@ -370,5 +386,45 @@ impl CrewHub {
                 self.post_card(&service, &c, s).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workforce_common::session_postgres::PostgresSessionStore;
+
+    /// Postgres's head of a conversation carries none of its messages, so
+    /// whether a card's row is in it is read from the whole conversation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_card_row_is_read_from_the_conversations_messages_on_postgres() {
+        workforce_postgres::test_support::with_test_pool(
+            PostgresSessionStore::build_pool,
+            |pool| async move {
+                let store = PostgresSessionStore::with_pool(pool, "desk")
+                    .await
+                    .expect("store");
+                let sessions: &dyn SessionStore = store.as_ref();
+                let mut dm = sessions
+                    .get_or_create(DESK_CHANNEL, "the-person", "desk")
+                    .unwrap();
+                let row = card_row(Uuid::new_v4(), "card-1");
+                dm.add_assistant_message_with_id(row.to_string(), "Suggested: start the fixes", 4);
+                sessions.save(&dm).unwrap();
+                assert!(
+                    sessions
+                        .find(DESK_CHANNEL, "the-person")
+                        .unwrap()
+                        .unwrap()
+                        .messages
+                        .is_empty(),
+                    "its head carries none"
+                );
+                assert!(has_row(sessions, DESK_CHANNEL, "the-person", row));
+                let other = card_row(Uuid::new_v4(), "card-2");
+                assert!(!has_row(sessions, DESK_CHANNEL, "the-person", other));
+            },
+        )
+        .await;
     }
 }
