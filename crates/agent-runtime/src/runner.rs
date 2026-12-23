@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use eyre::Result;
 use tracing::{debug, info, warn};
+use workforce_core::policy::{PolicyContext, PolicyRequest};
 use workforce_core::types::AgentId;
 pub use workforce_core::types::StreamDiscardReason;
 use workforce_policy::engine::PolicyEngine;
@@ -4168,14 +4169,17 @@ impl AgentRunner {
     /// Whether policy, as it stands now, denies `tool_name` with `input`: the
     /// check for a call decided earlier and run only now.
     fn denied_now(&self, tool_name: &str, input: &serde_json::Value) -> bool {
-        let request = crate::tools::dispatch::policy_request(
-            self.config.agent_id.clone(),
-            self.config.team_id.clone(),
-            self.config.role.clone(),
-            &self.tools,
-            tool_name,
-            input,
-        );
+        let request = PolicyRequest {
+            agent_id: self.config.agent_id.clone(),
+            tool_name: tool_name.to_string(),
+            parameters: input.clone(),
+            context: PolicyContext {
+                node_id: None,
+                team_id: self.config.team_id.clone(),
+                task_id: None,
+                role: self.config.role.clone(),
+            },
+        };
         apply_cascade_gate(
             &ToolGates::from(&self.config),
             self.policy.evaluate(&request),
