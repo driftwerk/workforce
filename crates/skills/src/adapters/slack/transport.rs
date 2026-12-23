@@ -9,7 +9,7 @@ use futures::{SinkExt, StreamExt};
 use lru::LruCache;
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
 
@@ -84,6 +84,15 @@ enum DisconnectKind {
     /// Unrecoverable: `disconnect reason=link_disabled` or the caller's event
     /// receiver dropped. Stop the loop; retrying won't help.
     Terminal(String),
+    /// Told to stop, between two frames.
+    Stopped,
+}
+
+/// Resolves once `stop` says so; never when whoever could say it is gone.
+async fn told_to_stop(stop: &mut watch::Receiver<bool>) {
+    if stop.wait_for(|stop| *stop).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Per-frame decision from [`classify_envelope`]. Pure so it can be unit-tested
@@ -279,15 +288,32 @@ impl SlackTransport {
     /// Returns a [`DisconnectKind`] telling [`run`] how to reconnect:
     /// `Graceful` = go right back, `Idle` = brief pause, `Error` = exponential
     /// backoff, `Terminal` = stop.
-    async fn connect(&self, event_tx: mpsc::Sender<Value>) -> DisconnectKind {
-        let ws_url = match self.get_ws_url().await {
-            Ok(u) => u,
-            Err(e) => return DisconnectKind::Error(format!("get_ws_url: {e}")),
+    ///
+    /// Told to `stop`, it ends only where it waits for the next frame, so an
+    /// event Slack was told arrived has always been passed on.
+    async fn connect(
+        &self,
+        event_tx: mpsc::Sender<Value>,
+        stop: &mut watch::Receiver<bool>,
+    ) -> DisconnectKind {
+        let opening = async {
+            let ws_url = self
+                .get_ws_url()
+                .await
+                .map_err(|e| format!("get_ws_url: {e}"))?;
+            info!(workspace = %self.workspace.id, "Connecting to Slack socket mode...");
+            tokio_tungstenite::connect_async(&ws_url)
+                .await
+                .map_err(|e| format!("connect_async: {e}"))
         };
-        info!(workspace = %self.workspace.id, "Connecting to Slack socket mode...");
-        let (ws, _) = match tokio_tungstenite::connect_async(&ws_url).await {
+        let opened = tokio::select! {
+            biased;
+            () = told_to_stop(stop) => return DisconnectKind::Stopped,
+            opened = opening => opened,
+        };
+        let (ws, _) = match opened {
             Ok(pair) => pair,
-            Err(e) => return DisconnectKind::Error(format!("connect_async: {e}")),
+            Err(e) => return DisconnectKind::Error(e),
         };
         let (mut ws_tx, mut ws_rx) = ws.split();
         info!(workspace = %self.workspace.id, "Slack socket mode connected");
@@ -296,7 +322,12 @@ impl SlackTransport {
         }
 
         loop {
-            let next = match tokio::time::timeout(IDLE_TIMEOUT, ws_rx.next()).await {
+            let next = tokio::select! {
+                biased;
+                () = told_to_stop(stop) => return DisconnectKind::Stopped,
+                next = tokio::time::timeout(IDLE_TIMEOUT, ws_rx.next()) => next,
+            };
+            let next = match next {
                 Ok(n) => n,
                 Err(_) => {
                     warn!(
@@ -407,8 +438,9 @@ impl SlackTransport {
         }
     }
 
-    /// Run the transport forever, reconnecting according to [`DisconnectKind`].
-    pub async fn run(self, event_tx: mpsc::Sender<Value>) {
+    /// Run the transport until told to `stop`, reconnecting according to
+    /// [`DisconnectKind`].
+    pub async fn run(self, event_tx: mpsc::Sender<Value>, mut stop: watch::Receiver<bool>) {
         let mut backoff_secs = 5u64;
         loop {
             if event_tx.is_closed() {
@@ -419,7 +451,7 @@ impl SlackTransport {
                 return;
             }
 
-            match self.connect(event_tx.clone()).await {
+            match self.connect(event_tx.clone(), &mut stop).await {
                 DisconnectKind::Graceful(reason) => {
                     info!(
                         workspace = %self.workspace.id,
@@ -434,7 +466,10 @@ impl SlackTransport {
                         "Slack socket reconnecting: idle timeout"
                     );
                     backoff_secs = 5;
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::select! {
+                        () = told_to_stop(&mut stop) => return,
+                        () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
                 }
                 DisconnectKind::Error(err) => {
                     error!(
@@ -443,8 +478,15 @@ impl SlackTransport {
                         backoff_secs,
                         "Slack socket error; reconnecting after backoff"
                     );
-                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                    tokio::select! {
+                        () = told_to_stop(&mut stop) => return,
+                        () = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    }
                     backoff_secs = (backoff_secs * 2).min(60);
+                }
+                DisconnectKind::Stopped => {
+                    info!(workspace = %self.workspace.id, "Slack socket closed: told to stop");
+                    return;
                 }
                 DisconnectKind::Terminal(reason) => {
                     error!(
@@ -852,5 +894,56 @@ mod tests {
         assert!(err
             .to_string()
             .contains("apps.connections.open failed: invalid_auth"));
+    }
+
+    /// Told to stop, the socket ends between two events: every one Slack was
+    /// told arrived has been passed on, though nobody took them meanwhile.
+    #[tokio::test]
+    async fn a_socket_told_to_stop_passes_on_every_event_it_acknowledged() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/apps.connections.open"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "ok": true, "url": url })),
+            )
+            .mount(&server)
+            .await;
+        let (acked_tx, acked) = tokio::sync::oneshot::channel();
+        let slack = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for n in 1..=2 {
+                let envelope = json!({
+                    "type": "events_api",
+                    "envelope_id": format!("e-{n}"),
+                    "payload": { "n": n },
+                });
+                ws.send(Message::Text(envelope.to_string().into()))
+                    .await
+                    .unwrap();
+                let ack = ws.next().await.unwrap().unwrap();
+                assert!(ack.to_text().unwrap().contains(&format!("e-{n}")));
+            }
+            acked_tx.send(()).unwrap();
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+
+        let (event_tx, mut events) = mpsc::channel(1);
+        let (stop, stopping) = watch::channel(false);
+        let transport = SlackTransport::with_base_url(test_workspace(), server.uri());
+        let running = tokio::spawn(transport.run(event_tx, stopping));
+        acked.await.unwrap();
+        stop.send(true).unwrap();
+
+        assert_eq!(events.recv().await.unwrap()["n"], 1);
+        assert_eq!(events.recv().await.unwrap()["n"], 2);
+        assert_eq!(events.recv().await, None, "ended once both were passed on");
+        running.await.unwrap();
+        slack.await.unwrap();
     }
 }

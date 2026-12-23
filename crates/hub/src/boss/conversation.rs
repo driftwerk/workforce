@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use eyre::{eyre, Result};
 use serde_json::json;
 use uuid::Uuid;
@@ -245,10 +246,29 @@ pub(crate) fn set_aside(c: &Conversation) -> bool {
 /// for failing turns, as writing asks it to try now; and `c` is woken for
 /// what waits.
 pub(crate) async fn person_spoke(bosses: &Bosses, c: &Conversation) -> Result<()> {
-    bosses
-        .store
-        .resume(c.id, &[PauseWhy::Stop, PauseWhy::Failing])
-        .await?;
+    lifted(bosses, c, &[PauseWhy::Stop, PauseWhy::Failing]).await
+}
+
+/// [`person_spoke`], in words that waited since the hub had them `at`: a
+/// Stop put on after that stays, `c` being as it reads now.
+pub(crate) async fn person_spoke_at(
+    bosses: &Bosses,
+    c: &Conversation,
+    at: DateTime<Utc>,
+) -> Result<()> {
+    let stopped_since = [&c.pause, &c.beneath]
+        .into_iter()
+        .flatten()
+        .any(|p| p.why == PauseWhy::Stop && p.at > at);
+    match stopped_since {
+        true => lifted(bosses, c, &[PauseWhy::Failing]).await,
+        false => person_spoke(bosses, c).await,
+    }
+}
+
+/// Lifts `c`'s pauses for `whys`, and wakes it.
+async fn lifted(bosses: &Bosses, c: &Conversation, whys: &[PauseWhy]) -> Result<()> {
+    bosses.store.resume(c.id, whys).await?;
     bosses.bus.kick(c.id).await;
     Ok(())
 }

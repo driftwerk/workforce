@@ -6555,6 +6555,12 @@ rules:
             })
             .await;
             slack_manager.lock().await.stop().await;
+            // What Slack sent before its sockets closed is still being kept,
+            // and what was being given to a boss let go for another replica:
+            // 20 s at most, then 10 s for what is said in Slack of the last.
+            if !workforce_hub::shutdown::settled(std::time::Duration::from_secs(30)).await {
+                tracing::warn!("shutting down with work still settling");
+            }
             teams_manager.stop().await;
             // Final backstop: a claim renewal already in flight when the
             // drain began can land after finish_drain's release — sweep once
