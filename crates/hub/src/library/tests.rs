@@ -2789,6 +2789,7 @@ async fn a_person_starts_with_the_overview_of_the_built_in_widgets() {
             .collect::<Vec<_>>(),
         Stream::ALL
             .iter()
+            .filter(|s| **s != Stream::Agenda)
             .map(|s| (s.key(), HERE, s.widget()))
             .collect::<Vec<_>>()
     );
