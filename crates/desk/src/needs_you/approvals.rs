@@ -602,7 +602,8 @@ mod tests {
         let mut i = crate::needs_you::test_item(Some(NeedsKind::Approval));
         i.dedupe_key = new.dedupe_key.clone();
         let n = needs_item(&i, true, Utc::now()).unwrap();
-        assert_eq!((n.talk, n.approval, n.plan), (Some(at), None, None));
+        assert_eq!(n.talk, Some(at));
+        assert!(n.approval.is_none() && n.plan.is_none());
         let v = serde_json::to_value(&n).unwrap();
         assert_eq!(v["talk"]["id"], at.id.to_string());
     }
