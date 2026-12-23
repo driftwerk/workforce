@@ -5978,7 +5978,6 @@ rules:
                 // + the periodic background pass on top of the runner.
                 // `[knowledge].maintenance_interval_secs` sets the cadence.
                 if let Some(runner) = maintenance_runner {
-                    // The GitHub push webhook drives a canonical re-index pass.
                     workforce_hub::knowledge::set_maintenance_runner(
                         &default_service,
                         Arc::clone(&runner),
@@ -6062,13 +6061,21 @@ rules:
                     let bg_runner = Arc::clone(&runner);
                     let maintenance_flag = leader_flag.clone();
                     let recheck_config = wf_config.clone();
+                    let schedule = Arc::new(
+                        workforce_hub::knowledge::pass_schedule::SharedPassSchedule::new(
+                            wf_config.clone(),
+                            interval,
+                        ),
+                    );
+                    // The GitHub push webhook requests a pass through it.
+                    workforce_hub::knowledge::set_maintenance_schedule(
+                        &default_service,
+                        Arc::clone(&schedule),
+                    );
                     // DW-1004: due by when the last pass completed, kept where
                     // every replica and restart sees it — not by this hub's boot.
                     tokio::spawn(async move {
-                        use workforce_hub::knowledge::pass_schedule::{
-                            PassSchedule, Tick, CHECK_EVERY,
-                        };
-                        let mut schedule: Option<PassSchedule> = None;
+                        use workforce_hub::knowledge::pass_schedule::{Tick, CHECK_EVERY};
                         loop {
                             tokio::select! {
                                 _ = drain.cancelled() => break,
@@ -6082,20 +6089,15 @@ rules:
                             if !lead {
                                 continue;
                             }
-                            if schedule.is_none() {
-                                match PassSchedule::open(&recheck_config, interval).await {
-                                    Ok(s) => schedule = Some(s),
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            error = %e,
-                                            "knowledge maintenance schedule unavailable; retrying",
-                                        );
-                                        continue;
-                                    }
+                            let sched = match schedule.get().await {
+                                Ok(sched) => sched,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "knowledge maintenance schedule unavailable; retrying",
+                                    );
+                                    continue;
                                 }
-                            }
-                            let Some(sched) = schedule.as_ref() else {
-                                continue;
                             };
                             match sched
                                 .tick_until(lead, drain.cancelled(), || {
