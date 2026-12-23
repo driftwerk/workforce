@@ -376,11 +376,10 @@ async fn a_google_change_waits_for_the_card_and_is_made_by_the_go_ahead() {
     );
     let done = store.act(ANN, *id).await.unwrap().unwrap();
     assert_eq!(done.state, State::Done);
-    let Some(Inverse::Ask {
-        act: Act::Update { event, edit, .. },
-        ..
-    }) = &done.inverse
-    else {
+    let Some(Act::Update { event, edit, .. }) = done.inverse.as_ref().and_then(|i| match i {
+        Inverse::Ask { act, .. } => Some(act.as_ref()),
+        Inverse::Desk(_) => None,
+    }) else {
         panic!(
             "a Google change is taken back by asking again: {:?}",
             done.inverse
@@ -449,11 +448,10 @@ async fn a_google_change_waits_for_the_card_and_is_made_by_the_go_ahead() {
         ),
         "the series moves as the occurrence moved, from its own start"
     );
-    let Some(Inverse::Ask {
-        act: Act::Update { event, edit, .. },
-        ..
-    }) = store.act(ANN, all).await.unwrap().unwrap().inverse
-    else {
+    let Some(Inverse::Ask { act, .. }) = store.act(ANN, all).await.unwrap().unwrap().inverse else {
+        panic!("taken back on the series");
+    };
+    let Act::Update { event, edit, .. } = *act else {
         panic!("taken back on the series");
     };
     assert_eq!((event.as_str(), edit.scope), ("g1", Scope::All));
@@ -475,12 +473,12 @@ async fn a_google_change_waits_for_the_card_and_is_made_by_the_go_ahead() {
     assert_eq!(
         store.act(ANN, made).await.unwrap().unwrap().inverse,
         Some(Inverse::Ask {
-            act: Act::Delete {
+            act: Box::new(Act::Delete {
                 calendar: work.id,
                 event: "g9".into(),
                 series: None,
                 removal: Removal::default(),
-            },
+            }),
             updated: None,
         })
     );
@@ -766,7 +764,7 @@ async fn changes_contract(store: &dyn CalendarStore) {
         "not made yet"
     );
     let back = Inverse::Ask {
-        act: asking.act.clone(),
+        act: Box::new(asking.act.clone()),
         updated: Some("2026-12-22T10:00:00.000Z".into()),
     };
     let ended = Ended::Done {

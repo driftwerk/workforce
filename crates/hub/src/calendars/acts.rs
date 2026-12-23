@@ -145,7 +145,7 @@ pub enum Inverse {
     /// the Google event it takes back is still as the change left it
     /// (`updated`, Google's stamp).
     Ask {
-        act: Act,
+        act: Box<Act>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         updated: Option<String>,
     },
@@ -479,7 +479,7 @@ pub async fn undo(parts: &Parts, owner: &str, agent: &str, id: Uuid) -> Done<Ans
         }
         Some(Inverse::Ask { act: back, updated }) => {
             match unchanged(parts, owner, &back, updated.as_deref()).await {
-                Ok(true) => act(parts, owner, agent, back).await,
+                Ok(true) => act(parts, owner, agent, *back).await,
                 Ok(false) => return Err(Refusal::Changed(CHANGED_SINCE.into())),
                 Err(refused) => Err(refused),
             }
@@ -601,7 +601,7 @@ pub async fn made(parts: &Parts, owner: &str, agent: &str, id: Uuid) -> Ended {
                 .then(|| REPEATS_STAY.to_string()),
                 inverse: inverse.map(|act| {
                     Box::new(Inverse::Ask {
-                        act,
+                        act: Box::new(act),
                         updated: text(&done["google"], "updated"),
                     })
                 }),
