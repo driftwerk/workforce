@@ -1444,8 +1444,16 @@ async fn what_is_done_while_the_agent_starts_waits_for_it() {
         registry.load_failed(&config, "its folder is gone".into());
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(restarting.slack.sent().is_empty(), "being given elsewhere");
+        // Nor while it is new, however long the boss has been waited for:
+        // another hub may be about to give it. Looked at every 5 seconds.
+        let new = "UPDATE boss.slack_line SET taken_in_at = now() + interval '1 hour' \
+                   WHERE conversation = $1";
+        assert_eq!(restarting.sql(new).await, 4);
         let left = restarting.store.leave_line(taken.id, other, false).await;
         assert!(left.unwrap());
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(restarting.slack.sent().is_empty(), "not waiting for long");
+        assert_eq!(restarting.sql(long_ago).await, 4);
         eventually("told it isn't back", async || {
             (!restarting.slack.sent().is_empty()).then_some(())
         })
