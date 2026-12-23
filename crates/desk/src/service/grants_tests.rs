@@ -964,3 +964,68 @@ async fn only_a_grant_taken_away_waits_for_a_plan_being_written() {
     })
     .await;
 }
+
+/// A plan proposed again: its sessions pass from the old plan's grant to
+/// the new one's of the same boss, never let go on the way; no other boss's
+/// grant, nor a group's, takes them; and a grant that goes leaves the turn
+/// of what it held to finish.
+#[tokio::test]
+async fn a_plan_proposed_again_takes_its_sessions_over_and_a_lapse_ends_no_turn() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let first = engine(pool.clone(), dir.path(), true).await;
+        let mut rec = crate::store::tests::record_fixture("speed-recall");
+        rec.state = crate::model::SessionState::Stopped;
+        first.store().put(&rec).await.unwrap();
+        let d = engine(pool, dir.path(), true).await;
+        for _ in 0..200 {
+            if d.charges_loaded() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let plan = |boss: &str, members: &[Uuid]| {
+            json!({"grantVersion": 1, "revision": 1, "name": "Speed up recall",
+                   "boss": boss, "level": "act", "sees": "everything", "members": members})
+        };
+        let s = rec.id;
+        let (old, new) = (
+            crate::grant::plan_key(Uuid::new_v4()),
+            crate::grant::plan_key(Uuid::new_v4()),
+        );
+        put(&d, &old, plan("local:desk", &[s])).await;
+        let runs = |d: &Desk| d.charge_of(s).filter(|c| c.live()).map(|c| c.group);
+        assert_eq!(runs(&d), Some(Some(old.clone())), "handed by the plan");
+
+        d.change(s, |r, _| r.state = crate::model::SessionState::Working);
+        for (group, boss) in [
+            (crate::grant::plan_key(Uuid::new_v4()), "local:tom"),
+            ("g-acme".to_string(), "local:desk"),
+        ] {
+            let e = d
+                .put_grant(native(), &group, plan(boss, &[s]))
+                .await
+                .unwrap_err();
+            assert!(matches!(e, DeskError::Conflict(_)), "{group}: {e}");
+        }
+        put(&d, &new, plan("local:desk", &[s])).await;
+        assert_eq!(d.grant_group_of(s), Some(new.clone()));
+        assert!(d
+            .grant_view(&native(), &old)
+            .unwrap()
+            .grant
+            .members
+            .is_empty());
+        let c = d.charge_of(s).unwrap();
+        assert_eq!((c.released_at, c.group), (None, Some(new.clone())));
+
+        d.delete_grant(native(), &new).await.unwrap();
+        let c = d.charge_of(s).unwrap();
+        assert_eq!(c.released_by, Some(crate::charge::ReleasedBy::Grant));
+        assert_eq!(
+            d.view(s).unwrap().state,
+            crate::model::SessionState::Working
+        );
+    })
+    .await;
+}

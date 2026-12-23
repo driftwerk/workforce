@@ -24,21 +24,24 @@ use serde_json::{json, Value};
 use workforce_agent::tools::registry::ToolRegistry;
 use workforce_agent::tools::{Tool, ToolResult};
 use workforce_common::settings::{McpAuthConfig, McpServerConfig};
-use workforce_mcp_store::InstalledVia;
 
 use super::manager::{InstallReport, McpServerManager, ShadowSettings};
 use super::presets;
+use super::private_hosts::Installer;
+use crate::authz::IsAdminFn;
 
 /// Register the manager tools on `tools`.
 ///
 /// `public_url` is the configured `[hub].public_url`; passed
 /// through so the catalog + install responses can embed a
 /// fully-resolved OAuth callback URL in the per-preset setup
-/// walkthrough.
+/// walkthrough. `is_admin` says whether the person a call is for may
+/// install a server on a private address.
 pub fn register_manager_tools(
     manager: Arc<McpServerManager>,
     tools: Arc<ToolRegistry>,
     public_url: Option<String>,
+    is_admin: IsAdminFn,
 ) {
     let public_url = public_url.map(Arc::new);
     tools.register(Arc::new(McpListPresetsTool {
@@ -53,6 +56,7 @@ pub fn register_manager_tools(
     tools.register(Arc::new(McpInstallTool {
         manager: Arc::clone(&manager),
         public_url: public_url.clone(),
+        is_admin,
     }));
     tools.register(Arc::new(McpUninstallTool {
         manager: Arc::clone(&manager),
@@ -283,6 +287,7 @@ fn default_refresh() -> u64 {
 struct McpInstallTool {
     manager: Arc<McpServerManager>,
     public_url: Option<Arc<String>>,
+    is_admin: IsAdminFn,
 }
 
 #[async_trait]
@@ -291,7 +296,7 @@ impl Tool for McpInstallTool {
         "mcp.install"
     }
     fn description(&self) -> &str {
-        "Connect this agent to an upstream MCP server. The server's tools become available to YOU as `mcp.<server>.*` and are callable just like built-in tools — install is hot, no hub restart. Use `preset` for one of the curated catalog entries (linear, github, atlassian) or `custom` for any URL.\n\nFor an OAuth/OIDC-protected server that isn't a preset (Keycloak/Okta/Auth0/etc.), pass `custom` with `auth.kind=\"oauth2\"` and `discover: true` — the hub resolves the OAuth endpoints AND registers a client itself. Two things to get right:\n• ISSUER: discovery runs against `endpoint` by default. If that's just the MCP API and discovery fails (no `.well-known` there), the OIDC issuer is on a different host — ASK the user for the issuer/realm URL (Keycloak looks like `https://auth.<host>/realms/<realm>`) and retry with `issuer` set to it.\n• SCOPES: set `auth.scopes`. If the user doesn't specify, SUGGEST a sensible default and confirm — for OIDC/Keycloak that's typically `[\"openid\",\"profile\",\"email\",\"offline_access\"]` (offline_access enables token refresh).\nIf you can't discover and can't get an issuer, you can instead skip discovery (omit `discover`) and provide endpoints directly in `auth.discovery` ({authorization_endpoint, token_endpoint}), but that path needs a pre-seeded OAuth client in the vault.\n\nIf credentials need seeding, the response includes a structured `setup_steps` walkthrough — read those to the user verbatim, then call mcp.install again once they're done. (If you're unsure which preset fits, call mcp.list_presets first.)"
+        "Connect this agent to an upstream MCP server. The server's tools become available to YOU as `mcp.<server>.*` and are callable just like built-in tools — install is hot, no hub restart. Use `preset` for one of the curated catalog entries (linear, github, atlassian) or `custom` for any URL. Only a System Admin can add a server on a private address.\n\nFor an OAuth/OIDC-protected server that isn't a preset (Keycloak/Okta/Auth0/etc.), pass `custom` with `auth.kind=\"oauth2\"` and `discover: true` — the hub resolves the OAuth endpoints AND registers a client itself. Two things to get right:\n• ISSUER: discovery runs against `endpoint` by default. If that's just the MCP API and discovery fails (no `.well-known` there), the OIDC issuer is on a different host — ASK the user for the issuer/realm URL (Keycloak looks like `https://auth.<host>/realms/<realm>`) and retry with `issuer` set to it.\n• SCOPES: set `auth.scopes`. If the user doesn't specify, SUGGEST a sensible default and confirm — for OIDC/Keycloak that's typically `[\"openid\",\"profile\",\"email\",\"offline_access\"]` (offline_access enables token refresh).\nIf you can't discover and can't get an issuer, you can instead skip discovery (omit `discover`) and provide endpoints directly in `auth.discovery` ({authorization_endpoint, token_endpoint}), but that path needs a pre-seeded OAuth client in the vault.\n\nIf credentials need seeding, the response includes a structured `setup_steps` walkthrough — read those to the user verbatim, then call mcp.install again once they're done. (If you're unsure which preset fits, call mcp.list_presets first.)"
     }
     fn input_schema(&self) -> Value {
         json!({
@@ -385,6 +390,7 @@ impl Tool for McpInstallTool {
                         workspace: None,
                         env: None,
                         default: false,
+                        private_hosts: None,
                     };
                     (id, cfg, None, discover, issuer)
                 }
@@ -403,6 +409,9 @@ impl Tool for McpInstallTool {
         }
 
         let public_url = self.public_url.as_deref().map(String::as_str);
+        let installer = Installer::Agent {
+            for_admin: (self.is_admin)(),
+        };
         // Discovery-based OAuth install: curated dynamic presets carry a
         // templated endpoint (`endpoint_var`); `custom` + `discover` runs the
         // same path against a fixed endpoint. Both resolve the OAuth endpoints
@@ -415,7 +424,7 @@ impl Tool for McpInstallTool {
                     p.endpoint_var.map(|v| v.vault_path),
                     public_url,
                     None,
-                    InstalledVia::Agent,
+                    installer,
                 )
                 .await
         } else if discover {
@@ -426,13 +435,11 @@ impl Tool for McpInstallTool {
                     None,
                     public_url,
                     issuer.as_deref(),
-                    InstalledVia::Agent,
+                    installer,
                 )
                 .await
         } else {
-            self.manager
-                .install(&server_id, config, InstalledVia::Agent)
-                .await
+            self.manager.install(&server_id, config, installer).await
         };
         match install {
             Ok(report) => {

@@ -1696,6 +1696,35 @@ async fn a_boss_ends_what_it_started_or_was_handed_only_while_it_runs_it_or_let_
     .await;
 }
 
+/// A charge its grant stopped letting its boss hold is kept as the
+/// grant's, across a restart, and leaves the session the person's to end.
+#[tokio::test]
+async fn a_charge_its_grant_let_go_is_kept_as_the_grants() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        d.take_on(
+            s.id,
+            &sarah(),
+            How::Started,
+            &Default::default(),
+            &By::you(),
+        )
+        .await
+        .unwrap();
+        let shown = d.release_lapsed(s.id).await.unwrap();
+        assert_eq!(shown.released_by, Some(crate::charge::ReleasedBy::Grant));
+        assert!(d.charge_load().await, "read again, as after a restart");
+        let kept = d.charge_of(s.id).unwrap();
+        assert!(!kept.live() && !kept.taken_back());
+        assert_eq!(kept.released_by, Some(crate::charge::ReleasedBy::Grant));
+        let boss = By::manager("sarah", "Sarah", "its work is done");
+        assert!(!d.may_end(s.id, Some(&boss)));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn an_unknown_release_reason_is_the_bosss_and_an_unreadable_charge_fails_the_load() {
     with_test_pool(build_pool, |pool| async move {
