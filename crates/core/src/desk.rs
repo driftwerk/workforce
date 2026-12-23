@@ -1182,6 +1182,10 @@ pub enum DeskSignal {
     /// The data of a Library feed the person watches changed: their Desks
     /// read the feeds they watch again.
     Library,
+    /// The person's calendars, their views or a Desk calendar's events
+    /// changed, or a calendar link gave something new: their Desks read
+    /// their calendars again.
+    Calendars,
 }
 
 impl DeskSignal {
@@ -1194,6 +1198,7 @@ impl DeskSignal {
             Self::Notices => "notices_changed",
             Self::Channels => "channels_changed",
             Self::Library => "library_changed",
+            Self::Calendars => "calendars_changed",
         }
     }
 
@@ -1206,6 +1211,7 @@ impl DeskSignal {
             Self::Notices => "desk.notices",
             Self::Channels => "desk.channels",
             Self::Library => "desk.library",
+            Self::Calendars => "desk.calendars",
         }
     }
 
@@ -1214,7 +1220,7 @@ impl DeskSignal {
     pub fn personal(self) -> bool {
         matches!(
             self,
-            Self::Read | Self::Notices | Self::Channels | Self::Library
+            Self::Read | Self::Notices | Self::Channels | Self::Library | Self::Calendars
         )
     }
 
@@ -1227,6 +1233,7 @@ impl DeskSignal {
             Self::Notices,
             Self::Channels,
             Self::Library,
+            Self::Calendars,
         ]
         .into_iter()
         .find(|s| s.frame() == frame)

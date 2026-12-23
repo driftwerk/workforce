@@ -29,6 +29,7 @@ fn main() {
     workforce_build_support::track_dir("migrations_sealed_memory");
     workforce_build_support::track_dir("migrations_notices");
     workforce_build_support::track_dir("migrations_library");
+    workforce_build_support::track_dir("migrations_calendars");
     let dist = Path::new("../../ui/dist");
     if !dist.exists() {
         let _ = std::fs::create_dir_all(dist);
