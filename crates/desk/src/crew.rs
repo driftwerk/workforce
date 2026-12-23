@@ -770,6 +770,10 @@ pub struct Extras {
         skip_serializing_if = "Option::is_none"
     )]
     pub directives_open: Option<crate::directive::MentionedNudge>,
+    /// The items of the person's Needs you list a morning roundup lists,
+    /// in order.
+    #[serde(default, rename = "needsList", skip_serializing_if = "Vec::is_empty")]
+    pub needs_list: Vec<uuid::Uuid>,
 }
 
 impl Extras {
@@ -784,6 +788,7 @@ impl Extras {
             && self.away.is_none()
             && self.directives.is_none()
             && self.directives_open.is_none()
+            && self.needs_list.is_empty()
     }
 }
 
@@ -1102,6 +1107,19 @@ pub trait Crew: Send + Sync {
         _id: uuid::Uuid,
         _act: NeedsAct,
     ) -> Result<crate::needs_you::NeedsItem, ItemRefused> {
+        Err(ItemRefused::Cant("There is no boss here.".into()))
+    }
+    /// Where the person's Needs you list looks, every source.
+    async fn needs_sources(&self) -> Result<Vec<crate::needs_you::SourceSetting>, String> {
+        Ok(Vec::new())
+    }
+    /// Changes where the person's Needs you list looks for `from`, as they
+    /// asked in Desk: the source as it is now, or why not, in words.
+    async fn needs_source_set(
+        &self,
+        _from: crate::needs_you::NeedsFrom,
+        _change: crate::needs_you::SourceChange,
+    ) -> Result<crate::needs_you::SourceSetting, ItemRefused> {
         Err(ItemRefused::Cant("There is no boss here.".into()))
     }
     /// Drops the boss's open item `id` unanswered, as you.

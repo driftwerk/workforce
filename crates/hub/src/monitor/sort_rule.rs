@@ -699,22 +699,22 @@ mod tests {
             watcher("paused", "email.inbox", json!({"account": "home"}), false),
             watcher("sort-me", "email.search", json!({"account": "home"}), true),
         ];
-        let kat = Some("kat".to_string());
-        let mut owned: Vec<_> = monitors.into_iter().map(|m| (m, kat.clone())).collect();
+        let robin = Some("robin".to_string());
+        let mut owned: Vec<_> = monitors.into_iter().map(|m| (m, robin.clone())).collect();
         owned[1].1 = None;
         owned.push((
             watcher("bobs-mail", "email.inbox", json!({"account": "home"}), true),
             Some("bob".to_string()),
         ));
         assert_eq!(
-            r.watchers(Some("kat"), &owned),
+            r.watchers(Some("robin"), &owned),
             vec!["boss-mail", "all-mail"],
             "the owner's own and the hub's, never another person's"
         );
-        owned.push((r.monitor("sort-me").monitor, kat));
-        let listed = rules_in(&owned, "kat");
+        owned.push((r.monitor("sort-me").monitor, robin));
+        let listed = rules_in(&owned, "robin");
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0]["owner"], "kat");
+        assert_eq!(listed[0]["owner"], "robin");
         assert_eq!(listed[0]["watched_by"], json!(["boss-mail", "all-mail"]));
     }
 
@@ -727,7 +727,7 @@ mod tests {
             )
         };
         let monitors = vec![
-            theirs("sort-kat", Some("kat")),
+            theirs("sort-robin", Some("robin")),
             theirs("sort-bob", Some("bob")),
             theirs("sort-hub", None),
         ];
@@ -737,12 +737,12 @@ mod tests {
                 .map(|r| r["rule_id"].clone())
                 .collect()
         };
-        assert_eq!(ids("kat"), vec![json!("sort-kat")]);
+        assert_eq!(ids("robin"), vec![json!("sort-robin")]);
         assert_eq!(ids("bob"), vec![json!("sort-bob")]);
         assert!(ids("admin").is_empty(), "seeing a monitor isn't owning it");
-        assert!(existing(&monitors, "kat", "sort-kat").is_ok());
+        assert!(existing(&monitors, "robin", "sort-robin").is_ok());
         for other in ["sort-bob", "sort-hub"] {
-            assert!(existing(&monitors, "kat", other)
+            assert!(existing(&monitors, "robin", other)
                 .unwrap_err()
                 .contains("no sort rule"));
         }
@@ -766,7 +766,7 @@ mod tests {
 
     async fn as_kat<T>(work: impl std::future::Future<Output = T>) -> T {
         workforce_agent::runner::CURRENT_USER_ID
-            .scope("kat".to_string(), work)
+            .scope("robin".to_string(), work)
             .await
     }
 

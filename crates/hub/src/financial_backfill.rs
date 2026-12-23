@@ -403,12 +403,12 @@ mod tests {
     fn sam() -> Owner {
         Owner {
             identity: "sam".into(),
-            agent: "kat".into(),
+            agent: "robin".into(),
         }
     }
 
     async fn kept(store: &InMemoryStore, content: String, identity: Option<&str>) {
-        let mut memory = Memory::new(content, MemoryLayer::Episodic, AgentId::new("kat"));
+        let mut memory = Memory::new(content, MemoryLayer::Episodic, AgentId::new("robin"));
         memory.identity_id = identity.map(str::to_string);
         store.remember(memory).await.unwrap();
     }
@@ -416,7 +416,7 @@ mod tests {
     async fn contents(store: &InMemoryStore) -> Vec<String> {
         let mut found: Vec<String> = store
             .list(MemoryFilter {
-                owner: Some(AgentId::new("kat")),
+                owner: Some(AgentId::new("robin")),
                 system_unscoped: true,
                 ..MemoryFilter::default()
             })
@@ -434,7 +434,9 @@ mod tests {
         sealed: Option<&SealedMemory>,
         dir: &Path,
     ) -> BackfillReport {
-        run(store, sealed, &AgentId::new("kat"), dir).await.unwrap()
+        run(store, sealed, &AgentId::new("robin"), dir)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -476,7 +478,7 @@ mod tests {
     async fn a_memory_with_an_identifier_only_in_its_tags_has_them_sealed_then_masked() {
         let store = InMemoryStore::new();
         let (sealed, _) = crate::sealed::memory_rows::sealed();
-        let mut memory = Memory::new("rent is due", MemoryLayer::Episodic, AgentId::new("kat"));
+        let mut memory = Memory::new("rent is due", MemoryLayer::Episodic, AgentId::new("robin"));
         memory.identity_id = Some("sam".into());
         memory.tags = vec![format!("to {IBAN}")];
         store.remember(memory).await.unwrap();

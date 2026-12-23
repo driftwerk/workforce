@@ -210,7 +210,7 @@ mod tests {
 
     async fn agents() -> (tempfile::TempDir, Arc<AgentService>, Arc<AgentService>) {
         let tmp = tempfile::tempdir().unwrap();
-        let agent = crate::serve::testing::plain_service(&tmp.path().join("kat")).await;
+        let agent = crate::serve::testing::plain_service(&tmp.path().join("robin")).await;
         let boss = crate::serve::testing::plain_service(&tmp.path().join("boss")).await;
         (tmp, agent, boss)
     }

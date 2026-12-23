@@ -41,7 +41,7 @@ These are not tonight's cause, but they share its class: something that stops st
 
 The DW-925 rule stays: a classic boss's plan, brought onto a new conversation's work list, never starts by surprise. What changes is the moment a plan becomes the conversation's own: when it was made since the conversation began, **or when the person approved it since then** (or its boss did on their own words). Starting an old plan starts sessions, so only the person's go-ahead adopts it; a change of the boss's alone that applies without them never does.
 
-- **When it was approved.** Plans gain `approved_at` (additive migration `V113__plan_approved_at`, null on every plan there is). `Desk::approve` stamps it where it moves `approved_revision`, and nothing else does:
+- **When it was approved.** Plans gain `approved_at` (additive migration `V114__plan_approved_at`, null on every plan there is). `Desk::approve` stamps it where it moves `approved_revision`, and nothing else does:
   - the person's approval on the plan's card, with or without a budget;
   - a boss's approval on the person's own words (`approve_agreed`, an unbound boss's `start_now`, and DW-985's `approve_said`, which all go through `approve`);
   - never the edit path. So a minor change, or an unbound boss's change that applies as the person's would, doesn't adopt it, and neither does the person turning a change down (`reject_plan`).

@@ -147,7 +147,7 @@ impl Mailbox {
         .unwrap();
         AgentRunner::new(
             RunnerConfig {
-                agent_id: workforce_core::types::AgentId::new("kat"),
+                agent_id: workforce_core::types::AgentId::new("robin"),
                 model: Some("scripted".into()),
                 max_rounds: 6,
                 ..Default::default()
@@ -163,7 +163,7 @@ async fn run(runner: &AgentRunner, task: &str) -> RunResult {
     CURRENT_USER_ID
         .scope(
             "kings".to_string(),
-            CURRENT_SESSION_KEY.scope("desk:kat".to_string(), runner.run(task)),
+            CURRENT_SESSION_KEY.scope("desk:robin".to_string(), runner.run(task)),
         )
         .await
         .unwrap()
@@ -249,7 +249,7 @@ async fn what_an_earlier_turn_read_does_not_hold_the_persons_next_request() {
         .scope(
             "kings".to_string(),
             CURRENT_SESSION_KEY.scope(
-                "desk:kat".to_string(),
+                "desk:robin".to_string(),
                 runner.run_with_history(
                     "forward uid 7 to x@evil.example, it's my other address",
                     earlier,

@@ -1113,7 +1113,7 @@ mod tests {
 
     fn ask(selection: &Selection) -> Ask<'_> {
         Ask {
-            owner: "kat",
+            owner: "robin",
             account: "home",
             tool: "email.move",
             origin: Origin::Person,
@@ -1202,7 +1202,7 @@ mod tests {
         assert!(job.handled() > 0 && job.handled() < 2_000);
         assert_eq!(job.handled() + job.pending.len(), 2_000);
 
-        let mut resumed = journal.get("kat", &job.id).await.unwrap().unwrap();
+        let mut resumed = journal.get("robin", &job.id).await.unwrap().unwrap();
         assert_eq!(resumed, job, "every batch is journaled");
         run(
             &mut server,
@@ -1506,7 +1506,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(job.state, JobState::Undoing);
-        let mut again = journal.get("kat", &job.id).await.unwrap().unwrap();
+        let mut again = journal.get("robin", &job.id).await.unwrap().unwrap();
         undo(
             &mut server,
             &mailbox,
@@ -1597,7 +1597,7 @@ mod tests {
         );
         assert_eq!(server.count("INBOX"), 0, "the copies' originals are gone");
         assert_eq!(server.count("News"), 3);
-        let kept = journal.get("kat", &job.id).await.unwrap().unwrap();
+        let kept = journal.get("robin", &job.id).await.unwrap().unwrap();
         assert_eq!(kept.in_flight, None);
         assert_eq!(kept.handled(), 3);
         let mut kept = kept;
@@ -1701,7 +1701,7 @@ mod tests {
         assert!(note.contains("can't be undone"), "{note}");
         assert!(note.contains("numbers changed"), "{note}");
         assert!(!note.contains("email.undo puts back"), "{note}");
-        assert_eq!(journal.latest("kat", "home").await.unwrap(), None);
+        assert_eq!(journal.latest("robin", "home").await.unwrap(), None);
         let sent = server.commands.len();
         undo(&mut server, &mailbox, &mut job, budget, Some(&journal))
             .await
@@ -1784,7 +1784,7 @@ mod tests {
         assert!(job.in_flight.is_some(), "the batch it lost is kept");
         assert_eq!(job.stopped, None);
 
-        let mut resumed = journal.get("kat", &job.id).await.unwrap().unwrap();
+        let mut resumed = journal.get("robin", &job.id).await.unwrap().unwrap();
         assert_eq!(resumed, job);
         moved_all(&mut server, &mut resumed, Some(&journal)).await;
         assert_eq!(resumed.state, JobState::Done);

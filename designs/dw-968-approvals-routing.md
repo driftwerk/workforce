@@ -10,7 +10,7 @@
 
 ## Problems
 
-1. **DW-970: cards are unreadable and come one per request.** An agent explaining 12 bank transactions makes 12 cards. Each one says "`kat` wants to run `freeagent.bank_transaction_explanation_create`" plus an id, so the person approves blind, one card at a time.
+1. **DW-970: cards are unreadable and come one per request.** An agent explaining 12 bank transactions makes 12 cards. Each one says "`robin` wants to run `freeagent.bank_transaction_explanation_create`" plus an id, so the person approves blind, one card at a time.
 2. **DW-968: asks with no conversation are invisible in chat.** Some asks come from work with no Desk conversation behind it: a scheduled job, a monitor, a webhook-started workflow, a resume, or a remote caller. These reach the Floor (only when the agent acts on its own) and Slack, but never a chat. Workflow steps run in-process deliver nothing at all.
 
 One model solves both. A **batch** is the pending requests of one person, for one agent, one action and one connection, in one place. Each batch has one live card. The card is rendered from the durable rows, so new requests join it without any message being edited. A per-agent setting decides where a batch from unattended work opens.
@@ -102,7 +102,7 @@ CREATE INDEX IF NOT EXISTS pending_approvals_batch ON pending_approvals (batch, 
    - Post one Desk message with the deterministic id `uuid_v5(batch ␟ since)`:
      - `DeliveryKind::Approval`, with `request_id` so older Desks still show a card;
      - `DeskMark.batch: Option<DeskBatch { id, since }>`, a new optional field;
-     - plain text such as "Kat wants to explain a bank transaction in FreeAgent.", plus where it came from (`source`).
+     - plain text such as "Robin wants to explain a bank transaction in FreeAgent.", plus where it came from (`source`).
    - Then store the card on the row, and mark the card `posted`.
    - `save_on_head` keeps a message once by id, so a repeat delivery is a no-op.
 5. **Post again.** A card left unposted (its post failed, or the hub stopped between the claim and the post) would leave the requests that joined it on the Floor alone.
@@ -134,7 +134,7 @@ There is no buffer or in-process map, and no timer beyond the sweeper's post aga
   - `decide` is split into `claim_decision` (pure claim plus rewrite) and `launch_resume`, so the batch route and the single route share it.
 - The single-request route stays as it is.
 
-**"Don't ask again today when Kat wants to explain bank transactions in FreeAgent".**
+**"Don't ask again today when Robin wants to explain bank transactions in FreeAgent".**
 - The box reads the card's own action words after "wants to", so it needs no third-person form of `ActionWords` (a deliberate change from the mockup's "explains").
 - It is offered only when the person is the batch's only approver.
 - A new store table `approval_trust (person, agent, tool, connection, until, created_at)` holds it: in `V008` for Postgres, and as the SQLite equivalent.
@@ -228,8 +228,8 @@ pub(crate) enum Place {
 **`RoutedApproval` becomes `BatchCard`.**
 - It reads `GET /api/approvals/batches/{batch}?since=` and reads again on each Floor signal from that hub.
 - It shows:
-  - the sentence "Kat wants to explain 12 bank transactions in FreeAgent";
-  - a header line naming what it changes, with "new requests from Kat join this card";
+  - the sentence "Robin wants to explain 12 bank transactions in FreeAgent";
+  - a header line naming what it changes, with "new requests from Robin join this card";
   - a table of `columns`, with a tick box per row and select all;
   - six rows, then "Show n more";
   - the controls Deny all, Approve selected (n) and Approve all n;

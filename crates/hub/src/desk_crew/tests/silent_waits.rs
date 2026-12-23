@@ -90,13 +90,19 @@ async fn closed(d: &Desk, id: uuid::Uuid) -> OpenItem {
 }
 
 /// Its choice laid out, the session stops; no answer reaches it: within
-/// the bound the person has it, with its options and recommendation, and
-/// is reminded until they answer from it, which goes to the session.
+/// the bound the person has it, with its options and recommendation, and,
+/// kept outside Needs you, is reminded in the DM until they answer from it,
+/// which goes to the session.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_stopped_on_its_boss_is_the_persons_and_reminded_until_answered() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", ACT, &[]).await;
+        super::needs_follow::outside_needs_you(
+            &crew,
+            workforce_desk::needs_you::NeedsFrom::Sessions,
+        )
+        .await;
         let (s, _) = stopped(&d, dir.path(), "Cufflink Migration").await;
         let r = d
             .line_call(s.id, "tell", &json!({"to": "desk", "text": REPORT}), None)

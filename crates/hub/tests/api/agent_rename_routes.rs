@@ -530,7 +530,7 @@ async fn the_old_names_mentions_are_listed_after_a_rename() {
         &state,
         "PATCH",
         "/api/agents/desk",
-        Some(json!({ "name": "Kat" })),
+        Some(json!({ "name": "Robin" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -543,7 +543,7 @@ async fn the_old_names_mentions_are_listed_after_a_rename() {
             {"agent": "scout", "place": "TOOLS.md", "line": "Ask Desk before you deploy."}
         ])
     );
-    let (status, body) = call(&state, "GET", "/api/agents/desk/mentions?name=Kat", None).await;
+    let (status, body) = call(&state, "GET", "/api/agents/desk/mentions?name=Robin", None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
         body["mentions"]
