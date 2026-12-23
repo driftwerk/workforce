@@ -28,7 +28,11 @@ it. Telemetry migration V040 adds two counts to `knowledge_pass_slot`:
   completed at least `REQUEST_SPACING` (5 min) ago. It returns `requests`.
 - **completed** sets `requests_served` to the count its claim returned, so a
   push made during the pass stays requested. A failed, drained or killed pass
-  serves none.
+  serves none. Nor does a completed one that skipped a repo another run was
+  indexing (a drained pass leaves its repo's lease fresh for up to 90 s), or in
+  which a repo failed that hadn't in the pass before: one more pass tries
+  again. A repo that keeps failing is left to the scheduled passes, so it
+  can't cause a pass every 5 minutes.
 
 Counts, not times: neither clock skew between replicas nor two pushes in one
 instant can lose a request. The spacing runs from the last pass, not the last
@@ -45,6 +49,7 @@ covers it. Where no schedule is wired the service root is re-indexed as before.
 
 On the Postgres slot (two replicas) and the file slot: a burst on a non-leader
 takes one spaced pass; a push mid-pass takes one more; a request outlives a
-failed pass and waits out its backoff; a request neither breaks a claim nor
+failed pass and waits out its backoff, a drained pass, a skipped repo and a
+repo's first failure; a request neither breaks a claim nor
 dies with it. File slot: a request survives a restart. Webhook: unsigned and
 forged pushes request nothing, a signed one does.

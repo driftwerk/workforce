@@ -6067,7 +6067,6 @@ rules:
                             interval,
                         ),
                     );
-                    // The GitHub push webhook requests a pass through it.
                     workforce_hub::knowledge::set_maintenance_schedule(
                         &default_service,
                         Arc::clone(&schedule),

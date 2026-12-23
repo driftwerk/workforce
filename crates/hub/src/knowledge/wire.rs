@@ -370,13 +370,10 @@ pub fn maintenance_runner(service: &AgentService) -> Option<Arc<MaintenanceRunne
     service.maintenance_runner.get::<MaintenanceRunner>()
 }
 
-/// Late-bind when the hub-wide pass is due, so the push webhook can request
-/// one from the leader.
 pub fn set_maintenance_schedule(service: &AgentService, schedule: Arc<SharedPassSchedule>) {
     service.maintenance_schedule.set(schedule);
 }
 
-/// When the hub-wide pass is due, once wired.
 pub fn maintenance_schedule(service: &AgentService) -> Option<Arc<SharedPassSchedule>> {
     service.maintenance_schedule.get::<SharedPassSchedule>()
 }

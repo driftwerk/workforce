@@ -9,7 +9,7 @@ use std::time::Duration;
 use chrono::{DateTime, TimeZone, Utc};
 
 use super::*;
-use crate::knowledge::global_index::PassReport;
+use crate::knowledge::global_index::{PassReport, TargetOutcome, TargetReport};
 use crate::knowledge::pass_state::PassRunOutcome;
 
 const INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
@@ -578,4 +578,83 @@ async fn a_hub_without_postgres_keeps_a_request_across_restarts() {
         Tick::Completed(_)
     ));
     assert!(!second.requested().await.unwrap());
+}
+
+/// A pass that completes with one repo coming out as `outcome`.
+async fn completes_with(outcome: TargetOutcome) -> Result<PassRunOutcome> {
+    Ok(PassRunOutcome::Completed(PassReport {
+        target_count: 1,
+        targets: vec![TargetReport {
+            id: "repo:acme/widgets".into(),
+            outcome,
+        }],
+        ..report()
+    }))
+}
+
+/// A completed pass that left the pushed repo unindexed keeps the request
+/// for the next; a repo that failed twice running no longer does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_outlives_a_skipped_repo_and_its_first_failure() {
+    with_each_slot(|slot_a, slot_b| async move {
+        let clock = TestClock::at(t0());
+        let leader = replica(slot_a, &clock);
+        let other = replica(slot_b, &clock);
+        other.request().await.unwrap();
+        let pull_failed = || TargetOutcome::PullFailed {
+            error: "timed out".into(),
+        };
+        for (at, outcome, still_requested) in [
+            (0, TargetOutcome::AlreadyIndexing, true),
+            (6, pull_failed(), true),
+            (12, pull_failed(), false),
+        ] {
+            clock.set(t0() + mins(at));
+            assert!(matches!(
+                leader.tick(true, || completes_with(outcome)).await,
+                Tick::Completed(_)
+            ));
+            assert_eq!(
+                other.requested().await.unwrap(),
+                still_requested,
+                "at {at} min"
+            );
+        }
+
+        clock.set(t0() + mins(20));
+        assert!(matches!(
+            leader.tick(true, || completes_with(pull_failed())).await,
+            Tick::NotDue
+        ));
+    })
+    .await;
+}
+
+/// A draining hub's pass serves no request: the next leader's does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_outlives_a_drained_pass() {
+    with_each_slot(|slot_a, slot_b| async move {
+        let clock = TestClock::at(t0());
+        let runs = AtomicUsize::new(0);
+        let draining = replica(slot_a, &clock);
+        let next = replica(slot_b, &clock);
+        draining.request().await.unwrap();
+        assert!(matches!(
+            draining
+                .tick_until(true, std::future::ready(()), || {
+                    std::future::pending::<Result<PassRunOutcome>>()
+                })
+                .await,
+            Tick::Stopped
+        ));
+        assert!(next.requested().await.unwrap());
+
+        clock.set(t0() + mins(1));
+        assert!(matches!(
+            next.tick(true, || completes(&runs)).await,
+            Tick::Completed(_)
+        ));
+        assert!(!next.requested().await.unwrap());
+    })
+    .await;
 }

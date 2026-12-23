@@ -17,8 +17,10 @@
 //! A verified GitHub push asks for a pass on whichever replica it reaches
 //! ([`PassSchedule::request`], DW-774): the leader's next check finds it due,
 //! at most once every [`REQUEST_SPACING`], and one pass serves every push
-//! made before it was claimed.
+//! made before it was claimed, unless it left a repo unindexed
+//! ([`PassSchedule::serves_requests`]).
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,7 +31,7 @@ use chrono::{DateTime, Utc};
 use eyre::{Context, Result};
 use tracing::{debug, info, warn};
 
-use super::global_index::PassReport;
+use super::global_index::{PassReport, TargetOutcome};
 use super::pass_state::PassRunOutcome;
 
 /// How often the leader asks whether a pass is due: so soon after boot and
@@ -89,9 +91,9 @@ pub trait PassSlot: Send + Sync {
     /// Hold the slot until `lease_until`, if `token` still holds it.
     async fn renew(&self, token: &str, lease_until: DateTime<Utc>) -> Result<bool>;
 
-    /// A pass completed at `at`, serving the first `requests` requests.
+    /// A pass completed at `at`, serving the first `served` requests.
     /// Frees the slot if `token` still holds it.
-    async fn completed(&self, token: &str, at: DateTime<Utc>, requests: i64) -> Result<()>;
+    async fn completed(&self, token: &str, at: DateTime<Utc>, served: i64) -> Result<()>;
 
     /// No pass completed: free the slot from `retry_at`, if `token` still
     /// holds it.
@@ -126,6 +128,8 @@ pub struct PassSchedule {
     slot: Arc<dyn PassSlot>,
     interval: Duration,
     clock: Clock,
+    /// The repos that failed in this hub's last completed pass.
+    failed: parking_lot::Mutex<BTreeSet<String>>,
 }
 
 impl PassSchedule {
@@ -138,6 +142,7 @@ impl PassSchedule {
             slot,
             interval,
             clock,
+            failed: parking_lot::Mutex::default(),
         }
     }
 
@@ -159,7 +164,13 @@ impl PassSchedule {
         let state = schedule.slot.state().await?;
         let due = state
             .last_completed_at
-            .map(|at| at + chrono_dur(interval))
+            .map(|at| {
+                at + chrono_dur(if state.requested {
+                    REQUEST_SPACING.min(interval)
+                } else {
+                    interval
+                })
+            })
             .max(state.not_before);
         info!(
             last_completed_at = ?state.last_completed_at,
@@ -179,6 +190,27 @@ impl PassSchedule {
     /// Whether a pass is requested that no completed pass has served.
     pub async fn requested(&self) -> Result<bool> {
         Ok(self.slot.state().await?.requested)
+    }
+
+    /// Whether a completed pass serves the requests made before it. Not when
+    /// it skipped a repo another run was indexing, or a repo failed that
+    /// hadn't in the pass before: the next pass tries those again. A repo
+    /// that keeps failing is left to the scheduled passes.
+    fn serves_requests(&self, report: &PassReport) -> bool {
+        let failed = report
+            .targets
+            .iter()
+            .filter(|t| t.outcome.is_failure())
+            .map(|t| t.id.clone())
+            .collect();
+        let before = std::mem::replace(&mut *self.failed.lock(), failed);
+        report.targets.iter().all(|t| match t.outcome {
+            TargetOutcome::Indexed { .. } => true,
+            TargetOutcome::AlreadyIndexing => false,
+            TargetOutcome::PullFailed { .. } | TargetOutcome::IndexFailed { .. } => {
+                before.contains(&t.id)
+            }
+        })
     }
 
     /// One check: when leader and a pass is due, claim the slot, run `pass`
@@ -258,7 +290,12 @@ impl PassSchedule {
         let at = (self.clock)();
         match outcome {
             Ok(PassRunOutcome::Completed(report)) => {
-                if let Err(e) = self.slot.completed(&token, at, requests).await {
+                let served = if self.serves_requests(&report) {
+                    requests
+                } else {
+                    0
+                };
+                if let Err(e) = self.slot.completed(&token, at, served).await {
                     warn!(error = %e, "recording the completed knowledge maintenance pass failed");
                 }
                 Tick::Completed(report)
@@ -425,7 +462,7 @@ impl PassSlot for PostgresPassSlot {
         Ok(n == 1)
     }
 
-    async fn completed(&self, token: &str, at: DateTime<Utc>, requests: i64) -> Result<()> {
+    async fn completed(&self, token: &str, at: DateTime<Utc>, served: i64) -> Result<()> {
         let conn = self.pool.get().await?;
         // Every right-hand side reads the row as it was: the claim is freed
         // only if it is still this pass's.
@@ -436,7 +473,7 @@ impl PassSlot for PostgresPassSlot {
                  not_before = CASE WHEN claimed_by = $1 THEN $2 ELSE not_before END,
                  claimed_by = CASE WHEN claimed_by = $1 THEN NULL ELSE claimed_by END,
                  updated_at = now()",
-            &[&token, &at, &requests],
+            &[&token, &at, &served],
         )
         .await
         .context("recording the completed knowledge maintenance pass")?;
@@ -469,6 +506,7 @@ struct LocalState {
     state: SlotState,
     claimed_by: Option<String>,
     requests: i64,
+    served: i64,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -505,6 +543,7 @@ impl LocalPassSlot {
                 },
                 claimed_by: None,
                 requests: i64::from(kept.requested),
+                served: 0,
             }),
         })
     }
@@ -533,9 +572,14 @@ impl PassSlot for LocalPassSlot {
 
     async fn request(&self, _now: DateTime<Utc>) -> Result<()> {
         let mut inner = self.inner.lock();
+        let requested = SlotState {
+            requested: true,
+            ..inner.state
+        };
+        self.write(&requested)?;
+        inner.state = requested;
         inner.requests += 1;
-        inner.state.requested = true;
-        self.write(&inner.state)
+        Ok(())
     }
 
     async fn claim(
@@ -568,10 +612,11 @@ impl PassSlot for LocalPassSlot {
         Ok(true)
     }
 
-    async fn completed(&self, token: &str, at: DateTime<Utc>, requests: i64) -> Result<()> {
+    async fn completed(&self, token: &str, at: DateTime<Utc>, served: i64) -> Result<()> {
         let mut inner = self.inner.lock();
         inner.state.last_completed_at = Some(at);
-        inner.state.requested = inner.requests > requests;
+        inner.served = inner.served.max(served);
+        inner.state.requested = inner.requests > inner.served;
         if inner.claimed_by.as_deref() == Some(token) {
             inner.claimed_by = None;
             inner.state.not_before = Some(at);
