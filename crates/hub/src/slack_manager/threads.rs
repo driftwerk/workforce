@@ -41,6 +41,8 @@ pub(super) struct Away {
     surface: Option<Arc<dyn ChannelSurface>>,
     /// Whether they were: once is enough.
     told: bool,
+    /// Whether anything was done there since its line was last looked at.
+    heard: bool,
 }
 
 /// How long Slack is given to say whether a sender is from outside, before
@@ -90,6 +92,9 @@ fn thread_of(action: &SlackAction) -> Option<At<'_>> {
 /// How long an agent that is starting is waited for before its person is
 /// told it isn't back.
 const BACK_WITHIN: Duration = Duration::from_secs(60);
+/// How long another replica, whose boss may be live, has to give what waits
+/// before its person is told it isn't back: longer than between two sweeps.
+const ELSEWHERE_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 45 });
 /// How long after a wait for it another is begun.
 const LOOKED_AGAIN: Duration = Duration::from_secs(5);
 /// What the person is told once a boss that isn't live hasn't come back.
@@ -100,10 +105,11 @@ impl Threads {
     /// what isn't a boss's.
     pub(super) async fn run(
         self,
-        mut actions: mpsc::Receiver<SlackAction>,
+        actions: mpsc::Receiver<SlackAction>,
         rest: mpsc::UnboundedSender<SlackAction>,
     ) {
-        while let Some(action) = actions.recv().await {
+        let mut received = Received::new(actions);
+        while let Some(action) = received.next().await {
             if self.kept(&action).await {
                 continue;
             }
@@ -409,6 +415,10 @@ impl Threads {
         }
         let id = bound.conversation();
         if bound.is_live() {
+            // Told again, should it go before whoever waits sees it back.
+            if let Some(boss) = self.away.lock().get_mut(&id) {
+                boss.told = false;
+            }
             tokio::spawn(bound.give());
             return;
         }
@@ -418,6 +428,7 @@ impl Threads {
             let mut away = self.away.lock();
             let waited = away.contains_key(&id);
             let boss = away.entry(id).or_default();
+            boss.heard = true;
             if boss.surface.is_none() {
                 boss.surface = surface.cloned();
             }
@@ -427,13 +438,28 @@ impl Threads {
         }
         let away = Arc::clone(&self.away);
         let (channel, thread) = (at.channel.to_string(), at.thread.to_string());
+        let since = tokio::time::Instant::now();
         tokio::spawn(async move {
             while !bound.back(BACK_WITHIN).await {
-                let untold = away.lock().get_mut(&id).and_then(|boss| {
-                    let surface = boss.surface.clone().filter(|_| !boss.told)?;
-                    boss.told = true;
-                    Some(surface)
-                });
+                if let Some(boss) = away.lock().get_mut(&id) {
+                    boss.heard = false;
+                }
+                let waits = bound.waits().await;
+                let untold = {
+                    let mut away = away.lock();
+                    let Some(boss) = away.get_mut(&id) else {
+                        return;
+                    };
+                    // Given by another replica, or gone with its conversation.
+                    if waits.is_none() && !boss.heard {
+                        away.remove(&id);
+                        return;
+                    }
+                    let tell = waits == Some(false) && since.elapsed() > ELSEWHERE_WITHIN;
+                    let surface = boss.surface.clone().filter(|_| tell && !boss.told);
+                    boss.told |= surface.is_some();
+                    surface
+                };
                 if let Some(surface) = untold {
                     answer_apart(&surface, &channel, Some(thread.clone()), NOT_BACK.into());
                 }

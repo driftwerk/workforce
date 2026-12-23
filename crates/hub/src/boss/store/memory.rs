@@ -1989,6 +1989,17 @@ impl BossStore for MemoryBossStore {
         Ok(held)
     }
 
+    async fn line_waits(&self, conversation: Uuid) -> Result<Option<bool>> {
+        let now = Utc::now();
+        let rows = self.rows.lock();
+        Ok(rows
+            .slack_line
+            .values()
+            .filter(|(l, _)| l.line.conversation == conversation)
+            .map(|(_, until)| until.is_some_and(|u| u > now))
+            .reduce(|a, b| a || b))
+    }
+
     async fn lines_waiting(&self, before: DateTime<Utc>) -> Result<Vec<Uuid>> {
         let now = Utc::now();
         let rows = self.rows.lock();

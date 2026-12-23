@@ -738,6 +738,16 @@ impl Bound {
         self.crew.service(&self.c.key.agent).is_some()
     }
 
+    /// Whether anything still waits in its line, and then whether a replica
+    /// is giving it: taken to be one's when that can't be read.
+    pub(crate) async fn waits(&self) -> Option<bool> {
+        let waits = self.bosses.store.line_waits(self.c.id).await;
+        waits.unwrap_or_else(|e| {
+            tracing::warn!(conversation = %self.c.id, error = %format!("{e:#}"), "whether anything waits in a boss's Slack thread couldn't be read");
+            Some(true)
+        })
+    }
+
     /// Waits until the boss's agent, which isn't live, is, while it is
     /// starting and for no longer than `within`: whether the wait is over,
     /// as it is too once this hub is stopping, which leaves what waits to

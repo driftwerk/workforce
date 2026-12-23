@@ -1045,6 +1045,9 @@ pub trait BossStore: Send + Sync {
     async fn leave_line(&self, id: i64, holder: Uuid, unreached: bool) -> Result<bool>;
     /// Drops the line `id`, given; whether `holder` still claimed it.
     async fn drop_line(&self, id: i64, holder: Uuid) -> Result<bool>;
+    /// Whether anything waits in the conversation's Slack line, and then
+    /// whether a claim on any of it holds.
+    async fn line_waits(&self, conversation: Uuid) -> Result<Option<bool>>;
     /// The conversations with something kept before `before` in their Slack
     /// line, and no claim on any of it that holds.
     async fn lines_waiting(&self, before: DateTime<Utc>) -> Result<Vec<Uuid>>;

@@ -2280,6 +2280,20 @@ impl BossStore for PostgresBossStore {
             == 1)
     }
 
+    async fn line_waits(&self, conversation: Uuid) -> Result<Option<bool>> {
+        let row = self
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT bool_or(COALESCE(held_until > clock_timestamp(), FALSE)) \
+                 FROM slack_line WHERE conversation = $1",
+                &[&conversation],
+            )
+            .await?;
+        Ok(row.try_get(0)?)
+    }
+
     async fn lines_waiting(&self, before: DateTime<Utc>) -> Result<Vec<Uuid>> {
         self.many(
             "SELECT DISTINCT conversation FROM slack_line l WHERE taken_in_at < $1 \

@@ -2265,24 +2265,60 @@ fn spawn_cc_open(
 #[cfg(feature = "postgres")]
 const ACTIONS_WAITING: usize = 256;
 
+/// Actions received and not dealt with yet: how many are left when what
+/// deals with them is cut short is logged, as nobody else is told.
+struct Received {
+    actions: mpsc::Receiver<SlackAction>,
+    /// Whether the last one given is still being dealt with.
+    dealing: bool,
+}
+
+impl Received {
+    fn new(actions: mpsc::Receiver<SlackAction>) -> Self {
+        Self {
+            actions,
+            dealing: false,
+        }
+    }
+
+    /// The next, the one before it dealt with.
+    async fn next(&mut self) -> Option<SlackAction> {
+        self.dealing = false;
+        let action = self.actions.recv().await;
+        self.dealing = action.is_some();
+        action
+    }
+}
+
+impl Drop for Received {
+    fn drop(&mut self) {
+        let waiting = std::iter::from_fn(|| self.actions.try_recv().ok()).count();
+        let left = waiting + usize::from(self.dealing);
+        if left > 0 {
+            error!(left, "SlackManager: events Slack was told had arrived were dropped before they were dealt with");
+        }
+    }
+}
+
 /// Passes each action on in order: to `threads`, when there is a loop for
 /// them, which passes on to `rest` what isn't a boss's, else to `rest`. Once
 /// `finish` is cancelled it takes no more than was sent by then, and ends
 /// when that is passed on, which ends the loops it passes them to.
 async fn route_actions(
-    mut actions: mpsc::Receiver<SlackAction>,
+    actions: mpsc::Receiver<SlackAction>,
     threads: Option<mpsc::Sender<SlackAction>>,
     rest: mpsc::UnboundedSender<SlackAction>,
     finish: tokio_util::sync::CancellationToken,
 ) {
+    let mut received = Received::new(actions);
     let mut closing = false;
     loop {
         let action = tokio::select! {
             biased;
-            action = actions.recv() => action,
+            action = received.next() => action,
             () = finish.cancelled(), if !closing => {
                 closing = true;
-                actions.close();
+                received.actions.close();
                 continue;
             }
         };
