@@ -78,3 +78,46 @@ pub struct LimitWindow {
     /// Its length: 300 for the 5-hour window, 10 080 for the weekly one.
     pub minutes: u32,
 }
+
+impl From<&LimitWindow> for workforce_common::usage::Window {
+    fn from(w: &LimitWindow) -> Self {
+        Self {
+            used_percent: w.used_percent,
+            resets_at: w.resets_at,
+            minutes: w.minutes,
+        }
+    }
+}
+
+impl From<workforce_common::usage::Window> for LimitWindow {
+    fn from(w: workforce_common::usage::Window) -> Self {
+        Self {
+            used_percent: w.used_percent,
+            resets_at: w.resets_at,
+            minutes: w.minutes,
+        }
+    }
+}
+
+/// How a login stood when it was just read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckState {
+    Room,
+    Full,
+    Refused,
+    Unread,
+}
+
+/// What reading one login's plan found, as Check now shows it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCheck {
+    pub kind: workforce_common::usage::PlanKind,
+    pub name: String,
+    pub state: CheckState,
+    /// In plain words: "Work has room: 5-hour 12%, weekly 40%".
+    pub said: String,
+    pub windows: Vec<LimitWindow>,
+    pub until: Option<chrono::DateTime<chrono::Utc>>,
+}

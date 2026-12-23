@@ -55,6 +55,56 @@ pub const FIVE_HOUR: u32 = 300;
 /// Claude's weekly window, in minutes.
 pub const SEVEN_DAY: u32 = 10_080;
 
+/// How long nothing may be heard of a full or nearly full login before its
+/// plan is read again: a provider may start its windows over early.
+pub const READ_EVERY: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
+/// How long after a reset a login is read: the provider has begun its
+/// window again by then.
+pub const RESET_GRACE: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
+/// The longest a login whose reads keep failing waits for the next.
+pub const READ_BACKOFF_MAX: chrono::TimeDelta = chrono::TimeDelta::hours(4);
+/// How far into a plan window, in percent, a login is nearly full: the
+/// plan-usage guard's threshold, past which a move takes it last.
+pub const NEARLY_FULL: f64 = 80.0;
+
+/// Whether a login's plan is read at `now`, last heard of at `heard`, its
+/// plan as last read `windows`, a stop on it lasting until `stopped`:
+/// nothing ever heard; a full or nearly full window, or a stop, with
+/// nothing heard for [`READ_EVERY`]; or a reset of either passed
+/// [`RESET_GRACE`] ago with nothing heard since. A login with room is left
+/// alone: its windows only empty as they reset.
+pub fn read_due(
+    heard: Option<DateTime<Utc>>,
+    windows: &[Window],
+    stopped: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(heard) = heard else {
+        return true;
+    };
+    let nearly_full = || {
+        windows
+            .iter()
+            .filter(|w| w.minutes <= SEVEN_DAY && w.used_percent >= NEARLY_FULL)
+    };
+    let holds = nearly_full().any(|w| w.resets_at.is_none_or(|r| r > now))
+        || stopped.is_some_and(|s| s > now);
+    let reset_since = nearly_full()
+        .filter_map(|w| w.resets_at)
+        .chain(stopped)
+        .any(|reset| reset > heard && reset + RESET_GRACE <= now);
+    (holds && now - heard >= READ_EVERY) || reset_since
+}
+
+/// How long a login waits for its next read once `failures` reads of it in
+/// a row failed: [`READ_EVERY`], doubled for each failure after the first,
+/// at most [`READ_BACKOFF_MAX`].
+pub fn read_backoff(failures: u32) -> chrono::TimeDelta {
+    READ_EVERY
+        .checked_mul(1 << failures.saturating_sub(1).min(8))
+        .map_or(READ_BACKOFF_MAX, |wait| wait.min(READ_BACKOFF_MAX))
+}
+
 /// How long a Claude window is, by the name Claude Code gives it; Claude
 /// sends no lengths.
 pub fn claude_window(kind: &str) -> Option<u32> {
@@ -247,6 +297,33 @@ pub fn claude_mod_usage(limits: &Value) -> Vec<Window> {
     ordered(windows)
 }
 
+/// The `rateLimits` a Claude Code `rate_limit_event` says, in the shape
+/// Desk's plugin reports them ([`claude_mod_usage`]): `unifiedWindows` by
+/// name, each `{utilization, resetsAt}`, the utilisation a fraction, the
+/// reset epoch seconds. `None` for any other event, or one with no windows.
+pub fn claude_event_limits(event: &Value) -> Option<Value> {
+    if event.get("type").and_then(Value::as_str) != Some("rate_limit_event") {
+        return None;
+    }
+    let limits: Vec<Value> = event
+        .pointer("/rate_limit_info/unifiedWindows")?
+        .as_object()?
+        .iter()
+        .filter_map(|(kind, w)| {
+            Some(serde_json::json!({
+                "kind": kind,
+                "percentUsed": w.get("utilization")?.as_f64()? * 100.0,
+                "resetsAt": w
+                    .get("resetsAt")
+                    .and_then(Value::as_i64)
+                    .and_then(|at| DateTime::from_timestamp(at, 0))
+                    .map(|at| at.to_rfc3339()),
+            }))
+        })
+        .collect();
+    (!limits.is_empty()).then_some(Value::Array(limits))
+}
+
 /// The windows of a Codex rate-limit snapshot: `rateLimits.primary` and
 /// `.secondary`, each `{usedPercent, windowDurationMins, resetsAt}`, the
 /// reset in epoch seconds. A window without a length is left out.
@@ -345,6 +422,117 @@ mod tests {
         assert!(claude_account_refusal("You’ve hit your weekly limit · resets 4pm").is_none());
         // Said mid-answer, it isn't Claude Code's notice.
         assert!(claude_account_refusal("I read that your account is on hold upstream.").is_none());
+    }
+
+    #[test]
+    fn only_a_full_or_nearly_full_login_or_one_past_a_reset_is_read_again() {
+        let now = DateTime::parse_from_rfc3339("2026-12-22T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let mins = chrono::TimeDelta::minutes;
+        let w = |used: f64, resets: Option<DateTime<Utc>>| Window {
+            used_percent: used,
+            resets_at: resets,
+            minutes: FIVE_HOUR,
+        };
+        let later = Some(now + mins(60));
+        assert!(read_due(None, &[], None, now), "nothing ever heard");
+        let stale = Some(now - READ_EVERY);
+        assert!(
+            !read_due(stale, &[w(40.0, later)], None, now),
+            "room, however long since"
+        );
+        assert!(
+            !read_due(stale, &[], None, now),
+            "heard of, no windows said"
+        );
+        assert!(
+            read_due(stale, &[w(85.0, later)], None, now),
+            "nearly full, a quarter of an hour on"
+        );
+        assert!(
+            read_due(stale, &[w(100.0, None)], None, now),
+            "full, no reset said"
+        );
+        assert!(
+            !read_due(Some(now - mins(5)), &[w(100.0, later)], None, now),
+            "full, heard lately"
+        );
+        assert!(read_due(stale, &[], later, now), "stopped");
+        let heard = Some(now - mins(10));
+        assert!(
+            read_due(heard, &[w(100.0, Some(now - mins(2)))], None, now),
+            "its window reset two minutes ago"
+        );
+        assert!(
+            !read_due(
+                heard,
+                &[w(100.0, Some(now - chrono::TimeDelta::seconds(20)))],
+                None,
+                now
+            ),
+            "a moment for the provider first"
+        );
+        assert!(
+            !read_due(heard, &[w(30.0, Some(now - mins(2)))], None, now),
+            "a window with room reset: nothing to free"
+        );
+        assert!(
+            !read_due(
+                Some(now - mins(5)),
+                &[w(100.0, Some(now - mins(8)))],
+                None,
+                now
+            ),
+            "heard since it reset"
+        );
+        assert!(
+            read_due(heard, &[], Some(now - mins(3)), now),
+            "the reset its stop said passed"
+        );
+    }
+
+    #[test]
+    fn a_login_whose_reads_fail_waits_twice_as_long_each_time_up_to_four_hours() {
+        let waits: Vec<i64> = (1..=7).map(|n| read_backoff(n).num_minutes()).collect();
+        assert_eq!(waits, [15, 30, 60, 120, 240, 240, 240]);
+        assert_eq!(read_backoff(0), READ_EVERY);
+        assert_eq!(read_backoff(u32::MAX), READ_BACKOFF_MAX);
+    }
+
+    #[test]
+    fn a_rate_limit_events_windows_are_said_as_the_plugin_says_them() {
+        let event = json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected",
+        "unifiedWindows": {
+            "five_hour": {"utilization": 1.0, "resetsAt": 1_790_676_600},
+            "seven_day": {"utilization": 0.69},
+            "seven_day_opus": {"utilization": 0.2, "resetsAt": 1_790_956_800},
+            "broken": {"resetsAt": 1}
+        }}});
+        let limits = claude_event_limits(&event).unwrap();
+        assert_eq!(
+            claude_mod_usage(&limits),
+            [
+                Window {
+                    used_percent: 100.0,
+                    resets_at: DateTime::from_timestamp(1_790_676_600, 0),
+                    minutes: FIVE_HOUR
+                },
+                Window {
+                    used_percent: 69.0,
+                    resets_at: None,
+                    minutes: SEVEN_DAY
+                },
+            ],
+            "a model's own window and one with no utilisation are left out"
+        );
+        assert_eq!(claude_event_limits(&json!({"type": "result"})), None);
+        assert_eq!(
+            claude_event_limits(
+                &json!({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {}}})
+            ),
+            None
+        );
     }
 
     #[test]

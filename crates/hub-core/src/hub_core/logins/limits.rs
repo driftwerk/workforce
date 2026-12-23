@@ -126,30 +126,11 @@ pub fn claude_rate_limit_event(event: &Value) -> Option<LimitSignal> {
 }
 
 /// How full the plan's windows were, as a Claude Code `rate_limit_event`
-/// reports them (every one, `allowed` too): `unifiedWindows` by name, each
-/// `{utilization, resetsAt}`, the utilisation a fraction, the reset epoch
-/// seconds.
+/// reports them (every one, `allowed` too).
 pub fn claude_usage(event: &Value) -> Vec<Window> {
-    if event.get("type").and_then(Value::as_str) != Some("rate_limit_event") {
-        return Vec::new();
-    }
-    let windows = event
-        .pointer("/rate_limit_info/unifiedWindows")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .filter_map(|(name, w)| {
-            Some(Window {
-                used_percent: usage::percent(w.get("utilization")?.as_f64()? * 100.0),
-                resets_at: w
-                    .get("resetsAt")
-                    .and_then(Value::as_i64)
-                    .and_then(|at| DateTime::from_timestamp(at, 0)),
-                minutes: usage::claude_window(name)?,
-            })
-        })
-        .collect();
-    usage::ordered(windows)
+    usage::claude_event_limits(event)
+        .map(|limits| usage::claude_mod_usage(&limits))
+        .unwrap_or_default()
 }
 
 /// How full the plan's windows were, as a ChatGPT response's headers or
