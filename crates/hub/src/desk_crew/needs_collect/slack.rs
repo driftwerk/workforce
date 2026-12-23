@@ -433,7 +433,7 @@ impl Collector for Slack {
                 .take(read.passed)
                 .filter(|(t, _)| *t == team)
                 .map(|(_, m)| m.ts.clone())
-                .last();
+                .next_back();
             let next = match unread {
                 true => passed.or_else(|| inbox.mark.clone()),
                 false => inbox.reached(),

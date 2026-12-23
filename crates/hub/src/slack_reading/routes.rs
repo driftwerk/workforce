@@ -72,17 +72,16 @@ fn workspaces(person: &str) -> Vec<Workspace> {
         .unwrap_or_default()
 }
 
-/// `person`'s workspace `team`, or why not.
-fn workspace(person: &str, team: &str) -> Result<Workspace, Response> {
-    workspaces(person)
-        .into_iter()
-        .find(|w| w.team == team)
-        .ok_or_else(|| {
-            refusal(
-                StatusCode::NOT_FOUND,
-                "You aren't signed in to that Slack workspace any more",
-            )
-        })
+/// `person`'s workspace `team`, while they are signed in to it.
+fn workspace(person: &str, team: &str) -> Option<Workspace> {
+    workspaces(person).into_iter().find(|w| w.team == team)
+}
+
+fn signed_out() -> Response {
+    refusal(
+        StatusCode::NOT_FOUND,
+        "You aren't signed in to that Slack workspace any more",
+    )
 }
 
 async fn list(State(state): S, h: HeaderMap, Query(q): Query<TokenQuery>) -> Response {
@@ -119,9 +118,8 @@ async fn keep(
         Ok(found) => found,
         Err(refused) => return refused,
     };
-    let ws = match workspace(&person, &team) {
-        Ok(ws) => ws,
-        Err(refused) => return refused,
+    let Some(ws) = workspace(&person, &team) else {
+        return signed_out();
     };
     let reading = match sent.checked() {
         Ok(reading) => reading,
@@ -153,9 +151,8 @@ async fn channels(
         Ok(found) => found,
         Err(refused) => return refused,
     };
-    let ws = match workspace(&person, &team) {
-        Ok(ws) => ws,
-        Err(refused) => return refused,
+    let Some(ws) = workspace(&person, &team) else {
+        return signed_out();
     };
     match reader.channels(&ws, q.cursor).await {
         Ok((channels, next_cursor)) => {
