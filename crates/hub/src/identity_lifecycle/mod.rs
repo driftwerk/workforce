@@ -554,6 +554,9 @@ pub struct Tally {
     /// What it is, by name (never a value or content), up to [`MAX_ITEMS`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<String>,
+    /// What stays as it is, said to whoever runs the operation.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Clashes the category's rule resolved.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<String>,
@@ -670,6 +673,7 @@ impl Tally {
         self.transferable += other.transferable;
         let room = MAX_ITEMS.saturating_sub(self.items.len());
         self.items.extend(other.items.into_iter().take(room));
+        self.notes.extend(other.notes);
         self.conflicts.extend(other.conflicts);
         self.blocking.extend(other.blocking);
         self.movable.extend(other.movable);

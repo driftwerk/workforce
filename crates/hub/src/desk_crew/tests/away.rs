@@ -686,3 +686,29 @@ async fn a_check_in_that_only_tells_gathers_while_away() {
     })
     .await;
 }
+
+/// A card the person's typing holds says when it goes, never that it is
+/// in their chat now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_held_by_typing_says_it_goes_once_they_pause() {
+    use crate::boss::deliver::Delivered;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, crew, _d, _llm) =
+            overseeing_at(dir.path(), pool, "ok", ACT, &[], SECOND_MINUTES).await;
+        assert!(crew.typing_in("desk"));
+        let held = crew
+            .card_now(
+                "desk",
+                None,
+                "Ship it?".into(),
+                workforce_desk::crew::Extras::default(),
+            )
+            .await;
+        assert!(matches!(held, Some(Delivered::AfterTyping(_))), "{held:?}");
+        let (said, shown) =
+            crate::boss::deliver::card_said(held, "with its Done button", chrono_tz::UTC);
+        assert!(!shown && said.contains("once they pause"), "{said}");
+    })
+    .await;
+}

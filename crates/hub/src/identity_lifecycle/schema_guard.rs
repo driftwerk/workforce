@@ -498,6 +498,7 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
         "actor",
         By(C::AuditRecords),
     ),
+    ("hub", "job_runs", "owner", By(C::ScheduledJobs)),
     ("hub", "collections", "scope_kind", By(C::Documents)),
     ("hub", "collections", "scope_id", By(C::Documents)),
     ("hub", "documents", "scope_kind", By(C::Documents)),
