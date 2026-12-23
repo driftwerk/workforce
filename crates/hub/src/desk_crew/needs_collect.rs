@@ -93,6 +93,8 @@ pub(super) struct Looked {
 #[async_trait]
 pub(super) trait Collector: Send + Sync {
     fn source(&self) -> NeedsFrom;
+    /// What its items' keys start with.
+    fn key(&self) -> &'static str;
     /// How often it is read.
     fn every(&self) -> Duration;
     async fn look(&self, looking: Looking<'_>) -> Result<Looked, String>;
@@ -231,9 +233,7 @@ impl CrewHub {
                 .unwrap_or_else(|| default_setting(from));
             let open: Vec<&OpenItem> = items
                 .iter()
-                .filter(|i| {
-                    i.boss == boss && from.key().is_some_and(|k| i.dedupe_key.starts_with(k))
-                })
+                .filter(|i| i.boss == boss && i.dedupe_key.starts_with(collector.key()))
                 .collect();
             match setting.enabled {
                 true => {
@@ -262,17 +262,14 @@ impl CrewHub {
         collector: &dyn Collector,
         looking: Looking<'_>,
     ) -> usize {
-        let from = collector.source();
+        let from = collector.key().trim_end_matches(':');
         let store = self.desk.store();
         let now = looking.now;
-        let poll = match store
-            .poll_take(from.as_str(), now, now + COLLECT_LEASE)
-            .await
-        {
+        let poll = match store.poll_take(from, now, now + COLLECT_LEASE).await {
             Ok(Some(poll)) => poll,
             Ok(None) => return 0,
             Err(e) => {
-                tracing::warn!(source = from.as_str(), error = %format!("{e:#}"), "a Needs you source couldn't be taken to read: the next look tries");
+                tracing::warn!(source = from, error = %format!("{e:#}"), "a Needs you source couldn't be taken to read: the next look tries");
                 return 0;
             }
         };
@@ -293,7 +290,7 @@ impl CrewHub {
                 }
                 let next = now + collector.every();
                 store
-                    .poll_done(from.as_str(), &poll, &looked.cursor, next, now)
+                    .poll_done(from, &poll, &looked.cursor, next, now)
                     .await
                     .map(|_| opened)
             }
@@ -307,19 +304,16 @@ impl CrewHub {
                     .and_then(|w| Duration::from_std(w).ok())
                     .unwrap_or_else(|| collector.every());
                 tracing::info!(
-                    source = from.as_str(),
+                    source = from,
                     failures,
                     why = %why,
                     "a Needs you source couldn't be read: it is tried again later"
                 );
-                store
-                    .poll_failed(from.as_str(), &poll, now + wait)
-                    .await
-                    .map(|_| 0)
+                store.poll_failed(from, &poll, now + wait).await.map(|_| 0)
             }
         };
         kept.unwrap_or_else(|e| {
-            tracing::warn!(source = from.as_str(), error = %format!("{e:#}"), "a Needs you source's read wasn't kept: its lease lets the next look take it");
+            tracing::warn!(source = from, error = %format!("{e:#}"), "a Needs you source's read wasn't kept: its lease lets the next look take it");
             0
         })
     }
