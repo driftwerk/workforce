@@ -679,6 +679,48 @@ async fn an_agents_turns_are_activity_and_its_question_needs_you() {
     .await;
 }
 
+/// A turn whose message is a command is activity by the command's name
+/// alone: what follows it may be a secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_is_activity_by_its_name_alone() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (scout, _llm) = agent(dir.path(), "scout", "Done.").await;
+        let state = hub(std::slice::from_ref(&scout));
+        let d = desk(pool, dir.path()).await;
+        let _crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        scout
+            .process_message(
+                "scheduler:j1:1",
+                "scheduler",
+                "cmd: secret bank_key hunter2",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let events = eventually("the turn's events", async || {
+            let page = d.activity(Filter::All, None, 10).await.unwrap();
+            (page.events.len() >= 2).then_some(page.events)
+        })
+        .await;
+        assert_eq!(events[1].text, "started “cmd: secret”");
+        assert!(
+            events.iter().all(|e| !e.text.contains("hunter2")),
+            "{events:?}"
+        );
+    })
+    .await;
+}
+
 /// A turn run for a room (here a job answering to one, unattended) names
 /// the room on each of its events, so Activity opens it; a turn off Desk
 /// names none.
