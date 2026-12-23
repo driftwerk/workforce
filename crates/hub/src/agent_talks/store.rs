@@ -200,7 +200,8 @@ async fn held_by(tx: &Transaction<'_>, by: By<'_>, id: Uuid) -> Result<Talk> {
     }
 }
 
-/// Lapses `person`'s requests unanswered for [`ASKING_LASTS`] by `now`.
+/// Lapses `person`'s requests unanswered for [`ASKING_LASTS`] by `now`,
+/// and stops their open talks whose time ran out, idle ones included.
 async fn lapse(
     client: &(impl GenericClient + Sync),
     person: &str,
@@ -208,9 +209,13 @@ async fn lapse(
 ) -> Result<()> {
     let lapsed: Vec<Uuid> = client
         .query(
-            "UPDATE talks SET state = 'lapsed', updated_at = $2 \
-             WHERE person = $1 AND state = 'asking' AND created_at <= $3 RETURNING id",
-            &[&person, &now, &(now - ASKING_LASTS)],
+            "UPDATE talks SET \
+                 state = CASE state WHEN 'asking' THEN 'lapsed' ELSE 'stopped' END, \
+                 why = CASE state WHEN 'asking' THEN why ELSE $4::text END, \
+                 next_at = NULL, updated_at = $2 \
+             WHERE person = $1 AND ((state = 'asking' AND created_at <= $3) \
+                 OR (state = 'open' AND ends_at <= $2)) RETURNING id",
+            &[&person, &now, &(now - ASKING_LASTS), &Stop::Time.as_str()],
         )
         .await?
         .iter()
@@ -516,8 +521,10 @@ impl PgTalks {
         let text = message_of(text).map_err(TalkError::Refused)?;
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
+        lapse(&tx, by.person(), now).await?;
         let talk = held_by(&tx, by, id).await?;
         if talk.state != TalkState::Open {
+            tx.commit().await?;
             return Err(TalkError::Settled(talk.state));
         }
         let said: i64 = tx

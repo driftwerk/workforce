@@ -1177,3 +1177,28 @@ mod driving {
         .await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_talk_past_its_time_reads_as_stopped_and_takes_no_more() {
+    with_test_pool(PgTalks::build_pool, |pool| async move {
+        let s = store(pool).await;
+        let talk = s
+            .start(new("p", "lattice"), Some(ORIGIN), at(0))
+            .await
+            .unwrap();
+        s.decide("p", talk.id, Choice::Once, None, Some(ORIGIN), at(0))
+            .await
+            .unwrap();
+        assert_eq!(
+            settled(s.say(By::Person("p"), talk.id, "still there?", at(1)).await),
+            TalkState::Stopped
+        );
+        let (stopped, _) = s.talk("p", talk.id, 0, at(1)).await.unwrap();
+        assert_eq!(
+            (stopped.state, stopped.why.as_deref()),
+            (TalkState::Stopped, Some("time"))
+        );
+        assert!(s.talks("p", true, at(1)).await.unwrap().is_empty());
+    })
+    .await;
+}
