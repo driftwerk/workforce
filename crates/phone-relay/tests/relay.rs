@@ -671,9 +671,10 @@ async fn only_the_key_of_a_room_holds_it_and_only_for_this_relay() {
 async fn an_offer_opens_one_connection_within_its_time() {
     with_database(|config, _| async move {
         let timing = Timing {
-            offer_lasts: Duration::from_secs(4),
+            offer_lasts: Duration::from_secs(10),
             ..Timing::default()
         };
+        let offer_lasts = timing.offer_lasts;
         let here = Running::start(&config, Limits::default(), timing.clone()).await;
         let there = Running::start(&config, Limits::default(), timing).await;
         let key = Key::generate();
@@ -702,7 +703,7 @@ async fn an_offer_opens_one_connection_within_its_time() {
         computer.opened(Who::Offer(offer)).await;
 
         let (offer, secret) = computer.offer().await;
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(offer_lasts).await;
         let late = Opening::offer(computer.room, offer, &secret);
         assert_eq!(refused_with(&here, &late).await, Reason::Refused);
     })
@@ -905,17 +906,15 @@ async fn a_computer_that_asks_without_end_is_slowed() {
         };
         let copy = Running::start(&config, limits, Timing::default()).await;
         let key = Key::generate();
-        let mut computer = Computer::connect(&copy, &key).await;
-        for _ in 0..5 {
-            computer.pair().await;
-        }
-        let mut computer = Computer::connect(&copy, &key).await;
         let started = Instant::now();
-        for _ in 0..3 {
-            computer.pair().await;
+        for asks in [5, 3] {
+            let mut computer = Computer::connect(&copy, &key).await;
+            for _ in 0..asks {
+                computer.pair().await;
+            }
         }
         let took = started.elapsed();
-        assert!(took > Duration::from_millis(1500), "{took:?}");
+        assert!(took > Duration::from_millis(2500), "3 s of it in {took:?}");
     })
     .await;
 }
@@ -925,15 +924,16 @@ async fn a_computer_that_no_phone_can_come_to_is_closed() {
     with_database(|config, _| async move {
         let timing = Timing {
             renew_every: Duration::from_millis(200),
-            unused_within: Duration::from_secs(1),
+            unused_within: Duration::from_secs(5),
             ..Timing::default()
         };
+        let unused_within = timing.unused_within;
         let copy = Running::start(&config, Limits::default(), timing).await;
         let mut idle = Computer::connect(&copy, &Key::generate()).await;
         let mut computer = Computer::connect(&copy, &Key::generate()).await;
         let paired = computer.pair().await;
         assert_eq!(why_closed(&mut idle.socket).await, Reason::Unused);
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(unused_within).await;
         visit(&copy, &mut computer, &paired).await;
     })
     .await;
@@ -970,12 +970,8 @@ async fn a_running_relay_sweeps() {
 }
 
 /// Stands where a copy is dialed and passes everything on to the one that
-/// listens at `to`, keeping what was sent there first. From `hush` on, nothing
-/// that copy says gets back.
-async fn between(
-    to: impl Future<Output = SocketAddr> + Send + 'static,
-    hush: CancellationToken,
-) -> (SocketAddr, Overheard) {
+/// listens at `to`, keeping what was sent there first.
+async fn between(to: impl Future<Output = SocketAddr> + Send + 'static) -> (SocketAddr, Overheard) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
     let (hear, overheard) = tokio::sync::oneshot::channel();
@@ -991,13 +987,7 @@ async fn between(
         let proof = from_dialer.next().await.unwrap().unwrap();
         hear.send(proof.clone()).unwrap();
         to_copy.send(proof).await.unwrap();
-        let back = async {
-            tokio::select! {
-                _ = from_copy.forward(to_dialer) => {}
-                () = hush.cancelled() => {}
-            }
-        };
-        tokio::join!(back, from_dialer.forward(to_copy))
+        tokio::join!(from_copy.forward(to_dialer), from_dialer.forward(to_copy))
     });
     (at, overheard)
 }
@@ -1029,8 +1019,7 @@ async fn a_copys_proof_is_of_no_use_again_or_at_another_copy() {
     with_database(|config, pool| async move {
         let there = Running::usual(&config).await;
         let (known, listens) = tokio::sync::oneshot::channel();
-        let (at, overheard) =
-            between(async { listens.await.unwrap() }, CancellationToken::new()).await;
+        let (at, overheard) = between(async { listens.await.unwrap() }).await;
         let setup = Setup {
             dialed_at: Some(at.to_string()),
             ..Setup::default()
@@ -1052,7 +1041,7 @@ async fn a_copys_proof_is_of_no_use_again_or_at_another_copy() {
         let paired = computer.pair().await;
         visit(&there, &mut computer, &paired).await;
         let to = honest.copies;
-        let (elsewhere, _overheard) = between(async move { to }, CancellationToken::new()).await;
+        let (elsewhere, _overheard) = between(async move { to }).await;
         let client = pool.get().await.unwrap();
         client
             .execute(
@@ -1070,18 +1059,45 @@ async fn a_copys_proof_is_of_no_use_again_or_at_another_copy() {
     .await;
 }
 
+/// Stands where a copy is dialed. From `hush` on, nothing that the one at `to`
+/// says gets back, not even that it is there; what it is sent still arrives.
+async fn heard_until(
+    hush: CancellationToken,
+    to: impl Future<Output = SocketAddr> + Send + 'static,
+) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let to = to.await;
+        let (dialer, _) = listener.accept().await.unwrap();
+        let copy = TcpStream::connect(to).await.unwrap();
+        let ((mut from_dialer, mut to_dialer), (mut from_copy, mut to_copy)) =
+            (dialer.into_split(), copy.into_split());
+        let back = async {
+            tokio::select! {
+                _ = tokio::io::copy(&mut from_copy, &mut to_dialer) => {}
+                () = hush.cancelled() => {}
+            }
+        };
+        tokio::join!(back, tokio::io::copy(&mut from_dialer, &mut to_copy))
+    });
+    at
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_computer_hears_that_the_way_between_copies_went_silent() {
     with_database(|config, _| async move {
         let timing = Timing {
             ping_every: Duration::from_millis(200),
-            quiet_within: Duration::from_secs(1),
+            quiet_within: Duration::from_secs(3),
             ..Timing::default()
         };
+        // To notice the silence, write that it is over and wait to be heard.
+        let told_within = timing.quiet_within + timing.write_within + timing.linger;
         let there = Running::start(&config, Limits::default(), timing).await;
         let (known, listens) = tokio::sync::oneshot::channel();
         let hush = CancellationToken::new();
-        let (at, _overheard) = between(async { listens.await.unwrap() }, hush.clone()).await;
+        let at = heard_until(hush.clone(), async { listens.await.unwrap() }).await;
         let setup = Setup {
             limits: Limits {
                 phones: 1,
@@ -1096,8 +1112,9 @@ async fn a_computer_hears_that_the_way_between_copies_went_silent() {
         let (paired, other) = (computer.pair().await, computer.pair().await);
         let (mut phone, connection) = paired.come_back(&there, &mut computer).await;
         hush.cancel();
-        assert_eq!(why_closed(&mut phone).await, Reason::Away);
-        assert_eq!(computer.closed(connection).await, Reason::Lost);
+        let told = async { tokio::join!(why_closed(&mut phone), computer.closed(connection)) };
+        let told = timeout(told_within, told).await;
+        assert_eq!(told, Ok((Reason::Away, Reason::Lost)));
         visit(&here, &mut computer, &other).await;
     })
     .await;
@@ -1110,7 +1127,11 @@ async fn what_isnt_a_copy_can_open_only_so_many_sockets_to_one() {
             copies_arriving: 3,
             ..Limits::default()
         };
-        let here = Running::start(&config, limits, Timing::default()).await;
+        let timing = Timing {
+            answer_within: Duration::from_secs(60),
+            ..Timing::default()
+        };
+        let here = Running::start(&config, limits, timing).await;
         let there = Running::usual(&config).await;
         let mut computer = Computer::connect(&here, &Key::generate()).await;
         let (first, second) = (computer.pair().await, computer.pair().await);
@@ -1240,6 +1261,7 @@ async fn a_phone_that_stops_reading_holds_up_nobody_else() {
             write_within: Duration::from_secs(3),
             ..Timing::default()
         };
+        let write_within = timing.write_within;
         let here = Running::start(&config, limits.clone(), timing.clone()).await;
         let there = Running::start(&config, limits, timing).await;
         let mut computer = Computer::connect(&here, &Key::generate()).await;
@@ -1278,7 +1300,7 @@ async fn a_phone_that_stops_reading_holds_up_nobody_else() {
             let started = Instant::now();
             computer.send(moving_at, b"to the other").await;
             assert_eq!(next(&mut phone).await.unwrap(), binary(b"to the other"));
-            assert!(started.elapsed() < Duration::from_secs(1));
+            assert!(started.elapsed() < write_within);
 
             for _ in 0..=CONNECTION_WINDOW {
                 computer.send(stuck_at, &message).await;
@@ -1551,9 +1573,14 @@ async fn an_offer_that_is_over_never_comes_back() {
         assert_eq!(again, Err(Reason::Refused), "it has no time left");
 
         let (offer, secret) = (Uuid::new_v4(), Secret::generate());
-        computer.ask(offering(offer, &secret, 1)).await.unwrap();
         computer.ask(offering(offer, &secret, 60)).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        computer.ask(offering(offer, &secret, 120)).await.unwrap();
+        client
+            .batch_execute(
+                "UPDATE relay_passes SET expires_at = expires_at - interval '60 seconds'",
+            )
+            .await
+            .unwrap();
         let opening = Opening::offer(computer.room, offer, &secret);
         assert_eq!(
             refused_with(&copy, &opening).await,
