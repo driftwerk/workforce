@@ -11,7 +11,7 @@ use workforce_agent::tools::{Tool, ToolResult};
 use workforce_postgres::test_support::with_test_pool;
 
 use super::tests::{board, local_hub, LocalHub, RemoteHub};
-use crate::remote_mcp::testing::{fixture, with_agents};
+use crate::remote_mcp::testing::{fixture_with_devices, with_agents};
 
 const WORKSPACES: [&str; 3] = ["driftwerk", "mantiscrm", "petmobile"];
 const MAN_MANTIS: &str = "8a7b6c5d-0000-4000-8000-00000000000a";
@@ -84,7 +84,7 @@ impl Tool for FakeLinear {
 /// A hub whose Linear is the fake's; `listed`: it offers `linear.workspaces`
 /// (an older hub doesn't).
 async fn hub_of_workspaces(dir: &std::path::Path, listed: bool) -> (RemoteHub, Calls) {
-    let fx = fixture(true);
+    let (fx, devices) = fixture_with_devices(true);
     with_agents(&fx, dir, &["default"]).await;
     let calls: Calls = Arc::default();
     let service = fx.state.registry.default_agent().unwrap();
@@ -98,7 +98,7 @@ async fn hub_of_workspaces(dir: &std::path::Path, listed: bool) -> (RemoteHub, C
             calls: Arc::clone(&calls),
         }));
     }
-    let remote = super::tests::serve_remote(fx, &["linear.*"], Arc::default(), None).await;
+    let remote = super::tests::serve_remote(fx, &["linear.*"], Arc::default(), Some(devices)).await;
     (remote, calls)
 }
 
@@ -329,7 +329,7 @@ impl Tool for FakeJira {
 }
 
 async fn hub_of_sites(dir: &std::path::Path, older: bool) -> RemoteHub {
-    let fx = fixture(true);
+    let (fx, devices) = fixture_with_devices(true);
     with_agents(&fx, dir, &["default"]).await;
     let service = fx.state.registry.default_agent().unwrap();
     let mut names: Vec<&'static str> = workforce_desk::board_sync::JIRA_TOOLS.to_vec();
@@ -340,7 +340,7 @@ async fn hub_of_sites(dir: &std::path::Path, older: bool) -> RemoteHub {
     for name in names {
         service.tools.register(Arc::new(FakeJira { name, older }));
     }
-    super::tests::serve_remote(fx, &["jira.*"], Arc::default(), None).await
+    super::tests::serve_remote(fx, &["jira.*"], Arc::default(), Some(devices)).await
 }
 
 /// Jira sites as Linear workspaces: listed (or read from an older hub's
@@ -451,7 +451,7 @@ async fn hub_of_connections(
     dir: &std::path::Path,
     reach: &'static [&'static str],
 ) -> (RemoteHub, Calls) {
-    let fx = fixture(true);
+    let (fx, devices) = fixture_with_devices(true);
     with_agents(&fx, dir, &["default"]).await;
     let calls: Calls = Arc::default();
     let service = fx.state.registry.default_agent().unwrap();
@@ -465,7 +465,7 @@ async fn hub_of_connections(
             calls: Arc::clone(&calls),
         }));
     }
-    let remote = super::tests::serve_remote(fx, &["github.*"], Arc::default(), None).await;
+    let remote = super::tests::serve_remote(fx, &["github.*"], Arc::default(), Some(devices)).await;
     (remote, calls)
 }
 

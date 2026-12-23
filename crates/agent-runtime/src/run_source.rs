@@ -1,5 +1,6 @@
 //! The unattended work a turn is part of: a scheduled job, a monitor, a
-//! workflow a webhook or monitor started, a heartbeat, a boss's wake. Set
+//! workflow a webhook or monitor started, a heartbeat, a boss's wake, or a
+//! skill's own call, which can't prompt the person in the turn. Set
 //! where that work starts ([`with_run_source`]) and carried into what the
 //! turn spawns, so an approval it asks for says where it came from.
 
@@ -29,6 +30,8 @@ pub enum RunKind {
     Workflow,
     Heartbeat,
     Wake,
+    /// A WASM skill's inner call, which can't prompt anyone.
+    Skill,
     /// One a newer hub names, read by one that doesn't know it.
     #[serde(other)]
     Other,
@@ -56,6 +59,7 @@ impl RunSource {
             RunKind::Workflow => named("workflow"),
             RunKind::Heartbeat => "its heartbeat check".into(),
             RunKind::Wake => "its boss's wake".into(),
+            RunKind::Skill => named("skill"),
             RunKind::Other => named("run"),
         }
     }
@@ -91,6 +95,10 @@ mod tests {
         assert_eq!(
             RunSource::new(RunKind::Heartbeat, "agent", "").said(),
             "its heartbeat check"
+        );
+        assert_eq!(
+            RunSource::new(RunKind::Skill, "triage", "triage").said(),
+            "the skill “triage”"
         );
         let read: RunSource =
             serde_json::from_str(r#"{"kind":"tomorrow","id":"x","name":"y"}"#).unwrap();
