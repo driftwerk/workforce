@@ -91,6 +91,31 @@ impl ScheduledJobs {
         Ok(tally)
     }
 
+    /// What a delete that hands their jobs over says of the person's runs,
+    /// which it leaves.
+    async fn runs_kept(cx: &Context<'_>, who: &Person) -> Result<Vec<String>> {
+        let mut kept = Vec::new();
+        for service in cx.services() {
+            let Some(scheduler) = service.scheduler.clone() else {
+                continue;
+            };
+            let runs: usize = scheduler
+                .runs_owned()
+                .await?
+                .into_iter()
+                .filter(|of| who.names.contains(&of.owner))
+                .map(|of| of.runs)
+                .sum();
+            if runs > 0 {
+                kept.push(format!(
+                    "{}: {runs} of their runs stay, shown to administrators only",
+                    service.agent_id
+                ));
+            }
+        }
+        Ok(kept)
+    }
+
     /// The runs the person owned of jobs that aren't theirs now.
     async fn runs_elsewhere(cx: &Context<'_>, who: &Person) -> Result<Tally> {
         let mut tally = Tally::default();
@@ -143,11 +168,10 @@ impl Holding for ScheduledJobs {
         let mut owners = Owners::default();
         for scheduler in cx.services().iter().filter_map(|s| s.scheduler.clone()) {
             let jobs = scheduler.current_jobs().await;
+            let runs = scheduler.runs_owned().await?;
+            owners.absorb(Owners::proving(runs.iter().map(|of| of.owner.clone())));
             owners.absorb(Owners::counted(
-                scheduler
-                    .runs_owned()
-                    .await?
-                    .into_iter()
+                runs.into_iter()
                     .filter(|of| {
                         !jobs.iter().any(|job| {
                             job.id == of.job_id && job.owner() == Some(of.owner.as_str())
@@ -213,8 +237,9 @@ impl Holding for ScheduledJobs {
         apply: bool,
     ) -> Result<Tally> {
         let mut tally = Self::jobs_held(cx, who).await?;
-        if to.is_none() {
-            tally.absorb(Self::runs_elsewhere(cx, who).await?);
+        match to {
+            Some(_) => tally.items.extend(Self::runs_kept(cx, who).await?),
+            None => tally.absorb(Self::runs_elsewhere(cx, who).await?),
         }
         if !apply {
             return Ok(tally);
@@ -563,7 +588,7 @@ pub(super) async fn transfer_item(
                 .ok_or_else(|| {
                     LifecycleError::NotFound(format!("{} has no job {id}", from.display))
                 })?;
-            scheduler
+            let moved = scheduler
                 .reassign_jobs(
                     Some(std::slice::from_ref(id)),
                     &from.names,
@@ -571,6 +596,12 @@ pub(super) async fn transfer_item(
                     Some(&cx.actor.name()),
                 )
                 .await?;
+            if moved.is_empty() {
+                return Err(LifecycleError::NotFound(format!(
+                    "{} no longer has the job {id}",
+                    from.display
+                )));
+            }
             return Ok(Tally::of([format!("{agent}: {}", job.name)]));
         }
         Item::Workflow { id } => (KIND_WORKFLOW, id),

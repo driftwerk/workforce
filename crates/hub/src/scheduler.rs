@@ -5252,6 +5252,8 @@ pub(crate) mod tests {
     pub(crate) struct SharedStore(
         std::sync::Mutex<Vec<serde_json::Value>>,
         std::sync::Mutex<Vec<JobRunRecord>>,
+        /// The fields of each [`crate::scheduler_store::JobChange::Fields`].
+        std::sync::Mutex<Vec<Vec<String>>>,
     );
 
     impl SharedStore {
@@ -5308,7 +5310,11 @@ pub(crate) mod tests {
             use crate::scheduler_store::JobChange;
             match change {
                 JobChange::Upserted(job) => self.peer_writes(job),
-                JobChange::Fields(job, fields) => self.merge(job, fields),
+                JobChange::Fields(job, fields) => {
+                    let named = fields.iter().map(|field| field.to_string()).collect();
+                    self.2.lock().unwrap().push(named);
+                    self.merge(job, fields);
+                }
                 JobChange::FieldsWhile(job, fields, flag) => self.merge_while(job, fields, flag),
                 JobChange::Merged { jobs, .. } => {
                     for (job, fields) in jobs {
@@ -5369,6 +5375,30 @@ pub(crate) mod tests {
             .set(Arc::clone(&store) as Arc<dyn JobStore>)
             .is_ok());
         (sched, store)
+    }
+
+    /// A synced definition writes over nothing a peer may have changed: not
+    /// the job's owner, nor a slot it has already fired.
+    #[tokio::test]
+    async fn a_synced_definition_writes_only_what_it_says() {
+        let (sched, store) = follower().await;
+        for every_secs in [3600, 3600, 7200] {
+            let every = Schedule::Every {
+                every_secs,
+                anchor: None,
+            };
+            sched
+                .upsert_job("synced", None, every, reminder_payload())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            *store.2.lock().unwrap(),
+            [
+                vec!["description", "payload"],
+                vec!["description", "payload", "schedule", "next_run"],
+            ]
+        );
     }
 
     /// A suspended person's reminder on a store shared with a peer.

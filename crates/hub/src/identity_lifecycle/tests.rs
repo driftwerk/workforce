@@ -986,8 +986,13 @@ async fn a_delete_without_a_recipient_takes_the_persons_runs_of_jobs_that_moved_
             .delete(alice.id, &plan, &admin, true)
             .await
             .unwrap();
-        let counted = Hub::category(&preview, Category::ScheduledJobs).tally.count;
-        assert_eq!(counted, usize::from(!handed_over));
+        let jobs = &Hub::category(&preview, Category::ScheduledJobs).tally;
+        assert_eq!(jobs.count, usize::from(!handed_over));
+        let said = match handed_over {
+            true => "1 of their runs stay",
+            false => "1 of their runs, of jobs not theirs now",
+        };
+        assert!(jobs.items[0].contains(said), "{jobs:?}");
         assert_eq!(history().await, all, "a dry run deletes none");
 
         let report = hub

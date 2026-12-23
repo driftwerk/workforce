@@ -224,9 +224,25 @@ impl JobStore for PostgresJobStore {
             }
             JobChange::Erased { jobs, names } => {
                 let tx = conn.transaction().await?;
+                // One a peer has moved on since `jobs` was read stays.
+                let mut theirs = Vec::new();
+                for row in tx
+                    .query(
+                        "SELECT definition FROM jobs WHERE agent_id = $1 AND id = ANY($2)
+                         ORDER BY id FOR UPDATE",
+                        &[&self.agent_id, &jobs],
+                    )
+                    .await?
+                {
+                    let job: ScheduledJob =
+                        serde_json::from_value(row.try_get(0)?).context("decode job")?;
+                    if job.owned_by(names) {
+                        theirs.push(job.id);
+                    }
+                }
                 tx.execute(
                     "DELETE FROM jobs WHERE agent_id = $1 AND id = ANY($2)",
-                    &[&self.agent_id, &jobs],
+                    &[&self.agent_id, &theirs],
                 )
                 .await?;
                 tx.execute(
@@ -358,15 +374,15 @@ impl JobStore for PostgresJobStore {
                 &[&self.agent_id],
             )
             .await?;
-        rows.iter()
-            .map(|row| {
-                Ok(RunsOwned {
-                    job_id: row.try_get(0)?,
-                    owner: row.try_get(1)?,
-                    runs: usize::try_from(row.try_get::<_, i64>(2)?)?,
-                })
-            })
-            .collect()
+        let mut counts = super::RunCounts::new();
+        for row in rows {
+            let runs = usize::try_from(row.try_get::<_, i64>(2)?)?;
+            counts.insert((row.try_get(0)?, row.try_get(1)?), runs);
+        }
+        if let Some(log) = &self.old_run_log {
+            super::count_logged(&log.lock().await, &mut counts)?;
+        }
+        Ok(super::runs_owned(counts))
     }
 
     /// The kept runs went with their jobs' rows; what is left is the old log.
@@ -537,6 +553,29 @@ mod tests {
             assert!(!row.enabled, "a refresh never re-enables");
             assert_eq!(row.description.as_deref(), Some("refreshed"));
             assert_eq!(row.run_as_identity_id, None);
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_erase_leaves_a_job_that_moved_on_since_it_was_read() {
+        with_store(|store, _pool| async move {
+            for (id, owner) in [("moved", "bob"), ("own", "ann")] {
+                let mut owned = job(id, id);
+                owned.creator_identity_id = Some(owner.into());
+                store
+                    .persist(&[], JobChange::Upserted(&owned))
+                    .await
+                    .unwrap();
+            }
+            let read = ["moved".to_string(), "own".to_string()];
+            let erased = JobChange::Erased {
+                jobs: &read,
+                names: &["ann".to_string()],
+            };
+            store.persist(&[], erased).await.unwrap();
+            let left = store.load_all().await.unwrap();
+            assert!(left.len() == 1 && left[0].id == "moved", "{left:?}");
         })
         .await;
     }

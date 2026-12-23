@@ -145,8 +145,10 @@ pub fn run_log_path(jobs_file: &Path) -> PathBuf {
     jobs_file.with_file_name("run-history.jsonl")
 }
 
+/// On a line of its own, even after one that was cut short, so a run that
+/// was logged whole can always be read back.
 fn append_to_run_log(path: &Path, run: &JobRunRecord) -> Result<()> {
-    use std::io::Write;
+    use std::io::{Read, Seek, SeekFrom, Write};
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
@@ -154,9 +156,18 @@ fn append_to_run_log(path: &Path, run: &JobRunRecord) -> Result<()> {
     let line = serde_json::to_string(run).context("encoding a run")?;
     std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)
-        .and_then(|mut file| writeln!(file, "{line}"))
+        .and_then(|mut file| {
+            let mut last = [b'\n'];
+            if file.seek(SeekFrom::End(0))? > 0 {
+                file.seek(SeekFrom::End(-1))?;
+                file.read_exact(&mut last)?;
+            }
+            let break_first = if last == *b"\n" { "" } else { "\n" };
+            writeln!(file, "{break_first}{line}")
+        })
         .with_context(|| format!("appending to {}", path.display()))
 }
 
@@ -167,6 +178,36 @@ fn read_run_log(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
+}
+
+/// How many runs there are, by job and owner.
+type RunCounts = BTreeMap<(String, String), usize>;
+
+/// Add the runs in the log at `path` that say whose they were to `counts`.
+fn count_logged(path: &Path, counts: &mut RunCounts) -> Result<()> {
+    let raw = read_run_log(path)?.unwrap_or_default();
+    for line in raw.split(|byte| *byte == b'\n') {
+        if let Ok(JobRunRecord {
+            job_id,
+            owner: Some(owner),
+            ..
+        }) = serde_json::from_slice(line)
+        {
+            *counts.entry((job_id, owner)).or_default() += 1;
+        }
+    }
+    Ok(())
+}
+
+fn runs_owned(counts: RunCounts) -> Vec<RunsOwned> {
+    counts
+        .into_iter()
+        .map(|((job_id, owner), runs)| RunsOwned {
+            job_id,
+            owner,
+            runs,
+        })
+        .collect()
 }
 
 /// Rewrite the run log at `path` with only the runs `keep` admits, each as
@@ -272,26 +313,9 @@ impl JobStore for FileJobStore {
     /// Counted in the log, which also holds what is no longer in memory.
     async fn runs_owned(&self) -> Result<Vec<RunsOwned>> {
         let _writing = self.runs.lock().await;
-        let raw = read_run_log(&self.run_log())?.unwrap_or_default();
-        let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
-        for line in raw.split(|byte| *byte == b'\n') {
-            if let Ok(JobRunRecord {
-                job_id,
-                owner: Some(owner),
-                ..
-            }) = serde_json::from_slice(line)
-            {
-                *counts.entry((job_id, owner)).or_default() += 1;
-            }
-        }
-        Ok(counts
-            .into_iter()
-            .map(|((job_id, owner), runs)| RunsOwned {
-                job_id,
-                owner,
-                runs,
-            })
-            .collect())
+        let mut counts = RunCounts::new();
+        count_logged(&self.run_log(), &mut counts)?;
+        Ok(runs_owned(counts))
     }
 
     async fn forget_runs(&self, jobs: &[String]) {
@@ -518,9 +542,10 @@ mod tests {
         store.record_run(&anns).await.unwrap();
         let log = run_log_path(&jobs_file_path(tmp.path()));
         let mut raw = std::fs::read(&log).unwrap();
-        raw.extend_from_slice(b"{\"output\":\"\xe2\x82\n");
+        raw.extend_from_slice(b"{\"output\":\"\xe2\x82");
         std::fs::write(&log, raw).unwrap();
-        assert_eq!(store.runs_owned().await.unwrap()[0].runs, 1);
+        store.record_run(&anns).await.unwrap();
+        assert_eq!(store.runs_owned().await.unwrap()[0].runs, 2);
 
         let names = ["ann".to_string()];
         let erased = JobChange::Erased {
