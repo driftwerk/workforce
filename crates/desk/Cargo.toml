@@ -47,6 +47,7 @@ uuid = { workspace = true, features = ["v5"] }
 vt100 = "0.18.1"
 workforce-common = { workspace = true }
 workforce-core = { workspace = true }
+workforce-phone-link = { workspace = true }
 workforce-postgres = { path = "../postgres", features = ["postgres"] }
 
 # An engine account's sign-in is kept in the keychain on macOS; elsewhere

@@ -192,6 +192,7 @@ workforce-sift = { path = "crates/sift" }
 workforce-agent = { path = "crates/agent-runtime" }
 workforce-gateway-client = { path = "crates/gateway-client" }
 workforce-pairing = { path = "crates/pairing" }
+workforce-phone-link = { path = "crates/phone-link" }
 workforce-projects = { path = "crates/projects" }
 workforce-worker = { path = "crates/worker" }
 workforce-wasm-runtime = { path = "crates/wasm-runtime" }

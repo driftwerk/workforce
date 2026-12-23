@@ -5413,6 +5413,7 @@ rules:
                         artifacts: gateway_state.artifact_store.clone(),
                         pictures,
                         desk_activity: workforce_hub::desk_browser::lifecycle_activity(&wf_config),
+                        desk_phones: workforce_hub::desk_phones::lifecycle_phones(&wf_config),
                         notices,
                         external_skills: Arc::clone(&gateway_state.external_skills),
                         data_dir: std::path::PathBuf::from(&wf_config.hub.data_dir),
