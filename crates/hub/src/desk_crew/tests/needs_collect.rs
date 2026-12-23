@@ -10,7 +10,7 @@ use workforce_desk::open_item::{OpenItem, OpenState, OUTSIDE_WHY};
 
 use super::super::needs_collect::email::Email;
 use super::super::needs_collect::fakes::{FakeReads, FakeTools};
-use super::super::needs_collect::{Collector, Tools};
+use super::super::needs_collect::{Collector, Looked, Looking, Tools};
 
 const WATCH: &str = "[oversight]\nenabled = true\nlevel = \"watch\"\n";
 
@@ -48,11 +48,21 @@ async fn read(
     sources: &[SourceSetting],
     at: DateTime<Utc>,
 ) -> usize {
+    read_with(crew, boss, &Email, t, sources, at).await
+}
+
+async fn read_with(
+    crew: &CrewHub,
+    boss: &str,
+    collector: &dyn Collector,
+    t: &FakeTools,
+    sources: &[SourceSetting],
+    at: DateTime<Utc>,
+) -> usize {
     let items = crew.desk.store().items_not_closed(None).await.unwrap();
-    let email: &dyn Collector = &Email;
     crew.collect_with(
         boss,
-        &[email],
+        &[collector],
         Tools {
             invoke: t,
             owner: PERSON,
@@ -144,6 +154,30 @@ async fn a_mail_that_asks_is_one_item_however_many_hubs_read_and_the_reply_settl
     .await;
 }
 
+/// A source that only fails, under a key of its own so the hub's own
+/// minute looks leave its poll alone.
+struct Failing;
+
+#[async_trait::async_trait]
+impl Collector for Failing {
+    fn source(&self) -> NeedsFrom {
+        NeedsFrom::Email
+    }
+
+    fn key(&self) -> &'static str {
+        "failing:"
+    }
+
+    fn every(&self) -> Duration {
+        Duration::minutes(5)
+    }
+
+    async fn look(&self, looking: Looking<'_>) -> Result<Looked, String> {
+        looking.tools.call("failing.read", json!({})).await?;
+        Ok(Looked::default())
+    }
+}
+
 /// A source whose read fails waits longer each time, and is read again
 /// once its wait is over.
 #[tokio::test(flavor = "multi_thread")]
@@ -155,26 +189,36 @@ async fn a_source_that_fails_backs_off() {
         let at = later();
         let t = FakeTools::default();
         t.says(
-            "email.accounts",
+            "failing.read",
             json!({}),
             Err("the server didn't answer".into()),
         );
         let sources = vec![default_setting(NeedsFrom::Email)];
-        read(&crew, &boss, &t, &sources, at).await;
-        read(&crew, &boss, &t, &sources, at + Duration::minutes(6)).await;
+        let reads = |after: i64| {
+            read_with(
+                &crew,
+                &boss,
+                &Failing,
+                &t,
+                &sources,
+                at + Duration::minutes(after),
+            )
+        };
+        reads(0).await;
+        reads(6).await;
         assert_eq!(
-            t.called("email.accounts").len(),
+            t.called("failing.read").len(),
             2,
             "the first wait is its turn"
         );
-        read(&crew, &boss, &t, &sources, at + Duration::minutes(12)).await;
+        reads(12).await;
         assert_eq!(
-            t.called("email.accounts").len(),
+            t.called("failing.read").len(),
             2,
             "after a second failure it waits twice as long"
         );
-        read(&crew, &boss, &t, &sources, at + Duration::minutes(17)).await;
-        assert_eq!(t.called("email.accounts").len(), 3);
+        reads(17).await;
+        assert_eq!(t.called("failing.read").len(), 3);
     })
     .await;
 }

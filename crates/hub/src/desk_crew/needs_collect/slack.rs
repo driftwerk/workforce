@@ -385,7 +385,7 @@ mod tests {
         let looked = look(&t, &reads, &setting, &Value::Null, &[]).await.unwrap();
         let titles: Vec<&str> = looked.found.iter().map(|f| f.title.as_str()).collect();
         assert_eq!(titles, ["u_ann in a DM", "u_bo in #c1"]);
-        assert_eq!(looked.found[0].key, format!("slack:D1:{0}:{0}", ts(600)));
+        assert_eq!(looked.found[0].key, format!("{KEY}D1:{0}:{0}", ts(600)));
         assert_eq!(looked.found[0].kind, NeedsKind::Message);
         assert_eq!(
             reads.read.lock().unwrap().len(),
@@ -451,9 +451,9 @@ mod tests {
             crate::desk_crew::plan_limit::tests::ask("y", &[]),
             crate::desk_crew::plan_limit::tests::ask("z", &[]),
         ];
-        items[0].dedupe_key = format!("slack:D1:{0}:{0}", ts(600));
-        items[1].dedupe_key = format!("slack:C1:{0}:{0}", ts(500));
-        items[2].dedupe_key = format!("slack:C2:{0}:{0}", ts(400));
+        items[0].dedupe_key = format!("{KEY}D1:{0}:{0}", ts(600));
+        items[1].dedupe_key = format!("{KEY}C1:{0}:{0}", ts(500));
+        items[2].dedupe_key = format!("{KEY}C2:{0}:{0}", ts(400));
         let open: Vec<&OpenItem> = items.iter().collect();
         let looked = look(
             &t,
