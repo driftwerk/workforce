@@ -46,12 +46,14 @@ fn pieces(text: &str) -> impl Iterator<Item = (bool, &str)> {
         .map(|(i, piece)| (i == 0, piece))
 }
 
+/// After a break our quoting no longer holds: a `"` there can vanish, and the
+/// next column can join on to a number and make it a formula.
 fn may_run(first: bool, piece: &str) -> bool {
     let shown = piece
         .trim_end_matches(CELL_BREAKS)
-        .trim_start_matches(is_skipped);
+        .trim_start_matches(|c: char| is_skipped(c) || (!first && c == '"'));
     (first && piece.starts_with(['\t', '\r', '\n']))
-        || (shown.starts_with(FORMULA_STARTS) && !is_signed_number(shown))
+        || (shown.starts_with(FORMULA_STARTS) && !(first && is_signed_number(shown)))
 }
 
 /// Characters an importer may drop before it looks for a formula.
@@ -90,7 +92,7 @@ fn is_scientific(number: &str) -> bool {
 mod tests {
     use super::*;
 
-    const RUNS: [&str; 21] = [
+    const RUNS: [&str; 20] = [
         "=1+1",
         "=HYPERLINK(\"https://example.com\",\"open\")",
         "+SUM(A1:A9)",
@@ -98,7 +100,6 @@ mod tests {
         "@SUM(1,2)",
         "\rtext",
         "\ntext",
-        "\t-5",
         "  =1+1",
         "\u{feff}=1+1",
         "\u{200b}@SUM(1)",
@@ -156,14 +157,17 @@ mod tests {
         }
     }
 
-    const BREAKS: [(&str, &str); 7] = [
+    const BREAKS: [(&str, &str); 10] = [
         ("x;=1+1;", "x;'=1+1;"),
         ("x\t@SUM(1)", "x\t'@SUM(1)"),
         ("x\r\n=1+1", "x\r\n'=1+1"),
         ("x; -2+3", "x;' -2+3"),
         ("=1;=2", "'=1;'=2"),
         ("\t=1+1", "'\t'=1+1"),
-        ("-1;-2;a=b", "-1;-2;a=b"),
+        ("-1;-2;a=b", "-1;'-2;a=b"),
+        ("x;\"=1+1;", "x;'\"=1+1;"),
+        ("\"=1+1", "\"=1+1"),
+        ("\t-5", "'\t'-5"),
     ];
 
     #[test]
