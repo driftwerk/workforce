@@ -614,29 +614,33 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/heartbeat/checks/{id}/trigger", post(trigger_heartbeat_check))
         .route("/api/heartbeat/history", get(get_heartbeat_history))
         .route("/api/agents/{id}/heartbeat", get(agent_heartbeat_status))
-        // Unauthenticated device pairing endpoints (self-service flow)
-        .route(
-            "/api/pair/device/request",
-            post(pair_device_request_unauthenticated),
-        )
-        .route("/api/pair/device/status/{code}", get(pair_device_status))
-        // Connecting a device from the browser: the signed-in person approves
-        // it into their own account, or an admin assigns it to someone.
-        .route(
-            "/api/pair/device/pending/{code}",
-            get(crate::api_handlers::device_pairing::pending),
-        )
-        .route(
-            "/api/pair/device/approve-self",
-            post(crate::api_handlers::device_pairing::approve_self),
-        )
-        .route(
-            "/api/pair/device/reject-self",
-            post(crate::api_handlers::device_pairing::reject_self),
-        )
-        .route(
-            "/api/pair/device/approve",
-            post(crate::api_handlers::device_pairing::assign),
+        .merge(
+            Router::new()
+                // Unauthenticated device pairing endpoints (self-service flow)
+                .route(
+                    "/api/pair/device/request",
+                    post(pair_device_request_unauthenticated),
+                )
+                .route("/api/pair/device/status/{code}", get(pair_device_status))
+                // Connecting a device from the browser: the signed-in person approves
+                // it into their own account, or an admin assigns it to someone.
+                .route(
+                    "/api/pair/device/pending/{code}",
+                    get(crate::api_handlers::device_pairing::pending),
+                )
+                .route(
+                    "/api/pair/device/approve-self",
+                    post(crate::api_handlers::device_pairing::approve_self),
+                )
+                .route(
+                    "/api/pair/device/reject-self",
+                    post(crate::api_handlers::device_pairing::reject_self),
+                )
+                .route(
+                    "/api/pair/device/approve",
+                    post(crate::api_handlers::device_pairing::assign),
+                )
+                .layer(axum::middleware::from_fn(crate::refusals::count_pairing_refused)),
         )
         .route(
             "/api/pair/device/rotate",

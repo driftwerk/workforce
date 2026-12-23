@@ -69,6 +69,14 @@ pub struct Decision {
     pub verdict: Verdict,
 }
 
+impl Decision {
+    /// Whether this is the refusal that locks a key out: a refusal changes a
+    /// bucket for nothing else.
+    pub fn begins_lockout(&self) -> bool {
+        self.keep.is_some() && self.verdict.is_err()
+    }
+}
+
 /// A limit's decision over a key's bucket, empty when it has none, at a
 /// moment on the store's clock.
 pub type Decide<'a> = dyn Fn(Bucket, Moment) -> Decision + Send + Sync + 'a;
@@ -85,9 +93,9 @@ pub struct BucketId {
 pub trait SharedBuckets: Send + Sync {
     /// The bucket of `id`, if it has one, and the time.
     async fn read(&self, id: &BucketId) -> Result<(Option<Bucket>, Moment)>;
-    /// `decide` over the bucket of `id`, with no other instance deciding over
-    /// it meanwhile.
-    async fn update(&self, id: &BucketId, decide: &Decide<'_>) -> Result<Verdict>;
+    /// What `decide` made of the bucket of `id`, once kept, with no other
+    /// instance deciding over it meanwhile.
+    async fn update(&self, id: &BucketId, decide: &Decide<'_>) -> Result<Decision>;
     async fn forget(&self, id: &BucketId) -> Result<()>;
     /// Drops every bucket that has stopped mattering.
     async fn sweep(&self) -> Result<()>;
@@ -116,18 +124,18 @@ impl LocalBuckets {
         (bucket, self.now())
     }
 
-    fn update(&self, id: &BucketId, decide: &Decide<'_>) -> Verdict {
+    fn update(&self, id: &BucketId, decide: &Decide<'_>) -> Decision {
         use dashmap::mapref::entry::Entry;
         let entry = self.entries.entry(id.clone());
         let bucket = match &entry {
             Entry::Occupied(held) => held.get().0.clone(),
             Entry::Vacant(_) => Bucket::default(),
         };
-        let Decision { keep, verdict } = decide(bucket, self.now());
-        if let Some(kept) = keep {
-            entry.insert(kept);
+        let decision = decide(bucket, self.now());
+        if let Some(kept) = &decision.keep {
+            entry.insert(kept.clone());
         }
-        verdict
+        decision
     }
 
     fn sweep(&self) {
@@ -210,13 +218,13 @@ impl LimitStore {
             .unwrap_or_else(|| self.local.read(id))
     }
 
-    pub async fn update(&self, id: &BucketId, decide: &Decide<'_>) -> Verdict {
+    pub async fn update(&self, id: &BucketId, decide: &Decide<'_>) -> Decision {
         self.update_shared(id, decide)
             .await
             .unwrap_or_else(|| self.local.update(id, decide))
     }
 
-    async fn update_shared(&self, id: &BucketId, decide: &Decide<'_>) -> Option<Verdict> {
+    async fn update_shared(&self, id: &BucketId, decide: &Decide<'_>) -> Option<Decision> {
         self.shared.as_ref()?;
         let turn = Arc::clone(&self.turns.entry(id.clone()).or_default());
         let _mine = tokio::time::timeout(self.timeout, turn.lock()).await.ok()?;

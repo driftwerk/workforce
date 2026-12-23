@@ -6427,7 +6427,11 @@ rules:
                     axum::Router::new()
                 }
             };
-            let gateway_app = gateway_app.merge(teams_router);
+            let gateway_app = gateway_app
+                .merge(teams_router)
+                .layer(axum::middleware::from_fn(
+                    workforce_hub::refusals::count_refused,
+                ));
 
             // Every store is open: say what the Postgres pools may open
             // between them against what the server allows.
