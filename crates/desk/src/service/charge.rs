@@ -121,8 +121,9 @@ pub struct ChargeView {
     pub hold_minutes: i64,
     pub since: DateTime<Utc>,
     pub released_at: Option<DateTime<Utc>>,
-    /// Who let it go, once it was: `person` (they took it back) or `boss`;
-    /// none while it runs, and for one let go before Desk kept who.
+    /// Who let it go, once it was: `person` (they took it back), `boss`,
+    /// `done` or `grant`; none while it runs, and for one let go before
+    /// Desk kept who.
     pub released_by: Option<charge::ReleasedBy>,
 }
 
@@ -2184,6 +2185,24 @@ impl Desk {
         Ok(view)
     }
 
+    /// `id`, run on in `group`'s grant now that it holds it, is charged in
+    /// that group: its boss and wheel stay as they are.
+    pub(super) async fn charge_regroup(&self, id: Uuid, group: &str) -> Result<(), DeskError> {
+        let Some(c) = self
+            .charge_of(id)
+            .filter(|c| c.live() && c.group.as_deref() != Some(group))
+        else {
+            return Ok(());
+        };
+        let wheel = self.wheel_of(id).unwrap_or(c.wheel);
+        let c = Charge {
+            group: Some(group.into()),
+            updated_at: crew::now(),
+            ..c
+        };
+        self.put_charge(c, wheel).await.map(drop)
+    }
+
     /// Notes on `id`'s line, in its thread, `text` from `boss`: never typed
     /// in, so it starts no turn (a session just started, or one the person
     /// now runs alone, does nothing because of it). What goes wrong is only
@@ -2395,6 +2414,13 @@ impl Desk {
         self.release_as(id, by, charge::ReleasedBy::Done).await
     }
 
+    /// [`Self::release`] by Desk, as `id`'s grant no longer lets its served
+    /// boss run it.
+    pub async fn release_lapsed(&self, id: Uuid) -> Result<ChargeView, DeskError> {
+        self.release_as(id, &By::grant_not_live(), charge::ReleasedBy::Grant)
+            .await
+    }
+
     async fn release_as(
         &self,
         id: Uuid,
@@ -2410,10 +2436,11 @@ impl Desk {
         self.charge_withdraw(id).await;
         let now = crew::now();
         c.released_at = Some(now);
-        c.released_by = Some(match by.party.kind {
+        let released_by = match by.party.kind {
             PartyKind::You => charge::ReleasedBy::Person,
             _ => why,
-        });
+        };
+        c.released_by = Some(released_by);
         c.updated_at = now;
         let boss = Party::manager(&c.boss, &self.boss_name(&c.boss));
         let c_boss = c.boss.clone();
@@ -2424,8 +2451,11 @@ impl Desk {
         // A boss served from a grant let go of it: the turn it set going
         // ends here, so nothing of its work goes on under the person's own
         // rules. The person starts it again if they want it. A dialog its
-        // terminal shows stays the person's to answer or clear.
+        // terminal shows stays the person's to answer or clear. One its
+        // grant no longer lets it run finishes its turn: the grant that
+        // holds it next takes it on as it is.
         if served
+            && released_by != charge::ReleasedBy::Grant
             && matches!(
                 view.state,
                 crate::model::SessionState::Working
