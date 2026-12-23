@@ -488,7 +488,7 @@ pub async fn delete(
     force: bool,
 ) -> Result<(), Refusal> {
     let entry = store.entry(id).await.map_err(|e| unreadable(&e))?;
-    if !entry.is_some_and(|e| e.owner == owner) {
+    if entry.is_none_or(|e| e.owner != owner) {
         return Err(Refusal::Missing(NOT_YOURS.into()));
     }
     let placed = match force {
