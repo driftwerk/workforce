@@ -23,6 +23,9 @@ use workforce_common::usage;
 
 use crate::engine::Engine;
 
+/// What `claude setup-token` runs with so that it shows its sign-in page's
+/// whole address: Claude Code 2.1.330 shows a shortened one otherwise.
+pub const CLAUDE_FULL_LINK: (&str, &str) = ("CLAUDE_CODE_FULL_SIGN_IN_LINK", "1");
 /// The variable Claude Code reads a `setup-token` token from.
 pub const CLAUDE_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 /// What Claude Code ranks above [`CLAUDE_TOKEN_ENV`]: taken out of a
@@ -541,10 +544,9 @@ pub struct SetupSaid {
     pub url: Option<String>,
     /// It waits for the code the browser shows, when it didn't redirect.
     pub asks_code: bool,
-    /// What may be the token it printed, from the lines after it says it is
-    /// the token: each is checked before it is kept, never trusted on its
-    /// shape.
-    pub candidates: Vec<String>,
+    /// The token it printed, once its row is drawn whole: checked before it
+    /// is kept, never trusted on its shape.
+    pub token: Option<AccountToken>,
     /// It said it failed. What the person reads is a fixed sentence
     /// ([`SETUP_FAILED`]), never the screen's text.
     pub failed: bool,
@@ -626,34 +628,35 @@ fn sign_in_host(url: &str) -> bool {
     page_on(url, CLAUDE_PAGES).is_some()
 }
 
-/// Reads a `claude setup-token` screen (run wide enough that nothing
-/// wraps).
+/// What Claude Code draws below its token once the token's row is done.
+const TOKEN_DRAWN: &str = "Store this token securely";
+
+/// Reads a `claude setup-token` screen, as a terminal shows it
+/// ([`crate::vt::Term::text`]).
+///
+/// Claude Code (2.1.330) draws its screen a cell at a time, over what was
+/// there before, and one frame can arrive in several reads: a row is taken
+/// only once what is drawn after it is there. Desk's own sign-in reads the
+/// same screens this way too (the workforce-desk repository's
+/// `src-tauri/src/logins/scan.rs`); this is stricter with the token
+/// ([`token_drawn`]), and is to stay so.
 pub fn setup_said(screen: &str) -> SetupSaid {
-    let mut said = SetupSaid::default();
-    let mut after_token_line = false;
-    for line in screen.lines() {
-        let lower = line.to_lowercase();
-        for word in line.split(|c: char| c.is_whitespace() || c == '│' || c == '"' || c == '\'') {
-            let word = word.trim_matches(|c: char| matches!(c, '(' | ')' | '<' | '>' | ',' | '.'));
-            if said.url.is_none() && sign_in_host(word) {
-                said.url = Some(word.to_string());
-            }
-            if !after_token_line {
-                continue;
-            }
-            if let Some(at) = word.find(TOKEN_PREFIX) {
-                let token: String = word[at..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                    .collect();
-                if token.len() >= 40 && !said.candidates.contains(&token) {
-                    said.candidates.push(token);
-                }
-            }
-        }
-        if lower.contains("oauth token") {
-            after_token_line = true;
-        }
+    let rows: Vec<&str> = screen.lines().collect();
+    // The last row with anything on it may still be being drawn.
+    let last = rows.iter().rposition(|r| !r.trim().is_empty()).unwrap_or(0);
+    let url = rows[..last]
+        .iter()
+        .flat_map(|r| r.split(|c: char| c.is_whitespace() || matches!(c, '│' | '"' | '\'')))
+        .map(|w| w.trim_matches(|c: char| matches!(c, '(' | ')' | '<' | '>' | ',' | '.')))
+        .find(|w| sign_in_host(w))
+        .map(str::to_string);
+    let mut said = SetupSaid {
+        url,
+        token: token_drawn(&rows),
+        ..SetupSaid::default()
+    };
+    for row in rows {
+        let lower = row.to_lowercase();
         if lower.contains("paste code") {
             said.asks_code = true;
         }
@@ -662,6 +665,29 @@ pub fn setup_said(screen: &str) -> SetupSaid {
         }
     }
     said
+}
+
+/// The token on `rows`: alone on the row above [`TOKEN_DRAWN`], below the
+/// line that says it is the token. Without [`TOKEN_DRAWN`] there is none,
+/// even once Claude Code has ended: it may have ended partway through it.
+/// Neither is one with anything else on its row: a rest of what the row
+/// showed before, or the end of a token broken over two rows.
+fn token_drawn(rows: &[&str]) -> Option<AccountToken> {
+    let below = rows.iter().rposition(|r| r.contains(TOKEN_DRAWN))?;
+    let at = rows[..below].iter().rposition(|r| !r.trim().is_empty())?;
+    if !rows[..at]
+        .iter()
+        .any(|r| r.to_lowercase().contains("oauth token"))
+    {
+        return None;
+    }
+    let token = rows[at].trim();
+    let whole = token.starts_with(TOKEN_PREFIX)
+        && token.len() >= 40
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    whole.then(|| AccountToken::new(token).ok()).flatten()
 }
 
 /// One side of a switch: an account, or (`id: None`) the CLI's own sign-in
@@ -1636,7 +1662,7 @@ mod tests {
     }
 
     #[test]
-    fn a_setup_screen_gives_its_page_its_code_prompt_and_candidates() {
+    fn a_setup_screen_gives_its_page_its_code_prompt_and_token() {
         let t = token();
         let screen = format!(
             "Opening browser to sign in…\n\
@@ -1654,17 +1680,32 @@ mod tests {
             Some("https://claude.ai/oauth/authorize?code=true&client_id=abc&state=xyz")
         );
         assert!(said.asks_code);
-        assert_eq!(said.candidates, vec![t.clone()]);
+        assert_eq!(
+            said.token.as_ref().map(AccountToken::expose),
+            Some(t.as_str())
+        );
         assert!(!said.failed);
         let failed = setup_said("OAuth error: Request failed with status code 400\n");
         assert!(failed.failed);
-        assert!(failed.candidates.is_empty());
-        let after = "Your OAuth token (valid for 1 year):\n";
-        assert!(setup_said(&format!("{after}sk-ant-oat01-short"))
-            .candidates
-            .is_empty());
-        // Only after the line that says it is the token.
-        assert!(setup_said(&format!("{t}\n{after}")).candidates.is_empty());
+        assert_eq!(failed.token, None);
+        let header = "Your OAuth token (valid for 1 year):";
+        let token_on = |rows: &str| setup_said(&format!("{rows}\n{TOKEN_DRAWN}.")).token;
+        assert!(token_on(&format!("{header}\n{t}")).is_some());
+        assert_eq!(token_on(&format!("{header}\nsk-ant-oat01-short")), None);
+        // Only below the line that says it is the token.
+        assert_eq!(token_on(&t), None);
+        assert_eq!(token_on(&format!("{t}\n{header}")), None);
+        // Only alone on its row: more there is what the row showed before.
+        for rest in ["/cd", " cd", "&state=s", "…"] {
+            assert_eq!(token_on(&format!("{header}\n{t}{rest}")), None, "{rest}");
+        }
+        // Only once the row below it says it is done.
+        assert_eq!(setup_said(&format!("{header}\n{t}\n")).token, None);
+        assert_eq!(
+            setup_said(&format!("{header}\n{t}\nStore this tok")).token,
+            None
+        );
+        let url_on = |page: &str| setup_said(&format!("{page}\nPaste code here if prompted >")).url;
         // Only a claude.ai or anthropic.com page.
         for page in [
             "https://evil.example/oauth/authorize",
@@ -1672,7 +1713,7 @@ mod tests {
             "https://user@claude.ai/oauth",
             "http://claude.ai/oauth/authorize",
         ] {
-            assert_eq!(setup_said(page).url, None, "{page}");
+            assert_eq!(url_on(page), None, "{page}");
         }
         // Only the sign-in page itself, never another page on its domains.
         for other in [
@@ -1682,13 +1723,153 @@ mod tests {
             "https://platform.claude.com/oauth/code/callback",
             "https://www.claude.ai/oauth/authorize",
         ] {
-            assert_eq!(setup_said(other).url, None, "{other}");
+            assert_eq!(url_on(other), None, "{other}");
         }
         for page in [
             "https://claude.com/cai/oauth/authorize?code=true",
             "https://platform.claude.com/oauth/authorize?code=true",
         ] {
-            assert_eq!(setup_said(page).url.as_deref(), Some(page));
+            assert_eq!(url_on(page).as_deref(), Some(page));
+            assert_eq!(setup_said(page).url, None, "its row may be partial");
+        }
+    }
+
+    /// Words as Claude Code 2.1.330 draws them on a new row at column `col`:
+    /// down a row, then each word at its own column, the blanks between them
+    /// skipped, never written.
+    fn row(col: usize, words: &str) -> String {
+        let mut out = format!("\x1b[{col}G\x1b[B");
+        let mut at = col;
+        for w in words.split(' ') {
+            out.push_str(&format!("\x1b[{at}G{w}"));
+            at += w.chars().count() + 1;
+        }
+        out
+    }
+
+    /// A page longer than a token.
+    fn long_page() -> String {
+        format!(
+            "https://claude.com/cai/oauth/authorize?code=true&client_id=abc&code_challenge={}&state=s",
+            "x".repeat(200)
+        )
+    }
+
+    /// Claude Code 2.1.330's screen while it waits for the browser.
+    fn waiting(page: &str) -> String {
+        [
+            "\x1b[?25l\x1b[2mClaude Code\x1b[22m".to_string(),
+            row(2, "This will guide you through long-lived (1-year) auth token setup for your Claude account."),
+            row(2, "Browser didn't open? Use the URL below to sign in c to copy"),
+            format!("\r\n\x1b]8;;{page}\x07\x1b[2m{page}\x1b[22m\x1b]8;;\x07"),
+            row(2, "Paste code here if prompted >"),
+        ]
+        .concat()
+    }
+
+    /// What it draws over [`waiting`] once the token is made, the token's
+    /// last run of `A`s as one repeated; and that token.
+    fn token_frame() -> (String, String) {
+        const RUN: usize = 40;
+        let head = token();
+        let frame = [
+            "\x1b[3A\x1b[2G\x1b[J".to_string(),
+            "\x1b[32m\u{2713}\x1b[39m\x1b[4GLong-lived\x1b[15Gauthentication\x1b[30Gtoken\x1b[36Gcreated\x1b[X".to_string(),
+            row(2, "Your OAuth token (valid for 1 year):"),
+            format!("\x1b[2G\x1b[B\x1b[33m{head}A\x1b[{}b\x1b[39m\x1b[K", RUN - 1),
+            row(2, "Store this token securely. You won't be able to see it again."),
+            row(2, "Use this token by setting: export CLAUDE_CODE_OAUTH_TOKEN=<token>"),
+        ]
+        .concat();
+        (frame, format!("{head}{}", "A".repeat(RUN)))
+    }
+
+    /// Draws `frame` a byte at a time over `before`, reading the screen
+    /// after each: the token and the page are each read whole or not at
+    /// all, the token only once [`TOKEN_DRAWN`] shows. What is read at the
+    /// end.
+    fn drawn_in_pieces(
+        cols: u16,
+        before: &str,
+        frame: &str,
+        token: Option<&str>,
+        page: Option<&str>,
+    ) -> SetupSaid {
+        let mut term = crate::vt::Term::new(cols, 24, 200);
+        term.feed(before.as_bytes());
+        for (at, byte) in frame.bytes().enumerate() {
+            term.feed(&[byte]);
+            let text = term.text();
+            let said = setup_said(&text);
+            if let Some(read) = &said.token {
+                assert!(Some(read.expose()) == token, "cut after byte {at}");
+                assert!(text.contains(TOKEN_DRAWN), "early, after byte {at}");
+            }
+            if let Some(read) = said.url.as_deref() {
+                assert_eq!(Some(read), page, "after byte {at}");
+            }
+        }
+        setup_said(&term.text())
+    }
+
+    #[test]
+    fn a_screen_cut_anywhere_gives_the_page_and_the_token_whole_or_not_at_all() {
+        let page = long_page();
+        let said = drawn_in_pieces(1000, "", &waiting(&page), None, Some(&page));
+        assert_eq!(said.url.as_deref(), Some(page.as_str()));
+        assert!(said.asks_code && said.token.is_none());
+
+        let (frame, t) = token_frame();
+        let said = drawn_in_pieces(1000, &waiting(&page), &frame, Some(&t), Some(&page));
+        assert_eq!(
+            said.token.as_ref().map(AccountToken::expose),
+            Some(t.as_str())
+        );
+    }
+
+    #[test]
+    fn a_token_drawn_over_the_page_is_never_read_with_the_pages_rest() {
+        let (page, t) = (long_page(), token());
+        let head = "\x1b[2A\x1b[2G\x1b[KYour OAuth token (valid for 1 year):\x1b[1G\x1b[B \x1b[33m";
+        let done = "\x1b[39m\x1b[K\x1b[2G\x1b[B\x1b[2KStore this token securely.";
+        // Partway, the page's end still follows it on its row.
+        let mut term = crate::vt::Term::new(1000, 24, 200);
+        term.feed(format!("{}{head}{}", waiting(&page), &t[..60]).as_bytes());
+        assert!(term
+            .text()
+            .contains(&format!("{}{}", &t[..60], &page[61..])));
+        let said = drawn_in_pieces(
+            1000,
+            &waiting(&page),
+            &format!("{head}{t}{done}"),
+            Some(&t),
+            Some(&page),
+        );
+        assert_eq!(
+            said.token.as_ref().map(AccountToken::expose),
+            Some(t.as_str())
+        );
+    }
+
+    #[test]
+    fn a_wrapped_token_is_read_whole_and_one_broken_over_two_rows_not_at_all() {
+        let t = token();
+        let screen = |token: &str| {
+            format!("Your OAuth token (valid for 1 year):\r\n\r\n{token}\r\n\r\nStore this token securely.\r\n")
+        };
+        // Wrapped by the terminal: still one row.
+        let said = drawn_in_pieces(60, "", &screen(&t), Some(&t), None);
+        assert_eq!(
+            said.token.as_ref().map(AccountToken::expose),
+            Some(t.as_str())
+        );
+        // Broken by the CLI itself, wherever it is.
+        for at in [45, 58, t.len() - 1] {
+            let broken = format!("{}\r\n{}", &t[..at], &t[at..]);
+            assert_eq!(
+                drawn_in_pieces(60, "", &screen(&broken), None, None).token,
+                None
+            );
         }
     }
 
@@ -2225,7 +2406,13 @@ mod tests {
         };
         let env = std::env::vars()
             .filter(|(k, _)| !k.starts_with("CLAUDE"))
-            .chain([("TERM".to_string(), "xterm-256color".to_string())])
+            .chain([
+                ("TERM".to_string(), "xterm-256color".to_string()),
+                (
+                    CLAUDE_FULL_LINK.0.to_string(),
+                    CLAUDE_FULL_LINK.1.to_string(),
+                ),
+            ])
             .collect();
         let spec = crate::pty::Spawn {
             program: claude.into(),

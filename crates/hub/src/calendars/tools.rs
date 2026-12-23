@@ -21,16 +21,16 @@ use super::sources::READ_FOR;
 use super::when::{hub_zone, instant, When, Window, Zone};
 use super::{Calendar, Change, Source};
 
-const OPS: [(&str, Op); 9] = [
-    ("calendar.list", Op::List),
-    ("calendar.events", Op::Events),
-    ("calendar.free_time", Op::FreeTime),
-    ("calendar.connect", Op::Connect),
-    ("calendar.change", Op::Change),
-    ("calendar.save_view", Op::SaveView),
-    ("calendar.create_event", Op::Create),
-    ("calendar.update_event", Op::Update),
-    ("calendar.delete_event", Op::Delete),
+const OPS: [Op; 9] = [
+    Op::List,
+    Op::Events,
+    Op::FreeTime,
+    Op::Connect,
+    Op::Change,
+    Op::SaveView,
+    Op::Create,
+    Op::Update,
+    Op::Delete,
 ];
 
 const MAX_LISTED: usize = 300;
@@ -42,7 +42,7 @@ const REMOVING: &str =
     "Removing a calendar takes it off Desk, with every event of a Desk calendar.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Op {
+pub(super) enum Op {
     List,
     Events,
     FreeTime,
@@ -55,6 +55,20 @@ enum Op {
 }
 
 impl Op {
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::List => "calendar.list",
+            Self::Events => "calendar.events",
+            Self::FreeTime => "calendar.free_time",
+            Self::Connect => "calendar.connect",
+            Self::Change => "calendar.change",
+            Self::SaveView => "calendar.save_view",
+            Self::Create => "calendar.create_event",
+            Self::Update => "calendar.update_event",
+            Self::Delete => "calendar.delete_event",
+        }
+    }
+
     const fn reads(self) -> bool {
         matches!(self, Self::List | Self::Events | Self::FreeTime)
     }
@@ -82,7 +96,6 @@ fn of_desk(input: &Value) -> bool {
 }
 
 pub struct CalendarTool {
-    name: &'static str,
     op: Op,
     agent: String,
     parts: Option<Parts>,
@@ -91,13 +104,17 @@ pub struct CalendarTool {
 impl CalendarTool {
     pub fn all(agent: &str, parts: Option<Parts>) -> Vec<Self> {
         OPS.into_iter()
-            .map(|(name, op)| Self {
-                name,
-                op,
-                agent: agent.to_string(),
-                parts: parts.clone(),
-            })
+            .map(|op| Self::of(op, agent, parts.clone()))
             .collect()
+    }
+
+    /// The tool doing `op` for `agent`, on `parts`.
+    pub(super) fn of(op: Op, agent: &str, parts: Option<Parts>) -> Self {
+        Self {
+            op,
+            agent: agent.to_string(),
+            parts,
+        }
     }
 
     fn parts(&self) -> Result<Parts, String> {
@@ -111,7 +128,7 @@ impl CalendarTool {
 /// Registers `calendar.*` for `service`, on every hub.
 pub fn register(service: &crate::serve::AgentService) {
     for tool in CalendarTool::all(service.agent_id.as_str(), None) {
-        if !service.tools.has(tool.name) {
+        if !service.tools.has(tool.op.name()) {
             service.tools.register(Arc::new(tool));
         }
     }
@@ -380,7 +397,12 @@ fn google_times(when: When) -> (String, String) {
 }
 
 impl CalendarTool {
-    async fn act(&self, person: &str, parts: &Parts, given: &Value) -> Result<Value, String> {
+    pub(super) async fn act(
+        &self,
+        person: &str,
+        parts: &Parts,
+        given: &Value,
+    ) -> Result<Value, String> {
         let store = parts.store.as_ref();
         match self.op {
             Op::List => {
@@ -548,7 +570,14 @@ impl CalendarTool {
             .map_err(ops::Refusal::said)
     }
 
-    async fn write(&self, person: &str, parts: &Parts, given: &Value) -> Result<Value, String> {
+    /// The calendar a write is for and what it asks, checked against the
+    /// person's own calendars: and the scope the call named, if it did.
+    async fn writing(
+        &self,
+        person: &str,
+        parts: &Parts,
+        given: &Value,
+    ) -> Result<(Calendar, EventInput, Option<Scope>), String> {
         let ask = held(input::<EventInput>(&with_instants(given)?)?, self.op)?;
         let scope = given.get("scope").map(|_| ask.edit.scope);
         let (claimed, id) = referred(&ask.calendar)?;
@@ -568,9 +597,16 @@ impl CalendarTool {
                 reference(&calendar)
             ));
         }
-        if !calendar.writable {
-            return Err(format!("\"{}\" can only be read.", calendar.name));
+        match (&calendar.source, calendar.writable) {
+            (Source::Ics { .. }, _) | (_, false) => {
+                Err(format!("\"{}\" can only be read.", calendar.name))
+            }
+            _ => Ok((calendar, ask, scope)),
         }
+    }
+
+    async fn write(&self, person: &str, parts: &Parts, given: &Value) -> Result<Value, String> {
+        let (calendar, ask, scope) = self.writing(person, parts, given).await?;
         match &calendar.source {
             Source::Desk => self.write_desk(person, parts, &calendar, ask).await,
             Source::Google { .. } => {
@@ -584,20 +620,33 @@ impl CalendarTool {
         }
     }
 
-    /// A write to a Mac or iCloud calendar, which the person let go ahead.
-    async fn write_elsewhere(
+    /// The person's calendar `given` writes to, when the write would be
+    /// made as it is asked: what a write the person must first let go
+    /// ahead is checked with before they are asked.
+    pub(super) async fn checked(
         &self,
         person: &str,
         parts: &Parts,
-        calendar: &Calendar,
-        ask: EventInput,
-    ) -> Result<Value, String> {
-        if !ask.invite.is_empty() {
-            return Err(
-                "Invitations go out from Google calendars; put the event on one to invite people."
-                    .into(),
-            );
-        }
+        given: &Value,
+    ) -> Result<Calendar, String> {
+        let (calendar, ask, scope) = self.writing(person, parts, given).await?;
+        match &calendar.source {
+            Source::Google {
+                account,
+                calendar: remote,
+            } => google_call(self.op, account, remote, &ask, scope).map(drop),
+            Source::Mac {
+                calendar: on_mac, ..
+            } => super::mac::checked(on_mac, self.change(ask)?),
+            Source::Caldav { .. } => self.change(ask).map(drop),
+            Source::Desk | Source::Ics { .. } => Ok(()),
+        }?;
+        Ok(calendar)
+    }
+
+    /// The change to a Mac or iCloud event `ask` is.
+    fn change(&self, ask: EventInput) -> Result<super::mac::Change, String> {
+        invitable(&ask)?;
         let event = || {
             ask.event
                 .clone()
@@ -609,39 +658,34 @@ impl CalendarTool {
             occurrence,
             ..
         } = ask.edit.clone();
+        Ok(match self.op {
+            Op::Create => super::mac::Change::Create(fields),
+            Op::Update => super::mac::Change::Update {
+                event: event()?,
+                fields,
+                scope,
+                occurrence,
+            },
+            _ => super::mac::Change::Delete {
+                event: event()?,
+                scope,
+                occurrence,
+            },
+        })
+    }
+
+    /// A write to a Mac or iCloud calendar, which the person let go ahead.
+    async fn write_elsewhere(
+        &self,
+        person: &str,
+        parts: &Parts,
+        calendar: &Calendar,
+        ask: EventInput,
+    ) -> Result<Value, String> {
+        let change = self.change(ask)?;
         let said = match &calendar.source {
-            Source::Mac { .. } => {
-                let change = match self.op {
-                    Op::Create => super::mac::Change::Create(fields),
-                    Op::Update => super::mac::Change::Update {
-                        event: event()?,
-                        fields,
-                        scope,
-                        occurrence,
-                    },
-                    _ => super::mac::Change::Delete {
-                        event: event()?,
-                        scope,
-                        occurrence,
-                    },
-                };
-                super::mac::write(parts, calendar, change).await?
-            }
+            Source::Mac { .. } => super::mac::write(parts, calendar, change).await?,
             _ => {
-                let change = match self.op {
-                    Op::Create => super::icloud::Change::Create(fields),
-                    Op::Update => super::icloud::Change::Update {
-                        event: event()?,
-                        fields,
-                        scope,
-                        occurrence,
-                    },
-                    _ => super::icloud::Change::Delete {
-                        event: event()?,
-                        scope,
-                        occurrence,
-                    },
-                };
                 super::icloud::write(&parts.icloud, parts.store.as_ref(), calendar, change).await?
             }
         };
@@ -705,7 +749,8 @@ impl CalendarTool {
 
     /// Writes to the Google calendar `calendar` with the agent it reads
     /// with, whose connection holds its account. `scope` is the one the
-    /// call named, if it did.
+    /// call named, if it did. A time given for every occurrence of a
+    /// series, named by one of them, moves the series as that one moves.
     async fn write_google(
         &self,
         person: &str,
@@ -721,58 +766,19 @@ impl CalendarTool {
         else {
             return Err(format!("\"{}\" isn't a Google calendar.", calendar.name));
         };
-        let fields = &ask.edit.fields;
-        if fields.rrule.is_some() {
-            return Err(
-                "Repeating events can be made on Desk calendars; on Google, make one event and \
-                 repeat it in Google Calendar."
-                    .into(),
-            );
+        let (tool, mut args) = google_call(self.op, account, remote, &ask, scope)?;
+        if let (Op::Update, Some(Scope::All), Some(event), Some(series), Some(when)) = (
+            self.op,
+            scope,
+            &ask.event,
+            &ask.series,
+            ask.edit.fields.when,
+        ) {
+            let (start, end) =
+                google_times(series_when(parts, calendar, event, series, when.checked()?).await?);
+            args["start"] = json!(start);
+            args["end"] = json!(end);
         }
-        let mut args = json!({ "workspace": account, "calendar_id": remote });
-        let mut put = |key: &str, value: Value| args[key] = value;
-        if let Some(when) = fields.when {
-            let (start, end) = google_times(when.checked()?);
-            put("start", json!(start));
-            put("end", json!(end));
-        }
-        if let Some(title) = &fields.title {
-            put("summary", json!(title.trim()));
-        }
-        if let Some(notes) = &fields.notes {
-            put("description", json!(notes));
-        }
-        if let Some(location) = &fields.location {
-            put("location", json!(location));
-        }
-        if !ask.invite.is_empty() {
-            put("attendees", json!(ask.invite));
-            put("send_updates", json!("all"));
-        }
-        let event = || match (scope, &ask.event, &ask.series) {
-            (Some(Scope::Following), _, _) => Err(GOOGLE_FOLLOWING.to_string()),
-            (Some(Scope::All), _, Some(series)) | (_, None, Some(series)) => Ok(series.clone()),
-            (_, Some(event), _) => Ok(event.clone()),
-            (_, None, None) => Err("Say which event (`event`).".to_string()),
-        };
-        let tool = match self.op {
-            Op::Create => {
-                if fields.when.is_none()
-                    || fields.title.as_deref().is_none_or(|t| t.trim().is_empty())
-                {
-                    return Err("Give the event a title and say when it is.".into());
-                }
-                "google.calendar.create"
-            }
-            Op::Update => {
-                args["event_id"] = json!(event()?);
-                "google.calendar.update"
-            }
-            _ => {
-                args = json!({ "workspace": account, "calendar_id": remote, "event_id": event()? });
-                "google.calendar.delete"
-            }
-        };
         let done = parts
             .tools
             .write(&calendar.agent, person, tool, args)
@@ -782,10 +788,104 @@ impl CalendarTool {
     }
 }
 
+/// Whether `ask` can be made off Google: only Google sends invitations.
+fn invitable(ask: &EventInput) -> Result<(), String> {
+    match ask.invite.is_empty() {
+        true => Ok(()),
+        false => Err(
+            "Invitations go out from Google calendars; put the event on one to invite people."
+                .into(),
+        ),
+    }
+}
+
+/// The Google tool a write to the Google calendar `remote` of `account`
+/// calls, and its arguments.
+fn google_call(
+    op: Op,
+    account: &str,
+    remote: &str,
+    ask: &EventInput,
+    scope: Option<Scope>,
+) -> Result<(&'static str, Value), String> {
+    let fields = &ask.edit.fields;
+    if fields.rrule.is_some() {
+        return Err(
+            "Repeating events can be made on Desk calendars; on Google, make one event and \
+             repeat it in Google Calendar."
+                .into(),
+        );
+    }
+    let mut args = json!({ "workspace": account, "calendar_id": remote });
+    let mut put = |key: &str, value: Value| args[key] = value;
+    if let Some(when) = fields.when {
+        let (start, end) = google_times(when.checked()?);
+        put("start", json!(start));
+        put("end", json!(end));
+    }
+    if let Some(title) = &fields.title {
+        put("summary", json!(title.trim()));
+    }
+    if let Some(notes) = &fields.notes {
+        put("description", json!(notes));
+    }
+    if let Some(location) = &fields.location {
+        put("location", json!(location));
+    }
+    if !ask.invite.is_empty() {
+        put("attendees", json!(ask.invite));
+        put("send_updates", json!("all"));
+    }
+    let event = || match (scope, &ask.event, &ask.series) {
+        (Some(Scope::Following), _, _) => Err(GOOGLE_FOLLOWING.to_string()),
+        (Some(Scope::All), _, Some(series)) | (_, None, Some(series)) => Ok(series.clone()),
+        (_, Some(event), _) => Ok(event.clone()),
+        (_, None, None) => Err("Say which event (`event`).".to_string()),
+    };
+    Ok(match op {
+        Op::Create => {
+            if fields.when.is_none() || fields.title.as_deref().is_none_or(|t| t.trim().is_empty())
+            {
+                return Err("Give the event a title and say when it is.".into());
+            }
+            ("google.calendar.create", args)
+        }
+        Op::Update => {
+            args["event_id"] = json!(event()?);
+            ("google.calendar.update", args)
+        }
+        _ => (
+            "google.calendar.delete",
+            json!({ "workspace": account, "calendar_id": remote, "event_id": event()? }),
+        ),
+    })
+}
+
+/// `when`, given the occurrence `event` of the Google series `series`, for
+/// the whole series: moved and resized as that occurrence is.
+async fn series_when(
+    parts: &Parts,
+    calendar: &Calendar,
+    event: &str,
+    series: &str,
+    when: When,
+) -> Result<When, String> {
+    let read = |id: &str| {
+        let id = id.to_string();
+        async move {
+            let found = super::sources::google_event(parts.tools.as_ref(), calendar, &id).await?;
+            super::sources::google_when(&found)
+                .ok_or_else(|| "Google gave that event with no time.".to_string())
+        }
+    };
+    let (one, all) = futures::try_join!(read(event), read(series))?;
+    Ok(when.moved_to(all.key() + (when.key() - one.key())))
+}
+
 #[async_trait]
 impl Tool for CalendarTool {
     fn name(&self) -> &str {
-        self.name
+        self.op.name()
     }
 
     fn description(&self) -> &str {

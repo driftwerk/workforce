@@ -656,7 +656,8 @@ pub mod tools {
     /// Invoke a platform tool declared in this skill's `[[permissions]]`.
     ///
     /// The call runs through the platform's governed dispatch — the user's
-    /// tools grant (`cmd: skill grant <skill> tools`), the capability gate
+    /// tools grant (approved on the Allow card `wasm_skill.ask_grant` puts in
+    /// front of them), the capability gate
     /// under the calling user, and the policy engine — so it can be refused
     /// even when declared. On refusal the runtime attaches the full remedy to
     /// this tool call's result for the agent; the `Err` here is a short
