@@ -1,4 +1,4 @@
-//! "Don't ask again today when Kat explains bank transactions in FreeAgent":
+//! "Don't ask again today when Robin explains bank transactions in FreeAgent":
 //! a person's trust in one agent for one action on one connection, until
 //! their next local midnight. It is offered only for the person's own asks
 //! of a call whose tool declares its view undoable and that isn't asked
@@ -367,7 +367,7 @@ mod tests {
     #[test]
     fn a_zone_that_isnt_iana_is_refused() {
         let store = super::super::store::SqlitePendingApprovalStore::in_memory().unwrap();
-        let registry = AgentRegistry::from_parts(std::collections::HashMap::new(), "kat".into());
+        let registry = AgentRegistry::from_parts(std::collections::HashMap::new(), "robin".into());
         assert!(matches!(
             offer(&registry, &store, "p1", "b1", "Mars/Olympus"),
             Err(Refused::UnknownZone)

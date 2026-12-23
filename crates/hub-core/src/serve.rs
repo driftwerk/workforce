@@ -4824,7 +4824,7 @@ pub mod tests {
     #[test]
     fn a_session_that_read_the_person_s_bank_is_never_another_sessions_context() {
         let cutoff = chrono::Utc::now() - chrono::Duration::hours(1);
-        let mut banked = Session::new("desk", "kings", "kat");
+        let mut banked = Session::new("desk", "kings", "robin");
         banked.add_user_message("balances", None);
         banked.mark_read_personal();
         let pool = vec![banked];

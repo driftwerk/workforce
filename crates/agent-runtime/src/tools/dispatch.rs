@@ -3972,7 +3972,7 @@ mod tests {
             write: true,
         };
         let write = || Effect::Write {
-            paths: vec!["/home/kat/notes.md".into()],
+            paths: vec!["/home/robin/notes.md".into()],
         };
         assert!(connector_ask(
             "freeagent.bank_transaction_explanation_create",

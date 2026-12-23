@@ -100,13 +100,13 @@ async fn a_renamed_boss_answers_directs_checks_in_and_acts_fully_as_kat() {
             .await
             .unwrap();
 
-        assert_eq!(rename(&crew, dir.path(), "desk", " Kat ").await.unwrap(), "Kat");
-        assert_eq!(super::super::name_of(&overseer), "Kat");
-        assert!(says_name(&overseer, "Kat"));
+        assert_eq!(rename(&crew, dir.path(), "desk", " Robin ").await.unwrap(), "Robin");
+        assert_eq!(super::super::name_of(&overseer), "Robin");
+        assert!(says_name(&overseer, "Robin"));
         crew.overseers();
         assert_eq!(
             d.bosses().iter().map(|b| (b.agent.as_str(), b.name.as_str())).collect::<Vec<_>>(),
-            [("desk", "Kat")]
+            [("desk", "Robin")]
         );
         assert!(remembered(&overseer, "katcanary").await, "its memories are its id's");
 
@@ -125,9 +125,9 @@ async fn a_renamed_boss_answers_directs_checks_in_and_acts_fully_as_kat() {
             .iter()
             .map(|r| String::from_utf8_lossy(&r.body).into_owned())
             .collect();
-        assert!(asked.last().unwrap().contains("**Name:** Kat"));
+        assert!(asked.last().unwrap().contains("**Name:** Robin"));
 
-        // A session reaches it as "desk", and its answer is Kat's.
+        // A session reaches it as "desk", and its answer is Robin's.
         let s = new_session(&d, dir.path(), "acme-web").await;
         let answered = d
             .line_call(
@@ -142,7 +142,7 @@ async fn a_renamed_boss_answers_directs_checks_in_and_acts_fully_as_kat() {
         assert!(
             answered["from"]
                 .as_str()
-                .is_some_and(|f| f.starts_with("Kat, the person's overseer on Desk (")),
+                .is_some_and(|f| f.starts_with("Robin, the person's overseer on Desk (")),
             "{answered}"
         );
         assert!(
@@ -152,7 +152,7 @@ async fn a_renamed_boss_answers_directs_checks_in_and_acts_fully_as_kat() {
             "{answered}"
         );
 
-        // It directs the session, signed Kat.
+        // It directs the session, signed Robin.
         let told = workforce_agent::tools::Tool::execute(
             &tool(&crew, "desk", "crew.nudge"),
             json!({"session_id": s.id.to_string(), "message": "Run the suite against 5433.", "reason": "It asked."}),
@@ -162,7 +162,7 @@ async fn a_renamed_boss_answers_directs_checks_in_and_acts_fully_as_kat() {
         assert!(told.success, "{told:?}");
         let thread = d.line_thread(s.id, None, None).await.unwrap();
         let nudge = thread.iter().find(|m| m.text == "Run the suite against 5433.").unwrap();
-        assert_eq!((nudge.from.id.as_str(), nudge.from.name.as_str()), ("desk", "Kat"));
+        assert_eq!((nudge.from.id.as_str(), nudge.from.name.as_str()), ("desk", "Robin"));
 
         // It checks in as itself.
         let finished = session_party("acme-api");
@@ -181,7 +181,7 @@ async fn a_renamed_boss_answers_directs_checks_in_and_acts_fully_as_kat() {
         assert_eq!(crew.level_now("desk", &o), (Level::Full, None));
 
         // Another agent can't take its name, in any case; it can take its own back.
-        assert_eq!(rename(&crew, dir.path(), "scout", "kat").await, Err(RenameError::Taken));
+        assert_eq!(rename(&crew, dir.path(), "scout", "robin").await, Err(RenameError::Taken));
         assert_eq!(rename(&crew, dir.path(), "desk", "Desk").await.unwrap(), "Desk");
         assert_eq!(super::super::name_of(&overseer), "Desk");
         assert!(says_name(&overseer, "Desk"));
@@ -197,7 +197,7 @@ async fn a_renamed_boss_runs_its_plan_as_before() {
             super::plans::hub_with(dir.path(), pool, super::plans::ACTS).await;
         let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
         base_config(dir.path(), &[("desk", "Desk")]);
-        rename(&crew, dir.path(), "desk", "Kat").await.unwrap();
+        rename(&crew, dir.path(), "desk", "Robin").await.unwrap();
         eventually("the plan tools", async || {
             overseer.tools.has("crew.plan").then_some(())
         })
@@ -225,7 +225,7 @@ async fn a_renamed_boss_runs_its_plan_as_before() {
             assert_eq!((c.boss.as_str(), c.how), ("desk", How::Started));
         }
         let plan = d.plan(id).await.unwrap().summary;
-        assert_eq!((plan.plan.boss.as_str(), plan.boss_name.as_str()), ("desk", "Kat"));
+        assert_eq!((plan.plan.boss.as_str(), plan.boss_name.as_str()), ("desk", "Robin"));
     })
     .await;
 }

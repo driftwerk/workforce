@@ -786,7 +786,7 @@ mod tests {
                 let other = PostgresPendingApprovalStore::with_pool(pool).await.unwrap();
                 let trust = Trust {
                     person: "alice".into(),
-                    agent: "kat".into(),
+                    agent: "robin".into(),
                     tool: "freeagent.bank_transaction_explanation_create".into(),
                     connection: None,
                 };

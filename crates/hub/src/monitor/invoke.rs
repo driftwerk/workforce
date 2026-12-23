@@ -836,13 +836,13 @@ mod tests {
         }
     }
 
-    /// An invoker for agent kat with no email loaded yet; only `allowed`
+    /// An invoker for agent robin with no email loaded yet; only `allowed`
     /// may call `system.enable_skill`.
     fn enabling_invoker(allowed: &'static str) -> (GovernedInvoker, Loads) {
         let tools = Arc::new(ToolRegistry::new());
         let ran_as = Arc::new(Mutex::new(Vec::new()));
         let load = email_loader(&tools, &ran_as);
-        let agent = AgentId::new("kat");
+        let agent = AgentId::new("robin");
         let invoker = GovernedInvoker::new(
             tools,
             Arc::new(PolicyEngine::from_yaml(ALLOW_ALL).expect("policy")),
@@ -916,7 +916,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            why.starts_with("email.inbox isn't loaded for agent 'kat', and enabling the email skill as user bob failed: bob may not call system.enable_skill"),
+            why.starts_with("email.inbox isn't loaded for agent 'robin', and enabling the email skill as user bob failed: bob may not call system.enable_skill"),
             "{why}"
         );
         assert!(why.contains("system.enable_skill email"), "{why}");
@@ -962,7 +962,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             why,
-            "email.inbox isn't loaded for agent 'kat': enabling the email skill as user carol \
+            "email.inbox isn't loaded for agent 'robin': enabling the email skill as user carol \
              didn't add it (No email accounts configured. Use email.setup to add one.)"
         );
         let err = invoker
