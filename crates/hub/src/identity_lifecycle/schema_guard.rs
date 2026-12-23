@@ -622,6 +622,7 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
         NotPersonal("whether a pair's OK is for one talk, always or until a date"),
     ),
     ("hub", "talks", "person", By(C::PermissionRules)),
+    ("hub", "reads", "person", By(C::PermissionRules)),
     ("hub", "settings", "person", By(C::PermissionRules)),
     ("hub", "presence", "identity_id", By(C::Devices)),
     (

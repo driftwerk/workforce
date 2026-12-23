@@ -57,6 +57,10 @@ pub trait BankGrants: Send + Sync {
         account: &AccountRef,
         tool: &str,
     ) -> Result<()>;
+    /// Everyone holding a grant or a noted read, with how many they hold.
+    async fn people(&self) -> Result<BTreeMap<String, usize>>;
+    /// Deletes `person`'s grants and the reads noted for them; how many went.
+    async fn forget_person(&self, person: &str) -> Result<u64>;
 }
 
 /// Grants kept in memory, for tests and a hub without Postgres's tests.
@@ -146,6 +150,24 @@ impl BankGrants for MemoryBankGrants {
         }
         Ok(())
     }
+
+    async fn people(&self) -> Result<BTreeMap<String, usize>> {
+        Ok(self
+            .grants
+            .lock()
+            .keys()
+            .fold(BTreeMap::new(), |mut people, (person, _)| {
+                *people.entry(person.clone()).or_insert(0) += 1;
+                people
+            }))
+    }
+
+    async fn forget_person(&self, person: &str) -> Result<u64> {
+        let mut grants = self.grants.lock();
+        let before = grants.len();
+        grants.retain(|(holder, _), _| holder != person);
+        Ok((before - grants.len()) as u64)
+    }
 }
 
 #[cfg(feature = "postgres")]
@@ -160,6 +182,8 @@ mod pg {
         MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
     };
     use workforce_skills::adapters::bank::scope::AccountRef;
+
+    use std::collections::BTreeMap;
 
     use super::{BankGrants, Grant, TickedAccount};
 
@@ -333,6 +357,37 @@ mod pg {
                 .await?;
             Ok(())
         }
+
+        async fn people(&self) -> Result<BTreeMap<String, usize>> {
+            self.pool
+                .get()
+                .await?
+                .query(
+                    "SELECT person, count(*) FROM (SELECT person FROM grants \
+                         UNION ALL SELECT person FROM reads) held GROUP BY person",
+                    &[],
+                )
+                .await?
+                .iter()
+                .map(|row| -> Result<(String, usize)> {
+                    let held: i64 = row.try_get(1)?;
+                    Ok((row.try_get(0)?, usize::try_from(held).unwrap_or(usize::MAX)))
+                })
+                .collect()
+        }
+
+        async fn forget_person(&self, person: &str) -> Result<u64> {
+            let mut client = self.pool.get().await?;
+            let tx = client.transaction().await?;
+            let grants = tx
+                .execute("DELETE FROM grants WHERE person = $1", &[&person])
+                .await?;
+            let reads = tx
+                .execute("DELETE FROM reads WHERE person = $1", &[&person])
+                .await?;
+            tx.commit().await?;
+            Ok(grants + reads)
+        }
     }
 
     #[cfg(test)]
@@ -390,6 +445,43 @@ mod pg {
                 assert_eq!(store.held("alice", "expenses").await.unwrap(), None);
                 assert_eq!(store.forget_skill("expenses").await.unwrap(), 1);
                 assert!(store.holders("expenses").await.unwrap().is_empty());
+            })
+            .await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_person_who_goes_takes_their_grants_and_reads_with_them() {
+            with_test_pool(PgBankGrants::build_pool, |pool| async move {
+                let store = PgBankGrants::with_pool(pool).await.unwrap();
+                for (person, skill) in [
+                    ("alice", "expenses"),
+                    ("alice", "budget"),
+                    ("bob", "expenses"),
+                ] {
+                    store
+                        .grant(person, skill, "c1", &[ticked("1")])
+                        .await
+                        .unwrap();
+                }
+                store
+                    .note_read(
+                        "alice",
+                        "expenses",
+                        &AccountRef::new("natwest", "1"),
+                        "bank.transactions",
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    store.people().await.unwrap(),
+                    BTreeMap::from([("alice".to_string(), 3), ("bob".to_string(), 1)])
+                );
+                assert_eq!(store.forget_person("alice").await.unwrap(), 3);
+                assert!(store.of("alice").await.unwrap().is_empty());
+                assert_eq!(
+                    store.people().await.unwrap(),
+                    BTreeMap::from([("bob".to_string(), 1)])
+                );
             })
             .await;
         }
