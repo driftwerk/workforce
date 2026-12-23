@@ -1107,8 +1107,9 @@ impl Holding for Notifications {
 /// rows to the one merged into, a delete erases them.
 pub struct ByOwner(fn() -> Option<Arc<dyn OwnedRows>>);
 
-/// The feeds, widgets and apps agents made the person, and the feeds they
-/// watch, renaming any whose name the one merged into has taken.
+/// The feeds, widgets and apps agents made the person, the feeds they
+/// watch, and their dashboards, renaming any whose name the one merged into
+/// has taken.
 pub const LIBRARY: ByOwner =
     ByOwner(|| crate::library::installed().map(|s| s as Arc<dyn OwnedRows>));
 
