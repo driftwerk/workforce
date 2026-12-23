@@ -90,12 +90,12 @@ async fn one_statement<'a>(conn: &mut Conn, sql: &'a str) -> mysql_async::Result
 const MAY_BE_SAVED: &str = "MySQL can save this kind of statement without waiting for the commit, \
     so some or all of it may have been saved: check before running it again.";
 
-/// Whether `sql`, which failed once it was running, may be saved though the
-/// tool never committed it. Only a statement that changes rows is known to wait
-/// for that commit: a schema change commits by itself, in parts on some
-/// servers, and a procedure can commit what it likes before it fails.
-fn may_be_saved(sql: &str) -> bool {
-    !matches!(
+/// Whether `sql` does no more than change rows, so that it is saved only by the
+/// tool's commit. Any other may be saved though it failed: a schema change
+/// commits by itself, in parts on some servers, and a procedure can commit what
+/// it likes before it fails.
+fn only_changes_rows(sql: &str) -> bool {
+    matches!(
         leading_keyword(sql).as_deref(),
         Some("insert" | "update" | "delete" | "replace" | "with" | "select" | "load")
     )
@@ -272,7 +272,7 @@ impl Backend for MyBackend {
             Ok(rows) => rows,
             Err(e) => {
                 conn.disconnect().await.ok();
-                return Err(match started && may_be_saved(sql) {
+                return Err(match started && !only_changes_rows(sql) {
                     true => eyre!("{e}. {MAY_BE_SAVED}"),
                     false => e,
                 });
@@ -281,7 +281,14 @@ impl Backend for MyBackend {
         // The write is done only once the server says so.
         let commit = conn.query_drop("COMMIT");
         let why = match tokio::time::timeout(timeout + CLEANUP_SLACK, commit).await {
-            Ok(Ok(())) => return Ok(ExecOutcome { rows_affected }),
+            Ok(Ok(())) => {
+                // It may have changed the session in ways the pool's reset
+                // keeps, such as its database.
+                if !only_changes_rows(sql) {
+                    conn.disconnect().await.ok();
+                }
+                return Ok(ExecOutcome { rows_affected });
+            }
             Ok(Err(e)) => format!("the commit failed ({e})"),
             Err(_) => "the database did not answer the commit in time".to_string(),
         };

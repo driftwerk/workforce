@@ -299,15 +299,14 @@ impl Backend for PgBackend {
                 timeout.as_millis()
             )),
         };
-        let commits_itself = self.engine == Engine::Redshift
-            && matches!(leading_keyword(sql).as_deref(), Some("truncate" | "call"));
+        // An instance set up as Postgres may be Redshift.
+        let commits_itself = matches!(leading_keyword(sql).as_deref(), Some("truncate" | "call"));
         let (tx, outcome) = match ran {
             Ok(ran) => ran,
             Err(e) if started && commits_itself => {
                 return Err(eyre!(
-                    "{e}. Redshift can save this kind of statement without waiting for the \
-                     commit, so some or all of it may have been saved: check before running it \
-                     again."
+                    "{e}. Postgres saves nothing of a statement that fails, but Redshift may have \
+                     saved some or all of this kind: there, check before running it again."
                 ))
             }
             Err(e) => return Err(e),

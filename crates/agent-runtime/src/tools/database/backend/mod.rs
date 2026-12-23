@@ -287,21 +287,28 @@ fn leading_keyword(sql: &str) -> Option<String> {
     first_words(sql).next()
 }
 
-/// The words of `sql` after any leading comments, lowercased, or [`COMMENT`]
-/// where one starts that the servers don't all skip alike.
+/// The words of `sql` after any leading comments, lowercased. The first is
+/// [`COMMENT`] for a comment the servers don't all end alike, and a sign for a
+/// statement that starts with one.
 fn first_words(sql: &str) -> impl Iterator<Item = String> + '_ {
     let mut rest = sql.trim_start();
-    let mut unclear = false;
+    let mut first = None;
     loop {
         // Only MySQL has `#` comments; elsewhere no statement starts with one.
         if rest.starts_with("--") || rest.starts_with('#') {
-            rest = rest.split_once('\n').map_or("", |(_, r)| r).trim_start();
+            let (comment, r) = rest.split_once('\n').unwrap_or((rest, ""));
+            // Postgres ends it at a lone carriage return too.
+            if comment.trim_end().contains('\r') {
+                first = Some(COMMENT.to_string());
+                break;
+            }
+            rest = r.trim_start();
         } else if let Some(after) = rest.strip_prefix("/*") {
             let (comment, r) = after.split_once("*/").unwrap_or((after, ""));
             // MySQL and MariaDB run what is inside `/*! … */` and `/*M! … */`,
             // and only Postgres nests comments.
             if ["!", "M!"].iter().any(|c| comment.starts_with(c)) || comment.contains("/*") {
-                unclear = true;
+                first = Some(COMMENT.to_string());
                 break;
             }
             rest = r.trim_start();
@@ -309,18 +316,22 @@ fn first_words(sql: &str) -> impl Iterator<Item = String> + '_ {
             break;
         }
     }
+    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
+    let sign = rest.chars().next().filter(|c| !c.is_alphabetic());
     let words = rest
         .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '@')))
         .filter(|w| !w.is_empty())
         .map(|w| w.to_ascii_lowercase());
-    unclear
-        .then(|| COMMENT.to_string())
-        .into_iter()
-        .chain(words)
+    first.or(sign.map(String::from)).into_iter().chain(words)
 }
 
 /// Stands for the first word of a statement whose leading comment may be run.
 const COMMENT: &str = "/*";
+
+/// What a caller is told of a statement that starts with a [`COMMENT`].
+const UNCLEAR_COMMENT: &str = "nothing ran: the comment this statement starts with is one that \
+    databases read differently (executable, nested, or with a lone carriage return). Send it \
+    without the comment.";
 
 const READ_KEYWORDS: &[&str] = &["select", "with", "explain", "show", "values", "table"];
 
@@ -333,6 +344,7 @@ const READ_KEYWORDS: &[&str] = &["select", "with", "explain", "show", "values", 
 pub fn classify_read_only(sql: &str) -> Result<()> {
     match leading_keyword(sql) {
         Some(kw) if READ_KEYWORDS.contains(&kw.as_str()) => Ok(()),
+        Some(kw) if kw == COMMENT => Err(eyre!(UNCLEAR_COMMENT)),
         Some(kw) => Err(eyre!(
             "database.query runs read-only statements; '{kw}' is not allowed. \
              Use database.execute for writes (requires an admin + a writable instance)."
@@ -343,12 +355,12 @@ pub fn classify_read_only(sql: &str) -> Result<()> {
 
 /// What a caller is told when the database can't parse its SQL as one statement.
 pub const ONE_STATEMENT: &str =
-    "Nothing ran. Each call takes exactly one statement: send several one per call.";
+    "If this was several statements, none of them ran: each call takes exactly one.";
 
 /// Statements that only steer the session or the transaction, each with the
 /// words after it that make it a change to the server.
 const SESSION_KEYWORDS: &[(&str, &[&str])] = &[
-    ("begin", &["not"]),
+    ("begin", &["not atomic"]),
     ("start", &["replica", "slave", "group_replication"]),
     ("commit", &[]),
     ("end", &[]),
@@ -389,15 +401,23 @@ pub fn refuse_session_statement(sql: &str) -> Result<()> {
     let mut words = first_words(sql);
     let word = words.next().ok_or_else(|| eyre!("empty SQL statement"))?;
     if word == COMMENT {
-        return Err(eyre!(
-            "nothing ran: a statement can't start with an executable or nested comment. Send it \
-             without one."
-        ));
+        return Err(eyre!(UNCLEAR_COMMENT));
     }
-    let Some((_, changes)) = SESSION_KEYWORDS.iter().find(|(kw, _)| *kw == word) else {
+    let steers = |word: &str| SESSION_KEYWORDS.iter().find(|(kw, _)| *kw == word);
+    let Some((_, changes)) = steers(&word) else {
         return Ok(());
     };
-    if words.next().is_some_and(|w| changes.contains(&w.as_str())) {
+    let rest: Vec<String> = words.collect();
+    let is_change = changes.iter().any(|change| {
+        change
+            .split(' ')
+            .eq(rest.iter().take(change.split(' ').count()))
+    });
+    // MariaDB's `SET STATEMENT … FOR` runs the statement after it.
+    let runs = rest.iter().skip_while(|w| *w != "for").nth(1);
+    let runs_steering =
+        rest.first().is_some_and(|w| w == "statement") && runs.is_some_and(|w| steers(w).is_some());
+    if is_change && !runs_steering {
         return Ok(());
     }
     Err(eyre!(
@@ -495,6 +515,7 @@ mod tests {
         assert!(classify_read_only("update t set x=1").is_err());
         assert!(classify_read_only("DROP TABLE t").is_err());
         assert!(classify_read_only("CALL p()").is_err());
+        assert!(classify_read_only("`select`: BEGIN END").is_err());
         // MySQL and MariaDB run what is in these.
         assert!(classify_read_only("/*! SELECT 1 */ SELECT 1").is_err());
         assert!(classify_read_only("/* c */ /*M! SELECT 1 */ SELECT 1").is_err());
@@ -517,6 +538,9 @@ mod tests {
             "SET/**/autocommit=0",
             "SET password_encryption = 'md5'",
             "PREPARE TRANSACTION 'x'",
+            "BEGIN NOT DEFERRABLE",
+            "SET STATEMENT max_statement_time=5 FOR ROLLBACK",
+            "-- c\rCOMMIT\nAND CHAIN",
             "",
         ] {
             assert!(refuse_session_statement(sql).is_err(), "{sql}");
@@ -524,6 +548,7 @@ mod tests {
         for sql in [
             "INSERT INTO t VALUES (1)",
             "WITH a AS (SELECT 1) DELETE FROM t",
+            "-- c\r\nDELETE FROM t",
             "CREATE TABLE commits (v int)",
             "SET GLOBAL max_connections = 9",
             "SET @@GLOBAL.max_connections = 9",
