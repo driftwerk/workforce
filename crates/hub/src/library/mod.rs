@@ -3,6 +3,8 @@
 //! beside it, fetched by one replica at a time and shared by all of them,
 //! and every Desk watching it is told when it changes.
 
+pub mod act;
+pub mod app;
 pub mod builtin;
 pub mod dashboard;
 pub mod dashboard_tools;
@@ -38,6 +40,9 @@ use workforce_common::settings::WorkforceConfig;
 pub use dashboard::{Clash, Dashboard, Plan};
 pub use frame::Frame;
 pub use memory::MemoryLibrary;
+
+/// What a hub whose apps' actions run with a click says on its link.
+pub const APPS_FEATURE: &str = "desk.library_apps";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -121,6 +126,29 @@ pub struct Version {
     pub note: String,
     pub agent: String,
     pub made_at: DateTime<Utc>,
+}
+
+/// One tool call an app's action makes, its templates bound.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Call {
+    pub tool: String,
+    pub args: Value,
+}
+
+/// What a person's click on an app's action did, kept while it can be
+/// undone: the calls it made and, for those that ran, the calls that put
+/// them back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionLog {
+    pub id: Uuid,
+    pub owner: String,
+    pub app: Uuid,
+    pub version: i32,
+    pub action: String,
+    pub agent: String,
+    pub calls: Vec<Call>,
+    pub undo: Vec<Call>,
+    pub done_at: DateTime<Utc>,
 }
 
 /// A save: a new entry when `id` is none, else a new version of it.
@@ -286,7 +314,25 @@ pub trait LibraryStore: crate::identity_lifecycle::OwnedRows {
     /// whether its data changed. A refresh of a version since replaced
     /// keeps nothing.
     async fn settle(&self, feed: Uuid, version: i32, settled: &Settled) -> Result<bool>;
-    /// Deletes watches that ended before `before`; how many.
+    /// Makes `feeds`' data due at `at`, unless it is due sooner.
+    async fn due_now(&self, feeds: &[Uuid], at: DateTime<Utc>) -> Result<()>;
+    /// Keeps what a click on an app's action did.
+    async fn log_action(&self, log: &ActionLog) -> Result<()>;
+    /// Takes `owner`'s click `id` to be undone at `at`, when it was made
+    /// since `since` and nobody has taken it yet: on every replica, one
+    /// taker at a time.
+    async fn claim_undo(
+        &self,
+        owner: &str,
+        id: Uuid,
+        since: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> Result<Option<ActionLog>>;
+    /// Gives click `id` back to be undone again, with only `left` to put
+    /// back; with nothing left it stays undone.
+    async fn undo_left(&self, id: Uuid, left: &[Call]) -> Result<()>;
+    /// Deletes watches that ended, and clicks made, before `before`; how
+    /// many.
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
     /// The feeds waiting for `skill`'s tools grant, `owner`'s alone when
     /// named, are due at `at`, their backoff forgotten; how many.
@@ -354,7 +400,7 @@ pub(crate) async fn granted(skill: &str, owner: Option<&str>) {
 }
 
 const PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
-const WATCHES_KEPT: TimeDelta = TimeDelta::days(1);
+const KEPT_FOR: TimeDelta = TimeDelta::days(1);
 
 static INSTALLED: tokio::sync::OnceCell<Arc<dyn LibraryStore>> = tokio::sync::OnceCell::const_new();
 
@@ -364,8 +410,8 @@ pub fn installed() -> Option<Arc<dyn LibraryStore>> {
 
 /// Opens the hub's Library once, its built-in items beside what it keeps:
 /// Postgres when it is on, else this process's memory. From then on it
-/// deletes old watches hourly on every replica alike (by age, so twice is
-/// harmless).
+/// deletes old watches and clicks hourly on every replica alike (by age, so
+/// twice is harmless).
 pub async fn install(config: &WorkforceConfig) -> Option<Arc<dyn LibraryStore>> {
     INSTALLED
         .get_or_try_init(|| async {
@@ -375,8 +421,8 @@ pub async fn install(config: &WorkforceConfig) -> Option<Arc<dyn LibraryStore>> 
                 let mut every = tokio::time::interval(PRUNE_EVERY);
                 loop {
                     every.tick().await;
-                    if let Err(e) = pruned.prune(Utc::now() - WATCHES_KEPT).await {
-                        tracing::warn!(target: "library", error = %format!("{e:#}"), "pruning old feed watches failed");
+                    if let Err(e) = pruned.prune(Utc::now() - KEPT_FOR).await {
+                        tracing::warn!(target: "library", error = %format!("{e:#}"), "pruning old feed watches and clicks failed");
                     }
                 }
             });

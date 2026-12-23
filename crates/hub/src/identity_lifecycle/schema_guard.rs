@@ -566,6 +566,7 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     ("hub", "items", "identity_id", By(C::Memories)),
     ("hub", "entries", "owner", By(C::Library)),
     ("hub", "feed_watches", "person", By(C::Library)),
+    ("hub", "action_log", "owner", By(C::Library)),
     ("hub", "dashboards", "owner", By(C::Library)),
     ("hub", "dashboards_started", "owner", By(C::Library)),
     ("hub", "calendars", "owner", By(C::Calendars)),
