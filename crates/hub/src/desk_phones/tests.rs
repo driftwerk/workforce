@@ -68,8 +68,9 @@ async fn hub(pool: PostgresPool, dir: &std::path::Path) -> Hub {
 impl Hub {
     async fn paired(&self, may_run: bool) -> Uuid {
         let store = self.other.store();
-        let offer = store.phone_offer_put(&self.person, &Secret::generate());
-        let offer = offer.await.unwrap().id;
+        let secret = Secret::generate();
+        let offer = store.phone_offer_put(&self.person, &secret).await;
+        let offer = offer.unwrap().id;
         store.phone_offer_claim(offer).await.unwrap();
         let phone = NewPhone {
             name: "Pocket".into(),
