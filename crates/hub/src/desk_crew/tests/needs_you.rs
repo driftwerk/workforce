@@ -317,15 +317,19 @@ async fn setting_a_sessions_question_aside_dismisses_it_for_good() {
 
 /// Two hubs on one database: a question one has given the person is
 /// neither posted nor popped up again by the other, and both settling its
-/// popup at once settle it once. The second hub's loops never run, so
-/// only what the test asks of it happens.
+/// popup at once settle it once. The second hub's loops are stopped from
+/// the start, and the first's before the item closes: each look at the
+/// items settles popups too, and would settle this one first.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_hubs_make_one_item_one_popup_and_settle_it_once() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         notices().await;
         let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let watch = "[oversight]\nenabled = true\nlevel = \"watch\"\n";
-        let (_overseer, crew, d, _llm) = overseeing(one.path(), pool, "ok", watch, &[]).await;
+        let d = desk(pool, one.path()).await;
+        let stop = CancellationToken::new();
+        let (_overseer, crew, d, _llm) =
+            overseeing_until(one.path(), d, "ok", watch, &[], FAST, stop.clone()).await;
         let (overseer2, _llm2) = agent(two.path(), "desk", "ok").await;
         write_config(&overseer2, watch);
         let still = CancellationToken::new();
@@ -358,11 +362,29 @@ async fn two_hubs_make_one_item_one_popup_and_settle_it_once() {
         })
         .await;
 
+        // The second hub's boss has the DM too: with no one in it, it would
+        // neither post nor settle anything, whatever the first had done.
+        let dm = overseer2
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        overseer2.sessions.save(&dm).unwrap();
+        assert_eq!(crew2.person(None).as_deref(), Some(PERSON));
         let q = d.store().line_message(ask).await.unwrap().unwrap();
         crew2.post_question(&q).await;
         assert!(super::items::dm_posts(&overseer2, "acme-web asks:").is_empty());
         assert_eq!(popups(item.id).await, 1, "one popup");
 
+        stop.cancel();
+        for c in [&crew, &crew2] {
+            eventually("its last look at the items ended", async || {
+                c.items_looped
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    .then_some(())
+            })
+            .await;
+        }
+        assert_eq!(popups(item.id).await, 1, "still one, and open");
         d.store()
             .item_close(
                 item.id,

@@ -2572,7 +2572,12 @@ pub(super) fn items_loop(
             .unwrap_or(SWEEP_AFTER);
         loop {
             tokio::select! {
-                () = cancel.cancelled() => return,
+                () = cancel.cancelled() => {
+                    #[cfg(test)]
+                    crew.items_looped
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
                 received = events.recv() => match received {
                     Ok(DeskEvent::Line { message, removed: false })
                         if message.kind != LineKind::Ask && message.from_session().is_some() =>

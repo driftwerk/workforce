@@ -1123,12 +1123,26 @@ async fn overseeing_on(
     crew_agents: &[Arc<AgentService>],
     timing: Timing,
 ) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
+    let stop = CancellationToken::new();
+    overseeing_until(dir, d, reply, oversight, crew_agents, timing, stop).await
+}
+
+/// [`overseeing_on`], its crew's loops running until `stop`.
+async fn overseeing_until(
+    dir: &Path,
+    d: Desk,
+    reply: &str,
+    oversight: &str,
+    crew_agents: &[Arc<AgentService>],
+    timing: Timing,
+    stop: CancellationToken,
+) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
     let (overseer, llm) = agent(dir, "desk", reply).await;
     write_config(&overseer, oversight);
     let mut all = vec![Arc::clone(&overseer)];
     all.extend(crew_agents.iter().cloned());
     let state = hub(&all);
-    let crew = CrewHub::start(state, d.clone(), timing, CancellationToken::new());
+    let crew = CrewHub::start(state, d.clone(), timing, stop);
     crew.tooled(&overseer).await;
     let dm = overseer
         .sessions
