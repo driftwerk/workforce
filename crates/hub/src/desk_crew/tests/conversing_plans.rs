@@ -542,9 +542,10 @@ async fn a_plan_from_before_its_conversation_is_said_left_once_and_runs_once_the
         assert!(!runs().await, "the classic boss's plan is left");
         b.crew.plan_left(&plan().await).await;
         b.crew.plan_left(&plan().await).await;
-        let n = told(&b, &left_dedupe(old))
-            .await
-            .expect("its boss is told the plan is left to it");
+        let n = eventually("its boss is told the plan is left to it", async || {
+            told(&b, &left_dedupe(old)).await
+        })
+        .await;
         assert!(n.text.contains(&format!("plan_id {old}")), "{}", n.text);
         assert!(
             !n.text.contains("crew.plan_update"),

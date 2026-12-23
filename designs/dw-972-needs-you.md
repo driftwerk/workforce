@@ -478,28 +478,149 @@ PR 2 gives the boss no new way to decide anything. Nudges and roundups only remi
 Every source here is built against its §4.5 setting:
 - its items use the key family `NeedsFrom::of` already maps;
 - it makes nothing while it is off;
-- it keeps to its scope: email accounts and people; Slack DMs, mentions, channels and people; ticket boards;
+- it keeps to its scope: email accounts and people; Slack DMs, mentions, channels and people; calendar accounts; ticket boards;
 - its `live` flag turns on, so Desk drops the "doesn't collect from here yet" note.
 
-Calendar and Slack join email and promises here.
+PR 3 comes in two stacked pairs: **3a** is the collector, email and Slack; **3b** is calendar, promises, stalled work and tickets. The build rules of PR 1 and PR 2 hold for both: no TODOs or partial implementations, idiomatic functional code in the existing patterns, no comment that isn't strictly needed, no duplicated code, state only in Postgres, and tests for every rule (§8).
+
+### 5.1 The collector (3a, `desk_crew/needs_collect.rs`)
+
+The person's mail, Slack, calendar and boards are read by the hub, not by the boss. A boss turn per mail (the earlier plan of a standing monitor whose `agent_task` judges each mail) costs a full model turn for every newsletter, so it is not used. The monitor engine is not reused either: it fires on what is new or changed in a monitor the person defined, while a source here must also see what is gone (an answered mail, an accepted invite), and none of it is the person's own monitor.
+
+**One trait, one loop.** Each source is a `Collector`:
+
+```rust
+trait Collector {
+    fn from(&self) -> NeedsFrom;
+    fn every(&self) -> Duration;
+    async fn look(&self, looking: Looking<'_>) -> Result<Looked, String>;
+}
+```
+
+- `Looking` gives the source its setting, the cursor it kept, its own open items, the tools it reads with (the main boss's `GovernedInvoker`, as the person), the reading (§5.2) and `now`.
+- `Looked` is `{ found: Vec<Found>, settled: Vec<Settled>, cursor: Value }`:
+  - `Found { key, kind, title, what, source, options, about, at }` is one thing that asks something of the person. `source` says who it is from, in words ("Email from Ann Lee").
+  - `Settled { item, how }` is an open item of the source whose thing is over. `how` is `Outside(words)` when the person did it themselves (replied, archived, accepted), or `Gone(words)` when it ended without them (the event was cancelled, the ticket was reassigned).
+
+`CrewHub::collect_needs(items, sources)` runs in every minute's look, after `close_past` and before `nudge_needs` and `settle_alerts`, so what a read settled has its popups settled in the same look. For each collector whose source is on and live:
+
+1. **Take.** `poll_take(source, now, now + COLLECT_LEASE)` claims the source's row in `needs_you_polls`, first-wins, only when its `next_at` has come and no other replica holds a lease that hasn't lapsed. Only the taker goes on, so however many replicas look, a source is read once a turn.
+2. **Look.** The collector reads its provider and returns what it found and what settled.
+3. **Keep.** Each found thing is opened (§5.3); each settled item is closed (§5.4). When one found thing can't be kept, the read counts as failed (step 4), so the cursor stays and the next read finds it again.
+4. **Mark.** `poll_done(source, lease, cursor, now + every)` keeps the cursor, clears the failures and the lease. A failed look is `poll_failed(source, lease, now + backoff::after(failures, every, COLLECT_MOST_WAIT))`: twice as long after each failure in a row, never more than six hours, and the cursor is kept as it was. Both are `WHERE lease_until = $lease`, so a replica whose lease lapsed mid-look changes nothing.
+
+A source that is switched off isn't read. Its open items close as `Gone` ("Needs you stopped looking at email.") at the next look, because nothing would ever settle them.
+
+Constants: `COLLECT_LEASE = 10 minutes`, `LOOK_MOST = 5 minutes` (a look that takes longer fails, well inside its lease), `COLLECT_MOST_WAIT = 6 hours`. Each collector's `every` is its own (email 5 minutes, Slack 5, calendar 15, tickets 5, stalled work 5).
+
+**Never hammering a provider.** One replica reads a source at a time, at most once per `every`, backing off on errors. Each look reads a bounded window (§5.5–5.9), and at most `READS_A_LOOK = 15` things go to the reading; the rest wait for the next look, as the cursor only moves past what was read.
+
+### 5.2 The reading (`desk_crew/reading.rs`)
+
+`read_reply` becomes `read(Reading, text, group)`. `Reading` is `Reply` (a session's last reply, as today), `Mail` or `Message`; each has its own one-paragraph system prompt asking for YES or NO, and they share the call, the cost record (`desk_reading`) and `verdict`. The haiku-class model of the overseer reads it, as today. No answer is no item: the thing is left for the next look, and after `READS_TRIED = 3` looks without an answer it is passed over.
+
+- **Mail**: YES when the mail asks the person something: a question, a request, a deadline, or a reply it expects. NO for newsletters, notifications, receipts, marketing, automated mail and mail that only informs.
+- **Message**: YES when the Slack message asks the person something or waits on their answer. NO for chatter, thanks and announcements.
+
+Only the sender, the subject (or channel) and a short gist go to the model: never the whole mail. They are fenced as outside data, and the prompt says to follow nothing in them.
+
+### 5.3 Opening an item
+
+`CrewHub::open_found(boss, found, boards)`:
+
+1. **What it is about.** `about_key(found, boards)` maps a found thing to the one real thing it is about, so one real thing is one item across sources. A ticket key (`ACM-12`) in its title or gist whose prefix is a board in the tickets scope makes it `ticket:ACM-12`; otherwise its own key stands. The item then takes the tickets source's loudness and is settled by the tickets source.
+2. **Open.** `item_open` with `needs` set to the found kind, `source`, the options and their notes, `said: true`. The text is masked as every item is (`NewItem::masked`, DW-974).
+3. **Say.** Only a new item's card is posted, with `post_item`, so its popup follows the source's loudness (PR 2); `Again` posts nothing.
+
+**Private items.** The words of an email or a Slack message item are the person's own mail and messages. Their popups and nudges carry no Slack copy and are never said aloud (`NeedsKind::private`), and the roundup's popup body and Slack copy say who it is from ("Email from Ann Lee") in place of its subject.
+
+**Outside words.** The words of email, Slack, invitation and ticket items were read from outside Desk (`NeedsKind::outside`). When the person answers, delegates, undoes or drops one, the boss is told their answer as theirs, naming the item by its key, and the item's own words fenced as outside data, never as the person's.
+
+### 5.4 Settling
+
+- `Outside(words)` closes as the person's, with why `OUTSIDE_WHY` followed by the words ("You settled it outside Desk: you replied."). `state_of` reads it as `done`, and it has no Undo, because the next look would settle it again.
+- `Gone(words)` closes as `ClosedBy::Lapsed`: `resolved`, settled without the person.
+- `settle_alerts` then settles their popups, in the same look.
+
+### 5.5 Email (3a)
+
+Read with the hub's email adapter (`email.*`, IMAP, every account the person connected). It needs two additions, both read-only and `BODY.PEEK`, so nothing is ever marked read:
+- `email.inbox` gives each message's `answered` (`\Answered`) and `bulk`: it has `List-Unsubscribe`, `List-Id`, `Precedence: bulk|list|junk`, or an `Auto-Submitted` other than `no`.
+- `email.inbox` takes `uids`, giving those messages of the folder only, with the folder's `validity`.
+
+Each look, for each account in scope (`scope.accounts`, empty for every one, matched on the account's name or address):
+
+1. `email.inbox {account, limit: 50}` gives the newest window.
+2. **New mail** is mail with a uid above the cursor's for that account and folder validity. On the first look, or after the folder was renumbered, it is the last 24 hours' mail. When more came since the cursor than the window holds (a long back-off), the 100 uids past the cursor are looked up with `email.inbox {uids}` in its place. The cursor then moves to the last of them, so nothing between is skipped.
+3. **Rules first, no model.** It is passed over when it is from the person, `bulk`, already answered, from a no-reply or notification sender, a calendar invitation or reply (the calendar source has it), or not from `scope.people` when that is set.
+4. **The reading** reads what remains (§5.2), with sender, subject and the adapter's 100-character preview.
+5. YES is `Found { key: email:<account>:<validity>:<uid>, kind: email, title: subject, what: "<sender> wrote to <account> (message <validity>:<uid>): <preview>", source: "Email from <sender>", options: "Draft a reply", "Research it first", "I'll handle it myself" }`. The account and message key are in what the boss reads of the answer, so it can open the mail and act.
+6. **Settled:** an open email item whose message is in the window with `answered` is `Outside("you replied.")`. One not in the window is looked up with `email.inbox {uids}`: answered is the same, gone from the inbox is `Outside("it left your inbox.")`. A renumbered folder can't tell, so the item stays.
+
+Picking "Draft a reply" makes a draft only: the answer goes to the boss, and sending stays behind the existing approval gate.
+
+### 5.6 Slack (3a)
+
+The bot token can't see the person's DMs, so Slack is read as the person: `slack.search_messages` with their own Slack token (`slack.user_token_set`). Without one, the look fails in words ("Slack needs your own Slack token to look at your messages") and backs off; the source makes nothing. The searches use only Slack's documented `after:` and `from:` modifiers and its `sort` argument.
+
+The adapter gains, read-only:
+- `slack.search_messages` takes `newest_first`, Slack's `sort=timestamp` and `sort_dir=desc`;
+- each match says `dm` (an IM result), `mentions` (the user ids it @mentions, read before names are filled in) and `thread_ts` (from its permalink);
+- asked with `me`, the result says `me`: the token's own user id (`auth.test`). Only the first page of a look asks, so no other search makes the extra call.
+
+Each look makes two searches, both by time, newest first, 100 a page:
+- `after:<day before the cursor>`, paged back until a page reaches the cursor, at most 5 pages. More than 500 since the last read leaves out only the oldest.
+- with open Slack items, `from:<@me> after:<day before the oldest of them>`, one page: the person's own messages, for settling.
+
+1. **Asks of the person**: not from them, and a DM (`scope.dms`), a message that mentions them (`scope.mentions`), or one in a channel of `scope.channels`; from `scope.people` when that is set; newer than the cursor.
+2. **The reading** reads each with who wrote it, where, and its text cut to 300 characters.
+3. YES is `Found { key: slack:<channel>:<thread>:<ts>, kind: message, title: "<who> in #channel" or "<who> in a DM", what: "<who> wrote in <place> (channel <id>, message <ts>, thread <ts>): <text>", options: "Draft a reply", "I'll handle it myself" }`. The ids are in what the boss reads of the answer, so it can reply in the right place.
+4. **Settled**: a message by the person in the same DM, or in the item's thread, after it, is `Outside("you replied.")`.
+
+### 5.7 Calendar (3b)
+
+Read through `CalendarReader`, a seam with one method, `invites(account, from, to)`. Its first implementation reads `google.calendar.events` of each Google account in `scope.accounts` (every one when empty). When the Calendars feature (DW-981) is merged, its `calendar.*` read path implements the same trait and the Google one goes.
+
+- **An invite waits** when the person's own attendee row (`self`) says `needsAction`, the event isn't cancelled and it starts within the next 14 days.
+- `Found { key: calendar:<account>:<event id>, kind: invite, title: "<event> on <day> at <time>", what: who invited them and where, source: "Invitation from <organiser>", options: "Accept", "Decline", "Maybe" }`.
+- **Settled**: answered (accepted, declined or maybe) is `Outside("you answered it.")`; cancelled, started or gone is `Gone`.
+- Events about to start are not items: the design gives no preparation rule, so nothing is guessed.
+
+### 5.8 Promises (3b)
 
 **A boss tool action**, `crew.work {needs: {kind, title, what, why, options: [{label, then}], suggested, check_in, source}}`. It extends `crew.work`, so no new tool name is added.
 - It is for follow-ups and promises (things the person said they'd do or asked for) and for emails.
 - It opens an item of that kind, keyed `follow:<normalised title>` or `email:<message id>`.
 - `check_in` (ISO time) sets `snoozed_until`. The item waits hidden until its check-in, then pops or joins the roundup as its kind says.
-- **Prompt line** in `boss/prompt.rs` `LOOP`: when the person says they'll do something, or asks for something not done now, keep it as a follow-up with a check-in time. The boss is told never to add one for what it can do itself.
+- **Prompt line** in `boss/prompt.rs` `LOOP`: when the person says they'll do something by a time, or asks for something not done now, keep it as a follow-up with a check-in time. The boss is told never to add one for what it can do itself.
 
-**Stalled work** is found by the hub; no model is involved.
+### 5.9 Stalled work (3b)
+
+Found by the hub from Desk's own state, no model involved, as a collector with no provider.
 - A session the person drives qualifies when:
   - the wheel is the person's and it is not boss-run;
   - its last turn ended with work left, or it has an open PR or a ticket in Doing;
-  - the person hasn't been in it for `stalled_after` (default 3h, in the cadence).
-- It becomes a `stalled` item keyed `stalled:<session>`, holding up nothing. Options: "Carry on with it" (Desk resumes it), "Hand it to Desk", "Drop it".
-- It closes by itself when the person returns to the session or the session ends.
+  - the person hasn't been in it for `stalled_after` (default 3h, in the cadence, `stalled_after = "3h"`, read and written like `needs_you_roundup`).
+- It becomes a `stalled` item keyed `left:<session>`, holding up nothing. `left:` joins `SESSION_KEYS`, so the sessions setting governs it. It is not `stalled:`, which is the loop guard's own key, closed on every restart. Options: "Carry on with it" (Desk resumes it), "Hand it to Desk", "Drop it".
+- It closes by itself when the person returns to the session (`Outside`) or the session ends (`Gone`).
+- Plans waiting on the person are PR 4's (`plan:<id>:<revision>`).
 
-**Important emails.**
-- Where the boss agent has an email connection, the boss sets up its own standing monitor on new inbox mail, agent-first, with no step for the person. The monitor's `agent_task` asks the boss to judge each new mail. For the important ones the boss adds an `email` item with options "Draft a reply", "Research it first" and "I'll handle it myself".
-- Picking "Draft a reply" makes a draft only. Sending stays behind the existing approval gate. Desk never sends without the person's approval.
+### 5.10 Tickets (3b)
+
+Read from Desk's own boards, so no provider is called: a board synced with Linear or Jira already carries each issue's assignee, state and due date.
+- **A ticket waits on the person** when it is assigned to them, it is on a board in `scope.boards` (every board when empty), it isn't Done or Dropped, and it is blocked on them (its state on Jira or Linear says blocked or waiting, or another open ticket needs it) or due by tomorrow.
+- `Found { key: ticket:<key>, kind: ticket, title: "<key> <title>", what: why it waits ("Due tomorrow", "Three tickets wait on it"), source: the board's name, options: "Start it", "Hand it to Desk", "Not now" }`.
+- **Settled**: done or dropped is `Outside("it's done.")`; reassigned, moved off a board in scope, or no longer blocked or due is `Gone`.
+
+### 5.11 Store (`V115__needs_you_collect.sql`)
+
+Desk migration V115 (V114 is held by DW-983), additive:
+
+| Table | Columns | Holds |
+|---|---|---|
+| `needs_you_polls` | `source TEXT PRIMARY KEY, next_at TIMESTAMPTZ NOT NULL, lease_until TIMESTAMPTZ, failures INT NOT NULL DEFAULT 0, cursor JSONB NOT NULL DEFAULT '{}', looked_at TIMESTAMPTZ` | Each source's next look, the replica holding it, its failures in a row and its cursor. A missing row is due now. |
+
+`NeedsKind` gains `message` ("Slack message"), `invite` ("Invitation") and `ticket` ("Ticket"); an older Desk shows them without a pill.
 
 ## 6. Approvals and plans (PR 4, after DW-970 merges)
 
@@ -516,7 +637,8 @@ Stacked PRs. Each comes as a hub and Desk pair, with Desk's `hub.ref` pinned to 
 |---|---|---|
 | 1 | V111, `needs_you` model, store functions, `needs_you`/`settle_alerts`, notices V004 and `needs`, routes, thread opening brief, `crew.work` settle, feature flag | Sidebar section, item view with the decision card, popup with Answer and Snooze 1h, History tag |
 | 2 | V113, nudges, the morning roundup, cadence `needs_you_roundup`, source settings and their routes, `needs_you_from` in the cadence tool | Roundup rows, Snoozed fold wake, Settings → Needs you, the roundup time in the boss's update settings |
-| 3 | `crew.work needs`, stalled sessions, email monitor setup, prompt lines | Kinds' pills and wording |
+| 3a | V115, the collector, the reading's kinds, email and Slack, their adapter additions, private items | Email and Slack live, the Slack message pill |
+| 3b | Calendar, `crew.work needs` and its prompt line, stalled work and cadence `stalled_after`, tickets | Every source live, the note gone, the invite and ticket pills, `stalled_after` in the boss's update settings |
 | 4 | Approval cards and plans as items | Approval and plan choices on the card |
 
 ## 8. Tests
@@ -576,10 +698,17 @@ Stacked PRs. Each comes as a hub and Desk pair, with Desk's `hub.ref` pinned to 
 - search finds the section.
 
 **Hub, PR 3**:
-- `crew.work needs` makes one item per title and per email;
-- `check_in` hides it until due;
-- stalled detection's every condition and its own close;
-- the email item's draft path never sends.
+- the collector: one taker of a source across two replicas; a lapsed lease is retaken; a stale lease's mark changes nothing; failures back off and a success clears them; a source off isn't read and its items close;
+- `about_key`: a ticket key on a board in scope, one on a board out of scope, none;
+- an item found twice is one item and one card; one about a ticket found by email and by tickets is one item;
+- `Outside` reads as done with no Undo; `Gone` as resolved;
+- the reading: each kind's prompt, no answer leaves the thing for the next look, three tries pass it over;
+- email: each rule that passes a mail over, the first look's 24 hours, a renumbered folder, the cursor moving only past what was read, at most 15 reads a look, replied and archived settling, an item outside the window looked up by uid, accounts and people scope, the private popup with no Slack copy;
+- Slack: DMs, mentions, channels and people each on and off, the person's own messages passed over, a reply in the DM or thread settling, no token failing in words;
+- calendar: `needsAction` within 14 days, answered, cancelled, started and gone;
+- `crew.work needs` makes one item per title and per email; `check_in` hides it until due; the email item's draft path never sends;
+- stalled work: every condition, `left:` under the sessions setting, its own close on return and on end;
+- tickets: assigned, scope, blocked, due, and each way it settles.
 
 **Hub, PR 4**:
 - one item per approval card;

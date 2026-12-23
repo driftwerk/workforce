@@ -33,6 +33,8 @@ use workforce_desk::computer::boss::Class;
 use workforce_desk::crew::{ItemQuestion, Party, PartyKind};
 use workforce_desk::line::{Asked, Delivery, LineKind, LineMessage};
 use workforce_desk::model::{PendingApproval, SessionView};
+use workforce_desk::needs_you::NeedsKind;
+use workforce_desk::open_item::OpenItem;
 
 use super::bus::BossBus;
 use super::store::postgres::record_in;
@@ -601,6 +603,16 @@ fn quoted(text: &str, from: &str) -> String {
 /// [`REPLY_MAX`] its end, said so.
 pub(crate) fn quoted_own(text: &str, from: &str) -> String {
     clipped_in(text, |kept| own(kept, from))
+}
+
+/// `text` of `item`, fenced by where its words came from: as outside data
+/// when a source read them from outside Desk (a mail, a message, an
+/// invitation, a ticket), else as the person's or the boss's own.
+pub(crate) fn quoted_item(item: &OpenItem, text: &str, from: &str) -> String {
+    match item.needs.is_some_and(NeedsKind::outside) {
+        true => quoted(text, from),
+        false => quoted_own(text, from),
+    }
 }
 
 /// `text` past [`REPLY_MAX`] cut to its end, fenced by `fence`, with how

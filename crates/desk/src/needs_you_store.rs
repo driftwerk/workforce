@@ -1,10 +1,10 @@
 //! What the person's Needs you list keeps in Postgres beyond its items
 //! (DW-972 §4.1): when each item reminds them next, taken by one replica at
-//! a time; each boss's morning roundup, taken once a day; and where the
-//! list looks. Every write is guarded so a late or second replica changes
-//! nothing.
+//! a time; each boss's morning roundup, taken once a day; where the list
+//! looks; and when each source is read next, by one replica at a time.
+//! Every write is guarded so a late or second replica changes nothing.
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, SubsecRound, Utc};
 use eyre::Result;
 use uuid::Uuid;
 use workforce_common::oversight::Route;
@@ -13,6 +13,15 @@ use crate::needs_you::{default_setting, NeedsFrom, Scope, SourceSetting, EVERY_S
 use crate::open_item::OpenItem;
 use crate::open_item_store::{item, COLUMNS};
 use crate::store::DeskStore;
+
+/// A source's read, taken by one replica: what it read on from, its
+/// failures in a row, and the lease its marks are guarded by.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Poll {
+    pub cursor: serde_json::Value,
+    pub failures: i32,
+    pub lease: DateTime<Utc>,
+}
 
 /// Who changed where the list looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,5 +237,151 @@ impl DeskStore {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Takes the read of `source` that is due at `now`, held from every
+    /// other replica until `lease` (kept to the microsecond, as Postgres
+    /// keeps it, so the marks find it): none when it isn't due, or another
+    /// replica holds it.
+    pub async fn poll_take(
+        &self,
+        source: &str,
+        now: DateTime<Utc>,
+        lease: DateTime<Utc>,
+    ) -> Result<Option<Poll>> {
+        let lease = lease.trunc_subsecs(6);
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "INSERT INTO needs_you_polls (source, next_at) VALUES ($1, $2) \
+                 ON CONFLICT DO NOTHING",
+                &[&source, &now],
+            )
+            .await?;
+        Ok(client
+            .query_opt(
+                "UPDATE needs_you_polls SET lease_until = $3 \
+                 WHERE source = $1 AND next_at <= $2 AND (lease_until IS NULL OR lease_until < $2) \
+                 RETURNING cursor, failures",
+                &[&source, &now, &lease],
+            )
+            .await?
+            .map(|r| Poll {
+                cursor: r.get(0),
+                failures: r.get(1),
+                lease,
+            }))
+    }
+
+    /// The read of `source` taken as `poll` was done at `now`: it reads on
+    /// from `cursor` at `next`, its failures cleared. False when its lease
+    /// lapsed and another replica took it.
+    pub async fn poll_done(
+        &self,
+        source: &str,
+        poll: &Poll,
+        cursor: &serde_json::Value,
+        next: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let client = self.pool().get().await?;
+        let kept = client
+            .execute(
+                "UPDATE needs_you_polls SET cursor = $3, next_at = $4, looked_at = $5, \
+                 failures = 0, lease_until = NULL WHERE source = $1 AND lease_until = $2",
+                &[&source, &poll.lease, cursor, &next, &now],
+            )
+            .await?;
+        Ok(kept == 1)
+    }
+
+    /// The read of `source` taken as `poll` failed: it is tried again at
+    /// `next`, from the cursor it had, one more failure counted. False
+    /// when its lease lapsed and another replica took it.
+    pub async fn poll_failed(
+        &self,
+        source: &str,
+        poll: &Poll,
+        next: DateTime<Utc>,
+    ) -> Result<bool> {
+        let client = self.pool().get().await?;
+        let kept = client
+            .execute(
+                "UPDATE needs_you_polls SET next_at = $3, failures = failures + 1, \
+                 lease_until = NULL WHERE source = $1 AND lease_until = $2",
+                &[&source, &poll.lease, &next],
+            )
+            .await?;
+        Ok(kept == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+    use serde_json::json;
+    use workforce_postgres::test_support::with_test_pool;
+
+    #[tokio::test]
+    async fn a_source_is_read_by_one_replica_and_a_lapsed_lease_marks_nothing() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let one = DeskStore::with_pool(pool.clone()).await.unwrap();
+            let two = DeskStore::with_pool(pool).await.unwrap();
+            let now = Utc::now();
+            let lease = now + Duration::minutes(10);
+            let (a, b) = tokio::join!(
+                one.poll_take("email", now, lease),
+                two.poll_take("email", now, lease)
+            );
+            let taken: Vec<Poll> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
+            assert_eq!(taken.len(), 1, "one replica takes it");
+            let poll = &taken[0];
+            assert_eq!((poll.cursor.clone(), poll.failures), (json!({}), 0));
+            assert!(one.poll_take("email", now, lease).await.unwrap().is_none());
+
+            let soon = now + Duration::minutes(1);
+            assert!(one.poll_failed("email", poll, soon).await.unwrap());
+            assert!(
+                one.poll_take("email", now, lease).await.unwrap().is_none(),
+                "not due before its next look"
+            );
+            let retried = one
+                .poll_take("email", soon, soon + Duration::minutes(10))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(retried.failures, 1);
+
+            let later = soon + Duration::minutes(30);
+            let retaken = two
+                .poll_take("email", later, later + Duration::minutes(10))
+                .await
+                .unwrap()
+                .expect("a lapsed lease is taken again");
+            let cursor = json!({"work": {"validity": 7, "uid": 42}});
+            assert!(
+                !one.poll_done("email", &retried, &cursor, later, later)
+                    .await
+                    .unwrap(),
+                "a replica whose lease lapsed marks nothing"
+            );
+            let next = later + Duration::minutes(5);
+            assert!(two
+                .poll_done("email", &retaken, &cursor, next, later)
+                .await
+                .unwrap());
+            let read = two
+                .poll_take("email", next, next + Duration::minutes(10))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((read.cursor, read.failures), (cursor, 0));
+            assert!(
+                two.poll_take("slack", now, lease).await.unwrap().is_some(),
+                "each source is its own"
+            );
+        })
+        .await;
     }
 }
