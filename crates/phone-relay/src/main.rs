@@ -73,7 +73,7 @@ struct Args {
     #[arg(long, env = "PHONE_RELAY_ATTEMPTS_PER_ADDRESS", default_value_t = Limits::default().attempts_per_address)]
     attempts_per_address: u32,
 
-    /// Computers never seen before that one address may bring a day.
+    /// Computers never seen before that one address may bring an hour.
     #[arg(long, env = "PHONE_RELAY_ROOMS_PER_ADDRESS", default_value_t = Limits::default().rooms_per_address)]
     rooms_per_address: u32,
 

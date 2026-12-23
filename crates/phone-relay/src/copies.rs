@@ -16,7 +16,6 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use bytes::Bytes;
 use futures::{Sink, SinkExt, Stream, TryStreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite;
 use workforce_phone_link::envelope::Reason;
@@ -24,6 +23,7 @@ use workforce_phone_link::RoomId;
 
 use crate::computer::nonce;
 use crate::connection::{attach, Visitor};
+use crate::limits::Entered;
 use crate::store::Holding;
 use crate::wire::{Reader, Wire, Writer};
 use crate::{socket_config, Relay};
@@ -72,20 +72,21 @@ struct Ticket {
     visitor: Visitor,
 }
 
-/// `arrival` is given back once the other copy has proved that it is one.
-pub(crate) async fn serve(relay: Arc<Relay>, socket: WebSocket, arrival: OwnedSemaphorePermit) {
+/// `arrival` is given back once the other copy has proved that it is one, or
+/// its socket is closed.
+pub(crate) async fn serve(relay: Arc<Relay>, socket: WebSocket, arrival: Entered) {
     let mut wire = relay
         .wire(socket, relay.settings.limits.bytes_per_second)
         .vouched();
     let ticket = relay.unless_stopping(accept(&relay, &mut wire)).await;
+    let (holding, visitor) = match ticket {
+        Ok(ticket) => ticket,
+        Err(reason) => return wire.farewell(reason).await,
+    };
     drop(arrival);
-    let here = ticket.and_then(|(holding, visitor)| {
-        let room = relay.rooms.at(holding).ok_or(Reason::Away)?;
-        Ok((room, visitor))
-    });
-    match here {
-        Ok((room, visitor)) => attach(&relay, room, visitor, wire).await,
-        Err(reason) => wire.farewell(reason).await,
+    match relay.rooms.at(holding) {
+        Some(room) => attach(&relay, room, visitor, wire).await,
+        None => wire.farewell(Reason::Away).await,
     }
 }
 

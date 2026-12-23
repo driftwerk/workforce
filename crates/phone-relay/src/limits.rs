@@ -19,8 +19,10 @@ const MOST_SPENT: usize = 10_000;
 /// One in this many sockets is kept for computers that phones have come to,
 /// and those phones.
 const KEPT: usize = 5;
+/// Of those, a network gets one in this many of what it may otherwise open.
+const KEPT_SHARE: u32 = 8;
 const MINUTE: Duration = Duration::from_secs(60);
-const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const HOUR: Duration = Duration::from_secs(60 * 60);
 
 /// Adds `cost` to what is paid for until `paid`, and says how long to wait
 /// first when `at_once` of it may run ahead.
@@ -98,8 +100,8 @@ impl Seldom {
     }
 }
 
-/// The sockets this copy has open, in all and from each network: each costs
-/// it memory, whoever they are for.
+/// The sockets open on one of this copy's listeners, in all and from each
+/// network: each costs it memory, whoever they are for.
 pub(crate) struct Doors {
     most: usize,
     most_per_address: u32,
@@ -109,23 +111,13 @@ pub(crate) struct Doors {
 #[derive(Default)]
 struct Open {
     all: usize,
-    strangers: usize,
     from: HashMap<IpNetwork, u32>,
 }
 
+/// One open socket, counted until this is dropped.
 pub(crate) struct Entered {
     doors: Arc<Doors>,
     client: Client,
-    standing: Mutex<Standing>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Standing {
-    /// It hasn't said whose it is, and has little time to.
-    Arriving,
-    /// Of a computer that no phone has come to.
-    Stranger,
-    Known,
 }
 
 impl Doors {
@@ -151,7 +143,6 @@ impl Doors {
             Entered {
                 doors: Arc::clone(self),
                 client,
-                standing: Mutex::new(Standing::Arriving),
             }
         })
     }
@@ -162,27 +153,25 @@ impl Entered {
         &self.client
     }
 
-    /// Says whose socket it is, now or once that changes. A stranger's is
-    /// refused when only the kept ones are left.
-    pub(crate) fn settle(&self, known: bool) -> Result<(), Reason> {
-        let mut standing = self.standing.lock();
-        let mut open = self.doors.open.lock();
-        match (*standing, known) {
-            (Standing::Known, _) | (Standing::Stranger, false) => {}
-            (Standing::Arriving, false) => {
-                if open.strangers >= self.doors.most - self.doors.most / KEPT {
-                    return Err(Reason::Unavailable);
-                }
-                open.strangers += 1;
-                *standing = Standing::Stranger;
-            }
-            (Standing::Arriving, true) => *standing = Standing::Known,
-            (Standing::Stranger, true) => {
-                open.strangers -= 1;
-                *standing = Standing::Known;
-            }
-        }
-        Ok(())
+    /// Whether the socket may stay, now that it said whose it is: of a computer
+    /// that a phone has come to, or of a stranger. When only the kept ones are
+    /// left, no stranger's may, and only a few from one network.
+    pub(crate) fn may_stay(&self, known: bool) -> Result<(), Reason> {
+        let Doors {
+            most,
+            most_per_address,
+            open,
+        } = &*self.doors;
+        let open = open.lock();
+        let roomy = open.all <= most - most / KEPT;
+        let few = || {
+            self.client
+                .limits((most_per_address / KEPT_SHARE).max(1))
+                .all(|(network, most)| open.from.get(&network).is_none_or(|here| *here <= most))
+        };
+        (roomy || (known && few()))
+            .then_some(())
+            .ok_or(Reason::Unavailable)
     }
 }
 
@@ -190,9 +179,6 @@ impl Drop for Entered {
     fn drop(&mut self) {
         let mut open = self.doors.open.lock();
         open.all -= 1;
-        if *self.standing.get_mut() == Standing::Stranger {
-            open.strangers -= 1;
-        }
         for (network, _) in self.client.limits(0) {
             if let Some(here) = open.from.get_mut(&network) {
                 *here -= 1;
@@ -208,7 +194,7 @@ impl Drop for Entered {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Subject {
     Network(IpNetwork),
-    /// Computers never seen before, a day.
+    /// Computers never seen before, an hour.
     NewRooms(IpNetwork),
     /// A computer that proved this room is its own.
     Computer(RoomId),
@@ -222,7 +208,7 @@ pub(crate) enum Subject {
 impl Subject {
     fn window(&self) -> Duration {
         match self {
-            Self::NewRooms(_) => DAY,
+            Self::NewRooms(_) => HOUR,
             _ => MINUTE,
         }
     }
@@ -396,7 +382,7 @@ mod tests {
         let site: Vec<_> = (1..40)
             .filter_map(|n| doors.enter(client(&format!("2001:db8:0:{n:x}00::1"))))
             .collect();
-        assert_eq!(entered.len() + site.len(), 32, "a /48 has sixteen times");
+        assert_eq!(entered.len() + site.len(), 16, "a /48 has eight times");
         assert!(doors.enter(client("2001:db8:1::1")).is_some());
     }
 
@@ -404,19 +390,28 @@ mod tests {
     fn strangers_leave_sockets_for_the_computers_that_phones_come_to() {
         let doors = Arc::new(Doors::new(10, 100));
         let enter = || doors.enter(client("192.0.2.1")).unwrap();
-        let mut strangers: Vec<_> = (0..8).map(|_| enter()).collect();
-        assert!(strangers
+        let mut entered: Vec<_> = (0..8).map(|_| enter()).collect();
+        assert!(entered
             .iter()
-            .all(|stranger| stranger.settle(false).is_ok()));
-        assert_eq!(enter().settle(false), Err(Reason::Unavailable));
-        let known = enter();
-        assert_eq!(known.settle(true), Ok(()));
-        assert_eq!(strangers[0].settle(true), Ok(()), "a phone came to it");
-        let late = enter();
-        assert_eq!(late.settle(false), Ok(()));
-        strangers.clear();
-        drop((known, late));
-        assert_eq!(doors.open.lock().strangers, 0);
+            .all(|entered| entered.may_stay(false).is_ok()));
+        entered.push(enter());
+        assert_eq!(entered[8].may_stay(false), Err(Reason::Unavailable));
+        assert_eq!(entered[8].may_stay(true), Ok(()));
+        entered.pop();
+        assert_eq!(entered[0].may_stay(false), Ok(()));
+    }
+
+    #[test]
+    fn one_network_gets_few_of_the_sockets_that_are_kept() {
+        let doors = Arc::new(Doors::new(100, 32));
+        let enter = |last: u8| doors.enter(client(&format!("192.0.2.{last}"))).unwrap();
+        let _busy: Vec<_> = (0..80).map(|n| enter(100 + n)).collect();
+        let hoards: Vec<_> = (0..5).map(|_| enter(1)).collect();
+        assert_eq!(hoards[0].may_stay(true), Err(Reason::Unavailable));
+        assert_eq!(enter(2).may_stay(true), Ok(()));
+        drop(hoards);
+        let few: Vec<_> = (0..4).map(|_| enter(1)).collect();
+        assert!(few.iter().all(|entered| entered.may_stay(true).is_ok()));
     }
 
     #[tokio::test(start_paused = true)]

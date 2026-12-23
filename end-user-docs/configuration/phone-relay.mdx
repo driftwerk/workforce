@@ -49,7 +49,7 @@ export PHONE_RELAY_TRUSTED_PROXIES=10.0.0.7
 | `PHONE_RELAY_LISTEN` | `0.0.0.0:8080` | What it listens on. |
 | `PHONE_RELAY_TRUSTED_PROXIES` | none | The proxies in front of it: see below. |
 | `PHONE_RELAY_ATTEMPTS_PER_ADDRESS` | `120` | Connections one address may try a minute, on all copies together. |
-| `PHONE_RELAY_ROOMS_PER_ADDRESS` | `100` | Computers the relay has never seen that one address may bring a day. |
+| `PHONE_RELAY_ROOMS_PER_ADDRESS` | `100` | Computers the relay has never seen that one address may bring an hour. |
 | `PHONE_RELAY_SOCKETS` | `10000` | Connections one copy holds open. A fifth of them is kept for computers that already have a phone, and their phones. |
 | `PHONE_RELAY_SOCKETS_PER_ADDRESS` | `256` | Connections one copy holds open from one address. |
 
@@ -59,11 +59,13 @@ Each setting is also an option, such as `--listen`. `--help` lists them all.
 
 ## Client addresses
 
-Limits are counted by client address. By default the relay believes no header and counts whichever address connected. Behind a proxy that is the proxy itself, so everyone would share one limit, and the relay logs a warning.
+Limits are counted by client address. By default the relay believes no header and counts whichever address connected. Behind a proxy that is the proxy itself, so everyone behind it would share one limit, and the relay logs a warning. A few people could then keep everyone else out, and no more than 100 new computers could start using the relay in an hour.
 
 Set `PHONE_RELAY_TRUSTED_PROXIES` to the addresses or networks of your proxies, separated by commas. The relay then reads `X-Forwarded-For` from the end, and takes the first address that isn't one of them. Name only proxies: a client that connects from a trusted network can claim any address.
 
-An IPv6 client is counted by its /64 network. The /56 around it may have four times one address's limit, and the /48 sixteen times.
+An IPv6 client is counted by its /64 network. The /56 around it may have four times one address's limit, and the /48 eight times.
+
+These limits slow one person down, not someone who holds many addresses. When four fifths of a copy's connections are in use, computers without a phone are refused, and one address gets no more than an eighth of its usual limit. Someone with about a hundred IPv4 addresses, or a dozen IPv6 /48 networks, who pairs phones of their own can still fill a copy. If that matters to you, limit connections at your proxy or firewall too.
 
 ## More than one copy
 
@@ -75,7 +77,7 @@ Run several copies on the same database, and a phone finds its computer whicheve
 | `PHONE_RELAY_COPY_ADDRESS` | The host and port the others reach that at. Each copy has its own. |
 | `PHONE_RELAY_COPY_KEY` | A random secret of at least 32 characters, the same for all copies. |
 
-Copies prove to each other that they hold the key, but the traffic between them isn't encrypted a second time. Keep that port on a private network.
+Copies prove to each other that they hold the key, but the traffic between them isn't encrypted a second time. Keep that port on a private network: whoever reaches it from a few addresses can keep the copies from reaching each other.
 
 A copy that is told to stop closes its connections with a reason that sends computers and phones to another copy. When a copy dies, its computers connect again and their new copy takes over at once.
 

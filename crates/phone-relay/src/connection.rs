@@ -54,9 +54,6 @@ async fn admit(relay: &Relay, room: Arc<Room>, visitor: Visitor) -> Result<Seate
         .admit(room.holding, visitor.who, visitor.pass)
         .await?;
     room.close_before(visitor.who, seated.connection);
-    if matches!(visitor.who, Who::Phone(_)) {
-        room.a_phone_came();
-    }
     Ok(seated)
 }
 

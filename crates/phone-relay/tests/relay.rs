@@ -791,19 +791,20 @@ async fn a_computer_that_keeps_connecting_is_turned_away() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_address_brings_so_many_new_computers_a_day() {
+async fn an_address_brings_so_many_new_computers_an_hour() {
     with_database(|config, _| async move {
         let limits = Limits {
             rooms_per_address: 2,
             ..Limits::default()
         };
         let copy = Running::start(&config, limits, Timing::default()).await;
+        a_fresh_minute().await;
         let known = Key::generate();
         for key in [&known, &Key::generate()] {
             Computer::connect(&copy, key).await;
         }
         let another = Computer::try_connect(&copy, &Key::generate()).await;
-        assert_eq!(another.unwrap_err(), Reason::TooMany);
+        assert_eq!(another.unwrap_err(), Reason::TooManyNew);
         Computer::connect(&copy, &known).await;
     })
     .await;
@@ -869,28 +870,30 @@ async fn sockets_are_limited_in_all_and_from_each_address() {
 #[tokio::test(flavor = "multi_thread")]
 async fn strangers_cant_take_the_sockets_of_computers_that_have_phones() {
     with_database(|config, _| async move {
+        // On a copy of its own, so that none of these sockets is still open
+        // on the one that fills up.
+        let before = Running::usual(&config).await;
+        let key = Key::generate();
+        let mut computer = Computer::connect(&before, &key).await;
+        let paired = computer.pair().await;
+        visit(&before, &mut computer, &paired).await;
+
         let limits = Limits {
-            sockets: 6,
+            sockets: 20,
             ..Limits::default()
         };
         let copy = Running::start(&config, limits, Timing::default()).await;
-        let key = Key::generate();
+        let first = Key::generate();
+        let mut strangers = vec![Computer::connect(&copy, &first).await];
+        for _ in 1..16 {
+            strangers.push(Computer::connect(&copy, &Key::generate()).await);
+        }
+        for refused in [&Key::generate(), &first] {
+            let refused = Computer::try_connect(&copy, refused).await;
+            assert_eq!(refused.unwrap_err(), Reason::Unavailable);
+        }
+        strangers[0].pair().await;
         let mut computer = Computer::connect(&copy, &key).await;
-        let paired = computer.pair().await;
-        visit(&copy, &mut computer, &paired).await;
-        drop(computer);
-
-        let mut strangers = Vec::new();
-        let refused = loop {
-            match Computer::try_connect(&copy, &Key::generate()).await {
-                Ok(stranger) => strangers.push(stranger),
-                Err(reason) => break reason,
-            }
-        };
-        assert_eq!(refused, Reason::Unavailable);
-        assert!((4..=5).contains(&strangers.len()), "{}", strangers.len());
-        let mut computer = Computer::connect(&copy, &key).await;
-        drop(strangers.pop());
         let (mut phone, connection) = paired.come_back(&copy, &mut computer).await;
         talk(&mut computer, connection, &mut phone).await;
     })
@@ -915,6 +918,75 @@ async fn a_computer_that_asks_without_end_is_slowed() {
         }
         let took = started.elapsed();
         assert!(took > Duration::from_millis(2500), "3 s of it in {took:?}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_phone_goes_before_what_its_computer_asked_earlier() {
+    with_database(|config, _| async move {
+        let limits = Limits {
+            asks_at_once: 1,
+            ..Limits::default()
+        };
+        let copy = Running::start(&config, limits, Timing::default()).await;
+        let mut computer = Computer::connect(&copy, &Key::generate()).await;
+        let paired = computer.pair().await;
+        let (mut phone, connection) = paired.come_back(&copy, &mut computer).await;
+        for _ in 0..5 {
+            let asked = FromComputer::Register {
+                phone: Uuid::new_v4(),
+                pass: PassHash::of_phone(&Secret::generate()),
+            };
+            say(&mut computer.socket, &asked).await;
+        }
+        let who = paired.who();
+        say(&mut computer.socket, &FromComputer::Remove { who }).await;
+        let mut done = 0;
+        let reason = loop {
+            match computer.told().await.unwrap() {
+                ToComputer::Done { .. } => done += 1,
+                ToComputer::Closed {
+                    connection: closed,
+                    reason,
+                } if closed == connection => break reason,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(reason, Reason::Refused);
+        assert!(done < 5, "it waited for all that was asked before");
+        assert_eq!(why_closed(&mut phone).await, Reason::Refused);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offers_time_runs_while_it_waits_to_be_registered() {
+    with_database(|config, _| async move {
+        let limits = Limits {
+            asks_at_once: 1,
+            ..Limits::default()
+        };
+        let copy = Running::start(&config, limits, Timing::default()).await;
+        let mut computer = Computer::connect(&copy, &Key::generate()).await;
+        for _ in 0..4 {
+            let asked = FromComputer::Register {
+                phone: Uuid::new_v4(),
+                pass: PassHash::of_phone(&Secret::generate()),
+            };
+            say(&mut computer.socket, &asked).await;
+        }
+        let (offer, secret) = (Uuid::new_v4(), Secret::generate());
+        say(&mut computer.socket, &offering(offer, &secret, 1)).await;
+        for _ in 0..4 {
+            let told = computer.told().await.unwrap();
+            assert!(matches!(told, ToComputer::Done { .. }), "{told:?}");
+        }
+        let late = ToComputer::NotDone {
+            who: Who::Offer(offer),
+            reason: Reason::Refused,
+        };
+        assert_eq!(computer.told().await.unwrap(), late);
     })
     .await;
 }
@@ -1148,6 +1220,41 @@ async fn what_isnt_a_copy_can_open_only_so_many_sockets_to_one() {
             panic!("one more was let in");
         };
         assert_eq!(answer.status(), 503);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_has_a_share_of_the_copy_port_until_its_sockets_are_closed() {
+    with_database(|config, _| async move {
+        let limits = Limits {
+            copies_arriving_per_address: 1,
+            ..Limits::default()
+        };
+        let timing = Timing {
+            linger: Duration::from_secs(10),
+            ..Timing::default()
+        };
+        let copy = Running::start(&config, limits, timing).await;
+        let url = format!("ws://{}/v1/copy", copy.copies);
+        let (mut socket, _) = connect_async(&url).await.unwrap();
+        next(&mut socket).await.unwrap();
+        assert!(connect_async(&url).await.is_err());
+        socket.send(binary(&[0; 64])).await.unwrap();
+        let let_in = timeout(Duration::from_secs(2), async {
+            while connect_async(&url).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(let_in.is_err(), "the refused one is still open");
+        drop(socket);
+        soon("its place", async {
+            while connect_async(&url).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
     })
     .await;
 }
@@ -1546,7 +1653,7 @@ async fn a_phone_cant_choose_what_its_computer_is_told() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_offer_that_is_over_never_comes_back() {
+async fn an_offer_registered_again_gets_no_second_use_and_no_more_time() {
     with_database(|config, pool| async move {
         let copy = Running::usual(&config).await;
         let mut computer = Computer::connect(&copy, &Key::generate()).await;
@@ -1564,13 +1671,11 @@ async fn an_offer_that_is_over_never_comes_back() {
         assert_eq!(again, Err(Reason::Refused), "nor by removing it");
 
         let client = pool.get().await.unwrap();
-        client
-            .batch_execute("UPDATE relay_passes SET expires_at = now() - interval '2 hours'")
-            .await
-            .unwrap();
-        Store::open(&config).await.unwrap().sweep().await;
-        let again = computer.ask(offering(offer, &secret, 0)).await;
-        assert_eq!(again, Err(Reason::Refused), "it has no time left");
+        let (unknown, secret) = (Uuid::new_v4(), Secret::generate());
+        let who = Who::Offer(unknown);
+        computer.ask(FromComputer::Remove { who }).await.unwrap();
+        let after = computer.ask(offering(unknown, &secret, 60)).await;
+        assert_eq!(after, Err(Reason::Refused), "nor after being removed first");
 
         let (offer, secret) = (Uuid::new_v4(), Secret::generate());
         computer.ask(offering(offer, &secret, 60)).await.unwrap();

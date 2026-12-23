@@ -15,8 +15,8 @@ CREATE TABLE relay_rooms (
 CREATE INDEX idx_relay_rooms_lease ON relay_rooms (admitted, lease_until);
 
 -- The hashes of the passes that open a room. An offer's expires, and is used
--- once: used or removed, it is kept as `used` for an hour past its time. By then
--- its computer has no time left to register it with.
+-- once: used or removed, it is kept as `used` for an hour past its time. After
+-- that only its computer knows that it is over, and doesn't register it again.
 CREATE TABLE relay_passes (
     room       BYTEA       NOT NULL REFERENCES relay_rooms (room) ON DELETE CASCADE,
     kind       TEXT        NOT NULL CHECK (kind IN ('phone', 'offer')),
@@ -30,7 +30,7 @@ CREATE TABLE relay_passes (
 
 CREATE INDEX idx_relay_passes_expiry ON relay_passes (expires_at) WHERE expires_at IS NOT NULL;
 
--- What was tried until the end of a minute or a day. `subject` is a keyed hash
+-- What was tried until the end of a minute or an hour. `subject` is a keyed hash
 -- of an address or a room. Losing these in a crash costs that count.
 CREATE UNLOGGED TABLE relay_attempts (
     subject  BYTEA       NOT NULL,

@@ -21,8 +21,8 @@ const TO_COMPUTER: usize = 64;
 /// A computer connected to this copy, and the phones connected to it.
 pub(crate) struct Room {
     pub(crate) holding: Holding,
-    /// The computer's own socket, which is a known one once a phone came to it.
-    entered: Entered,
+    /// The computer's own socket.
+    _entered: Entered,
     to_computer: mpsc::Sender<Message>,
     seats: Mutex<Seats>,
     /// When the lease was last asked for and given.
@@ -79,7 +79,7 @@ impl Room {
         let (to_computer, queue) = mpsc::channel(TO_COMPUTER);
         let room = Self {
             holding,
-            entered,
+            _entered: entered,
             to_computer,
             seats: Mutex::new(Seats::Open {
                 next: 1,
@@ -194,11 +194,6 @@ impl Room {
                 return;
             }
         }
-    }
-
-    pub(crate) fn a_phone_came(&self) {
-        // Only a stranger's socket is ever refused.
-        let _ = self.entered.settle(true);
     }
 
     /// How long this room has been of no use, given whether a pass opens it.

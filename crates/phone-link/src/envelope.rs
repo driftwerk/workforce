@@ -44,7 +44,10 @@
 //!
 //! An offer's pass opens one connection, and a connection lost doesn't bring it
 //! back. That is a second barrier: the computer itself claims the offer, once,
-//! at [`Event::Introduced`](crate::Event::Introduced).
+//! at [`Event::Introduced`](crate::Event::Introduced). It keeps when each offer
+//! expires by its own wall clock, and sends what is left of that as `seconds`.
+//! It never registers an offer that is over, whether claimed, removed or late:
+//! the relay forgets one an hour after its time.
 //!
 //! An end that has slept connects again rather than going on: the relay closes
 //! a socket that is quiet for a minute.
@@ -139,14 +142,15 @@ pub enum FromComputer {
     /// Lets one connection in with the pass of this hash, for as many seconds
     /// as the computer still takes the offer: 2 minutes at most, and none for
     /// one it no longer takes. It is sent as what is left, since the two ends'
-    /// clocks may differ. Said again, it changes nothing.
+    /// clocks may differ, and counts from when the relay reads it. Said again,
+    /// it changes nothing.
     Offer {
         offer: Uuid,
         pass: PassHash,
         seconds: u32,
     },
-    /// Refuses `who` from now on, and closes its connection. An offer removed
-    /// can't be registered again.
+    /// Closes the connection of `who` at once, and refuses it from
+    /// [`ToComputer::Done`] on. An offer removed can't be registered again.
     Remove { who: Who },
     /// Closes a connection once the phone was sent what came before this.
     Close {
@@ -268,13 +272,16 @@ pub enum Reason {
     /// To a computer: it has no phone and no code to show, and may connect when
     /// it does.
     Unused = 4014,
+    /// To a computer the relay has never seen: too many others like it came
+    /// from its network. It may try again within the hour.
+    TooManyNew = 4015,
     /// One this end doesn't know.
     #[serde(other)]
     Other = 4999,
 }
 
 impl Reason {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::Ended,
         Self::Refused,
         Self::Away,
@@ -290,6 +297,7 @@ impl Reason {
         Self::Unavailable,
         Self::Lost,
         Self::Unused,
+        Self::TooManyNew,
         Self::Other,
     ];
 

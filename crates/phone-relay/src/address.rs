@@ -14,7 +14,7 @@ impl Client {
     pub(crate) fn at(address: IpAddr) -> Self {
         Self(match address {
             IpAddr::V4(_) => vec![(address.into(), 1)],
-            IpAddr::V6(address) => [(64, 1), (56, 4), (48, 16)]
+            IpAddr::V6(address) => [(64, 1), (56, 4), (48, 8)]
                 .into_iter()
                 .filter_map(|(prefix, times)| {
                     let network = Ipv6Network::new(address, prefix).ok()?;
@@ -58,7 +58,7 @@ mod tests {
             [
                 of("2001:db8:1:2ff::/64", 10),
                 of("2001:db8:1:200::/56", 40),
-                of("2001:db8:1::/48", 160),
+                of("2001:db8:1::/48", 80),
             ]
         );
     }

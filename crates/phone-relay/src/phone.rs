@@ -45,7 +45,7 @@ async fn find(
             (Subject::Phones(room), limits.attempts_per_room),
         ])
         .await?;
-    entered.settle(at.admitted)?;
+    entered.may_stay(at.admitted)?;
     let holding = Holding {
         room,
         epoch: at.epoch,

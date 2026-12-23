@@ -48,7 +48,6 @@ use axum::Router;
 use eyre::Context;
 use futures::{Sink, Stream};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
 use tokio::time::{interval, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::sync::CancellationToken;
@@ -101,7 +100,7 @@ pub struct Limits {
     pub offer_passes: u32,
     /// Connections one address may try a minute, on all copies together.
     pub attempts_per_address: u32,
-    /// Computers never seen before that one address may bring a day.
+    /// Computers never seen before that one address may bring an hour.
     pub rooms_per_address: u32,
     /// Connections one computer may try a minute, on all copies together.
     pub attempts_per_computer: u32,
@@ -120,6 +119,8 @@ pub struct Limits {
     /// Open on this copy at once from what hasn't yet proved to be another
     /// copy.
     pub copies_arriving: usize,
+    /// Of those, from one address.
+    pub copies_arriving_per_address: u32,
 }
 
 impl Default for Limits {
@@ -138,6 +139,7 @@ impl Default for Limits {
             sockets: 10_000,
             sockets_per_address: 256,
             copies_arriving: 256,
+            copies_arriving_per_address: 64,
         }
     }
 }
@@ -194,7 +196,8 @@ pub(crate) struct Relay {
     doors: Arc<Doors>,
     attempts: Attempts,
     asks: Asks,
-    arriving: Arc<Semaphore>,
+    /// The sockets on the copies' listener that haven't proved to be one's.
+    arriving: Arc<Doors>,
     bad_proofs: Seldom,
     healthy: AtomicBool,
     stopping: CancellationToken,
@@ -221,7 +224,10 @@ pub async fn run(
         doors: Arc::new(Doors::new(limits.sockets, limits.sockets_per_address)),
         attempts: Attempts::new(copy.map_or_else(computer::nonce, Copy::attempts_key)),
         asks: Asks::new(limits.asks_at_once),
-        arriving: Arc::new(Semaphore::new(limits.copies_arriving)),
+        arriving: Arc::new(Doors::new(
+            limits.copies_arriving,
+            limits.copies_arriving_per_address,
+        )),
         bad_proofs: Seldom::default(),
         rooms: Rooms::default(),
         healthy: AtomicBool::new(true),
@@ -299,12 +305,16 @@ async fn phone_socket(
     relay.enter(peer, &headers, upgrade, phone::serve).await
 }
 
-async fn copy_socket(State(relay): State<Arc<Relay>>, upgrade: WebSocketUpgrade) -> Response {
-    match Arc::clone(&relay.arriving).try_acquire_owned() {
-        Ok(arrival) => relay.upgrade(upgrade, |relay, socket| {
+async fn copy_socket(
+    State(relay): State<Arc<Relay>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    match relay.arriving.enter(Client::at(peer.ip().to_canonical())) {
+        Some(arrival) => relay.upgrade(upgrade, |relay, socket| {
             copies::serve(relay, socket, arrival)
         }),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 
@@ -427,15 +437,12 @@ async fn keep_leases(relay: &Relay) {
         relay.healthy.store(renewed.is_ok(), Ordering::Relaxed);
         for room in rooms {
             let Ok(renewed) = &renewed else { break };
-            let Some(found) = renewed.get(&room.holding.room) else {
+            let Some(opens) = renewed.get(&room.holding.room) else {
                 room.end(Reason::Replaced);
                 continue;
             };
             room.leased(asked);
-            if found.admitted {
-                room.a_phone_came();
-            }
-            if room.unused(found.opens) >= timing.unused_within {
+            if room.unused(*opens) >= timing.unused_within {
                 room.end(Reason::Unused);
             }
         }
