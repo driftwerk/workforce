@@ -13,6 +13,7 @@ use super::frame::fingerprint;
 use super::{
     free_name, Draft, Due, Entry, Filter, Kind, LibraryStore, Refused, Settled, Snapshot, Version,
 };
+use crate::identity_lifecycle::OwnedRows;
 
 #[derive(Debug, Clone)]
 struct Row {
@@ -342,7 +343,10 @@ impl LibraryStore for MemoryLibrary {
         kept.watches.retain(|_, until| *until >= before);
         Ok(u64::try_from(was - kept.watches.len()).unwrap_or(u64::MAX))
     }
+}
 
+#[async_trait]
+impl OwnedRows for MemoryLibrary {
     async fn people(&self) -> Result<Vec<(String, u64)>> {
         let kept = self.kept();
         let mut held: HashMap<String, u64> = HashMap::new();

@@ -51,7 +51,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::oversight::{Level, Oversight, Scope, TakeOn};
-use workforce_desk::crew::{Crew, MachineSession};
+use workforce_desk::crew::{Crew, MachineRefused, MachineSession};
 use workforce_desk::grant::{plan_key, plan_of, BossRef, MAX_MEMBERS};
 use workforce_desk::UNGROUPED;
 
@@ -221,6 +221,18 @@ fn machine_item(item: &str) -> Option<(String, Uuid)> {
 /// Sessions by the machine they are on.
 pub(crate) type MachineSessions = BTreeMap<String, BTreeSet<Uuid>>;
 
+/// Each plan's grant a machine should hold, as (machine, grant).
+pub(crate) type PlanGrants = BTreeSet<(String, String)>;
+
+/// The plans' grants in `now` and not in `was`, and those in `was` and not
+/// in `now`.
+pub(crate) fn grant_changes<'a>(
+    was: &'a PlanGrants,
+    now: &'a PlanGrants,
+) -> (Vec<&'a (String, String)>, Vec<&'a (String, String)>) {
+    (now.difference(was).collect(), was.difference(now).collect())
+}
+
 /// How long Desk's last ask for machines' Ungrouped grants says it carries
 /// them: well past its polls, which come every 30 seconds.
 const UNGROUPED_ASKED_FOR: std::time::Duration = std::time::Duration::from_secs(300);
@@ -247,9 +259,8 @@ impl Listed {
     }
 }
 
-/// How long one machine's sessions are waited for, as the Ungrouped grants
-/// are read.
-const MACHINE_READ_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long one machine's sessions are waited for, as they are read.
+pub(super) const MACHINE_READ_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long, and over how many of Desk's asks in a row, there is no main
 /// overseer before no machine should hold an Ungrouped grant: one missing
@@ -492,23 +503,20 @@ impl CrewHub {
         let read = due.map(|machine| {
             let boss = &boss;
             async move {
-                let listed = tokio::time::timeout(
-                    MACHINE_READ_WITHIN,
-                    self.machine_call(machine, None, boss, "desk.sessions", json!({})),
-                )
-                .await;
+                let listed = self
+                    .machine_sessions_within(machine, None, boss, json!({}))
+                    .await;
                 (machine, listed)
             }
         });
         for (machine, listed) in futures::future::join_all(read).await {
             match listed {
-                Ok(Ok(v)) => {
+                Ok(v) => {
                     self.machine_listed(machine, v);
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     tracing::debug!(%machine, error = %e, "a machine's sessions weren't read")
                 }
-                Err(_) => tracing::debug!(%machine, "a machine's sessions weren't read in time"),
             }
         }
         self.say_unread(&reached, since);
@@ -687,6 +695,50 @@ impl CrewHub {
             .map(|((_, plan), _)| plan_key(plan))
     }
 
+    /// `machine`'s sessions as Desk there lists them for `boss` (`input`
+    /// may name which), waited for [`MACHINE_READ_WITHIN`] at most: one
+    /// slow machine holds up no other's read.
+    pub(super) async fn machine_sessions_within(
+        &self,
+        machine: &str,
+        group: Option<&str>,
+        boss: &str,
+        input: Value,
+    ) -> Result<Value, MachineRefused> {
+        let call = self.machine_call(machine, group, boss, "desk.sessions", input);
+        tokio::time::timeout(MACHINE_READ_WITHIN, call)
+            .await
+            .unwrap_or_else(|_| {
+                Err(MachineRefused::Unreached(format!(
+                    "{machine} didn't answer within {} seconds",
+                    MACHINE_READ_WITHIN.as_secs()
+                )))
+            })
+    }
+
+    /// Logs each plan's grant a machine should now hold, or no longer, as
+    /// `out` says them against what was last said.
+    fn say_plan_grants(&self, out: &MachineGrants) {
+        let now: PlanGrants = out
+            .machines
+            .iter()
+            .flat_map(|(m, w)| {
+                w.grants
+                    .iter()
+                    .filter(|g| g.plan.is_some())
+                    .map(move |g| (m.clone(), g.group.clone()))
+            })
+            .collect();
+        let was = std::mem::replace(&mut *self.plan_grants_said.lock(), now.clone());
+        let (added, removed) = grant_changes(&was, &now);
+        for (machine, grant) in added {
+            tracing::info!(%machine, %grant, "a machine should now hold a plan's grant");
+        }
+        for (machine, grant) in removed {
+            tracing::info!(%machine, %grant, "a machine should no longer hold a plan's grant");
+        }
+    }
+
     /// The grants each machine should hold for this hub's group bosses and,
     /// for a Desk that carries them (`plans`), the main overseer's plans, as
     /// the module says; none while this hub hasn't read its agents or who
@@ -807,6 +859,9 @@ impl CrewHub {
                 );
             }
         }
+        if plans {
+            self.say_plan_grants(&out);
+        }
         // Each machine read since Desk began asking: what it should hold in
         // Ungrouped is said, none included. With no main overseer a while,
         // every machine's is: none; for a moment, none is said.
@@ -826,5 +881,22 @@ impl CrewHub {
             }
         }
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plans_grant_is_said_as_a_machine_should_hold_it_and_as_it_no_longer_should() {
+        let grant = |m: &str, g: &str| (m.to_string(), g.to_string());
+        let was: PlanGrants = [grant("devbox", "plan-a"), grant("devbox", "plan-b")].into();
+        let now: PlanGrants = [grant("devbox", "plan-b"), grant("laptop", "plan-a")].into();
+        let (added, removed) = grant_changes(&was, &now);
+        assert_eq!(added, vec![&grant("laptop", "plan-a")]);
+        assert_eq!(removed, vec![&grant("devbox", "plan-a")]);
+        let (added, removed) = grant_changes(&now, &now);
+        assert!(added.is_empty() && removed.is_empty(), "nothing said twice");
     }
 }

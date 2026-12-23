@@ -33,6 +33,7 @@ pub mod budget_tool;
 pub mod build_info;
 pub use hub_core::cc_budget;
 pub use workforce_hub_core::cap_gate;
+pub mod calendars;
 pub mod channel_coordinator;
 pub mod chat_worker;
 pub mod chatgpt_login_tool;

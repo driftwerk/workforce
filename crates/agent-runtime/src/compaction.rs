@@ -222,6 +222,7 @@ impl CompactionEngine {
         info!(
             session_id = %session.id,
             estimated_tokens = session.estimated_total_tokens(),
+            pressure_tokens = session.compaction_pressure_tokens(reserved),
             threshold = self.config.trigger_threshold(),
             "Session exceeds compaction threshold"
         );
@@ -387,6 +388,16 @@ impl CompactionEngine {
         }
 
         Ok(true)
+    }
+
+    /// Summarise `session` once, whatever its size: one full compaction when
+    /// at least `min_messages_to_compact` messages can be summarised, never a
+    /// prune and never the emergency's cut. Whether it summarised.
+    pub async fn summarise(&self, session: &mut Session) -> Result<bool> {
+        if self.messages_to_compact(session).len() < self.config.min_messages_to_compact {
+            return Ok(false);
+        }
+        self.compact_full(session).await.map(|_| true)
     }
 
     /// Perform only the pruning step of compaction (no LLM calls).
@@ -1642,6 +1653,43 @@ mod tests {
 
         // Should have compaction history
         assert!(!session.compaction_history.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_summary_pass_summarises_once_and_never_cuts_as_an_emergency() {
+        let config = CompactionConfig {
+            max_context_tokens: 50,
+            compaction_threshold: 0.5,
+            keep_recent_messages: 4,
+            enable_memory_flush: false,
+            ..Default::default()
+        };
+        let engine = CompactionEngine::new(
+            config.clone(),
+            Arc::new(MockCompactionLlm::new(vec!["Summary."])),
+            None,
+        );
+        let mut session = make_large_session(20);
+        assert!(engine.summarise(&mut session).await.unwrap());
+        assert!(
+            session.needs_compaction(&config, ReservedContext::default()),
+            "still past where compact_if_needed would cut it as an emergency"
+        );
+        assert_eq!(
+            session
+                .compaction_history
+                .iter()
+                .map(|e| e.kind.clone())
+                .collect::<Vec<_>>(),
+            [CompactionKind::Summarisation]
+        );
+
+        let mut short = make_large_session(2);
+        assert!(
+            !engine.summarise(&mut short).await.unwrap(),
+            "too few to summarise"
+        );
+        assert!(short.compaction_history.is_empty());
     }
 
     /// `runs` small exchanges that each call one tool with a large result:

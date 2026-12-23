@@ -552,6 +552,7 @@ fn goal_plan(goal: &str, r: GoalResult) -> Plan {
         parallel: None,
         revision: 1,
         approved_revision: Some(1),
+        approved_at: None,
         created_at: at(0),
         updated_at: at(0),
         result: Some(r),
@@ -1160,15 +1161,32 @@ fn a_short_answer_or_agreement_counts_only_when_it_agrees_and_none_that_refuses(
     }
 }
 
+/// Plan `goal`, open, among the boss's `others`, every one finished when
+/// this is its one open plan (`alone`).
+fn of(goal: &'static str, others: &[&'static str], alone: bool) -> PlanOf<'static> {
+    let others = others
+        .iter()
+        .map(|&goal| Named {
+            goal,
+            board: &[],
+            open: !alone,
+        })
+        .collect::<Vec<_>>()
+        .leak();
+    PlanOf {
+        plan: Named {
+            goal,
+            board: &[],
+            open: true,
+        },
+        others,
+    }
+}
+
 #[test]
 fn a_plan_is_ended_on_the_persons_words_asking_for_it_or_their_reply_to_the_bosss_question() {
     let said = |texts: &[(i64, &str)]| -> Vec<(DateTime<Utc>, String)> {
         texts.iter().map(|(m, t)| (at(*m), t.to_string())).collect()
-    };
-    let of = |goal, others, alone| EndingOf {
-        goal,
-        others,
-        alone,
     };
     let alone = of("Fix the Mantis bugs", &[], true);
     let two = of("Fix the Mantis bugs", &["Ship Eden v1 to staff"], false);
@@ -1177,9 +1195,9 @@ fn a_plan_is_ended_on_the_persons_words_asking_for_it_or_their_reply_to_the_boss
     let round_alone = of("Mantis bugs round 2", &[], true);
 
     // What names the plan and its ending.
-    assert!(asks_to_end("end the Mantis bugs plan", alone));
+    assert!(asks_to("end the Mantis bugs plan", PlanAsk::End, alone));
     assert!(
-        asks_to_end("stop fix the Mantis bugs", two),
+        asks_to("stop fix the Mantis bugs", PlanAsk::End, two),
         "named by its goal"
     );
     for quote in [
@@ -1188,35 +1206,36 @@ fn a_plan_is_ended_on_the_persons_words_asking_for_it_or_their_reply_to_the_boss
         "close the PR when CI is green",
         "finish the tests first",
     ] {
-        assert!(!asks_to_end(quote, alone), "{quote}");
+        assert!(!asks_to(quote, PlanAsk::End, alone), "{quote}");
     }
     assert!(
-        !asks_to_end("end the Mantis plan", eden),
+        !asks_to("end the Mantis plan", PlanAsk::End, eden),
         "the bare word with two plans"
     );
     assert!(
-        !asks_to_end("end the plan, fix the Mantis bugs", eden),
+        !asks_to("end the plan, fix the Mantis bugs", PlanAsk::End, eden),
         "another plan's goal"
     );
     assert!(
-        !asks_to_end("close the docs PR", docs),
+        !asks_to("close the docs PR", PlanAsk::End, docs),
         "a short goal alone"
     );
-    assert!(!asks_to_end(
+    assert!(!asks_to(
         "close the CI green PR",
+        PlanAsk::End,
         of("CI green", &[], true)
     ));
     let past = of("Ship Eden v1 to staff", &["Fix the Mantis bugs"], true);
     assert!(
-        asks_to_end("end the plan for Eden now", past),
+        asks_to("end the plan for Eden now", PlanAsk::End, past),
         "its one open plan"
     );
     assert!(
-        !asks_to_end("end the plan, fix the Mantis bugs", past),
+        !asks_to("end the plan, fix the Mantis bugs", PlanAsk::End, past),
         "a finished plan's goal"
     );
     assert!(
-        asks_to_end("close the docs plan", docs),
+        asks_to("close the docs plan", PlanAsk::End, docs),
         "a short goal with the word plan"
     );
 
@@ -1233,7 +1252,7 @@ fn a_plan_is_ended_on_the_persons_words_asking_for_it_or_their_reply_to_the_boss
         (9, "close the plan next week please"),
         (10, "Please end the Mantis bugs plan now"),
     ]);
-    let asking = |quote: &str, of| asked_by(&theirs, quote, at(-60), of);
+    let asking = |quote: &str, of| asked_by(&theirs, quote, at(-60), PlanAsk::End, of);
     assert_eq!(asking("end the Mantis bugs plan", alone), Ok(at(10)));
     for quote in [
         "don't stop the plan yet",
@@ -1261,36 +1280,42 @@ fn a_plan_is_ended_on_the_persons_words_asking_for_it_or_their_reply_to_the_boss
     ));
     let mixed = said(&[(1, "end the plan, fix the Mantis bugs first")]);
     assert!(
-        asked_by(&mixed, "end the plan", at(-60), eden).is_err(),
+        asked_by(&mixed, "end the plan", at(-60), PlanAsk::End, eden).is_err(),
         "it names another plan"
     );
 
     // An ending governs the plan, within 3 words before it.
-    assert!(!asks_to_end(
+    assert!(!asks_to(
         "The Mantis bugs plan looks good, close the PR",
+        PlanAsk::End,
         alone
     ));
-    assert!(!asks_to_end(
+    assert!(!asks_to(
         "Close the PR, the plan for Mantis bugs is fine",
+        PlanAsk::End,
         alone
     ));
-    assert!(asks_to_end(
+    assert!(asks_to(
         "Fix the Mantis bugs is done so please end it",
+        PlanAsk::End,
         alone
     ));
-    assert!(asks_to_end("close out the whole plan", alone));
+    assert!(asks_to("close out the whole plan", PlanAsk::End, alone));
 
     // "it" is the plan only after the clause names it.
-    assert!(!asks_to_end(
+    assert!(!asks_to(
         "Mantis bugs round 2: the PR is stale, close it",
+        PlanAsk::End,
         round_alone
     ));
-    assert!(!asks_to_end(
+    assert!(!asks_to(
         "Fix the Mantis bugs is done: please end it",
+        PlanAsk::End,
         alone
     ));
-    assert!(asks_to_end(
+    assert!(asks_to(
         "the Mantis bugs round 2 plan is done so close it",
+        PlanAsk::End,
         round_alone
     ));
 
@@ -1300,28 +1325,34 @@ fn a_plan_is_ended_on_the_persons_words_asking_for_it_or_their_reply_to_the_boss
         "Cut a release at the end of the Mantis bugs round 2 plan",
         "the end of the Mantis bugs round 2 plan is near",
     ] {
-        assert!(!asks_to_end(quote, round_alone), "{quote}");
+        assert!(!asks_to(quote, PlanAsk::End, round_alone), "{quote}");
     }
-    assert!(asks_to_end(
+    assert!(asks_to(
         "please end the Mantis bugs round 2 plan",
+        PlanAsk::End,
         round_alone
     ));
 
     // Another plan's goal within this one's is this one's.
     let round = of("Mantis bugs round 2", &["Mantis bugs"], false);
     let bugs = of("Mantis bugs", &["Mantis bugs round 2"], false);
-    assert!(asks_to_end("Close the Mantis bugs round 2 plan", round));
+    assert!(asks_to(
+        "Close the Mantis bugs round 2 plan",
+        PlanAsk::End,
+        round
+    ));
     assert!(
-        !asks_to_end("Close the Mantis bugs round 2 plan", bugs),
+        !asks_to("Close the Mantis bugs round 2 plan", PlanAsk::End, bugs),
         "the other's whole goal"
     );
-    assert!(asks_to_end("Close the Mantis bugs plan", bugs));
+    assert!(asks_to("Close the Mantis bugs plan", PlanAsk::End, bugs));
     let mention = said(&[(1, "Close the Mantis bugs round 2 plan now")]);
     assert_eq!(
         asked_by(
             &mention,
             "Close the Mantis bugs round 2 plan",
             at(-60),
+            PlanAsk::End,
             round
         ),
         Ok(at(1))
@@ -1329,6 +1360,228 @@ fn a_plan_is_ended_on_the_persons_words_asking_for_it_or_their_reply_to_the_boss
 
     // The word plan counts outside the goal's own words.
     let offsite = of("plan offsite", &[], true);
-    assert!(!asks_to_end("drop plan offsite", offsite));
-    assert!(asks_to_end("drop the plan offsite plan", offsite));
+    assert!(!asks_to("drop plan offsite", PlanAsk::End, offsite));
+    assert!(asks_to("drop the plan offsite plan", PlanAsk::End, offsite));
+}
+
+/// A plan named by a short name: the run of its goal's or board's words
+/// next to the word plan, in any case, fitting it better than every other
+/// open plan (DW-984).
+#[test]
+fn a_plan_is_asked_of_by_a_short_name_that_fits_it_and_no_other_open_plan() {
+    let vellev = "Finish vellev: memory store on Postgres";
+    let mantis = "Fix the Mantis bugs";
+    let plan = |goal, board: &'static [&'static str], others: &'static [Named<'static>]| PlanOf {
+        plan: Named {
+            goal,
+            board,
+            open: true,
+        },
+        others,
+    };
+    let open = |goal| Named {
+        goal,
+        board: &[],
+        open: true,
+    };
+    let finished = |goal| Named {
+        goal,
+        board: &[],
+        open: false,
+    };
+    let others: &'static [Named<'static>] = vec![open(mantis)].leak();
+    let of = plan(vellev, &[], others);
+
+    for quote in [
+        "End the Vellev plan",
+        "end the VELLEV plan",
+        "please end the plan for vellev",
+        "End Vellev's plan",
+        "OK the docs are in. End the Vellev plan",
+        "close the vellev memory plan",
+        "Finish the vellev plan",
+    ] {
+        assert!(asks_to(quote, PlanAsk::End, of), "{quote}");
+    }
+    assert!(
+        !asks_to("Finish vellev plan", PlanAsk::End, of),
+        "the ending word is the plan's own name"
+    );
+    assert!(
+        !asks_to("End the Mantis plan", PlanAsk::End, of),
+        "the other's"
+    );
+    assert!(!asks_to("End the docs plan", PlanAsk::End, of), "no plan's");
+    assert!(
+        asks_to(
+            "End the Mantis plan",
+            PlanAsk::End,
+            plan(mantis, &[], vec![open(vellev)].leak())
+        ),
+        "Mantis by its own short name"
+    );
+
+    let boarded = plan("Ship the memory store", &["Vellev", "VEL"], others);
+    assert!(
+        asks_to("End the Vellev plan", PlanAsk::End, boarded),
+        "its board"
+    );
+    assert!(asks_to("pause the VEL plan now", PlanAsk::Pause, boarded));
+
+    let two_vellev = plan(vellev, &[], vec![open("Finish vellev: docs site")].leak());
+    assert!(
+        !asks_to("End the Vellev plan", PlanAsk::End, two_vellev),
+        "two open vellev plans"
+    );
+    assert!(
+        asks_to("End the vellev memory plan", PlanAsk::End, two_vellev),
+        "the longer fit"
+    );
+    let done_vellev = plan(
+        vellev,
+        &[],
+        vec![finished("Finish vellev: docs site")].leak(),
+    );
+    assert!(
+        asks_to("End the Vellev plan", PlanAsk::End, done_vellev),
+        "a finished plan doesn't make it ambiguous"
+    );
+    let done_mantis = plan(vellev, &[], vec![finished(mantis)].leak());
+    assert!(
+        !asks_to("End the Mantis plan", PlanAsk::End, done_mantis),
+        "a short name fitting only a finished plan is that plan's"
+    );
+    assert!(
+        asks_to("End the plan now", PlanAsk::End, done_mantis),
+        "its one open plan"
+    );
+
+    let said = |texts: &[&str]| -> Vec<(DateTime<Utc>, String)> {
+        texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (at(i as i64), t.to_string()))
+            .collect()
+    };
+    let theirs = said(&["OK the docs are in. End the Vellev plan"]);
+    for quote in [
+        "OK the docs are in. End the Vellev plan",
+        "End the Vellev plan",
+    ] {
+        assert_eq!(
+            asked_by(&theirs, quote, at(-60), PlanAsk::End, of),
+            Ok(at(0)),
+            "{quote}"
+        );
+    }
+    assert_eq!(
+        asked_by(&theirs, "End the Mantis plan", at(-60), PlanAsk::End, of),
+        Err(NotSaid::NotFound),
+        "words they never wrote"
+    );
+    let mixed = said(&["End the Vellev plan and the Mantis plan"]);
+    assert_eq!(
+        asked_by(&mixed, "End the Vellev plan", at(-60), PlanAsk::End, of),
+        Err(NotSaid::Refuses),
+        "it names another plan too"
+    );
+}
+
+#[test]
+fn a_plan_is_paused_or_resumed_only_on_words_asking_that_now() {
+    let of = PlanOf {
+        plan: Named {
+            goal: "Finish vellev: memory store",
+            board: &[],
+            open: true,
+        },
+        others: vec![Named {
+            goal: "Fix the Mantis bugs",
+            board: &[],
+            open: true,
+        }]
+        .leak(),
+    };
+    assert!(asks_to("Pause the Vellev plan", PlanAsk::Pause, of));
+    assert!(asks_to(
+        "please suspend the vellev plan",
+        PlanAsk::Pause,
+        of
+    ));
+    assert!(asks_to("Resume the vellev plan", PlanAsk::Resume, of));
+    assert!(asks_to("continue the Vellev plan", PlanAsk::Resume, of));
+    assert!(asks_to(
+        "carry on with the vellev plan",
+        PlanAsk::Resume,
+        of
+    ));
+    assert!(!asks_to("Pause the Vellev plan", PlanAsk::End, of));
+    assert!(!asks_to("Pause the Vellev plan", PlanAsk::Resume, of));
+    assert!(!asks_to("End the Vellev plan", PlanAsk::Pause, of));
+
+    let theirs: Vec<(DateTime<Utc>, String)> = [
+        "Could you pause the vellev plan?",
+        "Should we pause the vellev plan?",
+        "don't pause the vellev plan",
+        "pause the vellev plan later",
+        "Pause the Vellev plan for now",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, t)| (at(i as i64), t.to_string()))
+    .collect();
+    let asking = |quote| asked_by(&theirs, quote, at(-60), PlanAsk::Pause, of);
+    assert_eq!(asking("don't pause the vellev plan"), Err(NotSaid::Refuses));
+    assert!(asking("pause the vellev plan later").is_err(), "put off");
+    assert_eq!(asking("Pause the Vellev plan"), Ok(at(4)));
+    assert_eq!(
+        asking("Could you pause the vellev plan?"),
+        Ok(at(0)),
+        "a request of the boss"
+    );
+    assert_eq!(
+        asking("Should we pause the vellev plan?"),
+        Err(NotSaid::Unclear),
+        "asked back"
+    );
+}
+
+#[test]
+fn the_persons_words_agree_a_ticket_change_only_when_they_ask_for_it_now() {
+    for text in [
+        "yes",
+        "ok go ahead",
+        "Yes, add those tickets to the plan",
+        "Add the 17 vellev tickets to the plan",
+        "Sounds good, drop the docs ticket",
+        "yes add them",
+        "add the rest of the Vellev tickets",
+        "Can you pull in the rest of the vellev tickets?",
+        "Adding the lint ticket is fine by me",
+        "take the docs ticket off the plan",
+        "go ahead and make that change",
+    ] {
+        assert_eq!(agrees_to_change(text), Consent::Yes, "{text}");
+    }
+    for text in [
+        "Add them, but not the docs one",
+        "add them without the docs one",
+        "don't add them",
+        "add them to the plan later",
+        "Should we add the vellev tickets?",
+        "I was thinking about the tickets for vellev",
+        "Take a look at the CI logs and put a note in the channel",
+        "no",
+    ] {
+        assert_ne!(agrees_to_change(text), Consent::Yes, "{text}");
+    }
+    let theirs = vec![(at(1), "Yes, add those tickets to the plan".to_string())];
+    assert_eq!(
+        change_agreed_by(&theirs, "add those tickets to the plan", at(-60)),
+        Ok(at(1))
+    );
+    assert_eq!(
+        change_agreed_by(&theirs, "add all of them", at(-60)),
+        Err(NotSaid::NotFound)
+    );
 }

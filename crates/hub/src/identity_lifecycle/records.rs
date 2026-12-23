@@ -16,7 +16,7 @@ use workforce_orchestrator::workflow::definition::{TriggerDefinition, WorkflowDe
 use workforce_training::model::CorpusScope;
 use workforce_wasm_runtime::types::OwnedSkill;
 
-use super::{Context, Holding, Owners, Person, Tally};
+use super::{Context, Holding, OwnedRows, Owners, Person, Tally};
 use crate::hub_core::pipelines::Scope;
 use crate::skill_access::SkillRegistry;
 use crate::vault::{Vault as SecretVault, VaultOp};
@@ -1103,15 +1103,23 @@ impl Holding for Notifications {
     }
 }
 
+/// A store of [`OwnedRows`], when this hub keeps it: a merge hands the
+/// rows to the one merged into, a delete erases them.
+pub struct ByOwner(fn() -> Option<Arc<dyn OwnedRows>>);
+
 /// The feeds, widgets and apps agents made the person, and the feeds they
-/// watch: a merge hands them to the one merged into, renaming any whose
-/// name that one has taken, a delete erases them.
-pub struct Library;
+/// watch, renaming any whose name the one merged into has taken.
+pub const LIBRARY: ByOwner =
+    ByOwner(|| crate::library::installed().map(|s| s as Arc<dyn OwnedRows>));
+
+/// The person's calendars, their events and saved views.
+pub const CALENDARS: ByOwner =
+    ByOwner(|| crate::calendars::installed().map(|s| s as Arc<dyn OwnedRows>));
 
 #[async_trait]
-impl Holding for Library {
+impl Holding for ByOwner {
     async fn owners(&self, _cx: &Context<'_>) -> Result<Owners> {
-        let Some(store) = crate::library::installed() else {
+        let Some(store) = (self.0)() else {
             return Ok(Owners::default());
         };
         Ok(Owners::counted(store.people().await?.into_iter().map(
@@ -1120,7 +1128,7 @@ impl Holding for Library {
     }
 
     async fn held(&self, _cx: &Context<'_>, who: &Person) -> Result<Tally> {
-        let Some(store) = crate::library::installed() else {
+        let Some(store) = (self.0)() else {
             return Ok(Tally::default());
         };
         let mut held = 0u64;
@@ -1138,7 +1146,7 @@ impl Holding for Library {
         apply: bool,
     ) -> Result<Tally> {
         let tally = self.held(cx, from).await?;
-        if let (true, Some(store)) = (apply, crate::library::installed()) {
+        if let (true, Some(store)) = (apply, (self.0)()) {
             for name in &from.names {
                 store.reassign(name, &into.key()).await?;
             }
@@ -1154,7 +1162,7 @@ impl Holding for Library {
         apply: bool,
     ) -> Result<Tally> {
         let tally = self.held(cx, who).await?;
-        if let (true, Some(store)) = (apply, crate::library::installed()) {
+        if let (true, Some(store)) = (apply, (self.0)()) {
             for name in &who.names {
                 store.forget(name).await?;
             }

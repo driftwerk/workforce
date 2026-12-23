@@ -381,6 +381,108 @@ async fn a_plan_is_ended_only_on_words_naming_it_and_its_end_now_or_a_yes_to_the
     .await;
 }
 
+/// The person names a plan by a short name, "the Vellev plan" for "Finish
+/// vellev: …", in any case, with another plan open: the boss pauses,
+/// resumes and ends it on their words, the clause of a longer message
+/// too, and the other plan is left as it is (DW-984).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_boss_pauses_resumes_and_ends_a_plan_named_by_a_short_name() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, state, d, _llm) = hub_with(dir.path(), pool, ACTS).await;
+        let party = workforce_desk::crew::Party::manager("desk", "Desk");
+        let running = async |goal: &str| {
+            let mut new = proposal(dir.path(), 1);
+            new.draft.goal = goal.into();
+            let id = d
+                .propose_plan(new, &party, &By::you())
+                .await
+                .unwrap()
+                .summary
+                .plan
+                .id;
+            d.approve_plan(id, 1, &By::you()).await.unwrap();
+            id
+        };
+        let vellev = running("Finish vellev: memory store on Postgres").await;
+        let mantis = running("Mantis bugs").await;
+        let _crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        eventually("the plan tools", async || {
+            overseer.tools.has("crew.plan_update").then_some(())
+        })
+        .await;
+        let plan = async |id| d.plan(id).await.unwrap().summary.plan;
+
+        let r = run(
+            &overseer,
+            "crew.plan_update",
+            ending(vellev, "pause", "Pause the Vellev plan"),
+        )
+        .await;
+        assert!(!r.success, "words they never wrote: {r:?}");
+        then(&overseer, person_says, "pause the VELLEV plan for now").await;
+        let r = run(
+            &overseer,
+            "crew.plan_update",
+            ending(vellev, "pause", "pause the VELLEV plan"),
+        )
+        .await;
+        assert!(r.success, "{r:?}");
+        let p = plan(vellev).await;
+        assert_eq!(p.paused, Some(Paused::Person), "as the person's own pause");
+        assert_eq!(plan(mantis).await.state, PlanState::Running);
+
+        then(&overseer, person_says, "Resume the vellev plan").await;
+        let r = run(
+            &overseer,
+            "crew.plan_update",
+            ending(vellev, "resume", "Resume the vellev plan"),
+        )
+        .await;
+        assert!(r.success, "{r:?}");
+        assert_eq!(plan(vellev).await.state, PlanState::Running);
+        let r = run(
+            &overseer,
+            "crew.plan_update",
+            ending(vellev, "resume", "Resume the vellev plan"),
+        )
+        .await;
+        assert!(r.error.unwrap().contains("isn't paused"));
+
+        let mut two = ending(vellev, "pause", "x");
+        two["end"] = json!({ "person_said": "x" });
+        let r = run(&overseer, "crew.plan_update", two).await;
+        assert!(r
+            .error
+            .unwrap()
+            .contains("one of end, remove, pause or resume"));
+
+        then(
+            &overseer,
+            person_says,
+            "OK the docs are merged. End the Vellev plan",
+        )
+        .await;
+        let r = run(
+            &overseer,
+            "crew.plan_update",
+            ending(mantis, "end", "End the Vellev plan"),
+        )
+        .await;
+        assert!(!r.success, "the Mantis plan isn't named: {r:?}");
+        let r = run(
+            &overseer,
+            "crew.plan_update",
+            ending(vellev, "end", "End the Vellev plan"),
+        )
+        .await;
+        assert!(r.success, "the clause alone: {r:?}");
+        assert_eq!(plan(vellev).await.state, PlanState::Dropped);
+        assert_eq!(plan(mantis).await.state, PlanState::Running);
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plan_whose_ticket_reopened_during_its_closing_turn_finishes_once_settled_again() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
