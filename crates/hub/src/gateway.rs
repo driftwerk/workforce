@@ -15171,10 +15171,11 @@ async fn auth_login(
             }
         }
         Err((StatusCode::UNAUTHORIZED, _)) => {
-            if let Some(limits) = &state.login_limits {
-                limits.failed(client, &account).await;
-            }
             crate::jwt::record_failed_login(&account, client);
+            // On its own task, so a client that hangs up doesn't lose its strikes.
+            if let Some(limits) = state.login_limits.clone() {
+                let _ = tokio::spawn(async move { limits.failed(client, &account).await }).await;
+            }
         }
         Err(_) => {}
     }

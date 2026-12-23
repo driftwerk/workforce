@@ -108,24 +108,23 @@ impl RateLimiter {
     /// An unknown key is always allowed and never gets a bucket. Buckets are
     /// created solely by [`Self::record_failure`] and
     /// [`Self::check_and_record`], so an unauthenticated caller cannot grow
-    /// the store by probing keys that never fail. Only the refusal that starts
-    /// a lockout writes, so a flood of refused requests costs a read each.
+    /// the store by probing keys that never fail.
     async fn check(&self, key: &LimitKey) -> Verdict {
         let Some(id) = self.id(key) else {
             return Ok(());
         };
+        self.held(&id)?;
         let (Some(bucket), now) = self.store.read(&id).await else {
             return Ok(());
         };
         let decision = self.config.check(bucket, now);
-        match decision.keep {
-            Some(_) => {
-                self.store
-                    .update(&id, &|bucket, now| self.config.check(bucket, now))
-                    .await
-            }
-            None => decision.verdict,
+        if decision.keep.is_some() {
+            let _ = self
+                .store
+                .update(&id, &|bucket, now| self.config.check(bucket, now))
+                .await;
         }
+        self.answer(&id, decision.verdict)
     }
 
     /// Check `key` and count this request against it unless it is refused, so
@@ -134,9 +133,12 @@ impl RateLimiter {
     async fn check_and_record(&self, key: &LimitKey) -> Verdict {
         match self.id(key) {
             Some(id) => {
-                self.store
+                self.held(&id)?;
+                let verdict = self
+                    .store
                     .update(&id, &|bucket, now| self.config.spend(bucket, now))
-                    .await
+                    .await;
+                self.answer(&id, verdict)
             }
             None => Ok(()),
         }
@@ -150,6 +152,22 @@ impl RateLimiter {
                 .update(&id, &|bucket, now| self.config.fail(bucket, now))
                 .await;
         }
+    }
+
+    /// Refuses while a lockout this instance has seen lasts.
+    fn held(&self, id: &BucketId) -> Verdict {
+        self.store
+            .held(id)
+            .map_or(Ok(()), |wait| Err(whole_secs(wait)))
+    }
+
+    /// `verdict`, remembered here when it is a lockout.
+    fn answer(&self, id: &BucketId, verdict: Verdict) -> Verdict {
+        verdict.inspect_err(|secs| {
+            if self.config.lockout.is_some() {
+                self.store.hold(id, Duration::from_secs(*secs));
+            }
+        })
     }
 
     /// The bucket of `key`; `None` when this limit exempts it.
@@ -616,8 +634,9 @@ impl PairingLimits {
 
     /// `person` looked up a code that doesn't exist or has expired.
     pub async fn missed_lookup(&self, person: &str) {
-        self.approvals
-            .record_failure(&LimitKey::person(person))
+        let _ = self
+            .approvals
+            .check_and_record(&LimitKey::person(person))
             .await;
     }
 }
@@ -1058,6 +1077,51 @@ mod tests {
         }
     }
 
+    /// A shared store that says every key is full, then fails to lock it.
+    struct FullButReadOnly;
+
+    #[async_trait]
+    impl buckets::SharedBuckets for FullButReadOnly {
+        async fn read(&self, _: &BucketId) -> eyre::Result<(Option<Bucket>, Moment)> {
+            let full = Bucket {
+                times: vec![at(100); 10],
+                ..Bucket::default()
+            };
+            Ok((Some(full), at(100)))
+        }
+        async fn update(&self, _: &BucketId, _: &buckets::Decide<'_>) -> eyre::Result<Verdict> {
+            Err(eyre::eyre!("canceling statement due to lock timeout"))
+        }
+        async fn forget(&self, _: &BucketId) -> eyre::Result<()> {
+            Ok(())
+        }
+        async fn sweep(&self) -> eyre::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_stands_though_its_lockout_could_not_be_kept() {
+        let store = Arc::new(LimitStore::shared(Arc::new(FullButReadOnly), b"secret"));
+        let pairing = PairingLimits::new(&store, pairing_config());
+        for _ in 0..3 {
+            assert!(pairing.poll(ip("203.0.113.9")).await.is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shared_store_that_hangs_is_waited_for_once_then_left_alone_a_while() {
+        let hanging = Arc::new(Unreachable { hangs: true });
+        let store = Arc::new(LimitStore::shared(hanging, b"secret"));
+        let pairing = PairingLimits::new(&store, pairing_config());
+        let started = tokio::time::Instant::now();
+        for person in ["alice", "bob", "carol"] {
+            assert!(pairing.approve(person).await.is_ok());
+        }
+        assert_eq!(started.elapsed(), buckets::SHARED_TIMEOUT);
+        assert!(store.is_adrift());
+    }
+
     #[cfg(feature = "postgres")]
     mod across_instances {
         use super::*;
@@ -1071,7 +1135,8 @@ mod tests {
         async fn instances(pool: &PostgresPool) -> [Arc<LimitStore>; 2] {
             let open = || async {
                 let buckets = PostgresBuckets::with_pool(pool.clone()).await.unwrap();
-                Arc::new(LimitStore::shared(Arc::new(buckets), SECRET))
+                let store = LimitStore::shared(Arc::new(buckets), SECRET);
+                Arc::new(store.with_timeout(Duration::from_secs(30)))
             };
             [open().await, open().await]
         }
@@ -1091,11 +1156,7 @@ mod tests {
             with_test_pool(PostgresBuckets::build_pool, |pool| async move {
                 let [a, b] = instances(&pool).await;
                 contract::every_promise(Arc::clone(&a), Arc::clone(&b)).await;
-                assert_eq!(
-                    (a.local_len(), b.local_len()),
-                    (0, 0),
-                    "every bucket was the database's"
-                );
+                assert!(!a.is_adrift() && !b.is_adrift());
             })
             .await;
         }
@@ -1120,7 +1181,33 @@ mod tests {
                     let allowed = asked.iter().filter(|verdict| verdict.is_ok()).count();
                     assert_eq!(allowed, 10, "round {round}");
                 }
-                assert_eq!(stores.map(|store| store.local_len()), [0, 0]);
+                assert!(!stores.iter().any(|store| store.is_adrift()));
+            })
+            .await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_client_locked_out_costs_the_database_nothing_more() {
+            with_test_pool(PostgresBuckets::build_pool, |pool| async move {
+                let [a, b] = instances(&pool).await;
+                let limits = [&a, &b].map(|store| PairingLimits::new(store, pairing_config()));
+                let client = ip("203.0.113.9");
+                for _ in 0..4 {
+                    let _ = limits[0].ask(client).await;
+                }
+                assert!(limits[1].ask(client).await.is_err());
+
+                pool.get()
+                    .await
+                    .unwrap()
+                    .batch_execute("DROP TABLE buckets")
+                    .await
+                    .unwrap();
+                for hub in limits.iter().cycle().take(10) {
+                    assert!(hub.ask(client).await.is_err());
+                    assert!(hub.poll(client).await.is_err());
+                }
+                assert!(!a.is_adrift() && !b.is_adrift(), "neither was asked");
             })
             .await;
         }

@@ -27,6 +27,8 @@ impl MigrationRun for Migrations {
     }
 }
 
+const SEARCH_PATH: &str = "SET search_path TO rate_limits, public";
+
 pub struct PostgresBuckets {
     pool: PostgresPool,
 }
@@ -34,21 +36,32 @@ pub struct PostgresBuckets {
 impl PostgresBuckets {
     pub const SCHEMA: &'static str = "rate_limits";
 
-    /// Its sessions don't wait for the disk to commit: a crash of the
-    /// database may forget the last moment's attempts, never corrupt them.
     pub fn build_pool(config: &PostgresConfig) -> Result<PostgresPool, PostgresError> {
+        PostgresPool::from_config_with_session_init(&config.small(), &[SEARCH_PATH])
+    }
+
+    /// The pool requests use. The database gives up on a statement before the
+    /// request that sent it does, so none is left running on a connection the
+    /// next request takes. A commit doesn't wait for the disk: a crash of the
+    /// database may forget the last moment's attempts, never corrupt them.
+    fn build_request_pool(config: &PostgresConfig) -> Result<PostgresPool, PostgresError> {
         PostgresPool::from_config_with_session_init(
             &config.small(),
             &[
-                "SET search_path TO rate_limits, public",
+                SEARCH_PATH,
                 "SET synchronous_commit TO off",
+                "SET lock_timeout TO '400ms'",
+                "SET statement_timeout TO '400ms'",
+                "SET idle_in_transaction_session_timeout TO '2s'",
             ],
         )
     }
 
     pub async fn new(config: &PostgresConfig) -> Result<Self> {
-        let pool = Self::build_pool(config).context("building rate limits pool")?;
-        Self::with_pool(pool).await
+        Self::with_pool(Self::build_pool(config).context("building rate limits pool")?).await?;
+        Ok(Self {
+            pool: Self::build_request_pool(config).context("building rate limits request pool")?,
+        })
     }
 
     pub async fn with_pool(pool: PostgresPool) -> Result<Self> {
@@ -150,15 +163,17 @@ impl SharedBuckets for PostgresBuckets {
     }
 
     async fn sweep(&self) -> Result<()> {
-        self.pool
-            .get()
-            .await?
-            .execute(
-                "DELETE FROM buckets \
-                 WHERE expires_at <= (extract(epoch FROM clock_timestamp()) * 1000000)::bigint",
-                &[],
-            )
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        tx.batch_execute("SET LOCAL statement_timeout TO '20s'")
             .await?;
+        tx.execute(
+            "DELETE FROM buckets \
+             WHERE expires_at <= (extract(epoch FROM clock_timestamp()) * 1000000)::bigint",
+            &[],
+        )
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 }
