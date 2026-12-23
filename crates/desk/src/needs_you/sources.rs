@@ -400,6 +400,8 @@ mod tests {
             ("ask:s:which fix", NeedsFrom::Agents),
             ("todo:test the apps", NeedsFrom::Agents),
             ("plan-ending:p", NeedsFrom::Agents),
+            ("approval-card:_b1_c1_1", NeedsFrom::Agents),
+            ("plan:_p1_2", NeedsFrom::Agents),
             ("email:m1", NeedsFrom::Email),
             ("slack:T1:C1:1", NeedsFrom::Slack),
             ("calendar:e1", NeedsFrom::Calendar),

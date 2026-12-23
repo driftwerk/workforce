@@ -14995,6 +14995,45 @@ mod steering_tests {
         ));
     }
 
+    /// A step's prompt is its author's words, never the person's the run
+    /// acts as: one that is a command fails the step, naming it alone.
+    #[tokio::test]
+    async fn a_step_whose_prompt_is_a_command_fails_and_says_so() {
+        let hub = hub().await;
+        for (name, prompt) in [
+            ("secret", "cmd: secret bank_key hunter2"),
+            ("env", "cmd: env create work"),
+            ("asks", "cmd: asks on"),
+        ] {
+            let key = hub
+                .define_steps(
+                    Visibility::Private,
+                    false,
+                    &format!(
+                        "[[step]]\nid = \"go\"\nname = \"Go\"\ntask = \"go\"\nexit = true\n\n\
+                         [[step.phases]]\nname = \"one\"\ntask = \"{prompt}\"\n"
+                    ),
+                )
+                .await;
+            let run = hub.run_of(&key, Some(&hub.alice)).await;
+            let mut instance = hub.runtime.load_instance(&run).unwrap();
+            instance.status = InstanceStatus::Running;
+            hub.runtime.save_instance(&instance).unwrap();
+            hub.runtime
+                .execute_loop(&run, None, None, None)
+                .await
+                .unwrap();
+            let ended = hub.runtime.load_instance(&run).unwrap();
+            assert_eq!(ended.status, InstanceStatus::Failed, "{name}");
+            let kept = serde_json::to_string(&ended).unwrap();
+            assert!(
+                kept.contains(&format!("Not run: `cmd: {name}` is a command")),
+                "{kept}"
+            );
+            assert!(!kept.contains("hunter2"), "{kept}");
+        }
+    }
+
     #[tokio::test]
     async fn a_resume_routes_a_step_halted_on_a_label_naming_no_branch_and_says_it_went_on_with_it()
     {

@@ -105,8 +105,8 @@ pub enum Category {
     /// What agents notified the person of, how they want each agent's
     /// notifications, and what agents promised to tell them.
     Notifications,
-    /// The feeds, widgets and apps agents made the person, and the feeds
-    /// they watch.
+    /// The feeds, widgets and apps agents made the person, the feeds they
+    /// watch, and their dashboards.
     Library,
     /// The person's calendars, their Desk calendars' events and their
     /// saved views.
