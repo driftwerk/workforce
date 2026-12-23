@@ -764,7 +764,48 @@ mod tests {
     /// it waits.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_skills_connector_write_in_a_turn_is_asked_of_the_agents_owner() {
-        use workforce_agent::runner::{CURRENT_SESSION_KEY, CURRENT_USER_ID};
+        let (invoker, pending, owner) = routed_invoker();
+        let held = invoke_as(invoker, Some("scheduler:nightly")).await;
+        assert!(held.contains("waits for approval"), "{held}");
+        let rows = pending.pending_for(&owner, chrono::Utc::now()).unwrap();
+        let [row] = rows.as_slice() else {
+            panic!("one durable row for the owner: {rows:?}");
+        };
+        assert!(held.contains(&row.request_id), "{held}");
+        assert_eq!(row.tool_name, "linear.issue_create");
+        assert_eq!(row.agent_id, "allan");
+        assert_eq!(row.session_key, "scheduler:nightly");
+        assert_eq!(
+            row.source.as_ref().map(|s| (s.kind, s.name.as_str())),
+            Some((workforce_agent::runner::RunKind::Skill, "enabler"))
+        );
+        assert_eq!(pending.targets(&row.request_id).unwrap().len(), 1);
+    }
+
+    /// With no turn to resume (a workflow's tool step), nothing is parked:
+    /// the call is refused in words that say who can allow it.
+    #[tokio::test]
+    async fn a_skills_connector_write_with_no_turn_to_resume_is_refused_in_words() {
+        let (invoker, pending, owner) = routed_invoker();
+        let refused = invoke_as(invoker, None).await;
+        assert!(
+            refused.contains("which a skill cannot prompt for"),
+            "{refused}"
+        );
+        assert!(refused.contains("policy file"), "{refused}");
+        assert!(pending
+            .pending_for(&owner, chrono::Utc::now())
+            .unwrap()
+            .is_empty());
+    }
+
+    /// An invoker on a hub with no policy file whose asks route to the
+    /// returned owner through the returned store.
+    fn routed_invoker() -> (
+        Arc<HubSkillToolInvoker>,
+        Arc<dyn crate::hub_core::approvals::PendingApprovalStore>,
+        String,
+    ) {
         let registry = Arc::new(ToolRegistry::new());
         registry.register(Arc::new(Named("linear.issue_create")));
         let mut config = workforce_common::settings::WorkforceConfig::default();
@@ -790,40 +831,29 @@ mod tests {
                 },
             ),
         );
-        let held = tokio::task::spawn_blocking(move || {
-            CURRENT_USER_ID.sync_scope("scheduler".into(), || {
-                CURRENT_SESSION_KEY.sync_scope("scheduler:nightly".into(), || {
-                    invoker.invoke(
-                        &ctx(),
-                        &permission("linear.issue_create", &[]),
-                        &serde_json::json!({ "title": "t" }),
-                    )
-                })
+        (invoker, pending, owner)
+    }
+
+    /// What the skill is told of its `linear.issue_create` call, made for
+    /// the scheduler in `session` (none: no turn behind it).
+    async fn invoke_as(invoker: Arc<HubSkillToolInvoker>, session: Option<&'static str>) -> String {
+        use workforce_agent::runner::{CURRENT_SESSION_KEY, CURRENT_USER_ID};
+        tokio::task::spawn_blocking(move || {
+            let call = || {
+                invoker.invoke(
+                    &ctx(),
+                    &permission("linear.issue_create", &[]),
+                    &serde_json::json!({ "title": "t" }),
+                )
+            };
+            CURRENT_USER_ID.sync_scope("scheduler".into(), || match session {
+                Some(key) => CURRENT_SESSION_KEY.sync_scope(key.into(), call),
+                None => call(),
             })
         })
         .await
         .unwrap()
-        .unwrap_err();
-        assert!(held.contains("waits for approval"), "{held}");
-        let request_id = held
-            .split("request ")
-            .nth(1)
-            .and_then(|rest| rest.split(',').next())
-            .unwrap();
-        let row = pending.get(request_id).unwrap().expect("the durable row");
-        assert_eq!(row.tool_name, "linear.issue_create");
-        assert_eq!(row.agent_id, "allan");
-        assert_eq!(row.session_key, "scheduler:nightly");
-        assert_eq!(
-            row.source.map(|s| (s.kind, s.name)),
-            Some((
-                workforce_agent::runner::RunKind::Skill,
-                "enabler".to_string()
-            ))
-        );
-        let targets = pending.targets(request_id).unwrap();
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].approver_id, owner);
+        .unwrap_err()
     }
 
     struct Named(&'static str);
