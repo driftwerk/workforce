@@ -96,6 +96,8 @@ pub const SHARES_MAX: usize = 10;
 pub const ASKING_LASTS: TimeDelta = TimeDelta::hours(24);
 /// How long a No keeps a pair from asking again.
 pub const REFUSED_FOR: TimeDelta = TimeDelta::hours(24);
+/// How long after a revoke the person may take it back.
+pub const RESTORE_WITHIN: TimeDelta = TimeDelta::minutes(10);
 /// The furthest a pair's OK may run until.
 pub const UNTIL_MAX: TimeDelta = TimeDelta::days(366);
 /// How long a talk runs before it stops by itself, unless the person says.

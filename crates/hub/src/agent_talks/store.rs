@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use deadpool_postgres::{GenericClient, Transaction};
 use eyre::Context;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::Json;
 use tokio_postgres::Row;
 use tracing::warn;
@@ -16,7 +17,7 @@ use workforce_postgres::{
 use super::{
     backoff, message_of, refusal, scope_of, By, Choice, Counts, Grant, GrantView, Heard, Message,
     NewTalk, Passing, Scope, Settings, Speaker, Stop, Talk, TalkState, TalkView, ASKING_LASTS,
-    FAILURES_MAX, MESSAGES_MAX, REFUSED_FOR,
+    FAILURES_MAX, MESSAGES_MAX, REFUSED_FOR, RESTORE_WITHIN,
 };
 
 // Own directory, never a subdir of another embed root: refinery's
@@ -648,6 +649,44 @@ impl PgTalks {
         drop_queued(&tx, &stopped).await?;
         tx.commit().await?;
         Ok(stopped.len() as u64)
+    }
+
+    /// Takes back `person`'s revoke of grant `id`, made within
+    /// [`RESTORE_WITHIN`] of `now`: the pair allowed again as it was, unless
+    /// its date has passed or it has been allowed anew since. The talks the
+    /// revoke stopped stay stopped.
+    pub async fn restore(&self, person: &str, id: Uuid, now: DateTime<Utc>) -> Result<Grant> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let grant = tx
+            .query_opt(
+                "SELECT * FROM grants WHERE id = $1 AND person = $2 \
+                 AND revoked_at >= $3 FOR UPDATE",
+                &[&id, &person, &(now - RESTORE_WITHIN)],
+            )
+            .await?
+            .as_ref()
+            .map(grant_of)
+            .transpose()?
+            .ok_or(TalkError::NotFound)?;
+        if grant.until.is_some_and(|until| until <= now) {
+            return Err(TalkError::Refused("That OK's date has passed."));
+        }
+        let row = tx
+            .query_one(
+                "UPDATE grants SET revoked_at = NULL WHERE id = $1 RETURNING *",
+                &[&id],
+            )
+            .await
+            .map_err(|e| match e.code() {
+                Some(&SqlState::UNIQUE_VIOLATION) => {
+                    TalkError::Refused("The pair has been allowed anew since.")
+                }
+                _ => TalkError::Pg(e),
+            })?;
+        let restored = grant_of(&row)?;
+        tx.commit().await?;
+        Ok(restored)
     }
 
     /// `person`'s grants not revoked, newest first, as of `now`.

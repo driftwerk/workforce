@@ -177,6 +177,7 @@ All are the person's own and merged in `desk_driver::mount` through `hardened`. 
 - `POST /api/desk/agent-talks/{id}/stop` and `/resume`.
 - `GET /api/desk/agent-grants`: the person's pairs, each with what they talked about (the purposes of its last three talks) and when they last talked.
 - `DELETE /api/desk/agent-grants/{id}`: revoke, or remove a once grant. Stops that pair's open talks.
+- `POST /api/desk/agent-grants/{id}/restore`: Settings' Undo, within 10 minutes of a revoke (`RESTORE_WITHIN`). The grant is active again as it was, unless its date has passed or the pair has been allowed anew since (422, in words). The talks the revoke stopped stay stopped.
 - `GET|PUT /api/desk/agent-talks/settings`.
 
 Every change sends `DeskSignal::Talks` ("talks_changed", feature `desk.talks`, personal) to the person's links on every replica. The hello declares `desk.talks` when the store is installed.

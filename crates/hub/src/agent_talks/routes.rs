@@ -7,7 +7,8 @@
 //!   hub linked (`409 hub_not_linked`, so Desk links it first).
 //! - `POST /api/desk/agent-talks/{id}/say` `{text}`: they step in.
 //! - `POST /api/desk/agent-talks/{id}/stop` and `/resume`.
-//! - `GET /api/desk/agent-grants`, `DELETE /api/desk/agent-grants/{id}`.
+//! - `GET /api/desk/agent-grants`, `DELETE /api/desk/agent-grants/{id}`, and
+//!   `POST /api/desk/agent-grants/{id}/restore` to take a revoke back.
 //! - `GET|PUT /api/desk/agent-talks/settings`.
 
 use std::sync::Arc;
@@ -49,6 +50,7 @@ pub fn router(state: Arc<GatewayState>, desk: Desk, store: Option<Arc<PgTalks>>)
         .route("/api/desk/agent-talks/{id}/resume", post(resume))
         .route("/api/desk/agent-grants", get(grants))
         .route("/api/desk/agent-grants/{id}", delete(revoke))
+        .route("/api/desk/agent-grants/{id}/restore", post(restore))
         .with_state(Arc::new(Routes { state, desk, store }))
 }
 
@@ -244,6 +246,12 @@ async fn revoke(State(r): S, h: HeaderMap, Path(id): Path<Uuid>, Query(q): Query
     let (person, store) = reader!(r, h, q);
     let revoked = store.revoke(&person, id, Utc::now()).await;
     told(&person, "stopped", revoked).await
+}
+
+async fn restore(State(r): S, h: HeaderMap, Path(id): Path<Uuid>, Query(q): Query<Q>) -> Response {
+    let (person, store) = reader!(r, h, q);
+    let restored = store.restore(&person, id, Utc::now()).await;
+    told(&person, "grant", restored).await
 }
 
 async fn read_settings(State(r): S, h: HeaderMap, Query(q): Query<Q>) -> Response {
