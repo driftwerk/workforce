@@ -117,7 +117,9 @@ fn settled_of(
 ) -> Option<How> {
     let id: Uuid = item.dedupe_key.strip_prefix(LEFT_KEY)?.parse().ok()?;
     match sessions.iter().find(|s| s.id == id) {
-        None => Some(How::Gone("the session closed.".into())),
+        None => Some(How::Gone(
+            "the session closed, or a group's own boss has it now.".into(),
+        )),
         Some(_) if back(id).is_some_and(|at| at > item.opened_at) => {
             Some(How::Outside("you went back to it.".into()))
         }
@@ -212,7 +214,7 @@ impl Collector for Stalled<'_> {
             .filter(|s| s.stalled(looking.now))
             .map(|s| found(s, looking.now))
             .collect();
-        let (found, cursor) = Seen::of(looking.cursor).fresh(waiting);
+        let (found, cursor) = Seen::of(looking.cursor).fresh(waiting, |_| false);
         Ok(Looked {
             found,
             settled,
@@ -309,7 +311,9 @@ mod tests {
         );
         assert_eq!(
             settled_of(&item_of(&left), &[], none),
-            Some(How::Gone("the session closed.".into()))
+            Some(How::Gone(
+                "the session closed, or a group's own boss has it now.".into()
+            ))
         );
         let working = Session {
             state: SessionState::Working,

@@ -39,8 +39,8 @@ pub(crate) enum Refused {
 
 /// The trust `person` may give for `rows`, the requests of one batch: its
 /// agent's calls of its tool on its connection, when every one is the
-/// person's own ask, asked of them alone, and trustable on the agent's own
-/// tools.
+/// person's own ask or a system job's, asked of them alone, and trustable
+/// on the agent's own tools.
 pub(crate) fn offered(
     registry: &AgentRegistry,
     store: &dyn PendingApprovalStore,
@@ -57,7 +57,7 @@ pub(crate) fn offered(
     let connections = rows
         .iter()
         .map(|row| {
-            (row.requester_id == person
+            (super::router::person(&row.requester_id).is_none_or(|requester| requester == person)
                 && row.agent_id == first.agent_id
                 && row.tool_name == first.tool_name
                 && theirs_alone(row))
@@ -76,8 +76,8 @@ pub(crate) fn offered(
 }
 
 /// The requests still waiting that `trust` covers, by id: each its
-/// person's own, asked of them alone, that the same trust would be given
-/// for. A trust given settles them too, so what the person said not to be
+/// person's own or a system job's, asked of them alone, that the same
+/// trust would be given for. A trust given settles them too, so what the person said not to be
 /// asked again today no longer waits on them anywhere.
 pub(crate) fn covered(
     registry: &AgentRegistry,
@@ -280,9 +280,10 @@ mod tests {
         );
     }
 
-    /// A person may trust only their own asks of an action its tool
-    /// declares undoable, on its connection; the grant lasts till their
-    /// midnight and is kept in the audit log.
+    /// A person may trust only their own asks, or a system job's asked of
+    /// them alone, of an action its tool declares undoable, on its
+    /// connection; the grant lasts till their midnight and is kept in the
+    /// audit log.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_trust_is_given_only_for_a_persons_own_undoable_asks() {
         use super::testing::{Books, EXPLAIN};
@@ -325,7 +326,8 @@ mod tests {
         asked("notes", "notes.page_create", "p1");
         asked("remove", "books.explanation_remove", "p1");
         asked("unexplain", "books.explanation_unexplain", "p1");
-        asked("theirs", EXPLAIN, "p9");
+        asked("theirs", EXPLAIN, &uuid::Uuid::new_v4().to_string());
+        asked("job", EXPLAIN, "scheduler");
         asked("shared", EXPLAIN, "p1");
         let shared = store.in_batch("shared", "p1").unwrap();
         store
@@ -343,6 +345,13 @@ mod tests {
             }
         );
         assert_eq!(zone, london);
+        assert_eq!(
+            offer(&registry, &store, "p1", "job", "Europe/London")
+                .unwrap()
+                .0,
+            trust,
+            "a system job's ask of its owner alone is theirs to trust"
+        );
         assert!(matches!(
             offer(&registry, &store, "p2", "books", "Europe/London"),
             Err(Refused::NotAnApprover)
@@ -357,10 +366,9 @@ mod tests {
             );
         }
         let now = Utc::now();
-        let mut want: Vec<String> = store
-            .in_batch("books", "p1")
-            .unwrap()
+        let mut want: Vec<String> = ["books", "job"]
             .into_iter()
+            .flat_map(|batch| store.in_batch(batch, "p1").unwrap())
             .map(|row| row.request_id)
             .collect();
         want.sort();
@@ -368,7 +376,7 @@ mod tests {
         covers.sort();
         assert_eq!(
             covers, want,
-            "a trust covers the person's own asks of its action alone, not another approver's or another person's"
+            "a trust covers the asks of its action that are the person's alone, theirs or a system job's, not another approver's or another person's"
         );
         let until = grant(&store, &service.telemetry_store, &trust, zone, now).unwrap();
         assert_eq!(until, next_midnight(now, london));

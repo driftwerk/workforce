@@ -103,12 +103,12 @@ impl Message {
         self.user_id.as_deref() == Some(me)
     }
 
-    /// Whether `reply`, the person's, answers it: after it, in its DM, or
-    /// in its thread.
-    fn answered_by(&self, reply: &Message) -> bool {
-        reply.channel_id == self.channel_id
-            && ts_key(&reply.ts) > ts_key(&self.ts)
-            && (self.dm || reply.thread() == self.thread())
+    /// Whether it, the person's, answers the message at `ts` in `thread`
+    /// of `channel`: after it, in its DM, or in its thread.
+    fn answers(&self, channel: &str, thread: &str, ts: &str) -> bool {
+        self.channel_id == channel
+            && ts_key(&self.ts) > ts_key(ts)
+            && (self.dm || self.thread() == thread)
     }
 }
 
@@ -221,12 +221,14 @@ fn page_of(output: &Value) -> Result<(Vec<Message>, Option<String>), String> {
 }
 
 /// The messages `query` finds, newest first, at most `pages` pages back,
-/// stopping at one no newer than `back_to`; and whose token searched.
+/// stopping at one no newer than `back_to`; and, when `whose`, whose token
+/// searched, asked of its first page only.
 async fn search(
     tools: Tools<'_>,
     query: &str,
     pages: usize,
     back_to: Option<(u64, u64)>,
+    whose: bool,
 ) -> Result<(Vec<Message>, Option<String>), String> {
     let mut found = Vec::new();
     let mut me = None;
@@ -235,7 +237,10 @@ async fn search(
         let output = tools
             .call(
                 "slack.search_messages",
-                json!({"query": query, "count": SEARCHED, "newest_first": true, "cursor": page}),
+                json!({
+                    "query": query, "count": SEARCHED, "newest_first": true, "cursor": page,
+                    "me": whose && me.is_none()
+                }),
             )
             .await
             .map_err(failed)?;
@@ -286,8 +291,14 @@ impl Collector for Slack {
         let first = (looking.now - FIRST_LOOK).timestamp().max(0).unsigned_abs();
         let from = cursor.ts.as_deref().map_or((first, 0), ts_key);
         let since = after(cursor.ts.as_deref().into_iter(), looking.now);
-        let (mut messages, me) =
-            search(looking.tools, &format!("after:{since}"), PAGES, Some(from)).await?;
+        let (mut messages, me) = search(
+            looking.tools,
+            &format!("after:{since}"),
+            PAGES,
+            Some(from),
+            true,
+        )
+        .await?;
         let me = me.ok_or("Slack couldn't say whose token searched.")?;
         if !open.is_empty() {
             let since = after(open.iter().map(|(_, k)| k.ts.as_str()), looking.now);
@@ -296,22 +307,17 @@ impl Collector for Slack {
                 &format!("from:<@{me}> after:{since}"),
                 1,
                 None,
+                false,
             )
             .await?;
             messages.extend(replies.into_iter().filter(|r| r.by(&me)));
         }
-        messages.sort_by_key(|m| ts_key(&m.ts));
+        messages.sort_by_key(|m| (ts_key(&m.ts), m.channel_id.clone()));
         messages.dedup_by(|a, b| a.channel_id == b.channel_id && a.ts == b.ts);
         let mine: Vec<&Message> = messages.iter().filter(|m| m.by(&me)).collect();
         let settled: Vec<Settled> = open
             .iter()
-            .filter(|(_, k)| {
-                mine.iter().any(|r| {
-                    r.channel_id == k.channel
-                        && ts_key(&r.ts) > ts_key(&k.ts)
-                        && (r.dm || r.thread() == k.thread)
-                })
-            })
+            .filter(|(_, k)| mine.iter().any(|r| r.answers(&k.channel, &k.thread, &k.ts)))
             .map(|(item, _)| Settled {
                 item: *item,
                 how: How::Outside("you replied.".into()),
@@ -323,7 +329,9 @@ impl Collector for Slack {
                 let at = ts_key(&m.ts);
                 (at > from || (cursor.ts.is_none() && at >= from))
                     && wanted(m, &me, &looking.setting.scope)
-                    && !mine.iter().any(|r| m.answered_by(r))
+                    && !mine
+                        .iter()
+                        .any(|r| r.answers(&m.channel_id, m.thread(), &m.ts))
             })
             .collect();
         let things: Vec<Thing<&Message>> = new
@@ -570,10 +578,16 @@ mod tests {
         .unwrap();
         let sources: Vec<&str> = looked.found.iter().map(|f| f.source.as_str()).collect();
         assert_eq!(sources, ["Slack message from u_bo"]);
+        let pages = t.called("slack.search_messages");
         assert_eq!(
-            t.called("slack.search_messages").len(),
+            pages.len(),
             2,
             "it stops at the page that reaches the last read"
+        );
+        assert_eq!(
+            (pages[0]["me"].clone(), pages[1]["me"].clone()),
+            (json!(true), json!(false)),
+            "whose token searched is asked once"
         );
         assert_eq!(looked.cursor["ts"], json!(ts(100)));
     }

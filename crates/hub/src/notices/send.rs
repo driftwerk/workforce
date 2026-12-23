@@ -307,7 +307,8 @@ fn shown(taken: Notice, needs: Option<NeedsRef>) -> DeskNotification {
 }
 
 /// Whether `shown` pops up an item whose words are the person's own (their
-/// mail): it is shown in Desk only, never copied to Slack or said aloud.
+/// mail, their Slack messages): it is shown in Desk only, never copied to
+/// Slack or said aloud.
 fn private(shown: &DeskNotification) -> bool {
     shown
         .needs_kind
@@ -437,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_mail_s_popup_stays_in_desk() {
+    fn only_a_mail_s_or_a_message_s_popup_stays_in_desk() {
         let popup = |kind: Option<&str>| DeskNotification {
             id: Uuid::new_v4(),
             title: "Can you sign the lease?".into(),
@@ -448,6 +449,7 @@ mod tests {
             needs_kind: kind.map(str::to_string),
         };
         assert!(private(&popup(Some("email"))));
+        assert!(private(&popup(Some("message"))));
         assert!(!private(&popup(Some("decision"))));
         assert!(!private(&popup(None)));
     }
