@@ -1219,6 +1219,24 @@ impl CrewHub {
         link: Option<&str>,
         outside: Option<String>,
     ) -> Result<(ServedStatus, Value), String> {
+        match super::conversing::cleans_up(tool, input) {
+            true => Box::pin(self.served_cleanup(input, g, o, boss, link, outside)).await,
+            false => Box::pin(self.served_one(tool, input, g, o, boss, link, outside)).await,
+        }
+    }
+
+    /// [`Self::served_act`] of a call that names what it acts on.
+    #[allow(clippy::too_many_arguments)]
+    async fn served_one(
+        self: &Arc<Self>,
+        tool: &'static str,
+        input: &Value,
+        g: &Grant,
+        o: &Oversight,
+        boss: &str,
+        link: Option<&str>,
+        outside: Option<String>,
+    ) -> Result<(ServedStatus, Value), String> {
         let mut order = super::assignments::Order::of(input);
         // A call the home relayed is kept as an assignment at the home; one
         // of a boss served from its own hub, here.
@@ -1228,9 +1246,6 @@ impl CrewHub {
             .map(str::trim)
             .filter(|r| !r.is_empty())
             .ok_or("Give the reason: the person reads it in Activity.")?;
-        if super::conversing::cleans_up(tool, input) {
-            return Box::pin(self.served_cleanup(input, g, o, boss, link, outside)).await;
-        }
         let mut kept = input.clone();
         if let Some(o) = kept.as_object_mut() {
             o.remove("ticket_id");
@@ -1433,7 +1448,7 @@ impl CrewHub {
                 let outside = outside.clone();
                 async move {
                     let closed = super::apart(|| {
-                        self.served_act(super::closing::TOOL, &one, g, o, boss, link, outside)
+                        self.served_one(super::closing::TOOL, &one, g, o, boss, link, outside)
                     })
                     .await;
                     (id, closed)
