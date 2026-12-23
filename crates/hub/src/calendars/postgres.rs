@@ -400,7 +400,8 @@ impl CalendarStore for PostgresCalendars {
             .query_opt(
                 &format!(
                     "UPDATE calendars AS c SET name = COALESCE($3, name), \
-                       colour = COALESCE($4, colour), shown = COALESCE($5, shown), updated_at = $6 \
+                       colour = COALESCE($4, colour), shown = COALESCE($5, shown), \
+                       agent = COALESCE($7, agent), updated_at = $6 \
                      WHERE id = $1 AND owner = $2 RETURNING {CALENDAR}"
                 ),
                 &[
@@ -410,6 +411,7 @@ impl CalendarStore for PostgresCalendars {
                     &change.colour,
                     &change.shown,
                     &at,
+                    &change.agent,
                 ],
             )
             .await?
@@ -458,7 +460,10 @@ impl CalendarStore for PostgresCalendars {
                        SELECT * FROM events WHERE calendar = ANY($1) AND series IS NULL AND ( \
                          (starts_at IS NOT NULL AND starts_at < $3 AND (rrule IS NOT NULL OR ends_at > $2)) \
                          OR (start_date IS NOT NULL AND start_date <= $5 \
-                             AND (rrule IS NOT NULL OR end_date >= $4)))) \
+                             AND (rrule IS NOT NULL OR end_date >= $4)) \
+                         OR id IN (SELECT series FROM events WHERE calendar = ANY($1) \
+                           AND series IS NOT NULL AND ((starts_at < $3 AND ends_at > $2) \
+                             OR (start_date <= $5 AND end_date >= $4))))) \
                      SELECT {EVENT} FROM masters e \
                      UNION ALL \
                      SELECT {EVENT} FROM events e WHERE e.series IN (SELECT id FROM masters)"
@@ -680,6 +685,7 @@ impl CalendarStore for PostgresCalendars {
         let row = match settled {
             Settled::Fetched {
                 events,
+                note,
                 etag,
                 modified,
                 at,
@@ -689,11 +695,12 @@ impl CalendarStore for PostgresCalendars {
                 conn.query_opt(
                     "WITH was AS (SELECT fingerprint, error FROM ics_snapshots \
                                   WHERE calendar = $1 FOR UPDATE) \
-                     UPDATE ics_snapshots s SET events = $2, fingerprint = $3, error = NULL, \
+                     UPDATE ics_snapshots s SET events = $2, fingerprint = $3, error = $8, \
                        failures = 0, etag = $4, modified = $5, fetched_at = $6, next_at = $7, \
                        lease_until = NULL \
                      FROM was WHERE s.calendar = $1 \
-                     RETURNING (was.fingerprint IS DISTINCT FROM $3 OR was.error IS NOT NULL) AS changed",
+                     RETURNING (was.fingerprint IS DISTINCT FROM $3 \
+                       OR was.error IS DISTINCT FROM $8) AS changed",
                     &[
                         &id,
                         &serde_json::to_value(events)?,
@@ -702,6 +709,7 @@ impl CalendarStore for PostgresCalendars {
                         modified,
                         at,
                         next_at,
+                        note,
                     ],
                 )
                 .await?
@@ -773,6 +781,17 @@ impl OwnedRows for PostgresCalendars {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
         changer(&tx, &[from, into]).await?;
+        tx.execute(
+            "UPDATE views v SET calendars = ARRAY( \
+               SELECT COALESCE(o.id, u.id) FROM unnest(v.calendars) WITH ORDINALITY AS u(id, n) \
+               LEFT JOIN calendars c ON c.id = u.id AND c.kind <> 'desk' \
+               LEFT JOIN calendars o ON o.owner = $2 AND o.kind = c.kind \
+                 AND o.account = c.account AND o.remote = c.remote \
+               ORDER BY u.n) \
+             WHERE v.owner = $1",
+            &[&from, &into],
+        )
+        .await?;
         tx.execute(
             "DELETE FROM calendars c WHERE owner = $1 AND kind <> 'desk' AND EXISTS ( \
                SELECT 1 FROM calendars o WHERE o.owner = $2 AND o.kind = c.kind \

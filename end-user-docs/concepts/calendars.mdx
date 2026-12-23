@@ -19,7 +19,9 @@ A calendar comes from one of these places:
   The hub checks it every 15 minutes, hour or day, and keeps what it gave in
   Postgres. Only one replica checks a link at a time. A link that fails keeps
   showing what it last gave, says why, and waits longer before each new try,
-  up to a day.
+  up to a day. Links from Outlook and Exchange, which name time zones the
+  Windows way, are read in the right zone; a zone the hub doesn't know is read
+  as UTC and said beside the calendar.
 
 Calendars on the Mac and iCloud come in later releases of this feature.
 
@@ -39,7 +41,8 @@ slot is given only when everyone is free.
 ## Repeating events
 
 A repeating Desk event can be changed or removed for one occurrence, that
-occurrence and those after it, or every occurrence. Times keep to the event's
+occurrence and those after it, or every occurrence. On Google, an agent
+changes one occurrence or, asked for every occurrence, the whole series. Times keep to the event's
 time zone, so a weekly 09:00 meeting stays at 09:00 across a clock change.
 
 ## Asking first
@@ -60,10 +63,10 @@ a Library feed that reads them can't be shared.
 | `calendar.list` | Lists the person's calendars and views; with `google: true`, the Google calendars they could add. |
 | `calendar.events` | Reads what the calendars show between two times. |
 | `calendar.free_time` | Finds free time, with teammates' Google free/busy. |
-| `calendar.connect` | Adds a Desk calendar, a Google calendar or a calendar link. |
+| `calendar.connect` | Adds a Desk calendar, a Google calendar or a calendar link; given only a Google account, lists its calendars. |
 | `calendar.change` | Renames, recolours, shows, hides or removes a calendar. |
 | `calendar.save_view` | Keeps, changes or removes a view. |
-| `calendar.create_event` | Puts an event on a calendar, inviting people on Google. |
+| `calendar.create_event` | Puts an event on a calendar, inviting people on Google, or holds the time (busy, with no guests). |
 | `calendar.update_event` | Changes an event, or some occurrences of a repeating one. |
 | `calendar.delete_event` | Removes an event, or some occurrences of a repeating one. |
 

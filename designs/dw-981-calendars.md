@@ -277,13 +277,14 @@ Merged in `desk_routes`, authenticated by `HubConversations::person`, on the per
 | `POST /api/desk/calendars` | Body `{desk:{name,colour}}`, `{google:{account,calendar,name?,colour?}}` or `{ics:{url,name,every_secs}}`. `{ calendar }` |
 | `PATCH /api/desk/calendars/{id}` | `{name?, colour?, shown?}` → `{ calendar }` |
 | `DELETE /api/desk/calendars/{id}` | Removes it (a Desk calendar's events with it). |
-| `GET /api/desk/calendars/google` | `{ accounts: [{ account, email?, problem?, calendars: [{ id, name, colour, writable, primary, added? }] }] }`: each Google connection the boss agent can use, and its calendars. |
+| `GET /api/desk/calendars/google` | `{ accounts: [{ account, problem?, calendars: [{ id, name, colour, writable, primary, added? }] }] }`: each Google connection the boss agent can use, and its calendars. |
 | `GET /api/desk/calendars/events?from&to&zone&view?` | `{ occurrences, problems: [{calendar, said}], cut }` |
 | `POST /api/desk/calendars/free` | `{ from, to, zone, minutes, day_start?, day_end?, weekends?, view? }` → `{ slots }` |
 | `POST /api/desk/calendars/{id}/events` | Create on a Desk calendar. `{ occurrence }` |
 | `PATCH /api/desk/calendars/{id}/events/{event}` | `{ title?, when?, notes?, location?, busy?, rrule?, scope?, occurrence?, revision }`, compare-and-swapped on `revision`. |
-| `DELETE /api/desk/calendars/{id}/events/{event}?scope&occurrence` | Delete on a Desk calendar. |
-| `POST /api/desk/calendars/views`, `PATCH/DELETE …/views/{id}` | Saved views. |
+| `DELETE /api/desk/calendars/{id}/events/{event}?scope&occurrence&revision` | Delete on a Desk calendar. |
+| `POST /api/desk/calendars/{id}/events/{event}/restore` | `{ occurrence }`: brings back one occurrence deleted on its own (Undo). |
+| `POST /api/desk/calendars/views`, `PATCH/DELETE …/views/{id}` | Saved views; a PATCH changes only the `name` or `calendars` it gives. |
 | `POST /api/desk/calendars/act` | Phase 4: a UI write to a connected calendar. |
 
 Every write signals `DeskSignal::Calendars` (`calendars_changed`, feature `desk.calendars`) to the owner, through `session_push` over NATS to every replica's `/ws/desk` links. Desk reads the window again on that signal, on focus, and every 60 s while Calendars is open (Google and CalDAV changes made elsewhere have no push).

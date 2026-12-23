@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use rrule::{RRuleSet, Tz as RTz};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -218,6 +218,15 @@ fn starts(
     rule: &Rule,
     window: &Window,
 ) -> Result<(Vec<DateTime<Utc>>, bool), String> {
+    starts_upto(event, rule, window, MAX_OCCURRENCES)
+}
+
+fn starts_upto(
+    event: &Event,
+    rule: &Rule,
+    window: &Window,
+    most: u16,
+) -> Result<(Vec<DateTime<Utc>>, bool), String> {
     let tz = zone_of(event.when);
     let first = event.when.key().with_timezone(&tz);
     let dtstart = match tz {
@@ -229,7 +238,7 @@ fn starts(
         _ => format!("DTSTART:{}", first.format("%Y%m%dT%H%M%SZ")),
     };
     let text = std::iter::once(dtstart)
-        .chain(rule.lines.iter().map(|l| line(l)))
+        .chain(rule.lines.iter().map(|l| until_in_utc(&line(l), tz)))
         .collect::<Vec<_>>()
         .join("\n");
     let set = RRuleSet::from_str(&text).map_err(|e| e.to_string())?;
@@ -240,8 +249,8 @@ fn starts(
     let reach = event.when.length() + Duration::days(1);
     let after = (window.from - reach).with_timezone(&tz);
     let before = (window.to + Duration::days(1)).with_timezone(&tz);
-    let found = set.after(after).before(before).all(MAX_OCCURRENCES);
-    let cut = found.limited && found.dates.len() >= usize::from(MAX_OCCURRENCES);
+    let found = set.after(after).before(before).all(most);
+    let cut = found.limited && found.dates.len() >= usize::from(most);
     Ok((
         found
             .dates
@@ -250,6 +259,41 @@ fn starts(
             .collect(),
         cut,
     ))
+}
+
+/// `line` with its `UNTIL` in UTC, as the parser takes it beside a start
+/// in a zone: a bare date lasts to the end of that day, a floating time is
+/// read in `tz`.
+fn until_in_utc(line: &str, tz: RTz) -> String {
+    let Some(rule) = line.strip_prefix("RRULE:") else {
+        return line.to_string();
+    };
+    let zone = match tz {
+        RTz::Tz(zone) => Zone(zone),
+        _ => Zone::UTC,
+    };
+    let utc = |value: &str| -> Option<String> {
+        let at = match value.len() {
+            8 => NaiveDate::parse_from_str(value, "%Y%m%d")
+                .ok()
+                .map(|d| zone.midnight(d + Duration::days(1)) - Duration::seconds(1))?,
+            15 => chrono::NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S")
+                .ok()
+                .map(|t| zone.at(t.date(), t.time()))?,
+            _ => return None,
+        };
+        Some(at.format("%Y%m%dT%H%M%SZ").to_string())
+    };
+    let parts: Vec<String> = rule
+        .split(';')
+        .map(|part| match part.split_once('=') {
+            Some((name, value)) if name.eq_ignore_ascii_case("UNTIL") => {
+                utc(value).map_or_else(|| part.to_string(), |v| format!("UNTIL={v}"))
+            }
+            _ => part.to_string(),
+        })
+        .collect();
+    format!("RRULE:{}", parts.join(";"))
 }
 
 /// A rule line as the parser takes it: `RRULE:` when it names none.
@@ -269,8 +313,16 @@ fn line(text: &str) -> String {
 
 /// `text` as a rule line for a series at `when`, or why it can't repeat so.
 pub fn checked_line(when: When, text: &str) -> Result<String, String> {
+    let ruled = line(text);
+    let only_a_rule = ruled
+        .strip_prefix("RRULE:")
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains(':'))
+        && !ruled.chars().any(char::is_control);
+    if !only_a_rule {
+        return Err("Give one repeat rule, like FREQ=WEEKLY;BYDAY=MO.".into());
+    }
     let rule = Rule {
-        lines: vec![line(text)],
+        lines: vec![ruled],
         ..Rule::default()
     };
     let window = Window {
@@ -279,8 +331,19 @@ pub fn checked_line(when: When, text: &str) -> Result<String, String> {
         zone: Zone::UTC,
     };
     starts(&probe(when), &rule, &window)
-        .map(|_| line(text))
+        .map(|_| rule.lines.concat())
         .map_err(|e| format!("That repeat can't be read ({e}); use one like FREQ=WEEKLY;BYDAY=MO."))
+}
+
+/// Whether `key` names an occurrence of a series at `when` repeating by
+/// `rule`.
+pub fn occurs(when: When, rule: &Rule, key: DateTime<Utc>) -> bool {
+    let window = Window {
+        from: key,
+        to: key + Duration::seconds(1),
+        zone: Zone::UTC,
+    };
+    starts(&probe(when), rule, &window).is_ok_and(|(keys, _)| keys.contains(&key))
 }
 
 fn probe(when: When) -> Event {
@@ -356,7 +419,8 @@ pub fn split(
                 to: key,
                 zone: Zone::UTC,
             };
-            let before = starts(&probe(when), &rule, &window)?
+            let most = u16::try_from(n).unwrap_or(u16::MAX);
+            let before = starts_upto(&probe(when), &rule, &window, most)?
                 .0
                 .into_iter()
                 .filter(|k| *k < key)

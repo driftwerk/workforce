@@ -94,16 +94,21 @@ pub async fn refresh(store: &dyn CalendarStore, fetch: &dyn Fetch, due: Due) -> 
                 modified,
             } => {
                 let (events, unknown) = ics::parse(&text)?;
-                if !unknown.is_empty() {
-                    tracing::debug!(target: "calendars", zones = ?unknown, "a calendar link names time zones read as UTC");
-                }
-                Ok(Some((events, etag, modified)))
+                let note = (!unknown.is_empty()).then(|| {
+                    format!(
+                        "It names time zones Desk doesn't know ({}), so their times are read as \
+                         UTC.",
+                        unknown.join(", ")
+                    )
+                });
+                Ok(Some((events, note, etag, modified)))
             }
         }
     };
     let settled = match read.await {
-        Ok(Some((events, etag, modified))) => Settled::Fetched {
+        Ok(Some((events, note, etag, modified))) => Settled::Fetched {
             events,
+            note,
             etag,
             modified,
             at,
