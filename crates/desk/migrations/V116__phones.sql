@@ -1,9 +1,9 @@
 -- The phones people paired with this computer, and the offers they are
 -- paired from (DW-1074). A removed phone may do and sign nothing from that
--- moment, but keeps its link key and pass until it has been told, or for 30
--- days, so that it can be; then the relay forgets its pass and so does its
--- row. An offer keeps the key its phone's handshake is made with, never the QR
--- code's secret, and only while it may be claimed.
+-- moment. Its row and link key stay, so it is known as removed; its relay
+-- pass goes once it has been told, or after 30 days. An offer keeps the key
+-- its phone's handshake is made with, never the QR code's secret, and no
+-- longer than until it is claimed or, expired and of no use, next swept.
 -- Additive: new tables.
 CREATE TABLE desk_phones (
     id           UUID        PRIMARY KEY,

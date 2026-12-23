@@ -294,13 +294,10 @@ impl DeskStore {
         }
         tx.execute(
             "UPDATE desk_phones \
-             SET removed_at = coalesce(removed_at, now()), told_at = coalesce(told_at, now()), \
-               approval_key = NULL, may_run = false, pass_hash = nullif(pass_hash, $2) \
-             WHERE link_key = $1 AND (told_at IS NULL OR pass_hash = $2)",
-            &[
-                &new.link_key.as_bytes().as_slice(),
-                &new.pass.hash().as_slice(),
-            ],
+             SET removed_at = coalesce(removed_at, now()), told_at = now(), \
+               approval_key = NULL, may_run = false \
+             WHERE link_key = $1 AND told_at IS NULL",
+            &[&new.link_key.as_bytes().as_slice()],
         )
         .await
         .context("ending a phone's earlier pairing")?;
@@ -920,11 +917,7 @@ mod tests {
             let new = new_phone(true);
             let bystander = paired(&store, PERSON, &new_phone(true)).await;
             let first = paired(&store, PERSON, &new).await;
-            let fresh = NewPhone {
-                link_key: new.link_key,
-                ..new_phone(true)
-            };
-            let again = paired(&store, PERSON, &fresh).await;
+            let again = paired(&store, PERSON, &new).await;
             assert_eq!(store.phone_standing(first.id).await.unwrap(), None);
             let theirs = paired(&store, OTHER, &new).await;
             assert_eq!(
@@ -935,8 +928,8 @@ mod tests {
             let over = store.phone_passes_over().await.unwrap();
             assert_eq!(
                 over.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-                [again.id],
-                "an earlier pass goes, unless it is the one it has now"
+                [first.id, again.id],
+                "its earlier passes go"
             );
             assert_eq!(
                 store.phones(PERSON).await.unwrap(),
