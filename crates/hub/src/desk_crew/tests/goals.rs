@@ -650,6 +650,7 @@ async fn adding_tickets_to_an_agreed_plan_waits_unless_the_persons_words_agree()
                 .unwrap()
         };
 
+        let approved_before = d.plan(id).await.unwrap().summary.plan.approved_at;
         let r = update(json!({ "plan_id": id.to_string(), "why": "The lint step fails too.",
             "tickets": [{ "key": key, "folder": folder }, { "title": "Fix the lint step", "folder": folder }] }))
         .await;
@@ -675,6 +676,10 @@ async fn adding_tickets_to_an_agreed_plan_waits_unless_the_persons_words_agree()
         let p = d.plan(id).await.unwrap();
         assert_eq!(p.tickets.len(), 2);
         assert_eq!(p.summary.plan.agreed.as_deref(), Some("keep the docs build green"), "the goal's agreement stays");
+        assert!(
+            p.summary.plan.approved_at > approved_before,
+            "approved on the person's words, as their own approval (DW-983)"
+        );
         let lint = key_of("Fix the lint step").await;
 
         person_says(&overseer, "Also add a ticket to fix the link checker");
