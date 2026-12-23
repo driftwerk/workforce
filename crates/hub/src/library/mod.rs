@@ -3,6 +3,7 @@
 //! beside it, fetched by one replica at a time and shared by all of them,
 //! and every Desk watching it is told when it changes.
 
+pub mod builtin;
 pub mod feed;
 pub mod frame;
 pub mod memory;
@@ -12,6 +13,8 @@ pub mod postgres;
 pub mod refresh;
 #[cfg(feature = "postgres")]
 pub mod routes;
+#[cfg(feature = "postgres")]
+pub mod streams;
 pub mod tools;
 pub mod widget;
 
@@ -280,13 +283,13 @@ pub fn installed() -> Option<Arc<dyn LibraryStore>> {
     INSTALLED.get().cloned()
 }
 
-/// Opens the hub's Library once: Postgres when it is on, else this
-/// process's memory. From then on it deletes old watches hourly on every
+/// Opens the hub's Library once, its built-in items beside what it keeps:
+/// Postgres when it is on, else this process's memory. From then on it deletes old watches hourly on every
 /// replica alike (by age, so twice is harmless).
 pub async fn install(config: &WorkforceConfig) -> Option<Arc<dyn LibraryStore>> {
     INSTALLED
         .get_or_try_init(|| async {
-            let store = open(config).await?;
+            let store: Arc<dyn LibraryStore> = Arc::new(builtin::Builtins::over(open(config).await?));
             let pruned = Arc::clone(&store);
             tokio::spawn(async move {
                 let mut every = tokio::time::interval(PRUNE_EVERY);

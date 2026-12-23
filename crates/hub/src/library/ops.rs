@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use super::builtin::{self, Stream, Streams};
 use super::{feed, widget, Entry, Filter, Kind, LibraryStore, Snapshot, Status};
 
 /// How long a read keeps a feed watched: Desk reads again well before.
@@ -56,6 +57,7 @@ pub fn summary(entry: &Entry) -> Value {
         "shared": entry.shared,
         "agent": entry.agent,
         "updated_at": entry.updated_at,
+        "builtin": builtin::is(entry.id),
     })
 }
 
@@ -107,19 +109,25 @@ impl Listed {
 fn feed_wire(id: Uuid, feeds: &[(Entry, Value)]) -> Value {
     let found = feeds.iter().find(|(e, _)| e.id == id);
     let parsed = found.and_then(|(_, spec)| feed::parse(spec).ok());
-    json!({
+    let mut wire = json!({
         "kind": "feed",
         "id": id,
         "name": found.map(|(e, _)| &e.name),
         "tool": parsed.as_ref().map(|p| &p.source.tool),
         "refresh": parsed.map(|p| p.refresh),
-    })
+    });
+    if let Some(stream) = Stream::of(id) {
+        wire["stream"] = json!(stream.key());
+    }
+    wire
 }
 
-/// What `entry` reads with: a feed's tool and its inputs, a widget's feeds.
+/// What `entry` reads with: a feed's tool and its inputs, or the hub's own
+/// stream; a widget's feeds.
 fn wired(entry: &Entry, spec: &Value, feeds: &[(Entry, Value)]) -> Vec<Value> {
-    match entry.kind {
-        Kind::Feed => feed::parse(spec)
+    match (entry.kind, Stream::of(entry.id)) {
+        (Kind::Feed, Some(stream)) => vec![json!({ "kind": "stream", "stream": stream.key() })],
+        (Kind::Feed, None) => feed::parse(spec)
             .map(|parsed| {
                 std::iter::once(json!({
                     "kind": "tool",
@@ -134,7 +142,7 @@ fn wired(entry: &Entry, spec: &Value, feeds: &[(Entry, Value)]) -> Vec<Value> {
                 .collect()
             })
             .unwrap_or_default(),
-        Kind::Widget | Kind::App => reads(entry.kind, spec)
+        (Kind::Widget | Kind::App, _) => reads(entry.kind, spec)
             .into_iter()
             .map(|id| feed_wire(id, feeds))
             .collect(),
@@ -224,8 +232,13 @@ pub async fn list(
 
 /// `reader`'s view of entry `id`: what it is, what it's wired to and what
 /// uses it, its live spec, its latest draft when that is newer, and a
-/// feed's data as it is kept now.
-pub async fn view(store: &dyn LibraryStore, reader: &str, id: Uuid) -> Result<Value, Refusal> {
+/// feed's data as it is kept now, or as `streams` reads a built-in one.
+pub async fn view(
+    store: &dyn LibraryStore,
+    streams: &dyn Streams,
+    reader: &str,
+    id: Uuid,
+) -> Result<Value, Refusal> {
     let entry = readable(store, reader, id).await?;
     let spec = |version| async move {
         store
@@ -239,9 +252,15 @@ pub async fn view(store: &dyn LibraryStore, reader: &str, id: Uuid) -> Result<Va
         true => spec(entry.head).await?,
         false => None,
     };
-    let data = match entry.kind {
-        Kind::Feed => {
-            let at = Utc::now();
+    let at = Utc::now();
+    let data = match (entry.kind, Stream::of(id)) {
+        (Kind::Feed, Some(stream)) => Some(data(
+            &builtin::snapshot(streams, stream, at).await,
+            at,
+            false,
+            Some(10),
+        )),
+        (Kind::Feed, None) => {
             let watched = !store
                 .watchers(id, at)
                 .await
@@ -251,7 +270,7 @@ pub async fn view(store: &dyn LibraryStore, reader: &str, id: Uuid) -> Result<Va
                 .await?
                 .map(|s| data(&s, at, watched, Some(10)))
         }
-        Kind::Widget | Kind::App => None,
+        (Kind::Widget | Kind::App, _) => None,
     };
     let listed = wiring(
         store,
@@ -322,9 +341,12 @@ pub struct Ask {
 
 /// `person` reads the feeds `asks` names, and so watches them and what they
 /// read through: each one's data, its frame only when its fingerprint
-/// isn't the one asked with. Feeds they can't see are said missing.
+/// isn't the one asked with. A built-in feed is read as them through
+/// `streams`, and says the signals after which to read it again. Feeds
+/// they can't see are said missing.
 pub async fn read_feeds(
     store: &dyn LibraryStore,
+    streams: &dyn Streams,
     person: &str,
     asks: &[Ask],
     at: DateTime<Utc>,
@@ -336,7 +358,22 @@ pub async fn read_feeds(
     }
     let ids: Vec<Uuid> = asks.iter().map(|ask| ask.id).collect();
     let found = store.live(&ids).await.map_err(|e| unreadable(&e))?;
-    let kept = store.snapshots(&ids).await.map_err(|e| unreadable(&e))?;
+    let mut asked: Vec<Stream> = ids.iter().filter_map(|id| Stream::of(*id)).collect();
+    asked.sort();
+    asked.dedup();
+    let streamed = futures::future::join_all(
+        asked
+            .into_iter()
+            .map(|stream| builtin::snapshot(streams, stream, at)),
+    )
+    .await;
+    let kept: Vec<Snapshot> = store
+        .snapshots(&ids)
+        .await
+        .map_err(|e| unreadable(&e))?
+        .into_iter()
+        .chain(streamed)
+        .collect();
     let snapshot_of = |id: Uuid| kept.iter().find(|s| s.feed == id);
     let (allowed, missing): (Vec<&Ask>, Vec<&Ask>) = asks.iter().partition(|ask| {
         found.iter().any(|(entry, _)| {
@@ -368,6 +405,13 @@ pub async fn read_feeds(
                 data["frame"] = Value::Null;
                 data["same"] = json!(true);
             }
+            if let Some(stream) = Stream::of(ask.id) {
+                data["signals"] = json!(stream
+                    .signals()
+                    .iter()
+                    .map(|signal| signal.frame())
+                    .collect::<Vec<_>>());
+            }
             data["id"] = json!(ask.id);
             data
         })
@@ -386,6 +430,9 @@ pub async fn publish(
     version: Option<i32>,
     draft: bool,
 ) -> Result<Entry, Refusal> {
+    if let Some(said) = builtin::fixed(id) {
+        return Err(Refusal::Invalid(said));
+    }
     let entry = store
         .entry(id)
         .await
@@ -438,6 +485,9 @@ pub fn published_said(entry: &Entry) -> String {
 }
 
 pub async fn delete(store: &dyn LibraryStore, owner: &str, id: Uuid) -> Result<(), Refusal> {
+    if let Some(said) = builtin::fixed(id) {
+        return Err(Refusal::Invalid(said));
+    }
     match store
         .delete(owner, id, Utc::now())
         .await

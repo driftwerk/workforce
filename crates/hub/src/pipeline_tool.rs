@@ -19,6 +19,7 @@ use eyre::Result;
 use serde_json::{json, Value};
 use workforce_agent::tools::registry::ToolRegistry;
 use workforce_agent::tools::{Tool, ToolResult};
+use workforce_common::channels::desk::DeskSignal;
 use workforce_common::persistence::InstanceFilter;
 
 use crate::authz::IsAdminFn;
@@ -245,6 +246,18 @@ pub fn register_hub_reads(
     }
 }
 
+/// Tells the Desks that show `scope`'s pipelines that one of them moved: a
+/// person's own pipeline its owner's, any other the hub holder's.
+async fn moved(scope: &Scope) {
+    if let Some(push) = crate::session_push::installed() {
+        let owner = match scope {
+            Scope::User(owner) => Some(owner.as_str()),
+            Scope::Agent(_) | Scope::Global => None,
+        };
+        push.signal(DeskSignal::Pipelines, owner).await;
+    }
+}
+
 fn str_field<'a>(input: &'a Value, key: &str) -> Result<&'a str, StoreError> {
     input
         .get(key)
@@ -421,6 +434,7 @@ pub async fn perform(
                 actor.as_deref(),
             )
             .await?;
+            moved(&scope).await;
             Ok(json!({
                 "defined": true,
                 "pipeline": id,
@@ -497,6 +511,9 @@ pub async fn perform(
                     actor.as_deref(),
                 )
                 .await?;
+            if existed {
+                moved(&scope).await;
+            }
             Ok(json!({ "deleted": true, "existed": existed }))
         }
         PipelineOp::Record => {
@@ -539,6 +556,9 @@ pub async fn perform(
                 pipeline::record_event(store, &scope, &def, &event, unless.as_ref()).await?
             };
             let skipped = recorded.matched.is_some();
+            if !dry_run && !skipped {
+                moved(&scope).await;
+            }
             Ok(json!({
                 "recorded": !dry_run && !skipped,
                 "dry_run": dry_run,

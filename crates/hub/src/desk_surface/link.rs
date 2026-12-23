@@ -46,6 +46,7 @@ enum LinkFrame<'a> {
     ChannelsChanged { agent_id: &'a str, channel: &'a str },
     LibraryChanged,
     CalendarsChanged,
+    PipelinesChanged,
     Pong,
 }
 
@@ -66,6 +67,7 @@ impl<'a> LinkFrame<'a> {
             },
             DeskSignal::Library => Self::LibraryChanged,
             DeskSignal::Calendars => Self::CalendarsChanged,
+            DeskSignal::Pipelines => Self::PipelinesChanged,
         }
     }
 }
@@ -294,6 +296,7 @@ mod tests {
         for (signal, frame) in [
             (DeskSignal::Floor, "floor_changed"),
             (DeskSignal::Usage, "usage_changed"),
+            (DeskSignal::Pipelines, "pipelines_changed"),
         ] {
             let theirs = BroadcastMessage::desk_signal(signal, Some("person-1"));
             let hubs = BroadcastMessage::desk_signal(signal, None);

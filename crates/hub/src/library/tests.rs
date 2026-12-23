@@ -14,6 +14,7 @@ use workforce_agent::tools::{Reach, Tool, ToolResult};
 use workforce_core::types::AgentId;
 use workforce_wasm_runtime::SkillManifest;
 
+use super::builtin::Stream;
 use super::feed::{self, FeedSpec, Ran, Refresh};
 use super::frame::{self, ColumnType, Frame, Select};
 use super::ops::{self, Ask};
@@ -906,6 +907,7 @@ async fn a_refresh_keeps_the_data_and_hands_inputs_on() {
     let top = saved_now(store, &draft(ANN, "Shaped", shaped)).await;
     let read = ops::read_feeds(
         store,
+        &builtin::Unread,
         ANN,
         &[Ask {
             id: top.id,
@@ -1042,7 +1044,9 @@ async fn a_read_watches_returns_only_what_changed_and_keeps_sealed_data_its_owne
             fingerprint: None,
         },
     ];
-    let theirs = ops::read_feeds(store, BOB, &asks, at(2)).await.unwrap();
+    let theirs = ops::read_feeds(store, &builtin::Unread, BOB, &asks, at(2))
+        .await
+        .unwrap();
     assert_eq!(theirs["missing"], json!([bank.id]));
     assert_eq!(
         theirs["feeds"][0]["frame"],
@@ -1060,6 +1064,7 @@ async fn a_read_watches_returns_only_what_changed_and_keeps_sealed_data_its_owne
         .to_string();
     let same = ops::read_feeds(
         store,
+        &builtin::Unread,
         BOB,
         &[Ask {
             id: shared.id,
@@ -1072,7 +1077,9 @@ async fn a_read_watches_returns_only_what_changed_and_keeps_sealed_data_its_owne
     assert!(same["feeds"][0]["frame"].is_null());
     assert_eq!(same["feeds"][0]["same"], true);
 
-    let own = ops::read_feeds(store, ANN, &asks, at(3)).await.unwrap();
+    let own = ops::read_feeds(store, &builtin::Unread, ANN, &asks, at(3))
+        .await
+        .unwrap();
     assert_eq!(own["feeds"].as_array().unwrap().len(), 2);
 
     let share = fx
@@ -1129,6 +1136,17 @@ fn the_library_signal_is_a_personal_frame() {
         Some(DeskSignal::Library)
     );
     assert!(DeskSignal::Library.personal());
+}
+
+#[test]
+fn the_pipelines_signal_is_heard_by_whoever_holds_the_hub() {
+    assert_eq!(DeskSignal::Pipelines.frame(), "pipelines_changed");
+    assert_eq!(DeskSignal::Pipelines.feature(), "desk.pipelines");
+    assert_eq!(
+        DeskSignal::of_frame("pipelines_changed"),
+        Some(DeskSignal::Pipelines)
+    );
+    assert!(!DeskSignal::Pipelines.personal());
 }
 
 /// A feed that counts by day with `fake.read`.
@@ -1415,7 +1433,7 @@ async fn an_agent_saves_a_widget_over_the_person_s_own_feeds() {
     let not_theirs = fx
         .call(ANN, "library.save_widget", json!({ "name": "Theirs", "parts": [{ "feed": theirs.id, "view": { "kind": "text", "text": "n" } }] }))
         .await;
-    assert!(not_theirs.error.unwrap().contains("isn't one of yours"));
+    assert!(not_theirs.error.unwrap().contains("neither yours"));
 
     let invalid = fx
         .call(
@@ -1543,4 +1561,284 @@ async fn the_list_says_what_each_item_is_wired_to_and_what_uses_it() {
     assert_eq!(chart["wired"][0]["name"], Value::Null);
     assert!(chart.get("spec").is_none());
     assert!(after.iter().any(|i| i.entry.id == shaped.id));
+}
+
+/// One reader's streams, answering from what it was told.
+struct Told(Vec<(Stream, Result<Frame, String>)>);
+
+#[async_trait]
+impl builtin::Streams for Told {
+    async fn frame(&self, stream: Stream) -> std::result::Result<Frame, String> {
+        self.0.iter().find(|(s, _)| *s == stream).map_or_else(
+            || Err("Told nothing of it.".into()),
+            |(_, frame)| frame.clone(),
+        )
+    }
+}
+
+fn with_builtins() -> builtin::Builtins {
+    builtin::Builtins::over(Arc::new(MemoryLibrary::default()))
+}
+
+#[test]
+fn every_built_in_widget_draws_its_own_streams_columns() {
+    let ids: std::collections::BTreeSet<Uuid> =
+        builtin::items().map(|(entry, _)| entry.id).collect();
+    assert_eq!(ids.len(), Stream::ALL.len() * 2);
+    for stream in Stream::ALL {
+        let (feed, feed_spec) = builtin::item(stream.feed()).unwrap();
+        assert_eq!(
+            (feed.kind, feed.status(), feed.shared),
+            (Kind::Feed, Status::Published, true)
+        );
+        assert_eq!(feed_spec, json!({ "stream": stream.key() }));
+        assert_eq!(Stream::of(feed.id), Some(stream));
+        let (entry, spec) = builtin::item(stream.widget()).unwrap();
+        assert_eq!(
+            (entry.kind, entry.status(), entry.agent.as_str()),
+            (Kind::Widget, Status::Published, builtin::MADE_BY)
+        );
+        assert_eq!(Stream::of(entry.id), None);
+        let widget = widget::validate(&spec).unwrap();
+        assert_eq!(widget.feeds(), vec![stream.feed()]);
+        let keys: Vec<String> = stream.columns().into_iter().map(|c| c.key).collect();
+        for key in widget.parts.iter().flat_map(|part| part.view.columns()) {
+            assert!(
+                keys.iter().any(|k| k == key),
+                "{key} isn't a column of {}",
+                stream.key()
+            );
+        }
+        assert!(builtin::is(feed.id) && builtin::is(entry.id));
+    }
+    assert!(!builtin::is(Uuid::new_v4()));
+}
+
+#[tokio::test]
+async fn the_built_in_items_list_for_everyone_and_never_change() {
+    let store = with_builtins();
+    saved(&store, &draft(ANN, "Hub errors", spec("fake.read")), 0).await;
+    let anns = store.list(ANN, &Filter::default(), 50).await.unwrap();
+    assert_eq!(anns.len(), 1 + Stream::ALL.len() * 2);
+    assert_eq!(anns[0].name, "Hub errors");
+    let widgets: Vec<String> = store
+        .list(
+            BOB,
+            &Filter {
+                kind: Some(Kind::Widget),
+                ..Default::default()
+            },
+            50,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(
+        widgets,
+        [
+            "Work right now",
+            "Needs you",
+            "Plans and usage",
+            "Pipeline runs"
+        ]
+    );
+    let plans: Vec<String> = store
+        .list(
+            BOB,
+            &Filter {
+                search: Some("plan usage".into()),
+                ..Default::default()
+            },
+            50,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(plans, ["Plan usage"]);
+    assert_eq!(
+        store.list(BOB, &Filter::default(), 3).await.unwrap().len(),
+        3
+    );
+
+    let feed = Stream::Sessions.feed();
+    assert_eq!(
+        store.entry(feed).await.unwrap().unwrap().name,
+        "Sessions right now"
+    );
+    assert_eq!(
+        store.version(feed, 1).await.unwrap().unwrap().spec,
+        json!({ "stream": "sessions" })
+    );
+    assert!(store.version(feed, 2).await.unwrap().is_none());
+    let fixed = |refusal: ops::Refusal| match refusal {
+        ops::Refusal::Invalid(said) => said,
+        other => panic!("{other:?}"),
+    };
+    assert!(fixed(
+        ops::publish(&store, ANN, feed, None, false)
+            .await
+            .unwrap_err()
+    )
+    .contains("\"Sessions right now\" comes with this hub"));
+    assert!(fixed(
+        ops::delete(&store, ANN, Stream::Needs.widget())
+            .await
+            .unwrap_err()
+    )
+    .contains("can't be published, taken back to a draft or removed"));
+    assert_eq!(
+        store
+            .save(
+                &Draft {
+                    id: Some(feed),
+                    ..draft(ANN, "Mine now", spec("fake.read"))
+                },
+                at(1)
+            )
+            .await
+            .unwrap(),
+        Err(Refused::Missing)
+    );
+    store.watch(&[feed], ANN, at(5)).await.unwrap();
+    assert!(store.watchers(feed, at(1)).await.unwrap().is_empty());
+    assert!(store.snapshots(&[feed]).await.unwrap().is_empty());
+    assert!(store
+        .take_due(at(1), TimeDelta::minutes(2), 8)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store.entry(feed).await.unwrap().unwrap().status(),
+        Status::Published
+    );
+}
+
+#[tokio::test]
+async fn a_built_in_feed_is_read_as_whoever_reads_it_and_says_what_moves_it() {
+    let store = with_builtins();
+    let feed = Stream::Sessions.feed();
+    let ask = |fingerprint: Option<String>| {
+        [Ask {
+            id: feed,
+            fingerprint,
+        }]
+    };
+    let ann = Told(vec![(Stream::Sessions, Ok(a_frame(1)))]);
+    let bob = Told(vec![(Stream::Sessions, Ok(a_frame(2)))]);
+
+    let anns = ops::read_feeds(&store, &ann, ANN, &ask(None), at(1))
+        .await
+        .unwrap();
+    assert_eq!(anns["missing"], json!([]));
+    let read = &anns["feeds"][0];
+    assert_eq!(read["frame"], serde_json::to_value(a_frame(1)).unwrap());
+    assert_eq!(read["refreshing"], false);
+    assert_eq!(read["sealed"], false);
+    assert_eq!(read["signals"], json!(["floor_changed"]));
+    assert_eq!(read["fingerprint"], json!(frame::fingerprint(&a_frame(1))));
+    let bobs = ops::read_feeds(&store, &bob, BOB, &ask(None), at(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        bobs["feeds"][0]["frame"],
+        serde_json::to_value(a_frame(2)).unwrap()
+    );
+
+    let print = read["fingerprint"].as_str().unwrap().to_string();
+    let same = ops::read_feeds(&store, &ann, ANN, &ask(Some(print)), at(2))
+        .await
+        .unwrap();
+    assert_eq!(same["feeds"][0]["same"], true);
+    assert!(same["feeds"][0]["frame"].is_null());
+
+    let broken = Told(vec![(
+        Stream::Sessions,
+        Err("The hub couldn't read what runs now just now.".into()),
+    )]);
+    let failed = ops::read_feeds(&store, &broken, ANN, &ask(None), at(3))
+        .await
+        .unwrap();
+    assert_eq!(
+        failed["feeds"][0]["error"],
+        "The hub couldn't read what runs now just now."
+    );
+    assert!(failed["feeds"][0]["frame"].is_null());
+
+    let plans = ops::read_feeds(
+        &store,
+        &Told(vec![(Stream::Plans, Ok(a_frame(3)))]),
+        ANN,
+        &[Ask {
+            id: Stream::Plans.feed(),
+            fingerprint: None,
+        }],
+        at(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plans["feeds"][0]["signals"], json!(["usage_changed"]));
+
+    let viewed = ops::view(&store, &builtin::Unread, ANN, feed)
+        .await
+        .unwrap();
+    assert_eq!(viewed["entry"]["builtin"], true);
+    assert_eq!(
+        viewed["entry"]["wired"],
+        json!([{ "kind": "stream", "stream": "sessions" }])
+    );
+    assert_eq!(
+        viewed["entry"]["used_by"],
+        json!([{ "id": Stream::Sessions.widget(), "kind": "widget", "name": "Work right now" }])
+    );
+    assert!(viewed["data"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("read live as whoever looks at it"));
+    let widget = ops::view(&store, &ann, ANN, Stream::Sessions.widget())
+        .await
+        .unwrap();
+    assert_eq!(widget["entry"]["wired"][0]["stream"], "sessions");
+    assert_eq!(widget["entry"]["wired"][0]["name"], "Sessions right now");
+    assert!(widget["data"].is_null());
+}
+
+#[tokio::test]
+async fn an_agent_makes_a_widget_of_a_built_in_feed() {
+    let fx = fixture();
+    let parts = Parts {
+        store: Arc::new(builtin::Builtins::over(fx.store.clone())),
+        ..fx.parts.clone()
+    };
+    let save = LibraryTool::all("atlas", Some(parts))
+        .into_iter()
+        .find(|t| t.name() == "library.save_widget")
+        .unwrap();
+    let save_named = |name: &str, view: Value| {
+        CURRENT_USER_ID.scope(
+            ANN.into(),
+            save.execute(
+                json!({ "name": name, "parts": [{ "feed": Stream::Plans.feed(), "view": view }] }),
+            ),
+        )
+    };
+    let made = save_named(
+        "Weekly only",
+        json!({ "kind": "bars", "label": "window", "value": "used" }),
+    )
+    .await
+    .unwrap();
+    assert!(made.success, "{:?}", made.error);
+    let missing = save_named("Costs", json!({ "kind": "text", "text": "cost" }))
+        .await
+        .unwrap();
+    let said = missing.error.unwrap();
+    assert!(said.contains("needs the column 'cost'"), "{said}");
+    assert!(
+        said.contains("label, window, used, max, resets_at, tone"),
+        "{said}"
+    );
 }

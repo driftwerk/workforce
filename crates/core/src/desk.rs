@@ -1187,6 +1187,9 @@ pub enum DeskSignal {
     /// changed, or a calendar link gave something new: their Desks read
     /// their calendars again.
     Calendars,
+    /// An item moved through a pipeline, or a pipeline was defined or
+    /// removed: the Desks that show pipelines read them again.
+    Pipelines,
 }
 
 impl DeskSignal {
@@ -1200,6 +1203,7 @@ impl DeskSignal {
             Self::Channels => "channels_changed",
             Self::Library => "library_changed",
             Self::Calendars => "calendars_changed",
+            Self::Pipelines => "pipelines_changed",
         }
     }
 
@@ -1213,6 +1217,7 @@ impl DeskSignal {
             Self::Channels => "desk.channels",
             Self::Library => "desk.library",
             Self::Calendars => "desk.calendars",
+            Self::Pipelines => "desk.pipelines",
         }
     }
 
@@ -1235,6 +1240,7 @@ impl DeskSignal {
             Self::Channels,
             Self::Library,
             Self::Calendars,
+            Self::Pipelines,
         ]
         .into_iter()
         .find(|s| s.frame() == frame)
