@@ -29,7 +29,7 @@ use super::channels::Event;
 use super::closing::{BossTurn, Closing};
 use super::deliver::{self, Carded, Word};
 use super::limit::{Round, PAUSES};
-use super::store::{BossStore, Conversation, Notice, PauseWhy};
+use super::store::{BossStore, Conversation, Notice, NoticeKind, PauseWhy};
 use super::{roundup, work, Bosses};
 use crate::notices::promises::open_lines;
 use crate::notices::NoticeStore;
@@ -627,7 +627,9 @@ impl Runner {
         let regiven = (!regiven.is_empty()).then(|| regiven.join("\n\n"));
         let input = round(regiven.as_deref(), &batch, self.hands.timezone());
         let turn = BossTurn::new(turn, &batch);
+        let begun = Utc::now();
         let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
+        timed(c, &batch, begun, &ended);
         Ok(match &ended {
             Ended::Kept { closing, .. } => {
                 let stopped = self.closed(c, &turn, closing, gives, work).await?;
@@ -978,6 +980,35 @@ impl Runner {
         }
         Ok(())
     }
+}
+
+/// Logs how long the turn of `c` given `batch`, begun at `begun`, took to
+/// end as `ended`, and how long the person's words in it waited for it.
+fn timed(c: &Conversation, batch: &[Notice], begun: DateTime<Utc>, ended: &Ended) {
+    let person = batch.iter().filter(|n| n.notice.kind == NoticeKind::Person);
+    let waited_ms = person
+        .clone()
+        .map(|n| n.recorded_at)
+        .min()
+        .map(|at| (begun - at).num_milliseconds().max(0));
+    let how = match ended {
+        Ended::Kept { .. } => "kept",
+        Ended::Stopped => "stopped",
+        Ended::Cut => "cut",
+        Ended::Unrun => "unrun",
+        Ended::Interrupted => "interrupted",
+        Ended::Stalled => "stalled",
+        Ended::Failed(_) => "failed",
+    };
+    tracing::info!(
+        conversation = %c.id,
+        notices = batch.len(),
+        person = person.count(),
+        waited_ms,
+        took_ms = (Utc::now() - begun).num_milliseconds(),
+        ended = how,
+        "a boss turn ended"
+    );
 }
 
 /// What is owed again to a round of `c` when its context

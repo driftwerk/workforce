@@ -31,7 +31,7 @@ use workforce_common::subscription::{
     AgentOwner, CredentialTier, Payer, Served, SharedServes, SubscriptionKind, SubscriptionRoute,
 };
 
-use super::chatgpt_auth::{AuthJson, RefreshError};
+use super::chatgpt_auth::{AuthJson, RefreshError, REFRESH_HORIZON};
 use super::completion::CliCompletion;
 use super::cooldown::{CooldownStore, LimitSignal, LimitStatus};
 use super::limits::{chatgpt_limit, chatgpt_usage_limit};
@@ -41,8 +41,6 @@ use super::CliKind;
 use super::Subscriptions;
 use crate::vault::Vault;
 
-/// A login is refreshed when its access token expires within this window.
-const REFRESH_HORIZON: TimeDelta = TimeDelta::minutes(5);
 /// The longest throttle waited out inside the provider before the login
 /// cools and the chain moves on.
 const MAX_THROTTLE_WAIT: Duration = Duration::from_secs(20);

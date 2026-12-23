@@ -897,8 +897,9 @@ fn plan_change_classifies_each_kind_of_edit() {
         f(&mut b);
         plan_change(&a, &b, &none, None)
     };
-    let edits: [Edit; 7] = [
+    let edits: [Edit; 8] = [
         ("order", &|s| s.tickets.swap(0, 2)),
+        ("body", &|s| s.tickets[0].body = "Use the v2 schema".into()),
         ("needs", &|s| s.tickets[1].needs.clear()),
         ("title", &|s| {
             s.tickets[0].title = "Add the basket API".into()
@@ -912,13 +913,12 @@ fn plan_change_classifies_each_kind_of_edit() {
     for (what, f) in edits {
         assert_eq!(minor(f), Ok(Some(Change::Minor)), "{what}");
     }
-    let scopes: [Edit; 8] = [
+    let scopes: [Edit; 7] = [
         ("goal", &|s| s.goal = "Ship checkout and refunds".into()),
         ("added", &|s| s.tickets.push(planned(4, "Refunds", &[]))),
         ("dropped", &|s| {
             s.tickets.pop();
         }),
-        ("body", &|s| s.tickets[0].body = "Use the v2 schema".into()),
         ("new folder", &|s| {
             s.tickets[0].folder = "/work/acme-docs".into()
         }),
@@ -931,33 +931,34 @@ fn plan_change_classifies_each_kind_of_edit() {
     }
 }
 
-/// An agreed goal covers the work toward its result: tickets added or
-/// dropped and what they say need no approval, all but its own ticket's;
-/// the goal, the result, where it runs and what it may spend stay the
-/// person's.
+/// What the goal's own ticket says stays the person's, as the goal does:
+/// what any other ticket says needs no approval, while a ticket added or
+/// dropped (DW-985), the goal, the result, where it runs and what it may
+/// spend stay theirs.
 #[test]
-fn a_covered_goal_s_own_work_is_minor() {
+fn the_goal_tickets_words_stay_the_persons() {
     let none = HashSet::new();
     let a = base();
-    let goal = Covered {
-        goal_ticket: Some(u(1)),
-    };
-    let covered = |f: &dyn Fn(&mut Snapshot)| {
+    let of_goal = |f: &dyn Fn(&mut Snapshot)| {
         let mut b = base();
         f(&mut b);
-        plan_change(&a, &b, &none, Some(&goal))
+        plan_change(&a, &b, &none, Some(u(1)))
     };
     let minors: [Edit; 3] = [
+        ("body", &|s| s.tickets[2].body = "Retry it".into()),
+        ("order", &|s| s.tickets.swap(1, 2)),
+        ("title", &|s| {
+            s.tickets[2].title = "Retry the flaky test".into()
+        }),
+    ];
+    for (what, f) in minors {
+        assert_eq!(of_goal(f), Ok(Some(Change::Minor)), "{what}");
+    }
+    let scopes: [Edit; 9] = [
         ("added", &|s| s.tickets.push(planned(4, "Refunds", &[]))),
         ("dropped", &|s| {
             s.tickets.pop();
         }),
-        ("body", &|s| s.tickets[2].body = "Retry it".into()),
-    ];
-    for (what, f) in minors {
-        assert_eq!(covered(f), Ok(Some(Change::Minor)), "{what}");
-    }
-    let scopes: [Edit; 7] = [
         ("goal", &|s| s.goal = "Ship checkout and refunds".into()),
         ("result", &|s| {
             s.result = Some(crate::goal::GoalResult {
@@ -980,7 +981,7 @@ fn a_covered_goal_s_own_work_is_minor() {
         ("no limit", &|s| s.parallel = None),
     ];
     for (what, f) in scopes {
-        assert_eq!(covered(f), Ok(Some(Change::Scope)), "{what}");
+        assert_eq!(of_goal(f), Ok(Some(Change::Scope)), "{what}");
     }
     let measured = |repo: &str| crate::goal::GoalResult {
         words: "CI under 5 minutes".into(),
@@ -996,7 +997,7 @@ fn a_covered_goal_s_own_work_is_minor() {
     let mut repaired = was.clone();
     repaired.result = Some(measured("acme/api-v2"));
     assert_eq!(
-        plan_change(&was, &repaired, &none, Some(&goal)),
+        plan_change(&was, &repaired, &none, Some(u(1))),
         Ok(Some(Change::Minor)),
         "where it reads from"
     );
@@ -1016,11 +1017,16 @@ fn a_covered_goal_s_own_work_is_minor() {
         Ok(Some(Change::Scope)),
         "its bound"
     );
-    let no_goal_ticket = Covered { goal_ticket: None };
     let mut dropped = base();
     dropped.tickets.remove(0);
     assert_eq!(
-        plan_change(&a, &dropped, &none, Some(&no_goal_ticket)),
+        plan_change(&a, &dropped, &none, None),
+        Ok(Some(Change::Scope))
+    );
+    let mut reworded = base();
+    reworded.tickets[0].body = "Use the v2 schema".into();
+    assert_eq!(
+        plan_change(&a, &reworded, &none, None),
         Ok(Some(Change::Minor))
     );
     let mut b = base();
@@ -1028,7 +1034,7 @@ fn a_covered_goal_s_own_work_is_minor() {
     let mut looser = base();
     looser.budget = Some(PlanBudget::usd(20.0));
     assert_eq!(
-        plan_change(&b, &looser, &none, Some(&goal)),
+        plan_change(&b, &looser, &none, Some(u(1))),
         Ok(Some(Change::Scope))
     );
 }

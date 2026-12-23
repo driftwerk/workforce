@@ -125,12 +125,55 @@ const CHAT_SEND: ViewSpec = ViewSpec {
     ..GMAIL_SEND
 };
 
+const CALENDAR_CREATE: ViewSpec = ViewSpec {
+    one: "add an event",
+    many: "add {n} events",
+    service: "Google Calendar",
+    connection: &["/workspace", "/account"],
+    fields: &[
+        FieldSpec::new("Event", FieldKind::Text, &["/summary"]),
+        FieldSpec::new("Starts", FieldKind::Date, &["/start"]),
+        FieldSpec::new("Ends", FieldKind::Date, &["/end"]),
+        FieldSpec::new("Invites", FieldKind::Mono, &["/attendees"]),
+        FieldSpec::new("Calendar", FieldKind::Mono, &["/calendar_id"]),
+    ],
+    undo: Undo::Undoable,
+};
+
+const CALENDAR_UPDATE: ViewSpec = ViewSpec {
+    one: "change an event",
+    many: "change {n} events",
+    fields: &[
+        FieldSpec::new("Event", FieldKind::Ref, &["/event_id"]),
+        FieldSpec::new("Title", FieldKind::Text, &["/summary"]),
+        FieldSpec::new("Starts", FieldKind::Date, &["/start"]),
+        FieldSpec::new("Ends", FieldKind::Date, &["/end"]),
+        FieldSpec::new("Invites", FieldKind::Mono, &["/attendees"]),
+        FieldSpec::new("Calendar", FieldKind::Mono, &["/calendar_id"]),
+    ],
+    ..CALENDAR_CREATE
+};
+
+const CALENDAR_DELETE: ViewSpec = ViewSpec {
+    one: "delete an event",
+    many: "delete {n} events",
+    fields: &[
+        FieldSpec::new("Event", FieldKind::Ref, &["/event_id"]),
+        FieldSpec::new("Calendar", FieldKind::Mono, &["/calendar_id"]),
+    ],
+    undo: Undo::Delete,
+    ..CALENDAR_CREATE
+};
+
 /// How an approval card shows each Google write that declares it.
 const VIEWS: &[(&str, ViewSpec)] = &[
     ("google.gmail.send", GMAIL_SEND),
     ("google.gmail.draft_send", GMAIL_DRAFT_SEND),
     ("google.chat.messages_send", CHAT_SEND),
     ("google.chat.dm_send", CHAT_SEND),
+    ("google.calendar.create", CALENDAR_CREATE),
+    ("google.calendar.update", CALENDAR_UPDATE),
+    ("google.calendar.delete", CALENDAR_DELETE),
 ];
 
 /// The reads of the person's account ([`READS`]) that return what others
@@ -587,6 +630,39 @@ mod tests {
     fn optional_array_returns_none_for_invalid_shape() {
         let input = json!({ "x": 42 });
         assert!(optional_array(&input, "x").is_none());
+    }
+
+    #[test]
+    fn a_calendar_event_is_shown_by_its_title_times_and_invites() {
+        let (_, view) = VIEWS
+            .iter()
+            .find(|(name, _)| *name == "google.calendar.create")
+            .unwrap();
+        let shown = view.render(&json!({
+            "workspace": "work",
+            "summary": "Planning",
+            "start": "2026-12-23T10:00:00Z",
+            "end": "2026-12-23T10:30:00Z",
+            "attendees": ["sam@example.com"],
+        }));
+        assert_eq!(shown.action.sentence(1), "add an event in Google Calendar");
+        assert_eq!(shown.connection.as_deref(), Some("work"));
+        assert_eq!(shown.undo, Undo::Undoable);
+        assert_eq!(
+            shown
+                .fields
+                .iter()
+                .map(|f| f.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Event", "Starts", "Ends", "Invites"]
+        );
+        let deleted = VIEWS
+            .iter()
+            .find(|(name, _)| *name == "google.calendar.delete")
+            .unwrap()
+            .1
+            .render(&json!({ "event_id": "abc" }));
+        assert_eq!(deleted.undo, Undo::Delete);
     }
 
     #[test]

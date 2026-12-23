@@ -2,6 +2,7 @@
 //! a fresh one rather than resume, shared by `/cc` threads and agent turns.
 
 use chrono::{DateTime, Utc};
+use workforce_common::session::EngineSlot;
 
 /// Default: start a fresh CLI transcript after this many completed turns.
 /// Long resumed transcripts charge their full prefix on every reply;
@@ -66,14 +67,49 @@ impl CrewCap {
     }
 }
 
-/// The window Claude Code runs `model` in, as the turn names it: a million
-/// tokens only when it asks for one (`opus[1m]`), else 200 000, whatever
-/// the model itself could take.
+/// The share of its window past which a CLI transcript is never resumed:
+/// short of where the CLI compacts it itself.
+const RESUMABLE_SHARE: f64 = 0.8;
+
+/// The window Claude Code runs `model` in before it has said
+/// ([`transcript_window`]), as the turn names it: a million tokens when it
+/// asks for one (`opus[1m]`), else 200 000.
 pub(crate) fn cli_window(model: &str) -> u32 {
     match model.trim().to_ascii_lowercase().ends_with("[1m]") {
         true => 1_000_000,
         false => 200_000,
     }
+}
+
+/// The window transcript `slot` last ran in: the one its CLI said, else
+/// [`cli_window`] of `model`.
+pub(crate) fn ran_in(slot: &EngineSlot, model: &str) -> u32 {
+    match slot.window {
+        0 => cli_window(model),
+        said => said,
+    }
+}
+
+/// The window transcript `slot` runs in when a turn asks its CLI for
+/// `model`: the one it ran in while that is the model that said it, else
+/// [`cli_window`].
+pub(crate) fn transcript_window(slot: &EngineSlot, model: &str) -> u32 {
+    match slot.window_model == model {
+        true => ran_in(slot, model),
+        false => cli_window(model),
+    }
+}
+
+/// The most context a transcript in `window` is resumed at.
+pub(crate) fn resumable(window: u32) -> u64 {
+    (f64::from(window) * RESUMABLE_SHARE) as u64
+}
+
+/// Whether transcript `slot` is past resuming when a turn asks its CLI for
+/// `model`, which may run it in less than the window it ran in.
+pub(crate) fn outruns(slot: &EngineSlot, model: &str) -> bool {
+    let window = transcript_window(slot, model);
+    window < ran_in(slot, model) && slot.context_tokens > resumable(window)
 }
 
 impl Default for RotationPolicy {
@@ -278,6 +314,52 @@ mod tests {
             ..cap
         };
         assert_eq!(wild.limit(100_000), Some(100_000), "kept within 100%");
+    }
+
+    #[test]
+    fn a_transcript_runs_in_the_window_its_cli_said_for_the_model_it_was_asked_for() {
+        let said = EngineSlot {
+            window: 1_000_000,
+            window_model: "claude-opus-5-6".into(),
+            ..EngineSlot::fresh()
+        };
+        assert_eq!(transcript_window(&said, "claude-opus-5-6"), 1_000_000);
+        assert_eq!(
+            transcript_window(&said, "claude-sonnet-5-5"),
+            200_000,
+            "another model may run in less: the one the turn asks for"
+        );
+        assert_eq!(ran_in(&said, "claude-sonnet-5-5"), 1_000_000);
+        assert_eq!(
+            transcript_window(&EngineSlot::fresh(), "claude-opus-5-6"),
+            200_000,
+            "unsaid: the one the turn asked for"
+        );
+        assert_eq!(
+            transcript_window(&EngineSlot::fresh(), "opus[1m]"),
+            1_000_000
+        );
+        assert_eq!(resumable(200_000), 160_000);
+    }
+
+    #[test]
+    fn a_transcript_outruns_only_a_smaller_window_than_it_ran_in() {
+        let slot = |context_tokens, window| EngineSlot {
+            context_tokens,
+            window,
+            window_model: "claude-opus-5-6".into(),
+            ..EngineSlot::fresh()
+        };
+        assert!(!outruns(&slot(300_000, 1_000_000), "claude-opus-5-6"));
+        assert!(outruns(&slot(300_000, 1_000_000), "claude-sonnet-5-5"));
+        assert!(
+            !outruns(&slot(150_000, 1_000_000), "claude-sonnet-5-5"),
+            "still resumable in 200k"
+        );
+        assert!(
+            !outruns(&slot(300_000, 0), "claude-sonnet-5-5"),
+            "unsaid: it ran in the window the turn asks for"
+        );
     }
 
     #[test]

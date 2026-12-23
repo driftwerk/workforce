@@ -1,0 +1,849 @@
+//! `calendar.*`: an agent reads the person's calendars together, finds
+//! free time with them and their teammates, connects calendars, and makes,
+//! changes and removes events. Every call is the turn's person's, about
+//! their own calendars; a change to a calendar outside Desk waits for them.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use chrono::NaiveTime;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+use workforce_agent::tools::view::{ApprovalView, FieldKind, FieldSpec, Undo, ViewSpec};
+use workforce_agent::tools::{Reach, Tool, ToolResult};
+
+use super::free::Wanted;
+use super::ops::{self, reference, Adding, Edit, Fields, Parts, Removal, Scope, Teammates};
+use super::recur::Occurrence;
+use super::sources::READ_FOR;
+use super::when::{hub_zone, instant, When, Window, Zone};
+use super::{Calendar, Change, Source};
+
+const OPS: [(&str, Op); 9] = [
+    ("calendar.list", Op::List),
+    ("calendar.events", Op::Events),
+    ("calendar.free_time", Op::FreeTime),
+    ("calendar.connect", Op::Connect),
+    ("calendar.change", Op::Change),
+    ("calendar.save_view", Op::SaveView),
+    ("calendar.create_event", Op::Create),
+    ("calendar.update_event", Op::Update),
+    ("calendar.delete_event", Op::Delete),
+];
+
+const MAX_LISTED: usize = 300;
+const NO_PERSON: &str =
+    "Calendars are a person's: use them in a conversation with the person they're for.";
+const UNAVAILABLE: &str = "This hub keeps no calendars right now.";
+const OUTSIDE: &str = "It changes a calendar outside Desk, which other people may see.";
+const REMOVING: &str =
+    "Removing a calendar takes it off Desk, with every event of a Desk calendar.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    List,
+    Events,
+    FreeTime,
+    Connect,
+    Change,
+    SaveView,
+    Create,
+    Update,
+    Delete,
+}
+
+impl Op {
+    const fn reads(self) -> bool {
+        matches!(self, Self::List | Self::Events | Self::FreeTime)
+    }
+}
+
+/// The kind a reference claims, and the calendar's id.
+fn referred(text: &str) -> Result<(Option<&str>, Uuid), String> {
+    let (kind, id) = text
+        .split_once(':')
+        .map_or((None, text), |(k, id)| (Some(k), id));
+    id.trim()
+        .parse()
+        .map(|id| (kind, id))
+        .map_err(|_| format!("\"{text}\" isn't a calendar; calendar.list gives each one's `ref`."))
+}
+
+/// Whether a call writes to `calendar` without waiting for the person:
+/// only when its reference says it is a Desk calendar.
+fn of_desk(input: &Value) -> bool {
+    input
+        .get("calendar")
+        .and_then(Value::as_str)
+        .and_then(|r| referred(r).ok())
+        .is_some_and(|(kind, _)| kind == Some("desk"))
+}
+
+pub struct CalendarTool {
+    name: &'static str,
+    op: Op,
+    agent: String,
+    parts: Option<Parts>,
+}
+
+impl CalendarTool {
+    pub fn all(agent: &str, parts: Option<Parts>) -> Vec<Self> {
+        OPS.into_iter()
+            .map(|(name, op)| Self {
+                name,
+                op,
+                agent: agent.to_string(),
+                parts: parts.clone(),
+            })
+            .collect()
+    }
+
+    fn parts(&self) -> Result<Parts, String> {
+        self.parts
+            .clone()
+            .or_else(Parts::of_hub)
+            .ok_or_else(|| UNAVAILABLE.to_string())
+    }
+}
+
+/// Registers `calendar.*` for `service`, on every hub.
+pub fn register(service: &crate::serve::AgentService) {
+    for tool in CalendarTool::all(service.agent_id.as_str(), None) {
+        if !service.tools.has(tool.name) {
+            service.tools.register(Arc::new(tool));
+        }
+    }
+}
+
+const LIST: &str = "The person's calendars in Desk: each one's `ref` (what the other calendar \
+tools take), name, where it comes from (Desk, a Google account, a subscribed link), whether it's \
+shown and can be written to, and their saved views. `google: true` also lists the Google accounts \
+they connected and each account's calendars, marking those already added.";
+
+const EVENTS: &str = "What the person's calendars show between `from` and `to` (at most 92 days; \
+dates or times like 2026-12-24T14:00, read in `zone`, an IANA name such as Europe/London, else \
+the hub's). Every shown calendar, or those `calendars` names (refs) or the saved `view`. Repeating \
+events come as their occurrences. A calendar that can't be read is said in `problems`.";
+
+const FREE_TIME: &str = "Times when the person is free for `minutes` (default 60) between `from` \
+and `to`, within working hours (`day_start`/`day_end`, default 09:00-17:00, in `zone`), weekdays \
+unless `weekends`. Busy events on their shown calendars (or `calendars`) count. Add teammates by \
+email in `people` and their Google free/busy counts too, read through the Google account \
+`account` (default when left out); only when each slot is free for everyone is it given.";
+
+const CONNECT: &str = "Add a calendar to the person's Desk: `{desk: {name, colour}}` makes a new \
+calendar kept in Desk; `{google: {account, calendar, name?, colour?}}` adds one of a connected \
+Google account's calendars (with no `calendar`, it lists that account's calendars; connecting one \
+already added moves it to this agent); `{ics: {url, name, every_secs?}}` subscribes to a calendar \
+link (webcal, https), checked every 900, 3600 (default) or 86400 seconds. Colours are 1 to 8.";
+
+const CHANGE: &str = "Rename a calendar, give it another colour (1 to 8), show or hide it, or \
+`remove: true` to take it off Desk (a Desk calendar's events go with it; a connected calendar's \
+stay where they are).";
+
+const SAVE_VIEW: &str = "Keep a named view of some of the person's calendars (their refs), shown \
+together in Desk. Pass `id` to change one (only what's given changes), and `remove: true` to remove it.";
+
+const CREATE: &str = "Put an event on one of the person's calendars. `when` is {start, end, \
+zone?} with times (like 2026-12-24T14:00, read in `zone`, else the hub's), or {date, until} for \
+whole days (until is the day after the last). `hold: true` keeps the time as busy, titled \
+\"… (hold)\", with no guests. A Desk calendar can repeat it (`rrule`, like FREQ=WEEKLY;BYDAY=MO) \
+and saves it at once; on a Google calendar it waits for the person's go-ahead, and `invite` sends \
+invitations to those emails.";
+
+const UPDATE: &str = "Change an event: give only what changes. For a repeating Desk event, \
+`occurrence` (its start as calendar.events gives it) with `scope` this, following or all; \
+`revision` stops it when the event changed meanwhile. On Google, `event` is the occurrence's id \
+to change that one, or `series` with `scope: all` to change every occurrence; it waits for the \
+person's go-ahead.";
+
+const DELETE: &str = "Remove an event. For a repeating Desk event, `occurrence` with `scope` \
+this, following or all; `revision` stops it when the event changed meanwhile. On Google, `event` \
+is the occurrence's id to remove that one, or `series` with `scope: all` to remove every \
+occurrence; it waits for the person's go-ahead.";
+
+const GOOGLE_FOLLOWING: &str = "On Google, change one occurrence (`event`, scope this) or every \
+occurrence (`series`, scope all); \"this and following\" is for Desk calendars.";
+
+const EVENT_VIEW: ViewSpec = ViewSpec {
+    one: "add an event",
+    many: "add {n} events",
+    service: "your calendar",
+    connection: &["/calendar"],
+    fields: &[
+        FieldSpec::new("Event", FieldKind::Text, &["/title"]),
+        FieldSpec::new("Starts", FieldKind::Date, &["/when/start", "/when/date"]),
+        FieldSpec::new("Ends", FieldKind::Date, &["/when/end", "/when/until"]),
+        FieldSpec::new("Invites", FieldKind::Mono, &["/invite"]),
+    ],
+    undo: Undo::Undoable,
+};
+
+const UPDATE_VIEW: ViewSpec = ViewSpec {
+    one: "change an event",
+    many: "change {n} events",
+    fields: &[
+        FieldSpec::new("Event", FieldKind::Ref, &["/event"]),
+        FieldSpec::new("Series", FieldKind::Ref, &["/series"]),
+        FieldSpec::new("Which", FieldKind::Text, &["/scope"]),
+        FieldSpec::new("Title", FieldKind::Text, &["/title"]),
+        FieldSpec::new("Starts", FieldKind::Date, &["/when/start", "/when/date"]),
+        FieldSpec::new("Ends", FieldKind::Date, &["/when/end", "/when/until"]),
+        FieldSpec::new("Invites", FieldKind::Mono, &["/invite"]),
+    ],
+    ..EVENT_VIEW
+};
+
+const DELETE_VIEW: ViewSpec = ViewSpec {
+    one: "remove an event",
+    many: "remove {n} events",
+    fields: &[
+        FieldSpec::new("Event", FieldKind::Ref, &["/event"]),
+        FieldSpec::new("Series", FieldKind::Ref, &["/series"]),
+        FieldSpec::new("Which", FieldKind::Text, &["/scope"]),
+    ],
+    undo: Undo::Delete,
+    ..EVENT_VIEW
+};
+
+const REMOVE_VIEW: ViewSpec = ViewSpec {
+    one: "remove a calendar from Desk",
+    many: "remove {n} calendars from Desk",
+    service: "Desk",
+    connection: &[],
+    fields: &[FieldSpec::new("Calendar", FieldKind::Ref, &["/calendar"])],
+    undo: Undo::Delete,
+};
+
+#[derive(Debug, Deserialize)]
+struct ListInput {
+    #[serde(default)]
+    google: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct WindowInput {
+    from: String,
+    to: String,
+    zone: Option<Zone>,
+    calendars: Option<Vec<String>>,
+    view: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FreeInput {
+    #[serde(flatten)]
+    window: WindowInput,
+    minutes: Option<i64>,
+    day_start: Option<NaiveTime>,
+    day_end: Option<NaiveTime>,
+    #[serde(default)]
+    weekends: bool,
+    #[serde(default)]
+    people: Vec<String>,
+    account: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChangeInput {
+    calendar: String,
+    #[serde(flatten)]
+    change: Change,
+    #[serde(default)]
+    remove: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ViewInput {
+    id: Option<Uuid>,
+    name: Option<String>,
+    calendars: Option<Vec<String>>,
+    #[serde(default)]
+    remove: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct EventInput {
+    calendar: String,
+    event: Option<String>,
+    series: Option<String>,
+    #[serde(flatten)]
+    edit: Edit,
+    #[serde(default)]
+    invite: Vec<String>,
+    #[serde(default)]
+    hold: bool,
+}
+
+fn input<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, String> {
+    serde_json::from_value(value.clone()).map_err(|e| format!("Those arguments don't fit: {e}."))
+}
+
+fn ids(refs: &[String]) -> Result<Vec<Uuid>, String> {
+    refs.iter().map(|r| referred(r).map(|(_, id)| id)).collect()
+}
+
+fn window(given: &WindowInput) -> Result<Window, String> {
+    let zone = given.zone.unwrap_or_else(hub_zone);
+    Window::new(instant(&given.from, zone)?, instant(&given.to, zone)?, zone)
+}
+
+/// `given` with its `when`'s times read in its zone (else the hub's), and
+/// that zone kept so a repeat holds its local time.
+fn with_instants(given: &Value) -> Result<Value, String> {
+    let mut given = given.clone();
+    if let Some(when) = given
+        .get_mut("when")
+        .and_then(Value::as_object_mut)
+        .filter(|w| w.contains_key("start"))
+    {
+        let zone = match when.get("zone").and_then(Value::as_str) {
+            Some(name) => name.parse::<Zone>()?,
+            None => hub_zone(),
+        };
+        for key in ["start", "end"] {
+            if let Some(text) = when.get(key).and_then(Value::as_str) {
+                let at = instant(text, zone)?;
+                when.insert(key.into(), json!(at.to_rfc3339()));
+            }
+        }
+        when.insert("zone".into(), json!(zone.name()));
+    }
+    Ok(given)
+}
+
+/// `ask` as the hold it asks for: busy, titled as a hold, with no guests.
+fn held(ask: EventInput, op: Op) -> Result<EventInput, String> {
+    match (ask.hold, op) {
+        (false, _) => Ok(ask),
+        (true, Op::Create) if ask.invite.is_empty() => {
+            let title = ask
+                .edit
+                .fields
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map_or_else(|| "Hold".to_string(), |t| format!("{t} (hold)"));
+            Ok(EventInput {
+                edit: Edit {
+                    fields: Fields {
+                        title: Some(title),
+                        busy: Some(true),
+                        ..ask.edit.fields
+                    },
+                    ..ask.edit
+                },
+                ..ask
+            })
+        }
+        (true, Op::Create) => Err("A hold has no guests; leave out `invite`.".into()),
+        (true, _) => Err("Only a new event can be a hold.".into()),
+    }
+}
+
+/// An occurrence as an agent reads it: its times in `zone`.
+fn told(occurrence: &Occurrence, zone: Zone) -> Value {
+    let mut v = serde_json::to_value(occurrence).unwrap_or_default();
+    if let When::Timed { start, end, .. } = occurrence.when {
+        v["local"] = json!({
+            "start": start.with_timezone(&zone.0).format("%a %d %b %Y %H:%M").to_string(),
+            "end": end.with_timezone(&zone.0).format("%H:%M").to_string(),
+        });
+    }
+    v
+}
+
+/// Google's form of `when`: dates for whole days, times otherwise.
+fn google_times(when: When) -> (String, String) {
+    match when {
+        When::Timed { start, end, .. } => (start.to_rfc3339(), end.to_rfc3339()),
+        When::AllDay { date, until } => (
+            date.format("%Y-%m-%d").to_string(),
+            until.format("%Y-%m-%d").to_string(),
+        ),
+    }
+}
+
+impl CalendarTool {
+    async fn act(&self, person: &str, parts: &Parts, given: &Value) -> Result<Value, String> {
+        let store = parts.store.as_ref();
+        match self.op {
+            Op::List => {
+                let ask: ListInput = input(given)?;
+                let mut listed = ops::listing(store, person)
+                    .await
+                    .map_err(ops::Refusal::said)?;
+                if ask.google {
+                    listed["google"] = json!(ops::google_accounts(parts, person, &self.agent)
+                        .await
+                        .map_err(ops::Refusal::said)?);
+                }
+                Ok(listed)
+            }
+            Op::Events => {
+                let ask: WindowInput = input(given)?;
+                let window = window(&ask)?;
+                let chosen = self.chosen(parts, person, &ask).await?;
+                let read = ops::events(parts, &window, &chosen).await;
+                Ok(json!({
+                    "zone": window.zone,
+                    "occurrences": read.occurrences.iter().take(MAX_LISTED).map(|o| told(o, window.zone)).collect::<Vec<_>>(),
+                    "more": read.occurrences.len().saturating_sub(MAX_LISTED),
+                    "problems": read.problems,
+                    "cut": read.cut,
+                }))
+            }
+            Op::FreeTime => {
+                let ask: FreeInput = input(given)?;
+                let window = window(&ask.window)?;
+                let chosen = self.chosen(parts, person, &ask.window).await?;
+                let base = Wanted::default();
+                let wanted = Wanted {
+                    minutes: ask.minutes.unwrap_or(base.minutes),
+                    day_start: ask.day_start.unwrap_or(base.day_start),
+                    day_end: ask.day_end.unwrap_or(base.day_end),
+                    weekends: ask.weekends,
+                };
+                let teammates = Teammates {
+                    people: ask.people,
+                    account: ask.account,
+                };
+                let (slots, read) = ops::free(
+                    parts,
+                    person,
+                    &self.agent,
+                    &window,
+                    wanted,
+                    &chosen,
+                    &teammates,
+                )
+                .await
+                .map_err(ops::Refusal::said)?;
+                let local = |t: chrono::DateTime<chrono::Utc>| {
+                    t.with_timezone(&window.zone.0)
+                        .format("%a %d %b %H:%M")
+                        .to_string()
+                };
+                Ok(json!({
+                    "zone": window.zone,
+                    "slots": slots.iter().map(|s| json!({
+                        "start": s.start,
+                        "end": s.end,
+                        "local": format!("{} – {}", local(s.start), s.end.with_timezone(&window.zone.0).format("%H:%M")),
+                    })).collect::<Vec<_>>(),
+                    "problems": read.problems,
+                }))
+            }
+            Op::Connect => {
+                if let Some(account) = given
+                    .pointer("/google/account")
+                    .and_then(Value::as_str)
+                    .filter(|_| given.pointer("/google/calendar").is_none())
+                {
+                    let found = ops::google_accounts(parts, person, &self.agent)
+                        .await
+                        .map_err(ops::Refusal::said)?
+                        .into_iter()
+                        .find(|a| a.account == account)
+                        .ok_or_else(|| ops::not_connected(account))?;
+                    return Ok(json!({
+                        "account": found,
+                        "said": "Connect one of these with google: {account, calendar}.",
+                    }));
+                }
+                let adding: Adding = input(given)?;
+                let added = ops::add(parts, person, &self.agent, adding)
+                    .await
+                    .map_err(ops::Refusal::said)?;
+                Ok(json!({
+                    "calendar": ops::shown(&added, None),
+                    "said": format!("Added \"{}\" to Desk.", added.name),
+                }))
+            }
+            Op::Change => {
+                let ask: ChangeInput = input(given)?;
+                let (_, id) = referred(&ask.calendar)?;
+                if ask.remove {
+                    ops::remove(store, person, id)
+                        .await
+                        .map_err(ops::Refusal::said)?;
+                    return Ok(json!({ "said": "Removed from Desk." }));
+                }
+                let changed = ops::change(store, person, id, ask.change)
+                    .await
+                    .map_err(ops::Refusal::said)?;
+                Ok(json!({ "calendar": ops::shown(&changed, None) }))
+            }
+            Op::SaveView => {
+                let ask: ViewInput = input(given)?;
+                match (ask.remove, ask.id) {
+                    (true, Some(id)) => {
+                        ops::remove_view(store, person, id)
+                            .await
+                            .map_err(ops::Refusal::said)?;
+                        Ok(json!({ "said": "Removed the view." }))
+                    }
+                    (true, None) => Err("Say which view to remove (`id`).".into()),
+                    (false, Some(id)) => {
+                        let calendars = ask.calendars.as_deref().map(ids).transpose()?;
+                        let view = ops::change_view(
+                            store,
+                            person,
+                            id,
+                            ask.name.as_deref(),
+                            calendars.as_deref(),
+                        )
+                        .await
+                        .map_err(ops::Refusal::said)?;
+                        Ok(json!({ "view": view }))
+                    }
+                    (false, None) => {
+                        let name = ask.name.unwrap_or_default();
+                        let calendars = ids(ask.calendars.as_deref().unwrap_or_default())?;
+                        let view = ops::save_view(store, person, None, &name, &calendars)
+                            .await
+                            .map_err(ops::Refusal::said)?;
+                        Ok(json!({ "view": view }))
+                    }
+                }
+            }
+            Op::Create | Op::Update | Op::Delete => self.write(person, parts, given).await,
+        }
+    }
+
+    async fn chosen(
+        &self,
+        parts: &Parts,
+        person: &str,
+        ask: &WindowInput,
+    ) -> Result<Vec<Calendar>, String> {
+        let named = ask.calendars.as_deref().map(ids).transpose()?;
+        ops::chosen(parts.store.as_ref(), person, ask.view, named.as_deref())
+            .await
+            .map_err(ops::Refusal::said)
+    }
+
+    async fn write(&self, person: &str, parts: &Parts, given: &Value) -> Result<Value, String> {
+        let ask = held(input::<EventInput>(&with_instants(given)?)?, self.op)?;
+        let scope = given.get("scope").map(|_| ask.edit.scope);
+        let (claimed, id) = referred(&ask.calendar)?;
+        let calendar = parts
+            .store
+            .calendars(person)
+            .await
+            .map_err(|e| super::sources::unread(&e))?
+            .into_iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| {
+                "There's no such calendar of yours; calendar.list gives them.".to_string()
+            })?;
+        if claimed.is_some_and(|k| k != calendar.source.kind()) {
+            return Err(format!(
+                "That calendar's ref is {}; use it as calendar.list gives it.",
+                reference(&calendar)
+            ));
+        }
+        if !calendar.writable {
+            return Err(format!("\"{}\" can only be read.", calendar.name));
+        }
+        match &calendar.source {
+            Source::Desk => self.write_desk(person, parts, &calendar, ask).await,
+            Source::Google { .. } => {
+                self.write_google(person, parts, &calendar, ask, scope)
+                    .await
+            }
+            Source::Ics { .. } => Err(format!("\"{}\" can only be read.", calendar.name)),
+        }
+    }
+
+    async fn write_desk(
+        &self,
+        person: &str,
+        parts: &Parts,
+        calendar: &Calendar,
+        ask: EventInput,
+    ) -> Result<Value, String> {
+        if !ask.invite.is_empty() {
+            return Err(
+                "A Desk calendar can't send invitations; put the event on a Google calendar to \
+                 invite people."
+                    .into(),
+            );
+        }
+        let store = parts.store.as_ref();
+        let event = || {
+            ask.event
+                .as_deref()
+                .ok_or_else(|| "Say which event (`event`).".to_string())
+                .and_then(|e| {
+                    e.parse::<Uuid>()
+                        .map_err(|_| format!("\"{e}\" isn't one of this calendar's events."))
+                })
+        };
+        let zone = hub_zone();
+        match self.op {
+            Op::Create => {
+                let made = ops::create_event(store, person, calendar.id, &ask.edit.fields)
+                    .await
+                    .map_err(ops::Refusal::said)?;
+                Ok(
+                    json!({ "occurrence": told(&made, zone), "said": format!("Put \"{}\" on {}.", made.title, calendar.name) }),
+                )
+            }
+            Op::Update => {
+                let changed = ops::edit_event(store, person, calendar.id, event()?, &ask.edit)
+                    .await
+                    .map_err(ops::Refusal::said)?;
+                Ok(json!({ "occurrence": told(&changed, zone) }))
+            }
+            _ => {
+                let removal = Removal {
+                    scope: ask.edit.scope,
+                    occurrence: ask.edit.occurrence,
+                    revision: ask.edit.revision,
+                };
+                ops::delete_event(store, person, calendar.id, event()?, removal)
+                    .await
+                    .map_err(ops::Refusal::said)?;
+                Ok(json!({ "said": "Removed the event." }))
+            }
+        }
+    }
+
+    /// Writes to the Google calendar `calendar` with the agent it reads
+    /// with, whose connection holds its account. `scope` is the one the
+    /// call named, if it did.
+    async fn write_google(
+        &self,
+        person: &str,
+        parts: &Parts,
+        calendar: &Calendar,
+        ask: EventInput,
+        scope: Option<Scope>,
+    ) -> Result<Value, String> {
+        let Source::Google {
+            account,
+            calendar: remote,
+        } = &calendar.source
+        else {
+            return Err(format!("\"{}\" isn't a Google calendar.", calendar.name));
+        };
+        let fields = &ask.edit.fields;
+        if fields.rrule.is_some() {
+            return Err(
+                "Repeating events can be made on Desk calendars; on Google, make one event and \
+                 repeat it in Google Calendar."
+                    .into(),
+            );
+        }
+        let mut args = json!({ "workspace": account, "calendar_id": remote });
+        let mut put = |key: &str, value: Value| args[key] = value;
+        if let Some(when) = fields.when {
+            let (start, end) = google_times(when.checked()?);
+            put("start", json!(start));
+            put("end", json!(end));
+        }
+        if let Some(title) = &fields.title {
+            put("summary", json!(title.trim()));
+        }
+        if let Some(notes) = &fields.notes {
+            put("description", json!(notes));
+        }
+        if let Some(location) = &fields.location {
+            put("location", json!(location));
+        }
+        if !ask.invite.is_empty() {
+            put("attendees", json!(ask.invite));
+            put("send_updates", json!("all"));
+        }
+        let event = || match (scope, &ask.event, &ask.series) {
+            (Some(Scope::Following), _, _) => Err(GOOGLE_FOLLOWING.to_string()),
+            (Some(Scope::All), _, Some(series)) | (_, None, Some(series)) => Ok(series.clone()),
+            (_, Some(event), _) => Ok(event.clone()),
+            (_, None, None) => Err("Say which event (`event`).".to_string()),
+        };
+        let tool = match self.op {
+            Op::Create => {
+                if fields.when.is_none()
+                    || fields.title.as_deref().is_none_or(|t| t.trim().is_empty())
+                {
+                    return Err("Give the event a title and say when it is.".into());
+                }
+                "google.calendar.create"
+            }
+            Op::Update => {
+                args["event_id"] = json!(event()?);
+                "google.calendar.update"
+            }
+            _ => {
+                args = json!({ "workspace": account, "calendar_id": remote, "event_id": event()? });
+                "google.calendar.delete"
+            }
+        };
+        let done = parts
+            .tools
+            .write(&calendar.agent, person, tool, args)
+            .await?;
+        super::changed(person).await;
+        Ok(json!({ "google": done, "said": "Done in Google Calendar." }))
+    }
+}
+
+#[async_trait]
+impl Tool for CalendarTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        match self.op {
+            Op::List => LIST,
+            Op::Events => EVENTS,
+            Op::FreeTime => FREE_TIME,
+            Op::Connect => CONNECT,
+            Op::Change => CHANGE,
+            Op::SaveView => SAVE_VIEW,
+            Op::Create => CREATE,
+            Op::Update => UPDATE,
+            Op::Delete => DELETE,
+        }
+    }
+
+    fn input_schema(&self) -> Value {
+        let text = json!({ "type": "string" });
+        let calendar = json!({ "type": "string", "description": "The calendar's ref, as calendar.list gives it" });
+        let refs = json!({ "type": "array", "items": { "type": "string" }, "description": "Calendar refs" });
+        let window = json!({
+            "from": { "type": "string", "description": "A date or time, like 2026-12-24 or 2026-12-24T09:00" },
+            "to": { "type": "string" },
+            "zone": { "type": "string", "description": "IANA time zone, like Europe/London" },
+            "calendars": refs,
+            "view": { "type": "string", "description": "A saved view's id" }
+        });
+        let when = json!({ "type": "object", "description": "{start, end, zone?} with times, or {date, until} for whole days", "properties": {
+            "start": text, "end": text, "zone": text, "date": text, "until": text
+        } });
+        let event_fields = json!({
+            "calendar": calendar,
+            "title": text,
+            "when": when,
+            "notes": text,
+            "location": text,
+            "busy": { "type": "boolean", "description": "Whether it counts as busy (default true)" },
+            "rrule": { "type": "string", "description": "Desk calendars: how it repeats, like FREQ=WEEKLY;BYDAY=MO; empty stops it repeating" },
+            "invite": { "type": "array", "items": { "type": "string" }, "description": "Google calendars: emails to invite" },
+            "event": text,
+            "hold": { "type": "boolean", "description": "Keep the time as busy, titled as a hold, with no guests" },
+            "series": { "type": "string", "description": "Google: the series id, with scope all, to change every occurrence" },
+            "occurrence": { "type": "string", "description": "Desk: the occurrence's start, as calendar.events gives it" },
+            "scope": { "type": "string", "enum": ["this", "following", "all"] },
+            "revision": { "type": "integer" }
+        });
+        let pick = |keys: &[&str]| {
+            Value::Object(
+                keys.iter()
+                    .filter_map(|k| event_fields.get(*k).map(|v| ((*k).to_string(), v.clone())))
+                    .collect(),
+            )
+        };
+        match self.op {
+            Op::List => json!({ "type": "object", "properties": {
+                "google": { "type": "boolean", "description": "Also list the connected Google accounts and their calendars" }
+            } }),
+            Op::Events => {
+                json!({ "type": "object", "properties": window, "required": ["from", "to"] })
+            }
+            Op::FreeTime => {
+                let mut props = window;
+                props["minutes"] =
+                    json!({ "type": "integer", "description": "How long, 5 to 1440 (default 60)" });
+                props["day_start"] =
+                    json!({ "type": "string", "description": "HH:MM (default 09:00)" });
+                props["day_end"] =
+                    json!({ "type": "string", "description": "HH:MM (default 17:00)" });
+                props["weekends"] = json!({ "type": "boolean" });
+                props["people"] = json!({ "type": "array", "items": { "type": "string" }, "description": "Teammates' emails" });
+                props["account"] = json!({ "type": "string", "description": "The Google account to read their free/busy through" });
+                json!({ "type": "object", "properties": props, "required": ["from", "to"] })
+            }
+            Op::Connect => json!({ "type": "object", "properties": {
+                "desk": { "type": "object", "properties": { "name": text, "colour": { "type": "integer" } }, "required": ["name"] },
+                "google": { "type": "object", "properties": { "account": text, "calendar": text, "name": text, "colour": { "type": "integer" } }, "required": ["account"] },
+                "ics": { "type": "object", "properties": { "url": text, "name": text, "every_secs": { "type": "integer", "enum": [900, 3600, 86400] } }, "required": ["url", "name"] }
+            } }),
+            Op::Change => json!({ "type": "object", "properties": {
+                "calendar": calendar,
+                "name": text,
+                "colour": { "type": "integer" },
+                "shown": { "type": "boolean" },
+                "remove": { "type": "boolean" }
+            }, "required": ["calendar"] }),
+            Op::SaveView => json!({ "type": "object", "properties": {
+                "id": text, "name": text, "calendars": refs, "remove": { "type": "boolean" }
+            } }),
+            Op::Create => {
+                json!({ "type": "object", "properties": pick(&["calendar", "title", "when", "notes", "location", "busy", "rrule", "invite", "hold"]), "required": ["calendar", "title", "when"] })
+            }
+            Op::Update => {
+                json!({ "type": "object", "properties": pick(&["calendar", "event", "series", "occurrence", "scope", "revision", "title", "when", "notes", "location", "busy", "rrule", "invite"]), "required": ["calendar"] })
+            }
+            Op::Delete => {
+                json!({ "type": "object", "properties": pick(&["calendar", "event", "series", "occurrence", "scope", "revision"]), "required": ["calendar"] })
+            }
+        }
+    }
+
+    fn reach(&self, _input: &Value) -> Option<Reach> {
+        self.op.reads().then_some(Reach::Reads)
+    }
+
+    /// Events and free/busy are what others wrote: invitations, links.
+    fn reads_outside_content(&self) -> bool {
+        matches!(self.op, Op::Events | Op::FreeTime)
+    }
+
+    fn effect(&self, _input: &Value) -> workforce_core::computer::Effect {
+        workforce_core::computer::Effect::None
+    }
+
+    fn soft_deadline(&self) -> Option<Duration> {
+        Some(READ_FOR + Duration::from_secs(10))
+    }
+
+    fn approval_requirement_for(&self, input: &Value) -> Option<String> {
+        match self.op {
+            Op::Create | Op::Update | Op::Delete if !of_desk(input) => Some(OUTSIDE.into()),
+            Op::Change if input.get("remove") == Some(&Value::Bool(true)) => Some(REMOVING.into()),
+            _ => None,
+        }
+    }
+
+    fn approval_view(&self, input: &Value) -> Option<ApprovalView> {
+        match self.op {
+            Op::Create => Some(EVENT_VIEW.render(input)),
+            Op::Update => Some(UPDATE_VIEW.render(input)),
+            Op::Delete => Some(DELETE_VIEW.render(input)),
+            Op::Change => Some(REMOVE_VIEW.render(input)),
+            _ => None,
+        }
+    }
+
+    async fn execute(&self, given: Value) -> eyre::Result<ToolResult> {
+        let started = Instant::now();
+        let ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let Some(person) = crate::desk_jobs::current_person() else {
+            return Ok(ToolResult::failure(NO_PERSON.to_string(), ms()));
+        };
+        let done = match self.parts() {
+            Ok(parts) => self.act(&person, &parts, &given).await,
+            Err(e) => Err(e),
+        };
+        Ok(match done {
+            Ok(output) => ToolResult::success(output, ms()),
+            Err(said) => ToolResult::failure(said, ms()),
+        })
+    }
+}

@@ -3091,6 +3091,15 @@ pub(crate) fn note_surfaced_lessons(
 /// a session that is written to as it saves.
 const COMPACTION_SAVES: usize = 5;
 
+/// How a compaction apart from a turn compacts its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pass {
+    /// As far as its size needs, with this much of each request reserved.
+    IfNeeded(workforce_common::session::ReservedContext),
+    /// One summary, whatever its size.
+    Summary,
+}
+
 /// What compacts an agent's session apart from a turn, once the turn's answer
 /// is saved: the agent's own model provider, memory and cost tracker.
 #[derive(Clone)]
@@ -3127,12 +3136,12 @@ impl Compactor {
         model: Option<String>,
         reserved: workforce_common::session::ReservedContext,
     ) {
-        self.compact_restarting(session_id, config, model, reserved, &[])
+        self.compact_restarting(session_id, config, model, Pass::IfNeeded(reserved), &[])
             .await;
     }
 
-    /// [`Self::compact`], the CLI transcripts `restarting` started afresh
-    /// from the summary it makes ([`Session::restart_from_summary`]).
+    /// [`Self::compact`] by `pass`, the CLI transcripts `restarting` started
+    /// afresh from the summary it makes ([`Session::restart_from_summary`]).
     ///
     /// [`Session::restart_from_summary`]: workforce_common::session::Session::restart_from_summary
     pub(crate) async fn compact_restarting(
@@ -3140,7 +3149,7 @@ impl Compactor {
         session_id: &str,
         config: workforce_common::session::CompactionConfig,
         model: Option<String>,
-        reserved: workforce_common::session::ReservedContext,
+        pass: Pass,
         restarting: &[uuid::Uuid],
     ) {
         let read = match self.sessions.get(session_id) {
@@ -3170,7 +3179,10 @@ impl Compactor {
         .with_cost_tracker(Arc::clone(&self.cost_tracker), self.agent_id.to_string())
         .holding_flushes();
         let mut compacted = read.clone();
-        let compacting = engine.compact_if_needed(&mut compacted, reserved).await;
+        let compacting = match pass {
+            Pass::IfNeeded(reserved) => engine.compact_if_needed(&mut compacted, reserved).await,
+            Pass::Summary => engine.summarise(&mut compacted).await,
+        };
         if matches!(compacting, Ok(true)) && !restarting.is_empty() {
             compacted
                 .restart_from_summary(read.newest_summary().map(|m| m.id.as_str()), restarting);

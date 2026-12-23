@@ -71,18 +71,7 @@ impl Runner for HubRunner {
         inputs_sealed: Vec<String>,
     ) -> Result<Ran, String> {
         let service = self.0.get(agent).ok_or_else(|| gone(agent))?;
-        let admitted = service.access_gate.read().as_ref().is_none_or(|gate| {
-            matches!(
-                gate.check(crate::access_gate::AccessRequest {
-                    agent_id: agent,
-                    identity_id: Some(owner),
-                    surface_ids: &[],
-                    is_external: false,
-                }),
-                workforce_common::settings::AccessDecision::Allow
-            )
-        });
-        if !admitted {
+        if !admits(&service, owner) {
             return Err(format!(
                 "Its owner may no longer use the agent it runs as ({agent}). Ask an agent they can \
                  use to take the feed over."
@@ -99,6 +88,22 @@ impl Runner for HubRunner {
         )
         .await
     }
+}
+
+/// Whether `service`'s access policy still lets `owner` use it, as a
+/// workflow step asks before it runs as them.
+pub(crate) fn admits(service: &crate::serve::AgentService, owner: &str) -> bool {
+    service.access_gate.read().as_ref().is_none_or(|gate| {
+        matches!(
+            gate.check(crate::access_gate::AccessRequest {
+                agent_id: service.agent_id.as_str(),
+                identity_id: Some(owner),
+                surface_ids: &[],
+                is_external: false,
+            }),
+            workforce_common::settings::AccessDecision::Allow
+        )
+    })
 }
 
 pub fn gone(agent: &str) -> String {
