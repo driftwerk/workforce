@@ -108,6 +108,20 @@ A hub with no policy file allows everything except its built-in rules. To turn t
 - **Reaches the person on the usual routes:** the agent's chat, the boss chat for work with no chat behind it, Slack, or the web UI. An agent that acts on its own is asked too.
 - **Leaves Desk's board sync alone.** Desk's board sync, calling its board's own tools under a paired device's token, is never held by the defaults. The `caller=desk-board-sync` query mark is no credential and lifts nothing. A board linked with a pasted personal token is asked like any other client, and Desk says the change is held for the person's approval.
 
+## local-mcp Asks (off by default)
+
+`workforce-local-mcp`, the Claude Code and Codex plugin server, runs every connector call it is given, as it always has. Nothing is asked and nothing is refused until the person running it turns its asks on:
+
+```bash
+workforce-local-mcp config asks                                        # every connector
+workforce-local-mcp config asks --connector linear --connector xero    # only these
+workforce-local-mcp config asks --off                                  # stop asking
+```
+
+The setting is kept with local-mcp's credentials, in the hub's own patterns (`@connector_write`, `@connector_write:linear`). `config show` says what it is, and the server reads it when it starts. It asks only about the calls a connector's tool holds for a person, such as a Linear delete, a bulk label change or some email-manage tools, not before every write the way the hub's `@connector_write` default does.
+
+Once on, a held call is asked through MCP elicitation and runs only on a ticked yes within ten minutes. A client that can't ask is told so, with the command that turns the asks off, and the call doesn't run.
+
 ## Asks From Unattended Work and Skills
 
 These hold for every ask, whether it comes from the defaults above or from any other rule, and whatever the defaults say.
@@ -115,8 +129,6 @@ These hold for every ask, whether it comes from the defaults above or from any o
 **Unattended work asks a person, never refuses on the spot.** On a hub without `[desk]`, a job, monitor, workflow, heartbeat or other run nobody sits in on asks durably. It asks the person it runs as, else the agent's owner, else the hub's active admins. The ask shows on the grouped approval card in their boss chat, in Slack and on Desk's floor. It is kept reminded, and waits `[sentinel] ask_ttl_minutes` (240 by default) before it is declined and the run is told so. "Don't ask again today" is offered to the one person asked, including the owner of a system job, for calls whose connector declares them undoable. A Desk hub routes unattended work as before: its own unattended Desk runs go to their person, and an agent acting on its own asks its person or owner.
 
 **WASM skills ask too.** When policy asks about a skill's call, it is asked the same way, as from "the skill “name”" when no job or monitor runs it, and the skill is told it waits. Once approved, the agent's turn resumes and runs that one call; the rest of the skill's logic does not run again. A workflow's tool step has no turn to resume, so there the call is refused in plain words and logged. The step fails with those words on the workflow's failure card, and where the hub runs Desk the person also gets a Needs you item saying what didn't run and how to let it. An admin's rule lifts it.
-
-**local-mcp asks through the client.** A call that its tool holds for a person is asked through MCP elicitation. It runs only on a ticked yes within ten minutes. A client that can't ask is told so, and the call doesn't run.
 
 **Runtime rules.** A rule added through `/api/policy/rules` (or an approved proposal) holds only on the default agent of the hub process that took it, and only until that process restarts; the answer says so in `reach`. Use a policy file for any rule meant to last.
 

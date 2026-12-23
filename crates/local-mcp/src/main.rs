@@ -23,6 +23,7 @@ use rmcp::{
 };
 
 mod adapters;
+mod asks;
 mod cli;
 mod config;
 mod embedding;

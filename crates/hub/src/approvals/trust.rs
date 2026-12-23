@@ -75,6 +75,33 @@ pub(crate) fn offered(
     })
 }
 
+/// The requests still waiting that `trust`, given from batch `given`,
+/// covers, by id: each its person's own or a system job's, asked of them
+/// alone, that the same trust would be given for, on any card but
+/// `given`'s, whose requests the person decided themselves. A trust given
+/// settles them too, so what the person said not to be asked again today
+/// no longer waits on them anywhere.
+pub(crate) fn covered(
+    registry: &AgentRegistry,
+    store: &dyn PendingApprovalStore,
+    trust: &Trust,
+    given: &str,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    store
+        .pending_for(&trust.person, now)
+        .inspect_err(|e| tracing::warn!(error = %e, agent = %trust.agent, tool = %trust.tool, "the requests a trust for the day covers couldn't be read"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row.batch.as_deref() != Some(given))
+        .filter(|row| {
+            offered(registry, store, &trust.person, std::slice::from_ref(row)).as_ref()
+                == Some(trust)
+        })
+        .map(|row| row.request_id)
+        .collect()
+}
+
 /// The trust `person` may give for `batch`, and the zone named
 /// `time_zone` its day ends in: checked before anything is decided, so a
 /// refusal leaves everything as it was.
@@ -306,6 +333,7 @@ mod tests {
         asked("theirs", EXPLAIN, &uuid::Uuid::new_v4().to_string());
         asked("job", EXPLAIN, "scheduler");
         asked("shared", EXPLAIN, "p1");
+        asked("elsewhere", EXPLAIN, "p1");
         let shared = store.in_batch("shared", "p1").unwrap();
         store
             .add_target(&shared[0].request_id, "approver-2", "U2")
@@ -343,6 +371,18 @@ mod tests {
             );
         }
         let now = Utc::now();
+        let mut want: Vec<String> = ["job", "elsewhere"]
+            .into_iter()
+            .flat_map(|batch| store.in_batch(batch, "p1").unwrap())
+            .map(|row| row.request_id)
+            .collect();
+        want.sort();
+        let mut covers = covered(&registry, &store, &trust, "books", now);
+        covers.sort();
+        assert_eq!(
+            covers, want,
+            "a trust covers the asks of its action on other cards that are the person's alone, theirs or a system job's, not those of the card it was given from, another approver's or another person's"
+        );
         let until = grant(&store, &service.telemetry_store, &trust, zone, now).unwrap();
         assert_eq!(until, next_midnight(now, london));
         assert_eq!(store.trusted_until(&trust, now).unwrap(), Some(until));

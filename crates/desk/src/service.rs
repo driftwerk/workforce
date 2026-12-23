@@ -11269,14 +11269,16 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let home = dir.path().join("home");
             std::fs::create_dir(&home).unwrap();
-            // Records its arguments and what it reads light or dark from.
+            // Records its arguments and what it reads light or dark from,
+            // there once they are whole.
             let cli = dir.path().join("recording-cli");
             let out = dir.path().join("launched");
             workforce_common::executable::write(
                 &cli,
                 format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$COLORFGBG\" \"$@\" > '{}'\nexec sleep 60\n",
-                    out.display()
+                    "#!/bin/sh\nprintf '%s\\n' \"$COLORFGBG\" \"$@\" > '{out}.'$$\n\
+                     mv '{out}.'$$ '{out}'\nexec sleep 60\n",
+                    out = out.display()
                 ),
             )
             .unwrap();

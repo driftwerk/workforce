@@ -374,12 +374,76 @@ pub fn command_of(message: &str, with_files: bool) -> Option<Command> {
     parse_command(message).filter(|c| !(with_files && matches!(c, Command::Unknown { .. })))
 }
 
-/// Whether a turn's message may run one of the hub's commands, which run as
-/// the person: never another agent's words relayed to it, a room's
-/// hand-off (`hand_off`) or the crew's nudges and tasks (a relayed Desk
-/// scope). Such a message goes to the agent as words, tokenised.
-pub(crate) fn runs_commands(hand_off: bool) -> bool {
-    !hand_off && !workforce_agent::runner::current_desk().is_some_and(|d| d.relayed)
+/// How a turn reads a message that is one of the hub's commands. Commands
+/// run as the person, so only their own message runs one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reading {
+    /// The person's own message: the command runs.
+    Run,
+    /// Goes to the agent as words, tokenised.
+    AsWords,
+    /// The turn is refused, saying which command ([`not_run`]): nothing of
+    /// the message reaches the agent or its conversation.
+    Refused,
+}
+
+tokio::task_local! {
+    static AS_WORDS: ();
+}
+
+/// Runs `turn` with its message read as words, whatever command it is.
+pub(crate) async fn as_words<F: std::future::Future>(turn: F) -> F::Output {
+    AS_WORDS.scope((), turn).await
+}
+
+/// Whether the turn of `user` is automated work, whoever it runs as.
+fn is_automated(user: &str) -> bool {
+    workforce_common::subscription::is_automated_source(user)
+        || crate::hub_core::origins::automated_origin().is_some()
+}
+
+/// How a turn entering as `user` reads commands: automated work is refused;
+/// another agent's words relayed to it, a room's hand-off (`hand_off`) or the
+/// crew's nudges and tasks (a relayed Desk scope), are words. Any other turn
+/// is taken for the person's own: a caller giving one a message they didn't
+/// write asks [`not_run`] first, or runs it [`as_words`].
+pub(crate) fn reading_of(user: &str, hand_off: bool) -> Reading {
+    let relayed = || workforce_agent::runner::current_desk().is_some_and(|d| d.relayed);
+    if is_automated(user) {
+        Reading::Refused
+    } else if hand_off || relayed() || AS_WORDS.try_with(|()| ()).is_ok() {
+        Reading::AsWords
+    } else {
+        Reading::Run
+    }
+}
+
+/// `cmd: <name>` when `message` is a command that runs, without what follows
+/// the name, which may be a secret.
+pub(crate) fn command_named(message: &str) -> Option<String> {
+    let body = command_body(message).filter(|_| runs_raw(message))?;
+    let word = body.split_whitespace().next()?.to_lowercase();
+    let config = word.starts_with("config") || word.starts_with("save-config");
+    Some(format!(
+        "cmd: {}",
+        if config { "config" } else { word.as_str() }
+    ))
+}
+
+/// `message` as an activity log may keep it: a command by its name alone.
+pub(crate) fn loggable(message: &str) -> std::borrow::Cow<'_, str> {
+    command_named(message).map_or(message.into(), Into::into)
+}
+
+/// Why `message`, which no person typed, isn't run, when it is a command:
+/// for whoever reads the turn's record or its reply.
+pub(crate) fn not_run(message: &str, channel: &str, user: &str) -> Option<String> {
+    let command = command_named(message)?;
+    warn!(%command, channel, user, "a command nobody typed was not run");
+    Some(format!(
+        "Not run: `{command}` is a command, and commands run only when a person types them \
+         in Slack, Desk, the web chat or the CLI."
+    ))
 }
 
 /// Whether `message` is a command that runs on its raw text, untokenised
@@ -827,9 +891,7 @@ pub async fn execute_command(
         Command::Env { args } => execute_env(service, channel, user, args.as_deref()).await,
         Command::Asks { args } => {
             let person = crate::user_config::current_identity_id();
-            let automated = workforce_common::subscription::is_automated_source(user)
-                || crate::hub_core::origins::automated_origin().is_some();
-            let person = (!automated).then(|| person.as_deref().unwrap_or(user));
+            let person = (!is_automated(user)).then(|| person.as_deref().unwrap_or(user));
             execute_asks(service, person, args.as_deref()).await
         }
         Command::Skills => execute_skills(service),
@@ -2384,6 +2446,54 @@ mod tests {
             crate::sentinel_asks::asks_in(&service, None).await,
             workforce_common::sentinel_asks::Asks::Dangerous
         );
+    }
+
+    #[test]
+    fn a_command_nobody_typed_is_named_without_what_it_carries() {
+        for (message, command) in [
+            ("cmd: secret bank_key hunter2", "cmd: secret"),
+            ("/ENV default hunter2", "cmd: env"),
+            ("cmd: endpoint cred hunter2", "cmd: endpoint"),
+            ("/config-hunter2 save", "cmd: config"),
+        ] {
+            let why = not_run(message, "c", "scheduler").unwrap();
+            assert!(why.contains(&format!("`{command}`")), "{message}: {why}");
+            assert!(!why.contains("hunter2"), "{message}: {why}");
+            assert_eq!(loggable(message), command);
+        }
+        for words in ["hello", "/stauts", "/tmp/x"] {
+            assert_eq!(not_run(words, "c", "scheduler"), None, "{words}");
+            assert_eq!(loggable(words), words);
+        }
+    }
+
+    #[test]
+    fn every_command_that_runs_is_refused_by_name() {
+        let running: Vec<&str> = KNOWN
+            .iter()
+            .copied()
+            .filter(|name| runs_raw(&format!("cmd: {name}")))
+            .collect();
+        for name in ["secret", "env", "asks", "model", "endpoint", "reset"] {
+            assert!(running.contains(&name), "{name}: {running:?}");
+        }
+        for name in running {
+            let why = not_run(&format!("cmd: {name}"), "c", "scheduler").unwrap();
+            assert!(why.starts_with("Not run: `cmd: "), "{name}: {why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_persons_turn_runs_commands() {
+        assert_eq!(reading_of("alice", false), Reading::Run);
+        assert_eq!(reading_of("alice", true), Reading::AsWords);
+        let retried = as_words(async { reading_of("alice", false) }).await;
+        assert_eq!(retried, Reading::AsWords);
+        for source in workforce_common::subscription::AUTOMATED_SOURCES {
+            assert_eq!(reading_of(source, false), Reading::Refused);
+            let relayed = as_words(async { reading_of(source, true) }).await;
+            assert_eq!(relayed, Reading::Refused, "however it is passed on");
+        }
     }
 
     use workforce_common::settings::EnvironmentDef;

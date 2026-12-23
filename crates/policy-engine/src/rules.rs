@@ -286,8 +286,12 @@ pub fn connector_writes(pattern: &str) -> Option<Option<&str>> {
 /// Whether a call of `tool`, which `said` whether it writes when it said,
 /// writes to `connector` (any connector when `None`).
 pub fn writes_to(connector: Option<&str>, tool: &str, said: Option<bool>) -> bool {
+    on_connector(connector, tool) && workforce_core::connector::writes(tool, said)
+}
+
+/// Whether `tool` belongs to `connector` (any connector when `None`).
+pub fn on_connector(connector: Option<&str>, tool: &str) -> bool {
     connector.is_none_or(|name| workforce_core::connector::prefix(tool) == name)
-        && workforce_core::connector::writes(tool, said)
 }
 
 /// Why `rule` can't hold, when it asks about writes to a connector this hub

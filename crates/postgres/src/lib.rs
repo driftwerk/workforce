@@ -37,12 +37,16 @@ pub use config::{default_backend_connect_timeout_secs, PostgresConfig, SslMode, 
 #[cfg(feature = "postgres")]
 mod error;
 #[cfg(feature = "postgres")]
+mod held;
+#[cfg(feature = "postgres")]
 mod migrations;
 #[cfg(feature = "postgres")]
 mod pool;
 
 #[cfg(feature = "postgres")]
 pub use error::PostgresError;
+#[cfg(feature = "postgres")]
+pub use held::HeldTransaction;
 #[cfg(feature = "postgres")]
 pub use migrations::{run_embedded, MigrationRun, MigrationRunner, MigrationSet};
 #[cfg(feature = "postgres")]
