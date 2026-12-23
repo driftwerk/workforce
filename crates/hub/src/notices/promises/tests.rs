@@ -605,7 +605,13 @@ impl Readers for Fake {
             .unwrap_or_else(|| Err(Unread::Other("not said".into())))
     }
 
-    async fn job(&self, _: &AgentService, _: &str, _: u64) -> Result<Option<JobSeen>, Unread> {
+    async fn job(
+        &self,
+        _: &AgentService,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<Option<JobSeen>, Unread> {
         self.job
             .lock()
             .unwrap()

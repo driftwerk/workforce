@@ -24,7 +24,7 @@ use tracing::warn;
 use uuid::Uuid;
 use workforce_desk::Desk;
 
-use super::{changed, linked, Choice, PgTalks, Settings, Stop, TalkError};
+use super::{changed, linked, By, Choice, PgTalks, Settings, Stop, TalkError};
 use crate::gateway::{resolve_caller_context, AuthFailure, GatewayState};
 
 struct Routes {
@@ -146,7 +146,8 @@ macro_rules! reader {
 }
 
 /// `done`'s answer, `key` naming it, once the person's Desks are told
-/// their talks changed.
+/// their talks changed and this replica's driver is woken for what it may
+/// now send.
 async fn told<T: serde::Serialize>(
     person: &str,
     key: &str,
@@ -155,6 +156,7 @@ async fn told<T: serde::Serialize>(
     match done {
         Ok(value) => {
             changed(person).await;
+            super::driver::kick();
             Json(json!({ key: value })).into_response()
         }
         Err(e) => failed(e),
@@ -207,7 +209,14 @@ async fn say(
     Json(body): Json<Say>,
 ) -> Response {
     let (person, store) = reader!(r, h, q);
-    let said = store.say(&person, id, &body.text, Utc::now()).await;
+    let said = store
+        .say(By::Person(&person), id, &body.text, Utc::now())
+        .await;
+    if let Ok(message) = &said {
+        if let Ok((talk, _)) = store.talk(&person, id, message.seq, Utc::now()).await {
+            super::tell::told(&r.state, &talk, message).await;
+        }
+    }
     told(&person, "message", said).await
 }
 

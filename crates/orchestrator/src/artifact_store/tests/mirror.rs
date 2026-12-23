@@ -180,7 +180,7 @@ async fn neither_keeper_takes_the_others_notes() {
             // Both keepers' first compares over before anything is written:
             // a compare that read the index before a write was taken could
             // note it again after (harmless, and not what this test is of).
-            until("both first compares", || {
+            until(|| {
                 store.index_state().reconciled_at.is_some()
                     && mirror.index_state().reconciled_at.is_some()
             })
@@ -250,14 +250,11 @@ async fn a_write_wakes_the_mirror_keeper() {
                 .unwrap();
             mirror.keep_index_complete(QUICK);
             // Its first round compared (nothing to do) and it is waiting.
-            until("the mirror's first round", || vellev.is_complete()).await;
+            until(|| vellev.is_complete()).await;
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
             store.create(&alice("a")).await.unwrap();
-            until("the mirror indexed the write", || {
-                vellev.content("a").is_some()
-            })
-            .await;
+            until(|| vellev.content("a").is_some()).await;
         },
     )
     .await;
@@ -310,10 +307,7 @@ async fn the_mirror_compares_while_the_serving_compare_lock_is_held() {
                 .await
                 .unwrap();
             mirror.keep_index_complete(QUICK);
-            until("the mirror compared and filled", || {
-                vellev.is_complete() && vellev.ids_held().len() == 2
-            })
-            .await;
+            until(|| vellev.is_complete() && vellev.ids_held().len() == 2).await;
             drop(holder);
         },
     )
@@ -341,14 +335,11 @@ async fn tags_written_back_after_a_write_wake_the_mirror_keeper() {
                 .await
                 .unwrap();
             mirror.keep_index_complete(QUICK);
-            until("the mirror's first round", || vellev.is_complete()).await;
+            until(|| vellev.is_complete()).await;
 
             store.create(&alice("a")).await.unwrap();
             // The write's own version, before its tags are written back.
-            until("the mirror took the write", || {
-                vellev.content("a").is_some()
-            })
-            .await;
+            until(|| vellev.content("a").is_some()).await;
             let begun = std::time::Instant::now();
             while !mirrored(&store).await.is_empty() {
                 assert!(begun.elapsed() < std::time::Duration::from_secs(10));
@@ -365,7 +356,7 @@ async fn tags_written_back_after_a_write_wake_the_mirror_keeper() {
             assert!(!tagged(&vellev));
 
             gate.add_permits(1);
-            until("the mirror took the tags written back", || tagged(&vellev)).await;
+            until(|| tagged(&vellev)).await;
         },
     )
     .await;

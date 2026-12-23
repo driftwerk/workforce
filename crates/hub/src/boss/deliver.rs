@@ -43,6 +43,9 @@ pub(crate) enum Delivered {
     /// Held for the roundup at this time, if one is to come.
     Held(Option<DateTime<Utc>>),
     Kept,
+    /// A card that goes once the person pauses typing to its boss, by this
+    /// time at the latest.
+    AfterTyping(DateTime<Utc>),
 }
 
 impl Delivered {
@@ -59,23 +62,66 @@ impl Delivered {
                 "Kept for when they ask, as the person's settings say. It is counted in the next roundup."
                     .into(),
             ),
+            Self::AfterTyping(at) => Some(format!(
+                "It goes once the person pauses typing, by {} at the latest. It is kept: don't send it again.",
+                at.with_timezone(&tz).format("%H:%M")
+            )),
         }
     }
 
+    /// Whether it reaches the person without waiting on their settings:
+    /// now, or once they pause typing.
+    pub(crate) fn reaches(self) -> bool {
+        matches!(self, Self::Now | Self::AfterTyping(_))
+    }
+
     /// What the boss is told of a card of its that wasn't put before the
-    /// person now, the roundup's time in `tz`.
+    /// person now, the roundup's time in `tz`: no card is in its chat.
     pub(crate) fn card_unsent(self, tz: Tz) -> Option<String> {
-        match self {
-            Self::Now => None,
-            Self::Held(at) => Some(format!(
-                "Kept for the person: what needs them comes in their {} roundup, as their settings say, and waits on the Floor meanwhile. Carry on with what doesn't need them.",
-                at.map_or("next".into(), |at| at.with_timezone(&tz).format("%H:%M").to_string())
-            )),
-            Self::Kept => Some(
-                "Kept for the person: their settings show what needs them on the Floor only. Carry on with what doesn't need them."
-                    .into(),
+        let when = match self {
+            Self::Now => return None,
+            Self::Held(at) => format!(
+                "their settings hold what needs them for their {} roundup, which brings it",
+                at.map_or("next".into(), |at| at
+                    .with_timezone(&tz)
+                    .format("%H:%M")
+                    .to_string())
             ),
-        }
+            Self::Kept => "their settings keep what needs them for when they ask".into(),
+            Self::AfterTyping(at) => format!(
+                "they are typing to you, so it goes in once they pause, by {} at the latest",
+                at.with_timezone(&tz).format("%H:%M")
+            ),
+        };
+        Some(format!(
+            "No card is in your chat with the person: {when}. {NO_CARD} Carry on with what doesn't need them."
+        ))
+    }
+}
+
+/// What the boss is told whenever no card of its is in its chat with the
+/// person.
+const NO_CARD: &str =
+    "Never point them to a card or its buttons: say in words what waits on them, and they answer in a reply.";
+
+/// What the boss is told of a card of its that reached no one.
+const CARD_MISSING: &str = "No card reached the person, so none is in your chat with them.";
+
+/// The key of a tool's answer that says whether its card is in the boss's
+/// chat with the person now.
+pub(crate) const CARD_SHOWN: &str = "card_shown";
+
+/// What the boss is told of its card that `delivered` says became of, the
+/// person answering it as `answered` says when it is in their chat, and
+/// whether it is, as [`CARD_SHOWN`] says it.
+pub(crate) fn card_said(delivered: Option<Delivered>, answered: &str, tz: Tz) -> (String, bool) {
+    match delivered {
+        Some(Delivered::Now) => (
+            format!("It is a card in your chat with the person now: they answer it {answered}."),
+            true,
+        ),
+        Some(d) => (d.card_unsent(tz).unwrap_or_default(), false),
+        None => (format!("{CARD_MISSING} {NO_CARD}"), false),
     }
 }
 
@@ -357,7 +403,8 @@ where
 
 /// Puts `card`, what needs `c`'s person, before them as `cadence` lets it,
 /// its times in `tz`: posted by `post`, settling what was held of it, or
-/// kept in `store` for the roundup, once while one of it waits there.
+/// kept in `store` for the roundup, once while one of it waits there. One
+/// the boss makes answering the person's words goes now, as its answer.
 pub(crate) async fn deliver_card<F, Fut>(
     store: &dyn BossStore,
     c: &Conversation,
@@ -370,8 +417,46 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<()>>,
 {
+    let saying = card_saying(store, c, Utc::now()).await;
+    weigh_card(store, c, (cadence, tz), card, saying, post).await
+}
+
+/// How a card of `c`'s made at `now` is weighed: as the boss's answer when
+/// the turn it answers for was given the person's words while they are
+/// likely still there, as its own words to them are, else as what needs
+/// them.
+async fn card_saying(store: &dyn BossStore, c: &Conversation, now: DateTime<Utc>) -> Saying {
+    let heard = match super::dm::last_given(store, c.id, None).await {
+        Ok(n) => n
+            .filter(|n| super::work::asks::given_this_turn(c, n))
+            .map(|n| n.notice.at),
+        Err(e) => {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether a boss's card answers the person couldn't be read: it is weighed as what needs them");
+            None
+        }
+    };
+    match answering(heard, now) {
+        Saying::Answer => Saying::Answer,
+        _ => Saying::NeedsYou,
+    }
+}
+
+/// [`deliver_card`], `card` weighed as `saying` by `cadence` in its time
+/// zone.
+async fn weigh_card<F, Fut>(
+    store: &dyn BossStore,
+    c: &Conversation,
+    (cadence, tz): (&Cadence, Tz),
+    card: &Carded,
+    saying: Saying,
+    post: F,
+) -> Result<Delivered>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
     let now = Utc::now();
-    match weighed(Saying::NeedsYou, cadence, now, &tz) {
+    match weighed(saying, cadence, now, &tz) {
         Ok(_) => {
             post().await?;
             let about = card.about();
@@ -669,11 +754,72 @@ mod tests {
     #[test]
     fn what_the_boss_is_told_of_a_card_not_put_before_the_person() {
         assert_eq!(Delivered::Now.card_unsent(chrono_tz::UTC), None);
-        assert!(Delivered::Kept
-            .card_unsent(chrono_tz::UTC)
-            .is_some_and(|s| s.contains("on the Floor")));
+        let typing = Delivered::AfterTyping(Utc::now());
+        for d in [Delivered::Kept, Delivered::Held(None), typing] {
+            let said = d.card_unsent(chrono_tz::UTC).unwrap();
+            assert!(said.starts_with("No card is in your chat"), "{said}");
+            assert!(said.contains(NO_CARD) && !said.contains("Floor"), "{said}");
+        }
         assert!(Delivered::Held(None)
             .card_unsent(chrono_tz::UTC)
             .is_some_and(|s| s.contains("next roundup")));
+        assert!(typing
+            .card_unsent(chrono_tz::UTC)
+            .is_some_and(|s| s.contains("once they pause")));
+        assert!(typing.reaches() && Delivered::Now.reaches() && !Delivered::Kept.reaches());
+    }
+
+    #[test]
+    fn the_boss_is_told_a_card_is_in_its_chat_only_when_it_was_posted() {
+        let (said, shown) = card_said(Some(Delivered::Now), "with its Done button", chrono_tz::UTC);
+        assert!(shown && said.contains("with its Done button"), "{said}");
+        for d in [
+            None,
+            Some(Delivered::Kept),
+            Some(Delivered::Held(None)),
+            Some(Delivered::AfterTyping(Utc::now())),
+        ] {
+            let (said, shown) = card_said(d, "with its Done button", chrono_tz::UTC);
+            assert!(!shown, "{d:?}");
+            assert!(
+                said.contains(NO_CARD) && !said.contains("Done button"),
+                "{said}"
+            );
+        }
+    }
+
+    /// A card the boss makes answering the person goes now, whatever
+    /// their settings hold of what needs them.
+    #[tokio::test]
+    async fn a_card_answering_the_person_goes_now() {
+        let store = MemoryBossStore::default();
+        let c = conversation(&store).await;
+        let held = Cadence {
+            needs_you: Route::Roundup,
+            quiet_hours: Some(((0, 0), (23, 59))),
+            ..Cadence::default()
+        };
+        let posted = parking_lot::Mutex::new(false);
+        let card = question(Uuid::new_v4(), "Start the four fixes?");
+        let d = weigh_card(
+            &store,
+            &c,
+            (&held, chrono_tz::UTC),
+            &card,
+            Saying::Answer,
+            || {
+                *posted.lock() = true;
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!((d, posted.into_inner()), (Delivered::Now, true));
+        assert!(store.held(c.id).await.unwrap().is_empty());
+        assert_eq!(
+            card_saying(&store, &c, Utc::now()).await,
+            Saying::NeedsYou,
+            "none of the person's words given"
+        );
     }
 }

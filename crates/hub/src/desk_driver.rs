@@ -164,6 +164,8 @@ pub fn register_tools(service: &AgentService) {
     crate::desk_connections::setup::register(service);
     // Reading the person's signed-in Slack workspaces, as they allow.
     crate::slack_reading::register(service);
+    // Talking to agents on the hubs the person linked.
+    crate::agent_talks::register(service);
 }
 
 struct SystemAdmins(Arc<GatewayState>);
@@ -1357,6 +1359,7 @@ pub async fn mount(
         Arc::clone(state),
         desk.clone(),
     )));
+    crate::agent_talks::drive(Arc::clone(state), desk.clone(), cancel_sync.clone());
     // Sessions' Linear and Jira: through this computer's board links, or,
     // on a machine, through Desk on the person's Mac.
     let issues_routes = match is_machine(&config.desk) {
