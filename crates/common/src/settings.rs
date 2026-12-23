@@ -9925,6 +9925,7 @@ impl RemoteMcpConfig {
         "skill.*",
         "pipeline.*",
         "library.*",
+        "dashboard.*",
         "calendar.*",
         "hubspot.*",
         // Desk's board sync, by name: the raw, delete and bulk tools of
