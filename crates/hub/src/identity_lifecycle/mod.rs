@@ -690,6 +690,9 @@ pub struct Lifecycle {
     /// What Desk keeps of agents' work on the person's computer, on a hub
     /// that runs Desk.
     pub desk_activity: Option<Arc<dyn DeskActivityStore>>,
+    /// The phones people paired with this hub's Desk, on a hub that runs
+    /// Desk.
+    pub desk_phones: Option<Arc<dyn OwnedRows>>,
     /// What agents notified people of, and their settings for it.
     pub notices: Option<Arc<dyn crate::notices::NoticeStore>>,
     pub external_skills: Arc<crate::external_skills::ExternalSkills>,
@@ -851,6 +854,29 @@ pub trait OwnedRows: Send + Sync {
     /// Moves what `from` has to `into`, renaming what `into` has taken.
     async fn reassign(&self, from: &str, into: &str) -> Result<()>;
     async fn forget(&self, owner: &str) -> Result<()>;
+
+    /// How many rows `who` has, by every name they go by.
+    async fn held_by(&self, who: &Person) -> Result<usize> {
+        let mut held = 0u64;
+        for name in &who.names {
+            held += self.held(name).await?;
+        }
+        Ok(usize::try_from(held).unwrap_or(usize::MAX))
+    }
+
+    async fn reassign_all(&self, from: &Person, into: &Person) -> Result<()> {
+        for name in &from.names {
+            self.reassign(name, &into.key()).await?;
+        }
+        Ok(())
+    }
+
+    async fn forget_all(&self, who: &Person) -> Result<()> {
+        for name in &who.names {
+            self.forget(name).await?;
+        }
+        Ok(())
+    }
 }
 
 /// One store keyed by identity.

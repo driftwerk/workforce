@@ -185,35 +185,52 @@ impl Devices {
             .filter(|device| !device.revoked && linked.contains(&device.id.as_str()))
             .collect())
     }
+
+    async fn phones(cx: &Context<'_>, who: &Person) -> Result<Tally> {
+        Ok(match &cx.desk_phones {
+            Some(phones) => Tally::counted(phones.held_by(who).await?),
+            None => Tally::default(),
+        })
+    }
 }
 
 #[async_trait]
 impl Holding for Devices {
     /// A device is held under its own id, which its person's linked ids
-    /// name.
+    /// name; a phone paired with Desk under its person's.
     async fn owners(&self, cx: &Context<'_>) -> Result<Owners> {
-        let Some(devices) = &cx.devices else {
-            return Ok(Owners::default());
+        let devices = match &cx.devices {
+            Some(devices) => devices.list_devices()?,
+            None => Vec::new(),
         };
-        Ok(Owners::of(
+        let phones = match &cx.desk_phones {
+            Some(phones) => phones.people().await?,
+            None => Vec::new(),
+        };
+        Ok(Owners::counted(
             devices
-                .list_devices()?
                 .into_iter()
                 .filter(|device| !device.revoked)
-                .map(|device| device.id),
+                .map(|device| (device.id, 1))
+                .chain(
+                    phones
+                        .into_iter()
+                        .map(|(name, held)| (name, usize::try_from(held).unwrap_or(usize::MAX))),
+                ),
         ))
     }
 
     async fn held(&self, cx: &Context<'_>, who: &Person) -> Result<Tally> {
-        Ok(Tally::of(
-            Self::paired(cx, who)?.into_iter().map(|d| d.device_name),
-        ))
+        let mut tally = Tally::of(Self::paired(cx, who)?.into_iter().map(|d| d.device_name));
+        tally.absorb(Self::phones(cx, who).await?);
+        Ok(tally)
     }
 
     /// A device is the person's own, so it follows its link to the
     /// identity merged into, and its node's presence with it. Where that identity already links a device of
     /// the same kind, it keeps its own and the source's is revoked: a token
-    /// linked to nobody must not stay live.
+    /// linked to nobody must not stay live. Phones paired with Desk all
+    /// follow.
     async fn merge(
         &self,
         cx: &Context<'_>,
@@ -248,6 +265,10 @@ impl Holding for Devices {
             }
             tally.item(device.device_name);
         }
+        tally.absorb(Self::phones(cx, from).await?);
+        if let (true, Some(phones)) = (apply, &cx.desk_phones) {
+            phones.reassign_all(from, into).await?;
+        }
         if apply {
             crate::node_presence::reassign_person(&cx.hub()?.config, &from.names, &into.key())
                 .await?;
@@ -263,15 +284,21 @@ impl Holding for Devices {
         apply: bool,
     ) -> Result<Tally> {
         let paired = Self::paired(cx, who)?;
+        let phones = Self::phones(cx, who).await?;
         if let (true, Some(devices)) = (apply, &cx.devices) {
             for device in &paired {
                 devices.revoke(&device.id)?;
             }
         }
+        if let (true, Some(phones)) = (apply, &cx.desk_phones) {
+            phones.forget_all(who).await?;
+        }
         if apply {
             crate::node_presence::forget_person(&cx.hub()?.config, &who.names).await?;
         }
-        Ok(Tally::of(paired.into_iter().map(|d| d.device_name)))
+        let mut tally = Tally::of(paired.into_iter().map(|d| d.device_name));
+        tally.absorb(phones);
+        Ok(tally)
     }
 }
 

@@ -1132,11 +1132,7 @@ impl Holding for ByOwner {
         let Some(store) = (self.0)() else {
             return Ok(Tally::default());
         };
-        let mut held = 0u64;
-        for name in &who.names {
-            held += store.held(name).await?;
-        }
-        Ok(Tally::counted(usize::try_from(held).unwrap_or(usize::MAX)))
+        Ok(Tally::counted(store.held_by(who).await?))
     }
 
     async fn merge(
@@ -1148,9 +1144,7 @@ impl Holding for ByOwner {
     ) -> Result<Tally> {
         let tally = self.held(cx, from).await?;
         if let (true, Some(store)) = (apply, (self.0)()) {
-            for name in &from.names {
-                store.reassign(name, &into.key()).await?;
-            }
+            store.reassign_all(from, into).await?;
         }
         Ok(tally)
     }
@@ -1164,9 +1158,7 @@ impl Holding for ByOwner {
     ) -> Result<Tally> {
         let tally = self.held(cx, who).await?;
         if let (true, Some(store)) = (apply, (self.0)()) {
-            for name in &who.names {
-                store.forget(name).await?;
-            }
+            store.forget_all(who).await?;
         }
         Ok(tally)
     }

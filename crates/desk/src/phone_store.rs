@@ -378,6 +378,54 @@ impl DeskStore {
         Ok(removed == 1)
     }
 
+    /// Everyone with phones, removed or not, or offers to pair one, and how
+    /// many each.
+    pub async fn phone_people(&self) -> Result<Vec<(String, u64)>> {
+        let client = self.pool().get().await?;
+        client
+            .query(
+                "SELECT person, count(*) FROM ( \
+                   SELECT person FROM desk_phones \
+                   UNION ALL SELECT person FROM desk_phone_pairings) held \
+                 GROUP BY person ORDER BY person",
+                &[],
+            )
+            .await
+            .context("counting people's phones")?
+            .iter()
+            .map(|r| Ok((r.try_get(0)?, u64::try_from(r.try_get::<_, i64>(1)?)?)))
+            .collect()
+    }
+
+    /// Hands every phone and offer of `from` to `into`.
+    pub async fn phones_reassign(&self, from: &str, into: &str) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "WITH offers AS ( \
+                   UPDATE desk_phone_pairings SET person = $2 WHERE person = $1) \
+                 UPDATE desk_phones SET person = $2 WHERE person = $1",
+                &[&from, &into],
+            )
+            .await
+            .context("handing on a person's phones")?;
+        Ok(())
+    }
+
+    /// Erases every phone and offer of `person`, who is being erased.
+    pub async fn phones_forget(&self, person: &str) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "WITH offers AS (DELETE FROM desk_phone_pairings WHERE person = $1) \
+                 DELETE FROM desk_phones WHERE person = $1",
+                &[&person],
+            )
+            .await
+            .context("erasing a person's phones")?;
+        Ok(())
+    }
+
     /// Whether any phone may run things, by the switch over them all.
     pub async fn phones_may_run(&self) -> Result<bool> {
         Ok(self

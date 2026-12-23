@@ -39,6 +39,7 @@ pub(super) async fn hub() -> Hub {
         artifacts: None,
         pictures: None,
         desk_activity: None,
+        desk_phones: None,
         notices: None,
         external_skills: crate::external_skills::ExternalSkills::shared(&dir.path().join("skills")),
         data_dir: dir.path().to_path_buf(),
@@ -1683,6 +1684,72 @@ async fn a_delete_erases_desks_activity_and_its_screenshots_at_once() {
                 [(bob.id.to_string(), 2)],
                 "another person's activity stays"
             );
+        },
+    )
+    .await;
+}
+
+/// Phones paired with Desk follow a merge with their keys, and a delete
+/// erases them; a dry run touches neither.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn a_merge_moves_a_persons_phones_and_a_delete_erases_them() {
+    use workforce_desk::phone_store::{hash_secret, NewPhone, PhoneKeys};
+    workforce_postgres::test_support::with_test_pool(
+        workforce_desk::store::build_pool,
+        |pool| async move {
+            let mut hub = hub().await;
+            let desk = crate::desk_crew::tests::desk(pool, hub._dir.path()).await;
+            crate::desk_driver::install_desk_for_test(desk.clone());
+            let store = desk.store();
+            hub.lifecycle_mut().desk_phones = Some(Arc::new(crate::desk_phones::LifecyclePhones));
+            let (alice, bob) = (hub.person("Alice", "U-A"), hub.person("Bob", "U-B"));
+            let admin = hub.admin();
+            let secret = hash_secret(b"one time");
+            let offer = store
+                .phone_offer_put(&alice.id.to_string(), &secret)
+                .await
+                .unwrap();
+            store.phone_offer_claim(offer.id, &secret).await.unwrap();
+            let phone = store
+                .phone_pair(
+                    offer.id,
+                    &NewPhone {
+                        name: "Pocket".into(),
+                        keys: PhoneKeys {
+                            link: [1; 32],
+                            approval: None,
+                        },
+                        pass_hash: hash_secret(b"pass"),
+                        may_run: false,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let devices = |report: &Report| Hub::category(report, Category::Devices).tally.count;
+
+            let merged = hub
+                .lifecycle
+                .merge(alice.id, bob.id, &admin, false)
+                .await
+                .unwrap();
+            assert!(merged.complete, "{merged:#?}");
+            assert_eq!(devices(&merged), 2, "the phone and its offer");
+            let moved = store.phone(phone.id).await.unwrap().unwrap();
+            assert_eq!(moved.person, bob.id.to_string());
+            assert_eq!(moved.keys, phone.keys);
+
+            for (dry_run, left) in [(true, true), (false, false)] {
+                let report = hub
+                    .lifecycle
+                    .delete(bob.id, &DeletePlan::default(), &admin, dry_run)
+                    .await
+                    .unwrap();
+                assert_eq!(devices(&report), 2);
+                assert_eq!(store.phone(phone.id).await.unwrap().is_some(), left);
+            }
+            assert!(store.phone_people().await.unwrap().is_empty());
         },
     )
     .await;
