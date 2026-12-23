@@ -8557,13 +8557,18 @@ impl crate::pipeline::HubReads for WorkflowRuntime {
             Some(scheduler) => {
                 let jobs = scheduler.list_jobs().await;
                 let ids: Vec<String> = jobs.iter().map(|job| job.id.clone()).collect();
-                let mut latest = scheduler
+                let latest = scheduler
                     .recent_outcomes(&ids, facts::LAST_RUNS)
                     .await
-                    .wrap_err("reading the schedules' latest runs")?;
+                    .inspect_err(|e| {
+                        warn!(error = %format!("{e:#}"), "Reading the schedules' latest runs failed");
+                    })
+                    .ok();
                 jobs.into_iter()
                     .map(|job| {
-                        let last = latest.remove(&job.id).unwrap_or_default();
+                        let last = latest
+                            .as_ref()
+                            .map(|latest| latest.get(&job.id).copied().unwrap_or_default());
                         (job, last)
                     })
                     .collect()

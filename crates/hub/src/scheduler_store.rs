@@ -25,7 +25,7 @@ use workforce_common::settings::WorkforceConfig;
 use crate::scheduler::{JobRunRecord, ScheduledJob};
 
 /// The latest runs kept: of all an agent's jobs in the file backend's
-/// memory, of each job in Postgres; and the most one read answers.
+/// memory, of each job in Postgres; and the most [`JobStore::runs`] answers.
 pub const RUNS_KEPT: usize = 100;
 
 #[cfg(feature = "postgres")]
@@ -84,14 +84,14 @@ pub struct FileJobStore {
     path: PathBuf,
     /// Also held while the run log is written, so a rewrite of it loses no
     /// run appended meanwhile.
-    runs: parking_lot::Mutex<VecDeque<JobRunRecord>>,
+    runs: tokio::sync::Mutex<VecDeque<JobRunRecord>>,
 }
 
 impl FileJobStore {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
-            runs: parking_lot::Mutex::default(),
+            runs: tokio::sync::Mutex::default(),
         }
     }
 
@@ -123,17 +123,16 @@ fn append_to_run_log(path: &Path, run: &JobRunRecord) -> Result<()> {
         .with_context(|| format!("appending to {}", path.display()))
 }
 
-/// Rewrite the run log at `path` without the runs of `jobs`; a line that is
-/// no run is kept.
-fn drop_from_run_log(path: &Path, jobs: &[String]) {
+/// Rewrite the run log at `path` with only the runs of the jobs `keep`
+/// admits; a line that is no run is kept.
+fn rewrite_run_log(path: &Path, keep: impl Fn(&str) -> bool) {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return;
     };
     let kept: String = raw
         .lines()
         .filter(|line| {
-            serde_json::from_str::<JobRunRecord>(line)
-                .map_or(true, |run| !jobs.contains(&run.job_id))
+            serde_json::from_str::<JobRunRecord>(line).map_or(true, |run| keep(&run.job_id))
         })
         .map(|line| format!("{line}\n"))
         .collect();
@@ -178,17 +177,21 @@ impl JobStore for FileJobStore {
     }
 
     async fn record_run(&self, run: &JobRunRecord) -> Result<()> {
-        let mut runs = self.runs.lock();
+        let mut runs = self.runs.lock().await;
         runs.push_back(run.clone());
         let excess = runs.len().saturating_sub(RUNS_KEPT);
         runs.drain(..excess);
-        append_to_run_log(&self.run_log(), run)
+        if let Err(e) = append_to_run_log(&self.run_log(), run) {
+            warn!(job_id = %run.job_id, error = %format!("{e:#}"), "Logging a scheduled job's run failed");
+        }
+        Ok(())
     }
 
     async fn runs(&self, job: Option<&str>) -> Result<Vec<JobRunRecord>> {
         Ok(self
             .runs
             .lock()
+            .await
             .iter()
             .filter(|run| job.is_none_or(|job| run.job_id == job))
             .cloned()
@@ -196,13 +199,13 @@ impl JobStore for FileJobStore {
     }
 
     async fn latest_runs(&self, jobs: &[String], n: usize) -> Result<Vec<JobRunRecord>> {
-        Ok(latest_of_each(self.runs.lock().iter(), jobs, n))
+        Ok(latest_of_each(self.runs.lock().await.iter(), jobs, n))
     }
 
     async fn forget_runs(&self, jobs: &[String]) {
-        let mut runs = self.runs.lock();
+        let mut runs = self.runs.lock().await;
         runs.retain(|run| !jobs.contains(&run.job_id));
-        drop_from_run_log(&self.run_log(), jobs);
+        rewrite_run_log(&self.run_log(), |id| !jobs.iter().any(|job| job == id));
     }
 }
 
@@ -286,10 +289,10 @@ async fn build_postgres_job_store(
             )
         })?;
     let pool = postgres::shared_pool(pg).await?;
-    Ok(Arc::new(
-        postgres::PostgresJobStore::new(pool, agent_id.to_string())
-            .with_old_run_log(run_log_path(workspace)),
-    ))
+    let store = postgres::PostgresJobStore::new(pool, agent_id.to_string())
+        .with_old_run_log(run_log_path(workspace))
+        .await?;
+    Ok(Arc::new(store))
 }
 
 #[cfg(not(feature = "postgres"))]

@@ -4,12 +4,13 @@
 //! agent's store scopes queries by `agent_id`. Each job's latest runs are
 //! rows of their own (`job_runs`), deleted with the job.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use eyre::{Context, Result};
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 use workforce_common::pg_text::strip_nuls_str;
 use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
@@ -70,7 +71,8 @@ impl MigrationRun for EmbeddedSchedulerMigrations {
 pub struct PostgresJobStore {
     pool: PostgresPool,
     agent_id: String,
-    old_run_log: Option<PathBuf>,
+    /// Locked while it is rewritten, so two rewrites never undo each other.
+    old_run_log: Option<Mutex<PathBuf>>,
 }
 
 impl PostgresJobStore {
@@ -83,11 +85,20 @@ impl PostgresJobStore {
     }
 
     /// With the run log an earlier build, or the file backend, left on this
-    /// hub's disk: nothing is added to it, and runs forgotten here are
-    /// dropped from it too.
-    pub fn with_old_run_log(mut self, path: PathBuf) -> Self {
-        self.old_run_log = Some(path);
-        self
+    /// hub's disk. Nothing is added to it, and as in the table, a run goes
+    /// with its job: those of jobs that are gone (forgotten on another
+    /// instance, say) are dropped now, and those forgotten here as they are.
+    /// While the table holds no job of the agent's the log is left alone:
+    /// its jobs may not have been moved to Postgres yet.
+    pub async fn with_old_run_log(mut self, path: PathBuf) -> Result<Self> {
+        if path.exists() {
+            let held: HashSet<String> = self.load_all().await?.into_iter().map(|j| j.id).collect();
+            if !held.is_empty() {
+                super::rewrite_run_log(&path, |id| held.contains(id));
+            }
+        }
+        self.old_run_log = Some(Mutex::new(path));
+        Ok(self)
     }
 
     async fn upsert<C: deadpool_postgres::GenericClient>(
@@ -340,7 +351,7 @@ impl JobStore for PostgresJobStore {
     /// The kept runs went with their jobs' rows; what is left is the old log.
     async fn forget_runs(&self, jobs: &[String]) {
         if let Some(log) = &self.old_run_log {
-            super::drop_from_run_log(log, jobs);
+            super::rewrite_run_log(&log.lock().await, |id| !jobs.iter().any(|job| job == id));
         }
     }
 }

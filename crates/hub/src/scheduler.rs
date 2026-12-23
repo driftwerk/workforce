@@ -1622,13 +1622,18 @@ impl Scheduler {
         n: usize,
     ) -> eyre::Result<HashMap<String, Outcomes>> {
         let mut runs: HashMap<String, Vec<JobRunRecord>> = HashMap::new();
-        for run in self.job_store().await?.latest_runs(ids, n).await? {
+        for run in self.latest_runs(ids, n).await? {
             runs.entry(run.job_id.clone()).or_default().push(run);
         }
         Ok(runs
             .into_iter()
             .map(|(id, runs)| (id, outcomes(&runs, n)))
             .collect())
+    }
+
+    /// The latest `n` runs of each of the jobs `ids`, oldest first.
+    pub async fn latest_runs(&self, ids: &[String], n: usize) -> eyre::Result<Vec<JobRunRecord>> {
+        self.job_store().await?.latest_runs(ids, n).await
     }
 
     /// The latest runs of `job_id` the store holds, oldest first.
@@ -3032,7 +3037,7 @@ impl Scheduler {
 
     /// Keep a run in the job store. One that can't be kept is said in the
     /// log and missing from the history, never retried.
-    async fn push_history(&self, record: JobRunRecord) {
+    pub(crate) async fn push_history(&self, record: JobRunRecord) {
         let kept = match self.job_store().await {
             Ok(store) => store.record_run(&record).await,
             Err(e) => Err(e),
@@ -3355,6 +3360,10 @@ impl crate::hosts::SchedulerHost for Scheduler {
 
     async fn update_job_bill_to(&self, job_id: &str, identity_id: Option<String>) -> bool {
         Scheduler::update_job_bill_to(self, job_id, identity_id).await
+    }
+
+    async fn latest_runs(&self, ids: &[String], n: usize) -> eyre::Result<Vec<JobRunRecord>> {
+        Scheduler::latest_runs(self, ids, n).await
     }
 
     async fn job_run_history(&self, job_id: &str) -> eyre::Result<Vec<JobRunRecord>> {

@@ -538,6 +538,8 @@ pub trait SchedulerHost: Send + Sync {
     async fn update_job_run_as(&self, job_id: &str, identity_id: Option<String>) -> bool;
     async fn update_job_identity(&self, job_id: &str, identity_id: Option<String>) -> bool;
     async fn update_job_bill_to(&self, job_id: &str, identity_id: Option<String>) -> bool;
+    /// The latest `n` runs of each of the jobs `ids`, oldest first.
+    async fn latest_runs(&self, ids: &[String], n: usize) -> Result<Vec<JobRunRecord>>;
     /// The latest runs of `job_id`, oldest first: on a shared job store,
     /// whichever instance ran them.
     async fn job_run_history(&self, job_id: &str) -> Result<Vec<JobRunRecord>>;

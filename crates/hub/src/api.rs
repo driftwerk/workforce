@@ -1661,7 +1661,7 @@ async fn get_job_history(
 
 /// How a history route answers what was read: the runs, or 500 when they
 /// can't be read, never as a job that has none.
-fn run_history_answer(
+pub(crate) fn run_history_answer(
     read: eyre::Result<Vec<crate::hub_core::schedules::JobRunRecord>>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     match read {

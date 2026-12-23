@@ -8,6 +8,8 @@ use workforce_postgres::PostgresPool;
 
 use super::tests::{hourly, reminder_payload, test_service};
 use super::*;
+use crate::monitor::wire::register_sweep;
+use crate::notices::promises;
 use crate::scheduler_store::postgres::{build_pool, run_migrations, PostgresJobStore};
 use crate::scheduler_store::{run_log_path, JobChange, JobStore, RUNS_KEPT};
 use crate::scheduler_tool::SchedulerTool;
@@ -17,7 +19,9 @@ use crate::scheduler_tool::SchedulerTool;
 async fn hub(pool: &PostgresPool) -> Arc<Scheduler> {
     let sched = Arc::new(Scheduler::new(test_service().await));
     let store = PostgresJobStore::new(pool.clone(), "atlas".into())
-        .with_old_run_log(run_log_path(&sched.data_dir));
+        .with_old_run_log(run_log_path(&sched.data_dir))
+        .await
+        .unwrap();
     assert!(sched
         .store
         .set(Arc::new(store) as Arc<dyn JobStore>)
@@ -182,9 +186,56 @@ async fn a_forgotten_jobs_runs_go_and_a_late_one_is_not_kept() {
     .await;
 }
 
-/// The run and the deletion race: whichever is first, nothing is left.
+/// The log an earlier build left keeps no run of a job that is gone, such as
+/// one forgotten on the other hub while this one was down.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_run_that_ends_while_its_job_is_deleted_leaves_nothing() {
+async fn an_old_run_log_drops_the_runs_of_gone_jobs_at_boot() {
+    with_pool(|pool| async move {
+        let a = hub(&pool).await;
+        let id = add_job(&a, "nightly", "ann").await;
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("run-history.jsonl");
+        let logged = [run(&id, "kept"), run("gone", "private")]
+            .map(|run| serde_json::to_string(&run).unwrap() + "\n")
+            .concat();
+        std::fs::write(&log, &logged).unwrap();
+        PostgresJobStore::new(pool.clone(), "borealis".into())
+            .with_old_run_log(log.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            logged,
+            "an agent with no jobs moved here yet keeps its log"
+        );
+        PostgresJobStore::new(pool, "atlas".into())
+            .with_old_run_log(log.clone())
+            .await
+            .unwrap();
+        let left = std::fs::read_to_string(&log).unwrap();
+        assert!(!left.contains("private") && left.contains("kept"), "{left}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_removed_on_the_other_hub_takes_its_runs_with_it() {
+    with_pool(|pool| async move {
+        let a = hub(&pool).await;
+        let id = add_job(&a, "nightly", "ann").await;
+        a.push_history(run(&id, "done")).await;
+        assert_eq!(rows(&pool).await, 1);
+        let b = hub(&pool).await;
+        assert!(b.remove_job(&id).await);
+        assert_eq!(rows(&pool).await, 0);
+    })
+    .await;
+}
+
+/// A run that ends while its job is being deleted waits for the deletion, and
+/// is then not kept, which is no failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_ends_while_its_job_is_deleted_waits_and_is_not_kept() {
     with_pool(|pool| async move {
         let a = hub(&pool).await;
         let id = add_job(&a, "nightly", "ann").await;
@@ -194,9 +245,75 @@ async fn a_run_that_ends_while_its_job_is_deleted_leaves_nothing() {
             .execute("DELETE FROM jobs WHERE id = $1", &[&id])
             .await
             .unwrap();
-        let ((), deleted) = tokio::join!(a.push_history(run(&id, "late")), deleting.commit());
-        deleted.unwrap();
+        let store = PostgresJobStore::new(pool.clone(), "atlas".into());
+        let late = run(&id, "late");
+        let keeping = tokio::spawn(async move { store.record_run(&late).await });
+
+        let watcher = pool.get().await.unwrap();
+        let waits = async {
+            loop {
+                let waiting: i64 = watcher
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity
+                         WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if waiting > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), waits)
+            .await
+            .expect("the run waits for the deletion");
+        deleting.commit().await.unwrap();
+        keeping.await.unwrap().expect("not kept, and no failure");
         assert_eq!(rows(&pool).await, 0);
+    })
+    .await;
+}
+
+/// A hub that boots registers the monitor sweep over the one already there,
+/// so its history outlives the restart; extra ones go, and one that failed
+/// until it was switched off is replaced by one that runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_keeps_the_monitor_sweep_and_its_runs() {
+    with_pool(|pool| async move {
+        let a = hub(&pool).await;
+        let sweep = register_sweep(a.as_ref()).await.unwrap();
+        a.push_history(run(&sweep, "swept")).await;
+        a.add_job("monitor-sweep", hourly(), JobPayload::MonitorSweep)
+            .await
+            .unwrap();
+
+        let restarted = hub(&pool).await;
+        assert_eq!(register_sweep(restarted.as_ref()).await.unwrap(), sweep);
+        assert_eq!(restarted.current_jobs().await.len(), 1);
+        let runs = a.job_run_history(&sweep).await.unwrap();
+        assert_eq!(outputs(&runs), ["swept"]);
+
+        let anns = restarted
+            .add_job_owned(
+                "monitor-sweep",
+                None,
+                hourly(),
+                reminder_payload(),
+                Some("ann".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        restarted.disable_with_notice(&sweep, "it failed").await;
+        let revived = register_sweep(restarted.as_ref()).await.unwrap();
+        assert!(revived != sweep && revived != anns, "never a person's job");
+        let jobs = restarted.current_jobs().await;
+        assert!(jobs.len() == 1 && jobs[0].enabled, "{jobs:?}");
+        assert!(matches!(jobs[0].payload, JobPayload::MonitorSweep));
+        assert_eq!(jobs[0].creator_identity_id, None);
     })
     .await;
 }
@@ -208,7 +325,9 @@ async fn on_the_other_hub_a_member_reads_only_the_runs_of_jobs_they_may_see() {
         let anns = add_job(&a, "anns", "ann").await;
         let bobs = add_job(&a, "bobs", "bob").await;
         a.push_history(run(&anns, "ann's output")).await;
-        a.push_history(run(&bobs, "bob's output")).await;
+        for _ in 0..RUNS_KEPT {
+            a.push_history(run(&bobs, "bob's output")).await;
+        }
         b.current_jobs().await;
 
         let tool = SchedulerTool::new(b).with_admin_policy(crate::authz::never_admin());
@@ -216,7 +335,7 @@ async fn on_the_other_hub_a_member_reads_only_the_runs_of_jobs_they_may_see() {
         let all = ask(serde_json::json!({ "action": "history" }))
             .await
             .unwrap();
-        assert_eq!(all.output["count"], 1);
+        assert_eq!(all.output["count"], 1, "nor is ann's crowded out");
         assert_eq!(all.output["runs"][0]["output"], "ann's output");
         let own = ask(serde_json::json!({ "action": "history", "job_id": anns }))
             .await
@@ -263,12 +382,23 @@ async fn a_history_that_cannot_be_read_is_said_never_shown_as_no_runs() {
     with_pool(|pool| async move {
         let a = hub(&pool).await;
         let id = add_job(&a, "nightly", "ann").await;
+        a.push_history(run(&id, "done")).await;
+        let latest = promises::poll::seen(a.as_ref(), &id).await.unwrap().latest;
+        assert!(latest.is_some_and(|(_, succeeded)| succeeded));
         let conn = pool.get().await.unwrap();
         conn.batch_execute("DROP TABLE job_runs").await.unwrap();
         drop(conn);
 
+        let job = promises::poll::seen(a.as_ref(), &id).await;
+        assert_eq!(
+            job.expect("a promise still sees its job").latest,
+            None,
+            "only how its run went is unknown"
+        );
         assert!(a.run_history().await.is_err());
         assert!(a.job_run_history(&id).await.is_err());
+        let (status, _) = crate::api::run_history_answer(a.job_run_history(&id).await);
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         let ids = [id.clone()];
         assert!(a.recent_outcomes(&ids, 12).await.is_err());
         let tool = SchedulerTool::new(a).with_admin_policy(crate::authz::never_admin());
