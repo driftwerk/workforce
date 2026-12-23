@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::api::Authorize;
 use crate::line::When;
-use crate::service::{Desk, LineError, Sender};
+use crate::service::{Desk, LineError, Sender, Words};
 
 /// How long one plugin request may wait: a mod's fetch is cut off around
 /// 30 s, so a longer wait is asked again (`more`).
@@ -222,13 +222,21 @@ macro_rules! guarded {
     };
 }
 
-/// Refuses words a phone may not say to a session
-/// ([`crate::phone::Phone::may_say`]).
-macro_rules! said {
-    ($s:expr, $text:expr) => {
+/// Refuses words a phone may not send ([`crate::phone::Phone::may_send`]).
+macro_rules! sent {
+    ($s:expr, $saying:expr) => {
         if let Some(phone) = $s.auth.phone() {
-            if let Err(refused) = phone.may_say(&$text).await {
-                return refused.into_response();
+            let refused = match $s.desk.line_as_said($saying).await {
+                Ok(Some(m)) => phone
+                    .may_send(&m)
+                    .await
+                    .err()
+                    .map(IntoResponse::into_response),
+                Ok(None) => None,
+                Err(e) => Some(e.into_response()),
+            };
+            if let Some(refused) = refused {
+                return refused;
             }
         }
     };
@@ -274,7 +282,7 @@ async fn post_line(
     Json(b): Json<PostBody>,
 ) -> Response {
     guarded!(s, h, q.token.as_deref());
-    said!(s, b.text);
+    sent!(s, Words::To(id, &b.text));
     s.desk
         .line_post(id, b.text, b.when)
         .await
@@ -295,7 +303,7 @@ async fn edit(
     Json(b): Json<TextBody>,
 ) -> Response {
     guarded!(s, h, q.token.as_deref());
-    said!(s, b.text);
+    sent!(s, Words::Changed(id, &b.text));
     s.desk
         .line_edit(id, Some(b.text))
         .await
@@ -326,6 +334,7 @@ async fn send_now(
     Path(id): Path<Uuid>,
 ) -> Response {
     guarded!(s, h, q.token.as_deref());
+    sent!(s, Words::Kept(id));
     s.desk.line_send_now(id).await.map(Json).into_response()
 }
 
@@ -337,7 +346,7 @@ async fn answer(
     Json(b): Json<TextBody>,
 ) -> Response {
     guarded!(s, h, q.token.as_deref());
-    said!(s, b.text);
+    sent!(s, Words::Answered(id, &b.text));
     s.desk
         .line_answer(id, Sender::Person, b.text)
         .await

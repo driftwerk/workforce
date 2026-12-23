@@ -23,6 +23,7 @@ use workforce_desk::needs_you::approvals::{
 use workforce_desk::needs_you::{default_setting, NeedsFrom};
 use workforce_desk::open_item::{ClosedBy, OpenItem};
 use workforce_desk::open_item_store::Opened;
+use workforce_desk::phone::speaker;
 use workforce_desk::plan::Plan;
 use workforce_desk::DeskError;
 
@@ -433,6 +434,12 @@ impl CrewHub {
             return Err(ItemRefused::Cant(NO_APPROVALS.into()));
         };
         let rows = self.card_waiting(at)?;
+        // Checked again on the very requests decided here: another may have
+        // joined the card since.
+        if speaker().is_some() && !matches!(verdict, Verdict::Deny | Verdict::No) {
+            crate::desk_phones::approvals::undoable(&self.state.registry, &rows)
+                .map_err(|refused| ItemRefused::Cant(refused.said().into()))?;
+        }
         let grant = |row: &PendingApproval| row.tool_name == crate::approvals::grant::TOOL;
         let decisions: Vec<(String, PermissionChoice)> = rows
             .iter()

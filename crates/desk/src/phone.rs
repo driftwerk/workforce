@@ -4,6 +4,7 @@
 //! alone. So nothing a request carries can make it a phone's, and nothing
 //! a phone sends can make it anyone else's.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,16 +14,42 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::api::{Authorize, Signed};
+use crate::line::LineMessage;
 use crate::model::Decision;
 use crate::phone_store::Standing;
 use crate::service::{Desk, DeskError, ALREADY_ANSWERED};
 
+tokio::task_local! {
+    /// The phone whose words or doing what runs here carries out.
+    static SPEAKING: Uuid;
+}
+
+/// Runs `f` as what `phone` asked for; as anyone else's with none. What it
+/// spawns carries that on only when run under this too.
+pub async fn speaking<F: Future>(phone: Option<Uuid>, f: F) -> F::Output {
+    match phone {
+        Some(phone) => SPEAKING.scope(phone, f).await,
+        None => f.await,
+    }
+}
+
+/// The phone that asked for what runs here, if one did: whatever keeps the
+/// person's words keeps it with them.
+pub fn speaker() -> Option<Uuid> {
+    SPEAKING.try_with(|phone| *phone).ok()
+}
+
 /// How often a connected phone's standing is read again, for a change made
 /// through another copy of the hub.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
+/// How long one reading of it may take.
+const LOOK_WITHIN: Duration = Duration::from_secs(2);
+/// How long a phone whose standing can't be read is still let look on.
+const UNREAD_FOR: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 30 });
 
 /// Why a phone is refused, as its app is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,13 +81,14 @@ impl PhoneRefused {
         }
     }
 
-    const fn said(self) -> &'static str {
+    /// What the person is told.
+    pub const fn said(self) -> &'static str {
         match self {
             Self::Removed => "This phone was removed from this computer.",
             Self::NotAllowed => "A phone can't do that. Do it in Desk on your computer.",
             Self::MayNotRun => {
-                "This phone may not start work or type in terminals. Desk's Settings, Phones \
-                 turns it on."
+                "This phone may not start work, run commands, open files or type in terminals. \
+                 Desk's Settings, Phones turns it on."
             }
             Self::NeedsFaceId => {
                 "This can't be undone, or Desk can't tell what it does, so it can't be allowed \
@@ -78,8 +106,16 @@ impl IntoResponse for PhoneRefused {
     }
 }
 
-/// Whether a person still holds the hub, by their identity.
-pub type HoldsHub = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// Whether a person still holds the hub, by their identity; an error when
+/// that can't be read.
+pub type HoldsHub = Arc<dyn Fn(&str) -> eyre::Result<bool> + Send + Sync>;
+
+/// What a phone needs for something it sends on an open socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Needs {
+    Nothing,
+    MayRun,
+}
 
 /// A phone let in: whose it is, and whether it may run things.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,7 +173,6 @@ impl Phone {
         self.id
     }
 
-    /// What it may do, read now.
     pub async fn standing(&self) -> Result<Allowed, PhoneRefused> {
         look(&self.desk, self.id, &self.holds).await
     }
@@ -145,6 +180,14 @@ impl Phone {
     /// Whether it may run things, as last read.
     pub fn may_run(&self) -> bool {
         *self.now.borrow() == Now::MayRun
+    }
+
+    /// Whether it has what it `needs`, as last read.
+    pub fn has(&self, needs: Needs) -> bool {
+        match needs {
+            Needs::Nothing => true,
+            Needs::MayRun => self.may_run(),
+        }
     }
 
     /// Waits until it is let in no longer.
@@ -157,14 +200,10 @@ impl Phone {
         self.now.changed().await.is_ok() && *self.now.borrow_and_update() != Now::Out
     }
 
-    /// Whether it may say `text` to a session. Words an engine runs rather
-    /// than reads (`!` its shell, `/` its own commands) are typing in its
-    /// terminal.
-    pub async fn may_say(&self, text: &str) -> Result<(), PhoneRefused> {
-        let runs = crate::line::typable(text)
-            .trim_start()
-            .starts_with(['!', '/']);
-        match runs && !self.standing().await?.may_run {
+    /// Whether it may send `m`: words its session would do more with than
+    /// read are typing in its terminal ([`LineMessage::acts`]).
+    pub async fn may_send(&self, m: &LineMessage) -> Result<(), PhoneRefused> {
+        match m.acts() && !self.standing().await?.may_run {
             true => Err(PhoneRefused::MayNotRun),
             false => Ok(()),
         }
@@ -179,23 +218,44 @@ pub async fn gone(phone: Option<&Phone>) {
     }
 }
 
+/// What phone `id` may do, read now, for what goes on without its link.
+pub async fn allowed(desk: &Desk, id: Uuid, holds: &HoldsHub) -> Result<Allowed, PhoneRefused> {
+    look(desk, id, holds).await
+}
+
 async fn look(desk: &Desk, id: Uuid, holds: &HoldsHub) -> Result<Allowed, PhoneRefused> {
-    match desk.store().phone_standing(id).await {
-        Ok(Some(Standing::Paired { person, may_run })) if holds(&person) => {
-            Ok(Allowed { person, may_run })
-        }
-        Ok(Some(Standing::Paired { .. }) | None) => Err(PhoneRefused::NotAllowed),
-        Ok(Some(Standing::Removed)) => Err(PhoneRefused::Removed),
-        Err(e) => {
-            tracing::warn!(phone = %id, error = %format!("{e:#}"), "what a phone may do couldn't be read: it may run nothing until it can");
-            Err(PhoneRefused::Unavailable)
-        }
-    }
+    let read = tokio::time::timeout(LOOK_WITHIN, read_standing(desk, id, holds)).await;
+    let why = match read {
+        Ok(Ok(looked)) => return looked,
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(_) => format!("no answer in {LOOK_WITHIN:?}"),
+    };
+    tracing::warn!(phone = %id, error = %why, "what a phone may do couldn't be read: it may run nothing until it can");
+    Err(PhoneRefused::Unavailable)
+}
+
+async fn read_standing(
+    desk: &Desk,
+    id: Uuid,
+    holds: &HoldsHub,
+) -> eyre::Result<Result<Allowed, PhoneRefused>> {
+    let (person, may_run) = match desk.store().phone_standing(id).await? {
+        Some(Standing::Paired { person, may_run }) => (person, may_run),
+        Some(Standing::Removed) => return Ok(Err(PhoneRefused::Removed)),
+        None => return Ok(Err(PhoneRefused::NotAllowed)),
+    };
+    let (holds, whose) = (Arc::clone(holds), person.clone());
+    let held = tokio::task::spawn_blocking(move || holds(&whose)).await??;
+    Ok(match held {
+        true => Ok(Allowed { person, may_run }),
+        false => Err(PhoneRefused::NotAllowed),
+    })
 }
 
 /// Keeps `tx` as phone `id` stands: read again at once when this copy of
 /// the hub changes a phone, and every [`LOOK_EVERY`] for the others, until
-/// it is out or nothing goes by it.
+/// it is removed or nothing goes by it. One that can't be read for
+/// [`UNREAD_FOR`] is out until it can.
 async fn follow(
     desk: Desk,
     id: Uuid,
@@ -203,15 +263,23 @@ async fn follow(
     mut moved: watch::Receiver<()>,
     tx: watch::Sender<Now>,
 ) {
+    let mut read_at = Instant::now();
     loop {
         tokio::select! {
             () = tx.closed() => return,
             _ = moved.changed() => {}
             () = tokio::time::sleep(LOOK_EVERY) => {}
         }
-        let now = Now::of(&look(&desk, id, &holds).await);
+        let looked = look(&desk, id, &holds).await;
+        if looked != Err(PhoneRefused::Unavailable) {
+            read_at = Instant::now();
+        }
+        let now = match read_at.elapsed() < UNREAD_FOR {
+            true => Now::of(&looked),
+            false => Now::Out,
+        };
         tx.send_if_modified(|was| std::mem::replace(was, now) != now);
-        if now == Now::Out {
+        if looked == Err(PhoneRefused::Removed) {
             return;
         }
     }

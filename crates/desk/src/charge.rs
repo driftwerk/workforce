@@ -595,7 +595,7 @@ pub(crate) fn own_folder(cwd: &Path) -> PathBuf {
 /// Session `s`'s request `pending` as a boss's answer reads it, for its
 /// `engine`. Commands (Claude's `Bash`, Codex's command) are read whole as
 /// they run; file changes by every path they name; MCP tools by their
-/// server and name. A request Desk wasn't sent in full is unknown. When
+/// server and name. A request Desk wasn't sent, or cut, is unknown. When
 /// the session `moved` (its commands changed directory) and its engine
 /// didn't say where the request runs, where is unknown. The repository's
 /// branches are the caller's to read.
@@ -654,6 +654,9 @@ pub fn facts_of(
 }
 
 fn what_of(engine: Engine, r: &Request, cwd: Option<&Path>, home: &Path) -> What {
+    if r.clipped() {
+        return What::Unknown(format!("{} (more than Desk reads of one)", r.tool));
+    }
     let field = |k: &str| r.input.get(k).and_then(Value::as_str);
     // Every path named, or unknown when one can't be told.
     let paths = |raws: Vec<&str>| -> Option<Vec<PathBuf>> {
@@ -1770,6 +1773,26 @@ mod tests {
             judged_moved(Engine::Claude, &edit, &s, true),
             Err("Desk can't tell what a path Desk can't tell does".into())
         );
+    }
+
+    #[test]
+    fn what_desk_cut_is_never_taken_for_the_whole_of_it() {
+        let s = acme("/Users/sam/dev/acme-web");
+        for (tool, input) in [
+            ("Bash", json!({ "command": "ls" })),
+            ("Edit", json!({ "paths": ["src/a.ts"] })),
+        ] {
+            let mut input = input;
+            let whole = judged(Engine::Codex, &asking(tool, input.clone(), None), &s);
+            assert_eq!(whole, Ok(()), "{tool}");
+            input["clipped"] = json!(true);
+            assert_eq!(
+                judged(Engine::Codex, &asking(tool, input, None), &s),
+                Err(format!(
+                    "Desk can't tell what {tool} (more than Desk reads of one) does"
+                ))
+            );
+        }
     }
 
     #[test]

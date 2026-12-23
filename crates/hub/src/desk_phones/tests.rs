@@ -199,7 +199,6 @@ impl axum::serve::Listener for Link {
 }
 
 impl Hub {
-    /// Phone `id`'s socket for what changed, over its link.
     async fn linked(&self, id: Uuid) -> WebSocketStream<DuplexStream> {
         let app = self.phones.router(&self.phones.connect(id).await.unwrap());
         let (ours, theirs) = tokio::io::duplex(64 * 1024);

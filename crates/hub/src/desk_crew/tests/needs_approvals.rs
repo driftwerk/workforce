@@ -25,13 +25,18 @@ use workforce_desk::open_item_store::Opened;
 
 /// Robin's daily books job asks `person` alone to update an entry, as `id`.
 fn asked(store: &dyn PendingApprovalStore, person: &str, id: &str) {
+    asked_for(store, person, id, "ledger.entry_update");
+}
+
+/// [`asked`], for `tool`.
+fn asked_for(store: &dyn PendingApprovalStore, person: &str, id: &str, tool: &str) {
     let core = PendingApprovalCore {
         request_id: id.into(),
         agent_id: "robin".into(),
         session_key: "scheduler:j1".into(),
         channel_id: String::new(),
         requester_user_id: person.into(),
-        tool_name: "ledger.entry_update".into(),
+        tool_name: tool.into(),
         tool_input: json!({ "id": id }),
         reason: "Changes your books".into(),
         allow_self_approval: true,
@@ -348,8 +353,9 @@ async fn a_grant_ask_raised_in_a_conversation_lands_in_needs_you_with_its_answer
             ),
             "a request card's answer doesn't answer a grant"
         );
+        let phone = connected(&d, &person).await;
         let on_the_phone = async |answer: &str| {
-            crew.phone_may(item.id, &NeedsAct::Answer(answer.into()))
+            crew.phone_may(&phone, item.id, &NeedsAct::Answer(answer.into()))
                 .await
         };
         for allows in [ALLOW, ALLOW_EVERYONE] {
@@ -577,6 +583,27 @@ async fn a_plans_card_in_the_boss_dm_is_its_items_card() {
     .await;
 }
 
+/// A phone of `person`'s, connected, that may not run things.
+async fn connected(d: &Desk, person: &str) -> workforce_desk::phone::Phone {
+    use workforce_phone_link::{LinkKeys, Secret};
+    let store = d.store();
+    let secret = Secret::generate();
+    let offer = store.phone_offer_put(person, &secret).await.unwrap().id;
+    store.phone_offer_claim(offer).await.unwrap();
+    let new = workforce_desk::phone_store::NewPhone {
+        name: "Pocket".into(),
+        link_key: LinkKeys::generate().unwrap().public(),
+        approval_key: None,
+        pass: Secret::generate(),
+        may_run: false,
+    };
+    let phone = store.phone_pair(person, offer, &new).await.unwrap();
+    let holds: workforce_desk::phone::HoldsHub = Arc::new(|_: &str| Ok(true));
+    workforce_desk::phone::Phone::connect(d.clone(), phone.unwrap().id, holds)
+        .await
+        .unwrap()
+}
+
 /// The person's phone, which can sign nothing: a card is approved from it
 /// only when every ask on it is known to be undoable, a plan never is, and
 /// either is turned down.
@@ -597,9 +624,11 @@ async fn a_phone_approves_only_what_is_known_to_be_undoable() {
         let card = carded(store.as_ref(), "books1", "r1", "desk", &person);
         crew.sync_approvals().await;
         let item = item_of(&d, &card).await.expect("the card's item").id;
+        let phone = connected(&d, &person).await;
         let says = |id, answer: &str| {
-            let (crew, act) = (Arc::clone(&crew), NeedsAct::Answer(answer.into()));
-            async move { crew.phone_may(id, &act).await }
+            let (crew, phone) = (Arc::clone(&crew), phone.clone());
+            let act = NeedsAct::Answer(answer.into());
+            async move { crew.phone_may(&phone, id, &act).await }
         };
         let needs_face_id = Err(PhoneRefused::NeedsFaceId);
         assert_eq!(
@@ -618,6 +647,18 @@ async fn a_phone_approves_only_what_is_known_to_be_undoable() {
                 undo: Undo::Undoable,
             }));
         assert_eq!(says(item, APPROVE_ALL).await, Ok(()));
+
+        // One that can't be taken back joins the card after it was checked:
+        // what is decided is checked again.
+        asked_for(store.as_ref(), &person, "r2", "ledger.entry_delete");
+        carded(store.as_ref(), "books1", "r2", "desk", &person);
+        let approve = NeedsAct::Answer(APPROVE_ALL.into());
+        let decided =
+            workforce_desk::phone::speaking(Some(phone.id()), crew.needs_act(item, approve)).await;
+        assert!(
+            matches!(&decided, Err(ItemRefused::Cant(why)) if why == PhoneRefused::NeedsFaceId.said()),
+            "{decided:?}"
+        );
 
         let opened = async |key: String, options: &[&str]| {
             let mut new = NewItem::ask("desk", OpenKind::Ask, None, "Shall I go on with it?");
@@ -638,7 +679,7 @@ async fn a_phone_approves_only_what_is_known_to_be_undoable() {
         let question = opened("asked:q1".into(), &["Yes", "No"]).await;
         assert_eq!(says(question, "Yes").await, Ok(()), "a message to its boss");
         for act in [NeedsAct::Delegate, NeedsAct::Dismiss, NeedsAct::Wake] {
-            assert_eq!(crew.phone_may(question, &act).await, Ok(()));
+            assert_eq!(crew.phone_may(&phone, question, &act).await, Ok(()));
         }
         let settled = approval_key(
             &uuid::Uuid::new_v4().to_string(),

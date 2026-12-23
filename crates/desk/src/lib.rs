@@ -184,7 +184,7 @@ pub use service::{
     HolderOptions, Import, Imported, KeptSession, Layout, LedgerPage, LineError, MemoryHitView,
     MemorySearch, NewTerminal, Options, Removal, Removed, RestorePolicy, Sender as LineSender,
     SessionMcp, SessionMemory, SpendQuery, TerminalPatch, TerminalState, TerminalView, Ungrouped,
-    UNGROUPED, UNGROUPED_NAME,
+    Words, UNGROUPED, UNGROUPED_NAME,
 };
 pub use service::{still_starting, ALREADY_ANSWERED, ASKED_IN_TERMINAL, STARTING};
 pub use service::{AccountAnswer, AccountMoment, AccountRead};

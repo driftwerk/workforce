@@ -209,6 +209,17 @@ fn gate_with(
     decision: Option<&Decision>,
     gating: Gating,
 ) -> GateOutcome {
+    if let Some(reason) = gates
+        .computer_gate
+        .as_deref()
+        .and_then(|g| g.withholds(tool_name, input))
+    {
+        return GateOutcome::Blocked {
+            message: reason.clone(),
+            reason,
+            consumed: Vec::new(),
+        };
+    }
     let request = policy_request(
         gates.agent_id.clone(),
         gates.team_id.clone(),

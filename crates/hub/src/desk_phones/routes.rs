@@ -1,7 +1,8 @@
 //! What a phone may ask of this hub, by route: every route of Desk's, each
 //! marked, and nothing that isn't marked. Matched on parsed path segments as
-//! the router matches them, never on prefixes. What a phone may send inside
-//! the sockets it opens is marked too ([`SOCKETS`]).
+//! the router matches them, never on prefixes. What a phone may send inside a
+//! socket it opens is said where that socket's frames are read
+//! ([`workforce_desk::phone::Needs`]).
 
 use axum::http::Method;
 
@@ -57,12 +58,11 @@ const fn never(method: &'static str, pattern: &'static str) -> Route {
 /// Every route of Desk's. One missing is refused, and fails this module's
 /// test.
 const ROUTES: &[Route] = &[
-    // Read sessions, conversations, agents and Needs you; send messages; answer;
+    // Read sessions, conversations, agents and Needs you; send sessions messages; answer;
     // stop a turn; watch a terminal; talk.
     always("GET", "/api/agents"),
     always("GET", "/api/desk/conversations"),
     always("GET", "/api/desk/conversations/{agent}"),
-    always("POST", "/api/desk/conversations/{agent}/messages"),
     always("PUT", "/api/desk/conversations/{agent}/read"),
     always("GET", "/api/desk/conversations/{agent}/search"),
     always("GET", "/api/desk/conversations/{agent}/threads"),
@@ -259,6 +259,7 @@ const ROUTES: &[Route] = &[
         "/api/desk/conversations/{agent}/channels/{conversation}/stop",
     ),
     never("POST", "/api/desk/conversations/{agent}/close"),
+    never("POST", "/api/desk/conversations/{agent}/messages"),
     never(
         "DELETE",
         "/api/desk/conversations/{agent}/messages/{message}",
@@ -326,8 +327,10 @@ const ROUTES: &[Route] = &[
     never("POST", "/api/desk/layout/import"),
     never("GET", "/api/desk/ledger"),
     never("GET", "/api/desk/library"),
+    never("POST", "/api/desk/library/apps/{id}/act"),
     never("POST", "/api/desk/library/copy"),
     never("POST", "/api/desk/library/feeds/read"),
+    never("POST", "/api/desk/library/undo/{action}"),
     never("DELETE", "/api/desk/library/{id}"),
     never("GET", "/api/desk/library/{id}"),
     never("POST", "/api/desk/library/{id}/allow"),
@@ -472,56 +475,6 @@ const ROUTES: &[Route] = &[
     never("GET", "/ws/desk/chrome"),
 ];
 
-/// What a client may send on a socket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sends {
-    /// A terminal's keys: its binary frames.
-    Keys,
-    Resize,
-    Claim,
-    /// A call's sound and its events.
-    Voice,
-    Ping,
-}
-
-/// What a phone may send on a socket it may open.
-pub struct Socket {
-    pub pattern: &'static str,
-    pub sends: &'static [(Sends, May)],
-}
-
-const TERMINAL: &[(Sends, May)] = &[
-    (Sends::Keys, May::MayRun),
-    (Sends::Resize, May::MayRun),
-    (Sends::Claim, May::MayRun),
-];
-
-/// Every socket a phone may open. Anything else sent on one is dropped; each
-/// closes once the phone is let in no longer. A terminal's are kept to by
-/// `workforce_desk`'s own socket, as what the phone may do changes.
-pub const SOCKETS: &[Socket] = &[
-    Socket {
-        pattern: "/api/desk/events",
-        sends: &[],
-    },
-    Socket {
-        pattern: "/api/desk/sessions/{id}/pty",
-        sends: TERMINAL,
-    },
-    Socket {
-        pattern: "/api/desk/terminals/{id}/pty",
-        sends: TERMINAL,
-    },
-    Socket {
-        pattern: "/api/desk/voice/relay",
-        sends: &[(Sends::Voice, May::Always)],
-    },
-    Socket {
-        pattern: "/ws/desk",
-        sends: &[(Sends::Ping, May::Always)],
-    },
-];
-
 /// Whether a phone may ask for `method path`: as the route the router would
 /// give it to is marked, and never when that is none, or `path` could be
 /// read as another.
@@ -617,6 +570,18 @@ mod tests {
 
     use super::*;
 
+    /// The sockets a phone may open. What each takes from one is said by the
+    /// `needs` of the frames it reads (`workforce_desk::phone::Needs`):
+    /// `Control` and `TYPED` for a terminal, `LinkRequest` for the hub link;
+    /// the events take nothing, and a call's sound needs nothing.
+    const SOCKETS: [&str; 5] = [
+        "/api/desk/events",
+        "/api/desk/sessions/{id}/pty",
+        "/api/desk/terminals/{id}/pty",
+        "/api/desk/voice/relay",
+        "/ws/desk",
+    ];
+
     /// A route as the source declares it.
     #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
     struct Declared {
@@ -683,29 +648,70 @@ mod tests {
             .collect()
     }
 
+    /// Each string constant these files name: where, its name and its value.
+    fn constants(files: &[(PathBuf, String)]) -> Vec<(&Path, String, String)> {
+        let constant =
+            Regex::new(r#"\b(?:const|static) (\w+): &(?:'static )?str\s*=\s*"([^"]*)""#).unwrap();
+        files
+            .iter()
+            .flat_map(|(file, text)| {
+                constant
+                    .captures_iter(text)
+                    .map(|c| (file.as_path(), c[1].to_string(), c[2].to_string()))
+            })
+            .collect()
+    }
+
+    /// Whether routes at `path`, or under it, are Desk's.
+    fn desks(path: &str) -> bool {
+        path == "/api/desk" || path.starts_with("/api/desk/") || path.starts_with("/ws/desk")
+    }
+
     /// Every route of Desk's, and every one the phones' own router adds.
     fn declared(files: &[(PathBuf, String)]) -> BTreeSet<Declared> {
-        let route = Regex::new(r"\.route\(\s*").unwrap();
+        let route = Regex::new(r"\.(route|route_service|nest|nest_service)\(\s*").unwrap();
         let literal = Regex::new(r#"^"([^"]+)"\s*,"#).unwrap();
+        let named = Regex::new(r"^(?:\w+::)*([A-Z][A-Z0-9_]*)\s*,").unwrap();
+        let constants = constants(files);
+        // Its own file's, before another's of the same name.
+        let valued = |file: &Path, name: &str| -> BTreeSet<String> {
+            let of = |own: bool| -> BTreeSet<String> {
+                constants
+                    .iter()
+                    .filter(|(at, named, _)| named == name && (!own || *at == file))
+                    .map(|(_, _, value)| value.clone())
+                    .collect()
+            };
+            Some(of(true))
+                .filter(|own| !own.is_empty())
+                .unwrap_or_else(|| of(false))
+        };
         let method =
             Regex::new(r"\b(get|post|put|patch|delete|any|on|head|options)\(\s*([\w:]+)").unwrap();
         let mut found = BTreeSet::new();
         for (file, text) in files {
-            for at in route.find_iter(text) {
-                let args = enclosed(&text[at.end()..]);
-                let Some(path) = literal.captures(args).map(|c| c[1].to_string()) else {
-                    assert!(
-                        !args.contains("/api/desk/") && !args.contains("/ws/desk"),
-                        "{}: write this route's path as a plain string, so this test can \
-                         check whether a phone may ask for it: .route({args})",
-                        file.display()
-                    );
+            let phones = file.parent().unwrap().ends_with("desk_phones");
+            for at in route.captures_iter(text) {
+                let (whole, how) = (at.get(0).unwrap(), &at[1]);
+                let args = enclosed(&text[whole.end()..]);
+                let paths: BTreeSet<String> = match (literal.captures(args), named.captures(args)) {
+                    (Some(c), _) => BTreeSet::from([c[1].to_string()]),
+                    (None, Some(c)) => valued(file, &c[1]),
+                    (None, None) => BTreeSet::new(),
+                };
+                let unread = paths.is_empty()
+                    && (phones || args.contains("/api/desk") || args.contains("/ws/desk"));
+                let whole_tree = how != "route" && (phones || paths.iter().any(|p| desks(p)));
+                assert!(
+                    !unread && !whole_tree,
+                    "{}: add this to its router with .route(\"/api/desk/...\", get(...)) and its \
+                     path as a plain string, so this test can check whether a phone may ask for \
+                     it: .{how}({args})",
+                    file.display()
+                );
+                let Some(path) = paths.into_iter().find(|p| phones || desks(p)) else {
                     continue;
                 };
-                let desks = path.starts_with("/api/desk/") || path.starts_with("/ws/desk");
-                if !desks && !file.parent().unwrap().ends_with("desk_phones") {
-                    continue;
-                }
                 let methods: Vec<_> = method.captures_iter(args).collect();
                 assert!(
                     !methods.is_empty(),
@@ -824,12 +830,42 @@ mod tests {
             })
             .map(|d| d.path)
             .collect();
-        let marked: BTreeSet<String> = SOCKETS.iter().map(|s| s.pattern.to_string()).collect();
         assert_eq!(
-            opened, marked,
-            "SOCKETS in crates/hub/src/desk_phones/routes.rs says what a phone may send on each \
-             socket it may open (left: the sockets it may open, right: those marked)"
+            opened,
+            BTreeSet::from(SOCKETS.map(str::to_string)),
+            "a phone may now open another socket (left), or no longer one of SOCKETS in \
+             crates/hub/src/desk_phones/routes.rs (right). Where a new one's frames are read, \
+             say what a phone needs to send each, as `Control::needs` in crates/desk/src/api.rs \
+             does, and drop those it lacks; then add it to SOCKETS"
         );
+    }
+
+    #[test]
+    fn a_route_is_found_however_its_path_is_written() {
+        let file = |text: &str| vec![(PathBuf::from("src/x.rs"), text.to_string())];
+        let paths = |text: &str| -> Vec<String> {
+            declared(&file(text)).into_iter().map(|d| d.path).collect()
+        };
+        assert_eq!(
+            paths(".route(\n  \"/api/desk/a\",\n get(a))"),
+            ["/api/desk/a"]
+        );
+        assert_eq!(
+            paths("const A: &str = \"/api/desk/a\";\n.route(own::A, get(a))"),
+            ["/api/desk/a"]
+        );
+        assert!(paths(".nest(\"/api/games\", games)").is_empty());
+        for refused in [
+            ".nest(\"/api/desk\", more)",
+            ".nest_service(\"/api/desk/files\", files)",
+            ".route_service(\"/ws/desk/x\", x)",
+            ".route(&format!(\"/api/desk/{x}\"), get(a))",
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| paths(refused)).is_err(),
+                "{refused}"
+            );
+        }
     }
 
     /// A path the route `pattern` alone would be given.
@@ -935,6 +971,15 @@ mod tests {
             "phones",
             "moves",
             "knows",
+            "preferences",
+            "directives",
+            "allows",
+            "agent-grants",
+            "library",
+            "slack",
+            "calendars",
+            "plans",
+            "boards",
         ];
         for r in ROUTES {
             let family = r.pattern.trim_start_matches("/api/desk/").split('/').next();

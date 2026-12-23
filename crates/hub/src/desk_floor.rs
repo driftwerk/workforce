@@ -129,12 +129,23 @@ pub(crate) fn holds_the_hub(
     has_desk: bool,
     identity: Option<&str>,
 ) -> bool {
-    has_desk
-        && identity
-            .and_then(|id| Uuid::parse_str(id).ok())
-            .zip(identities)
-            .and_then(|(id, store)| store.get_by_id(id).ok().flatten())
-            .is_some_and(|i| crate::authz::is_effective_admin(i.role, i.status))
+    has_desk && holder_read(identities, identity).unwrap_or(false)
+}
+
+/// [`holds_the_hub`] on a hub running Desk; an error when who `identity` is
+/// can't be read.
+pub(crate) fn holder_read(
+    identities: Option<&Arc<dyn IdentityStore>>,
+    identity: Option<&str>,
+) -> eyre::Result<bool> {
+    let Some((id, store)) = identity
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .zip(identities)
+    else {
+        return Ok(false);
+    };
+    let who = store.get_by_id(id)?;
+    Ok(who.is_some_and(|i| crate::authz::is_effective_admin(i.role, i.status)))
 }
 
 /// Who the floor is read for: a person (their identity, else their paired

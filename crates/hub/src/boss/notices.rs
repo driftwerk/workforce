@@ -35,6 +35,7 @@ use workforce_desk::line::{Asked, Delivery, LineKind, LineMessage};
 use workforce_desk::model::{PendingApproval, SessionView};
 use workforce_desk::needs_you::NeedsKind;
 use workforce_desk::open_item::OpenItem;
+use workforce_desk::phone::speaking;
 
 use super::bus::BossBus;
 use super::store::postgres::record_in;
@@ -260,12 +261,17 @@ impl Listening for Listeners {
         for l in &self.linked {
             outbox.extend(remote::outgoing(&self.crew, noticed, l).await);
         }
+        let phone = match noticed {
+            Noticed::Line(m) => m.via,
+            Noticed::Session(_) | Noticed::Charge(_) => None,
+        };
         (!inbox.is_empty() || !outbox.is_empty()).then(|| {
             Box::new(Inbox {
                 notices: inbox,
                 outbox,
                 bus: Arc::clone(&self.bus),
                 outboxed: self.crew.outboxed().clone(),
+                phone,
             }) as Box<dyn Addressed>
         })
     }
@@ -278,14 +284,20 @@ struct Inbox {
     outbox: Vec<Outgoing>,
     bus: Arc<dyn BossBus>,
     outboxed: tokio::sync::watch::Sender<u64>,
+    /// The phone whose words they tell of, if one's.
+    phone: Option<Uuid>,
 }
 
 #[async_trait]
 impl Addressed for Inbox {
     async fn record(&self, tx: &Transaction<'_>) -> Result<()> {
-        for notice in &self.notices {
-            record_in(tx, notice).await?;
-        }
+        speaking(self.phone, async {
+            for notice in &self.notices {
+                record_in(tx, notice).await?;
+            }
+            Ok::<_, eyre::Report>(())
+        })
+        .await?;
         for n in &self.outbox {
             workforce_desk::boss_outbox::put(tx, n).await?;
         }

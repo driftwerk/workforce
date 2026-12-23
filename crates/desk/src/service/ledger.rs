@@ -487,6 +487,9 @@ impl Desk {
                     if let Err(e) = self.0.store.phone_offers_sweep().await {
                         tracing::warn!(error = format!("{e:#}"), "couldn't clear expired offers to pair a phone");
                     }
+                    if let Err(e) = self.line_phones_changed().await {
+                        tracing::warn!(error = format!("{e:#}"), "couldn't withdraw what phones may no longer send");
+                    }
                 }
                 _ = measure.tick() => self.measure_memory().await,
                 job = jobs.recv() => match job {

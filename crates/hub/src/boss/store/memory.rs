@@ -121,6 +121,8 @@ struct Rows {
     /// Each session's stamps of running, by holder, and until when each holds.
     seen: HashMap<(Uuid, String), DateTime<Utc>>,
     inbox: BTreeMap<i64, Notice>,
+    /// The phone each notice from one came from, by its `seq`.
+    phones: HashMap<i64, Uuid>,
     seq: i64,
     watches: BTreeMap<Uuid, Watch>,
     items: BTreeMap<Uuid, WorkItem>,
@@ -169,6 +171,9 @@ impl Rows {
             return Ok(None);
         }
         self.seq += 1;
+        if let Some(phone) = workforce_desk::phone::speaker() {
+            self.phones.insert(self.seq, phone);
+        }
         self.inbox.insert(
             self.seq,
             Notice {
@@ -841,6 +846,25 @@ impl BossStore for MemoryBossStore {
                 n.seq
             })
             .collect())
+    }
+
+    async fn phones_in(&self, conversation: Uuid) -> Result<Vec<Uuid>> {
+        let mut rows = self.rows.lock();
+        let running: HashSet<String> = rows
+            .notices(conversation)
+            .filter(|n| n.state == NoticeState::Given)
+            .filter_map(|n| n.given_turn.clone())
+            .collect();
+        let given: Vec<i64> = rows
+            .notices(conversation)
+            .filter(|n| n.given_turn.as_ref().is_some_and(|t| running.contains(t)))
+            .map(|n| n.seq)
+            .collect();
+        let phones: HashSet<Uuid> = given
+            .iter()
+            .filter_map(|seq| rows.phones.get(seq).copied())
+            .collect();
+        Ok(phones.into_iter().collect())
     }
 
     async fn settle(&self, conversation: Uuid, turn: &str) -> Result<u64> {

@@ -947,6 +947,12 @@ pub fn install(
         }));
     }
     {
+        let state = Arc::downgrade(state);
+        crate::desk_computer::withhold_with(Box::new(move |agent, tool, input| {
+            crate::desk_crew::for_state(&state.upgrade()?)?.phone_withholds(agent, tool, input)
+        }));
+    }
+    {
         // Only the person whose Desk this is uses their Chrome, and its
         // cards are theirs alone.
         workforce_core::computer::browser_is_the_persons_chrome();

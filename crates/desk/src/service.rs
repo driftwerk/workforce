@@ -177,7 +177,7 @@ pub use breaker::{
     BreakerOf, BreakerView, BudgetPatch, BudgetView, BudgetsView, NewBudget, Rules,
 };
 pub use ledger::{LedgerPage, SpendQuery};
-pub use line::{LineError, Sender, SessionMcp};
+pub use line::{LineError, Sender, SessionMcp, Words};
 pub use memory::{
     GroupMemoryChange, MemoryHitView, MemorySearch, MemorySettingsChange, SessionMemory,
 };
@@ -5471,9 +5471,8 @@ impl Desk {
             // command or changes it didn't see, or saw only in part, is the
             // person's to allow.
             let seen_whole = asked.pending.request.as_ref().is_some_and(|r| {
-                r.input.get("clipped").and_then(Value::as_bool) != Some(true)
-                        // A whole folder for the rest of the session: the person's.
-                        && r.input.get("grantRoot").is_none_or(Value::is_null)
+                // A whole folder for the rest of the session: the person's.
+                !r.clipped() && r.input.get("grantRoot").is_none_or(Value::is_null)
             });
             if by.party.kind == crew::PartyKind::Manager
                 && matches!(decision, Decision::Allow | Decision::AllowForSession)
@@ -7728,10 +7727,12 @@ impl Desk {
                 if person {
                     // In the bosses' picture first: none of them sends it
                     // anything decided before it.
-                    if at_terminal {
-                        self.picture_person_said(id, &p);
+                    if !self.line_phoned(id, &p) {
+                        if at_terminal {
+                            self.picture_person_said(id, &p);
+                        }
+                        self.person_typed(id, &p);
                     }
-                    self.person_typed(id, &p);
                     self.person_spoke(id);
                     self.person_drove(id);
                 }
@@ -9177,10 +9178,12 @@ impl Desk {
                     }
                     None => {
                         if prompted == Some(true) {
-                            if at_terminal {
-                                self.picture_person_said(id, p);
+                            if !self.line_phoned(id, p) {
+                                if at_terminal {
+                                    self.picture_person_said(id, p);
+                                }
+                                self.person_typed(id, p);
                             }
-                            self.person_typed(id, p);
                             self.person_spoke(id);
                             self.person_drove(id);
                         }

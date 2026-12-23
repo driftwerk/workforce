@@ -24,7 +24,7 @@ use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 use workforce_common::channels::desk::{DeskDelivered, DeskSignal};
-use workforce_desk::phone::{gone, Phone};
+use workforce_desk::phone::{gone, Needs, Phone};
 
 use crate::broadcast::{BroadcastMessage, DESK_DELIVERED};
 use crate::gateway::{authenticate_ws, desk_features, ws_token, GatewayState};
@@ -108,6 +108,15 @@ struct Listener {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum LinkRequest {
     Ping,
+}
+
+impl LinkRequest {
+    /// What a phone needs to send it.
+    fn needs(&self) -> Needs {
+        match self {
+            Self::Ping => Needs::Nothing,
+        }
+    }
 }
 
 /// What a broadcast tells `listener`'s link, if it is for them.
@@ -288,6 +297,7 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
             },
             incoming = receiver.next() => match incoming {
                 Some(Ok(Message::Text(text))) => match serde_json::from_str::<LinkRequest>(&text) {
+                    Ok(asked) if by.phone().is_some_and(|p| !p.has(asked.needs())) => {}
                     Ok(LinkRequest::Ping) => {
                         let Some(holds) = still_theirs(&state, &by, &listener).await else {
                             return;

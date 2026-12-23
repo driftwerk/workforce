@@ -14,7 +14,7 @@ use axum::routing::get;
 use axum::Router;
 use uuid::Uuid;
 use workforce_desk::crew::Crew;
-use workforce_desk::phone::{HoldsHub, Phone, PhoneRefused};
+use workforce_desk::phone::{speaking, HoldsHub, Phone, PhoneRefused};
 use workforce_desk::providers::Accounts;
 use workforce_desk::realtime::Realtime;
 use workforce_desk::speech::Speech;
@@ -60,6 +60,12 @@ pub fn installed() -> Option<&'static DeskPhones> {
     INSTALLED.get()
 }
 
+/// Whether a person holds this hub, as a phone of theirs goes by it.
+pub(crate) fn holds(state: &GatewayState) -> HoldsHub {
+    let identities = state.identity_store.clone();
+    Arc::new(move |person| crate::desk_floor::holder_read(identities.as_ref(), Some(person)))
+}
+
 impl DeskPhones {
     /// Desk's own routes, for whoever `auth` lets in.
     pub(crate) fn desk_routes(&self, auth: Arc<dyn Authorize>) -> Router {
@@ -76,11 +82,7 @@ impl DeskPhones {
     /// The phone `id`, connected now, or why it isn't let in. Drop it, and
     /// every router built for it, when its link ends.
     pub async fn connect(&self, id: Uuid) -> Result<Phone, PhoneRefused> {
-        let identities = self.state.identity_store.clone();
-        let holds: HoldsHub = Arc::new(move |person| {
-            crate::desk_floor::holds_the_hub(identities.as_ref(), true, Some(person))
-        });
-        Phone::connect(self.desk.clone(), id, holds).await
+        Phone::connect(self.desk.clone(), id, holds(&self.state)).await
     }
 
     /// Every route `phone` may reach. Served over its link alone, never on a
@@ -109,7 +111,8 @@ impl DeskPhones {
 }
 
 /// Lets a request through to its route only as [`routes`] says, by what the
-/// phone may do now, and without any credential it carries.
+/// phone may do now, without any credential it carries, and as that phone
+/// speaking.
 async fn checked(State(phone): State<Phone>, mut request: Request, next: Next) -> Response {
     let refused = match phone.standing().await {
         Err(why) => Some(why),
@@ -126,7 +129,7 @@ async fn checked(State(phone): State<Phone>, mut request: Request, next: Next) -
     for credential in [header::AUTHORIZATION, header::COOKIE] {
         request.headers_mut().remove(credential);
     }
-    next.run(request).await
+    speaking(Some(phone.id()), next.run(request)).await
 }
 
 /// Who a request is from: `phone`'s person on the routes built for it,

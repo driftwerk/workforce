@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::crew::By;
 use crate::model::Engine as CliEngine;
 use crate::model::{Decision, NewSession, SessionPatch};
-use crate::phone::{gone, Phone, PhoneRefused};
+use crate::phone::{gone, Needs, Phone, PhoneRefused};
 use crate::providers::{self, AccountError, Accounts, Catalog, ConnectBody, Entry};
 use crate::pty::Frame;
 use crate::realtime::{Engine, Realtime, RealtimeError};
@@ -891,15 +891,55 @@ struct Start {
 /// is taken to carry.
 const HANDED_UNSAID: &str = "a start handed from another computer that didn't say what it carried";
 
-/// Whether a phone may start `start`: the person's own session, whose
-/// approvals are asked of them.
+/// Whether a phone that may run things may start `start`: the person's own
+/// session, whose approvals are asked of them. Every field is named, so a
+/// new one is settled here.
 fn phone_may_start(start: &Start) -> Result<(), PhoneRefused> {
-    if start.boss.is_some() || start.id.is_some() {
-        return Err(PhoneRefused::NotAllowed);
-    }
-    match start.new.approve_for_me {
-        true => Err(PhoneRefused::NeedsFaceId),
-        false => Ok(()),
+    let Start {
+        new,
+        boss,
+        id,
+        deps,
+        free_resting,
+        assigned,
+        outside,
+        handed,
+    } = start;
+    let NewSession {
+        engine: _,
+        view: _,
+        name: _,
+        cwd: _,
+        goal: _,
+        worktree: _,
+        fresh_worktree: _,
+        worktree_beside: _,
+        prompt: _,
+        // Who is asked, Desk or its terminal: the person either way.
+        approvals: _,
+        approve_for_me,
+        fast: _,
+        model: _,
+        // One of the person's own logins.
+        account: _,
+        env,
+        group: _,
+        review_of,
+    } = new;
+    let desks_own = boss.is_some()
+        || id.is_some()
+        || *deps
+        || *free_resting
+        || assigned.is_some()
+        || outside.is_some()
+        || *handed
+        // It could have the engine load and run anything.
+        || !env.is_empty()
+        || review_of.is_some();
+    match (desks_own, approve_for_me) {
+        (true, _) => Err(PhoneRefused::NotAllowed),
+        (false, true) => Err(PhoneRefused::NeedsFaceId),
+        (false, false) => Ok(()),
     }
 }
 
@@ -1238,6 +1278,18 @@ enum Control {
     Claim,
 }
 
+impl Control {
+    /// What a phone needs to send it.
+    fn needs(&self) -> Needs {
+        match self {
+            Self::Resize { .. } | Self::Claim => Needs::MayRun,
+        }
+    }
+}
+
+/// Bytes typed at a terminal.
+const TYPED: Needs = Needs::MayRun;
+
 /// A frame as the viewer `me` is sent it: output and snapshots as binary,
 /// the terminal's size and this viewer's role as text.
 fn pty_message(me: u64, frame: Frame) -> Option<Message> {
@@ -1312,6 +1364,7 @@ async fn stream_pty(
             }
         }
     }
+    let lets = |phone: &Option<Phone>, needs: Needs| phone.as_ref().is_none_or(|p| p.has(needs));
     loop {
         tokio::select! {
             let_in = moved(&mut phone) => {
@@ -1346,6 +1399,7 @@ async fn stream_pty(
                 }
             },
             incoming = rx.next() => match incoming {
+                Some(Ok(Message::Binary(_))) if !lets(&phone, TYPED) => {}
                 Some(Ok(Message::Binary(bytes))) => {
                     if let Err(e) = viewer.input(&bytes) {
                         tracing::debug!(error = %e, "terminal input dropped");
@@ -1353,6 +1407,7 @@ async fn stream_pty(
                     }
                 }
                 Some(Ok(Message::Text(text))) => match serde_json::from_str::<Control>(&text) {
+                    Ok(control) if !lets(&phone, control.needs()) => {}
                     Ok(Control::Resize { cols, rows }) => {
                         if let Err(e) = viewer.resize(cols, rows) {
                             tracing::debug!(error = %e, "terminal resize failed");
@@ -2669,7 +2724,8 @@ async fn voice_session(
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("127.0.0.1");
-    match s.realtime.grant(b.engine, host).await {
+    let phone = s.auth.phone().map(Phone::id);
+    match s.realtime.grant(b.engine, host, phone).await {
         Ok(grant) => Json(grant).into_response(),
         Err(e) => {
             let status = match e {
@@ -2687,17 +2743,25 @@ struct RelayQuery {
 }
 
 /// The GPT-Live relay; the single-use ticket from `voice_session` is the
-/// credential.
+/// credential. A phone's ends with it.
 async fn voice_relay(
     State(s): State<Arc<VoiceApi>>,
     Query(r): Query<RelayQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !s.realtime.redeem(&r.ticket) {
+    let phone = s.auth.phone().cloned();
+    let id = phone.as_ref().map(Phone::id);
+    if !s.realtime.redeem(&r.ticket, id) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let (realtime, phone) = (Arc::clone(&s.realtime), s.auth.phone().cloned());
+    let call = id.map(|id| s.realtime.call(id));
+    if matches!(call, Some(None)) {
+        let body = json!({ "error": "This phone has its most calls open already." });
+        return (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+    }
+    let realtime = Arc::clone(&s.realtime);
     bounded(ws).on_upgrade(move |socket| async move {
+        let _call = call;
         tokio::select! {
             () = realtime.relay(socket) => {}
             () = gone(phone.as_ref()) => {}

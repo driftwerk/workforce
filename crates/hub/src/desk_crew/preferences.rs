@@ -833,25 +833,18 @@ impl CrewHub {
         }
     }
 
-    /// The person answered `closed`, when it asked whether to change an
-    /// overruled preference: kept or forgotten here, and said; `None` for
-    /// any other item, or "Change it", which goes on to the boss for the
-    /// new words.
-    pub(crate) async fn overrule_answered(
-        &self,
-        closed: &OpenItem,
-        answer: &str,
-    ) -> Option<String> {
-        let (pref, state) = overrule_of(closed, answer)?;
+    /// The person kept or forgot the overruled preference `pref`, as its
+    /// ask offered ([`overrule_of`]): done, and said.
+    pub(super) async fn overrule_answered(&self, pref: Uuid, state: PrefState) -> String {
         match self.desk.store().preference_set_state(pref, state).await {
-            Ok(Some(p)) => Some(match state {
+            Ok(Some(p)) => match state {
                 PrefState::Active => format!("Kept: when {}, {}.", p.when_text, p.then_text),
                 _ => format!("Forgot: when {}, {}.", p.when_text, p.then_text),
-            }),
-            Ok(None) => Some("That preference isn't there any more.".into()),
+            },
+            Ok(None) => "That preference isn't there any more.".into(),
             Err(e) => {
                 tracing::warn!(error = %e, "an overruled preference's answer wasn't kept");
-                Some("Desk couldn't keep that just now: say it in the chat.".into())
+                "Desk couldn't keep that just now: say it in the chat.".into()
             }
         }
     }

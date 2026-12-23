@@ -426,19 +426,6 @@ fn needs_act_of(act: &str, body: NeedsBody) -> Result<NeedsAct, &'static str> {
     }
 }
 
-/// Whether `phone` may do `act` with item `id`.
-async fn phone_acts(
-    s: &CrewApi,
-    phone: &Phone,
-    id: uuid::Uuid,
-    act: &NeedsAct,
-) -> Result<(), PhoneRefused> {
-    if let NeedsAct::Answer(answer) = act {
-        phone.may_say(answer).await?;
-    }
-    s.crew.phone_may_act(id, act).await
-}
-
 /// The person answers, snoozes, dismisses, delegates, does or takes back
 /// an item of their Needs you list: the item as it is now.
 async fn needs_you_act(
@@ -457,7 +444,7 @@ async fn needs_you_act(
         Err(why) => return error(StatusCode::BAD_REQUEST, why),
     };
     if let Some(phone) = s.auth.phone() {
-        if let Err(refused) = phone_acts(&s, phone, id, &act).await {
+        if let Err(refused) = s.crew.phone_may_act(phone, id, &act).await {
             return refused.into_response();
         }
     }

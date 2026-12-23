@@ -214,6 +214,17 @@ pub struct Request {
     pub read_only: bool,
 }
 
+impl Request {
+    /// Whether Desk was sent more than its input holds: what is there isn't
+    /// all it does.
+    pub fn clipped(&self) -> bool {
+        self.input
+            .get("clipped")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    }
+}
+
 /// The wire shape of a session: the record plus what only exists while it runs.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]

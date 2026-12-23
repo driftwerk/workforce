@@ -31,6 +31,7 @@ use crate::serve::AgentService;
 
 mod actions;
 mod answer;
+mod answers;
 pub(crate) mod asks_in_tool;
 mod assignments;
 mod away;
@@ -54,9 +55,10 @@ mod github_seen;
 mod goal;
 mod goal_check;
 mod handed;
+pub(crate) use answers::goes_to_boss;
 pub(crate) use down::{data_volume_filling, data_volume_ok, skill_call_refused};
 pub(crate) use handed::delivering;
-pub(crate) use items::{goes_to_boss, needs_you};
+pub(crate) use items::needs_you;
 pub(crate) use plan_limit::at_time;
 mod handover;
 mod held;
@@ -83,6 +85,7 @@ mod notifications;
 mod observe;
 mod orchestrator;
 mod own_settings;
+mod phone_words;
 mod picture;
 mod plan;
 mod plan_conversing;
@@ -320,6 +323,8 @@ pub struct CrewHub {
     /// The DM sessions running a message another overseer sent on: not
     /// the person's, so never their order.
     relayed_turns: Mutex<std::collections::HashSet<String>>,
+    /// The turns running on words from the person's phone.
+    phone_turns: deliver::PhoneTurns,
     /// What each boss last told each session on its line, in plain form,
     /// and when: the same instruction again soon after isn't sent twice.
     told_lines: Mutex<ToldLines>,
@@ -1093,6 +1098,7 @@ impl CrewHub {
             turn_acts: Mutex::default(),
             person_turns: Mutex::default(),
             relayed_turns: Mutex::default(),
+            phone_turns: Mutex::default(),
             told_lines: Mutex::default(),
             turn_bases: Mutex::default(),
             lanes: Mutex::default(),
@@ -2300,10 +2306,11 @@ impl Crew for CrewHub {
 
     async fn phone_may_act(
         &self,
+        phone: &workforce_desk::phone::Phone,
         id: uuid::Uuid,
         act: &workforce_desk::crew::NeedsAct,
     ) -> Result<(), workforce_desk::phone::PhoneRefused> {
-        self.me().phone_may(id, act).await
+        self.me().phone_may(phone, id, act).await
     }
 
     async fn needs_sources(&self) -> Result<Vec<workforce_desk::needs_you::SourceSetting>, String> {

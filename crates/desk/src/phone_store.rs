@@ -65,7 +65,6 @@ pub enum Known {
     },
 }
 
-/// What a phone may do now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Standing {
     /// Paired: `may_run` is its own switch and its person's over all of
@@ -148,7 +147,9 @@ fn offer_of(r: &Row) -> Result<Offer> {
 /// Whose phone `id` is and the key it signs approvals with, held until
 /// `tx` ends: read in the transaction that records its decision, a phone
 /// being removed is either gone here or removed only once that decision
-/// stands. None for one removed, or that can't sign.
+/// stands. None for one removed, or that can't sign. It says nothing of
+/// whether that person still holds the hub (they may be suspended): the
+/// caller checks that too ([`crate::phone::Phone::standing`]).
 pub async fn phone_signs(tx: &Transaction<'_>, id: Uuid) -> Result<Option<(String, ApprovalKey)>> {
     tx.query_opt(
         &format!(
@@ -1137,6 +1138,34 @@ mod tests {
             assert_eq!(store.phone(old.id).await.unwrap(), None);
             assert_eq!(store.phone_standing(old.id).await.unwrap(), None);
             assert_eq!(known(&store, back.id).await, Some(back));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_decision_signed_as_its_phone_is_removed_waits_and_finds_no_key() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let phone = paired(&store, PERSON, &new_phone(true)).await;
+            let watch = store.pool().get().await.unwrap();
+            let mut remover = store.pool().get().await.unwrap();
+            let removing = remover.transaction().await.unwrap();
+            removing
+                .execute(
+                    "UPDATE desk_phones SET removed_at = now(), approval_key = NULL, \
+                     may_run = false WHERE id = $1",
+                    &[&phone.id],
+                )
+                .await
+                .unwrap();
+            let mut client = store.pool().get().await.unwrap();
+            let deciding = client.transaction().await.unwrap();
+            let removed = async {
+                waiting(&watch, 1).await;
+                removing.commit().await.unwrap();
+            };
+            let (signs, ()) = tokio::join!(phone_signs(&deciding, phone.id), removed);
+            assert_eq!(signs.unwrap(), None);
         })
         .await;
     }

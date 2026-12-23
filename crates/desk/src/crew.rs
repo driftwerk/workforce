@@ -1114,6 +1114,7 @@ pub trait Crew: Send + Sync {
     /// waits until it can sign.
     async fn phone_may_act(
         &self,
+        _phone: &crate::phone::Phone,
         _id: uuid::Uuid,
         act: &NeedsAct,
     ) -> Result<(), crate::phone::PhoneRefused> {

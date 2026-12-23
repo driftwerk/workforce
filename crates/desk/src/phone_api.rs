@@ -29,6 +29,18 @@ struct PhoneApi {
 type S = State<Arc<PhoneApi>>;
 type Q = Query<TokenQuery>;
 
+/// Withdraws what the changed phones sent that waits and may no longer go.
+/// It is kept from going in all the same, and withdrawn at the next sweep,
+/// when it can't be now.
+async fn settle(desk: &Desk) {
+    if let Err(e) = desk.line_phones_changed().await {
+        tracing::warn!(
+            error = format!("{e:#}"),
+            "couldn't withdraw what a changed phone may no longer send"
+        );
+    }
+}
+
 /// The person whose phones these are.
 async fn holder(s: &PhoneApi, h: &HeaderMap, q: &TokenQuery) -> Result<String, Response> {
     holder_guard(&*s.auth, h, q, ONLY_YOU)
@@ -117,7 +129,10 @@ async fn change(
         .phone_change(&person, id, change.name.as_deref(), change.may_run)
         .await
     {
-        Ok(Some(phone)) => Json(PhoneView::from(phone)).into_response(),
+        Ok(Some(phone)) => {
+            settle(&s.desk).await;
+            Json(PhoneView::from(phone)).into_response()
+        }
         Ok(None) => no_phone(),
         Err(e) => DeskError::from(e).into_response(),
     }
@@ -126,7 +141,10 @@ async fn change(
 async fn remove(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid>) -> Response {
     let person = holder!(s, h, q);
     match s.desk.store().phone_remove(&person, id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            settle(&s.desk).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => no_phone(),
         Err(e) => DeskError::from(e).into_response(),
     }
@@ -138,11 +156,13 @@ struct MayRun {
     may_run: bool,
 }
 
-/// The switch over all their phones.
 async fn may_run(State(s): S, h: HeaderMap, Query(q): Q, Json(on): Json<MayRun>) -> Response {
     let person = holder!(s, h, q);
     match s.desk.store().set_phones_may_run(&person, on.may_run).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            settle(&s.desk).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => DeskError::from(e).into_response(),
     }
 }

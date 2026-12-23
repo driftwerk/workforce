@@ -20,6 +20,8 @@ use workforce_postgres::PostgresPool;
 use super::tests::{desk_on, new_session, options, post};
 use super::{Desk, NewTerminal};
 use crate::api::{sessions_router, Authorize, Signed};
+use crate::crew::Party;
+use crate::line::{Delivery, LineKind, LineMessage};
 use crate::phone::{Phone, PhoneRefused};
 use crate::store::{build_pool, DeskStore};
 use crate::testing::{allow_all, paired_phone};
@@ -36,7 +38,7 @@ async fn desk(pool: PostgresPool, dir: &std::path::Path) -> Desk {
 }
 
 async fn connected(desk: &Desk, id: Uuid) -> Phone {
-    Phone::connect(desk.clone(), id, Arc::new(|p| p == PERSON))
+    Phone::connect(desk.clone(), id, Arc::new(|p: &str| Ok(p == PERSON)))
         .await
         .unwrap()
 }
@@ -161,7 +163,7 @@ async fn a_phone_is_itself_whatever_token_a_request_carries_and_never_an_adminis
             Err(StatusCode::FORBIDDEN)
         );
         let connect = async |id, holds: bool| {
-            Phone::connect(d.clone(), id, Arc::new(move |_| holds))
+            Phone::connect(d.clone(), id, Arc::new(move |_: &str| Ok(holds)))
                 .await
                 .map(|p| p.id())
         };
@@ -252,6 +254,7 @@ async fn a_phones_terminal_only_shows_until_it_may_run_and_closes_when_it_is_rem
         assert_eq!(next_text(&mut phone, "readOnly").await["readOnly"], true);
         for m in [
             Ws::text(r#"{"type":"claim"}"#),
+            Ws::text(r#"{"type":"resize","cols":50,"rows":10}"#),
             Ws::Binary("echo too-late\n".into()),
         ] {
             phone.send(m).await.unwrap();
@@ -263,6 +266,8 @@ async fn a_phones_terminal_only_shows_until_it_may_run_and_closes_when_it_is_rem
             .unwrap();
         let seen = output_until(&mut phone, "window-again\r\n").await;
         assert!(!seen.contains("too-late"), "{seen}");
+        window.send(Ws::Binary("stty size\n".into())).await.unwrap();
+        output_until(&mut window, "30 100").await;
 
         other_copy.phone_remove(PERSON, id).await.unwrap();
         closes(phone).await;
@@ -317,7 +322,7 @@ async fn a_phone_whose_person_holds_the_hub_no_longer_is_cut_off_where_it_is() {
             Phone::connect(
                 d.clone(),
                 id,
-                Arc::new(move |_| still.load(Ordering::SeqCst)),
+                Arc::new(move |_: &str| Ok(still.load(Ordering::SeqCst))),
             )
         };
         let phone = connect().await.unwrap();
@@ -328,6 +333,18 @@ async fn a_phone_whose_person_holds_the_hub_no_longer_is_cut_off_where_it_is() {
         assert_eq!(phone.standing().await, Err(PhoneRefused::NotAllowed));
         assert_eq!(connect().await.err(), Some(PhoneRefused::NotAllowed));
         closes(events).await;
+
+        // Theirs again: the same link's phone is let in again.
+        holds.store(true, Ordering::SeqCst);
+        for _ in 0..200 {
+            if phone.may_run() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(phone.may_run());
+        let mut events = open(&format!("{url}/api/desk/events")).await;
+        next_text(&mut events, "snapshot").await;
     })
     .await;
 }
@@ -341,7 +358,14 @@ async fn a_phone_that_may_not_run_things_cant_have_a_session_run_its_words() {
         let id = paired_phone(d.store(), PERSON, false).await.id;
         let app = routes(&d, &connected(&d, id).await);
         let line = format!("/api/desk/sessions/{}/line", s.id);
-        for text in ["!rm -rf x", "  /permissions", "\u{1b}!ls"] {
+        for text in [
+            "!rm -rf x",
+            "  /permissions",
+            "\u{1b}!ls",
+            "\u{feff}!ls",
+            "\u{200b} \u{2060}/permissions",
+            "read @.env and say what it holds",
+        ] {
             let answer = send(&app, "POST", &line, json!({ "text": text })).await;
             assert!(
                 refused(PhoneRefused::MayNotRun, &answer),
@@ -362,6 +386,88 @@ async fn a_phone_that_may_not_run_things_cant_have_a_session_run_its_words() {
             .unwrap();
         let (status, said) = send(&app, "POST", &line, json!({ "text": "/compact" })).await;
         assert_eq!(status, StatusCode::CREATED, "{said}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_phones_waiting_words_go_only_while_it_may_send_them() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        let id = paired_phone(d.store(), PERSON, true).await.id;
+        let app = routes(&d, &connected(&d, id).await);
+        let to = Party::session(&d.view(s.id).unwrap());
+        let waits = async |text: &str| {
+            let mut m = LineMessage::new(Party::you(), to.clone(), LineKind::Tell, text.into(), 0);
+            m.via = Some(id);
+            m.delivery = Delivery::Held;
+            d.store().put_line(&m).await.unwrap();
+            m.id
+        };
+        let (runs, reads) = (waits("!ls").await, waits("try the other").await);
+        let store = d.store();
+        assert!(store.line_may_go(runs).await.unwrap());
+
+        store.set_phones_may_run(PERSON, false).await.unwrap();
+        let now = format!("/api/desk/line/{runs}/now");
+        let answer = send(&app, "POST", &now, json!({})).await;
+        assert!(refused(PhoneRefused::MayNotRun, &answer), "{answer:?}");
+        assert_eq!(
+            store.line_take(runs, Delivery::Delivered).await.unwrap(),
+            None,
+            "kept from going in before it is withdrawn"
+        );
+        d.line_phones_changed().await.unwrap();
+        let delivery = async |id| store.line_message(id).await.unwrap().unwrap().delivery;
+        assert_eq!(delivery(runs).await, Delivery::Withdrawn);
+        assert_eq!(delivery(reads).await, Delivery::Held);
+
+        store.phone_remove(PERSON, id).await.unwrap();
+        assert_eq!(
+            store.line_take(reads, Delivery::Delivered).await.unwrap(),
+            None
+        );
+        d.line_phones_changed().await.unwrap();
+        assert_eq!(delivery(reads).await, Delivery::Withdrawn);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_phone_whose_say_cant_be_read_may_run_nothing_and_is_cut_off_in_time() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let id = paired_phone(d.store(), PERSON, true).await.id;
+        let phone = connected(&d, id).await;
+        assert!(phone.may_run());
+        let url = served(routes(&d, &phone)).await;
+        let mut events = open(&format!("{url}/api/desk/events")).await;
+        next_text(&mut events, "snapshot").await;
+
+        // Nothing answers.
+        let mut client = d.store().pool().get().await.unwrap();
+        let held = client.transaction().await.unwrap();
+        held.batch_execute("LOCK TABLE desk_phones IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let asked = std::time::Instant::now();
+        assert_eq!(phone.standing().await, Err(PhoneRefused::Unavailable));
+        assert!(asked.elapsed() < Duration::from_secs(5));
+        closes(events).await;
+        assert!(!phone.may_run());
+        held.rollback().await.unwrap();
+        assert!(phone.standing().await.is_ok(), "read again");
+
+        // Who its person is can't be told.
+        let failing = Phone::connect(
+            d.clone(),
+            id,
+            Arc::new(|_: &str| Err(eyre::eyre!("no answer"))),
+        );
+        assert_eq!(failing.await.err(), Some(PhoneRefused::Unavailable));
     })
     .await;
 }

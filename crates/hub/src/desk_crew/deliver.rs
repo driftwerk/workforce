@@ -10,16 +10,19 @@
 //! place the person always allows from their own turns. Its prompt is not
 //! the person's own words, so it is read at paired trust.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
 use eyre::Result;
+use uuid::Uuid;
 use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::MessageRole;
 use workforce_common::trust::TrustLevel;
 use workforce_desk::crew::MentionedApproval;
+use workforce_desk::phone::speaker;
 use workforce_desk::Speaker;
 
 use super::CrewHub;
@@ -71,6 +74,8 @@ pub(super) const SENT_ON_MARK: &str = "desk-sent-on:";
 /// What a message of the DM Desk sent as the person's own (their answer
 /// on the Floor, their go-ahead) is marked with, before its own id.
 const THEIRS_MARK: &str = "desk-relay:";
+/// In such a mark, before the phone the words came from.
+const PHONE_MARK: &str = "phone:";
 
 tokio::task_local! {
     /// Set around a crew turn whose caller is told once its prompt is kept
@@ -229,7 +234,10 @@ impl CrewHub {
             } else {
                 SENT_ON_MARK
             };
-            format!("{mark}{}", workforce_desk::crew::new_id())
+            let phone = speaker()
+                .map(|p| format!("{PHONE_MARK}{p}:"))
+                .unwrap_or_default();
+            format!("{mark}{phone}{}", workforce_desk::crew::new_id())
         });
         let tx = self.state.broadcast_tx.clone();
         // Theirs, relayed: in this boss's picture as their word, before
@@ -244,6 +252,7 @@ impl CrewHub {
             Ok(begun) => begun,
             Err(busy) => return Err(busy.into()),
         };
+        let _phoned = speaker().map(|phone| Phoned::mark(&self.phone_turns, &sid, phone));
         if hop > 0 {
             self.hops.lock().insert(sid.clone(), hop);
         }
@@ -512,6 +521,40 @@ impl Drop for Theirs<'_> {
     }
 }
 
+/// The turns running on words from a phone: by session, the phone and the
+/// turn.
+pub(super) type PhoneTurns = parking_lot::Mutex<HashMap<String, (Uuid, Uuid)>>;
+
+/// A turn on a phone's words, known as one until it is done, in whatever
+/// session it runs on in.
+struct Phoned<'a>(&'a PhoneTurns, Uuid);
+
+impl<'a> Phoned<'a> {
+    fn mark(turns: &'a PhoneTurns, sid: &str, phone: Uuid) -> Self {
+        let turn = Uuid::new_v4();
+        turns.lock().insert(sid.to_string(), (phone, turn));
+        Self(turns, turn)
+    }
+}
+
+impl Drop for Phoned<'_> {
+    fn drop(&mut self) {
+        self.0.lock().retain(|_, (_, turn)| *turn != self.1);
+    }
+}
+
+/// The phone a DM message kept under `mark` came from, if one.
+pub(super) fn phone_of(mark: &str) -> Option<Uuid> {
+    let said = [THEIRS_MARK, SENT_ON_MARK]
+        .into_iter()
+        .find_map(|theirs| mark.strip_prefix(theirs))?;
+    said.strip_prefix(PHONE_MARK)?
+        .split_once(':')?
+        .0
+        .parse()
+        .ok()
+}
+
 /// A DM session marked as running a relayed message, unmarked when the
 /// turn is done.
 struct Relayed<'a>(
@@ -611,6 +654,11 @@ impl CrewHub {
         }
         drop(listed);
         self.mind_turn_rolled(old, new);
+        let mut phones = self.phone_turns.lock();
+        if let Some(turn) = phones.get(old).copied() {
+            phones.insert(new.to_string(), turn);
+        }
+        drop(phones);
         // What it decides on goes with it.
         self.picture_turn_rolled(old, new);
     }
