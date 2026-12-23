@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 workforce-core = { workspace = true }
+workforce-client-address = { workspace = true }
 workforce-pairing = { workspace = true }
 workforce-postgres = { workspace = true }
 async-trait = { workspace = true }

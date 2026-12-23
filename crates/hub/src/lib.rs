@@ -373,7 +373,7 @@ pub mod transfer;
 pub mod trigger_auth;
 pub mod trigger_oidc;
 pub mod triggers;
-pub mod trusted_proxy;
+pub use workforce_client_address as trusted_proxy;
 pub mod turn_handover;
 pub(crate) use hub_core::turn_journal;
 pub mod turn_loop;

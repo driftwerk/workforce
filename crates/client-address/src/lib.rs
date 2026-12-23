@@ -1,21 +1,40 @@
-//! The real client address of a request that reached the hub through reverse
-//! proxies (Caddy, a cloud load balancer, a CDN).
+//! The real client address of a request that came through reverse proxies (Caddy, a
+//! cloud load balancer, a CDN).
 //!
 //! Forwarded addresses are believed only when the direct peer is one of the
-//! configured `[gateway] trusted_proxies`. A proxy chain appends to
+//! configured trusted networks. A proxy chain appends to
 //! `X-Forwarded-For`, so its leftmost entries are whatever the client sent;
 //! the header is therefore read right to left and the first hop that is not a
-//! trusted proxy is the client. A `client_address_header` (e.g.
+//! trusted proxy is the client. A client address header (e.g.
 //! `CF-Connecting-IP`), when configured, is read before `X-Forwarded-For`.
-//! A forwarded loopback or unspecified address is never believed, since the
-//! limiters exempt loopback.
+//! A forwarded loopback or unspecified address is never believed, since a
+//! limiter may exempt loopback.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::ControlFlow;
 
-use axum::http::{HeaderMap, HeaderName};
+use http::{HeaderMap, HeaderName};
 use ipnetwork::IpNetwork;
-use workforce_common::settings::GatewayConfig;
+
+/// A network that can't be trusted to say who the client is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum BadNetwork {
+    #[error("{0} trusts every peer's forwarded address, so any client could choose its own")]
+    Everyone(IpNetwork),
+    #[error("{0} is an IPv4 address written as IPv6: write it as IPv4, the way a peer's is read")]
+    Mapped(IpNetwork),
+}
+
+/// Whether every one of `networks` can be trusted as proxies.
+pub fn check(networks: &[IpNetwork]) -> Result<(), BadNetwork> {
+    networks.iter().try_for_each(|network| match network {
+        all if all.prefix() == 0 => Err(BadNetwork::Everyone(*all)),
+        IpNetwork::V6(v6) if v6.prefix() >= 96 && v6.ip().to_ipv4_mapped().is_some() => {
+            Err(BadNetwork::Mapped(*network))
+        }
+        _ => Ok(()),
+    })
+}
 
 /// Which peers may say who the client is, and how they say it.
 #[derive(Debug, Clone, Default)]
@@ -25,16 +44,18 @@ pub struct TrustedProxyConfig {
 }
 
 impl TrustedProxyConfig {
-    /// The forwarding settings of a `[gateway]` table, refused as
-    /// [`GatewayConfig::validate`] refuses them.
-    pub fn from_gateway(gateway: &GatewayConfig) -> eyre::Result<Self> {
+    pub fn new(
+        trusted_networks: Vec<IpNetwork>,
+        client_address_header: Option<HeaderName>,
+    ) -> Result<Self, BadNetwork> {
+        check(&trusted_networks)?;
         Ok(Self {
-            client_address_header: gateway.client_address_header_name()?,
-            trusted_networks: gateway.trusted_proxies.clone(),
+            trusted_networks,
+            client_address_header,
         })
     }
 
-    fn is_trusted(&self, ip: IpAddr) -> bool {
+    pub fn is_trusted(&self, ip: IpAddr) -> bool {
         self.trusted_networks.iter().any(|net| net.contains(ip))
     }
 
@@ -112,11 +133,10 @@ mod tests {
     use super::*;
 
     fn config(proxies: &[&str], header: Option<&str>) -> TrustedProxyConfig {
-        TrustedProxyConfig::from_gateway(&GatewayConfig {
-            trusted_proxies: proxies.iter().map(|net| net.parse().unwrap()).collect(),
-            client_address_header: header.map(str::to_string),
-            ..GatewayConfig::default()
-        })
+        TrustedProxyConfig::new(
+            proxies.iter().map(|net| net.parse().unwrap()).collect(),
+            header.map(|name| name.parse().unwrap()),
+        )
         .unwrap()
     }
 
@@ -133,14 +153,6 @@ mod tests {
 
     fn ip(raw: &str) -> IpAddr {
         raw.parse().unwrap()
-    }
-
-    #[test]
-    fn the_default_gateway_believes_a_ten_network_proxy_that_replaced_the_header() {
-        let config = TrustedProxyConfig::from_gateway(&GatewayConfig::default()).unwrap();
-        let xff = [("x-forwarded-for", "203.0.113.7")];
-        assert_eq!(resolve(&config, "10.0.1.20", &xff), ip("203.0.113.7"));
-        assert_eq!(resolve(&config, "172.31.4.4", &xff), ip("172.31.4.4"));
     }
 
     #[test]
@@ -331,11 +343,13 @@ mod tests {
     }
 
     #[test]
-    fn a_gateway_that_trusts_every_peer_is_refused() {
-        assert!(TrustedProxyConfig::from_gateway(&GatewayConfig {
-            trusted_proxies: vec!["0.0.0.0/0".parse().unwrap()],
-            ..GatewayConfig::default()
-        })
-        .is_err());
+    fn a_network_that_says_nothing_of_who_is_a_proxy_is_refused() {
+        let refused = |network: &str| check(&[network.parse().unwrap()]).unwrap_err();
+        for all in ["0.0.0.0/0", "::/0"] {
+            assert_eq!(refused(all), BadNetwork::Everyone(all.parse().unwrap()));
+        }
+        let mapped = "::ffff:10.0.0.0/104";
+        assert_eq!(refused(mapped), BadNetwork::Mapped(mapped.parse().unwrap()));
+        assert!(TrustedProxyConfig::new(vec![mapped.parse().unwrap()], None).is_err());
     }
 }
