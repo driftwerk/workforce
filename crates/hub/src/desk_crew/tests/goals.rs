@@ -621,8 +621,12 @@ async fn a_measured_goal_is_met_by_its_reading_in_the_plans_turn() {
     .await;
 }
 
+/// Adding a ticket to an agreed plan waits for the person (DW-985): their
+/// own words agreeing it apply it, with the change or alone for the one
+/// waiting, while titles and briefs apply at once and the goal's own
+/// ticket's words are never the plan's to change.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_agreed_goal_covers_work_added_toward_it_and_never_its_own_tickets_words() {
+async fn adding_tickets_to_an_agreed_plan_waits_unless_the_persons_words_agree() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
@@ -633,27 +637,111 @@ async fn an_agreed_goal_covers_work_added_toward_it_and_never_its_own_tickets_wo
         let id = agreed_plan(&overseer, &s, judged()).await;
         let goal_ticket = d.plan(id).await.unwrap().summary.plan.goal_ticket.unwrap();
         let key = d.ticket(goal_ticket).await.unwrap().key.unwrap();
+        let update = async |input: Value| run(&overseer, "crew.plan_update", input).await;
+        let awaiting = async || d.plan(id).await.unwrap().summary.plan.awaiting();
+        let key_of = async |title: &str| {
+            d.plan(id)
+                .await
+                .unwrap()
+                .tickets
+                .into_iter()
+                .find(|t| t.ticket.ticket.title == title)
+                .and_then(|t| t.ticket.key)
+                .unwrap()
+        };
 
-        // A ticket added toward it applies at once.
-        let r = run(
-            &overseer,
-            "crew.plan_update",
-            json!({ "plan_id": id.to_string(), "why": "The lint step fails too.",
-                    "tickets": [{ "key": key, "folder": folder }, { "title": "Fix the lint step", "folder": folder }] }),
-        )
+        let approved_before = d.plan(id).await.unwrap().summary.plan.approved_at;
+        let r = update(json!({ "plan_id": id.to_string(), "why": "The lint step fails too.",
+            "tickets": [{ "key": key, "folder": folder }, { "title": "Fix the lint step", "folder": folder }] }))
+        .await;
+        assert!(r.success, "{r:?}");
+        assert_eq!(r.output["applied"], false, "{r:?}");
+        assert!(r.output["note"].as_str().unwrap().contains("agreed_change"), "{r:?}");
+        assert!(awaiting().await);
+
+        let r = update(json!({ "plan_id": id.to_string(), "why": "They agreed.",
+            "agreed_change": { "person_said": "Yes, add the lint ticket to the plan" } }))
+        .await;
+        assert!(!r.success, "words they never wrote: {r:?}");
+        assert!(awaiting().await);
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        person_says(&overseer, "Yes, add the lint ticket to the plan");
+        let r = update(json!({ "plan_id": id.to_string(), "why": "They agreed.",
+            "agreed_change": { "person_said": "Yes, add the lint ticket to the plan" } }))
         .await;
         assert!(r.success, "{r:?}");
         assert_eq!(r.output["applied"], true, "{r:?}");
-        assert!(!d.plan(id).await.unwrap().summary.plan.awaiting());
+        assert!(!awaiting().await);
+        let p = d.plan(id).await.unwrap();
+        assert_eq!(p.tickets.len(), 2);
+        assert_eq!(p.summary.plan.agreed.as_deref(), Some("keep the docs build green"), "the goal's agreement stays");
+        assert!(
+            p.summary.plan.approved_at > approved_before,
+            "approved on the person's words, as their own approval (DW-983)"
+        );
+        let lint = key_of("Fix the lint step").await;
 
-        // Its own ticket is taken on from its board, so its words are never
-        // the plan's to change.
-        let r = run(
-            &overseer,
-            "crew.plan_update",
-            json!({ "plan_id": id.to_string(), "why": "Narrower.",
-                    "tickets_edit": [{ "key": key, "body": "Only the API docs." }] }),
-        )
+        person_says(&overseer, "Also add a ticket to fix the link checker");
+        let r = update(json!({ "plan_id": id.to_string(), "why": "They asked.",
+            "agreed_change": { "person_said": "Also add a ticket to fix the link checker" },
+            "tickets": [{ "key": key, "folder": folder }, { "key": lint, "folder": folder },
+                        { "title": "Fix the link checker", "folder": folder }] }))
+        .await;
+        assert!(r.success, "{r:?}");
+        assert_eq!(r.output["applied"], true, "{r:?}");
+        assert!(!awaiting().await);
+        assert_eq!(d.plan(id).await.unwrap().tickets.len(), 3);
+        let links = key_of("Fix the link checker").await;
+
+        let r = update(json!({ "plan_id": id.to_string(), "why": "Clearer.",
+            "tickets_edit": [{ "key": lint, "title": "Make the lint step pass" }] }))
+        .await;
+        assert!(r.success, "{r:?}");
+        assert_eq!(r.output["applied"], true, "a title: {r:?}");
+        let r = update(json!({ "plan_id": id.to_string(), "why": "Clearer.",
+            "tickets_edit": [{ "key": lint, "body": "Make the lint step pass on CI." }] }))
+        .await;
+        assert_eq!(r.output["applied"], true, "a brief: {r:?}");
+        let r = update(json!({ "plan_id": id.to_string(), "why": "Links first.",
+            "tickets": [{ "key": key, "folder": folder }, { "key": links, "folder": folder },
+                        { "key": lint, "folder": folder }] }))
+        .await;
+        assert!(r.success, "{r:?}");
+        assert_eq!(r.output["applied"], true, "an order: {r:?}");
+
+        let r = update(json!({ "plan_id": id.to_string(), "why": "They asked.", "goal": "Keep the docs fast",
+            "agreed_change": { "person_said": "Also add a ticket to fix the link checker" } }))
+        .await;
+        assert!(r.error.unwrap().contains("tickets only"));
+
+        let r = update(json!({ "plan_id": id.to_string(), "why": "Not needed.",
+            "tickets": [{ "key": key, "folder": folder }, { "key": lint, "folder": folder }] }))
+        .await;
+        assert_eq!(r.output["applied"], false, "a drop waits: {r:?}");
+        let r = update(json!({ "plan_id": id.to_string(), "why": "They asked.",
+            "agreed_change": { "person_said": "Also add a ticket to fix the link checker" },
+            "tickets_edit": [{ "key": lint, "title": "Lint" }] }))
+        .await;
+        assert!(r.error.unwrap().contains("waits on the person already"));
+        let r = update(json!({ "plan_id": id.to_string(), "why": "They agreed.",
+            "agreed_change": { "person_said": "Also add a ticket to fix the link checker" } }))
+        .await;
+        assert!(r.error.unwrap().contains("came before"), "words older than the change waiting");
+
+        let r = update(json!({ "plan_id": id.to_string(), "why": "A cap.", "budget": { "amount": 20 } }))
+            .await;
+        assert_eq!(r.output["applied"], false, "{r:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        person_says(&overseer, "Yes, drop the link checker ticket");
+        let r = update(json!({ "plan_id": id.to_string(), "why": "They agreed.",
+            "agreed_change": { "person_said": "Yes, drop the link checker ticket" } }))
+        .await;
+        assert!(r.error.unwrap().contains("more than the plan's tickets"), "a budget waits with it");
+        assert!(awaiting().await);
+
+        let r = update(json!({ "plan_id": id.to_string(), "why": "Narrower.",
+            "tickets_edit": [{ "key": key, "body": "Only the API docs." }] }))
         .await;
         assert!(!r.success, "{r:?}");
     })

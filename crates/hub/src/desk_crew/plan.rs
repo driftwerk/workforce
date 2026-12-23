@@ -315,11 +315,15 @@ is one it has (leave both out to add one, or give adopt: a key from crew.find_ti
 ticket on as it is), with needs by place in the list; one it has that leaves out its title or body \
 keeps them. Not both. Leaving out one it took on lets it go where it is, never dropped. Read its \
 tickets and briefs first with crew.board (plan_id, briefs). machine and model here are for new \
-tickets only. A ticket that has started can't change where it runs. Reordering, needs and titles \
-apply at once, and so does where a ticket not started runs, on a machine and in \
-a folder the approved plan already uses; adding or dropping a ticket, changing the goal or what a \
-ticket says, or moving one to a machine or folder the approved plan doesn't use waits for the \
-person to approve, while the plan runs on as approved. A draft the person hasn't approved stays \
+tickets only. A ticket that has started can't change where it runs. Reordering, needs, titles \
+and what a ticket other than the goal's own says apply at once, and so does where a ticket not \
+started runs, on a machine and in a folder the approved plan already uses, and a lower limit or \
+budget. Adding or dropping a ticket, always, changing the goal or what the goal's own ticket says, \
+a higher limit or budget, or moving one to a machine or folder the approved plan doesn't use waits \
+for the person to approve, while the plan runs on as approved. When the \
+person's own words in your DM ask for or agree to a change of its tickets, pass them with it as \
+agreed_change ({person_said}) and it applies at once; given alone, agreed_change applies the \
+ticket change waiting on them. A draft the person hasn't approved stays \
 one: unbound, start_now with the person's own words asking to start it approves it. board (a \
 prefix) or new_board moves the whole plan to that board in your group, each ticket re-filed under \
 a new key; it applies at once. group (by name, or Ungrouped) moves the plan to that group at once: \
@@ -328,18 +332,69 @@ their keys. Not with board. On a goal: goal, result and met are the person's, so
 them in your DM in the words you pass (or crew.ask_person with plan_id and proposal) and pass \
 their reply (person_said), a plain “yes” counting; record what \
 you report as done as facts, a judged part's progress as a checkpoint, and fix where a part is \
-read from with repair once its reads keep failing. When the person asks you to end a plan, \
-give end with their words asking for it (person_said: at least 4 words naming the plan, by the \
-word plan while it is your one open plan, or its goal, with the word plan when the goal is \
-under 3 words, and its end governing it: end, stop, drop, remove, finish or close, asked for \
-now). Or ask them with crew.ask_person (plan_id, proposal: ending end or remove): Desk words \
+read from with repair once its reads keep failing. When the person asks you to end, pause or \
+resume a plan, give end, pause or resume with their words asking for it (person_said: at least 4 \
+words naming the plan, by its goal, with the word plan when the goal is under 3 words, by a short \
+name of its goal's or board's words next to the word plan, like “the Vellev plan”, that fits it \
+and no other open plan of yours, or by the word plan while it is your one open plan, and the ask \
+governing it, asked for now: end, stop, drop, remove, finish or close; pause or suspend; resume \
+or continue). Paused, it starts nothing new until resumed, as the person's own pause. To end \
+it, you may ask them with crew.ask_person (plan_id, proposal: ending end or remove): Desk words \
 the question, and their End there does it, not you. Ended, it stops, its tickets stay as they \
 are and its sessions working now carry on as theirs. When they ask to remove one, give remove \
 the same way: a running one is ended first, and its tickets stay on the board as no plan's; \
-crew.board lists finished ones as finished_plans. Either goes in a call of its own. Say why.";
+crew.board lists finished ones as finished_plans. Each goes in a call of its own. Say why.";
 
-/// What `crew.plan_update` with `end` or `remove` may say besides.
-const ENDING_ALONE: [&str; 5] = ["plan_id", "revision", "why", "end", "remove"];
+/// What `crew.plan_update` with `end`, `remove`, `pause` or `resume` may
+/// say besides.
+const ENDING_ALONE: [&str; 7] = [
+    "plan_id", "revision", "why", "end", "remove", "pause", "resume",
+];
+
+/// What `crew.plan_update` asks of a plan in a call of its own, on the
+/// person's words, by the field it is given in.
+#[derive(Debug, Clone, Copy)]
+enum Asked {
+    End(plan::Ending),
+    Pause,
+    Resume,
+}
+
+const ASKED: [(&str, Asked); 4] = [
+    ("end", Asked::End(plan::Ending::End)),
+    ("remove", Asked::End(plan::Ending::Remove)),
+    ("pause", Asked::Pause),
+    ("resume", Asked::Resume),
+];
+
+impl Asked {
+    fn ask(self) -> workforce_desk::goal::PlanAsk {
+        match self {
+            Self::End(_) => workforce_desk::goal::PlanAsk::End,
+            Self::Pause => workforce_desk::goal::PlanAsk::Pause,
+            Self::Resume => workforce_desk::goal::PlanAsk::Resume,
+        }
+    }
+}
+
+/// What `crew.plan_update` with `agreed_change` may not say: it agrees a
+/// change of the plan's tickets only.
+const NOT_WITH_AGREED_CHANGE: [&str; 14] = [
+    "goal",
+    "result",
+    "person_said",
+    "agreed",
+    "met",
+    "repair",
+    "facts",
+    "checkpoint",
+    "budget",
+    "parallel",
+    "board",
+    "new_board",
+    "group",
+    "start_now",
+];
 
 /// Refused when a plan says no result.
 /// Refused when the person's answer comes with other changes in one call.
@@ -348,22 +403,36 @@ const ANSWER_ALONE: &str = "Pass the person's answer with only the change it ans
 /// of the plan wait on them with it.
 const OTHERS_WAIT: &str = "The person's answer covers the goal change, but this plan has other changes waiting on them too, which only they approve: they approve them all together on the plan's card. Tell them it waits there.";
 
-/// Whether all that waits on the person in `p` is its goal or result: the
-/// newest revision is the approved one but for them.
-fn only_goal_waits(p: &PlanDetail) -> bool {
+/// The approved and the newest revision of `p`, when it has both.
+fn approved_and_newest(p: &PlanDetail) -> Option<(&plan::Revision, &plan::Revision)> {
     let approved = p
         .revisions
         .iter()
-        .find(|r| Some(r.revision) == p.summary.plan.approved_revision);
-    match (approved, p.revisions.last()) {
-        (Some(a), Some(n)) => {
-            let mut a = a.snapshot.clone();
-            a.goal.clone_from(&n.snapshot.goal);
-            a.result.clone_from(&n.snapshot.result);
-            a == n.snapshot
-        }
-        _ => false,
-    }
+        .find(|r| Some(r.revision) == p.summary.plan.approved_revision)?;
+    Some((approved, p.revisions.last()?))
+}
+
+/// Whether all that waits on the person in `p` is what `takes` takes from
+/// its newest revision: the newest is the approved one but for that.
+fn only_waits(p: &PlanDetail, takes: impl Fn(&mut plan::Snapshot, &plan::Snapshot)) -> bool {
+    approved_and_newest(p).is_some_and(|(a, n)| {
+        let mut a = a.snapshot.clone();
+        takes(&mut a, &n.snapshot);
+        a == n.snapshot
+    })
+}
+
+/// Whether all that waits on the person in `p` is its goal or result.
+fn only_goal_waits(p: &PlanDetail) -> bool {
+    only_waits(p, |a, n| {
+        a.goal.clone_from(&n.goal);
+        a.result.clone_from(&n.result);
+    })
+}
+
+/// Whether all that waits on the person in `p` is its tickets.
+pub(super) fn only_tickets_wait(p: &PlanDetail) -> bool {
+    only_waits(p, |a, n| a.tickets.clone_from(&n.tickets))
 }
 
 const RESULT_NEEDED: &str = "Say how done is measured (result): CI's minutes or green runs, a pull request merged or its checks green, and judged only when nothing can measure it.";
@@ -524,6 +593,9 @@ pub fn update_schema() -> Value {
             "description": "Tickets it has, each changed in place by its key; not with tickets" },
         "start_now": start_now_schema(),
         "end": goal::said_schema("asking you to end this plan"),
+        "pause": goal::said_schema("asking you to pause this plan"),
+        "resume": goal::said_schema("asking you to resume this plan"),
+        "agreed_change": goal::said_schema("asking for or agreeing to this change of the plan's tickets (tickets or tickets_edit), or, alone, to the ticket change waiting on them"),
         "remove": goal::said_schema("asking you to remove this plan from the board"),
         "why": { "type": "string", "description": "Why, in a sentence the person reads" }
     }, "required": ["plan_id", "why"] })
@@ -1692,6 +1764,63 @@ impl CrewHub {
             .map_err(plain)
     }
 
+    /// The person's words that `input`'s `agreed_change` quotes agreeing a
+    /// change of plan `detail`'s tickets, the boss `b`'s, found before
+    /// anything is written: with the change, while nothing else waits on
+    /// them, or alone, for the ticket change waiting.
+    fn agreed_change(
+        &self,
+        b: &Bound,
+        detail: &PlanDetail,
+        input: &Value,
+    ) -> Result<Option<String>, String> {
+        let Some(words) = goal::said_of(input, "agreed_change")? else {
+            return Ok(None);
+        };
+        let given = |k: &str| input.get(k).is_some_and(|v| !v.is_null());
+        if NOT_WITH_AGREED_CHANGE.iter().any(|k| given(k)) {
+            return Err("agreed_change agrees a change of the plan's tickets only: pass it with tickets or tickets_edit, or alone, and send any other change in a call of its own.".into());
+        }
+        let o = &b.oversight;
+        if o.level == Level::Suggest && !self.unbound_given(b.service.agent_id.as_str(), o) {
+            return Err("At Suggest you only propose changes; the person approves them on the plan's card. Leave agreed_change out.".into());
+        }
+        let p = &detail.summary.plan;
+        if p.approved_revision.is_none() {
+            return Err("A draft's changes apply at once, and only the person approves it, on its card or by asking you to start it (start_now): leave agreed_change out.".into());
+        }
+        match (given("tickets") || given("tickets_edit"), p.awaiting()) {
+            (true, true) => return Err("Another change of this plan waits on the person already, and their words apply one change at a time: pass agreed_change alone to apply the waiting one on their words, or they approve it on the plan's card; then send this change.".into()),
+            (false, false) => return Err("Nothing of this plan waits on the person: pass agreed_change with the change of its tickets (tickets or tickets_edit).".into()),
+            (false, true) if !only_tickets_wait(detail) => return Err("The change waiting on the person changes more than the plan's tickets (its goal, how it's measured, its limit or budget): they approve it on the plan's card, and a goal change on their answer as person_said.".into()),
+            _ => {}
+        }
+        let proposed = detail
+            .revisions
+            .last()
+            .filter(|_| p.awaiting())
+            .map(|r| r.at);
+        self.change_agreed_at(&b.service, &words, proposed)?;
+        Ok(Some(words))
+    }
+
+    /// Approves the change waiting on the person in plan `id`, the boss
+    /// `b`'s, as of `revision`, on their words `said` agreeing it.
+    async fn approve_change(
+        &self,
+        b: &Bound,
+        id: Uuid,
+        revision: i32,
+        said: &str,
+    ) -> Result<PlanDetail, String> {
+        let reason = format!("The person said: “{}”", crew::one_line(said, 300));
+        let by = self.by_at_level(self.by_bound(b, &reason), &b.oversight);
+        self.desk
+            .approve_said(id, revision, &by)
+            .await
+            .map_err(plain)
+    }
+
     async fn update(&self, b: &Bound, input: &Value) -> Result<Value, String> {
         let o = &b.oversight;
         let id: Uuid = input
@@ -1708,11 +1837,34 @@ impl CrewHub {
         // Only its own, in its scope: any other is refused as one that
         // isn't there.
         let detail = self.own_plan(b, id).await?;
-        if let Some(ended) = self
-            .plan_ending(b, &detail.summary.plan, input, why)
-            .await?
-        {
+        if let Some(ended) = self.plan_asked(b, &detail.summary.plan, input, why).await? {
             return Ok(ended);
+        }
+        let agreed_change = self.agreed_change(b, &detail, input)?;
+        let ticket_change = ["tickets", "tickets_edit"]
+            .iter()
+            .any(|k| input.get(*k).is_some_and(|v| !v.is_null()));
+        if let (Some(words), false) = (&agreed_change, ticket_change) {
+            let revision = detail.summary.plan.revision;
+            if input
+                .get("revision")
+                .and_then(Value::as_i64)
+                .is_some_and(|r| r != i64::from(revision))
+            {
+                return Err(format!("The plan is at revision {revision}, not the one you read: read it again (crew.board with plan_id) before applying its change on the person's words."));
+            }
+            let now = self.approve_change(b, id, revision, words).await?;
+            let p = &now.summary.plan;
+            let text = format!(
+                "{} applied the change to the plan on your word.",
+                name_of(&b.service)
+            );
+            self.post_plan(&b.service, p, &text).await;
+            return Ok(json!({
+                "plan": plan_out(&now),
+                "applied": true,
+                "note": "The person's words approve the change waiting on them, so it applies now.",
+            }));
         }
         let known: HashMap<String, Uuid> = detail
             .tickets
@@ -1869,6 +2021,7 @@ impl CrewHub {
         }
         // The change first, by the keys the boss read: the move after it
         // renumbers them.
+        let mut unapplied = None;
         let changed = match !more && (to.is_some() || regroup.is_some()) {
             true => None,
             false => {
@@ -1878,6 +2031,24 @@ impl CrewHub {
                     .change_plan(id, edit, engine, asks, &by)
                     .await
                     .map_err(plain)?;
+                let changed = match (&agreed_change, changed.applied) {
+                    (Some(words), false) => {
+                        let revision = changed.plan.summary.plan.revision;
+                        match self.approve_change(b, id, revision, words).await {
+                            Ok(plan) => Changed {
+                                plan,
+                                applied: true,
+                                ..changed
+                            },
+                            Err(e) => {
+                                unapplied =
+                                    Some(format!("The person's words didn't apply it: {e}"));
+                                changed
+                            }
+                        }
+                    }
+                    _ => changed,
+                };
                 let p = &changed.plan.summary.plan;
                 if changed.change.is_some() {
                     let text = match changed.applied {
@@ -1951,11 +2122,11 @@ impl CrewHub {
             |c| c.change.map(|c| c.as_str()),
         );
         let applied = changed.as_ref().is_none_or(|c| c.applied);
-        let mut note = changed
-            .as_ref()
-            .map(change_note)
-            .unwrap_or_default()
-            .to_string();
+        let mut note = [changed.as_ref().map(change_note), unapplied.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
         let now = match (moved, regrouped, changed) {
             (Some((m, board)), ..) => {
                 note = format!(
@@ -3610,36 +3781,38 @@ impl CrewHub {
         true
     }
 
-    /// What `crew.plan_update`'s `end` or `remove` asks of plan `p`, the
-    /// boss `b`'s, for `why`, when one of them is given: ended, and removed
-    /// with `remove`, on the person's own words asking for it, or on none
-    /// when the boss is unbound.
-    async fn plan_ending(
+    /// What `crew.plan_update`'s `end`, `remove`, `pause` or `resume` asks
+    /// of plan `p`, the boss `b`'s, for `why`, when one of them is given:
+    /// done on the person's own words asking for it, or on none when the
+    /// boss is unbound.
+    async fn plan_asked(
         &self,
         b: &Bound,
         p: &Plan,
         input: &Value,
         why: &str,
     ) -> Result<Option<Value>, String> {
-        let given = |k: &str| input.get(k).filter(|v| !v.is_null());
-        let (asked, remove) = match (given("end"), given("remove")) {
-            (None, None) => return Ok(None),
-            (Some(_), Some(_)) => {
-                return Err("Say end or remove, not both: remove ends it first.".into())
+        let given: Vec<(&Value, Asked)> = ASKED
+            .iter()
+            .filter_map(|&(k, a)| input.get(k).filter(|v| !v.is_null()).map(|v| (v, a)))
+            .collect();
+        let (said, asked) = match given.as_slice() {
+            [] => return Ok(None),
+            [one] => *one,
+            _ => {
+                return Err("Say one of end, remove, pause or resume: remove ends it first.".into())
             }
-            (Some(v), None) => (v, false),
-            (None, Some(v)) => (v, true),
         };
         let alone = input
             .as_object()
             .is_some_and(|o| o.keys().all(|k| ENDING_ALONE.contains(&k.as_str())));
         if !alone {
             return Err(
-                "End or remove a plan in a call of its own: send any other change before.".into(),
+                "End, remove, pause or resume a plan in a call of its own: send any other change before.".into(),
             );
         }
         let agent = b.service.agent_id.as_str();
-        match asked.get("person_said").and_then(Value::as_str).map(str::trim) {
+        match said.get("person_said").and_then(Value::as_str).map(str::trim) {
             Some(words) if !words.is_empty() => {
                 let others: Vec<Plan> = self
                     .desk
@@ -3650,28 +3823,77 @@ impl CrewHub {
                     .map(|s| s.plan)
                     .filter(|o| o.id != p.id && o.boss == p.boss)
                     .collect();
-                let goals: Vec<&str> = others.iter().map(|o| o.goal.as_str()).collect();
-                let of = workforce_desk::goal::EndingOf {
-                    goal: &p.goal,
-                    others: &goals,
-                    alone: others
-                        .iter()
-                        .all(|o| matches!(o.state, PlanState::Done | PlanState::Dropped)),
+                let boards = self.boards_named(std::iter::once(p).chain(&others)).await;
+                let boards: HashMap<Uuid, Vec<&str>> = boards
+                    .iter()
+                    .map(|(id, words)| (*id, words.iter().map(String::as_str).collect()))
+                    .collect();
+                let board = |id: Uuid| boards.get(&id).map_or(&[][..], Vec::as_slice);
+                let named: Vec<workforce_desk::goal::Named> = others
+                    .iter()
+                    .map(|o| workforce_desk::goal::Named {
+                        goal: &o.goal,
+                        board: board(o.board),
+                        open: !matches!(o.state, PlanState::Done | PlanState::Dropped),
+                    })
+                    .collect();
+                let of = workforce_desk::goal::PlanOf {
+                    plan: workforce_desk::goal::Named {
+                        goal: &p.goal,
+                        board: board(p.board),
+                        open: true,
+                    },
+                    others: &named,
                 };
-                self.asked_at(&b.service, of, words)?;
+                self.asked_at(&b.service, asked.ask(), of, words)?;
             }
             _ if self.unbound_given(agent, &b.oversight) => {}
             _ => {
-                return Err("Quote the person's own words asking for it (person_said): only they end or remove a plan.".into())
+                return Err("Quote the person's own words asking for it (person_said): only they end, remove, pause or resume a plan.".into())
             }
         }
         let by = By::manager(agent, &name_of(&b.service), why).in_turn(b.turn.clone());
-        let ending = match remove {
-            true => plan::Ending::Remove,
-            false => plan::Ending::End,
+        let done = match asked {
+            Asked::End(ending) => self.end_or_remove(p, ending, &by).await?,
+            Asked::Pause => {
+                self.desk
+                    .pause_plan(p.id, plan::Paused::Person, &by)
+                    .await
+                    .map_err(plain)?;
+                "Paused, as the person's own pause: it starts nothing new until it is resumed, and its sessions working now carry on."
+            }
+            Asked::Resume if p.paused.is_none() => return Err("This plan isn't paused.".into()),
+            Asked::Resume => {
+                self.desk
+                    .resume_plan(p.id, &[plan::Paused::Person, plan::Paused::NoBoss], &by)
+                    .await
+                    .map_err(plain)?;
+                "Resumed: Desk starts its ready tickets again."
+            }
         };
-        let done = self.end_or_remove(p, ending, &by).await?;
         Ok(Some(json!({ "plan_id": p.id.to_string(), "done": done })))
+    }
+
+    /// The words each board of `plans` may be named by: its name and
+    /// prefix, each board read once.
+    async fn boards_named(&self, plans: impl Iterator<Item = &Plan>) -> HashMap<Uuid, Vec<String>> {
+        let ids: HashSet<Uuid> = plans.map(|p| p.board).collect();
+        let mut out = HashMap::new();
+        for id in ids {
+            match self.desk.store().board(id).await {
+                Ok(Some(board)) => {
+                    out.insert(
+                        id,
+                        std::iter::once(board.name).chain(board.prefix).collect(),
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(board = %id, error = %e, "a plan's board wasn't read for its name")
+                }
+            }
+        }
+        out
     }
 
     /// Ends plan `p`, or removes it as `ending` says (ending it first while
