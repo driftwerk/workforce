@@ -34,6 +34,7 @@ use std::time::Duration;
 
 use eyre::{eyre, Result};
 use serde_json::{json, Value};
+use workforce_common::errors::causes;
 use workforce_common::settings::SecretStore;
 
 use crate::runner::{CURRENT_AGENT_ID, CURRENT_USER_ID};
@@ -176,9 +177,9 @@ impl HttpRuntime {
             let reason = if e.is_timeout() {
                 format!("timed out after {}ms", prepared.timeout.as_millis())
             } else if e.is_connect() {
-                format!("could not connect: {e}")
+                format!("could not connect: {}", causes(&e))
             } else {
-                e.to_string()
+                causes(&e)
             };
             eyre!("request failed: {reason}")
         })?;
@@ -543,6 +544,33 @@ mod tests {
 
         let err = runtime.dispatch(prepared).await.expect_err("hop blocked");
         assert!(err.to_string().contains("redirect"), "{err}");
+    }
+
+    /// `dispatch` runs past the address check, as if the name had turned
+    /// private after it.
+    #[tokio::test]
+    async fn a_name_that_resolves_privately_on_connecting_is_refused() {
+        let server = MockServer::start().await;
+        let base = format!("http://localhost:{}", server.address().port());
+        let token = ("http/endpoints/svc/token", "tok");
+        for (credential, follows) in [(None, true), (Some(token), false)] {
+            let entries: Vec<_> = [("http/endpoints/svc/base_url", base.as_str())]
+                .into_iter()
+                .chain(credential)
+                .collect();
+            let runtime = HttpRuntime::new(StubStore::with(&entries));
+            let prepared = request::prepare(
+                &json!({"method": "GET", "endpoint": "svc", "path": "/x"}),
+                &runtime.store,
+                |name| runtime.load_endpoint(name),
+            )
+            .expect("prepare");
+            assert_eq!(prepared.follow_redirects, follows);
+
+            let err = runtime.dispatch(prepared).await.expect_err("refused");
+            assert!(err.to_string().contains("no public address"), "{err}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

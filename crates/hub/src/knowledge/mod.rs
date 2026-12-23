@@ -24,6 +24,7 @@ pub mod index;
 pub mod index_layout;
 pub mod lineage_backfill;
 pub mod overview;
+pub mod pass_schedule;
 pub mod pass_state;
 pub mod refresh_tool;
 pub mod repo_search;

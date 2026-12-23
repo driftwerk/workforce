@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use eyre::Result;
 use tracing::{info, warn};
+use workforce_common::errors::causes;
 use workforce_common::secret::{current_key, scrub, ApiKeySource};
 use workforce_common::text::html_to_text;
 
@@ -208,7 +209,7 @@ impl Tool for WebSearchTool {
                     Ok(ToolResult::failure("Search request timed out", duration_ms))
                 } else {
                     Ok(ToolResult::failure(
-                        format!("Search request failed: {e}"),
+                        format!("Search request failed: {}", causes(&e)),
                         duration_ms,
                     ))
                 }
@@ -454,7 +455,7 @@ impl Tool for WebFetchTool {
                     ))
                 } else {
                     Ok(ToolResult::failure(
-                        format!("Failed to fetch {}: {}", url_str, e),
+                        format!("Failed to fetch {}: {}", url_str, causes(&e)),
                         duration_ms,
                     ))
                 }
@@ -627,6 +628,23 @@ mod tests {
             .unwrap();
         assert!(!result.success);
         assert!(result.error.unwrap().contains("Invalid URL"));
+    }
+
+    // ── Network policy tests ────────────────────────────────────────
+
+    /// The clients are used directly, past the address check, as if a name had
+    /// turned private after it.
+    #[tokio::test]
+    async fn no_web_tool_connects_to_a_name_that_resolves_privately() {
+        let server = wiremock::MockServer::start().await;
+        let url = format!("http://localhost:{}/", server.address().port());
+        for client in [
+            WebFetchTool::new().client,
+            WebSearchTool::new(fixed_key("test_key")).client,
+        ] {
+            assert!(client.get(&url).send().await.unwrap_err().is_connect());
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     // ── HTML conversion tests ───────────────────────────────────────

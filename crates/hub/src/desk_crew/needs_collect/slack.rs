@@ -193,6 +193,7 @@ fn found(m: &Message) -> Found {
         ),
         source: format!("Slack message from {}", m.who()),
         offers: OFFERS,
+        session: None,
     }
 }
 

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use mailparse::MailHeaderMap;
+use workforce_common::errors::causes;
 
 /// The subject of every unsubscribe email Desk sends: its own, never one a
 /// list's header asks for.
@@ -294,14 +295,24 @@ pub async fn one_click(url: &str) -> Result<(), String> {
     })
     .await
     .map_err(|e| e.to_string())??;
+    post_one_click(parsed).await
+}
+
+/// The POST itself, to an address already checked.
+async fn post_one_click(url: url::Url) -> Result<(), String> {
     let client = workforce_agent::security::ssrf::ssrf_safe_client(Duration::from_secs(10), false);
     let response = client
-        .post(parsed)
+        .post(url)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body("List-Unsubscribe=One-Click")
         .send()
         .await
-        .map_err(|e| format!("The list's server didn't answer: {}", e.without_url()))?;
+        .map_err(|e| {
+            format!(
+                "The list's server didn't answer: {}",
+                causes(&e.without_url())
+            )
+        })?;
     match response.status() {
         s if s.is_success() => Ok(()),
         s => Err(format!("The list's server answered {s}.")),
@@ -485,5 +496,16 @@ mod tests {
             .unwrap_err()
             .contains("private"));
         assert!(one_click("https://169.254.169.254/latest").await.is_err());
+    }
+
+    /// The POST alone, past the address check, as if the name had turned
+    /// private after it.
+    #[tokio::test]
+    async fn one_click_never_connects_to_a_name_that_resolves_privately() {
+        let server = wiremock::MockServer::start().await;
+        let url = format!("http://localhost:{}/u", server.address().port());
+        let refused = post_one_click(url.parse().unwrap()).await.unwrap_err();
+        assert!(refused.contains("no public address"), "{refused}");
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }
