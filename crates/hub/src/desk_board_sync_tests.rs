@@ -757,7 +757,7 @@ async fn a_hub_s_token_is_tried_then_kept_in_the_vault_only() {
         let key = token_key(&local.person.id.to_string(), "atlas");
         assert_eq!(
             local.vault.get(&key).as_deref(),
-            Some(remote.token.as_str())
+            Some(remote.device_token.as_str())
         );
         assert!(
             crate::vault_policy::agent_can_read(&key, Some(&local.person.id.to_string())).is_err()
@@ -765,7 +765,7 @@ async fn a_hub_s_token_is_tried_then_kept_in_the_vault_only() {
         let (_, listed) = local.send("GET", "/api/desk/sync-hubs", json!(null)).await;
         assert_eq!(listed["hubs"][0]["hasToken"], true);
         for said in [body.to_string(), listed.to_string()] {
-            assert!(!said.contains(&remote.token), "{said}");
+            assert!(!said.contains(&remote.device_token), "{said}");
             assert!(!said.contains("wfr_"), "{said}");
         }
         // A token the hub refuses is never kept.
