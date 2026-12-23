@@ -1757,7 +1757,8 @@ async fn the_built_in_items_list_for_everyone_and_never_change() {
             "Work right now",
             "Needs you",
             "Plans and usage",
-            "Pipeline runs"
+            "Pipeline runs",
+            "Agenda"
         ]
     );
     let plans: Vec<String> = store

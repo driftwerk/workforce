@@ -1,6 +1,7 @@
 //! What every hub's Library holds of its own: a feed for each stream the hub
 //! serves itself (what runs now, what waits on the person, their plans'
-//! usage and the pipelines they may read) and a widget for each. Their data
+//! usage, the pipelines they may read and their calendars' agenda) and a
+//! widget for each. Their data
 //! is read live as whoever reads it, never kept or refreshed, so each person
 //! sees only their own and every replica reads the same. Together they make
 //! the Overview, the dashboard a person starts with.
@@ -31,10 +32,17 @@ pub enum Stream {
     Needs,
     Plans,
     Pipelines,
+    Agenda,
 }
 
 impl Stream {
-    pub const ALL: [Self; 4] = [Self::Sessions, Self::Needs, Self::Plans, Self::Pipelines];
+    pub const ALL: [Self; 5] = [
+        Self::Sessions,
+        Self::Needs,
+        Self::Plans,
+        Self::Pipelines,
+        Self::Agenda,
+    ];
 
     pub const fn key(self) -> &'static str {
         match self {
@@ -42,6 +50,7 @@ impl Stream {
             Self::Needs => "needs",
             Self::Plans => "plans",
             Self::Pipelines => "pipelines",
+            Self::Agenda => "agenda",
         }
     }
 
@@ -52,6 +61,7 @@ impl Stream {
             Self::Needs => 0xd980_b11e_0000_4000_8000_0000_0000_0002,
             Self::Plans => 0xd980_b11e_0000_4000_8000_0000_0000_0003,
             Self::Pipelines => 0xd980_b11e_0000_4000_8000_0000_0000_0004,
+            Self::Agenda => 0xd980_b11e_0000_4000_8000_0000_0000_0005,
         })
     }
 
@@ -62,6 +72,7 @@ impl Stream {
             Self::Needs => 0xd980_b11e_0000_4000_8000_0000_0000_0102,
             Self::Plans => 0xd980_b11e_0000_4000_8000_0000_0000_0103,
             Self::Pipelines => 0xd980_b11e_0000_4000_8000_0000_0000_0104,
+            Self::Agenda => 0xd980_b11e_0000_4000_8000_0000_0000_0105,
         })
     }
 
@@ -76,11 +87,12 @@ impl Stream {
             Self::Sessions | Self::Needs => &[DeskSignal::Floor],
             Self::Plans => &[DeskSignal::Usage],
             Self::Pipelines => &[DeskSignal::Pipelines],
+            Self::Agenda => &[DeskSignal::Calendars],
         }
     }
 
     pub fn columns(self) -> Vec<Column> {
-        use ColumnType::{Date, Number, Text};
+        use ColumnType::{Bool, Date, Number, Text};
         let columns: &[(&str, &str, ColumnType)] = match self {
             Self::Sessions => &[
                 ("name", "Who", Text),
@@ -112,6 +124,15 @@ impl Stream {
                 ("items", "Items", Number),
                 ("last_moved", "Last moved", Date),
             ],
+            Self::Agenda => &[
+                ("start", "Starts", Date),
+                ("end", "Ends", Date),
+                ("all_day", "All day", Bool),
+                ("title", "What", Text),
+                ("calendar", "Calendar", Text),
+                ("colour", "Colour", Number),
+                ("location", "Where", Text),
+            ],
         };
         columns
             .iter()
@@ -142,6 +163,10 @@ impl Stream {
                 "Pipelines",
                 "The pipelines you can see, with how many items are moving and how many finished.",
             ),
+            Self::Agenda => (
+                "Your calendars",
+                "What your shown calendars hold today and the next three days.",
+            ),
         }
     }
 
@@ -155,6 +180,10 @@ impl Stream {
             Self::Needs => ("Needs you", "The approvals and questions waiting on you."),
             Self::Plans => ("Plans and usage", "How full each window of your plans is."),
             Self::Pipelines => ("Pipeline runs", "Where the items of your pipelines stand."),
+            Self::Agenda => (
+                "Agenda",
+                "Today and the next few days, from every calendar you show.",
+            ),
         }
     }
 
@@ -191,6 +220,15 @@ impl Stream {
                 ("finished", "Finished"),
                 ("last_moved", "Last moved"),
             ]),
+            Self::Agenda => json!({
+                "kind": "agenda",
+                "start": "start",
+                "end": "end",
+                "title": "title",
+                "all_day": "all_day",
+                "label": "calendar",
+                "colour": "colour",
+            }),
         }
     }
 

@@ -86,8 +86,8 @@ publish an item, take it back to a draft, or delete it from there.
 
 ## Built into every hub
 
-Every hub's Library comes with four feeds the hub serves itself, and a widget
-for each. They show what Desk's Floor shows:
+Every hub's Library comes with five feeds the hub serves itself, and a widget
+for each. Four show what Desk's Floor shows, and one your calendars:
 
 | Widget | Feed | Shows |
 |---|---|---|
@@ -95,10 +95,11 @@ for each. They show what Desk's Floor shows:
 | Needs you | Approvals and questions | The approvals and questions waiting on you, oldest first. |
 | Plans and usage | Plan usage | How full each window of your Claude and ChatGPT plans is, and when it resets. |
 | Pipeline runs | Pipelines | Each pipeline you can see, with how many of its items are moving and how many finished. |
+| Agenda | Your calendars | What your shown calendars hold today and the next three days, by day, with what's next. |
 
 Their data is read as whoever looks at them, at the moment they look, so
-each person sees only their own sessions, needs, plans and pipelines. Desk
-reads them again whenever the hub says they changed. Nothing is kept or
+each person sees only their own sessions, needs, plans, pipelines and
+calendars. Desk reads them again whenever the hub says they changed. Nothing is kept or
 fetched in the background, so every replica of a hub shows the same.
 
 They make up the **Overview**, the dashboard you start with: if you've never
@@ -116,6 +117,12 @@ widgets of your own from their feeds, using the columns each feed gives:
   `resets_at`, `tone`.
 - **Pipelines**: `pipeline`, `place` (whose it is), `moving`, `finished`,
   `items`, `last_moved`.
+- **Your calendars**: `start`, `end`, `all_day`, `title`, `calendar`,
+  `colour` (its calendar's colour, 1 to 8), `location`.
+
+Besides tables, charts and the like, a widget can draw a feed as an
+**agenda**: its events by day in your time zone, all-day ones first, past
+ones faded, and a line saying what's next. The Agenda widget is one.
 
 ## Dashboards
 
