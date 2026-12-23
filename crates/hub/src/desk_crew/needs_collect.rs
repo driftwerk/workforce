@@ -418,7 +418,7 @@ impl CrewHub {
 
     /// Closes `open`, the items of `from` while it is switched off: nothing
     /// would settle them.
-    async fn close_unlooked(&self, from: NeedsFrom, open: &[&OpenItem]) {
+    pub(super) async fn close_unlooked(&self, from: NeedsFrom, open: &[&OpenItem]) {
         let why = format!("Needs you stopped looking at {}.", from.title());
         for item in open {
             if let Err(e) = self

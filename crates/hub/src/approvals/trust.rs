@@ -75,6 +75,29 @@ pub(crate) fn offered(
     })
 }
 
+/// The requests still waiting that `trust` covers, by id: each its
+/// person's own, asked of them alone, that the same trust would be given
+/// for. A trust given settles them too, so what the person said not to be
+/// asked again today no longer waits on them anywhere.
+pub(crate) fn covered(
+    registry: &AgentRegistry,
+    store: &dyn PendingApprovalStore,
+    trust: &Trust,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    store
+        .pending_for(&trust.person, now)
+        .inspect_err(|e| tracing::warn!(error = %e, agent = %trust.agent, tool = %trust.tool, "the requests a trust for the day covers couldn't be read"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| {
+            offered(registry, store, &trust.person, std::slice::from_ref(row)).as_ref()
+                == Some(trust)
+        })
+        .map(|row| row.request_id)
+        .collect()
+}
+
 /// The trust `person` may give for `batch`, and the zone named
 /// `time_zone` its day ends in: checked before anything is decided, so a
 /// refusal leaves everything as it was.
@@ -334,6 +357,19 @@ mod tests {
             );
         }
         let now = Utc::now();
+        let mut want: Vec<String> = store
+            .in_batch("books", "p1")
+            .unwrap()
+            .into_iter()
+            .map(|row| row.request_id)
+            .collect();
+        want.sort();
+        let mut covers = covered(&registry, &store, &trust, now);
+        covers.sort();
+        assert_eq!(
+            covers, want,
+            "a trust covers the person's own asks of its action alone, not another approver's or another person's"
+        );
         let until = grant(&store, &service.telemetry_store, &trust, zone, now).unwrap();
         assert_eq!(until, next_midnight(now, london));
         assert_eq!(store.trusted_until(&trust, now).unwrap(), Some(until));

@@ -603,7 +603,7 @@ Found by the hub from Desk's own state, with no provider and no model, as a coll
   - nothing has happened in it, by the person or by it, for `STALLED_AFTER = 3 hours`.
 - It becomes a `stalled` item keyed `left:<session>`, about that session. `left:` joins `SESSION_KEYS`, so the sessions setting governs it. It is not `stalled:`, which is the loop guard's own key, closed on every restart. Options: "Carry on with it" (Desk resumes it), "Hand it to Desk", "Drop it".
 - It settles by itself. The person taking part in the session after the item opened is `Outside("you went back to it.")`. The session carrying on, a boss taking it over, or the session closing is `Gone`.
-- Plans waiting on the person are PR 4's (`plan:<id>:<revision>`).
+- Plans waiting on the person are PR 4's (`plan:_<id>_<revision>`).
 
 ### 5.10 Tickets (3b)
 
@@ -635,8 +635,8 @@ Every pending approval the person can decide on their Desk hub is an item of the
 
 ### 6.1 One item per card, one per plan revision (`workforce_desk::needs_you::approvals`, pure)
 
-- **A card** is one epoch of a batch: the card that stands from its opener's `since` until none of it is pending. Its key is `approval-card:<batch>/<card>/<since>`, `card` being the card's message id and `since` RFC 3339. A batch id outlives its cards, so keying by it would merge a new card into an item not yet settled; the card's own key never does.
-- **A plan** waits at one revision: `plan:<id>:<revision>`. A change of it is a new revision and a new item.
+- **A card** is one epoch of a batch: the card that stands from its opener's `since` until none of it is pending. Its key is `approval-card:_<batch>_<card>_<since>`, `card` being the card's message id without hyphens and `since` in microseconds. Each key is one word after its family, so masking identifiers in stored text never touches the long hex and digit runs in it. A batch id outlives its cards, so keying by it would merge a new card into an item not yet settled; the card's own key never does.
+- **A plan** waits at one revision: `plan:_<id>_<revision>`, the id without hyphens. A change of it is a new revision and a new item.
 - `Decided::of(key) -> Option<Decided>` reads either key back (`Decided::Card { batch, card, since }` or `Decided::Plan { id, revision }`). An item with one is **decided only by its decisions**:
   - its answer is a decision (§6.3), never words to the boss;
   - it can't be dismissed, marked done, left to Desk or taken back (`undo` is false), and its boss can't settle or close it (`persons_own`), at any level, Act fully included; the nightly sweep leaves it, as it leaves the person's other own items;

@@ -1,0 +1,349 @@
+//! Approvals and plans in the person's Needs you list (DW-972 §6): a card
+//! of grouped asks is one item however many requests join it, its card in
+//! the boss's DM its anchor; its answer decides every request still on it,
+//! as the person, and nothing else settles it from the list; a card decided
+//! anywhere else settles it; a plan waiting on the person is one item a
+//! revision, answered with the plan's decision.
+
+use super::*;
+use crate::approvals::store::{
+    ApprovalCard, ApprovalOutcome, PendingApprovalStore, SqlitePendingApprovalStore,
+};
+use workforce_agent::runner::{PendingApprovalCore, RunKind, RunSource};
+use workforce_common::channels::desk::DeskPlace;
+use workforce_desk::crew::{ItemRefused, NeedsAct};
+use workforce_desk::needs_you::approvals::{
+    Decided, APPROVE_ALL, APPROVE_PLAN, CARD_KEY, PLAN_KEY,
+};
+use workforce_desk::needs_you::{default_setting, NeedsFrom, NeedsKind, NeedsState};
+use workforce_desk::needs_you_store::ChangedBy;
+use workforce_desk::open_item::{ClosedBy, OpenItem, OpenState};
+
+/// Robin's daily books job asks `person` alone to update an entry, as `id`.
+fn asked(store: &dyn PendingApprovalStore, person: &str, id: &str) {
+    let core = PendingApprovalCore {
+        request_id: id.into(),
+        agent_id: "robin".into(),
+        session_key: "scheduler:j1".into(),
+        channel_id: String::new(),
+        requester_user_id: person.into(),
+        tool_name: "ledger.entry_update".into(),
+        tool_input: json!({ "id": id }),
+        reason: "Changes your books".into(),
+        allow_self_approval: true,
+        approver_user_ids: vec![person.into()],
+        ttl: Duration::from_secs(3600),
+        chat: false,
+        origin: None,
+        content_scope: None,
+        source: Some(RunSource::new(RunKind::Job, "j1", "Daily books")),
+    };
+    store
+        .insert_core(
+            &core,
+            None,
+            None,
+            chrono::Utc::now() + chrono::Duration::hours(1),
+        )
+        .unwrap();
+    store.add_target(id, person, "").unwrap();
+}
+
+/// The card `opener` claims for `batch` in `agent`'s DM with `person`: the
+/// card that stands.
+fn carded(
+    store: &dyn PendingApprovalStore,
+    batch: &str,
+    opener: &str,
+    agent: &str,
+    person: &str,
+) -> ApprovalCard {
+    let since = store.get(opener).unwrap().unwrap().created_at;
+    let card = ApprovalCard {
+        agent: agent.into(),
+        owner: person.into(),
+        channel: DESK_CHANNEL.into(),
+        place: DeskPlace::Dm { thread: None },
+        message_id: crate::approvals::card::message_id(batch, since),
+        opener: opener.into(),
+        since,
+    };
+    store.claim_card(opener, batch, &card).unwrap()
+}
+
+/// The item of `card`, open or not.
+async fn item_of(d: &Desk, card: &ApprovalCard) -> Option<OpenItem> {
+    d.store()
+        .needs_listed(chrono::Utc::now() - chrono::Duration::hours(1))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|i| {
+            matches!(Decided::of(&i.dedupe_key), Some(Decided::Card(c)) if c.card.to_string() == card.message_id)
+        })
+}
+
+/// A hub whose boss oversees Robin, with `person`'s DM open and Robin's
+/// approvals kept: the boss, the crew, its Desk and the approvals.
+async fn approvals_hub(
+    base: &Path,
+    pool: workforce_postgres::PostgresPool,
+    person: &str,
+) -> (
+    Arc<AgentService>,
+    Arc<CrewHub>,
+    Desk,
+    Arc<dyn PendingApprovalStore>,
+) {
+    let (robin, _) = agent_configured(base, "robin", "ok", &[], |c| c.desk.enabled = true).await;
+    let (overseer, crew, d, _llm) = overseeing(
+        base,
+        pool,
+        "ok",
+        "[oversight]\nenabled = true\n",
+        std::slice::from_ref(&robin),
+    )
+    .await;
+    let dm = overseer
+        .sessions
+        .get_or_create(DESK_CHANNEL, person, "desk")
+        .unwrap();
+    overseer.sessions.save(&dm).unwrap();
+    let store: Arc<dyn PendingApprovalStore> =
+        Arc::new(SqlitePendingApprovalStore::in_memory().unwrap());
+    for service in [&robin, &overseer] {
+        service.set_pending_approval_store(Arc::clone(&store));
+    }
+    (overseer, crew, d, store)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_of_asks_is_one_item_decided_only_by_its_decisions() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let person = uuid::Uuid::new_v4().to_string();
+        let (_overseer, crew, d, store) = approvals_hub(&base, pool, &person).await;
+        asked(store.as_ref(), &person, "r1");
+        asked(store.as_ref(), &person, "r2");
+        let card = carded(store.as_ref(), "books1", "r1", "desk", &person);
+        assert_eq!(
+            carded(store.as_ref(), "books1", "r2", "desk", &person),
+            card,
+            "the second request joins the card"
+        );
+
+        crew.sync_approvals().await;
+        crew.sync_approvals().await;
+        let open = d.store().items_keyed_from(CARD_KEY).await.unwrap();
+        assert_eq!(open.len(), 1, "one item for the card: {open:?}");
+        let item = &open[0];
+        assert_eq!(
+            item.anchor.as_deref(),
+            Some(card.message_id.as_str()),
+            "the card in the boss's DM is the item's card"
+        );
+        let n = crew
+            .needs_listed()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id == item.id)
+            .expect("in the list");
+        assert_eq!((n.kind, n.state), (NeedsKind::Approval, NeedsState::Open));
+        assert!(n.blocking, "a job waits on it");
+        assert!(n.title.starts_with("Robin wants to"), "{}", n.title);
+        assert!(
+            n.holding_up
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Daily books"),
+            "{:?}",
+            n.holding_up
+        );
+        let at = n.approval.clone().expect("its card");
+        assert_eq!(
+            (at.batch.as_str(), at.card.to_string(), at.since),
+            ("books1", card.message_id.clone(), card.since)
+        );
+
+        for act in [NeedsAct::Dismiss, NeedsAct::Delegate] {
+            assert!(
+                matches!(
+                    crew.needs_act(item.id, act).await,
+                    Err(ItemRefused::Cant(_))
+                ),
+                "only a decision settles it"
+            );
+        }
+        assert!(matches!(
+            crew.needs_act(item.id, NeedsAct::Answer("Only the first".into()))
+                .await,
+            Err(ItemRefused::Cant(_))
+        ));
+        let answered = crew
+            .needs_act(item.id, NeedsAct::Answer(APPROVE_ALL.into()))
+            .await
+            .unwrap();
+        assert_eq!(answered.state, NeedsState::Answered);
+        assert_eq!(answered.result.as_deref(), Some("You approved all 2."));
+        assert!(
+            !answered.undo,
+            "a decision can't be taken back from the list"
+        );
+        for request in ["r1", "r2"] {
+            let row = store.get(request).unwrap().unwrap();
+            assert_eq!(
+                (row.status.as_str(), row.resolved_by.as_deref()),
+                ("approved", Some(person.as_str())),
+                "{request} is decided as the person"
+            );
+        }
+        assert!(matches!(
+            crew.needs_act(item.id, NeedsAct::Undo).await,
+            Err(ItemRefused::Cant(_))
+        ));
+
+        asked(store.as_ref(), &person, "r3");
+        let next = carded(store.as_ref(), "books1", "r3", "desk", &person);
+        assert_ne!(
+            next, card,
+            "once the card folded, the next request opens a new one"
+        );
+        crew.sync_approvals().await;
+        let again = item_of(&d, &next).await.expect("the new card's item");
+        assert_ne!(again.id, item.id, "a new card is an item of its own");
+        assert_eq!(again.state, OpenState::Open);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_elsewhere_gets_its_own_card_in_the_boss_dm_and_settles_however_it_is_decided() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let person = uuid::Uuid::new_v4().to_string();
+        let (_overseer, crew, d, store) = approvals_hub(&base, pool, &person).await;
+        asked(store.as_ref(), &person, "s1");
+        let own = carded(store.as_ref(), "books2", "s1", "robin", &person);
+        crew.sync_approvals().await;
+        let item = eventually("the item's own card in the boss's DM", async || {
+            item_of(&d, &own).await.filter(|i| i.anchor.is_some())
+        })
+        .await;
+        assert_eq!(item.boss, "desk", "kept by the boss Robin answers to");
+        assert_ne!(
+            item.anchor.as_deref(),
+            Some(own.message_id.as_str()),
+            "Robin's own chat isn't the boss's DM"
+        );
+
+        assert!(store
+            .claim("s1", ApprovalOutcome::Denied, "approver-2")
+            .unwrap());
+        crew.sync_approvals().await;
+        let closed = d.store().open_item(item.id).await.unwrap().unwrap();
+        assert_eq!(
+            (closed.state, closed.closed_by, closed.closed_why.as_deref()),
+            (
+                OpenState::Closed,
+                Some(ClosedBy::Lapsed),
+                Some("It was settled without you.")
+            )
+        );
+
+        asked(store.as_ref(), &person, "s2");
+        let lapsing = carded(store.as_ref(), "books3", "s2", "desk", &person);
+        crew.sync_approvals().await;
+        let open = item_of(&d, &lapsing).await.expect("its item");
+        assert!(store
+            .claim("s2", ApprovalOutcome::Expired, "sweeper")
+            .unwrap());
+        crew.sync_approvals().await;
+        let lapsed = d.store().open_item(open.id).await.unwrap().unwrap();
+        assert_eq!(
+            (lapsed.state, lapsed.closed_why.as_deref()),
+            (OpenState::Closed, Some("It was settled without you."))
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_agents_switched_off_no_card_is_an_item() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let person = uuid::Uuid::new_v4().to_string();
+        let (_overseer, crew, d, store) = approvals_hub(&base, pool, &person).await;
+        asked(store.as_ref(), &person, "t1");
+        let card = carded(store.as_ref(), "books4", "t1", "desk", &person);
+        crew.sync_approvals().await;
+        let item = item_of(&d, &card).await.expect("its item");
+        d.store()
+            .needs_sources_set(
+                &[workforce_desk::needs_you::SourceSetting {
+                    enabled: false,
+                    ..default_setting(NeedsFrom::Agents)
+                }],
+                ChangedBy::Desk,
+            )
+            .await
+            .unwrap();
+        crew.sync_approvals().await;
+        let closed = d.store().open_item(item.id).await.unwrap().unwrap();
+        assert_eq!(closed.state, OpenState::Closed);
+        assert!(
+            d.store()
+                .items_keyed_from(CARD_KEY)
+                .await
+                .unwrap()
+                .is_empty(),
+            "nothing opens while agents are off"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_waiting_on_the_person_is_an_item_answered_with_the_plans_decision() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, state, d, _llm) =
+            super::plans::hub_with(dir.path(), pool, "[oversight]\nenabled = true\n").await;
+        let plan = super::plans::proposed(&d, dir.path(), 1).await;
+        let id = plan.summary.plan.id;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        crew.sync_approvals().await;
+        let item = eventually("the plan's item", async || {
+            d.store()
+                .items_keyed_from(PLAN_KEY)
+                .await
+                .unwrap()
+                .into_iter()
+                .next()
+        })
+        .await;
+        assert_eq!(
+            Decided::of(&item.dedupe_key),
+            Some(Decided::Plan(
+                workforce_desk::needs_you::approvals::PlanRef { id, revision: 1 }
+            ))
+        );
+        assert_eq!(item.options, [APPROVE_PLAN]);
+        let answered = crew
+            .needs_act(item.id, NeedsAct::Answer(APPROVE_PLAN.into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            (answered.state, answered.result.as_deref()),
+            (NeedsState::Answered, Some("You approved it."))
+        );
+        assert_eq!(
+            d.plan(id).await.unwrap().summary.plan.approved_revision,
+            Some(1)
+        );
+    })
+    .await;
+}

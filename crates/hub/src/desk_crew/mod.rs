@@ -72,6 +72,7 @@ mod machines;
 mod measure;
 mod mind;
 pub(crate) mod monitors;
+mod needs_approvals;
 mod needs_collect;
 mod needs_nudge;
 mod needs_roundup;
@@ -549,6 +550,30 @@ pub(crate) fn for_state_ref(state: &GatewayState) -> Option<Arc<CrewHub>> {
         .iter()
         .filter_map(Weak::upgrade)
         .find(|c| std::ptr::eq(Arc::as_ptr(&c.state), state))
+}
+
+/// Whether a sync of the crews' approval items is on its way.
+static APPROVALS_MOVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Approvals moved on this hub (a request asked, joined or decided): every
+/// crew's approval items are synced with them at once, one sync for any
+/// number of moves meanwhile.
+pub(crate) fn approvals_moved() {
+    use std::sync::atomic::Ordering;
+    if APPROVALS_MOVED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        APPROVALS_MOVED.store(false, Ordering::SeqCst);
+        return;
+    };
+    runtime.spawn(async {
+        APPROVALS_MOVED.store(false, Ordering::SeqCst);
+        let crews: Vec<Arc<CrewHub>> = CREWS.lock().iter().filter_map(Weak::upgrade).collect();
+        for crew in crews {
+            crew.sync_approvals().await;
+        }
+    });
 }
 
 /// The person's follow-up, steered into a boss's running DM turn: in the

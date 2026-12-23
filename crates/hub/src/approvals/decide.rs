@@ -89,7 +89,7 @@ pub(crate) enum DecideError {
 }
 
 /// The default service and the store routed approvals are kept in.
-fn kept_in(
+pub(crate) fn kept_in(
     registry: &AgentRegistry,
 ) -> Result<(Arc<AgentService>, Arc<dyn PendingApprovalStore>), DecideError> {
     let svc = registry.resolve(None).ok_or(DecideError::Unknown)?;
@@ -426,9 +426,24 @@ pub(crate) async fn decisions(
             zone,
             Utc::now(),
         )
+        .map(|until| (trust, until))
     }) {
         None => None,
-        Some(Ok(until)) => Some(until),
+        Some(Ok((trust, until))) => {
+            let covered: Vec<(String, PermissionChoice)> =
+                super::trust::covered(&state.registry, store.as_ref(), &trust, Utc::now())
+                    .into_iter()
+                    .map(|request_id| (request_id, PermissionChoice::AllowOnce))
+                    .collect();
+            if !covered.is_empty() {
+                if let Err(e) =
+                    decide_many(&state.registry, &covered, Decider::Person(&person)).await
+                {
+                    tracing::warn!(error = ?e, "the requests a trust for the day covers weren't allowed: they still wait on the person");
+                }
+            }
+            Some(until)
+        }
         Some(Err(e)) => {
             tracing::warn!(error = %e, "keeping a trust for the day failed");
             return refused(

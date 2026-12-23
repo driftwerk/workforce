@@ -75,7 +75,12 @@ pub(crate) fn shown(
 /// How a request's card names the agent that asks and what it wants to
 /// do, where it came from and why it asks; in a boss's chat, that only the
 /// person decides it.
-fn asking(agent: &str, view: &ApprovalView, row: &PendingApproval, boss: Option<&str>) -> String {
+pub(crate) fn asking(
+    agent: &str,
+    view: &ApprovalView,
+    row: &PendingApproval,
+    boss: Option<&str>,
+) -> String {
     let from = row
         .source
         .as_ref()
