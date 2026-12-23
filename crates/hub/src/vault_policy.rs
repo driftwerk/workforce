@@ -14,6 +14,10 @@ const ORG_WIDE_PREFIXES: &[&str] = &[
     // Read by `google_oauth_callback::complete_exchange` via the raw
     // global vault.
     "skills/google/oauth_client/",
+    // Read by Desk's Slack sign-in, and each workspace's bot token it keeps,
+    // through the raw global vault.
+    "skills/slack/oauth_client/",
+    "skills/slack/teams/",
     // Forward compat for any future Claude Code OAuth callback.
     "claude_code/oauth_client/",
     // ChatGPT device-code sign-ins in flight: written only by the hub's
@@ -565,6 +569,9 @@ mod tests {
 
     #[test]
     fn google_oauth_client_is_org_wide() {
+        assert!(is_org_wide("skills/slack/oauth_client/client_secret"));
+        assert!(is_org_wide("skills/slack/teams/T0123/bot_token"));
+        assert!(!is_org_wide("skills/slack/workspaces/default/user_token"));
         assert!(is_org_wide("skills/google/oauth_client/client_id"));
         assert!(is_org_wide("skills/google/oauth_client/client_secret"));
         assert!(is_org_wide("skills/google/oauth_client/redirect_uri"));

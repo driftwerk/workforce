@@ -614,6 +614,8 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     ),
     ("hub", "summaries", "owner", By(C::Signals)),
     ("hub", "allows", "person", By(C::PermissionRules)),
+    ("hub", "reading", "person", By(C::PermissionRules)),
+    ("hub", "quotes", "person", By(C::PermissionRules)),
     ("hub", "presence", "identity_id", By(C::Devices)),
     (
         "hub",

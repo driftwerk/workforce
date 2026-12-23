@@ -291,6 +291,55 @@ async fn freeagent_company(h: HeaderMap) -> Response {
     }
 }
 
+/// Slack's `oauth.v2.access`, as a test has it: a code is the workspace
+/// signed in to (`acme`, `harbor`), `org` an organisation's install and
+/// `used` one already exchanged.
+async fn slack_access(Form(form): Form<BTreeMap<String, String>>) -> Json<Value> {
+    assert_eq!(
+        form.get("client_secret").map(String::as_str),
+        Some(SLACK_SECRET)
+    );
+    assert!(
+        form.get("redirect_uri")
+            .is_some_and(|r| r.contains("/slack/forward/")),
+        "{form:?}"
+    );
+    Json(match form.get("code").map(String::as_str) {
+        Some("used") => json!({ "ok": false, "error": "invalid_code" }),
+        Some("org") => json!({
+            "ok": true, "is_enterprise_install": true, "access_token": "xoxb-org",
+            "authed_user": { "id": "U0SARAH", "access_token": "xoxp-org", "scope": app::SLACK_USER },
+        }),
+        Some(code) => json!({
+            "ok": true, "is_enterprise_install": false, "access_token": format!("xoxb-{code}"),
+            "team": { "id": format!("T0{}", code.to_uppercase()), "name": code },
+            "authed_user": { "id": "U0SARAH", "access_token": format!("xoxp-{code}"), "scope": app::SLACK_USER },
+        }),
+        None => json!({ "ok": false, "error": "invalid_code" }),
+    })
+}
+
+/// Slack's `auth.test`: whose a person's token is, in which workspace;
+/// `xoxp-revoked` signed out.
+async fn slack_auth_test(h: HeaderMap) -> Json<Value> {
+    let code = h
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer xoxp-"))
+        .filter(|c| *c != "revoked");
+    Json(match code {
+        Some(code) => {
+            let mut name = code.to_string();
+            name[..1].make_ascii_uppercase();
+            json!({
+                "ok": true, "team": name, "team_id": format!("T0{}", code.to_uppercase()),
+                "user": "sarah", "user_id": "U0SARAH", "url": format!("https://{code}.slack.com/"),
+            })
+        }
+        None => json!({ "ok": false, "error": "invalid_auth" }),
+    })
+}
+
 fn cloudflare_bearer(h: &HeaderMap) -> Option<&str> {
     h.get("authorization")?
         .to_str()
@@ -415,15 +464,8 @@ async fn services(github: Arc<Github>) -> Services {
                 }
             }),
         )
-        .route(
-            "/auth.test",
-            post_route(|h: HeaderMap| async move {
-                match h.get("authorization").and_then(|v| v.to_str().ok()) {
-                    Some("Bearer xoxb-good-0123456789") => Json(json!({ "ok": true, "team": "Acme" })),
-                    _ => Json(json!({ "ok": false, "error": "invalid_auth" })),
-                }
-            }),
-        )
+        .route("/auth.test", get(slack_auth_test))
+        .route("/oauth.v2.access", post_route(slack_access))
         .route(
             "/login/device/code",
             post_route(|Form(form): Form<BTreeMap<String, String>>| async move {
@@ -469,6 +511,8 @@ async fn services(github: Arc<Github>) -> Services {
         github_web: base.clone(),
         linear_api: base.clone(),
         slack_api: base.clone(),
+        slack_auth: format!("{base}/slack/authorize"),
+        slack_forward: format!("{base}/slack/forward"),
         datadog_api: Some(base.clone()),
         cloudflare_api: format!("{base}/cloudflare"),
         bank_api: format!("{base}/banksync"),
@@ -687,8 +731,8 @@ async fn a_service_holds_several_connections_each_its_own_instance() {
     };
     assert_eq!(users(0), ["allan", "ben"]);
     assert_eq!(users(2), ["ben"]);
-    // Slack holds one.
-    assert!(!connector(&list, "slack").several);
+    // Slack holds one a workspace.
+    assert!(connector(&list, "slack").several);
 }
 
 #[tokio::test]
@@ -741,37 +785,6 @@ async fn a_reconnect_keeps_new_keys_only_when_they_work() {
         h.global.get(&mine(&ws("default", "api_key"))).as_deref(),
         Some(GOOD2)
     );
-}
-
-#[tokio::test]
-async fn slacks_bot_token_is_kept_in_the_shared_tiers() {
-    let h = hub().await;
-    let token = BTreeMap::from([("bot_token".to_string(), "xoxb-good-0123456789".to_string())]);
-    let all =
-        h.c.connect(SARAH, "slack", None, "all", None, token.clone())
-            .await
-            .unwrap();
-    assert_eq!(
-        (all.source, all.account.as_deref()),
-        (VaultSource::Global, Some("Acme"))
-    );
-    assert_eq!(keys(&h.global), ["slack.bot_token"]);
-    let allan =
-        h.c.connect(SARAH, "slack", None, "agent", Some("allan"), token.clone())
-            .await
-            .unwrap();
-    assert_eq!(allan.source, VaultSource::AgentSpecific);
-    assert_eq!(keys(&h.allan), ["slack.bot_token"]);
-    // Connecting it again replaces the one it holds.
-    h.c.connect(SARAH, "slack", None, "all", None, token)
-        .await
-        .unwrap();
-    let list = h.c.list(SARAH).await;
-    assert_eq!(connector(&list, "slack").connections.len(), 2);
-    assert!(matches!(
-        h.c.rename(SARAH, "slack", &all.id, "Work").await,
-        Err(Refusal::Invalid(_))
-    ));
 }
 
 #[tokio::test]
@@ -2842,7 +2855,7 @@ mod setups {
             assert!(s.start(&who, "linear", None, None, false).await.is_err());
             assert!(s.key_page(&who, "linear").is_none());
         }
-        for by_hand in ["email", "slack"] {
+        for by_hand in ["email"] {
             let e = s
                 .start(&allan, by_hand, None, None, false)
                 .await
@@ -4871,6 +4884,8 @@ static GOOGLE_SECRET: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| ["GOCSPX", &"x".repeat(28)].join("-"));
 const FA_ID: &str = "p0sIUgWBrTC8BOy5B-6bmA";
 const FA_SECRET: &str = "Zx9_kq2LmN4pR7sT1vW3yA";
+const SLACK_ID: &str = "1234567890.9876543210";
+const SLACK_SECRET: &str = "0123456789abcdef0123456789abcdef";
 
 /// The `state` a sign-in page's address carries.
 fn state_of(url: &str) -> String {
@@ -4981,6 +4996,98 @@ mod apps {
             names.contains(&"Work") && names.contains(&"personal@acme.example"),
             "{names:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn slack_sign_in_keeps_the_persons_token_and_the_workspaces_bot_by_its_team() {
+        let h = hub().await;
+        h.c.keep_app(SARAH, "slack", SLACK_ID, SLACK_SECRET)
+            .await
+            .unwrap();
+        let slack = |code: &'static str| {
+            let h = &h;
+            async move {
+                let started = h.c.start(SARAH, "slack", None, "all", None).await.unwrap();
+                let url = started.url.clone().unwrap();
+                assert!(url.contains("slack%2Fforward%2F1"), "{url}");
+                assert!(url.contains("user_scope=im%3Ahistory%2Cim%3Aread"), "{url}");
+                assert!(
+                    !url.contains("code_challenge"),
+                    "Slack takes no PKCE: {url}"
+                );
+                signs_in(h, &started, code).await
+            }
+        };
+        let said = slack("acme").await.unwrap();
+        assert!(said.contains("Acme"), "{said}");
+        let at = |sub: &str| {
+            h.global
+                .get(&mine(&format!("skills/slack/workspaces/default/{sub}")))
+        };
+        assert_eq!(at("user_token").as_deref(), Some("xoxp-acme"));
+        assert_eq!(at("team_id").as_deref(), Some("T0ACME"));
+        assert_eq!(at("user_id").as_deref(), Some("U0SARAH"));
+        assert_eq!(at("url").as_deref(), Some("https://acme.slack.com/"));
+        assert_eq!(at("label").as_deref(), Some("Acme"));
+        assert_eq!(
+            h.global
+                .get("skills/slack/teams/T0ACME/bot_token")
+                .as_deref(),
+            Some("xoxb-acme"),
+            "the workspace's bot is hub-wide, by its team"
+        );
+        slack("harbor").await.unwrap();
+        let teams: Vec<String> =
+            h.c.slack_workspaces(SARAH, None)
+                .into_iter()
+                .map(|w| w.team)
+                .collect();
+        assert_eq!(teams.len(), 2);
+        assert!(teams.contains(&"T0ACME".into()) && teams.contains(&"T0HARBOR".into()));
+
+        let refused = slack("org").await.unwrap_err();
+        assert!(
+            refused.contains("one Slack workspace at a time"),
+            "{refused}"
+        );
+        let refused = slack("used").await.unwrap_err();
+        assert!(refused.contains("Sign in again"), "{refused}");
+
+        let list = h.c.list(SARAH).await;
+        let acme = connector(&list, "slack")
+            .connections
+            .iter()
+            .find(|c| c.name == "Acme")
+            .unwrap()
+            .id
+            .clone();
+        let checked = h.c.test(SARAH, "slack", &acme).await.unwrap();
+        assert_eq!(checked.status, Status::Connected);
+        h.global
+            .apply(
+                &[VaultOp::Set {
+                    path: &mine("skills/slack/workspaces/default/user_token"),
+                    value: "xoxp-revoked",
+                }],
+                VaultActor::User(SARAH),
+            )
+            .unwrap();
+        let lapsed = h.c.test(SARAH, "slack", &acme).await.unwrap();
+        assert_eq!(lapsed.status, Status::NeedsReconnect);
+
+        h.c.disconnect(SARAH, "slack", &acme).await.unwrap();
+        assert_eq!(
+            h.global.get("skills/slack/teams/T0ACME/bot_token"),
+            None,
+            "nobody is signed in to it any more"
+        );
+        assert_eq!(
+            h.global
+                .get("skills/slack/teams/T0HARBOR/bot_token")
+                .as_deref(),
+            Some("xoxb-harbor")
+        );
+        assert_eq!(h.c.slack_workspaces(SARAH, None).len(), 1);
     }
 
     #[tokio::test]

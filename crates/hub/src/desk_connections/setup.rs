@@ -399,7 +399,8 @@ fn browser_page(connector: &str, origin: &str) -> Option<browser_keys::KeyPage> 
 
 /// Registers every key page, so their text is hidden and they are never
 /// pictured, whoever opens them and whether or not a setup is running:
-/// Jira's, Linear's, GitHub's, BankSync's, Cloudflare's and each Datadog region's at their origins,
+/// Jira's, Linear's, GitHub's, Google's, FreeAgent's, Slack's, BankSync's,
+/// Cloudflare's and each Datadog region's at their origins,
 /// and Metabase's and Grafana's, whose address is each person's own, on any
 /// `http` or `https` origin. Nothing is registered later, so the registry never grows.
 pub fn register_key_pages() {
@@ -409,6 +410,7 @@ pub fn register_key_pages() {
         "github",
         "google",
         "freeagent",
+        "slack",
         "bank",
         "cloudflare",
     ] {
@@ -571,6 +573,18 @@ fn recipe(service: &str) -> Option<Recipe> {
             sign_in_label: "Sign in to the FreeAgent Developer Dashboard",
             key_label: "Save the OAuth identifier and secret to the vault",
         },
+        "slack" => Recipe {
+            page: |_| Some(slack_new_app()),
+            origins: |_| vec![SLACK_API.into()],
+            paths: &["/apps"],
+            workspace_segment: false,
+            shaped: |field, v| app_shaped("slack", field, v),
+            shape: r"[0-9]{6,20}\.[0-9]{6,20}|[0-9a-f]{32}",
+            where_label: None,
+            page_label: "Open Slack's apps page",
+            sign_in_label: "Sign in to Slack",
+            key_label: "Save the Client ID and secret to the vault",
+        },
         "bank" => Recipe {
             page: |_| Some(catalog::BANKSYNC_APP.into()),
             origins: |_| vec![catalog::BANKSYNC_APP.into()],
@@ -594,8 +608,39 @@ const GOOGLE_CONSOLE: &str = "https://console.cloud.google.com";
 const GOOGLE_CONSOLE_CLIENTS: &str = "https://console.cloud.google.com/auth/clients";
 const FREEAGENT_DEV: &str = "https://dev.freeagent.com";
 const FREEAGENT_APPS: &str = "https://dev.freeagent.com/apps";
+const SLACK_API: &str = "https://api.slack.com";
+const SLACK_APPS: &str = "https://api.slack.com/apps";
 const CLOUDFLARE_DASH: &str = "https://dash.cloudflare.com";
 const CLOUDFLARE_TOKENS: &str = "https://dash.cloudflare.com/profile/api-tokens";
+
+/// Slack's page that makes Desk's app from its manifest: signing in
+/// through Desk's forwarding page, asking for what reading needs, with
+/// tokens that don't expire.
+fn slack_new_app() -> String {
+    let scopes = |s: &str| s.split(',').map(str::to_string).collect::<Vec<_>>();
+    let manifest = json!({
+        "display_information": {
+            "name": "Desk",
+            "description": "Desk on your computer: your agents read your Slack as you, as you allow.",
+        },
+        "features": { "bot_user": { "display_name": "Desk", "always_online": false } },
+        "oauth_config": {
+            "redirect_urls": [super::app::SLACK_FORWARD],
+            "scopes": {
+                "bot": super::app::SLACK_BOT.iter().flat_map(|s| scopes(s)).collect::<Vec<_>>(),
+                "user": scopes(super::app::SLACK_USER),
+            },
+        },
+        "settings": {
+            "org_deploy_enabled": false,
+            "socket_mode_enabled": false,
+            "token_rotation_enabled": false,
+        },
+    });
+    let encoded: String =
+        url::form_urlencoded::byte_serialize(manifest.to_string().as_bytes()).collect();
+    format!("{SLACK_APPS}?new_app=1&manifest_json={encoded}")
+}
 
 /// The keys a setup of the person's own app reads off its page.
 const APP_FIELDS: [&str; 2] = ["client_id", "client_secret"];
@@ -757,6 +802,7 @@ fn app_steps(service: &str, app: super::app::AppState, whose: &str) -> Vec<Step>
             None,
             match service {
                 "freeagent" => "Sign in to FreeAgent's Developer Dashboard in this window, or sign up there for free. Desk never reads or types your password.",
+                "slack" => "Sign in to Slack in this window, to the workspace Desk is to read first. Desk never reads or types your password.",
                 _ => "Sign in to Google in this window. Desk never reads or types your password.",
             },
         )
@@ -768,6 +814,7 @@ fn app_steps(service: &str, app: super::app::AppState, whose: &str) -> Vec<Step>
             None,
             &match service {
                 "freeagent" => "On the app's page, read the OAuth identifier with browser.capture_key {connector: \"freeagent\", field: \"client_id\", selector: <the element showing it>}, then the OAuth secret with field: \"client_secret\" and its own element's selector. The two look alike, so Desk can't tell them apart on its own: give each one's selector from browser.snapshot. They never come back to you.".to_string(),
+                "slack" => "On the app's Basic Information page, under App Credentials, read the Client ID with browser.capture_key {connector: \"slack\", field: \"client_id\", selector: <the element showing it>}, then click Show beside Client Secret and read it with field: \"client_secret\" and its own element's selector. The Signing Secret beside it looks the same, so Desk can't tell them apart on its own: give each one's selector from browser.snapshot, never the Signing Secret's. They never come back to you.".to_string(),
                 _ => "On the dialog that shows the new client, read the Client ID with browser.capture_key {connector: \"google\", field: \"client_id\"}, then the Client secret with field: \"client_secret\", each with no selector: Desk finds them, and they never come back to you.".to_string(),
             },
         )
@@ -782,6 +829,25 @@ fn app_steps(service: &str, app: super::app::AppState, whose: &str) -> Vec<Step>
                 "Add Desk's new address to your FreeAgent app",
                 Some(FREEAGENT_APPS),
                 "Open your Desk app on https://dev.freeagent.com/apps and click Edit. Add <uri> to its OAuth redirect URIs, keeping the ones there, then Save. Then call connections.keep {field: \"redirect_uri_added\", value: \"yes\"}.",
+            ),
+            approve,
+            check,
+        ],
+        ("slack", _) => vec![
+            page(&slack_new_app()),
+            sign_in(),
+            app_step(
+                "make",
+                "Make Desk's Slack app",
+                Some(SLACK_APPS),
+                "On Create an app, pick the workspace Desk is to read first and click Next. Slack shows the app Desk filled in (named Desk, with what it reads): click Next, then Create.",
+            ),
+            key(),
+            app_step(
+                "distribute",
+                "Let Desk be added to your other workspaces",
+                Some(SLACK_APPS),
+                "On the app's page, open Manage Distribution. Under Remove Hard Coded Information, tick that you've reviewed it, then click Activate Public Distribution. This only lets the person add Desk to another workspace of theirs; the app isn't listed anywhere.",
             ),
             approve,
             check,
@@ -851,7 +917,6 @@ fn app_steps(service: &str, app: super::app::AppState, whose: &str) -> Vec<Step>
 fn by_hand(service: &str) -> &'static str {
     match service {
         "email" => "Email is connected by the person: it takes an app password their provider shows only to them. Ask them to use Settings → Connections → Email → Connect.",
-        "slack" => "Slack is connected by the person: it takes their Slack app's bot token. Ask them to use Settings → Connections → Slack → Connect.",
         _ => "Desk doesn't set that service up itself. Ask the person to connect it in Settings → Connections.",
     }
 }
@@ -1473,7 +1538,7 @@ impl Setups {
     ) -> Result<SetupView, String> {
         self.check_caller(caller)?;
         let c = catalog::find(service)
-            .ok_or_else(|| format!("Desk has no connector {service}. It sets up: Jira, Linear, Datadog, Cloudflare, Metabase, Grafana, GitHub, Google, FreeAgent and Bank."))?;
+            .ok_or_else(|| format!("Desk has no connector {service}. It sets up: Jira, Linear, Datadog, Cloudflare, Metabase, Grafana, GitHub, Google, FreeAgent, Slack and Bank."))?;
         let Some(recipe) = recipe(c.id) else {
             return Err(by_hand(c.id).into());
         };
@@ -1596,7 +1661,8 @@ impl Setups {
             said_signed_in: false,
             said_done: None,
             approve_url: None,
-            redirect: super::app::of(c.id).map(|a| a.redirect(&self.connections.gateway)),
+            redirect: super::app::of(c.id)
+                .map(|a| a.redirect(&self.connections.gateway, &self.connections.services)),
             ended: None,
             asked_at: Utc::now(),
             read_at: None,
@@ -2129,7 +2195,7 @@ impl Setups {
 
     /// Whether the agent's tab shows the person signed in to setup `id`'s
     /// service, for the person's own app: on its console (Google's) or its
-    /// apps (FreeAgent's), with no password asked. `None`: no tab.
+    /// apps (FreeAgent's, Slack's), with no password asked. `None`: no tab.
     async fn app_signed_in(&self, caller: &Caller, service: &str) -> Option<bool> {
         let TabAt { url, password } = self.tabs.location(&caller.agent, &caller.person).await?;
         let parsed = url::Url::parse(&url).ok()?;
@@ -2138,6 +2204,7 @@ impl Setups {
             "freeagent" => {
                 origin.as_deref() == Some(FREEAGENT_DEV) && parsed.path().starts_with("/apps")
             }
+            "slack" => origin.as_deref() == Some(SLACK_API) && parsed.path().starts_with("/apps"),
             _ => origin.as_deref() == Some(GOOGLE_CONSOLE),
         };
         Some(held && !password)
@@ -4023,10 +4090,10 @@ impl Tool for SetupTool {
     fn description(&self) -> &str {
         match self.name {
             "connections.list" => "The person's connections to services (Jira, Linear, GitHub, Datadog, Cloudflare, Metabase, Grafana, Bank, Email, Google, Slack) you can use: each by the name the person gave it, its site and account, whether it is for all their agents or just you, whether you use it, take writes with it, and which is your default. Never a key.",
-            "connections.step" => "Marks a step `current`, `waiting` or `done`. For Google and FreeAgent, mark each step of the person's app done as you finish it; otherwise rarely needed, as the card follows the setup by itself.",
+            "connections.step" => "Marks a step `current`, `waiting` or `done`. For Google, FreeAgent and Slack, mark each step of the person's app done as you finish it; otherwise rarely needed, as the card follows the setup by itself.",
             "connections.wait" => "Wait while a setup waits on the person (using a sign-in on this computer, approving GitHub's code, signing in to the service in your browser, approving Desk on Google's or FreeAgent's page, doing a step on the card): Desk sees when they have, and checks and turns the connection on itself. Returns what to do next, exactly. Call it again while it says it's still waiting; never message the person meanwhile, the card says what to do.",
-            "connections.setup" => "Start setting up a connection to a service yourself: Jira, Linear, Datadog, Cloudflare (a read-only analytics token), Metabase, Grafana (a Viewer service account token), GitHub, Google (Calendar, Drive, Gmail), FreeAgent or Bank (one bank the person linked in BankSync: keep `bank`, its name, before the key). `name` is what the person calls it (Acme, Work; for FreeAgent, the business, like Harbor). Each Google account or FreeAgent business is its own connection: set up a second one with its own name. `for` is `me` (default), or, for the person's overseer only, `all` or another agent's name. `write` (default false) lets whom it is for make changes with it. Desk shows the person one card for it in this conversation, and turns it on itself once it works. For Google and FreeAgent you set up the person's own app in their Chrome first, where none is kept; the steps come back exactly. Calling it again for the same connection returns the same setup. Returns the setup's id and what to do next. Email and Slack the person connects themselves.",
-            "connections.keep" => "Keep a field of a setup that isn't a secret: a Jira site (acme.atlassian.net), a Metabase address (its https origin), a Grafana address (its https origin, or one path segment below it), a Datadog site (us1, eu1, …), a Cloudflare account ID (optional, 32 hex), a bank's name as BankSync shows it (NatWest), an email. For Google or FreeAgent: `email` (the account the person signs in with), `redirect_uri_added` = yes once Desk's new address is on their FreeAgent app, or `stuck` = what you saw, when Chrome isn't connected, a page isn't as described or a click fails twice: the card then shows the person the step, exactly. A key is read off its page with browser.capture_key; one the person already has, sent by them with `cmd: secret <name> <key>` (mark the key step waiting with connections.step while they do), is kept by its [[secret:…]] marker as the value (field: the key's, like api_key): the hub resolves it, so it never passes through you, and checks it with the service as it would a key it read. Once a key is held nothing more is kept.",
+            "connections.setup" => "Start setting up a connection to a service yourself: Jira, Linear, Datadog, Cloudflare (a read-only analytics token), Metabase, Grafana (a Viewer service account token), GitHub, Google (Calendar, Drive, Gmail), FreeAgent, Slack (reading the person's messages as them, as they allow, one workspace a connection) or Bank (one bank the person linked in BankSync: keep `bank`, its name, before the key). `name` is what the person calls it (Acme, Work; for FreeAgent, the business, like Harbor). Each Google account, FreeAgent business or Slack workspace is its own connection: set up a second one with its own name. `for` is `me` (default), or, for the person's overseer only, `all` or another agent's name. `write` (default false) lets whom it is for make changes with it. Desk shows the person one card for it in this conversation, and turns it on itself once it works. For Google, FreeAgent and Slack you set up the person's own app in their Chrome first, where none is kept; the steps come back exactly. Calling it again for the same connection returns the same setup. Returns the setup's id and what to do next. Email the person connects themselves.",
+            "connections.keep" => "Keep a field of a setup that isn't a secret: a Jira site (acme.atlassian.net), a Metabase address (its https origin), a Grafana address (its https origin, or one path segment below it), a Datadog site (us1, eu1, …), a Cloudflare account ID (optional, 32 hex), a bank's name as BankSync shows it (NatWest), an email. For Google, FreeAgent or Slack: `email` (the account the person signs in with), `redirect_uri_added` = yes once Desk's new address is on their FreeAgent app, or `stuck` = what you saw, when Chrome isn't connected, a page isn't as described or a click fails twice: the card then shows the person the step, exactly. A key is read off its page with browser.capture_key; one the person already has, sent by them with `cmd: secret <name> <key>` (mark the key step waiting with connections.step while they do), is kept by its [[secret:…]] marker as the value (field: the key's, like api_key): the hub resolves it, so it never passes through you, and checks it with the service as it would a key it read. Once a key is held nothing more is kept.",
             "connections.stop" => "Stop a setup that won't be finished: the person asked you to, or you are giving up on it. Its card goes and nothing it held is kept. One left as your work to carry on stops by itself when your turn ends; one waiting on the person (a sign-in, a code, the key they send) goes on.",
             "connections.test" => "Check the setup's keys with the service again, or finish GitHub's sign-in once the person approved its code. Only if it works are they kept, in the vault, for whom the setup is for. A failed check keeps nothing.",
             "connections.use" => "Turn a connection on for an agent: the setup's (`setup`), or one by `service` and `connection` (its name). `agent` is you by default; another agent only for the person's overseer. `write` (default false) lets it make changes; `default` makes it the one used when a request doesn't say.",
@@ -4043,7 +4110,7 @@ impl Tool for SetupTool {
                 "type": "object",
                 "properties": {
                     "setup": setup,
-                    "step": { "type": "string", "description": "The step's id: where, page, sign_in, key or check; for Google and FreeAgent also project, apis, branding, audience, access, client or make" },
+                    "step": { "type": "string", "description": "The step's id: where, page, sign_in, key or check; for Google, FreeAgent and Slack also project, apis, branding, audience, access, client, make or distribute" },
                     "state": { "type": "string", "enum": ["current", "waiting", "done"] },
                     "note": { "type": "string", "description": "A few words for the person" }
                 },
@@ -4052,7 +4119,7 @@ impl Tool for SetupTool {
             "connections.setup" => json!({
                 "type": "object",
                 "properties": {
-                    "service": { "type": "string", "enum": ["jira", "linear", "datadog", "cloudflare", "metabase", "grafana", "github", "google", "freeagent", "bank"] },
+                    "service": { "type": "string", "enum": ["jira", "linear", "datadog", "cloudflare", "metabase", "grafana", "github", "google", "freeagent", "slack", "bank"] },
                     "name": { "type": "string" },
                     "for": { "type": "string", "description": "me (default), all, or an agent's name" },
                     "write": { "type": "boolean", "description": "Whether whom it is for makes changes with it (default false)" }
@@ -4068,7 +4135,7 @@ impl Tool for SetupTool {
                 "type": "object",
                 "properties": {
                     "setup": setup,
-                    "field": { "type": "string", "description": "site, email, site_url, bank; a key's (api_key, token, …) with a [[secret:…]] marker; for Google and FreeAgent: email, stuck or redirect_uri_added" },
+                    "field": { "type": "string", "description": "site, email, site_url, bank; a key's (api_key, token, …) with a [[secret:…]] marker; for Google, FreeAgent and Slack: email, stuck or redirect_uri_added" },
                     "value": { "type": "string", "description": "The value, or for a key the [[secret:…]] marker the person handed it over as" }
                 },
                 "required": ["setup", "field", "value"]

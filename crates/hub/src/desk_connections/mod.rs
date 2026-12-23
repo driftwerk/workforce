@@ -28,9 +28,9 @@
 //!   Desk from before a service held several.
 //!
 //! "All my agents" is the vault's `GlobalPerUser` tier and "just this agent"
-//! its `AgentPerUser` one. Slack's bot token is shared by its nature, so it
-//! is kept at `Global` / `AgentSpecific`, and Slack holds one connection. A
-//! key a person saved before Connections, at the bare tier, still counts.
+//! its `AgentPerUser` one. A Slack connection is a workspace the person
+//! signed in to ([`slack`]): their token at their tier, and the workspace's
+//! bot token hub-wide, by its team. A key a person saved before Connections, at the bare tier, still counts.
 //! Requests are the person's own, through their paired device, and only the
 //! person whose hub this is may make them.
 
@@ -39,6 +39,7 @@ pub mod approvals;
 pub mod catalog;
 pub mod check;
 pub mod gh;
+pub mod slack;
 #[cfg(test)]
 mod tests;
 
@@ -186,8 +187,7 @@ pub trait Agents: Send + Sync {
         self.all().into_iter().find(|a| a.id == id)
     }
     /// Loads `connector` again for `agent`, as `person`, so an adapter that
-    /// copied its keys when it loaded (Email) or holds them in memory
-    /// (Slack) uses what is kept now.
+    /// copied its keys when it loaded (Email) uses what is kept now.
     async fn reload(&self, _agent: &str, _connector: &str, _person: &str) {}
     /// Keeps `agent`'s daily watch of `person`'s bank approvals
     /// ([`approvals`]) while `on`, and removes it once not.
@@ -336,7 +336,7 @@ impl IntoResponse for Refusal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conn {
     pub level: Level,
-    /// The adapter instance (`acme`); `default` for Slack's one.
+    /// The adapter instance (`acme`).
     pub key: String,
 }
 
@@ -411,7 +411,7 @@ pub struct ConnectorView {
     /// `missing` (none kept yet) or `moved` (FreeAgent's names an older
     /// address of this hub).
     pub app: Option<app::AppState>,
-    /// Whether it holds more than one connection (Slack holds one).
+    /// Whether it holds more than one connection.
     pub several: bool,
     /// What a new connection's name should be, as the form says.
     pub name_hint: &'static str,
@@ -1579,7 +1579,7 @@ impl Connections {
 
     /// Tests `fields`, then keeps them as a new connection named `name`
     /// (its account, if the person named it nothing). A failed Test keeps
-    /// nothing. Slack, which holds one connection, is connected again.
+    /// nothing.
     pub async fn connect(
         &self,
         person: &str,
@@ -1832,6 +1832,9 @@ impl Connections {
                 Refusal::NotFound(format!("That {} connection isn't there any more", c.name))
             })?;
         let vault = self.vault_at(tier, &conn.level)?;
+        let team = (c.id == "slack")
+            .then(|| self.slack_team(conn, person))
+            .flatten();
         let keys: Vec<String> = c
             .held_at(&conn.key)
             .iter()
@@ -1841,6 +1844,9 @@ impl Connections {
         vault
             .apply(&ops, VaultActor::User(person))
             .map_err(Refusal::Internal)?;
+        if let Some(team) = team {
+            self.slack_signed_out(&team, person).await;
+        }
         if let Err(e) = self
             .statuses
             .forget(c.id, &conn.level, &conn.key, person)
@@ -2569,20 +2575,12 @@ pub async fn choose_for(
     Err("The agent's settings kept changing. Try again.".into())
 }
 
-/// Loads `connector` again on `service`, as `person`: Slack reconnects
-/// with what is kept now; any other connector that is loaded is unloaded
-/// and loaded from the vault again, so one whose keys are gone stays
-/// unloaded.
+/// Loads `connector` again on `service`, as `person`: one that is loaded
+/// is unloaded and loaded from the vault again, so one whose keys are gone
+/// stays unloaded. Slack's signed-in workspaces are read where they are
+/// kept on every call ([`crate::slack_reading`]): nothing loads again.
 pub async fn reload_service(service: &crate::serve::AgentService, connector: &str, person: &str) {
     if connector == "slack" {
-        if let Some(reload) = service.tools.get("system.reload_slack") {
-            let ran = workforce_agent::runner::CURRENT_USER_ID
-                .scope(person.to_string(), reload.execute(json!({})))
-                .await;
-            if let Err(e) = ran {
-                warn!(error = %format!("{e:#}"), "Slack didn't reconnect after a connection changed");
-            }
-        }
         return;
     }
     if let Some(vault) = service.vault.clone() {
@@ -2831,7 +2829,17 @@ async fn person(
     headers: &HeaderMap,
     token: Option<&str>,
 ) -> Result<String, Response> {
-    let caller = resolve_caller_context(&routes.state, headers, token).await;
+    owner(&routes.state, headers, token).await
+}
+
+/// The person whose Desk this is, asking as themselves: the only one who
+/// keeps its connections, and what they let agents read with them.
+pub(crate) async fn owner(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    token: Option<&str>,
+) -> Result<String, Response> {
+    let caller = resolve_caller_context(state, headers, token).await;
     match caller.auth_failure {
         Some(AuthFailure::InvalidCredentials) => {
             return Err(refusal(StatusCode::UNAUTHORIZED, "not allowed"))
@@ -2850,8 +2858,7 @@ async fn person(
             "Connections are a person's: ask as yourself, not as the hub",
         ));
     };
-    if !crate::desk_floor::holds_the_hub(routes.state.identity_store.as_ref(), true, Some(&person))
-    {
+    if !crate::desk_floor::holds_the_hub(state.identity_store.as_ref(), true, Some(&person)) {
         return Err(refusal(
             StatusCode::FORBIDDEN,
             "Only the person whose Desk this is keeps its connections",

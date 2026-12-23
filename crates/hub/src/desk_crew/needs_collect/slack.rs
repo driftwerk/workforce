@@ -1,10 +1,13 @@
 //! Slack messages that ask something of the person (DW-972 §5.6): their
-//! DMs, the messages that mention them, and the channels they chose, read
-//! as them with their own Slack token (the bot sees none of their DMs):
-//! what came since the last read, newest first a few pages back, and the
-//! person's own messages since their oldest open item. The reading reads
-//! each by who wrote it, where, and its text; their reply in the DM or
-//! thread settles its item.
+//! DMs, the messages that mention them, and the channels they chose, in
+//! each workspace they signed in to, read as them with `slack.search`, so
+//! only what they let agents read ([`crate::slack_reading`]): what came
+//! since the last read, newest first a few pages back, and the person's
+//! own messages since their oldest open item. The reading reads each by
+//! who wrote it, where, and its text; their reply in the DM or thread
+//! settles its item.
+
+use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -29,9 +32,6 @@ const LONGEST_LOOK: Duration = Duration::days(14);
 /// How much of a message the reading is given.
 const READ_CHARS: usize = 300;
 
-/// What the search says when the person has no Slack token of their own.
-const NO_TOKEN: &str = "user_token_set";
-
 const OFFERS: &[Offer] = &[
     Offer {
         label: "Draft a reply",
@@ -50,14 +50,40 @@ pub(super) struct Slack;
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Cursor {
-    /// The newest message read up to.
+    /// The newest message read up to in each workspace, by its team.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    workspaces: BTreeMap<String, String>,
+    /// Where a read got to before Slack was read by workspace: one with no
+    /// mark of its own reads on from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ts: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stuck: Option<Stuck>,
 }
 
-/// One message the search found, as `slack.search_messages` gives it.
+/// A workspace the person signed in to: its team, and who they are there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Workspace {
+    team: String,
+    me: String,
+}
+
+/// The person's workspaces, as `slack.workspaces` gives them.
+fn workspaces(output: &Value) -> Vec<Workspace> {
+    output["workspaces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| {
+            Some(Workspace {
+                team: w["team"].as_str().filter(|t| !t.is_empty())?.to_string(),
+                me: w["me_id"].as_str().filter(|m| !m.is_empty())?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// One message the search found, as `slack.search` gives it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct Message {
     channel_id: String,
@@ -205,47 +231,38 @@ fn after<'a>(earliest: impl Iterator<Item = &'a str>, now: DateTime<Utc>) -> Nai
     (earliest.max(now - LONGEST_LOOK) - Duration::days(1)).date_naive()
 }
 
-/// The messages of one page of a search, as the person reads them, and
-/// whose token searched.
-fn page_of(output: &Value) -> Result<(Vec<Message>, Option<String>), String> {
+/// The messages of one page of a search, as the person reads them.
+fn page_of(output: &Value) -> Result<Vec<Message>, String> {
     let mut messages: Vec<Message> = serde_json::from_value(output["matches"].clone())
-        .map_err(|e| format!("slack.search_messages gave matches that don't read: {e}"))?;
+        .map_err(|e| format!("slack.search gave matches that don't read: {e}"))?;
     for m in &mut messages {
         m.text = unfenced(&m.text);
     }
-    let me = output["me"]
-        .as_str()
-        .filter(|m| !m.is_empty())
-        .map(str::to_string);
-    Ok((messages, me))
+    Ok(messages)
 }
 
-/// The messages `query` finds, newest first, at most `pages` pages back,
-/// stopping at one no newer than `back_to`; and, when `whose`, whose token
-/// searched, asked of its first page only.
+/// The messages `query` finds in workspace `team`, newest first, at most
+/// `pages` pages back, stopping at one no newer than `back_to`.
 async fn search(
     tools: Tools<'_>,
+    team: &str,
     query: &str,
     pages: usize,
     back_to: Option<(u64, u64)>,
-    whose: bool,
-) -> Result<(Vec<Message>, Option<String>), String> {
+) -> Result<Vec<Message>, String> {
     let mut found = Vec::new();
-    let mut me = None;
     let mut page: Option<String> = None;
     for _ in 0..pages {
         let output = tools
             .call(
-                "slack.search_messages",
+                "slack.search",
                 json!({
-                    "query": query, "count": SEARCHED, "newest_first": true, "cursor": page,
-                    "me": whose && me.is_none()
+                    "query": query, "workspace": team, "count": SEARCHED, "newest_first": true,
+                    "cursor": page, "cards": false
                 }),
             )
-            .await
-            .map_err(failed)?;
-        let (messages, owner) = page_of(&output)?;
-        me = me.or(owner);
+            .await?;
+        let messages = page_of(&output)?;
         let reached = back_to.is_some_and(|b| messages.iter().any(|m| ts_key(&m.ts) <= b));
         found.extend(messages);
         page = output["next_cursor"]
@@ -256,14 +273,78 @@ async fn search(
             break;
         }
     }
-    Ok((found, me))
+    Ok(found)
 }
 
-/// The search's words when it failed: what to do about a missing token.
-fn failed(why: String) -> String {
-    match why.contains(NO_TOKEN) {
-        true => "Slack needs your own Slack token to look at your messages: connect it with slack.user_token_set.".into(),
-        false => why,
+/// What one workspace's read found since its mark (`from`; none read
+/// before when it has none), with the person's own messages.
+struct Inbox {
+    workspace: Workspace,
+    messages: Vec<Message>,
+    from: (u64, u64),
+    mark: Option<String>,
+}
+
+impl Inbox {
+    async fn read(
+        tools: Tools<'_>,
+        workspace: Workspace,
+        mark: Option<String>,
+        open: &[(Uuid, Keyed)],
+        now: DateTime<Utc>,
+    ) -> Result<Self, String> {
+        let first = (now - FIRST_LOOK).timestamp().max(0).unsigned_abs();
+        let from = mark.as_deref().map_or((first, 0), ts_key);
+        let since = after(mark.as_deref().into_iter(), now);
+        let team = workspace.team.as_str();
+        let mut messages =
+            search(tools, team, &format!("after:{since}"), PAGES, Some(from)).await?;
+        if !open.is_empty() {
+            let since = after(open.iter().map(|(_, k)| k.ts.as_str()), now);
+            let me = &workspace.me;
+            let replies =
+                search(tools, team, &format!("from:<@{me}> after:{since}"), 1, None).await?;
+            messages.extend(replies.into_iter().filter(|r| r.by(me)));
+        }
+        messages.sort_by_key(|m| (ts_key(&m.ts), m.channel_id.clone()));
+        messages.dedup_by(|a, b| a.channel_id == b.channel_id && a.ts == b.ts);
+        Ok(Self {
+            workspace,
+            messages,
+            from,
+            mark,
+        })
+    }
+
+    fn mine(&self) -> impl Iterator<Item = &Message> {
+        self.messages.iter().filter(|m| m.by(&self.workspace.me))
+    }
+
+    /// What came since its mark that the scope looks at and the person
+    /// hasn't answered.
+    fn fresh(&self, scope: &Scope) -> Vec<&Message> {
+        let me = &self.workspace.me;
+        self.messages
+            .iter()
+            .filter(|m| {
+                let at = ts_key(&m.ts);
+                (at > self.from || (self.mark.is_none() && at >= self.from))
+                    && wanted(m, me, scope)
+                    && !self
+                        .mine()
+                        .any(|r| r.answers(&m.channel_id, m.thread(), &m.ts))
+            })
+            .collect()
+    }
+
+    /// The newest message not the person's, or its mark.
+    fn reached(&self) -> Option<String> {
+        self.messages
+            .iter()
+            .filter(|m| !m.by(&self.workspace.me))
+            .map(|m| m.ts.clone())
+            .chain(self.mark.clone())
+            .max_by_key(|t| ts_key(t))
     }
 }
 
@@ -288,55 +369,49 @@ impl Collector for Slack {
             .iter()
             .filter_map(|i: &&OpenItem| keyed(&i.dedupe_key).map(|k| (i.id, k)))
             .collect();
-        let first = (looking.now - FIRST_LOOK).timestamp().max(0).unsigned_abs();
-        let from = cursor.ts.as_deref().map_or((first, 0), ts_key);
-        let since = after(cursor.ts.as_deref().into_iter(), looking.now);
-        let (mut messages, me) = search(
-            looking.tools,
-            &format!("after:{since}"),
-            PAGES,
-            Some(from),
-            true,
-        )
-        .await?;
-        let me = me.ok_or("Slack couldn't say whose token searched.")?;
-        if !open.is_empty() {
-            let since = after(open.iter().map(|(_, k)| k.ts.as_str()), looking.now);
-            let (replies, _) = search(
-                looking.tools,
-                &format!("from:<@{me}> after:{since}"),
-                1,
-                None,
-                false,
-            )
-            .await?;
-            messages.extend(replies.into_iter().filter(|r| r.by(&me)));
+        let signed_in = workspaces(&looking.tools.call("slack.workspaces", json!({})).await?);
+        let mut inboxes = Vec::new();
+        let mut failed = Vec::new();
+        for workspace in signed_in.iter().cloned() {
+            let mark = cursor
+                .workspaces
+                .get(&workspace.team)
+                .cloned()
+                .or_else(|| cursor.ts.clone());
+            match Inbox::read(looking.tools, workspace, mark, &open, looking.now).await {
+                Ok(inbox) => inboxes.push(inbox),
+                Err(why) => failed.push(why),
+            }
         }
-        messages.sort_by_key(|m| (ts_key(&m.ts), m.channel_id.clone()));
-        messages.dedup_by(|a, b| a.channel_id == b.channel_id && a.ts == b.ts);
-        let mine: Vec<&Message> = messages.iter().filter(|m| m.by(&me)).collect();
+        if inboxes.is_empty() && !failed.is_empty() {
+            return Err(failed.join("; "));
+        }
         let settled: Vec<Settled> = open
             .iter()
-            .filter(|(_, k)| mine.iter().any(|r| r.answers(&k.channel, &k.thread, &k.ts)))
+            .filter(|(_, k)| {
+                inboxes
+                    .iter()
+                    .flat_map(Inbox::mine)
+                    .any(|r| r.answers(&k.channel, &k.thread, &k.ts))
+            })
             .map(|(item, _)| Settled {
                 item: *item,
                 how: How::Outside("you replied.".into()),
             })
             .collect();
-        let new: Vec<&Message> = messages
+        let scope = &looking.setting.scope;
+        let fresh: Vec<(&str, &Message)> = inboxes
             .iter()
-            .filter(|m| {
-                let at = ts_key(&m.ts);
-                (at > from || (cursor.ts.is_none() && at >= from))
-                    && wanted(m, &me, &looking.setting.scope)
-                    && !mine
-                        .iter()
-                        .any(|r| r.answers(&m.channel_id, m.thread(), &m.ts))
+            .flat_map(|inbox| {
+                inbox
+                    .fresh(scope)
+                    .into_iter()
+                    .map(|m| (inbox.workspace.team.as_str(), m))
             })
             .collect();
-        let things: Vec<Thing<&Message>> = new
+        let things: Vec<Thing<&Message>> = fresh
             .iter()
-            .map(|m| Thing {
+            .map(|(_, m)| Thing {
                 key: key_of(m),
                 text: Some(read_of(m)),
                 value: *m,
@@ -349,25 +424,33 @@ impl Collector for Slack {
             cursor.stuck.as_ref(),
         )
         .await;
-        let ts = match new.get(read.passed) {
-            Some(_) => new[..read.passed]
-                .last()
-                .map(|m| m.ts.clone())
-                .or(cursor.ts),
-            None => messages
+        let mut marks = cursor.workspaces.clone();
+        for inbox in &inboxes {
+            let team = inbox.workspace.team.as_str();
+            let unread = fresh.iter().skip(read.passed).any(|(t, _)| *t == team);
+            let passed = fresh
                 .iter()
-                .filter(|m| !m.by(&me))
-                .map(|m| m.ts.clone())
-                .max_by_key(|t| ts_key(t))
-                .into_iter()
-                .chain(cursor.ts)
-                .max_by_key(|t| ts_key(t)),
-        };
+                .take(read.passed)
+                .filter(|(t, _)| *t == team)
+                .map(|(_, m)| m.ts.clone())
+                .last();
+            let next = match unread {
+                true => passed.or_else(|| inbox.mark.clone()),
+                false => inbox.reached(),
+            };
+            if let Some(next) = next {
+                marks.insert(team.to_string(), next);
+            }
+        }
+        let legacy = cursor
+            .ts
+            .filter(|_| signed_in.iter().any(|w| !marks.contains_key(&w.team)));
         Ok(Looked {
             found: read.asks.into_iter().map(found).collect(),
             settled,
             cursor: serde_json::to_value(Cursor {
-                ts,
+                workspaces: marks,
+                ts: legacy,
                 stuck: read.stuck,
             })
             .unwrap_or(Value::Null),
@@ -401,10 +484,21 @@ mod tests {
         })
     }
 
-    fn tools(matches: Vec<Value>) -> FakeTools {
+    /// The person signed in to workspace `T1` as `U_ME`.
+    fn signed_in() -> FakeTools {
         let t = FakeTools::default();
         t.says(
-            "slack.search_messages",
+            "slack.workspaces",
+            json!({}),
+            Ok(json!({"workspaces": [{"workspace": "Acme", "team": "T1", "me_id": "U_ME"}]})),
+        );
+        t
+    }
+
+    fn tools(matches: Vec<Value>) -> FakeTools {
+        let t = signed_in();
+        t.says(
+            "slack.search",
             json!({}),
             Ok(json!({"matches": matches, "me": "U_ME"})),
         );
@@ -454,10 +548,13 @@ mod tests {
             3,
             "the channel nobody chose and the person's own aren't read"
         );
-        assert_eq!(looked.cursor["ts"], json!(ts(200)));
-        let query = &t.called("slack.search_messages")[0];
+        assert_eq!(looked.cursor["workspaces"]["T1"], json!(ts(200)));
+        let query = &t.called("slack.search")[0];
         assert_eq!(query["query"], json!("after:2026-12-21"));
-        assert_eq!(query["newest_first"], json!(true));
+        assert_eq!(
+            (&query["workspace"], &query["newest_first"], &query["cards"]),
+            (&json!("T1"), &json!(true), &json!(false))
+        );
 
         let again = look(&t, &reads, &setting, &looked.cursor, &[])
             .await
@@ -521,7 +618,7 @@ mod tests {
             &t,
             &FakeReads::default(),
             &default_setting(NeedsFrom::Slack),
-            &json!({"ts": ts(50)}),
+            &json!({"workspaces": {"T1": ts(50)}}),
             &open,
         )
         .await
@@ -537,7 +634,7 @@ mod tests {
             .iter()
             .all(|s| s.how == How::Outside("you replied.".into())));
         let searched: Vec<Value> = t
-            .called("slack.search_messages")
+            .called("slack.search")
             .iter()
             .map(|c| c["query"].clone())
             .collect();
@@ -553,14 +650,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_read_pages_back_to_where_the_last_one_stopped() {
-        let t = FakeTools::default();
+        let t = signed_in();
         t.says(
-            "slack.search_messages",
+            "slack.search",
             json!({}),
             Ok(json!({"matches": [msg("U_ANN", "D1", true, 100, "thanks")], "me": "U_ME", "next_cursor": "p2"})),
         );
         t.says(
-            "slack.search_messages",
+            "slack.search",
             json!({"cursor": "p2"}),
             Ok(json!({"matches": [
                 msg("U_BO", "D2", true, 900, "can you review?"),
@@ -577,19 +674,23 @@ mod tests {
         .await
         .unwrap();
         let sources: Vec<&str> = looked.found.iter().map(|f| f.source.as_str()).collect();
-        assert_eq!(sources, ["Slack message from u_bo"]);
-        let pages = t.called("slack.search_messages");
+        assert_eq!(
+            sources,
+            ["Slack message from u_bo"],
+            "a read before workspaces reads on from where it got to"
+        );
+        let pages = t.called("slack.search");
         assert_eq!(
             pages.len(),
             2,
             "it stops at the page that reaches the last read"
         );
+        assert_eq!(looked.cursor["workspaces"]["T1"], json!(ts(100)));
         assert_eq!(
-            (pages[0]["me"].clone(), pages[1]["me"].clone()),
-            (json!(true), json!(false)),
-            "whose token searched is asked once"
+            looked.cursor.get("ts"),
+            None,
+            "every workspace has its own mark"
         );
-        assert_eq!(looked.cursor["ts"], json!(ts(100)));
     }
 
     #[tokio::test]
@@ -613,12 +714,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_the_person_s_own_token_slack_fails_in_words() {
+    async fn without_a_sign_in_slack_fails_in_its_words() {
         let t = FakeTools::default();
         t.says(
-            "slack.search_messages",
+            "slack.workspaces",
             json!({}),
-            Err("search.messages needs a per-user token: run slack.user_token_set".into()),
+            Err(
+                "The person hasn't signed in to Slack. They can in Settings → Connections → Slack."
+                    .into(),
+            ),
         );
         let why = look(
             &t,
@@ -629,7 +733,63 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(why.starts_with("Slack needs your own Slack token"), "{why}");
+        assert!(why.contains("Settings → Connections → Slack"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn each_workspace_is_read_on_from_its_own_mark_and_one_failing_leaves_the_rest() {
+        let t = FakeTools::default();
+        t.says(
+            "slack.workspaces",
+            json!({}),
+            Ok(json!({"workspaces": [
+                {"team": "T1", "me_id": "U_ME"},
+                {"team": "T2", "me_id": "U_ME2"},
+                {"team": "T3", "me_id": "U_ME3"},
+            ]})),
+        );
+        t.says(
+            "slack.search",
+            json!({"workspace": "T1"}),
+            Ok(json!({"matches": [msg("U_ANN", "D1", true, 300, "can you review?")]})),
+        );
+        let mut mention = msg("U_BO", "C9", false, 200, "which fix do you want?");
+        mention["mentions"] = json!(["U_ME2"]);
+        t.says(
+            "slack.search",
+            json!({"workspace": "T2"}),
+            Ok(json!({"matches": [mention]})),
+        );
+        t.says(
+            "slack.search",
+            json!({"workspace": "T3"}),
+            Err("Slack asked Desk to slow down in Harbor".into()),
+        );
+        let looked = look(
+            &t,
+            &FakeReads::yes_to(&["review", "which fix"]),
+            &default_setting(NeedsFrom::Slack),
+            &json!({"workspaces": {"T1": ts(1000), "T3": ts(900)}}),
+            &[],
+        )
+        .await
+        .unwrap();
+        let sources: Vec<&str> = looked.found.iter().map(|f| f.source.as_str()).collect();
+        assert_eq!(
+            sources,
+            ["Slack message from u_ann", "Slack message from u_bo"]
+        );
+        assert_eq!(
+            looked.cursor["workspaces"],
+            json!({"T1": ts(300), "T2": ts(200), "T3": ts(900)}),
+            "the one that failed keeps its mark"
+        );
+        let searched: Vec<Value> = t
+            .called("slack.search")
+            .iter()
+            .map(|c| c["workspace"].clone())
+            .collect();
+        assert_eq!(searched, [json!("T1"), json!("T2"), json!("T3")]);
     }
 
     #[test]

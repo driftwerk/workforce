@@ -1,6 +1,8 @@
-//! Signing in to a service on the person's own app: Google's and
-//! FreeAgent's sign-in pages, PKCE where the service takes it, and a
-//! loopback redirect to this hub's callback.
+//! Signing in to a service on the person's own app: Google's, FreeAgent's
+//! and Slack's sign-in pages, PKCE where the service takes it, and a
+//! loopback redirect to this hub's callback. Slack takes only an `https`
+//! redirect: its page sends the person to Desk's forwarding page
+//! ([`crate::slack_sign_in`]), which sends them on to this hub's loopback.
 //!
 //! Desk ships no app of its own (FreeAgent's terms forbid one in public
 //! code; Google's restricted scopes would need a paid assessment for a
@@ -37,6 +39,7 @@ use crate::vault::VaultOp;
 enum Kind {
     Google,
     FreeAgent,
+    Slack,
 }
 
 /// A service signed in to on the person's own app.
@@ -49,6 +52,8 @@ pub struct App {
     /// The loopback host the redirect names: FreeAgent's is registered
     /// with the app as `localhost`.
     host: &'static str,
+    /// What it asks for, as the service's page takes it: Slack's bot scopes
+    /// are one comma-joined word, its user scopes in [`App::extra`].
     scopes: &'static [&'static str],
     pkce: bool,
     auth: ClientAuth,
@@ -69,7 +74,32 @@ const GOOGLE_SCOPES: &[(&str, &str)] = &[
     ("Gmail", "https://mail.google.com/"),
 ];
 
-pub const APPS: [App; 2] = [
+/// What a Slack sign-in asks to read as the person, by the names they know:
+/// [`SLACK_USER`], each by name.
+const SLACK_USER_SCOPES: &[(&str, &str)] = &[
+    ("direct messages", "im:history"),
+    ("direct messages", "im:read"),
+    ("group messages", "mpim:history"),
+    ("group messages", "mpim:read"),
+    ("public channels", "channels:history"),
+    ("public channels", "channels:read"),
+    ("private channels", "groups:history"),
+    ("private channels", "groups:read"),
+    ("search", "search:read"),
+    ("people's names", "users:read"),
+];
+
+/// What a Slack sign-in asks of the workspace's bot, comma-joined as
+/// Slack's page takes it: what its sending takes.
+pub const SLACK_BOT: &[&str] = &["chat:write,im:write,users:read"];
+/// What a Slack sign-in asks to read as the person, comma-joined.
+pub const SLACK_USER: &str = "im:history,im:read,mpim:history,mpim:read,channels:history,channels:read,groups:history,groups:read,search:read,users:read";
+
+/// Where Desk's Slack app sends a sign-in: the forwarding page, which
+/// passes `code` and `state` on to the loopback port after it.
+pub const SLACK_FORWARD: &str = "https://workforce.driftwerk.xyz/api/auth/slack/forward";
+
+pub const APPS: [App; 3] = [
     App {
         connector: "google",
         kind: Kind::Google,
@@ -97,6 +127,20 @@ pub const APPS: [App; 2] = [
         legacy: None,
         id_shape: r"^[A-Za-z0-9_-]{16,64}$",
         secret_shape: r"^[A-Za-z0-9_-]{16,64}$",
+    },
+    App {
+        connector: "slack",
+        kind: Kind::Slack,
+        callback: crate::slack_sign_in::CALLBACK,
+        host: "127.0.0.1",
+        scopes: SLACK_BOT,
+        pkce: false,
+        auth: ClientAuth::RequestBody,
+        extra: &[("user_scope", SLACK_USER)],
+        identity: "team_id",
+        legacy: None,
+        id_shape: r"^[0-9]{6,20}\.[0-9]{6,20}$",
+        secret_shape: r"^[0-9a-f]{32}$",
     },
 ];
 
@@ -145,6 +189,16 @@ pub struct Pending {
     creds: Creds,
 }
 
+/// What a sign-in's code was exchanged for: what is kept of its tokens,
+/// what they may do, whose they are, and a workspace's bot token where
+/// the service gives one (Slack's), by where it is kept hub-wide.
+struct Grant {
+    tokens: Vec<(&'static str, String)>,
+    scopes: String,
+    account: Account,
+    bot: Option<(String, String)>,
+}
+
 /// Who signed in.
 struct Account {
     name: String,
@@ -159,6 +213,83 @@ struct Account {
 enum NotAccount {
     Rejected(String),
     Other(String),
+}
+
+impl Account {
+    /// The Slack workspace it is in.
+    fn team(&self) -> Option<&str> {
+        self.subs
+            .iter()
+            .find(|(sub, _)| *sub == "team_id")
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// What Slack's `oauth.v2.access` gave: the person's token as kept, what
+/// it may do, the token whose owner is asked, and the workspace's bot
+/// token.
+struct SlackGiven {
+    tokens: Vec<(&'static str, String)>,
+    scopes: String,
+    access: String,
+    bot: Option<String>,
+}
+
+/// Exchanges sign-in `p`'s `code` at Slack (`oauth.v2.access`, on the
+/// redirect it started with): the person's user token and the
+/// workspace's bot token, both lasting (Desk's app turns rotation off). Or
+/// what the person reads of why not.
+async fn slack_exchange(s: &Services, p: &Pending, code: &str) -> Result<SlackGiven, String> {
+    let answer = s
+        .http
+        .post(format!("{}/oauth.v2.access", s.slack_api))
+        .form(&[
+            ("code", code),
+            ("redirect_uri", p.redirect.as_str()),
+            ("client_id", p.creds.id.as_str()),
+            ("client_secret", p.creds.secret.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|_| "Slack couldn't be reached.".to_string())?;
+    let v: Value = answer.json().await.unwrap_or_default();
+    if v["ok"].as_bool() != Some(true) {
+        warn!(
+            error = v["error"].as_str().unwrap_or("none"),
+            "Slack didn't finish a sign-in"
+        );
+        return Err(match v["error"].as_str() {
+            Some("invalid_code" | "code_already_used") => {
+                "Slack's sign-in code had been used or expired. Sign in again.".to_string()
+            }
+            Some("bad_redirect_uri") => format!(
+                "Your Slack app doesn't name Desk's sign-in page. Ask your agent to add {SLACK_FORWARD} to its redirect URLs."
+            ),
+            _ => "Slack didn't finish the sign-in.".to_string(),
+        });
+    }
+    if v["is_enterprise_install"].as_bool() == Some(true) {
+        return Err(
+            "Desk signs in to one Slack workspace at a time: choose a workspace, not the whole organisation."
+                .into(),
+        );
+    }
+    let user = &v["authed_user"];
+    let access = user["access_token"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .ok_or("Slack sent no token to read as you.")?
+        .to_string();
+    let scopes = user["scope"].as_str().unwrap_or_default().to_string();
+    Ok(SlackGiven {
+        tokens: vec![("user_token", access.clone()), ("scopes", scopes.clone())],
+        scopes,
+        access,
+        bot: v["access_token"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .map(str::to_string),
+    })
 }
 
 impl NotAccount {
@@ -239,10 +370,17 @@ impl App {
         format!("skills/{}/oauth_client/{field}", self.connector)
     }
 
-    /// This hub's callback for the app, from the gateway's listen address.
-    pub fn redirect(&self, gateway: &str) -> String {
+    /// Where the service sends the person back to: this hub's callback, from
+    /// the gateway's listen address, or for Slack the forwarding page with
+    /// that port after it.
+    pub fn redirect(&self, gateway: &str, s: &Services) -> String {
         let port = gateway.rsplit_once(':').map_or("8080", |(_, port)| port);
-        format!("http://{}:{port}{}", self.host, self.callback)
+        match self.kind {
+            Kind::Slack => format!("{}/{port}", s.slack_forward),
+            Kind::Google | Kind::FreeAgent => {
+                format!("http://{}:{port}{}", self.host, self.callback)
+            }
+        }
     }
 
     fn provider(&self, s: &Services) -> Provider {
@@ -251,6 +389,10 @@ impl App {
             Kind::FreeAgent => (
                 format!("{}/approve_app", s.freeagent_api),
                 format!("{}/token_endpoint", s.freeagent_api),
+            ),
+            Kind::Slack => (
+                s.slack_auth.clone(),
+                format!("{}/oauth.v2.access", s.slack_api),
             ),
         };
         Provider {
@@ -312,6 +454,7 @@ impl App {
         let url = match self.kind {
             Kind::Google => s.google_userinfo.clone(),
             Kind::FreeAgent => format!("{}/company", s.freeagent_api),
+            Kind::Slack => format!("{}/auth.test", s.slack_api),
         };
         let answer = s
             .http
@@ -369,17 +512,115 @@ impl App {
                     name,
                 })
             }
+            Kind::Slack => {
+                if v["ok"].as_bool() != Some(true) {
+                    let said = format!("{name} didn't say whose account this is");
+                    return Err(match v["error"].as_str() {
+                        Some(
+                            "invalid_auth" | "not_authed" | "token_revoked" | "token_expired"
+                            | "account_inactive",
+                        ) => NotAccount::Rejected(said),
+                        _ => NotAccount::Other(said),
+                    });
+                }
+                let (Some(team), Some(team_id), Some(user_id)) =
+                    (text(&v["team"]), text(&v["team_id"]), text(&v["user_id"]))
+                else {
+                    return Err("Slack didn't say which workspace this is".into());
+                };
+                let user = text(&v["user"]).unwrap_or_else(|| user_id.clone());
+                Ok(Account {
+                    identity: team_id.clone(),
+                    legacy: None,
+                    subs: [
+                        ("team", Some(team.clone())),
+                        ("team_id", Some(team_id)),
+                        ("user", Some(user)),
+                        ("user_id", Some(user_id)),
+                        ("url", text(&v["url"])),
+                    ]
+                    .into_iter()
+                    .filter_map(|(sub, v)| Some((sub, v?)))
+                    .collect(),
+                    name: team,
+                })
+            }
         }
+    }
+
+    /// Exchanges sign-in `p`'s `code` on the app and redirect it started
+    /// on, and asks whose the tokens are; or what the person reads of why
+    /// not.
+    async fn grant(&self, s: &Services, p: &Pending, code: &str) -> Result<Grant, String> {
+        let c = self.service();
+        let failed = |said: &str| {
+            let secrets = BTreeMap::from([("secret".to_string(), p.creds.secret.clone())]);
+            error!(connector = c.id, error = %scrub(said, &secrets), "a sign-in failed at the exchange");
+        };
+        let (tokens, scopes, access, bot) = match self.kind {
+            Kind::Slack => {
+                let given = slack_exchange(s, p, code).await?;
+                (given.tokens, given.scopes, given.access, given.bot)
+            }
+            Kind::Google | Kind::FreeAgent => {
+                let tokens = self
+                    .client(s, &p.creds, &p.redirect)
+                    .exchange_web_code(code, &p.verifier, &p.redirect)
+                    .await
+                    .map_err(|e| {
+                        let said = e.to_string();
+                        failed(&said);
+                        match (self.kind, said.contains("refresh_token")) {
+                            // Google kept an earlier approval and sent no
+                            // lasting sign-in: it sends one once Desk's
+                            // access is removed.
+                            (Kind::Google, true) => "Google sent no lasting sign-in, because it remembers an earlier approval of this app. Remove Desk's access at https://myaccount.google.com/permissions, then sign in again.".to_string(),
+                            _ => format!("{} didn't finish the sign-in.", c.name),
+                        }
+                    })?;
+                (
+                    vec![
+                        ("refresh_token", tokens.refresh_token),
+                        ("access_token", tokens.access_token.clone()),
+                        ("expires_at", tokens.expires_at.to_string()),
+                        ("scopes", tokens.scopes.clone()),
+                    ],
+                    tokens.scopes,
+                    tokens.access_token,
+                    None,
+                )
+            }
+        };
+        let account = self
+            .account(s, &access)
+            .await
+            .map_err(|said| format!("{}.", said.said()))?;
+        let bot = match (bot, account.team()) {
+            (Some(bot), Some(team)) => Some((catalog::slack_bot_at(team), bot)),
+            _ => None,
+        };
+        Ok(Grant {
+            tokens,
+            scopes,
+            account,
+            bot,
+        })
     }
 
     /// What a granted scope list lacks, by the names the person knows.
     fn missing(&self, granted: &str) -> Vec<&'static str> {
-        match self.kind {
-            Kind::Google => GOOGLE_SCOPES
+        let lacks = |scopes: &'static [(&'static str, &'static str)]| {
+            let mut names: Vec<&'static str> = scopes
                 .iter()
-                .filter(|(_, scope)| !granted.split_whitespace().any(|g| g == *scope))
+                .filter(|(_, scope)| !granted.split([' ', ',']).any(|g| g == *scope))
                 .map(|(name, _)| *name)
-                .collect(),
+                .collect();
+            names.dedup();
+            names
+        };
+        match self.kind {
+            Kind::Google => lacks(GOOGLE_SCOPES),
+            Kind::Slack => lacks(SLACK_USER_SCOPES),
             Kind::FreeAgent => Vec::new(),
         }
     }
@@ -389,10 +630,15 @@ impl App {
         let missing = self.missing(granted);
         (!missing.is_empty()).then(|| {
             let names = missing.join(" or ");
-            format!(
-                "Connected as {account} without {names}. Approve it again and tick {names} to add {}.",
-                if missing.len() == 1 { "it" } else { "them" }
-            )
+            let them = if missing.len() == 1 { "it" } else { "them" };
+            match self.kind {
+                Kind::Slack => format!(
+                    "Connected to {account} without {names}. Approve it again and allow everything Desk asks, to add {them}."
+                ),
+                Kind::Google | Kind::FreeAgent => format!(
+                    "Connected as {account} without {names}. Approve it again and tick {names} to add {them}."
+                ),
+            }
         })
     }
 
@@ -412,6 +658,9 @@ impl App {
             ),
             Kind::FreeAgent => format!(
                 "That's {account}, but this connection is '{name}'. On FreeAgent's page, sign in as {name}, then approve."
+            ),
+            Kind::Slack => format!(
+                "That's {account}, but this connection is '{name}'. On Slack's page, choose the {name} workspace, then allow."
             ),
         }
     }
@@ -458,7 +707,8 @@ impl Connections {
             None => AppState::Missing,
             Some(creds)
                 if app.kind == Kind::FreeAgent
-                    && creds.redirect.as_deref() != Some(app.redirect(&self.gateway).as_str()) =>
+                    && creds.redirect.as_deref()
+                        != Some(app.redirect(&self.gateway, &self.services).as_str()) =>
             {
                 AppState::Moved
             }
@@ -494,7 +744,7 @@ impl Connections {
             )));
         }
         let vault = self.vault_at(VaultSource::Global, &Level::All)?;
-        let redirect = app.redirect(&self.gateway);
+        let redirect = app.redirect(&self.gateway, &self.services);
         let (id_path, secret_path, redirect_path) = (
             app.client_path("client_id"),
             app.client_path("client_secret"),
@@ -534,7 +784,10 @@ impl Connections {
             .filter(|a| a.kind == Kind::FreeAgent)
             .ok_or_else(|| Refusal::Invalid(format!("{} keeps no address of Desk's", c.name)))?;
         let vault = self.vault_at(VaultSource::Global, &Level::All)?;
-        let (path, redirect) = (app.client_path("redirect_uri"), app.redirect(&self.gateway));
+        let (path, redirect) = (
+            app.client_path("redirect_uri"),
+            app.redirect(&self.gateway, &self.services),
+        );
         vault
             .apply(
                 &[VaultOp::Set {
@@ -562,7 +815,7 @@ impl Connections {
         let app = of(c.id).ok_or_else(|| {
             Refusal::Invalid(format!("{} doesn't sign in on an app of yours", c.name))
         })?;
-        let redirect = app.redirect(&self.gateway);
+        let redirect = app.redirect(&self.gateway, &self.services);
         let creds = match self.app_state(c) {
             Some(AppState::Moved) => return Err(Refusal::Invalid(moved(c, &redirect))),
             _ => self.app_creds(app).ok_or_else(|| {
@@ -700,31 +953,14 @@ impl Connections {
         let Some(f) = self.waiting_flow(&p.flow).await else {
             return Err(gone());
         };
-        let tokens = match app
-            .client(&self.services, &p.creds, &p.redirect)
-            .exchange_web_code(code, &p.verifier, &p.redirect)
-            .await
-        {
-            Ok(tokens) => tokens,
-            Err(e) => {
-                let secrets = BTreeMap::from([("secret".to_string(), p.creds.secret.clone())]);
-                let said = e.to_string();
-                error!(connector = c.id, error = %scrub(&said, &secrets), "a sign-in failed at the exchange");
-                return self.sign_in_failed(&p.flow, match (app.kind, said.contains("refresh_token")) {
-                    // Google kept an earlier approval and sent no lasting
-                    // sign-in: it sends one once Desk's access is removed.
-                    (Kind::Google, true) => "Google sent no lasting sign-in, because it remembers an earlier approval of this app. Remove Desk's access at https://myaccount.google.com/permissions, then sign in again.".to_string(),
-                    _ => format!("{} didn't finish the sign-in.", c.name),
-                }).await;
-            }
-        };
-        let account = match app.account(&self.services, &tokens.access_token).await {
-            Ok(account) => account,
-            Err(said) => {
-                return self
-                    .sign_in_failed(&p.flow, format!("{}.", said.said()))
-                    .await
-            }
+        let Grant {
+            tokens,
+            scopes,
+            account,
+            bot,
+        } = match app.grant(&self.services, &p, code).await {
+            Ok(grant) => grant,
+            Err(said) => return self.sign_in_failed(&p.flow, said).await,
         };
         if self.waiting_flow(&p.flow).await.is_none() {
             return Err(gone());
@@ -813,20 +1049,15 @@ impl Connections {
                 .await;
         };
         let at = |sub: &str| key_at(tier, &f.person, &c.at(&key, sub));
-        let expires_at = tokens.expires_at.to_string();
         let label = (!again).then(|| f.name.clone().unwrap_or_else(|| account.name.clone()));
-        let values: Vec<(String, &str)> = [
-            ("refresh_token", tokens.refresh_token.as_str()),
-            ("access_token", tokens.access_token.as_str()),
-            ("expires_at", expires_at.as_str()),
-            ("scopes", tokens.scopes.as_str()),
-        ]
-        .into_iter()
-        .chain(account.subs.iter().map(|(sub, v)| (*sub, v.as_str())))
-        .chain([("client_id", p.creds.id.as_str())])
-        .chain(label.as_deref().map(|l| (catalog::LABEL, l)))
-        .map(|(sub, v)| (at(sub), v))
-        .collect();
+        let values: Vec<(String, &str)> = tokens
+            .iter()
+            .chain(account.subs.iter())
+            .map(|(sub, v)| (*sub, v.as_str()))
+            .chain([("client_id", p.creds.id.as_str())])
+            .chain(label.as_deref().map(|l| (catalog::LABEL, l)))
+            .map(|(sub, v)| (at(sub), v))
+            .collect();
         let ops: Vec<VaultOp<'_>> = values
             .iter()
             .map(|(path, value)| VaultOp::Set { path, value })
@@ -836,6 +1067,21 @@ impl Connections {
             return self
                 .sign_in_failed(&p.flow, "Desk couldn't keep the sign-in.".into())
                 .await;
+        }
+        if let Some((path, token)) = &bot {
+            let kept = self
+                .vault_at(VaultSource::Global, &Level::All)
+                .and_then(|v| {
+                    v.apply(
+                        &[VaultOp::Set { path, value: token }],
+                        VaultActor::User(&f.person),
+                    )
+                    .map(drop)
+                    .map_err(Refusal::Internal)
+                });
+            if let Err(e) = kept {
+                warn!(connector = c.id, error = ?e, "a workspace's bot token couldn't be kept after a sign-in");
+            }
         }
         // A sign-in through this address worked: the app has it.
         if app.kind == Kind::FreeAgent {
@@ -857,7 +1103,7 @@ impl Connections {
                 warn!(connector = c.id, error = ?e, "the app's address couldn't be kept after a sign-in");
             }
         }
-        let note = app.lacking(&account.name, &tokens.scopes);
+        let note = app.lacking(&account.name, &scopes);
         let found = Found::Works {
             account: account.name.clone(),
         };
@@ -934,12 +1180,38 @@ impl Connections {
         {
             return (Found::Refused(other_app(c)), None);
         }
+        let noted = |account: Account| {
+            let granted = vault.get(&at("scopes")).unwrap_or_default();
+            let note = app.lacking(&account.name, &granted);
+            (
+                Found::Works {
+                    account: account.name,
+                },
+                note,
+            )
+        };
+        if app.kind == Kind::Slack {
+            // Slack's tokens last until they are revoked: asked whose they
+            // are, never refreshed.
+            let Some(token) = vault.get(&at("user_token")) else {
+                return (Found::Refused(lapsed(c)), None);
+            };
+            return match app.account(&self.services, &token).await {
+                Ok(account) => noted(account),
+                Err(NotAccount::Rejected(_)) => (Found::Refused(lapsed(c)), None),
+                Err(NotAccount::Other(said)) => (Found::Failed(said), None),
+            };
+        }
         let layout: Arc<dyn PathLayout> = Arc::new(Layout {
             c,
             tier,
             person: person.to_string(),
         });
-        let client = Arc::new(app.client(&self.services, &creds, &app.redirect(&self.gateway)));
+        let client = Arc::new(app.client(
+            &self.services,
+            &creds,
+            &app.redirect(&self.gateway, &self.services),
+        ));
         let store = Arc::clone(&vault) as Arc<dyn SecretStore>;
         let tokens = GenericTokenStore::new(store, conn.key.clone(), layout, client);
         let refused = |e: eyre::Report| {
@@ -967,16 +1239,7 @@ impl Connections {
             answered => answered,
         };
         match account {
-            Ok(account) => {
-                let granted = vault.get(&at("scopes")).unwrap_or_default();
-                let note = app.lacking(&account.name, &granted);
-                (
-                    Found::Works {
-                        account: account.name,
-                    },
-                    note,
-                )
-            }
+            Ok(account) => noted(account),
             Err(said) => (Found::Failed(said.said()), None),
         }
     }
@@ -1011,8 +1274,8 @@ pub async fn callback(state: Option<&str>, code: Option<&str>) -> Option<Respons
     })
 }
 
-/// The page a sign-in ends on.
-fn page(done: bool, said: &str) -> Response {
+/// The page a sign-in ends on: `said`.
+pub(crate) fn page(done: bool, said: &str) -> Response {
     let (title, status) = match done {
         true => ("Connected", StatusCode::OK),
         false => ("Not connected", StatusCode::BAD_REQUEST),
@@ -1051,17 +1314,32 @@ mod tests {
     }
 
     #[test]
-    fn the_redirect_is_this_hubs_loopback_callback() {
-        let google = of("google").unwrap();
-        let freeagent = of("freeagent").unwrap();
+    fn the_redirect_is_this_hubs_loopback_callback_or_slacks_forwarding_page() {
+        let s = Services::live();
+        let redirect = |id: &str| of(id).unwrap().redirect("127.0.0.1:50111", &s);
         assert_eq!(
-            google.redirect("127.0.0.1:50111"),
+            redirect("google"),
             "http://127.0.0.1:50111/api/auth/google/callback"
         );
         assert_eq!(
-            freeagent.redirect("127.0.0.1:50111"),
+            redirect("freeagent"),
             "http://localhost:50111/api/auth/freeagent/callback"
         );
+        assert_eq!(redirect("slack"), format!("{SLACK_FORWARD}/50111"));
+    }
+
+    #[test]
+    fn slacks_user_scopes_are_each_named() {
+        let named: Vec<&str> = SLACK_USER_SCOPES.iter().map(|(_, scope)| *scope).collect();
+        assert_eq!(named.join(","), SLACK_USER);
+        let slack = of("slack").unwrap();
+        assert!(slack.missing(SLACK_USER).is_empty());
+        assert_eq!(
+            slack.missing("im:history,im:read,search:read,users:read"),
+            ["group messages", "public channels", "private channels"]
+        );
+        assert!(slack.shaped("1234567890.9876543210", &"a1".repeat(16)));
+        assert!(!slack.shaped("1234567890", &"a1".repeat(16)));
     }
 
     #[test]

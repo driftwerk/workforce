@@ -7,8 +7,9 @@
 //! the adapter's own multi-instance prefix (`skills/jira/workspaces/<key>/`).
 //! The flat paths (`skills/jira/api_token`) are where a connection was kept
 //! before; Connections moves one it finds to the instance `default`, which
-//! is the name the adapters already give flat mode. Slack keeps one
-//! connection, at its flat path.
+//! is the name the adapters already give flat mode. A Slack connection is
+//! one workspace the person signed in to: their own token, at their tier,
+//! and the workspace's bot token beside it hub-wide ([`SLACK_BOT`]).
 
 use serde::Serialize;
 use workforce_common::settings::VaultSource;
@@ -95,15 +96,12 @@ pub struct Connector {
     pub about: &'static str,
     pub sign_in: SignIn,
     pub fields: &'static [Field],
-    /// Kept only in the shared tiers (Slack's bot token): "all my agents" is
-    /// the hub-wide tier, "just this agent" the agent's own.
-    pub shared: bool,
     /// Every path a flat connection holds, so a disconnect removes it all.
     pub held: &'static [&'static str],
     /// The flat path whose value means it is connected.
     pub primary: &'static str,
     /// Where its instances are kept (`skills/jira/workspaces/`); `None`
-    /// for a service of one connection (Slack).
+    /// for a service of one connection.
     pub prefix: Option<&'static str>,
     /// Every path an instance holds under `<prefix><key>/`, its name
     /// ([`LABEL`]) aside.
@@ -245,7 +243,6 @@ const LINEAR_FIELDS: &[Field] = &[secret(
     "skills/linear/api_key",
     "api_key",
 )];
-const SLACK_FIELDS: &[Field] = &[secret("bot_token", "Bot token", "slack.bot_token", "")];
 const DATADOG_FIELDS: &[Field] = &[
     secret("api_key", "API key", "skills/datadog/api_key", "api_key"),
     secret(
@@ -323,7 +320,25 @@ const JIRA_HELD: &[&str] = &[
     "skills/jira/api_token",
 ];
 const LINEAR_HELD: &[&str] = &["skills/linear/api_key"];
-const SLACK_HELD: &[&str] = &["slack.bot_token"];
+const SLACK_HELD: &[&str] = &[
+    "skills/slack/workspaces/default/user_token",
+    "skills/slack/workspaces/default/scopes",
+    "skills/slack/workspaces/default/team",
+    "skills/slack/workspaces/default/team_id",
+    "skills/slack/workspaces/default/user",
+    "skills/slack/workspaces/default/user_id",
+    "skills/slack/workspaces/default/url",
+    "skills/slack/workspaces/default/client_id",
+];
+
+/// Where a Slack workspace's bot token is kept, hub-wide, by its team id:
+/// one per workspace, whoever of the hub's people signed in to it.
+pub const SLACK_BOT: &str = "skills/slack/teams/{team}/bot_token";
+
+/// [`SLACK_BOT`] of team `team`.
+pub fn slack_bot_at(team: &str) -> String {
+    SLACK_BOT.replace("{team}", team)
+}
 const DATADOG_HELD: &[&str] = &[
     "skills/datadog/api_key",
     "skills/datadog/app_key",
@@ -363,7 +378,6 @@ pub const CATALOG: &[Connector] = &[
         about: "Repositories, issues and pull requests.",
         sign_in: SignIn::Github,
         fields: GITHUB_FIELDS,
-        shared: false,
         held: GITHUB_HELD,
         primary: "skills/github/token",
         prefix: Some("skills/github/workspaces/"),
@@ -385,7 +399,6 @@ pub const CATALOG: &[Connector] = &[
         about: "Gmail, Calendar, Drive, Docs and Sheets.",
         sign_in: SignIn::App,
         fields: &[],
-        shared: false,
         held: GOOGLE_HELD,
         primary: "skills/google/workspaces/default/refresh_token",
         prefix: Some("skills/google/workspaces/"),
@@ -412,7 +425,6 @@ pub const CATALOG: &[Connector] = &[
             "Your business accounts: bank balances and transactions, invoices, bills and expenses.",
         sign_in: SignIn::App,
         fields: &[],
-        shared: false,
         held: FREEAGENT_HELD,
         primary: "skills/freeagent/workspaces/default/refresh_token",
         prefix: Some("skills/freeagent/workspaces/"),
@@ -438,7 +450,6 @@ pub const CATALOG: &[Connector] = &[
         about: "Reads and sends mail from one mailbox, over IMAP and SMTP.",
         sign_in: SignIn::Fields,
         fields: EMAIL_FIELDS,
-        shared: false,
         held: EMAIL_HELD,
         primary: "skills/email/accounts/default/password",
         prefix: Some("skills/email/accounts/"),
@@ -469,7 +480,6 @@ pub const CATALOG: &[Connector] = &[
         about: "Issues, boards and sprints.",
         sign_in: SignIn::Fields,
         fields: JIRA_FIELDS,
-        shared: false,
         held: JIRA_HELD,
         primary: "skills/jira/api_token",
         prefix: Some("skills/jira/workspaces/"),
@@ -487,7 +497,6 @@ pub const CATALOG: &[Connector] = &[
         about: "Issues, projects and cycles.",
         sign_in: SignIn::Fields,
         fields: LINEAR_FIELDS,
-        shared: false,
         held: LINEAR_HELD,
         primary: "skills/linear/api_key",
         prefix: Some("skills/linear/workspaces/"),
@@ -502,17 +511,25 @@ pub const CATALOG: &[Connector] = &[
     Connector {
         id: "slack",
         name: "Slack",
-        about: "Reads channels and posts as your Slack app.",
-        sign_in: SignIn::Fields,
-        fields: SLACK_FIELDS,
-        shared: true,
+        about: "Your direct messages, mentions and the channels you choose, read as you; one connection per workspace.",
+        sign_in: SignIn::App,
+        fields: &[],
         held: SLACK_HELD,
-        primary: "slack.bot_token",
-        prefix: None,
-        subs: &[],
-        primary_sub: "",
+        primary: "skills/slack/workspaces/default/user_token",
+        prefix: Some("skills/slack/workspaces/"),
+        subs: &[
+            "user_token",
+            "scopes",
+            "team",
+            "team_id",
+            "user",
+            "user_id",
+            "url",
+            "client_id",
+        ],
+        primary_sub: "user_token",
         site: None,
-        name_hint: "",
+        name_hint: "The workspace, like Acme",
         extras: &[],
         renewal: None,
         reads_only: false,
@@ -523,7 +540,6 @@ pub const CATALOG: &[Connector] = &[
         about: "Logs, metrics and monitors.",
         sign_in: SignIn::Fields,
         fields: DATADOG_FIELDS,
-        shared: false,
         held: DATADOG_HELD,
         primary: "skills/datadog/api_key",
         prefix: Some("skills/datadog/accounts/"),
@@ -541,7 +557,6 @@ pub const CATALOG: &[Connector] = &[
         about: "Traffic, cache and security analytics for your zones. Read only: nothing at Cloudflare can change.",
         sign_in: SignIn::Fields,
         fields: CLOUDFLARE_FIELDS,
-        shared: false,
         held: CLOUDFLARE_HELD,
         primary: "skills/cloudflare/api_token",
         prefix: Some("skills/cloudflare/accounts/"),
@@ -559,7 +574,6 @@ pub const CATALOG: &[Connector] = &[
         about: "Questions, dashboards and SQL on your Metabase.",
         sign_in: SignIn::Fields,
         fields: METABASE_FIELDS,
-        shared: false,
         held: METABASE_HELD,
         primary: "skills/metabase/api_key",
         prefix: Some("skills/metabase/instances/"),
@@ -584,7 +598,6 @@ pub const CATALOG: &[Connector] = &[
         about: "Logs, metrics, traces and alerts through your Grafana: Loki, Prometheus and Tempo.",
         sign_in: SignIn::Fields,
         fields: GRAFANA_FIELDS,
-        shared: false,
         held: GRAFANA_HELD,
         primary: "skills/grafana/api_token",
         prefix: Some("skills/grafana/instances/"),
@@ -607,7 +620,6 @@ pub const CATALOG: &[Connector] = &[
         about: "Your own bank accounts' balances and transactions, through BankSync. Read only: nothing can move money.",
         sign_in: SignIn::Fields,
         fields: BANK_FIELDS,
-        shared: false,
         held: BANK_HELD,
         primary: "skills/bank/api_key",
         prefix: Some("skills/bank/workspaces/"),
@@ -708,11 +720,9 @@ impl Connector {
     /// at the bare tier, which still counts and is what a disconnect at
     /// that level removes.
     pub fn tiers(&self, agent_level: bool) -> [VaultSource; 2] {
-        match (self.shared, agent_level) {
-            (true, false) => [VaultSource::Global, VaultSource::Global],
-            (true, true) => [VaultSource::AgentSpecific, VaultSource::AgentSpecific],
-            (false, false) => [VaultSource::GlobalPerUser, VaultSource::Global],
-            (false, true) => [VaultSource::AgentPerUser, VaultSource::AgentSpecific],
+        match agent_level {
+            false => [VaultSource::GlobalPerUser, VaultSource::Global],
+            true => [VaultSource::AgentPerUser, VaultSource::AgentSpecific],
         }
     }
 }
@@ -777,8 +787,8 @@ mod tests {
 
     #[test]
     fn a_flat_connection_becomes_the_default_instance_the_adapters_already_name() {
-        // Email, Google and FreeAgent always kept theirs at `default`.
-        for id in ["email", "google", "freeagent"] {
+        // Email, Google, FreeAgent and Slack always kept theirs at `default`.
+        for id in ["email", "google", "freeagent", "slack"] {
             let c = find(id).unwrap();
             assert_eq!(c.primary, c.primary_at(DEFAULT_INSTANCE), "{id}");
         }
@@ -792,13 +802,18 @@ mod tests {
             Some("skills/jira/workspaces/acme/label")
         );
         let slack = find("slack").unwrap();
-        assert!(!slack.named());
-        assert_eq!(slack.primary_at(DEFAULT_INSTANCE), "slack.bot_token");
-        assert_eq!(slack.held_at(DEFAULT_INSTANCE), ["slack.bot_token"]);
+        assert_eq!(
+            slack.primary_at("acme"),
+            "skills/slack/workspaces/acme/user_token"
+        );
+        assert_eq!(
+            slack_bot_at("T0123ABCD"),
+            "skills/slack/teams/T0123ABCD/bot_token"
+        );
     }
 
     #[test]
-    fn only_slack_is_kept_in_the_shared_tiers_and_every_other_path_may_be_a_persons() {
+    fn every_path_may_be_a_persons() {
         for c in CATALOG {
             for path in c.held {
                 assert!(
@@ -806,17 +821,7 @@ mod tests {
                     "{path} may be written per person"
                 );
             }
-            assert_eq!(c.shared, c.id == "slack", "{}", c.id);
         }
-        let slack = find("slack").unwrap();
-        assert_eq!(
-            slack.tiers(false),
-            [VaultSource::Global, VaultSource::Global]
-        );
-        assert_eq!(
-            slack.tiers(true),
-            [VaultSource::AgentSpecific, VaultSource::AgentSpecific]
-        );
         let linear = find("linear").unwrap();
         assert_eq!(linear.tiers(false)[0], VaultSource::GlobalPerUser);
         assert_eq!(linear.tiers(true)[0], VaultSource::AgentPerUser);

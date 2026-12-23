@@ -506,6 +506,7 @@ pub struct PermissionRules;
 impl PermissionRules {
     async fn remove(cx: &Context<'_>, who: &Person, apply: bool) -> Result<Tally> {
         let mut tally = Self::surface_allows(who, apply).await?;
+        tally.absorb(Self::slack_reading(who, apply).await?);
         let Some(store) = permission_store(cx)? else {
             return Ok(tally);
         };
@@ -545,6 +546,24 @@ impl PermissionRules {
         let _ = (who, apply);
         Ok(Tally::default())
     }
+
+    /// What the person lets agents read in each Slack workspace, and the
+    /// messages agents showed them from it, by every name they go by.
+    async fn slack_reading(who: &Person, apply: bool) -> Result<Tally> {
+        #[cfg(feature = "postgres")]
+        if let Some(reader) = crate::slack_reading::installed() {
+            let mut tally = Tally::default();
+            for name in &who.names {
+                tally.absorb(Tally::of(reader.store().held(name).await?));
+                if apply {
+                    reader.store().forget(name).await?;
+                }
+            }
+            return Ok(tally);
+        }
+        let _ = (who, apply);
+        Ok(Tally::default())
+    }
 }
 
 #[async_trait]
@@ -555,6 +574,10 @@ impl Holding for PermissionRules {
             Some(store) => Owners::counted(store.holders().await?),
             None => Owners::default(),
         };
+        #[cfg(feature = "postgres")]
+        if let Some(reader) = crate::slack_reading::installed() {
+            owners.absorb(Owners::counted(reader.store().holders().await?));
+        }
         #[cfg(not(feature = "postgres"))]
         let mut owners = Owners::default();
         if let Some(store) = permission_store(cx)? {
