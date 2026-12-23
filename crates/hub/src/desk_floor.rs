@@ -758,18 +758,75 @@ async fn reader(
 ) -> Result<(FloorCaller, Sources), Response> {
     let caller = resolve_caller_context(&routes.state, headers, token).await;
     let sources = routes.sources.clone();
-    let has_desk = sources.as_ref().is_some_and(|s| (s.desk)().is_some());
+    let caller =
+        floor_caller(&routes.state, sources.as_ref(), &caller).map_err(
+            |refused| match refused {
+                Refused::Unauthorized => refusal(StatusCode::UNAUTHORIZED, "unauthorized"),
+                Refused::Unavailable => refusal(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            },
+        )?;
+    let sources = sources.ok_or_else(|| refusal(StatusCode::NOT_FOUND, "no_floor"))?;
+    Ok((caller, sources))
+}
+
+/// Who `caller` is to the floor `sources` keeps.
+fn floor_caller(
+    state: &GatewayState,
+    sources: Option<&Sources>,
+    caller: &CallerContext,
+) -> Result<FloorCaller, Refused> {
+    let has_desk = sources.is_some_and(|s| (s.desk)().is_some());
     let holds = holds_the_hub(
-        routes.state.identity_store.as_ref(),
+        state.identity_store.as_ref(),
         has_desk,
         caller.identity_id.as_deref(),
     );
-    let caller = FloorCaller::of(&caller, holds).map_err(|refused| match refused {
-        Refused::Unauthorized => refusal(StatusCode::UNAUTHORIZED, "unauthorized"),
-        Refused::Unavailable => refusal(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-    })?;
-    let sources = sources.ok_or_else(|| refusal(StatusCode::NOT_FOUND, "no_floor"))?;
-    Ok((caller, sources))
+    FloorCaller::of(caller, holds)
+}
+
+/// The floor as one person reads it, for what the Library's built-in feeds
+/// show of it: the same reads, and the same scope, as the Floor's own.
+pub(crate) struct PersonFloor<'a> {
+    state: &'a GatewayState,
+    sources: Sources,
+    caller: FloorCaller,
+}
+
+impl<'a> PersonFloor<'a> {
+    pub(crate) fn of(state: &'a GatewayState, caller: &CallerContext) -> Result<Self, String> {
+        let sources = Sources::installed().ok_or_else(|| {
+            "This hub keeps no floor, so it has no sessions, needs or plans to show.".to_string()
+        })?;
+        let caller =
+            floor_caller(state, Some(&sources), caller).map_err(|refused| match refused {
+                Refused::Unauthorized => "Desk isn't signed in to this hub as anyone.".to_string(),
+                Refused::Unavailable => "The hub couldn't check who's asking just now.".to_string(),
+            })?;
+        Ok(Self {
+            state,
+            sources,
+            caller,
+        })
+    }
+
+    /// What runs now, as the Floor shows it.
+    pub(crate) async fn working(&self, now: DateTime<Utc>) -> eyre::Result<Vec<floor::Work>> {
+        Ok(
+            view_of(self.state, &self.sources, &self.caller, now - RECENT, now)
+                .await?
+                .working,
+        )
+    }
+
+    /// What waits on the person now.
+    pub(crate) async fn needs(&self) -> eyre::Result<Vec<Need>> {
+        open_needs(self.state, &self.sources, &self.caller).await
+    }
+
+    /// Their plans' usage, as the Floor's plan cards read it.
+    pub(crate) async fn usage(&self, now: DateTime<Utc>) -> eyre::Result<UsageView> {
+        usage_for(self.state, &self.sources, &self.caller, now).await
+    }
 }
 
 #[derive(Deserialize)]
@@ -801,30 +858,51 @@ async fn floor_view(State(r): S, headers: HeaderMap, Query(q): Query<FloorQuery>
         return refusal(StatusCode::BAD_REQUEST, "bad_day");
     };
     let read = async {
-        let turns = turns(&r.state, &sources, &caller, day.min(now - RECENT)).await?;
-        let hand = hand_needs(&sources, &caller).await;
-        let needs = needs_of(&r.state, &sources, &caller, &turns, hand, now)?;
-        let scope = caller.scope();
-        let gists = sources.floor.store.gists(&scope).await.unwrap_or_else(|e| {
-            tracing::warn!(target: "floor", error = %format!("{e:#}"), "reading the gists failed");
-            floor::Gists::new()
-        });
-        let mut view = floor::view(&turns, needs, &gists, day, now);
-        view.went_ahead = line_went_ahead(&sources, &caller);
-        by_group(&sources, &caller, &mut view).await;
-        // One tile per piece of work: what was handed on is folded under
-        // the session it went on in.
-        if let Some(desk) = (sources.desk)().filter(|_| caller.personal) {
-            desk.fold_floor(&mut view, day);
-        }
+        let mut view = view_of(&r.state, &sources, &caller, day, now).await?;
         let happening = floor::happening(&view, now);
-        view.summary = sources.floor.gists.summary(&scope, happening, now).await;
+        view.summary = sources
+            .floor
+            .gists
+            .summary(&caller.scope(), happening, now)
+            .await;
         eyre::Ok(view)
     };
     match read.await {
         Ok(view) => Json(view).into_response(),
         Err(e) => failed(e),
     }
+}
+
+/// What `caller`'s floor shows from `day`, the start of their day, less the
+/// paragraph that sums it up.
+async fn view_of(
+    state: &GatewayState,
+    sources: &Sources,
+    caller: &FloorCaller,
+    day: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> eyre::Result<floor::FloorView> {
+    let turns = turns(state, sources, caller, day.min(now - RECENT)).await?;
+    let hand = hand_needs(sources, caller).await;
+    let needs = needs_of(state, sources, caller, &turns, hand, now)?;
+    let gists = sources
+        .floor
+        .store
+        .gists(&caller.scope())
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(target: "floor", error = %format!("{e:#}"), "reading the gists failed");
+            floor::Gists::new()
+        });
+    let mut view = floor::view(&turns, needs, &gists, day, now);
+    view.went_ahead = line_went_ahead(sources, caller);
+    by_group(sources, caller, &mut view).await;
+    // One tile per piece of work: what was handed on is folded under the
+    // session it went on in.
+    if let Some(desk) = (sources.desk)().filter(|_| caller.personal) {
+        desk.fold_floor(&mut view, day);
+    }
+    Ok(view)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -1153,7 +1231,7 @@ async fn decide(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Where {
+pub(crate) enum Where {
     Mac,
     Hub,
 }
@@ -1170,26 +1248,26 @@ struct LoginView {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ReadingView {
-    kind: PlanKind,
+pub(crate) struct ReadingView {
+    pub(crate) kind: PlanKind,
     #[serde(rename = "where")]
-    at: Where,
-    account: Option<String>,
+    pub(crate) at: Where,
+    pub(crate) account: Option<String>,
     /// Which of the hub's logins made it, by its key (a hash, never its
     /// credential): one card a login, never several mixed.
-    login: Option<String>,
-    plan: Option<String>,
-    windows: Vec<Window>,
-    observed_at: DateTime<Utc>,
+    pub(crate) login: Option<String>,
+    pub(crate) plan: Option<String>,
+    pub(crate) windows: Vec<Window>,
+    pub(crate) observed_at: DateTime<Utc>,
 }
 
 /// `GET /api/desk/usage`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct UsageView {
+pub(crate) struct UsageView {
     as_of: DateTime<Utc>,
     logins: Vec<LoginView>,
-    readings: Vec<ReadingView>,
+    pub(crate) readings: Vec<ReadingView>,
 }
 
 const PLAN_KINDS: [PlanKind; 2] = [PlanKind::Claude, PlanKind::Chatgpt];
@@ -1285,16 +1363,15 @@ fn current_readings(readings: Vec<Reading>, current: Option<&HashSet<String>>) -
         .collect()
 }
 
-async fn usage(State(r): S, headers: HeaderMap, Query(q): Query<TokenQuery>) -> Response {
-    let (caller, sources) = match reader(&r, &headers, q.token.as_deref()).await {
-        Ok(found) => found,
-        Err(refused) => return refused,
-    };
-    let readings = match sources.floor.store.readings().await {
-        Ok(readings) => readings,
-        Err(e) => return failed(e),
-    };
-    let keys = crate::gateway::login_vaults(&r.state)
+/// What `caller` is shown of their plans at `now`.
+async fn usage_for(
+    state: &GatewayState,
+    sources: &Sources,
+    caller: &FloorCaller,
+    now: DateTime<Utc>,
+) -> eyre::Result<UsageView> {
+    let readings = sources.floor.store.readings().await?;
+    let keys = crate::gateway::login_vaults(state)
         .iter()
         .flat_map(|v| v.list(None))
         .collect::<Vec<_>>();
@@ -1305,14 +1382,24 @@ async fn usage(State(r): S, headers: HeaderMap, Query(q): Query<TokenQuery>) -> 
         .and_then(|d| d.current_plan_keys())
         .map(|keys| keys.into_iter().collect());
     let readings = current_readings(readings, current.as_ref());
-    Json(usage_of(
+    Ok(usage_of(
         readings,
-        &signed_in(keys, &caller),
+        &signed_in(keys, caller),
         mac.as_ref(),
-        &caller,
-        Utc::now(),
+        caller,
+        now,
     ))
-    .into_response()
+}
+
+async fn usage(State(r): S, headers: HeaderMap, Query(q): Query<TokenQuery>) -> Response {
+    let (caller, sources) = match reader(&r, &headers, q.token.as_deref()).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+    match usage_for(&r.state, &sources, &caller, Utc::now()).await {
+        Ok(view) => Json(view).into_response(),
+        Err(e) => failed(e),
+    }
 }
 
 /// What Check now reads: the caller's plan logins, of one kind when said.

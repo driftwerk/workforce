@@ -186,7 +186,9 @@ fn given(answer: &Value) -> Result<Frame, String> {
     ))
 }
 
-fn built(columns: Vec<Column>, raw: impl Iterator<Item = Vec<Value>>) -> Frame {
+/// A frame of `columns` from `raw` rows, each cell coerced to its column's type
+/// and the rows cut at the limits.
+pub fn built(columns: Vec<Column>, raw: impl Iterator<Item = Vec<Value>>) -> Frame {
     let mut nulled = 0;
     let mut bytes = serde_json::to_vec(&columns).map_or(0, |b| b.len());
     let mut rows = Vec::new();
