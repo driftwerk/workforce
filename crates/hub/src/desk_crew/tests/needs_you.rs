@@ -142,6 +142,16 @@ async fn a_sessions_question_is_one_item_one_card_and_one_popup() {
     .await;
 }
 
+/// Waits until `crew`'s loop over the open items, stopped, has ended.
+async fn looks_ended(crew: &CrewHub) {
+    eventually("its last look at the items ended", async || {
+        crew.items_looped
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .then_some(())
+    })
+    .await;
+}
+
 /// A snooze settles the popup and hides the item until it wakes; Wake
 /// brings it back. Not needed any more is taken back by Undo, its boss told
 /// each time; and the boss closing it settles its popup at the next look.
@@ -149,12 +159,16 @@ async fn a_sessions_question_is_one_item_one_card_and_one_popup() {
 async fn snoozing_dismissing_and_undoing_settle_and_keep_the_popup_right() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (_overseer, crew, d, _llm) = overseeing(
+        let d = desk(pool, dir.path()).await;
+        let stop = CancellationToken::new();
+        let (_overseer, crew, d, _llm) = overseeing_until(
             dir.path(),
-            pool,
+            d,
             "ok",
             "[oversight]\nenabled = true\nlevel = \"suggest\"\n",
             &[],
+            FAST,
+            stop.clone(),
         )
         .await;
         let item = asked(
@@ -205,6 +219,10 @@ async fn snoozing_dismissing_and_undoing_settle_and_keep_the_popup_right() {
             (popups(other.id).await == 1).then_some(())
         })
         .await;
+        // A look at the items settles popups too: the last one ends before
+        // this one closes, so only the call below settles its popup.
+        stop.cancel();
+        looks_ended(&crew).await;
         d.store()
             .item_close(
                 other.id,
@@ -317,9 +335,9 @@ async fn setting_a_sessions_question_aside_dismisses_it_for_good() {
 
 /// Two hubs on one database: a question one has given the person is
 /// neither posted nor popped up again by the other, and both settling its
-/// popup at once settle it once. The second hub's loops are stopped from
-/// the start, and the first's before the item closes: each look at the
-/// items settles popups too, and would settle this one first.
+/// popup at once settle it once. Both hubs' loops have ended before the item
+/// closes: each look at the items settles popups too, and would settle
+/// this one first.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_hubs_make_one_item_one_popup_and_settle_it_once() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -377,12 +395,7 @@ async fn two_hubs_make_one_item_one_popup_and_settle_it_once() {
 
         stop.cancel();
         for c in [&crew, &crew2] {
-            eventually("its last look at the items ended", async || {
-                c.items_looped
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                    .then_some(())
-            })
-            .await;
+            looks_ended(c).await;
         }
         assert_eq!(popups(item.id).await, 1, "still one, and open");
         d.store()
