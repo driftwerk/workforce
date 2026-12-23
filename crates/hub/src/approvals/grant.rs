@@ -23,6 +23,10 @@
 //! - A newer ask for the same skill lapses the ones it replaces.
 //! - No run resumes from it, nothing trusts it for the day, and Slack never
 //!   carries it.
+//! - A skill that reads the person's bank (DW-1084) is allowed only on its
+//!   card in their Desk, ticking the accounts it may read
+//!   ([`super::bank`]): every other answer but No refuses, and it is never
+//!   allowed for everyone.
 
 use std::sync::Arc;
 
@@ -45,6 +49,9 @@ use crate::skill_consent::{Consent, Refusal, Surface, ToolsAsk};
 /// skill's name has no `_`), so no call an agent makes, held for approval,
 /// is ever taken for one.
 pub const TOOL: &str = "skill_grant.ask";
+
+/// What any Allow of a bank skill's ask but its card's says.
+pub const TICK_ON_CARD: &str = "Tick the accounts it may read on its card in Desk, then Allow.";
 
 /// How long a grant ask stays answerable.
 const LIVES: TimeDelta = TimeDelta::days(7);
@@ -104,6 +111,13 @@ impl Ask {
             .flatten()
     }
 
+    /// Whether it asks to read the person's bank.
+    pub fn reads_bank(&self) -> bool {
+        self.tools
+            .iter()
+            .any(|t| workforce_common::connector_binding::is_personal(&t.tool))
+    }
+
     /// Whether everything it may do only reads.
     pub fn reads_only(&self) -> bool {
         self.hosts.is_empty() && self.tools.iter().all(|t| t.reads)
@@ -134,9 +148,13 @@ impl Ask {
     pub fn lines(&self) -> Vec<String> {
         let tools = self.tools.iter().map(|t| {
             let does = t.does.trim().trim_end_matches('.');
-            let how = match t.reads {
-                true => "only reads",
-                false => "can change things",
+            let how = match (
+                workforce_common::connector_binding::is_personal(&t.tool),
+                t.reads,
+            ) {
+                (true, _) => "reads your bank: only the accounts you tick",
+                (false, true) => "only reads",
+                (false, false) => "can change things",
             };
             match does.is_empty() {
                 true => format!("• {} ({how})", t.tool),
@@ -147,6 +165,10 @@ impl Ask {
             true => None,
             false => Some(format!("It can also reach {}.", self.hosts.join(", "))),
         };
+        let bank = self.reads_bank().then(|| {
+            "It reads only the bank accounts you tick, and what it reads stays between you and it."
+                .to_string()
+        });
         std::iter::once("It may use:".to_string())
             .chain(tools)
             .chain(std::iter::once(
@@ -157,6 +179,7 @@ impl Ask {
                 .to_string(),
             ))
             .chain(reach)
+            .chain(bank)
             .chain(std::iter::once(format!("Who can use it: {}.", self.reach)))
             .collect()
     }
@@ -191,7 +214,12 @@ impl Ask {
                     FieldKind::Tag,
                 ),
                 ViewField::new("Who can use it", &self.reach, FieldKind::Text),
-            ],
+            ]
+            .into_iter()
+            .chain(self.reads_bank().then(|| {
+                ViewField::new("Your bank", "Only the accounts you tick", FieldKind::Text)
+            }))
+            .collect(),
             undo: Undo::Undoable,
         }
     }
@@ -319,10 +347,15 @@ pub async fn raise(
             Refusal::Denied("This hub keeps no approvals, so it can't ask.".into())
         })?;
     let asked = Consent::for_service(svc, person, Surface::Approval).tools_ask(skill)?;
-    if asked.standing.held() {
+    let ask = Ask::read(&asked);
+    if ask.reads_bank() {
+        bank_standing(person, skill)?;
+    }
+    let bank_held =
+        !ask.reads_bank() || crate::skill_bank::held_now(person, skill, &asked.contract).await;
+    if asked.standing.held() && bank_held {
         return Ok(Raised::Held);
     }
-    let ask = Ask::read(&asked);
     let reason = ask.reason(&crate::desk_crew::name_of(svc));
     let unkept = |e: eyre::Report| Refusal::Denied(format!("The ask couldn't be kept: {e:#}"));
     let row = match waiting(store.as_ref(), person, &ask, &reason).map_err(unkept)? {
@@ -343,6 +376,19 @@ pub async fn raise(
         request_id: row.request_id,
         shown,
     })
+}
+
+/// Why `person` can't let `skill` read their bank, if they can't: this hub
+/// keeps no bank grants, or the skill doesn't stand to hold one.
+pub(crate) fn bank_standing(person: &str, skill: &str) -> Result<(), Refusal> {
+    if crate::skill_bank::installed().is_none() {
+        return Err(Refusal::Denied(crate::skill_bank::NO_STORE.into()));
+    }
+    let installed = crate::wasm_skill_tools::global_skill_store()
+        .and_then(|store| store.get_installed(skill))
+        .ok_or_else(|| Refusal::Denied(format!("No skill named `{skill}` is installed.")))?;
+    crate::skill_bank::standing(&installed, person)
+        .map_err(|unfit| Refusal::Denied(unfit.words(skill)))
 }
 
 /// Whether the person's `choice` grants, and for everyone: none for No.
@@ -387,7 +433,7 @@ pub(crate) fn check(
     person: &str,
     choice: PermissionChoice,
 ) -> Result<Option<Granting>, DecideError> {
-    granting(choice)?
+    off_card(row, granting(choice)?)?
         .map(|shared| {
             checked(
                 Consent::for_service(svc, person, Surface::Approval),
@@ -399,9 +445,18 @@ pub(crate) fn check(
         .transpose()
 }
 
+/// `shared`, what an answer to `row` grants, unless it allows a bank
+/// skill: only its card allows that, the accounts it may read ticked.
+fn off_card(row: &PendingApproval, shared: Option<bool>) -> Result<Option<bool>, DecideError> {
+    match shared.is_some() && Ask::of_row(row).is_some_and(|ask| ask.reads_bank()) {
+        true => Err(DecideError::NotOffered(TICK_ON_CARD)),
+        false => Ok(shared),
+    }
+}
+
 /// [`check`] of an Allow, for everyone when `shared`, by the person
 /// `consent` is of, on `row`, raised by `agent`.
-fn checked(
+pub(super) fn checked(
     consent: Consent,
     row: &PendingApproval,
     shared: bool,
@@ -451,9 +506,15 @@ fn refused(request_id: &str, skill: &str, refusal: Refusal) -> DecideError {
     }
 }
 
-/// The answers `person` is offered on a grant ask, as the card shows them.
-pub(crate) fn offered(svc: &AgentService, person: &str) -> Value {
-    json!({ "everyone": crate::authz::is_admin(svc, person) })
+/// The answers `person` is offered on `row`, a grant ask, as the card shows
+/// them: a bank skill's is answered with the accounts ticked, never for
+/// everyone.
+pub(crate) fn offered(svc: &AgentService, person: &str, row: &PendingApproval) -> Value {
+    let bank = Ask::of_row(row).is_some_and(|ask| ask.reads_bank());
+    json!({
+        "everyone": !bank && crate::authz::is_admin(svc, person),
+        "bank": bank,
+    })
 }
 
 #[cfg(test)]
@@ -639,6 +700,51 @@ mod tests {
         granting.make().unwrap();
         assert!(held());
         assert!(checked(h.consent("alice", true), &row, true, "Desk").is_ok());
+    }
+
+    fn bank_ask() -> Ask {
+        let mut asked = asked();
+        asked.permissions[1].tool = "bank.transactions".into();
+        Ask::of(&asked, |_| true)
+    }
+
+    #[test]
+    fn a_bank_skills_card_says_it_reads_only_the_ticked_accounts() {
+        let ask = bank_ask();
+        assert!(ask.reads_bank());
+        assert!(!Ask::of(&asked(), |_| true).reads_bank());
+        let lines = ask.lines();
+        assert!(lines.contains(
+            &"• bank.transactions (reads your bank: only the accounts you tick)".to_string()
+        ));
+        assert!(lines.contains(
+            &"It reads only the bank accounts you tick, and what it reads stays between you and it."
+                .to_string()
+        ));
+        assert!(ask
+            .view()
+            .fields
+            .iter()
+            .any(|f| f.value == "Only the accounts you tick"));
+    }
+
+    /// Every answer but its card's that allows a bank skill is refused, the
+    /// Needs you item's, Approve all's, Slack's and an admin's for everyone
+    /// alike; No stays possible.
+    #[test]
+    fn a_bank_skill_is_allowed_only_on_its_card() {
+        let mut row = super::super::store::pending_fixture("r1");
+        row.tool_name = TOOL.into();
+        row.tool_input = serde_json::to_value(bank_ask()).unwrap();
+        for shared in [Some(false), Some(true)] {
+            assert!(matches!(
+                off_card(&row, shared),
+                Err(DecideError::NotOffered(TICK_ON_CARD))
+            ));
+        }
+        assert_eq!(off_card(&row, None).unwrap(), None);
+        row.tool_input = serde_json::to_value(Ask::of(&asked(), |_| true)).unwrap();
+        assert_eq!(off_card(&row, Some(true)).unwrap(), Some(true));
     }
 
     #[test]

@@ -22,8 +22,9 @@ use workforce_core::policy::PolicyDecision;
 use workforce_core::types::AgentId;
 use workforce_identity::store::IdentityStore;
 use workforce_policy::engine::PolicyEngine;
+use workforce_skills::adapters::bank::scope::{self as bank_scope, Granted};
 use workforce_wasm_runtime::manifest::{
-    host_matches_allowlist, is_denied_tool, ManifestPermission,
+    host_matches_allowlist, is_denied_family, ManifestPermission,
 };
 use workforce_wasm_runtime::types::{SkillCallContext, SkillToolInvoker};
 
@@ -69,6 +70,8 @@ pub struct HubSkillToolInvoker {
     workspace: Option<std::path::PathBuf>,
     /// Where a policy ask is routed and its approvers told.
     approvals: Option<Approvals>,
+    /// What a bank read is checked against, when not the hub's own.
+    bank: Option<crate::skill_bank::SkillBank>,
 }
 
 /// The agent's approval router, late-bound as the service's is, and the
@@ -98,7 +101,14 @@ impl HubSkillToolInvoker {
             connectors: None,
             workspace: None,
             approvals: None,
+            bank: None,
         }
+    }
+
+    /// Checks a skill's bank reads against `bank` in place of the hub's.
+    pub fn with_skill_bank(mut self, bank: crate::skill_bank::SkillBank) -> Self {
+        self.bank = Some(bank);
+        self
     }
 
     /// Route a skill's inner call that policy asks about as the agent's own
@@ -240,7 +250,7 @@ impl HubSkillToolInvoker {
         let tool = permission.tool.as_str();
         let actor = format!("wasm-skill:{}", ctx.skill_name);
 
-        if is_denied_tool(tool) || is_wasm_skill_tool(tool) {
+        if is_denied_family(tool) || is_wasm_skill_tool(tool) {
             tracing::warn!(
                 target: "sentinel.audit",
                 actor = %actor, tool = %tool, user = ?ctx.user_id,
@@ -563,10 +573,30 @@ impl HubSkillToolInvoker {
             .connectors
             .as_ref()
             .and_then(|c| c.snapshot().block_reason(tool).map(str::to_string))
-            .or_else(|| crate::personal_access::refusal(tool).map(str::to_string))
         {
             return envelope(false, Value::Null, Some(reason));
         }
+        let bank = self
+            .bank
+            .clone()
+            .unwrap_or_else(crate::skill_bank::SkillBank::hub);
+        let granted = match workforce_common::connector_binding::is_personal(tool) {
+            true => match bank
+                .authorize(&ctx.skill_name, ctx.user_id.as_deref())
+                .await
+            {
+                Ok(granted) => Some(granted),
+                Err(why) => {
+                    tracing::warn!(
+                        target: "sentinel.audit",
+                        actor = %actor, tool = %tool, user = ?ctx.user_id,
+                        "skill tool invocation denied: the skill may not read the person's bank now"
+                    );
+                    return envelope(false, Value::Null, Some(why));
+                }
+            },
+            false => None,
+        };
         if let Some(refused) = self.computer_refusal(ctx, tool, &args) {
             return envelope(false, Value::Null, Some(refused));
         }
@@ -577,10 +607,15 @@ impl HubSkillToolInvoker {
                 Some(format!("no tool named '{tool}' is registered")),
             );
         };
+        workforce_agent::personal::calling(tool);
         let mut attempt = 1;
         let outcome = loop {
             let started = std::time::Instant::now();
-            let result = tokio::time::timeout(TOOL_TIMEOUT, registered.execute(args.clone())).await;
+            let result = tokio::time::timeout(
+                TOOL_TIMEOUT,
+                under(granted.clone(), registered.execute(args.clone())),
+            )
+            .await;
             let elapsed_ms = started.elapsed().as_millis() as u64;
             // A timeout may have executed, so it is never retried; only the
             // typed refusal signal is — prose about rate limits proves nothing
@@ -616,7 +651,19 @@ impl HubSkillToolInvoker {
             }
             break result_envelope(result);
         };
+        if let (Some(granted), Some(person)) = (granted.as_deref(), ctx.user_id.as_deref()) {
+            bank.audit_reads(person, &ctx.skill_name, tool, granted)
+                .await;
+        }
         outcome
+    }
+}
+
+/// `fut` under a skill's bank grant, when it reads the bank.
+async fn under<F: std::future::Future>(granted: Option<Arc<Granted>>, fut: F) -> F::Output {
+    match granted {
+        Some(granted) => bank_scope::within(granted, fut).await,
+        None => fut.await,
     }
 }
 
@@ -1034,58 +1081,186 @@ mod tests {
         assert!(elsewhere.is_ok(), "{elsewhere:?}");
     }
 
-    /// A skill never reads the person's bank: not from Slack, not from a job
-    /// that names the bank and answers in Desk, not from a workflow step; and
-    /// were its manifest gate passed, the call itself is refused off Desk.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_skill_never_reaches_the_person_s_bank() {
-        use workforce_agent::runner::{
-            ToolWhitelist, CURRENT_AUTOMATED_ORIGIN, CURRENT_DESK, TOOL_WHITELIST,
+    /// Reads the account it is asked for, as the bank adapter does: refused
+    /// before the bank under a grant that didn't tick it.
+    struct Bank;
+
+    #[async_trait]
+    impl Tool for Bank {
+        fn name(&self) -> &str {
+            "bank.transactions"
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn input_schema(&self) -> Value {
+            serde_json::json!({ "type": "object" })
+        }
+        async fn execute(&self, input: Value) -> eyre::Result<ToolResult> {
+            let account = input["account"].as_str().unwrap_or_default();
+            Ok(match bank_scope::read("natwest", account) {
+                Ok(()) => ToolResult::success(serde_json::json!([{ "amount": -12 }]), 0),
+                Err(e) => ToolResult::failure(e.to_string(), 0),
+            })
+        }
+    }
+
+    /// A bank whose person, `person-1`, owns the skill `enabler`, made here
+    /// and theirs alone, its grant (when `ticked`) for those accounts.
+    async fn skill_bank(
+        ticked: &[&str],
+    ) -> (
+        tempfile::TempDir,
+        crate::skill_bank::SkillBank,
+        Arc<crate::skill_bank::MemoryBankGrants>,
+    ) {
+        use crate::skill_bank::{BankGrants, TickedAccount};
+        let (dir, skills) = crate::skill_access::testing::store_with(&[(
+            "enabler",
+            workforce_wasm_runtime::SkillOwnership::owned(
+                "person-1",
+                workforce_core::access::Visibility::Private,
+            ),
+            Vec::new(),
+        )]);
+        let grants = Arc::new(crate::skill_bank::MemoryBankGrants::default());
+        if !ticked.is_empty() {
+            let contract = skills
+                .get_installed("enabler")
+                .unwrap()
+                .contract_fingerprint();
+            let accounts: Vec<TickedAccount> = ticked
+                .iter()
+                .map(|account| TickedAccount {
+                    connection: "natwest".into(),
+                    account: account.to_string(),
+                    label: "Current".into(),
+                })
+                .collect();
+            grants
+                .grant("person-1", "enabler", &contract, &accounts)
+                .await
+                .unwrap();
+        }
+        let bank = crate::skill_bank::SkillBank {
+            grants: Some(Arc::clone(&grants) as Arc<dyn BankGrants>),
+            skills: Some(skills),
         };
+        (dir, bank, grants)
+    }
+
+    fn person_ctx() -> SkillCallContext {
+        SkillCallContext {
+            user_id: Some("person-1".into()),
+            ..ctx()
+        }
+    }
+
+    fn in_dm(attended: bool) -> Option<workforce_common::channels::desk::DeskScope> {
         use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget};
-        let registry = Arc::new(ToolRegistry::new());
-        registry.register(Arc::new(Named("bank.transactions")));
-        let invoker = Arc::new(invoker_with(registry));
-        let job_desk = DeskScope {
+        Some(DeskScope {
             target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, "desk", None, false),
-            attended: false,
+            attended,
             relayed: false,
             relayed_by: None,
             owner: "person-1".into(),
+        })
+    }
+
+    /// A skill reads the person's bank only where the person is, or on work
+    /// naming the skill alone, and only once they let it: never from Slack,
+    /// a workflow step, a job naming only the bank, or with no grant.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skill_reaches_the_bank_only_where_and_as_its_person_allowed() {
+        use workforce_agent::runner::{
+            with_desk, ToolWhitelist, CURRENT_AUTOMATED_ORIGIN, TOOL_WHITELIST,
         };
-        let refused = {
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register(Arc::new(Bank));
+        let (_dir, bank, _) = skill_bank(&[]).await;
+        let invoker = Arc::new(invoker_with(registry).with_skill_bank(bank));
+        let args = serde_json::json!({ "account": "acc_1" });
+        let refusals = {
             let invoker = Arc::clone(&invoker);
+            let args = args.clone();
             tokio::task::spawn_blocking(move || {
                 let permission = permission("bank.transactions", &[]);
-                let args = serde_json::json!({});
-                let slack = invoker.invoke(&ctx(), &permission, &args);
-                let job = CURRENT_DESK.sync_scope(Some(job_desk), || {
+                let slack = invoker.invoke(&person_ctx(), &permission, &args);
+                let job = workforce_agent::runner::CURRENT_DESK.sync_scope(in_dm(false), || {
                     TOOL_WHITELIST.sync_scope(
                         ToolWhitelist::for_own_session(&["bank".to_string()]),
-                        || invoker.invoke(&ctx(), &permission, &args),
+                        || invoker.invoke(&person_ctx(), &permission, &args),
                     )
                 });
                 let step = CURRENT_AUTOMATED_ORIGIN.sync_scope("workflow".into(), || {
-                    invoker.invoke(&ctx(), &permission, &args)
+                    invoker.invoke(&person_ctx(), &permission, &args)
                 });
-                [slack, job, step]
+                let nobody = workforce_agent::runner::CURRENT_DESK
+                    .sync_scope(in_dm(true), || invoker.invoke(&ctx(), &permission, &args));
+                [slack, job, step, nobody]
             })
             .await
             .unwrap()
         };
-        for outcome in refused {
-            assert!(outcome.unwrap_err().contains("never be granted"));
-        }
-        for origin in [None, Some("workflow")] {
-            let context = ctx();
-            let run = invoker.run(&context, "bank.transactions", serde_json::json!({}));
-            let out = match origin {
-                Some(o) => CURRENT_AUTOMATED_ORIGIN.scope(o.into(), run).await,
-                None => run.await,
-            };
+        for outcome in refusals {
+            let out = outcome.unwrap();
             assert_eq!(out["success"], false, "{out}");
             assert!(out["output"].is_null(), "{out}");
         }
+        let ungranted = with_desk(
+            in_dm(true),
+            invoker.run(&person_ctx(), "bank.transactions", args),
+        )
+        .await;
+        assert!(
+            ungranted["error"]
+                .as_str()
+                .unwrap()
+                .contains("wasm_skill.ask_grant"),
+            "{ungranted}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_granted_skill_reads_only_its_ticked_accounts_until_revoked() {
+        use crate::skill_bank::BankGrants;
+        use workforce_agent::runner::with_desk;
+        let registry = Arc::new(ToolRegistry::new());
+        registry.register(Arc::new(Bank));
+        let (_dir, bank, grants) = skill_bank(&["acc_1"]).await;
+        let invoker = invoker_with(registry).with_skill_bank(bank);
+        let read = |account: &str| {
+            with_desk(
+                in_dm(true),
+                invoker.run(
+                    &person_ctx(),
+                    "bank.transactions",
+                    serde_json::json!({ "account": account }),
+                ),
+            )
+        };
+        let ticked = read("acc_1").await;
+        assert_eq!(ticked["success"], true, "{ticked}");
+        assert_eq!(ticked["output"][0]["amount"], -12);
+        assert!(
+            grants
+                .held("person-1", "enabler")
+                .await
+                .unwrap()
+                .unwrap()
+                .last_read_at
+                .is_some(),
+            "the read is noted"
+        );
+        let unticked = read("acc_2").await;
+        assert_eq!(unticked["success"], false);
+        assert_eq!(
+            unticked["error"],
+            workforce_skills::adapters::bank::scope::NOT_TICKED
+        );
+        assert!(grants.revoke("person-1", "enabler").await.unwrap());
+        let revoked = read("acc_1").await;
+        assert_eq!(revoked["success"], false, "a revoke holds on the next call");
     }
 
     #[tokio::test(flavor = "multi_thread")]

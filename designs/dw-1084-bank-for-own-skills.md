@@ -31,7 +31,7 @@ So no unattended skill of the person's own can read their bank. A monthly expens
 ## What changes, in one picture
 
 ```
-agent ── wasm_skill.ask_grant{skill} ──▶ grant::raise ──▶ approval row "skill_grant.bank"
+agent ── wasm_skill.ask_grant{skill} ──▶ grant::raise ──▶ approval row "skill_grant.ask" (reads_bank)
                                                                │ (no account names in it)
 Desk card ── GET  /api/approvals/{id}/bank ──▶ the person's accounts, live (paired Desk only)
           └─ POST /api/approvals/{id}/bank {accounts} ──▶ claim first-wins ─▶ tools grant (vault)
@@ -75,11 +75,7 @@ That last rule means the skill was built or installed from the person's own work
 
 ### The ask
 
-`grant::Ask` keeps its shape. `Ask::reads_bank()` is true when one of its tools is a personal connector's (`connector_binding::is_personal`). Such an ask is kept under its own tool name, `grant::BANK_TOOL = "skill_grant.bank"`, so every surface can tell it apart from a plain tools ask.
-
-`Ask::of_row` reads both names.
-- `approvals::resumes` excludes `BANK_TOOL`, as it excludes `TOOL`. So nothing resumes from it.
-- The trust offer (`trust::offered`) never covers it.
+`grant::Ask` keeps its shape, and its row keeps the tool name `grant::TOOL`, so every path that already treats a grant ask apart (no resume, no trust for the day, never Slack) treats a bank ask the same. `Ask::reads_bank()` is true when one of its tools is a personal connector's (`connector_binding::is_personal`), read from the row the hub wrote; every surface that must tell a bank ask apart asks it.
 
 `grant::raise` answers `Held` for a bank skill only when two things are both true:
 - its tools grant stands (`asked.standing.held()`);
@@ -95,7 +91,7 @@ Otherwise it raises the bank ask.
 
 | Path | Outcome |
 |---|---|
-| `POST /api/approvals/{id}/decision` with Allow; `POST /api/approvals/decisions`, including Approve all and trust-for-today | `grant::check` refuses: `NotOffered("Tick the accounts it may read on its card in Desk, then Allow.")`. No stays possible. |
+| `POST /api/approvals/{id}/decision` with Allow; `POST /api/approvals/decisions`, including Approve all and trust-for-today | `grant::check` refuses (`off_card`): `NotOffered("Tick the accounts it may read on its card in Desk, then Allow.")`. No stays possible. |
 | Needs you item | Offers No only (`CardAsks::Bank`). A typed "Allow" is refused with the same words. |
 | Floor (`desk_floor` decide_many) | Refused, as above. |
 | Slack | `Decider::Slack` is refused ("Decide this in Desk."), as for `TOOL`. |
@@ -112,7 +108,7 @@ Otherwise it raises the bank ask.
 
 Who may call them: `person_of` resolves the caller, and two more things must hold:
 - the caller must be a **paired Desk device** (`CallerContext.device_id`). A web JWT, the hub's static token or any other token is refused: "Allow it in Desk.";
-- the row must be a pending `BANK_TOOL` row, and the caller must be its requester and its approver (`Decider::Person(...).eligible`).
+- the row must be a pending grant ask that reads the bank, and the caller must be its requester and its approver (`Decider::Person(...).eligible`).
 
 `GET` answers `{question, lines, accounts: [{connection, account, name, number, kind, currency}]}`.
 - The accounts are read live, as the person, through the bank adapter's `BankSkill::choices()`.
@@ -164,11 +160,14 @@ This sits beside `why_not` and has the same shape. The place rules stay, and the
 5. A watched turn may read.
 6. Unattended work, such as a reminder or job in their DM, may read only when its `tools` name this skill. Beside the skill they may name nothing but bank tools and `memory`, the `ONLY_BANK` rule in words for skills. So nothing in the run could carry what the skill hands back to another service.
 
-## 5. The gate: `skill_bank::authorize`
+## 5. The gate: `skill_bank::SkillBank::authorize`
 
 ```rust
-pub async fn authorize(skill: &str, person: Option<&str>) -> Result<Arc<Granted>, String>
+pub struct SkillBank { pub grants: Option<Arc<dyn BankGrants>>, pub skills: Option<Arc<WasmSkillStore>> }
+impl SkillBank { pub async fn authorize(&self, skill: &str, person: Option<&str>) -> Result<Arc<Granted>, String> }
 ```
+
+`SkillBank::hub()` reads the hub's installed grants and skills; the invoker takes another with `with_skill_bank` (its tests).
 
 It checks these in order, failing closed:
 1. a person is in scope;

@@ -230,6 +230,14 @@ async fn allow(
         let service = state.registry.get(&agent).ok_or_else(|| {
             ConversationError::NotFound("The agent that made it isn't here any more.".into())
         })?;
+        if crate::wasm_skill_tools::global_skill_store()
+            .and_then(|skills| skills.get_installed(&skill))
+            .is_some_and(|installed| crate::skill_bank::reads_bank(&installed.manifest))
+        {
+            return Err(ConversationError::Invalid(
+                "A feed never reads your bank.".into(),
+            ));
+        }
         let raised = grant::raise(&service, &person, &skill, grant::Asking::Floor)
             .await
             .map_err(|refusal| ConversationError::Invalid(refusal.to_string()))?;
@@ -240,19 +248,19 @@ async fn allow(
             }
             grant::Raised::Asked { request_id, .. } => request_id,
         };
-        let ask = service
+        let (row, ask) = service
             .pending_approval_store
             .read()
             .clone()
             .and_then(|kept| kept.get(&request_id).ok().flatten())
-            .and_then(|row| grant::Ask::of_row(&row))
+            .and_then(|row| grant::Ask::of_row(&row).map(|ask| (row, ask)))
             .ok_or_else(|| ConversationError::Internal("The ask couldn't be read.".into()))?;
         Ok::<_, ConversationError>(Json(json!({
             "ask": {
                 "request_id": request_id,
                 "question": ask.question(&crate::desk_crew::name_of(&service)),
                 "lines": ask.lines(),
-                "everyone": grant::offered(&service, &person)["everyone"],
+                "everyone": grant::offered(&service, &person, &row)["everyone"],
             }
         })))
     }

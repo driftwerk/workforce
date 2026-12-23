@@ -65,7 +65,8 @@ impl AskGrantTool {
                 "said": match shown {
                     true => format!(
                         "It is an Allow card in your chat with them now, and in their Needs you \
-                         list: they answer it Allow or No. When they allow it, {skill} may use \
+                         list: they answer it Allow or No, ticking first the accounts a skill that reads \
+                         their bank may read. When they allow it, {skill} may use \
                          its tools and its feeds are fetched again. Tell them in a sentence \
                          what it's for; never ask them to type a command."
                     ),

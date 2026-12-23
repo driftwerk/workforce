@@ -798,6 +798,9 @@ impl Consent {
         if permission.is_none() && shares.len() == skill.shares().len() {
             return Ok(outcome(ShareChange::NotShared));
         }
+        if permission.is_some() {
+            widening::<R>(skill_name, &self.uid)?;
+        }
         registry
             .set_access(skill_name, AccessWrite::kept(skill.visibility(), shares))
             .map_err(|e| Refusal::Denied(format!("Could not update sharing: {e}")))?;
@@ -926,6 +929,9 @@ impl Consent {
         registry
             .fixed_reach(&skill, visibility)
             .map_or(Ok(()), Err)?;
+        if visibility != Visibility::Private {
+            widening::<R>(skill_name, &self.uid)?;
+        }
         registry
             .set_access(
                 skill_name,
@@ -1023,6 +1029,21 @@ pub struct TransferBy<'a> {
 /// that moves ownership — never a share beforehand, which the owner-is-never-a-
 /// grantee rule refuses while they still own it. A skill nobody owned has no
 /// outgoing owner, so there is nothing to keep and the outcome says so.
+/// Checks a change letting others reach `skill_name`, by `actor`, against
+/// the bank grants anyone holds on it ([`crate::skill_bank::reach_change`]):
+/// a WASM skill's alone, as no other kind reads the bank.
+pub(crate) fn widening<R: SkillRegistry + ?Sized>(
+    skill_name: &str,
+    actor: &str,
+) -> Result<(), Refusal> {
+    match R::KIND {
+        SkillKind::Wasm => {
+            crate::skill_bank::reach_change_blocking(skill_name, actor).map_err(Refusal::Denied)
+        }
+        SkillKind::External => Ok(()),
+    }
+}
+
 pub(crate) fn transfer_skill<R: SkillRegistry + ?Sized>(
     registry: &R,
     caller: &SkillCaller,
@@ -1043,6 +1064,7 @@ pub(crate) fn transfer_skill<R: SkillRegistry + ?Sized>(
             recipient.display
         )));
     }
+    widening::<R>(skill_name, by.actor)?;
     let previous_owner = skill.owner().map(str::to_string);
     let kept = keep
         .keeps_manage()

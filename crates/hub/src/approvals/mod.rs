@@ -9,8 +9,10 @@
 //! are re-executed deterministically by a fresh turn ([`resume`]). A background
 //! [`sweeper`] expires lapsed requests. A person may trust an agent with an
 //! undoable action for the rest of their day ([`trust`]). A person's grant
-//! of a skill's tools is asked the same way ([`grant`]).
+//! of a skill's tools is asked the same way ([`grant`]), and one letting a
+//! skill of theirs read their bank is allowed only on its card ([`bank`]).
 
+pub(crate) mod bank;
 pub(crate) mod card;
 pub mod decide;
 pub mod grant;

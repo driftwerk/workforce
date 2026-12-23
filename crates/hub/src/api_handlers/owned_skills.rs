@@ -136,6 +136,9 @@ pub(super) fn put_shares<R: SkillRegistry + ?Sized>(
     unfixed(registry, &skill, skill.visibility())?;
     let shares = validate_grants(body.shares, skill.owner()).map_err(ApiError::bad_request)?;
     let count = shares.len();
+    if count > 0 {
+        widening::<R>(name, caller)?;
+    }
     registry
         .set_access(name, AccessWrite::kept(skill.visibility(), shares))
         .map_err(|e| ApiError::internal(format!("updating shares: {e}")))?;
@@ -168,6 +171,9 @@ pub(super) fn put_visibility<R: SkillRegistry + ?Sized>(
         ))
     })?;
     unfixed(registry, &skill, visibility)?;
+    if visibility != Visibility::Private {
+        widening::<R>(name, caller)?;
+    }
     registry
         .set_access(name, AccessWrite::kept(visibility, skill.shares().to_vec()))
         .map_err(|e| ApiError::internal(format!("updating visibility: {e}")))?;
@@ -239,6 +245,12 @@ pub(super) fn put_owner<R: SkillRegistry + ?Sized>(
 /// A refused consent operation in HTTP terms: a request naming somebody who
 /// cannot be given the skill is the requester's to correct, and every other
 /// refusal is about their standing or the hub's.
+/// [`crate::skill_consent::widening`] of `name`, by `caller`, in HTTP terms.
+fn widening<R: SkillRegistry + ?Sized>(name: &str, caller: &SkillCaller) -> Result<(), ApiError> {
+    crate::skill_consent::widening::<R>(name, caller.user.as_deref().unwrap_or("admin-token"))
+        .map_err(refusal)
+}
+
 fn refusal(refusal: crate::skill_consent::Refusal) -> ApiError {
     use crate::skill_consent::Refusal as R;
     match &refusal {
