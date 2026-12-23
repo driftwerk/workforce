@@ -319,7 +319,7 @@ impl CrewHub {
             .ok_or(ItemRefused::Closed)?;
         let said = format!(
             "The person left this to you to decide: {}. Decide it, carry it out (for a session's question, answer it with crew.send reply_to), and tell them what you chose.",
-            crate::boss::notices::quoted_own(&closed.headline(), "their item")
+            crate::boss::notices::quoted_item(&closed, &closed.headline(), "their item")
         );
         let how = format!(
             "delegated:{}",
@@ -375,7 +375,7 @@ impl CrewHub {
         }
         let said = format!(
             "The person took back what they did with {}: it waits on them again. Don't act on their earlier answer.",
-            crate::boss::notices::quoted_own(&item.headline(), "their item")
+            crate::boss::notices::quoted_item(item, &item.headline(), "their item")
         );
         let how = format!(
             "item:{}:undone:{}",

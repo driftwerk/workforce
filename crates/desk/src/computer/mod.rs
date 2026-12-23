@@ -22,7 +22,7 @@ use crate::store::DeskStore;
 pub use on_its_own::OnItsOwn;
 pub use policy::{
     browser_site, verdict, AgentPolicy, Browser, Browsing, CallFacts, Connectors, Grant, Namespace,
-    RunOf,
+    RunOf, NAMESPACES,
 };
 pub use store::{
     Activity, ActivityFilter, ActivityRow, KeptGrant, NewGrant, OnItsOwnRow, ACTIVITY_KEPT_DAYS,
