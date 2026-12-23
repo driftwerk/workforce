@@ -975,9 +975,9 @@ pub enum Said {
     /// however short ("yes"), as does at least 2 words and 6 characters of
     /// a longer one.
     Answering,
-    /// Asking, unprompted, for a plan to be ended or removed: at least 4
-    /// words and 15 characters of one message that name the plan and its
-    /// ending ([`asks_to_end`]), in a message asking for it now
+    /// Asking, unprompted, for a plan to be ended, removed, paused or
+    /// resumed: at least 4 words and 15 characters of one message that name
+    /// the plan and the ask ([`asks_to`]), in a message asking for it now
     /// ([`asked_by`]: not "don't stop the plan yet", "should we end the
     /// plan?" or "wrap up the plan later"). A shorter reply counts for
     /// nothing: the boss asks Desk's own End or Keep question instead.
@@ -1141,11 +1141,42 @@ pub fn stands_alone(text: &str) -> bool {
     words.len() >= least_words && words.join(" ").chars().count() >= least_chars
 }
 
-/// The words that ask for a plan to end or go: one of them in the
-/// person's words says it.
+/// What the person asks of a plan in their own words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanAsk {
+    /// To end it, or remove it.
+    End,
+    Pause,
+    Resume,
+}
+
+impl PlanAsk {
+    /// The words that ask it: one of them in the person's words says it.
+    fn verbs(self) -> &'static [&'static str] {
+        match self {
+            Self::End => &ENDING,
+            Self::Pause => &PAUSING,
+            Self::Resume => &RESUMING,
+        }
+    }
+}
+
 const ENDING: [&str; 13] = [
     "end", "ends", "ending", "stop", "drop", "remove", "finish", "finished", "close", "cancel",
     "delete", "scrap", "wrap",
+];
+const PAUSING: [&str; 6] = ["pause", "pausing", "suspend", "halt", "freeze", "freezing"];
+const RESUMING: [&str; 6] = [
+    "resume", "resuming", "continue", "unpause", "unfreeze", "carry",
+];
+
+/// Words that make a question a request of the boss ("could you end the
+/// plan?"), not one asked back.
+const REQUESTING: &[&[&str]] = &[
+    &["can", "you"],
+    &["could", "you"],
+    &["would", "you"],
+    &["will", "you"],
 ];
 
 /// Words that put an ending off ("wrap up the plan later", "end it once
@@ -1172,63 +1203,185 @@ const DEFERRING: &[&str] = &[
 /// Phrases that put an ending off, as [`DEFERRING`]'s words do.
 const DEFERRING_PHRASES: &[&[&str]] = &[&["next", "week"], &["next", "month"], &["next", "sprint"]];
 
-/// The plan an ending is asked for, among its boss's: its goal, the goals
-/// of the boss's other plans (finished ones too), and whether none of
-/// those is open.
+/// Words that name no plan of their own: never part of a short name.
+const FILLERS: &[&str] = &[
+    "a", "an", "the", "this", "that", "my", "our", "your", "its", "whole", "entire", "current",
+    "of", "for", "to", "and", "on", "in", "plan", "plans",
+];
+
+/// Words after the word plan that a short name follows ("the plan for
+/// vellev").
+const NAMING: &[&str] = &["for", "on", "about", "called", "named"];
+
+/// One of a boss's plans as the person may name it: its goal, its board's
+/// name and prefix, and whether it is open.
 #[derive(Debug, Clone, Copy)]
-pub struct EndingOf<'a> {
+pub struct Named<'a> {
     pub goal: &'a str,
-    pub others: &'a [&'a str],
-    pub alone: bool,
+    pub board: &'a [&'a str],
+    pub open: bool,
 }
 
-impl EndingOf<'_> {
-    /// What `text` (its [`compared_words`], `words`) says of this plan:
-    /// where it names it, or none when it doesn't. It names it by its goal,
-    /// said whole, when that has at least 3 words, or a shorter one with
-    /// the word plan outside the goal's own words; or, `bare` allowing and
-    /// the boss having no other open plan (`alone`), by the word plan
-    /// alone. Never when it names another of the boss's plans, outside
-    /// this one's goal ("Mantis bugs" within "Mantis bugs round 2" is
-    /// this one's). Where it is named: the start of its goal and the word
-    /// plan, each a word an ending may govern.
-    fn named(&self, words: &[String], bare: bool) -> Option<Vec<usize>> {
-        let read = self.read(words);
-        let named = goal_names(self.goal, &read.own, &read.plans)
-            || (bare && self.alone && !read.plans.is_empty());
-        (named && !read.other).then(|| read.own.iter().map(|&(s, _)| s).chain(read.plans).collect())
+impl Named<'_> {
+    /// The words a short name of it is made of: its goal's and its board's,
+    /// [`FILLERS`] aside.
+    fn vocabulary(&self) -> HashSet<String> {
+        std::iter::once(self.goal)
+            .chain(self.board.iter().copied())
+            .flat_map(compared_words)
+            .filter(|w| !FILLERS.contains(&w.as_str()))
+            .collect()
+    }
+}
+
+/// The plan an ask is for, among its boss's others, finished ones too.
+#[derive(Debug, Clone, Copy)]
+pub struct PlanOf<'a> {
+    pub plan: Named<'a>,
+    pub others: &'a [Named<'a>],
+}
+
+/// Where a message names its plan: the words an ask may govern (the start
+/// of its goal or short name, and the word plan) and the spans of its name,
+/// whose own words ask nothing.
+struct Naming {
+    at: Vec<usize>,
+    spans: Vec<(usize, usize)>,
+}
+
+impl PlanOf<'_> {
+    /// What `words`, in their `clause`s, say of this plan: where they name
+    /// it, or none when they don't. They name it by its goal, said whole,
+    /// when that has at least 3 words, or a shorter one with the word plan
+    /// outside the goal's own words; when no plan's goal is said so, by a
+    /// short name next to the word plan that fits it better than any other
+    /// open plan ([`Self::read`]); or, the boss having no other open plan,
+    /// by the word plan alone. Never when they name another of the boss's
+    /// plans, outside this one's goal ("Mantis bugs" within "Mantis bugs
+    /// round 2" is this one's).
+    fn named(&self, words: &[String], clause: &[usize]) -> Option<Naming> {
+        let read = self.read(words, clause);
+        let alone = !self.others.iter().any(|o| o.open);
+        let named = goal_names(self.plan.goal, &read.own, &read.plans)
+            || read.short.is_some()
+            || (alone && !read.plans.is_empty());
+        (named && !read.other).then(|| Naming {
+            at: read
+                .own
+                .iter()
+                .chain(&read.short)
+                .map(|&(s, _)| s)
+                .chain(read.plans)
+                .collect(),
+            spans: read.own.into_iter().chain(read.short).collect(),
+        })
     }
 
     /// Whether `text` names another of the boss's plans ([`Self::named`]).
     fn names_other(&self, text: &str) -> bool {
-        self.read(&compared_words(text)).other
+        let words = compared_words(text);
+        self.read(&words, &clauses(text, words.len())).other
     }
 
     /// What `words` say of the boss's plans, as [`Self::named`] reads them.
-    fn read(&self, words: &[String]) -> Read {
-        let own = spans(words, self.goal);
+    /// A short name is the run of a plan's own words directly before a
+    /// word plan, or after "plan for" (on, about, called, named); each plan
+    /// fits by its longest. It names this plan when it fits it longer than
+    /// every other open plan and no shorter than a finished one, and
+    /// another when an open one fits as long or a finished one longer.
+    fn read(&self, words: &[String], clause: &[usize]) -> Read {
+        let own = spans(words, self.plan.goal);
         let inside = |s: usize, e: usize| own.iter().any(|&(os, oe)| os <= s && e <= oe);
         let plans: Vec<usize> = (0..words.len())
             .filter(|&i| matches!(words[i].as_str(), "plan" | "plans") && !inside(i, i + 1))
             .collect();
-        let other = self.others.iter().any(|g| {
-            let hits: Vec<_> = spans(words, g)
+        let whole = self.others.iter().any(|o| {
+            let hits: Vec<_> = spans(words, o.goal)
                 .into_iter()
                 .filter(|&(s, e)| !inside(s, e))
                 .collect();
-            goal_names(g, &hits, &plans)
+            goal_names(o.goal, &hits, &plans)
         });
-        Read { own, plans, other }
+        if whole || !own.is_empty() {
+            return Read {
+                own,
+                plans,
+                short: None,
+                other: whole,
+            };
+        }
+        let fit = |n: &Named| {
+            let vocabulary = n.vocabulary();
+            plans
+                .iter()
+                .filter_map(|&at| short_name(words, clause, at, &vocabulary))
+                .max_by_key(|&(s, e)| e - s)
+        };
+        let length = |f: Option<(usize, usize)>| f.map_or(0, |(s, e)| e - s);
+        let mine = fit(&self.plan);
+        let (open, done) = self.others.iter().fold((0, 0), |(open, done), o| {
+            let n = length(fit(o));
+            match o.open {
+                true => (open.max(n), done),
+                false => (open, done.max(n)),
+            }
+        });
+        let m = length(mine);
+        Read {
+            own,
+            plans,
+            short: mine.filter(|_| m > open && m >= done),
+            other: (open > 0 && open >= m) || done > m,
+        }
     }
 }
 
 /// What a message says of the boss's plans: where it says this plan's
-/// goal, where the word plan stands outside it, and whether it names
-/// another plan.
+/// goal, where the word plan stands outside it, the short name it names
+/// this plan by, and whether it names another plan.
 struct Read {
     own: Vec<(usize, usize)>,
     plans: Vec<usize>,
+    short: Option<(usize, usize)>,
     other: bool,
+}
+
+/// The longest short name next to the word plan at `at` of `words`, in its
+/// clause, made of `vocabulary`'s words: the run directly before it, or the
+/// run after "plan for" (and a filler, as in "the plan for the vellev
+/// work").
+fn short_name(
+    words: &[String],
+    clause: &[usize],
+    at: usize,
+    vocabulary: &HashSet<String>,
+) -> Option<(usize, usize)> {
+    let fits = |i: usize| {
+        clause[i] == clause[at] && {
+            let w = words[i].as_str();
+            vocabulary.contains(w) || w.strip_suffix("'s").is_some_and(|b| vocabulary.contains(b))
+        }
+    };
+    let before = (0..at)
+        .rev()
+        .take_while(|&i| fits(i))
+        .last()
+        .map(|s| (s, at));
+    let after = words
+        .get(at + 1)
+        .filter(|w| NAMING.contains(&w.as_str()))
+        .map(|_| match words.get(at + 2) {
+            Some(w) if FILLERS.contains(&w.as_str()) => at + 3,
+            _ => at + 2,
+        })
+        .and_then(|s| {
+            let e = (s..words.len()).find(|&i| !fits(i)).unwrap_or(words.len());
+            (e > s).then_some((s, e))
+        });
+    [before, after]
+        .into_iter()
+        .flatten()
+        .max_by_key(|&(s, e)| e - s)
 }
 
 /// Whether `goal`, said at `hits`, names its plan: a goal of at least 3
@@ -1251,29 +1404,33 @@ fn spans(words: &[String], goal: &str) -> Vec<(usize, usize)> {
     }
 }
 
-/// How far an ending word may stand before the plan it ends: "end the
+/// How far an asking word may stand before the plan it asks of: "end the
 /// Mantis bugs plan", "close out the whole plan".
 const GOVERNS: usize = 4;
 
-/// Whether `text` asks for the plan `of` to be ended or removed: it names
-/// that plan ([`EndingOf::named`]), and an ending (end, stop, drop,
-/// remove, finish, close, cancel, delete, scrap, wrap) said as a verb
-/// governs it: in the same clause, within 3 words before where it is
-/// named, or before an "it" that clause named it ahead of. "Close the
-/// PR", "finish the tests first", "The Mantis bugs plan looks good, close
-/// the PR", "Mantis bugs round 2: the PR is stale, close it", "At the end
-/// of the plan, cut a release" or another plan's goal ask no ending of it.
-pub fn asks_to_end(text: &str, of: EndingOf) -> bool {
+/// Whether `text` asks `ask` of the plan `of`: it names that plan
+/// ([`PlanOf::named`]), and one of the ask's words, said as a verb outside
+/// the plan's own name, governs it: in the same clause, within 3 words
+/// before where it is named, or before an "it" that clause named it ahead
+/// of. "Close the PR", "finish the tests first", "The Mantis bugs plan
+/// looks good, close the PR", "Mantis bugs round 2: the PR is stale, close
+/// it", "At the end of the plan, cut a release", "Finish vellev plan" (of
+/// the plan "Finish vellev") or another plan's goal ask no ending of it.
+pub fn asks_to(text: &str, ask: PlanAsk, of: PlanOf) -> bool {
     let words = compared_words(text);
-    let Some(named) = of.named(&words, true) else {
+    let clause = clauses(text, words.len());
+    let Some(naming) = of.named(&words, &clause) else {
         return false;
     };
-    let clause = clauses(text, words.len());
-    let its = (0..words.len())
-        .filter(|&i| words[i] == "it" && named.iter().any(|&n| n < i && clause[n] == clause[i]));
-    let governed: Vec<usize> = named.iter().copied().chain(its).collect();
+    let its = (0..words.len()).filter(|&i| {
+        words[i] == "it" && naming.at.iter().any(|&n| n < i && clause[n] == clause[i])
+    });
+    let governed: Vec<usize> = naming.at.iter().copied().chain(its).collect();
+    let in_name = |i: usize| naming.spans.iter().any(|&(s, e)| s <= i && i < e);
     (0..words.len())
-        .filter(|&i| ENDING.contains(&words[i].as_str()) && !said_as_noun(&words, i))
+        .filter(|&i| {
+            ask.verbs().contains(&words[i].as_str()) && !said_as_noun(&words, i) && !in_name(i)
+        })
         .any(|e| {
             governed
                 .iter()
@@ -1281,7 +1438,7 @@ pub fn asks_to_end(text: &str, of: EndingOf) -> bool {
         })
 }
 
-/// Whether the ending word at `i` of `words` is said as a noun: after
+/// Whether the asking word at `i` of `words` is said as a noun: after
 /// "the" or "an", or before "of" ("at the end of the plan").
 fn said_as_noun(words: &[String], i: usize) -> bool {
     i.checked_sub(1)
@@ -1303,17 +1460,18 @@ fn clauses(text: &str, count: usize) -> Vec<usize> {
     }
 }
 
-/// What the person's message `text` says of an ending it asks for: yes
-/// only when it asks for it now; no with a refusing word ("don't", any
-/// "n't", "not", "wait"), the ending's own words aside; unclear when it
-/// asks back ("Should we end the plan?") or puts it off ("later", "once
-/// CI is green", "next week").
-fn asks_now(text: &str) -> Consent {
+/// What the person's message `text` says of what it asks for with one of
+/// `verbs`: yes only when it asks for it now, a request of the boss ("could
+/// you end the plan?") too; no with a refusing word ("don't", any "n't",
+/// "not", "wait"), the asking words aside; unclear when it asks back
+/// ("Should we end the plan?") or puts it off ("later", "once CI is
+/// green", "next week").
+fn asks_now(text: &str, verbs: &[&str]) -> Consent {
     let words = plain_words(text);
-    let others = || words.iter().filter(|w| !ENDING.contains(&w.as_str()));
+    let others = || words.iter().filter(|w| !verbs.contains(&w.as_str()));
     if others().any(|w| refusing(w)) {
         Consent::No
-    } else if text.trim_end().ends_with('?')
+    } else if (text.trim_end().ends_with('?') && !REQUESTING.iter().any(|p| holds(&words, p)))
         || others().any(|w| DEFERRING.contains(&w.as_str()))
         || DEFERRING_PHRASES.iter().any(|p| holds(&words, p))
     {
@@ -1323,14 +1481,15 @@ fn asks_now(text: &str) -> Consent {
     }
 }
 
-/// [`said_by`] for the person asking for the plan `of` to be ended or
-/// removed ([`Said::Asking`]): each message read by [`asks_now`], and
-/// one naming another of the boss's plans refuses.
+/// [`said_by`] for the person asking `ask` of the plan `of`
+/// ([`Said::Asking`]): each message read by [`asks_now`], and one naming
+/// another of the boss's plans refuses.
 pub fn asked_by(
     messages: &[(DateTime<Utc>, String)],
     quote: &str,
     since: DateTime<Utc>,
-    of: EndingOf,
+    ask: PlanAsk,
+    of: PlanOf,
 ) -> Result<DateTime<Utc>, NotSaid> {
     found(
         messages,
@@ -1339,9 +1498,84 @@ pub fn asked_by(
         Said::Asking,
         &|text| match of.names_other(text) {
             true => Consent::No,
-            false => asks_now(text),
+            false => asks_now(text, ask.verbs()),
         },
     )
+}
+
+/// The words that ask for a change to a plan's tickets: said in the
+/// person's words agreeing one, they refuse nothing.
+const CHANGE_VERBS: &[&str] = &[
+    "add",
+    "adds",
+    "adding",
+    "added",
+    "include",
+    "includes",
+    "including",
+    "included",
+    "drop",
+    "drops",
+    "dropping",
+    "dropped",
+    "remove",
+    "removes",
+    "removing",
+    "removed",
+    "delete",
+    "deleting",
+    "cut",
+    "replace",
+    "replacing",
+    "swap",
+    "swapping",
+    "skip",
+    "skipping",
+    "change",
+    "changes",
+];
+/// A verb and the word after it that ask for a change to a plan's tickets,
+/// as [`CHANGE_VERBS`] do, a few words apart at most ("take the docs
+/// ticket off").
+const CHANGE_PHRASES: &[(&str, &str)] = &[
+    ("pull", "in"),
+    ("bring", "in"),
+    ("throw", "in"),
+    ("take", "out"),
+    ("take", "off"),
+    ("get", "rid"),
+];
+
+/// What the person's message `text` says agreeing a change to a plan's
+/// tickets: yes only when it agrees ("ok go ahead") or asks for a change
+/// ([`CHANGE_VERBS`], [`CHANGE_PHRASES`]), read as [`asks_now`] reads an
+/// ask, so "Yes, add those tickets", "yes add them" and "can you pull in
+/// the rest?" agree, and "Add them, but not the docs one", "add them
+/// without the docs one", "don't add them" or "add them later" don't.
+pub fn agrees_to_change(text: &str) -> Consent {
+    let words = plain_words(text);
+    let asks = agrees(text, &words)
+        || words.iter().any(|w| CHANGE_VERBS.contains(&w.as_str()))
+        || CHANGE_PHRASES.iter().any(|&(verb, then)| {
+            words.iter().enumerate().any(|(i, w)| {
+                w == verb && words.iter().skip(i + 1).take(GOVERNS).any(|t| t == then)
+            })
+        });
+    match asks_now(text, CHANGE_VERBS) {
+        _ if words.iter().any(|w| w == "without") => Consent::No,
+        Consent::Yes if !asks => Consent::Unclear,
+        c => c,
+    }
+}
+
+/// [`said_by`] for the person agreeing a change to a plan's tickets
+/// ([`Said::Agreeing`]), each message read by [`agrees_to_change`].
+pub fn change_agreed_by(
+    messages: &[(DateTime<Utc>, String)],
+    quote: &str,
+    since: DateTime<Utc>,
+) -> Result<DateTime<Utc>, NotSaid> {
+    found(messages, quote, since, Said::Agreeing, &agrees_to_change)
 }
 
 /// Whether the person's message `text` holds `goal` in their own words:
@@ -1489,6 +1723,17 @@ fn plain_words(text: &str) -> Vec<String> {
     out
 }
 
+/// Whether `text` (its [`plain_words`], `words`) holds a yes: one of
+/// [`AGREEING`]'s words, its signs, phrases or sayings.
+fn agrees(text: &str, words: &[String]) -> bool {
+    words.iter().any(|w| AGREEING.contains(&w.as_str()))
+        || text.contains(AGREEING_SIGNS)
+        || AGREEING_PHRASES.iter().any(|p| holds(words, p))
+        || AGREEING_SAYINGS
+            .iter()
+            .any(|p| holds(&compared_words(text), p))
+}
+
 fn refusing(w: &str) -> bool {
     REFUSING.contains(&w) || w.ends_with("n't")
 }
@@ -1509,15 +1754,9 @@ fn unclear(text: &str, words: &[String], may_say: &[&str]) -> bool {
 /// else unclear. Fillers ("please", "thanks") say nothing either way.
 pub fn plainly(text: &str) -> Consent {
     let words = plain_words(text);
-    let agrees = words.iter().any(|w| AGREEING.contains(&w.as_str()))
-        || text.contains(AGREEING_SIGNS)
-        || AGREEING_PHRASES.iter().any(|p| holds(&words, p))
-        || AGREEING_SAYINGS
-            .iter()
-            .any(|p| holds(&compared_words(text), p));
     if words.iter().any(|w| refusing(w)) {
         Consent::No
-    } else if agrees && !unclear(text, &words, &[]) {
+    } else if agrees(text, &words) && !unclear(text, &words, &[]) {
         Consent::Yes
     } else {
         Consent::Unclear

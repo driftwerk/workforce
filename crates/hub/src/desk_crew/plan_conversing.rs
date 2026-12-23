@@ -3,8 +3,13 @@
 //! a classic boss's, and what a classic boss is told in a `[Desk plan]`
 //! turn reaches its conversation as a `plan` notice instead. A plan made
 //! before its conversation began is the classic boss's, brought onto the
-//! work list ([`crate::boss::work::import`]): the runner leaves it.
+//! work list ([`crate::boss::work::import`]): the runner leaves it, and
+//! tells the boss so, until the person approves it, or a change to it,
+//! since.
 
+use std::collections::HashSet;
+
+use chrono::Utc;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::oversight::Oversight;
@@ -46,11 +51,54 @@ impl CrewHub {
     }
 
     /// The conversation whose own plan `p` is: its boss runs as one, with
-    /// the person whose Desk this is, and made `p` since it began.
+    /// the person whose Desk this is, and `p` was made, or approved by the
+    /// person (or on their words), since it began.
     async fn plan_conversation(&self, p: &Plan) -> Option<Conversation> {
-        self.conversation_of_plan(p)
-            .await
-            .filter(|c| p.created_at >= c.created_at)
+        self.conversation_of_plan(p).await.filter(|c| {
+            p.created_at >= c.created_at || p.approved_at.is_some_and(|at| at >= c.created_at)
+        })
+    }
+
+    /// Tells running plan `p`'s conversing boss, once, that the runner
+    /// leaves `p` to it, and how to have Desk start its tickets: nothing
+    /// while its boss has no conversation to tell.
+    pub(super) async fn plan_left(&self, p: &Plan) {
+        let id = p.id;
+        if self.plans_left.lock().contains(&id) {
+            return;
+        }
+        let (Some(bosses), Some(c)) = (self.bosses(), self.conversation_of_plan(p).await) else {
+            return;
+        };
+        self.plans_left.lock().insert(id);
+        tracing::info!(plan = %id, "a plan from before its boss's conversation is left to the boss");
+        let text = format!(
+            "Desk doesn't start the tickets of your plan “{}” (plan_id {id}): it was made before you ran as one conversation, so it is on your work list for you to run, and its tickets start only as you hand them out. To have Desk start them as it does your own plans', it needs the person's go-ahead: propose a change of it with {} (plan_id {id}, why) that waits on them, or end it and propose a plan that takes on its open tickets. Once the person approves, Desk starts its ready tickets for you; a change that applies without them doesn't.",
+            crew::one_line(&p.goal, 200),
+            super::plan::UPDATE
+        );
+        let notice = NewNotice {
+            conversation: c.id,
+            kind: NoticeKind::Plan,
+            source: "desk".into(),
+            about: Some(format!("plan:{id}")),
+            dedupe: left_dedupe(id),
+            text: in_its_words(&text).into_owned(),
+            at: Utc::now(),
+        };
+        match bosses.store.record(&notice).await {
+            Ok(Some(_)) => bosses.bus.kick(c.id).await,
+            Ok(None) => {}
+            Err(e) => {
+                self.plans_left.lock().remove(&id);
+                tracing::warn!(plan = %id, error = %format!("{e:#}"), "a left plan's notice wasn't kept for its boss");
+            }
+        }
+    }
+
+    /// Forgets which plans were said to be left, but those still running.
+    pub(super) fn plans_left_keep(&self, running: &HashSet<Uuid>) {
+        self.plans_left.lock().retain(|id| running.contains(id));
     }
 
     /// The conversation plan `p`'s boss runs as, with the person whose Desk
@@ -208,6 +256,12 @@ impl CrewHub {
 /// read met is known by: once a revision.
 pub(super) fn settled_dedupe(p: &Plan) -> String {
     format!("plan_settled:{}:{}", p.id, p.revision)
+}
+
+/// What the notice telling plan `id`'s boss that the runner leaves it is
+/// known by: once in its conversation.
+pub(super) fn left_dedupe(id: Uuid) -> String {
+    format!("plan_left:{id}")
 }
 
 /// What the notice telling plan `id`'s boss that Desk finished it is known

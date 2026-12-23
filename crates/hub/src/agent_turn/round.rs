@@ -16,7 +16,7 @@ use workforce_agent::llm::types::{ContentBlock, ImageSource, LlmMessage, Role, T
 use workforce_agent::runner::{InjectedMessage, InjectedUserMessage, ProgressEvent};
 
 use super::cli::{raster_extension, CliTurn, Instructions, Placed};
-use super::conversation::Transcript;
+use super::conversation::{Reading, Transcript};
 use super::pulse::{Pulse, SILENCE};
 use super::CliKind;
 use crate::claude_code::{
@@ -67,11 +67,10 @@ impl Seen {
 pub(super) enum RoundEnd {
     Finished(Box<ClaudeCodeResult>),
     /// The person asked the turn to stop and the round was cut short, having
-    /// spent `spent`, the CLI having compacted its transcript on the way when
-    /// `compacted`.
+    /// spent `spent`, its CLI having said `read` of its transcript.
     Stopped {
         spent: TokenUsage,
-        compacted: bool,
+        read: Reading,
     },
 }
 
@@ -236,7 +235,7 @@ impl Round<'_> {
             Ok(result) if stopped && !result.completion.is_usable() => Ok((
                 RoundEnd::Stopped {
                     spent: result.usage(),
-                    compacted: result.compacted,
+                    read: Reading::of(&result),
                 },
                 seen,
             )),
@@ -247,7 +246,10 @@ impl Round<'_> {
                 Ok((
                     RoundEnd::Stopped {
                         spent: cut.map(|c| c.spent.clone()).unwrap_or_default(),
-                        compacted: cut.is_some_and(|c| c.compacted),
+                        read: Reading {
+                            compacted: cut.is_some_and(|c| c.compacted),
+                            ..Reading::default()
+                        },
                     },
                     seen,
                 ))

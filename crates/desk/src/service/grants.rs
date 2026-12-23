@@ -317,7 +317,7 @@ impl Desk {
         }
         self.grants_loaded().await?;
         let not_held = |why: Option<String>| {
-            let held = "This machine doesn't hold its plan's grant for that boss yet";
+            let held = grant::NOT_HELD_YET;
             DeskError::NotHeld(match why {
                 Some(why) => format!("{held}: {why}"),
                 None => format!("{held}."),
@@ -977,7 +977,7 @@ impl Desk {
                 break (one, before, layout);
             }
             drop(one);
-            plans = Some(self.0.plan_write.lock().await);
+            plans = Some(self.plan_write().await?);
         };
         let named: Vec<(Uuid, String)> = grant::membership(writes.iter()).into_iter().collect();
         let all: Vec<(Uuid, String)> = grant::membership(next.values()).into_iter().collect();
