@@ -582,6 +582,41 @@ async fn uploaded(state: &Arc<GatewayState>, token: &str, name: &str, bytes: Vec
         .to_string()
 }
 
+/// An agent only Alice may talk to takes her file, and tells Bob it isn't
+/// there without opening him a conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_refused_for_an_agent_its_sender_cannot_see() {
+    let dir = tempfile::tempdir().unwrap();
+    let (scout, _llm) = agent(dir.path(), "scout", "Seen.", Duration::ZERO).await;
+    let (state, [(alice_id, alice), (bob_id, bob)]) = gateway(&scout);
+    store();
+    state.access_gate.upsert(
+        "scout".into(),
+        workforce_common::settings::AgentAccessConfig {
+            mode: workforce_common::settings::AccessMode::Allowlist,
+            allow: vec![alice_id],
+            ..Default::default()
+        },
+    );
+
+    let (status, ..) = call(
+        &state,
+        axum::http::Request::post("/api/agents/scout/attachments?channel=desk&filename=a.png")
+            .header("authorization", format!("Bearer {bob}"))
+            .body(axum::body::Body::from(png(1, 1)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(scout
+        .sessions
+        .find(DESK_CHANNEL, &bob_id)
+        .unwrap()
+        .is_none());
+
+    uploaded(&state, &alice, "a.png", png(1, 1)).await;
+}
+
 /// The reported conversation, from Alice's Desk over its socket: two images
 /// with words, an answer, one image alone, an answer, more chat. Answers her
 /// conversation read as she reads it.

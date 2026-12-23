@@ -10,7 +10,9 @@ use workforce_hub::gateway::router;
 use workforce_hub::serve::AgentService;
 use workforce_orchestrator::workflow_store::{EditContext, WorkflowStore, KIND_AGENT_CONFIG};
 
-use crate::support::{agent_service, send, Gateway, GATEWAY_TOKEN};
+use workforce_identity::types::{Identity, IdentityRole};
+
+use crate::support::{agent_service, send, token_for, Gateway, GATEWAY_TOKEN};
 
 /// Runs coding rounds locally, so a `codex` route refuses to load.
 const UNLOADABLE: &str = "[llm]\nfailover = [\"codex:gpt-5.5\"]\n";
@@ -468,6 +470,48 @@ async fn a_config_write_over_a_stale_read_is_refused() {
         assert!(matches!(refused, Refused::Stale { .. }), "{refused:?}");
         assert_eq!(fx.on_disk(), WARNED);
         assert_eq!(fx.revisions().await, revisions);
+    })
+    .await;
+}
+
+/// The agent is open to everyone to talk to, and still only its owner, their
+/// team and an admin read how it is set up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_who_does_not_own_an_agent_reads_neither_its_config_nor_its_history() {
+    with_fixture(|fx| async move {
+        assert_eq!(fx.put(&[], KEPT).await.0, StatusCode::OK);
+        let revision = fx
+            .defs
+            .list_revisions(KIND_AGENT_CONFIG, "scout", None)
+            .await
+            .unwrap()[0]
+            .rev;
+        let member = Identity::new("Member", IdentityRole::Member);
+        let identities = fx.gateway.state.identity_store.as_ref().unwrap();
+        identities.create(&member).unwrap();
+
+        for path in [
+            "/api/agents/scout/config".to_string(),
+            "/api/agents/scout/config/revisions".to_string(),
+            format!("/api/agents/scout/config/revisions/{revision}"),
+        ] {
+            let read_by = |identity: &Identity| {
+                let request = Request::builder()
+                    .uri(&path)
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {}", token_for(identity)),
+                    )
+                    .body(Body::empty())
+                    .unwrap();
+                send(router(Arc::clone(&fx.gateway.state)), request)
+            };
+            let (status, _, text) = read_by(&member).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {text}");
+            assert!(!text.contains("max_rounds"), "{path}: {text}");
+            let (status, _, text) = read_by(&fx.gateway.admin).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {text}");
+        }
     })
     .await;
 }

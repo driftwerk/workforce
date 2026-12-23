@@ -1,0 +1,122 @@
+{
+  "input": {
+    "parts": [
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "chart",
+          "chart": "pie",
+          "x": "category",
+          "y": [
+            "spent"
+          ],
+          "stacked": true,
+          "horizontal": true
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "chart",
+          "chart": "bar",
+          "x": "at",
+          "y": [
+            "a",
+            "b"
+          ],
+          "stacked": true,
+          "horizontal": true,
+          "unit": " £ "
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "chart",
+          "chart": "line",
+          "x": "at",
+          "y": [
+            "a"
+          ],
+          "stacked": "yes",
+          "horizontal": true
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "chart",
+          "chart": "scatter",
+          "x": "size",
+          "y": [
+            "cost",
+            "time"
+          ],
+          "stacked": true
+        }
+      }
+    ]
+  },
+  "result": {
+    "ok": true,
+    "spec": {
+      "parts": [
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "chart",
+            "chart": "pie",
+            "x": "category",
+            "y": [
+              "spent"
+            ],
+            "stacked": false,
+            "horizontal": false
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "chart",
+            "chart": "bar",
+            "x": "at",
+            "y": [
+              "a",
+              "b"
+            ],
+            "stacked": true,
+            "horizontal": true,
+            "unit": "£"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "chart",
+            "chart": "line",
+            "x": "at",
+            "y": [
+              "a"
+            ],
+            "stacked": false,
+            "horizontal": false
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "chart",
+            "chart": "scatter",
+            "x": "size",
+            "y": [
+              "cost",
+              "time"
+            ],
+            "stacked": false,
+            "horizontal": false
+          }
+        }
+      ]
+    }
+  }
+}

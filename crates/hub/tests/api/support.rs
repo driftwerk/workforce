@@ -17,6 +17,7 @@ use workforce_hub::serve::AgentService;
 use workforce_hub::skill_catalog::SkillCatalog;
 use workforce_identity::sqlite::SqliteIdentityStore;
 use workforce_identity::store::IdentityStore;
+use workforce_identity::team::TeamStore;
 use workforce_identity::types::{Identity, IdentityRole};
 use workforce_orchestrator::workflow_store::WorkflowStore;
 
@@ -34,6 +35,7 @@ pub fn jwt() -> JwtConfig {
 pub struct GatewayParts {
     pub registry: AgentRegistry,
     pub identities: Arc<dyn IdentityStore>,
+    pub teams: Option<Arc<dyn TeamStore>>,
     pub skills_dir: std::path::PathBuf,
     pub def_store: Option<Arc<WorkflowStore>>,
     pub vault: Option<Arc<workforce_hub::vault::Vault>>,
@@ -59,6 +61,7 @@ impl GatewayParts {
         Self {
             registry,
             identities,
+            teams: None,
             skills_dir,
             def_store: None,
             vault: None,
@@ -106,7 +109,7 @@ impl GatewayParts {
             engagement_overrides: Arc::new(workforce_common::engagement::EngagementOverrides::new()),
             config_path: self.config_path,
             identity_store: Some(self.identities),
-            team_store: None,
+            team_store: self.teams,
             remote_mcp_tokens: None,
             remote_mcp: Default::default(),
             desk_boss: Default::default(),

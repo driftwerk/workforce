@@ -1,0 +1,9 @@
+{
+  "input": [
+    "parts"
+  ],
+  "result": {
+    "ok": false,
+    "error": "a widget is a JSON object"
+  }
+}

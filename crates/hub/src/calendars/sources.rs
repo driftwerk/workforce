@@ -283,7 +283,8 @@ pub fn unread(e: &eyre::Report) -> String {
     "Your calendars couldn't be read just now; try again in a moment.".into()
 }
 
-fn google_when(item: &Value) -> Option<When> {
+/// When a Google event (`start` and `end`) happens.
+pub(crate) fn google_when(item: &Value) -> Option<When> {
     let (start, end) = (item.get("start")?, item.get("end")?);
     let date = |v: &Value| {
         v.get("date")

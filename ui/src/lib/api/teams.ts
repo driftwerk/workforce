@@ -38,10 +38,8 @@ export const teamsApi = {
     }),
   removeMember: (teamId: string, memberId: string) =>
     gateway.del(`/api/identity/teams/${teamId}/members/${memberId}`),
-  requestJoin: (teamId: string, identityId: string) =>
-    gateway.post(`/api/identity/teams/${teamId}/join-requests`, {
-      identity_id: identityId,
-    }),
+  requestJoin: (teamId: string) =>
+    gateway.post(`/api/identity/teams/${teamId}/join-requests`),
   approveJoin: (teamId: string, applicantId: string) =>
     gateway.post(
       `/api/identity/teams/${teamId}/join-requests/${applicantId}/approve`,

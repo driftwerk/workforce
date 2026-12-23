@@ -69,6 +69,9 @@ pub const DROPPED_WHY: &str = "You dropped it.";
 pub const SET_ASIDE_WHY: &str = "You set it aside unanswered.";
 /// How an item the person left to Desk to decide closed begins.
 pub const DELEGATED_WHY: &str = "You left it to Desk";
+/// How an item the person settled themselves, away from Desk (a mail they
+/// replied to, an invite they answered), closed begins.
+pub const OUTSIDE_WHY: &str = "You settled it outside Desk: ";
 
 /// How an ask closed with the person's answer begins, then the answer:
 /// "You answered: …" from Desk, "They answered: …" from their boss.
@@ -446,6 +449,14 @@ pub const WAITING_KEY: &str = "waiting:";
 
 /// What every stalled session's item's key starts with.
 pub const STALLED_KEY: &str = "stalled:";
+
+/// What the key of a promise of the person's starts with:
+/// `follow:{normalised words}`.
+pub const FOLLOW_KEY: &str = "follow:";
+
+/// What the key of a session the person left with work waiting starts
+/// with: `left:{session}`, not the loop guard's own [`STALLED_KEY`].
+pub const LEFT_KEY: &str = "left:";
 
 /// The key of a session the line's loop guard stopped: one item a stall.
 pub fn stalled_key(session: Uuid) -> String {

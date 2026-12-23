@@ -1,14 +1,15 @@
 // Write the shared golden corpora from the TypeScript engine — the reference
 // implementation. The Rust ports are tested against these files, so
 // regenerating them is a deliberate act: a diff here is a change in what both
-// sides draw (diagrams) or accept (charts).
+// sides draw (diagrams) or accept (charts, widgets).
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { layoutDiagram } from "../src/diagramLayout.ts";
 import { validateChart, validateDiagram } from "../src/spec.ts";
-import { CHART_GOLDEN_CASES, GOLDEN_CASES, GOLDEN_METRICS } from "../src/goldens.ts";
+import { validateWidget } from "../src/widget.ts";
+import { CHART_GOLDEN_CASES, GOLDEN_CASES, GOLDEN_METRICS, WIDGET_GOLDEN_CASES } from "../src/goldens.ts";
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "../../../fixtures");
 
@@ -30,4 +31,8 @@ for (const { name, spec } of GOLDEN_CASES) {
 
 for (const { name, input } of CHART_GOLDEN_CASES) {
   write("charts", name, { input, result: validateChart(input) });
+}
+
+for (const { name, input } of WIDGET_GOLDEN_CASES) {
+  write("widgets", name, { input, result: validateWidget(input) });
 }
