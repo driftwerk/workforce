@@ -87,7 +87,7 @@ pub fn vault_secrets(
     marker: &str,
 ) -> Vec<String> {
     let mut rejections = Vec::new();
-    let resolved: Vec<String> = secret_prefixes(owner, marker)
+    let secrets: Vec<String> = secret_prefixes(owner, marker)
         .iter()
         .flat_map(|prefix| {
             stores
@@ -95,15 +95,13 @@ pub fn vault_secrets(
                 .map(move |store| try_resolve_vault_refs(marker, store, prefix))
         })
         .filter_map(|result| result.map_err(|rejection| rejections.push(rejection)).ok())
+        .filter(|secret| !secret.is_empty())
         .collect();
-    if resolved.is_empty() {
+    if secrets.is_empty() {
         rejections.dedup();
         rejections.iter().for_each(VaultRefRejection::audit);
     }
-    resolved
-        .into_iter()
-        .filter(|secret| !secret.is_empty())
-        .collect()
+    secrets
 }
 
 /// The vault namespaces a workflow owned by `owner` resolves its trigger
@@ -440,6 +438,16 @@ mod tests {
         }
 
         assert_eq!(lines.text(), "");
+    }
+
+    #[test]
+    fn a_blank_value_does_not_hide_the_miss_beside_it() {
+        let stores = [store(&[("workflows/hook", "")]), store(&[])];
+        let (lines, _logging, _others) = crate::log_testing::Lines::capture();
+
+        assert!(vault_secrets(&stores, None, "[[vault:hook]]").is_empty());
+        let missing = lines.at("WARN", "vault marker rejected: entry not found");
+        assert_eq!(missing.len(), 1, "{}", lines.text());
     }
 
     #[test]

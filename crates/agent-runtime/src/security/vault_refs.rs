@@ -362,6 +362,64 @@ mod tests {
         assert_eq!(malformed, missing);
     }
 
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_the_quiet_resolver_leaves_a_rejection_unaudited() {
+        let log = Log::default();
+        let writer = log.clone();
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        // A second dispatcher keeps another test's thread from caching the
+        // audit callsites as uninteresting.
+        let _others = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let _logging = tracing::dispatcher::set_default(&dispatch);
+        let text = || String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let store = StubStore::with(&[]);
+        let rejected = [
+            ("[[vault:nope]]", "browser_creds/", "entry not found"),
+            ("[[vault:../x]]", "browser_creds/", "malformed key"),
+            (
+                "[[vault:api_key]]",
+                "skills/bank/",
+                "a Desk link or a personal key",
+            ),
+        ];
+
+        for (marker, prefix, _) in rejected {
+            assert!(try_resolve_vault_refs(marker, &store, prefix).is_err());
+        }
+        assert_eq!(text(), "");
+
+        for (marker, prefix, _) in rejected {
+            assert!(resolve_vault_refs(marker, &store, prefix).is_err());
+        }
+        let logged = text();
+        assert_eq!(logged.lines().count(), rejected.len(), "{logged}");
+        for (line, (_, _, reason)) in logged.lines().zip(rejected) {
+            assert!(line.contains("WARN sentinel.audit"), "{line}");
+            assert!(
+                line.contains(&format!("vault marker rejected: {reason}")),
+                "{line}"
+            );
+        }
+    }
+
     #[test]
     fn rejects_percent_encoded_traversal() {
         let store = StubStore::with(&[]);
