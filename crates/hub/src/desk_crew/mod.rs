@@ -423,6 +423,10 @@ pub struct CrewHub {
     /// How many passes read the plans' machine sessions.
     #[cfg(test)]
     plans_passes: std::sync::atomic::AtomicU64,
+    /// Whether the items loop ended, stopped: no look of its own at the
+    /// items, nor any popup it settles, comes after.
+    #[cfg(test)]
+    items_looped: std::sync::atomic::AtomicBool,
     /// Since when Desk has asked for machines' Ungrouped grants, and when
     /// it last did: it carries them.
     ungrouped_asked: Mutex<Option<machine_grants::Asked>>,
@@ -1111,6 +1115,8 @@ impl CrewHub {
             plans_watched: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             plans_passes: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            items_looped: std::sync::atomic::AtomicBool::new(false),
             ungrouped_asked: Mutex::default(),
             main_missing: Mutex::default(),
             machine_known: Mutex::default(),
