@@ -1,0 +1,176 @@
+{
+  "input": {
+    "title": "  Money and work  ",
+    "parts": [
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "title": "Business account",
+        "view": {
+          "kind": "stat",
+          "value": "balance",
+          "delta": "change",
+          "tone": "mood",
+          "unit": "£"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "table",
+          "columns": [
+            "date",
+            {
+              "key": "amount",
+              "label": "Amount",
+              "format": "currency",
+              "unit": "£"
+            },
+            {
+              "key": "who",
+              "format": "sideways"
+            }
+          ]
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "bars",
+          "label": "kind",
+          "value": "count",
+          "max": "limit"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "chips",
+          "label": "theme",
+          "tone": "tone"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "text",
+          "text": "summary"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "stages",
+          "name": "step",
+          "state": "state",
+          "order": "position"
+        }
+      },
+      {
+        "feed": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+        "view": {
+          "kind": "flow",
+          "from": "from",
+          "to": "to",
+          "label": "count",
+          "tone": "tone"
+        }
+      },
+      {
+        "feed": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+        "view": {
+          "kind": "custom",
+          "html": "<p>Hello</p>"
+        }
+      }
+    ]
+  },
+  "result": {
+    "ok": true,
+    "spec": {
+      "title": "Money and work",
+      "parts": [
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "title": "Business account",
+          "view": {
+            "kind": "stat",
+            "value": "balance",
+            "delta": "change",
+            "tone": "mood",
+            "unit": "£"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "table",
+            "columns": [
+              {
+                "key": "date"
+              },
+              {
+                "key": "amount",
+                "label": "Amount",
+                "format": "currency",
+                "unit": "£"
+              },
+              {
+                "key": "who"
+              }
+            ]
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "bars",
+            "label": "kind",
+            "value": "count",
+            "max": "limit"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "chips",
+            "label": "theme",
+            "tone": "tone"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "text",
+            "text": "summary"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "stages",
+            "name": "step",
+            "state": "state",
+            "order": "position"
+          }
+        },
+        {
+          "feed": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+          "view": {
+            "kind": "flow",
+            "from": "from",
+            "to": "to",
+            "label": "count",
+            "tone": "tone"
+          }
+        },
+        {
+          "feed": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+          "view": {
+            "kind": "custom",
+            "html": "<p>Hello</p>"
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "input": {
+    "parts": {
+      "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b"
+    }
+  },
+  "result": {
+    "ok": false,
+    "error": "a widget needs \"parts\", at least one"
+  }
+}
