@@ -106,9 +106,9 @@ impl DeskStore {
     }
 }
 
-/// Keys the hub keeps for itself: where the groups' boundaries are, which
-/// no route may read over, change or clear.
-const RESERVED: &str = "desk.groups.";
+/// Keys the hub keeps for itself: where the groups' boundaries are, and
+/// what phones may do, which no route may read over, change or clear.
+const RESERVED: [&str; 2] = ["desk.groups.", "desk.phones."];
 
 fn check_key(key: &str) -> Result<(), DeskError> {
     if key.is_empty() || key.chars().count() > MAX_KEY_CHARS || key.chars().any(char::is_control) {
@@ -116,9 +116,9 @@ fn check_key(key: &str) -> Result<(), DeskError> {
             "a key is 1 to {MAX_KEY_CHARS} characters, none of them control characters"
         )));
     }
-    if key.starts_with(RESERVED) {
+    if let Some(reserved) = RESERVED.iter().find(|r| key.starts_with(**r)) {
         return Err(DeskError::Invalid(format!(
-            "keys starting {RESERVED} are the hub's own"
+            "keys starting {reserved} are the hub's own"
         )));
     }
     Ok(())
@@ -286,11 +286,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_groups_boundaries_are_no_routes_to_change() {
+    fn the_hubs_own_keys_are_no_routes_to_change() {
         for key in [
             "desk.groups.bounded",
             "desk.groups.opened",
             "desk.groups.anything",
+            crate::phone_store::MAY_RUN,
         ] {
             assert!(check_key(key).is_err(), "{key}");
         }
