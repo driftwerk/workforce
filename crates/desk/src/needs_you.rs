@@ -126,13 +126,10 @@ impl NeedsKind {
         matches!(self, Self::Email | Self::Message)
     }
 
-    /// Whether its words were read from outside Desk (a mail, a message,
-    /// an invitation, a ticket): data for its boss, never the person's.
+    /// Whether its words were read from outside Desk (a mail, a message):
+    /// data for its boss, never the person's.
     pub const fn outside(self) -> bool {
-        matches!(
-            self,
-            Self::Email | Self::Message | Self::Invite | Self::Ticket
-        )
+        matches!(self, Self::Email | Self::Message)
     }
 
     /// The kind a new item has in Needs you when it doesn't say one: none
@@ -453,8 +450,6 @@ mod tests {
         for (kind, private, outside) in [
             (NeedsKind::Email, true, true),
             (NeedsKind::Message, true, true),
-            (NeedsKind::Invite, false, true),
-            (NeedsKind::Ticket, false, true),
             (NeedsKind::Decision, false, false),
             (NeedsKind::Promise, false, false),
             (NeedsKind::Stalled, false, false),
