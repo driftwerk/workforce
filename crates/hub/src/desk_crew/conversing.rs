@@ -652,7 +652,10 @@ impl CrewHub {
                     .await
                     .map_or_else(
                         |why| json!({ "machine": machine, "not_done": why }),
-                        |done| json!({ "machine": machine, "done": done }),
+                        |done| {
+                            let ids = format!("Name them as {machine}/<id>.");
+                            json!({ "machine": machine, "done": done, "ids": ids })
+                        },
                     )
             }
         });

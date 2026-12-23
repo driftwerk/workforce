@@ -5,6 +5,7 @@
 //! another hub carries no ask of theirs, and nothing closes as the grant
 //! settles.
 
+use super::relayed_decide::post;
 use super::served::{allan, native};
 use super::*;
 use workforce_desk::grant::{plan_key, BossRef};
@@ -129,10 +130,19 @@ async fn the_person_asked_close_of_a_machine_session_closes_it_through_the_relay
         assert_eq!(status, ServedStatus::Refused, "{body}");
         assert!(is_open(&d, own));
 
-        // Asked by the person, the one they took back closes at Act.
-        let (status, body) = close(&crew, &group, home(), relay, one(taken_back, true)).await;
-        assert_eq!(status, ServedStatus::Ok, "{body}");
-        assert!(!is_open(&d, taken_back), "{body}");
+        // Asked by the person, the one they took back closes at Act, sent
+        // as Desk's native side carries it from the person's Mac.
+        let app = super::super::relay::routes(Arc::clone(&crew.state), Arc::clone(&crew));
+        let out = post(
+            &app,
+            &crew.state.auth_token,
+            json!({"group": group, "tool": super::super::closing::TOOL, "boss": "local:desk",
+                   "linkId": relay, "id": uuid::Uuid::new_v4().to_string(),
+                   "level": "act", "act": {}, "input": one(taken_back, true)}),
+        )
+        .await;
+        assert_eq!(out["status"], "ok", "{out}");
+        assert!(!is_open(&d, taken_back), "{out}");
 
         // A cleanup with no names closes every one the boss has there, and
         // none outside its grant.
