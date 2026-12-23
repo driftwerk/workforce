@@ -104,7 +104,7 @@ Without OIDC (or as well as it), the email Slack gives for a person's linked Sla
 
 ## Outbound Proxies
 
-`http.request`, `web.fetch`, `web.search`, one-click unsubscribe and calendar links always connect directly. They ignore `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and the system proxy, because a proxy looks names up itself and could be led to a private address. The hub needs direct outbound access for them, and they can't reach private addresses.
+`http.request`, `web.fetch`, `web.search`, one-click unsubscribe, calendar links and WASM skills' web requests always connect directly. They ignore `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and the system proxy, because a proxy looks names up itself and could be led to a private address. The hub needs direct outbound access for them, and they can't reach private addresses.
 
 ## Health & Readiness Endpoints
 
