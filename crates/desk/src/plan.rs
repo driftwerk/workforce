@@ -258,12 +258,6 @@ impl Plan {
         self.result.is_none() || self.met.is_some()
     }
 
-    /// Whether the person's agreement covers what the boss adds toward its
-    /// result: an agreed goal with a result.
-    pub fn covered(&self) -> bool {
-        self.agreed.is_some() && self.result.is_some()
-    }
-
     /// Whether a revision waits on the person: the first one, or a change of
     /// scope since.
     pub fn awaiting(&self) -> bool {
@@ -1592,7 +1586,9 @@ pub enum Closing {
 
 /// How plan `p`, with `tickets`, closes, when nothing is left of it to
 /// do: running, or paused by Desk (never under the person's own pause),
-/// and its goal met or every ticket settled.
+/// and its goal met or every ticket settled. One whose goal isn't met
+/// stays open while a change of it waits on the person: the work its boss
+/// added for the goal is theirs to approve first.
 pub fn closing(p: &Plan, tickets: &[PlanTicket]) -> Option<Closing> {
     let open = match p.state {
         PlanState::Running => true,
@@ -1602,6 +1598,7 @@ pub fn closing(p: &Plan, tickets: &[PlanTicket]) -> Option<Closing> {
     match (open, p.met.is_some(), settled(tickets)) {
         (false, _, _) | (true, false, false) => None,
         (true, true, _) => Some(Closing::Now),
+        (true, false, true) if p.goal_open() && p.awaiting() => None,
         (true, false, true) if p.goal_open() => Some(Closing::AfterTurn),
         (true, false, true) => Some(Closing::Now),
     }
@@ -1610,23 +1607,20 @@ pub fn closing(p: &Plan, tickets: &[PlanTicket]) -> Option<Closing> {
 /// What changing the plan from `applied`, the revision the runner follows,
 /// to `next` is: nothing (`None`), a minor change, or a change of scope.
 ///
-/// Minor, within what was approved: the order, needs and titles, a ticket
-/// not started moved to an engine and a folder the approved revision
-/// already uses, a lower limit, and a budget set or lowered. Scope, which
-/// the person approves: the goal, a ticket added or dropped, what a ticket
-/// says (its session's first prompt), an engine or a folder the approved
-/// revision doesn't use, a higher limit, and a budget raised or taken off.
-/// Where a ticket that has `started` runs can't change.
-///
-/// A goal the person agreed `covered` the work toward its result: then a
-/// ticket added or dropped, or what one says, is minor, all but the goal's
-/// own ticket. Its goal or result changing is never covered; where a
-/// result reads from, its measures and bounds the same, is minor.
+/// Minor, within what was approved: the order, needs, titles and what a
+/// ticket says (its session's first prompt), but the goal's own ticket
+/// (`goal_ticket`), a ticket not started moved to an engine and a folder
+/// the approved revision already uses, a lower limit, a budget set or
+/// lowered, and where a result reads from, its measures and bounds the
+/// same. Scope, which the person approves: the goal or its result, a ticket
+/// added or dropped, what the goal's own ticket says, an engine or a folder
+/// the approved revision doesn't use, a higher limit, and a budget raised
+/// or taken off. Where a ticket that has `started` runs can't change.
 pub fn plan_change(
     applied: &Snapshot,
     next: &Snapshot,
     started: &HashSet<Uuid>,
-    covered: Option<&Covered>,
+    goal_ticket: Option<Uuid>,
 ) -> Result<Option<Change>, Problem> {
     for t in &next.tickets {
         let Some(was) = applied.ticket(t.id) else {
@@ -1662,23 +1656,10 @@ pub fn plan_change(
                 || !machines.contains(&t.machine.as_deref())
                 || !repos.contains(&t.repo.as_deref()))
     });
-    let said: Vec<Uuid> = next
-        .tickets
-        .iter()
-        .filter(|t| {
-            applied
-                .ticket(t.id)
-                .is_some_and(|was| was.body.trim() != t.body.trim())
-        })
-        .map(|t| t.id)
-        .collect();
-    let dropped = next.dropped(applied);
-    let work = match covered {
-        Some(c) => c
-            .goal_ticket
-            .is_some_and(|g| dropped.contains(&g) || said.contains(&g)),
-        None => !next.added(applied).is_empty() || !dropped.is_empty() || !said.is_empty(),
-    };
+    let goal_said = goal_ticket.is_some_and(|g| {
+        matches!((applied.ticket(g), next.ticket(g)), (Some(was), Some(t)) if was.body.trim() != t.body.trim())
+    });
+    let work = !next.added(applied).is_empty() || !next.dropped(applied).is_empty() || goal_said;
     let measured_otherwise = match (&applied.result, &next.result) {
         (Some(a), Some(b)) => !a.same_but_address(b),
         (a, b) => a != b,
@@ -1696,14 +1677,6 @@ pub fn plan_change(
         true => Change::Scope,
         false => Change::Minor,
     }))
-}
-
-/// What the person's agreement of a goal covers of a change to its plan:
-/// every ticket toward its result but `goal_ticket`, the one standing for
-/// the goal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Covered {
-    pub goal_ticket: Option<Uuid>,
 }
 
 /// Whether a plan's limit going from `was` to `now` lets it run more at

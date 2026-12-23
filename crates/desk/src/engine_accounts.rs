@@ -19,6 +19,7 @@ use chrono::{DateTime, Utc};
 use eyre::{Context, Result};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use workforce_common::usage;
 
 use crate::engine::Engine;
 
@@ -902,6 +903,53 @@ impl Standing {
     }
 }
 
+/// How often Desk looks for logins whose plans it should read itself.
+pub const READ_LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl Standing {
+    /// When anything was last heard of the account: a reading, or a call on
+    /// it that succeeded.
+    pub fn heard_at(&self) -> Option<DateTime<Utc>> {
+        self.read_at.max(self.ok_at)
+    }
+
+    /// Whether Desk reads the account's plan itself `now`, its last read
+    /// that answered at `answered` ([`usage::read_due`]): nothing heard
+    /// before its last sign-in counts, and a stop counts while the account
+    /// is full by it, and once its reset has passed.
+    pub fn read_due(&self, answered: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+        let stopped = self
+            .live_hit()
+            .map(|hit| self.hit_until.unwrap_or(hit + HIT_FOR))
+            .filter(|until| *until <= now || self.full_by(now).is_some());
+        let windows: Vec<usage::Window> = self.windows.iter().map(usage::Window::from).collect();
+        let heard = self.heard_at().max(answered).filter(|heard| {
+            self.signed_in_at
+                .is_none_or(|signed_in| *heard >= signed_in)
+        });
+        usage::read_due(heard, &windows, stopped, now)
+    }
+}
+
+/// "5-hour 12%, weekly 40%": each plan window as last read, in order.
+pub fn windows_said(windows: &[crate::usage::LimitWindow]) -> String {
+    windows
+        .iter()
+        .filter(|w| w.minutes <= PLAN_WINDOW_MAX)
+        .map(|w| {
+            let name = match w.minutes {
+                300 => "5-hour".to_string(),
+                PLAN_WINDOW_MAX => "weekly".to_string(),
+                m if m % 1440 == 0 => format!("{}-day", m / 1440),
+                m if m % 60 == 0 => format!("{}-hour", m / 60),
+                m => format!("{m}-minute"),
+            };
+            format!("{name} {}%", w.used_percent.round())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// One account's standing as another of the person's computers knew it:
 /// by its name (the same on each, as Desk copies them) and, when known,
 /// its identity.
@@ -1091,7 +1139,7 @@ pub fn side_key(id: Option<Uuid>) -> String {
 /// How far into a plan window a login is, in percent, past which a move
 /// takes it last: the plan-usage guard's threshold, where background work
 /// on a login is paused. A login past it is still better than none.
-pub const HEADROOM_GUARD: f64 = 80.0;
+pub const HEADROOM_GUARD: f64 = usage::NEARLY_FULL;
 
 /// Of the logins with room (`room`, in the order a switch takes them), the
 /// one a move takes: the first under [`HEADROOM_GUARD`] in every plan
@@ -1143,7 +1191,7 @@ pub fn claude_probe_said(out: &str) -> Probe {
     if crate::limit::says_plan_limit(&words) {
         return Probe::Full;
     }
-    if let Some(why) = workforce_common::usage::claude_account_refusal(&words) {
+    if let Some(why) = usage::claude_account_refusal(&words) {
         return Probe::Refused(why);
     }
     match (is_error, words.trim()) {
@@ -1151,6 +1199,16 @@ pub fn claude_probe_said(out: &str) -> Probe {
         (_, "") => Probe::Failed("Claude Code didn't answer".into()),
         (_, w) => Probe::Failed(w.chars().take(200).collect()),
     }
+}
+
+/// The plan's limits a probe said, from the last `rate_limit_event` of its
+/// stream, in the shape Desk's plugin reports them: none from a CLI that
+/// said none.
+pub fn claude_probe_limits(out: &str) -> Option<serde_json::Value> {
+    out.lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+        .find_map(|event| usage::claude_event_limits(&event))
 }
 
 /// The account needs, from what Desk read of each account's plan.
@@ -1258,6 +1316,119 @@ mod tests {
             [(a, 95.0), (b, 85.0)].into_iter().collect();
         assert_eq!(with_headroom(&[a, b], &past), Some(a));
         assert_eq!(with_headroom(&[], &past), None);
+    }
+
+    #[test]
+    fn a_probes_stream_says_the_plans_limits_from_its_last_event() {
+        let stream = [
+            r#"{"type":"system","subtype":"init"}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":1790676600}}}}"#,
+            "not json",
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.12,"resetsAt":1790676600}}}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"OK"}"#,
+        ]
+        .join("\n");
+        let limits = claude_probe_limits(&stream).unwrap();
+        assert_eq!(limits[0]["kind"], "five_hour");
+        assert!((limits[0]["percentUsed"].as_f64().unwrap() - 12.0).abs() < 1e-9);
+        assert_eq!(
+            claude_probe_said(&stream),
+            Probe::Serves,
+            "its verdict as before"
+        );
+        assert_eq!(
+            claude_probe_limits(r#"{"type":"result","result":"OK"}"#),
+            None
+        );
+        assert_eq!(claude_probe_limits(""), None);
+    }
+
+    #[test]
+    fn an_account_is_read_by_what_was_heard_of_it_and_while_a_stop_holds() {
+        let now = Utc::now();
+        let mins = chrono::Duration::minutes;
+        let stale = now - usage::READ_EVERY;
+        let full = Standing {
+            read_at: Some(stale),
+            windows: vec![crate::usage::LimitWindow {
+                used_percent: 100.0,
+                resets_at: Some(now + mins(60)),
+                minutes: 300,
+            }],
+            ..Default::default()
+        };
+        assert!(Standing::default().read_due(None, now), "nothing heard");
+        assert!(
+            Standing {
+                read_at: Some(now - mins(5)),
+                signed_in_at: Some(now - mins(1)),
+                ..Default::default()
+            }
+            .read_due(None, now),
+            "nothing heard since it was signed in again"
+        );
+        assert!(full.read_due(None, now), "full, a quarter of an hour on");
+        assert!(
+            !Standing {
+                ok_at: Some(now - mins(2)),
+                ..full.clone()
+            }
+            .read_due(None, now),
+            "a call served on it lately"
+        );
+        assert!(
+            !full.read_due(Some(now - mins(2)), now),
+            "a read of it answered lately, its windows unsaid"
+        );
+        let stopped = Standing {
+            read_at: Some(stale),
+            hit_at: Some(now - mins(30)),
+            hit_until: Some(now + mins(60)),
+            ..Default::default()
+        };
+        assert!(stopped.read_due(None, now), "full by its stop");
+        let began_again = Standing {
+            hit_window: Some(300),
+            read_at: Some(now - mins(20)),
+            windows: vec![crate::usage::LimitWindow {
+                used_percent: 10.0,
+                resets_at: Some(now + mins(200)),
+                minutes: 300,
+            }],
+            ..stopped.clone()
+        };
+        assert!(began_again.full(now).is_none());
+        assert!(
+            !began_again.read_due(None, now),
+            "a stop a reading since shows over holds nothing"
+        );
+        assert!(
+            Standing {
+                hit_until: Some(now - mins(3)),
+                read_at: Some(now - mins(10)),
+                ..stopped
+            }
+            .read_due(None, now),
+            "the reset its stop said passed"
+        );
+    }
+
+    #[test]
+    fn a_plans_windows_are_said_in_plain_words_extra_usage_left_out() {
+        let w = |used: f64, minutes: u32| crate::usage::LimitWindow {
+            used_percent: used,
+            resets_at: None,
+            minutes,
+        };
+        assert_eq!(
+            windows_said(&[w(12.4, 300), w(39.6, 10_080), w(80.0, 43_200)]),
+            "5-hour 12%, weekly 40%"
+        );
+        assert_eq!(
+            windows_said(&[w(5.0, 120), w(5.0, 1440)]),
+            "2-hour 5%, 1-day 5%"
+        );
+        assert_eq!(windows_said(&[]), "");
     }
 
     #[test]

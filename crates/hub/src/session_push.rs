@@ -395,7 +395,12 @@ mod tests {
 
     #[test]
     fn a_signal_reads_as_itself_on_every_replica() {
-        for signal in [DeskSignal::Floor, DeskSignal::Usage, DeskSignal::Library] {
+        for signal in [
+            DeskSignal::Floor,
+            DeskSignal::Usage,
+            DeskSignal::Library,
+            DeskSignal::Calendars,
+        ] {
             for owner in [Some("person-1".to_string()), None] {
                 let relayed = Relayed::Signal {
                     signal,
@@ -450,6 +455,42 @@ mod tests {
             serde_json::from_slice::<Signal>(&known),
             Ok(Signal {
                 signal: Before::Usage
+            })
+        ));
+    }
+
+    /// A replica on the build before calendars drops their signal.
+    #[test]
+    fn a_replica_before_calendars_drops_their_signal() {
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Before {
+            Floor,
+            Usage,
+            Read,
+            Notices,
+            Channels,
+            Library,
+        }
+        #[derive(Debug, Deserialize)]
+        struct Signal {
+            signal: Before,
+        }
+        let wire = serde_json::to_vec(&Relayed::Signal {
+            signal: DeskSignal::Calendars,
+            owner: Some("person-1".into()),
+        })
+        .unwrap();
+        assert!(serde_json::from_slice::<Signal>(&wire).is_err());
+        let known = serde_json::to_vec(&Relayed::Signal {
+            signal: DeskSignal::Library,
+            owner: None,
+        })
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<Signal>(&known),
+            Ok(Signal {
+                signal: Before::Library
             })
         ));
     }

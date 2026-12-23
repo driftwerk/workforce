@@ -45,6 +45,7 @@ enum LinkFrame<'a> {
     NoticesChanged,
     ChannelsChanged { agent_id: &'a str, channel: &'a str },
     LibraryChanged,
+    CalendarsChanged,
     Pong,
 }
 
@@ -64,6 +65,7 @@ impl<'a> LinkFrame<'a> {
                 channel: &msg.content,
             },
             DeskSignal::Library => Self::LibraryChanged,
+            DeskSignal::Calendars => Self::CalendarsChanged,
         }
     }
 }

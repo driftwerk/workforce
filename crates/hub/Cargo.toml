@@ -46,6 +46,8 @@ futures = "0.3"
 axum = { version = "0.8", features = ["ws", "multipart"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
+icalendar = { version = "0.17", default-features = false, features = ["parser"] }
+rrule = "0.14"
 croner = "2"
 color-eyre = "0.6"
 eyre = "0.6"

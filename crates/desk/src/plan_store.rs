@@ -290,7 +290,57 @@ pub struct Starting {
     pub at: DateTime<Utc>,
 }
 
+/// How long a hub waits for another hub's plan write before giving up.
+const PLAN_WRITES_WAIT: &str = "30s";
+
+/// Plan writes held across every hub on the database: a transaction's
+/// advisory lock on a pooled connection, ended when this drops, and the
+/// connection given back to the pool. One that can't end it is closed, so
+/// the lock never stays held.
+pub struct PlanWrites {
+    held: Option<deadpool_postgres::Object>,
+}
+
+impl Drop for PlanWrites {
+    fn drop(&mut self) {
+        let Some(client) = self.held.take() else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    if let Err(e) = client.batch_execute("COMMIT").await {
+                        tracing::warn!(error = %e, "plan writes weren't let go; their connection is closed");
+                        drop(deadpool_postgres::Object::take(client));
+                    }
+                });
+            }
+            Err(_) => drop(deadpool_postgres::Object::take(client)),
+        }
+    }
+}
+
 impl DeskStore {
+    /// Waits until no other hub writes a plan, and holds plan writes until
+    /// the [`PlanWrites`] returned drops: a plan is written whole from one
+    /// read, so two hubs writing one at once would undo one another.
+    pub async fn hold_plan_writes(&self) -> Result<PlanWrites> {
+        let client = self.pool().get().await?;
+        let held = client
+            .batch_execute(&format!(
+                "BEGIN; SET LOCAL lock_timeout = '{PLAN_WRITES_WAIT}'; \
+                 SELECT pg_advisory_xact_lock(hashtext('desk_plan_writes'))"
+            ))
+            .await;
+        match held {
+            Ok(()) => Ok(PlanWrites { held: Some(client) }),
+            Err(e) => {
+                drop(deadpool_postgres::Object::take(client));
+                Err(e).context("holding plan writes")
+            }
+        }
+    }
+
     /// Writes `p` whole, new or changed.
     pub async fn put_plan(&self, p: &Plan) -> Result<()> {
         let client = self.pool().get().await?;

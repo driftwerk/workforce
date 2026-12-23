@@ -1036,6 +1036,39 @@ async fn engine_slot_resumes_rotates_and_recovers_session_not_found_once() {
 }
 
 #[tokio::test]
+async fn a_resumed_transcript_past_its_model_s_window_is_started_afresh_once() {
+    let hub = hub(claude_first).await;
+    hub.claude_login(ALICE);
+    hub.ask(ALICE, "one").await.unwrap();
+    let id = hub.claude.calls()[0]
+        .flag("--session-id")
+        .unwrap()
+        .to_string();
+
+    hub.claude.reply(
+        Some(2),
+        &[json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": true,
+            "result": "Prompt is too long",
+            "num_turns": 1,
+        })],
+    );
+    assert_eq!(hub.ask(ALICE, "two").await.unwrap(), "default answer");
+    let calls = hub.claude.calls();
+    assert_eq!(calls.len(), 3, "one fresh start, no more");
+    assert_eq!(calls[1].flag("--resume"), Some(id.as_str()));
+    assert!(!calls[2].has("--resume"));
+    assert!(
+        calls[2].text().contains("[CONVERSATION SO FAR"),
+        "the fresh transcript is caught up"
+    );
+    let slot = hub.session(ALICE).engine_slot(SLOT).unwrap();
+    assert_eq!(slot.id.to_string(), calls[2].flag("--session-id").unwrap());
+}
+
+#[tokio::test]
 async fn catch_up_covers_turns_other_routes_served() {
     let hub = hub(claude_first).await;
     hub.claude_login(ALICE);

@@ -35,13 +35,15 @@ const MOVES_AT_MOST: usize = 8;
 /// so it is said once until it changes, a restart too.
 pub(super) const NO_ROOM_TOLD: &str = "accounts.noRoomTold";
 /// The call a probe makes: one word, on the cheapest model, with no tools,
-/// hooks, MCP servers or saved session.
+/// hooks, MCP servers or saved session, streamed so the plan's limits Claude
+/// Code reports come with its answer.
 const PROBE_ARGS: &[&str] = &[
     "-p",
     "--model",
     "haiku",
     "--output-format",
-    "json",
+    "stream-json",
+    "--verbose",
     "--no-session-persistence",
     "--strict-mcp-config",
     "--tools",
@@ -62,6 +64,22 @@ enum Why {
     },
     /// The provider turned it away (since `at`), for `reason`.
     Refused { at: DateTime<Utc>, reason: String },
+}
+
+/// What a probe of a login is for: a move to it, which a probe that didn't
+/// answer holds back, or a read of its plan alone, which holds nothing back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Probing {
+    Move,
+    Usage,
+}
+
+/// What reading a Claude login found: its name, what its probe said, and
+/// the plan's windows it reported.
+pub(super) struct Read {
+    pub name: String,
+    pub said: Probe,
+    pub windows: Vec<crate::usage::LimitWindow>,
 }
 
 /// One move a need asks for.
@@ -110,15 +128,7 @@ impl Desk {
     ) -> Result<(), DeskError> {
         if engine != Engine::Claude {
             if let Some(id) = side {
-                let a = self.account(id)?;
-                if a.engine != engine {
-                    return Err(DeskError::Invalid(format!(
-                        "{} is a {} login, not {}'s",
-                        a.name,
-                        a.engine.title(),
-                        engine.title()
-                    )));
-                }
+                let a = self.account_on(id, engine)?;
                 self.read_token(&a).await?;
             }
             return Ok(());
@@ -137,42 +147,89 @@ impl Desk {
                 return Ok(());
             }
         }
+        let Read { name, said, .. } = self.read_claude(side, Probing::Move).await?;
+        match said {
+            Probe::Serves => Ok(()),
+            Probe::Full => {
+                tracing::info!(login = %name, "a login probed before a move is at its limit");
+                Err(DeskError::Conflict(format!(
+                    "{name} is at its plan's limit too: nothing was moved to it"
+                )))
+            }
+            Probe::Refused(why) => Err(DeskError::Conflict(format!(
+                "{name} was turned away: {why}. Nothing was moved to it"
+            ))),
+            Probe::Failed(w) => {
+                tracing::warn!(login = %name, said = %w, "a login probed before a move didn't answer");
+                Err(DeskError::Conflict(format!(
+                    "Desk couldn't check that {name} can serve just now ({w}): nothing was moved"
+                )))
+            }
+        }
+    }
+
+    /// Account `id`, which must be `engine`'s.
+    fn account_on(&self, id: Uuid, engine: Engine) -> Result<accounts::Account, DeskError> {
+        let a = self.account(id)?;
+        if a.engine != engine {
+            return Err(DeskError::Invalid(format!(
+                "{} is a {} login, not {}'s",
+                a.name,
+                a.engine.title(),
+                engine.title()
+            )));
+        }
+        Ok(a)
+    }
+
+    /// Reads Claude login `side` (`None`: the CLI's own sign-in) with a
+    /// one-word probe for what `by` says, and keeps what it found: the
+    /// plan's windows it reported, as any reading is; a login that served
+    /// has room (a stop or refusal from before is over); one at its limit
+    /// is marked full; one turned away is marked so until it is re-checked;
+    /// one that didn't answer before a move is left out of moves for a
+    /// while.
+    pub(super) async fn read_claude(
+        &self,
+        side: Option<Uuid>,
+        by: Probing,
+    ) -> Result<Read, DeskError> {
         let (name, token) = match side {
             Some(id) => {
-                let a = self.account(id)?;
-                if a.engine != engine {
-                    return Err(DeskError::Invalid(format!(
-                        "{} is a {} login, not {}'s",
-                        a.name,
-                        a.engine.title(),
-                        engine.title()
-                    )));
-                }
-                let token = self.read_token(&a).await?;
+                let a = self.account_on(id, Engine::Claude)?;
+                let token = self.read_token_for(&a, by).await?;
                 (a.name, Some(token))
             }
-            None => ("this computer's sign-in".to_string(), None),
+            None => (accounts::OWN_SIGN_IN.to_string(), None),
         };
-        let said = self.probe_claude(token.as_ref()).await;
+        let raw = Self::raw_of(&self.0.state.lock(), side);
+        let out = self.probe_claude(token.as_ref()).await;
         let now = Utc::now();
-        match said.map(|out| accounts::claude_probe_said(&out)) {
-            Ok(Probe::Serves) => {
+        let said = out.as_deref().map_or_else(
+            |w| Probe::Failed(w.to_string()),
+            accounts::claude_probe_said,
+        );
+        let limits = out.as_deref().ok().and_then(accounts::claude_probe_limits);
+        let file = |limits: Option<serde_json::Value>| {
+            limits.map_or_else(Vec::new, |l| self.file_read(&raw, l, now))
+        };
+        let windows = match &said {
+            Probe::Serves => {
                 {
                     let mut st = self.0.state.lock();
                     st.verified.insert(side, Instant::now());
                     st.unchecked.remove(&side);
                 }
-                // One turned away before serves again: no longer so.
-                if let Some(id) = side {
-                    self.ok_seen(&identities::Raw::Account(id), now);
-                }
-                Ok(())
+                // The stop ends before the reading is filed, so whatever the
+                // reading moves is asked of the accounts with it ended.
+                self.ok_seen(&raw, now);
+                file(limits)
             }
-            Ok(Probe::Full) => {
-                self.0.state.lock().verified.remove(&side);
+            Probe::Full => {
+                let windows = file(limits);
                 {
                     let mut st = self.0.state.lock();
-                    let raw = Self::raw_of(&st, side);
+                    st.verified.remove(&side);
                     let s = Self::standing_mut(&mut st, &raw);
                     if s.full(now).is_none() {
                         s.hit_at = Some(now);
@@ -182,33 +239,54 @@ impl Desk {
                     }
                 }
                 self.keep_standing();
-                tracing::info!(login = %name, "a login probed before a move is at its limit");
-                Err(DeskError::Conflict(format!(
-                    "{name} is at its plan's limit too: nothing was moved to it"
-                )))
+                windows
             }
-            Ok(Probe::Refused(why)) => {
+            Probe::Refused(why) => {
                 self.0.state.lock().verified.remove(&side);
                 if let Some(id) = side {
                     let news = !Self::refused_now(&self.0.state.lock(), id, now);
                     self.hub_refused(id, why, now + REFUSED_RECHECK, news);
                 }
-                Err(DeskError::Conflict(format!(
-                    "{name} was turned away: {why}. Nothing was moved to it"
-                )))
+                Vec::new()
             }
-            Ok(Probe::Failed(w)) | Err(w) => {
-                tracing::warn!(login = %name, said = %w, "a login probed before a move didn't answer");
-                self.0
-                    .state
-                    .lock()
-                    .unchecked
-                    .insert(side, (Instant::now(), name.clone()));
-                Err(DeskError::Conflict(format!(
-                    "Desk couldn't check that {name} can serve just now ({w}): nothing was moved"
-                )))
+            Probe::Failed(_) => {
+                if by == Probing::Move {
+                    self.0
+                        .state
+                        .lock()
+                        .unchecked
+                        .insert(side, (Instant::now(), name.clone()));
+                }
+                Vec::new()
             }
-        }
+        };
+        Ok(Read {
+            name,
+            said,
+            windows,
+        })
+    }
+
+    /// `limits` a probe of `raw` read at `at`, kept as a session's report is
+    /// (the CLI's own sign-in only once it is known who that is). The
+    /// windows they say.
+    fn file_read(
+        &self,
+        raw: &identities::Raw,
+        limits: serde_json::Value,
+        at: DateTime<Utc>,
+    ) -> Vec<crate::usage::LimitWindow> {
+        let Some(plans) = &self.0.plans else {
+            return Vec::new();
+        };
+        let ids = {
+            let st = self.0.state.lock();
+            if matches!(raw, identities::Raw::Own(_)) && !st.own_read {
+                return plans.windows(crate::usage::LocalPlan::Claude, &limits);
+            }
+            Self::plan_ids(&st, raw)
+        };
+        self.report_usage_on(plans, raw, ids, limits, at, identities::Writer::Pool)
     }
 
     /// One `claude -p` call on `token` (none: the CLI's own sign-in), as a
@@ -665,7 +743,7 @@ fn told_apart(labels: &[(Uuid, String)]) -> Vec<String> {
 }
 
 /// "18:53" today, "Fri 16:00" within the week, "21 Nov 16:00" further.
-fn when(t: DateTime<Utc>, tz: chrono_tz::Tz) -> String {
+pub(super) fn when(t: DateTime<Utc>, tz: chrono_tz::Tz) -> String {
     let local = t.with_timezone(&tz);
     let today = Utc::now().with_timezone(&tz).date_naive();
     let days = (local.date_naive() - today).num_days();

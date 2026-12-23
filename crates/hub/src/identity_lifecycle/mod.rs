@@ -108,6 +108,9 @@ pub enum Category {
     /// The feeds, widgets and apps agents made the person, and the feeds
     /// they watch.
     Library,
+    /// The person's calendars, their Desk calendars' events and their
+    /// saved views.
+    Calendars,
     CostLedger,
     ConfigReferences,
     AuditRecords,
@@ -115,7 +118,7 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 38] = [
+    pub const ALL: [Category; 39] = [
         Self::IdentityRecord,
         Self::RemoteMcpTokens,
         Self::Devices,
@@ -150,6 +153,7 @@ impl Category {
         Self::DeskActivity,
         Self::Notifications,
         Self::Library,
+        Self::Calendars,
         Self::CostLedger,
         Self::ConfigReferences,
         Self::AuditRecords,
@@ -192,9 +196,11 @@ impl Category {
                 },
             ),
             Self::Skills => (M::Move, D::Transfer),
-            Self::Signals | Self::DeskActivity | Self::Notifications | Self::Library => {
-                (M::Move, D::Erase)
-            }
+            Self::Signals
+            | Self::DeskActivity
+            | Self::Notifications
+            | Self::Library
+            | Self::Calendars => (M::Move, D::Erase),
             Self::Pictures | Self::MailJobs => (M::Move, D::Erase),
             Self::CostLedger => (M::Move, D::Keep),
             Self::AuditRecords => (M::Keep, D::Keep),
@@ -216,6 +222,7 @@ impl Category {
             | Self::DeskActivity
             | Self::Notifications
             | Self::Library
+            | Self::Calendars
             | Self::CostLedger => OrphanRule::Personal,
             Self::IdentityRecord
             | Self::RemoteMcpTokens
@@ -273,6 +280,7 @@ impl Category {
             | Self::DeskActivity
             | Self::Notifications
             | Self::Library
+            | Self::Calendars
             | Self::CostLedger
             | Self::ConfigReferences
             | Self::AuditRecords
@@ -322,6 +330,7 @@ impl Category {
             Self::DeskActivity => "desk_activity",
             Self::Notifications => "notifications",
             Self::Library => "library",
+            Self::Calendars => "calendars",
             Self::CostLedger => "cost_ledger",
             Self::ConfigReferences => "config_references",
             Self::AuditRecords => "audit_records",
@@ -832,6 +841,18 @@ pub trait DeskActivityStore: Send + Sync {
     async fn erase(&self, name: &str) -> Result<()>;
 }
 
+/// A store whose rows each belong to one person by name: counted, handed
+/// on in a merge and erased in a delete as one.
+#[async_trait]
+pub trait OwnedRows: Send + Sync {
+    /// Everyone with rows, and how many each.
+    async fn people(&self) -> Result<Vec<(String, u64)>>;
+    async fn held(&self, owner: &str) -> Result<u64>;
+    /// Moves what `from` has to `into`, renaming what `into` has taken.
+    async fn reassign(&self, from: &str, into: &str) -> Result<()>;
+    async fn forget(&self, owner: &str) -> Result<()>;
+}
+
 /// One store keyed by identity.
 #[async_trait]
 pub trait Holding: Send + Sync {
@@ -909,6 +930,7 @@ pub fn pausable(category: Category) -> Option<&'static dyn Pausable> {
         | Category::DeskActivity
         | Category::Notifications
         | Category::Library
+        | Category::Calendars
         | Category::CostLedger
         | Category::ConfigReferences
         | Category::AuditRecords
@@ -946,7 +968,8 @@ pub fn holding(category: Category) -> &'static dyn Holding {
         Category::Signals => &conversations::Signals,
         Category::DeskActivity => &records::DeskActivity,
         Category::Notifications => &records::Notifications,
-        Category::Library => &records::Library,
+        Category::Library => &records::LIBRARY,
+        Category::Calendars => &records::CALENDARS,
         Category::CostLedger => &conversations::CostLedger,
         Category::Vault => &records::Vault,
         Category::KnowHow => &records::KnowHow,

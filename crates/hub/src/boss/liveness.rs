@@ -1,7 +1,7 @@
 //! How alive a boss's turn is across its rounds (DW-979): when it was last
-//! heard, the tools it runs, whether the person's words wait on it, and
-//! what Desk is shown of it once it has said nothing for a while. Pure:
-//! every reading is at the time it is handed.
+//! heard and last began a step, the tools it runs, whether the person's
+//! words wait on it, and what Desk is shown of it once it has said nothing
+//! for a while. Pure: every reading is at the time it is handed.
 
 use std::time::Duration;
 
@@ -11,7 +11,8 @@ use workforce_core::desk::Doing;
 
 /// How long a turn the person's words wait on may go unheard, no tool of
 /// its running, before it is cut so a fresh turn answers them: well past a
-/// model call's first token on a warm transcript.
+/// model call's first token on a warm transcript. As long, too, as it may
+/// step on without taking them.
 pub(crate) const ANSWER_QUIET: Duration = Duration::from_secs(60);
 /// How long any turn may go unheard, no tool of its running, before it is
 /// cut as stalled: what Desk calls stuck.
@@ -22,10 +23,11 @@ pub(crate) const SHOW_QUIET: Duration = Duration::from_secs(2 * 60);
 /// How lately a turn was heard for its model to read as at work.
 const THINKING: Duration = Duration::from_secs(30);
 
-/// Why a silent turn is cut.
+/// Why a turn is cut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cut {
-    /// The person's words wait on it.
+    /// The person's words wait on it, while it is silent or steps on
+    /// without taking them.
     ToAnswer,
     Stalled,
 }
@@ -39,6 +41,8 @@ pub(crate) struct Liveness {
     said: DateTime<Utc>,
     /// Since when its model has been at work on its current step.
     busy: DateTime<Utc>,
+    /// When its model last began a step.
+    stepped: Option<DateTime<Utc>>,
     /// The tools it runs now, each with when it started.
     tools: Vec<(String, DateTime<Utc>)>,
     /// Since when the person's words, given mid-run, have waited on it.
@@ -58,6 +62,7 @@ impl Liveness {
             heard: now,
             said: now,
             busy: now,
+            stepped: None,
             tools: Vec::new(),
             waiting: None,
             compacting: false,
@@ -83,6 +88,7 @@ impl Liveness {
                 self.tools.clear();
                 self.compacting = false;
                 self.busy = now;
+                self.stepped = Some(now);
             }
             ProgressEvent::CompactStart => {
                 self.compacting = true;
@@ -113,14 +119,23 @@ impl Liveness {
     }
 
     /// Why the turn is cut at `now`, if it is: never while a tool of its
-    /// runs, which answers to its own timeout, or while it compacts.
+    /// runs, which answers to its own timeout, or while it compacts. The
+    /// person's words cut it once it is silent for [`ANSWER_QUIET`], or
+    /// begins a step that long after they were given without taking them:
+    /// a run that takes no input mid-run sweeps on otherwise.
     pub(crate) fn cut(&self, now: DateTime<Utc>) -> Option<Cut> {
         if !self.tools.is_empty() || self.compacting {
             return None;
         }
         let quiet = now - self.heard;
+        let stepped_past = |since| {
+            self.stepped
+                .is_some_and(|stepped| at_least(stepped - since, ANSWER_QUIET))
+        };
         match self.waiting {
-            Some(_) if at_least(quiet, ANSWER_QUIET) => Some(Cut::ToAnswer),
+            Some(since) if at_least(quiet, ANSWER_QUIET) || stepped_past(since) => {
+                Some(Cut::ToAnswer)
+            }
             _ if at_least(quiet, STALL) => Some(Cut::Stalled),
             _ => None,
         }
@@ -241,6 +256,42 @@ mod tests {
         l.hear(&ProgressEvent::InjectedMessage { count: 1 }, at(5));
         assert_eq!(l.cut(at(5 + secs(ANSWER_QUIET))), None);
         assert_eq!(l.cut(at(5 + secs(STALL))), Some(Cut::Stalled));
+    }
+
+    #[test]
+    fn a_busy_turn_stepping_on_without_taking_the_person_s_words_is_cut_at_its_next_step() {
+        let quiet = secs(ANSWER_QUIET);
+        let call = |round| ProgressEvent::LlmCall { round };
+        let mut l = Liveness::new(at(0));
+        l.given(at(10));
+        l.hear(&call(1), at(30));
+        l.hear(&tool("crew.sessions"), at(31));
+        l.hear(&ended("crew.sessions"), at(10 + quiet));
+        assert_eq!(l.cut(at(10 + quiet)), None, "busy, and no step since");
+        l.hear(&call(2), at(10 + quiet + 1));
+        l.hear(&tool("crew.read"), at(10 + quiet + 2));
+        assert_eq!(l.cut(at(10 + quiet + 3)), None, "a tool of its runs");
+        l.hear(&ended("crew.read"), at(10 + quiet + 4));
+        assert_eq!(l.cut(at(10 + quiet + 4)), Some(Cut::ToAnswer));
+
+        let mut taken = Liveness::new(at(0));
+        taken.given(at(10));
+        taken.hear(&ProgressEvent::InjectedMessage { count: 1 }, at(10 + quiet));
+        taken.hear(&call(2), at(10 + quiet + 1));
+        assert_eq!(
+            taken.cut(at(10 + quiet + 2)),
+            None,
+            "the words it took first are answered in it"
+        );
+
+        let mut before = Liveness::new(at(0));
+        before.hear(&call(1), at(200));
+        before.given(at(201));
+        assert_eq!(
+            before.cut(at(202)),
+            None,
+            "a step before the words counts for none"
+        );
     }
 
     #[test]
