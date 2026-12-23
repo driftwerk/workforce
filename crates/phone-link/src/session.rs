@@ -10,6 +10,9 @@ const TAG: usize = 16;
 /// How long, and for how many bytes, one direction uses one key.
 const KEY_AGE: Duration = Duration::from_secs(60 * 60);
 const KEY_BYTES: u64 = 1 << 30;
+/// How far past either the other end may go before it is cut off. It changes
+/// its key only when it next sends, and that may take a while to arrive.
+const SLACK: u32 = 2;
 
 /// The encrypted channel a handshake ended in. Messages are read strictly in
 /// order: one lost, repeated or moved fails, and so does every one after it.
@@ -18,6 +21,8 @@ pub(crate) struct Session {
     /// When the sending key was first used, and what it has sent.
     first_used: Option<Instant>,
     sent: u64,
+    /// The same for the key it receives with.
+    first_heard: Option<Instant>,
     received: u64,
 }
 
@@ -27,6 +32,7 @@ impl Session {
             transport,
             first_used: None,
             sent: 0,
+            first_heard: None,
             received: 0,
         }
     }
@@ -59,7 +65,7 @@ impl Session {
         Ok(message)
     }
 
-    pub(crate) fn open(&mut self, message: &[u8]) -> Result<Frame, LinkError> {
+    pub(crate) fn open(&mut self, message: &[u8], now: Instant) -> Result<Frame, LinkError> {
         if message.len() > MAX_FRAME + TAG {
             return Err(LinkError::Protocol("an oversized message"));
         }
@@ -67,11 +73,17 @@ impl Session {
         let length = self.transport.read_message(message, &mut plain)?;
         plain.truncate(length);
         let frame = Frame::decode(Bytes::from(plain))?;
-        self.received += message.len() as u64;
         if matches!(frame, Frame::Rekey) {
             self.transport.rekey_incoming();
+            self.first_heard = None;
             self.received = 0;
-        } else if self.received > 2 * KEY_BYTES {
+            return Ok(frame);
+        }
+        let first_heard = *self.first_heard.get_or_insert(now);
+        self.received += message.len() as u64;
+        if self.received > KEY_BYTES * u64::from(SLACK)
+            || now.saturating_duration_since(first_heard) > KEY_AGE * SLACK
+        {
             return Err(LinkError::Protocol("a key used for too long"));
         }
         Ok(frame)
@@ -83,7 +95,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::handshake::{Access, Admission, Handshake};
+    use crate::handshake::{Access, Admission, Handshake, Step};
     use crate::keys::{LinkKeys, RoomId};
 
     fn pair() -> (Session, Session) {
@@ -107,8 +119,9 @@ mod tests {
         .unwrap();
         let (second, answered) = answerer.take(&first).unwrap();
         let (_, dialed) = dialer.take(&second.unwrap()).unwrap();
-        let session = |shaken: Result<crate::handshake::Shaken, Handshake>| {
-            Session::new(shaken.ok().unwrap().transport)
+        let session = |step| match step {
+            Step::Shaken(shaken) => Session::new(shaken.transport),
+            Step::Shaking(_) => panic!("both ends finish"),
         };
         (session(dialed), session(answered))
     }
@@ -124,11 +137,15 @@ mod tests {
         let before = phone.seal(&hello("before"), now).unwrap();
         let rekey = phone.seal(&Frame::Rekey, now).unwrap();
         let after = phone.seal(&hello("after"), now).unwrap();
-        assert_eq!(computer.open(&before), Ok(hello("before")));
-        assert_eq!(computer.open(&rekey), Ok(Frame::Rekey));
-        assert_eq!(computer.open(&after), Ok(hello("after")));
+        assert_eq!(computer.open(&before, now), Ok(hello("before")));
+        assert_eq!(computer.open(&rekey, now), Ok(Frame::Rekey));
+        assert_eq!(computer.open(&after, now), Ok(hello("after")));
         let back = computer.seal(&hello("back"), now).unwrap();
-        assert_eq!(phone.open(&back), Ok(hello("back")), "only one way changed");
+        assert_eq!(
+            phone.open(&back, now),
+            Ok(hello("back")),
+            "only one way changed"
+        );
     }
 
     #[test]
@@ -138,7 +155,7 @@ mod tests {
         phone.seal(&Frame::Rekey, now).unwrap();
         computer.transport.set_receiving_nonce(1);
         let after = phone.seal(&hello("after"), now).unwrap();
-        assert!(computer.open(&after).is_err());
+        assert!(computer.open(&after, now).is_err());
     }
 
     #[test]
@@ -156,14 +173,36 @@ mod tests {
     }
 
     #[test]
-    fn a_key_kept_too_long_ends_it() {
+    fn a_key_the_other_end_keeps_too_long_ends_it() {
+        let now = Instant::now();
+        let over = |received, waited| {
+            let (mut phone, mut computer) = pair();
+            let first = phone.seal(&hello(""), now).unwrap();
+            computer.open(&first, now).unwrap();
+            computer.received = received;
+            let message = phone.seal(&hello(""), now).unwrap();
+            computer.open(&message, now + waited).is_err()
+        };
+        assert!(!over(0, KEY_AGE * SLACK));
+        assert!(over(0, KEY_AGE * SLACK + Duration::from_secs(1)));
+        assert!(!over(KEY_BYTES, Duration::ZERO));
+        assert!(over(KEY_BYTES * u64::from(SLACK), Duration::ZERO));
+    }
+
+    #[test]
+    fn a_new_key_starts_from_nothing() {
         let (mut phone, mut computer) = pair();
-        computer.received = 2 * KEY_BYTES;
-        let message = phone.seal(&hello(""), Instant::now()).unwrap();
-        assert!(matches!(
-            computer.open(&message),
-            Err(LinkError::Protocol(_))
-        ));
+        let now = Instant::now();
+        let first = phone.seal(&hello(""), now).unwrap();
+        computer.open(&first, now).unwrap();
+        computer.received = KEY_BYTES * u64::from(SLACK) - 100;
+        let rekey = phone.seal(&Frame::Rekey, now).unwrap();
+        computer.open(&rekey, now).unwrap();
+        let later = now + KEY_AGE * 3;
+        let after = phone
+            .seal(&Frame::Hello(vec![1; 200].into()), later)
+            .unwrap();
+        assert!(computer.open(&after, later).is_ok());
     }
 
     #[test]
@@ -171,18 +210,18 @@ mod tests {
         let now = Instant::now();
         let (mut phone, mut computer) = pair();
         let first = phone.seal(&hello("1"), now).unwrap();
-        computer.open(&first).unwrap();
-        assert!(computer.open(&first).is_err(), "repeated");
+        computer.open(&first, now).unwrap();
+        assert!(computer.open(&first, now).is_err(), "repeated");
 
         let (mut phone, mut computer) = pair();
         let _lost = phone.seal(&hello("1"), now).unwrap();
         let second = phone.seal(&hello("2"), now).unwrap();
-        assert!(computer.open(&second).is_err(), "moved");
+        assert!(computer.open(&second, now).is_err(), "moved");
 
         let (mut phone, mut computer) = pair();
         let mut message = phone.seal(&hello("1"), now).unwrap();
         message[0] ^= 1;
-        assert!(computer.open(&message).is_err(), "changed");
+        assert!(computer.open(&message, now).is_err(), "changed");
     }
 
     #[test]
@@ -191,7 +230,7 @@ mod tests {
         let now = Instant::now();
         let largest = Frame::Hello(Bytes::from(vec![1; MAX_FRAME - 1]));
         let message = phone.seal(&largest, now).unwrap();
-        assert_eq!(computer.open(&message), Ok(largest));
+        assert_eq!(computer.open(&message, now), Ok(largest));
         let larger = Frame::Hello(Bytes::from(vec![1; MAX_FRAME]));
         assert_eq!(phone.seal(&larger, now), Err(LinkError::TooLarge));
     }

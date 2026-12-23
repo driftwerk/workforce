@@ -37,6 +37,8 @@ pub enum ResetReason {
 pub(crate) enum Frame {
     Hello(Bytes),
     Welcome(Bytes),
+    /// What the computer adds to the words, while pairing.
+    Compare([u8; 32]),
     /// The last message under the sender's old key.
     Rekey,
     Open {
@@ -59,6 +61,7 @@ const DATA: u8 = 5;
 const CREDIT: u8 = 6;
 const END: u8 = 7;
 const RESET: u8 = 8;
+const COMPARE: u8 = 9;
 
 impl Frame {
     pub(crate) fn encode(&self) -> BytesMut {
@@ -71,6 +74,10 @@ impl Frame {
             Self::Welcome(body) => {
                 out.put_u8(WELCOME);
                 out.put_slice(body);
+            }
+            Self::Compare(added) => {
+                out.put_u8(COMPARE);
+                out.put_slice(added);
             }
             Self::Rekey => out.put_u8(REKEY),
             Self::Open {
@@ -125,6 +132,11 @@ impl Frame {
         match kind {
             HELLO => Ok(Self::Hello(rest)),
             WELCOME => Ok(Self::Welcome(rest)),
+            COMPARE => rest
+                .as_ref()
+                .try_into()
+                .map(Self::Compare)
+                .map_err(|_| LinkError::Protocol("a malformed frame")),
             REKEY if rest.is_empty() => Ok(Self::Rekey),
             OPEN | DATA | CREDIT | END | RESET => {
                 let (stream, body) = split_stream(&rest)?;
@@ -182,6 +194,7 @@ pub(crate) mod tests {
         prop_oneof![
             body().prop_map(Frame::Hello),
             body().prop_map(Frame::Welcome),
+            any::<[u8; 32]>().prop_map(Frame::Compare),
             Just(Frame::Rekey),
             (
                 stream(),
@@ -234,8 +247,9 @@ pub(crate) mod tests {
     fn malformed_frames_are_refused() {
         let refused = |bytes: &[u8]| Frame::decode(Bytes::copy_from_slice(bytes)).is_err();
         assert!(refused(&[]), "empty");
-        assert!(refused(&[0]) && refused(&[9]), "unknown kinds");
+        assert!(refused(&[0]) && refused(&[10]), "unknown kinds");
         assert!(refused(&[REKEY, 0]), "a rekey with a body");
+        assert!(refused(&[COMPARE, 1]), "a short addition");
         assert!(refused(&[DATA, 0, 0, 0]), "a short stream id");
         assert!(refused(&[END, 0, 0, 0, 0]), "stream 0");
         assert!(refused(&[DATA, 0, 0, 0, 1]), "no data");

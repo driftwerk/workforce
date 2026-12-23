@@ -4,40 +4,72 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use rand::RngCore;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
+use snow::params::DHChoice;
+use snow::resolvers::{CryptoResolver, DefaultResolver};
+use snow::types::Dh;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::{handshake, LinkError};
+use crate::LinkError;
 
-fn encode<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&URL_SAFE_NO_PAD.encode(bytes))
+/// Written as base64url, and read back through its own `TryFrom`.
+macro_rules! base64url {
+    ($type:ty, $length:literal) => {
+        impl Serialize for $type {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(&URL_SAFE_NO_PAD.encode(self.0.as_slice()))
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $type {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let text = Zeroizing::new(String::deserialize(d)?);
+                URL_SAFE_NO_PAD
+                    .decode(text.as_bytes())
+                    .map(Zeroizing::new)
+                    .ok()
+                    .and_then(|bytes| <[u8; $length]>::try_from(bytes.as_slice()).ok())
+                    .ok_or_else(|| {
+                        de::Error::custom(concat!("expected ", $length, " bytes in base64url"))
+                    })
+                    .and_then(|bytes| Self::try_from(bytes).map_err(de::Error::custom))
+            }
+        }
+    };
 }
 
-fn decode<'de, const N: usize, D: Deserializer<'de>>(d: D) -> Result<[u8; N], D::Error> {
-    let text = Zeroizing::new(String::deserialize(d)?);
-    URL_SAFE_NO_PAD
-        .decode(text.as_bytes())
-        .map(Zeroizing::new)
-        .ok()
-        .and_then(|bytes| bytes.as_slice().try_into().ok())
-        .ok_or_else(|| de::Error::custom(format!("expected {N} bytes in base64url")))
+fn x25519(private: &[u8; 32]) -> Result<Box<dyn Dh>, LinkError> {
+    let mut dh = DefaultResolver
+        .resolve_dh(&DHChoice::Curve25519)
+        .ok_or(snow::Error::Dh)?;
+    dh.set(private);
+    Ok(dh)
 }
 
-/// An X25519 public key.
+/// An X25519 public key. One of the few that make every shared secret the
+/// same is no key at all, and can't be made into one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PublicKey(pub [u8; 32]);
+pub struct PublicKey([u8; 32]);
 
-impl Serialize for PublicKey {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        encode(&self.0, s)
+impl PublicKey {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
     }
 }
 
-impl<'de> Deserialize<'de> for PublicKey {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        decode(d).map(Self)
+impl TryFrom<[u8; 32]> for PublicKey {
+    type Error = LinkError;
+
+    fn try_from(key: [u8; 32]) -> Result<Self, LinkError> {
+        let mut shared = [0; 32];
+        x25519(&[1; 32])?.dh(&key, &mut shared)?;
+        (shared != [0; 32])
+            .then_some(Self(key))
+            .ok_or(LinkError::WeakKey)
     }
 }
+
+base64url!(PublicKey, 32);
 
 /// One end's own X25519 keys.
 #[derive(Clone)]
@@ -48,12 +80,21 @@ pub struct LinkKeys {
 
 impl LinkKeys {
     pub fn generate() -> Result<Self, LinkError> {
-        handshake::keypair().map(|(private, public)| Self { private, public })
+        let mut private = Zeroizing::new([0; 32]);
+        rand::rngs::OsRng.fill_bytes(private.as_mut_slice());
+        Self::from_private(private)
     }
 
-    /// Keys as they were kept: both halves, from one [`Self::generate`].
-    pub fn from_parts(private: Zeroizing<[u8; 32]>, public: PublicKey) -> Self {
-        Self { private, public }
+    /// Keys as they were kept.
+    pub fn from_private(private: Zeroizing<[u8; 32]>) -> Result<Self, LinkError> {
+        let public = x25519(&private)?
+            .pubkey()
+            .try_into()
+            .map_err(|_| snow::Error::Dh)?;
+        Ok(Self {
+            private,
+            public: PublicKey(public),
+        })
     }
 
     pub fn public(&self) -> PublicKey {
@@ -91,7 +132,8 @@ impl Secret {
     }
 
     /// What proves a phone holds this one-time secret, mixed into the pairing
-    /// handshake. The computer keeps it until the offer is claimed or expires.
+    /// handshake. The computer keeps it for the one phone the offer lets in:
+    /// claiming the offer once is the caller's to do.
     pub fn offer_key(&self) -> OfferKey {
         OfferKey(Zeroizing::new(blake3::derive_key(
             "desk phone link 2026-12 offer key",
@@ -143,17 +185,7 @@ impl fmt::Debug for Secret {
     }
 }
 
-impl Serialize for Secret {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        encode(self.0.as_slice(), s)
-    }
-}
-
-impl<'de> Deserialize<'de> for Secret {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        decode::<32, D>(d).map(Self::from)
-    }
-}
+base64url!(Secret, 32);
 
 /// A computer's room on the relay: the hash of the key it proves it owns the
 /// room with.
@@ -169,15 +201,11 @@ impl RoomId {
     }
 }
 
-impl Serialize for RoomId {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        encode(&self.0, s)
-    }
-}
+base64url!(RoomId, 32);
 
-impl<'de> Deserialize<'de> for RoomId {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        decode(d).map(Self)
+impl From<[u8; 32]> for RoomId {
+    fn from(id: [u8; 32]) -> Self {
+        Self(id)
     }
 }
 
@@ -212,17 +240,7 @@ impl TryFrom<[u8; 65]> for ApprovalKey {
     }
 }
 
-impl Serialize for ApprovalKey {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        encode(&self.0, s)
-    }
-}
-
-impl<'de> Deserialize<'de> for ApprovalKey {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        decode::<65, D>(d).and_then(|point| Self::try_from(point).map_err(de::Error::custom))
-    }
-}
+base64url!(ApprovalKey, 65);
 
 #[cfg(test)]
 mod tests {
@@ -232,17 +250,26 @@ mod tests {
     fn secrets_and_private_keys_are_never_printed() {
         let secret = Secret::from([0xab; 32]);
         assert_eq!(format!("{secret:?}"), "Secret(..)");
-        let keys = LinkKeys::from_parts(Zeroizing::new([0xab; 32]), PublicKey([1; 32]));
+        let keys = LinkKeys::from_private(Zeroizing::new([0xab; 32])).unwrap();
         assert!(!format!("{keys:?}").contains("171"));
     }
 
     #[test]
     fn keys_read_back_as_written_and_refuse_a_wrong_length() {
-        let key = PublicKey([7; 32]);
+        let key = LinkKeys::generate().unwrap().public();
         let text = serde_json::to_string(&key).unwrap();
         assert_eq!(serde_json::from_str::<PublicKey>(&text).unwrap(), key);
         assert!(serde_json::from_str::<PublicKey>("\"AAAA\"").is_err());
         assert!(serde_json::from_str::<Secret>("\"not base64!\"").is_err());
+    }
+
+    #[test]
+    fn a_key_that_shares_nothing_secret_is_refused() {
+        for weak in [[0; 32], std::array::from_fn(|at| u8::from(at == 0))] {
+            assert!(PublicKey::try_from(weak).is_err());
+            let text = format!("\"{}\"", URL_SAFE_NO_PAD.encode(weak));
+            assert!(serde_json::from_str::<PublicKey>(&text).is_err());
+        }
     }
 
     #[test]

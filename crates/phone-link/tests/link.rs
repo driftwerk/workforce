@@ -46,7 +46,7 @@ fn sent(from: &mut Connection, now: Instant) -> Vec<Vec<u8>> {
 fn pass(from: &mut Connection, to: &mut Connection, now: Instant) -> Result<Vec<Event>, LinkError> {
     sent(from, now)
         .iter()
-        .filter_map(|message| to.receive(message).transpose())
+        .filter_map(|message| to.receive(message, now).transpose())
         .collect()
 }
 
@@ -71,7 +71,7 @@ fn known(ends: &Ends, id: Uuid) -> (Connection, Connection) {
         &ends.phone,
         &ends.computer.public(),
         &Access::Paired { phone: id },
-        hello(),
+        &hello(),
     )
     .unwrap();
     let computer = Connection::answer(
@@ -110,7 +110,7 @@ fn offered(ends: &Ends, shown: &Secret, scanned: &Secret) -> (Connection, Connec
                 approval_key: Some(ApprovalKey::try_from(point).unwrap()),
             },
         },
-        hello(),
+        &hello(),
     )
     .unwrap();
     let computer = Connection::answer(
@@ -139,7 +139,8 @@ fn a_phone_pairs_and_both_screens_show_the_same_words() {
         key,
         introduction,
         words,
-    }, Event::Greeted(greeting)] = on_computer.as_slice()
+        hello: greeting,
+    }] = on_computer.as_slice()
     else {
         panic!("{on_computer:?}");
     };
@@ -149,6 +150,11 @@ fn a_phone_pairs_and_both_screens_show_the_same_words() {
     assert!(introduction.approval_key.is_some());
     assert_eq!(*greeting, hello());
 
+    assert_eq!(
+        computer.welcome(&ready()),
+        Err(LinkError::WrongWelcome),
+        "only a paired phone is let in without being given what it keeps"
+    );
     let id = Uuid::new_v4();
     let pass = Secret::generate();
     computer
@@ -191,6 +197,27 @@ fn another_phone_with_the_same_code_shows_other_words() {
     assert_ne!(words(), words());
 }
 
+/// Whoever holds a photographed code can hold back the last message of the
+/// handshake and choose it at leisure, but the words come from what the
+/// computer adds once it has it: the same message never gives the same words.
+#[test]
+fn the_words_cant_be_chosen_by_the_phone() {
+    let ends = ends();
+    let secret = Secret::generate();
+    let now = Instant::now();
+    let (mut phone, mut computer) = offered(&ends, &secret, &secret);
+    pass(&mut phone, &mut computer, now).unwrap();
+    assert!(pass(&mut computer, &mut phone, now).unwrap().is_empty());
+    let last = phone.outgoing(now).unwrap().unwrap();
+    assert!(
+        pass(&mut computer, &mut phone, now).unwrap().is_empty(),
+        "the phone has no words while the computer lacks its last message"
+    );
+    computer.receive(&last, now).unwrap();
+    let events = pass(&mut computer, &mut phone, now).unwrap();
+    assert!(matches!(events.as_slice(), [Event::Words(_)]));
+}
+
 #[test]
 fn a_wrong_code_never_introduces_a_phone() {
     let (mut phone, mut computer) = offered(&ends(), &Secret::generate(), &Secret::generate());
@@ -198,7 +225,10 @@ fn a_wrong_code_never_introduces_a_phone() {
         talk(&mut phone, &mut computer),
         Err(LinkError::Noise(_))
     ));
-    assert_eq!(computer.receive(&[0; 64]).unwrap_err(), LinkError::Over);
+    assert_eq!(
+        computer.receive(&[0; 64], Instant::now()).unwrap_err(),
+        LinkError::Over
+    );
 }
 
 #[test]
@@ -211,6 +241,15 @@ fn a_paired_phone_comes_back() {
         phone.open(Priority::Normal, Bytes::new()).unwrap_err(),
         LinkError::NotReady
     );
+    let paired = Welcome::Ready {
+        protocol: 1,
+        features: Vec::new(),
+        paired: Some(Paired {
+            phone: Uuid::new_v4(),
+            pass: Secret::generate(),
+        }),
+    };
+    assert_eq!(computer.welcome(&paired), Err(LinkError::WrongWelcome));
     computer.welcome(&ready()).unwrap();
     assert_eq!(computer.welcome(&ready()), Err(LinkError::NotReady));
     let (on_phone, _) = talk(&mut phone, &mut computer).unwrap();
@@ -258,7 +297,7 @@ fn a_recorded_opening_never_greets() {
     let opening = sent(&mut phone, now);
     pass(&mut computer, &mut phone, now).unwrap();
     for message in &opening {
-        computer.receive(message).unwrap();
+        computer.receive(message, now).unwrap();
     }
     pass(&mut computer, &mut phone, now).unwrap();
     let greeting = sent(&mut phone, now);
@@ -266,9 +305,9 @@ fn a_recorded_opening_never_greets() {
     let (_, mut again) = known(&ends, id);
     assert!(opening
         .iter()
-        .all(|message| again.receive(message).unwrap().is_none()));
+        .all(|message| again.receive(message, now).unwrap().is_none()));
     assert_eq!(again.welcome(&ready()), Err(LinkError::NotReady));
-    assert!(again.receive(&greeting[0]).is_err());
+    assert!(again.receive(&greeting[0], Instant::now()).is_err());
 }
 
 #[test]
@@ -317,7 +356,7 @@ fn a_long_answer_crosses_a_change_of_keys() {
         computer.send(stream, vec![5; length].into()).unwrap();
         gone += length;
         for message in sent(&mut computer, now) {
-            match phone.receive(&message).unwrap() {
+            match phone.receive(&message, now).unwrap() {
                 Some(Event::Data(stream, data)) => {
                     arrived += data.len();
                     phone.took(stream, data.len());
@@ -344,7 +383,7 @@ fn nothing_readable_leaves_either_end() {
     phone.send(stream, Bytes::from_static(SECRET)).unwrap();
     let asked = sent(&mut phone, now);
     for message in &asked {
-        computer.receive(message).unwrap();
+        computer.receive(message, now).unwrap();
     }
     computer.send(stream, Bytes::from_static(SECRET)).unwrap();
     let answered = sent(&mut computer, now);
@@ -359,9 +398,12 @@ fn nothing_readable_leaves_either_end() {
 fn one_bad_message_ends_it() {
     let (mut phone, mut computer) = connected();
     let stream = phone.open(Priority::Normal, Bytes::new()).unwrap();
-    assert!(computer.receive(&[0; 40]).is_err());
+    assert!(computer.receive(&[0; 40], Instant::now()).is_err());
     let good = sent(&mut phone, Instant::now());
-    assert_eq!(computer.receive(&good[0]).unwrap_err(), LinkError::Over);
+    assert_eq!(
+        computer.receive(&good[0], Instant::now()).unwrap_err(),
+        LinkError::Over
+    );
     assert_eq!(computer.send(stream, "late".into()), Err(LinkError::Over));
     assert_eq!(computer.outgoing(Instant::now()), Ok(None));
 }

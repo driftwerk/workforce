@@ -1,16 +1,13 @@
 use serde::{Deserialize, Serialize};
 use snow::{Builder, HandshakeState, TransportState};
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 use crate::keys::{ApprovalKey, LinkKeys, OfferKey, PublicKey, RoomId, Secret, Who};
-use crate::words::Words;
 use crate::{LinkError, LINK_VERSION};
 
 const RECONNECT: &str = "Noise_KK_25519_ChaChaPoly_BLAKE2s";
 const PAIR: &str = "Noise_XKpsk3_25519_ChaChaPoly_BLAKE2s";
 const MAX_INTRODUCTION: usize = 1024;
-/// Two keys, their tags and an introduction, with room to spare.
 const MAX_MESSAGE: usize = MAX_INTRODUCTION + 256;
 const MAX_NAME: usize = 64;
 
@@ -47,7 +44,7 @@ pub enum Admission {
 
 /// What a phone says of itself while pairing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Introduction {
     pub name: String,
     /// None on a phone with no passcode.
@@ -70,44 +67,57 @@ impl Introduction {
     }
 
     fn check(&self) -> Result<(), LinkError> {
-        let shown = !self.name.trim().is_empty()
-            && self.name.chars().count() <= MAX_NAME
-            && !self.name.chars().any(char::is_control);
-        shown
-            .then_some(())
-            .ok_or(LinkError::Protocol("a name that can't be shown"))
+        let shown = self.name.chars().count() <= MAX_NAME
+            && !self.name.chars().any(misleads)
+            && self
+                .name
+                .chars()
+                .any(|c| !c.is_whitespace() && !JOINERS.contains(&c));
+        shown.then_some(()).ok_or(LinkError::Name)
     }
+}
+
+/// What emoji are joined with: unseen, and in many phones' names.
+const JOINERS: [char; 2] = ['\u{200d}', '\u{fe0f}'];
+
+/// Whether a character could make a name on the approval screen read as
+/// something else: one that isn't seen, or that turns or breaks the line.
+fn misleads(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200c}' | '\u{200e}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0e}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// What a handshake ended with.
 pub(crate) struct Shaken {
     pub transport: TransportState,
-    /// To compare on both screens, for a pairing.
-    pub words: Option<Words>,
-    /// The phone's key and what it said of itself, on the computer's side of
-    /// a pairing.
+    pub pairing: Option<Pairing>,
+}
+
+pub(crate) struct Pairing {
+    pub hash: [u8; 32],
+    /// The phone's key and what it said of itself, on the computer's side.
     pub introduced: Option<(PublicKey, Introduction)>,
+}
+
+pub(crate) enum Step {
+    Shaking(Handshake),
+    Shaken(Box<Shaken>),
 }
 
 pub(crate) struct Handshake {
     state: Box<HandshakeState>,
-    /// Messages passed so far, either way.
+    /// Messages passed, either way.
     passed: u8,
     introduction: Vec<u8>,
 }
 
 /// The third message, which only a pairing has, is the phone's introduction.
 const INTRODUCTION: u8 = 2;
-
-pub(crate) fn keypair() -> Result<(Zeroizing<[u8; 32]>, PublicKey), LinkError> {
-    let pair = Builder::new(RECONNECT.parse()?).generate_keypair()?;
-    let private = Zeroizing::new(pair.private);
-    let half = |bytes: &[u8]| <[u8; 32]>::try_from(bytes).map_err(|_| snow::Error::Input);
-    Ok((
-        Zeroizing::new(half(&private)?),
-        PublicKey(half(&pair.public)?),
-    ))
-}
 
 fn prologue(room: &RoomId, who: Who) -> Vec<u8> {
     let (kind, id) = match who {
@@ -134,7 +144,7 @@ fn noise<'a>(
         .prologue(prologue)?
         .local_private_key(keys.private())?;
     let builder = match theirs {
-        Some(key) => builder.remote_public_key(&key.0)?,
+        Some(key) => builder.remote_public_key(key.as_bytes())?,
         None => builder,
     };
     Ok(match offer {
@@ -239,56 +249,53 @@ impl Handshake {
         Ok(introduction)
     }
 
-    /// Takes the other end's next message: the answer to send, and how it
-    /// ended or the handshake to go on with.
-    pub(crate) fn take(
-        mut self,
-        message: &[u8],
-    ) -> Result<(Option<Vec<u8>>, Result<Shaken, Self>), LinkError> {
+    /// Takes the other end's next message: the answer to send, and what comes
+    /// of it.
+    pub(crate) fn take(mut self, message: &[u8]) -> Result<(Option<Vec<u8>>, Step), LinkError> {
         let introduction = self.read(message)?;
         let answer = (!self.state.is_handshake_finished())
             .then(|| self.write())
             .transpose()?;
         if !self.state.is_handshake_finished() {
-            return Ok((answer, Err(self)));
+            return Ok((answer, Step::Shaking(self)));
         }
+        let pairing = (self.passed > INTRODUCTION)
+            .then(|| self.pairing(introduction))
+            .transpose()?;
+        let transport = self.state.into_transport_mode()?;
+        Ok((
+            answer,
+            Step::Shaken(Box::new(Shaken { transport, pairing })),
+        ))
+    }
+
+    fn pairing(&self, introduction: Option<Introduction>) -> Result<Pairing, LinkError> {
         let introduced = introduction
             .map(|introduction| {
                 self.state
                     .get_remote_static()
-                    .and_then(|key| key.try_into().ok())
-                    .map(|key| (PublicKey(key), introduction))
+                    .and_then(|key| <[u8; 32]>::try_from(key).ok())
                     .ok_or(LinkError::Protocol("no key"))
+                    .and_then(PublicKey::try_from)
+                    .map(|key| (key, introduction))
             })
             .transpose()?;
-        Ok((
-            answer,
-            Ok(Shaken {
-                words: (self.passed > INTRODUCTION)
-                    .then(|| Words::of(self.state.get_handshake_hash())),
-                transport: self.state.into_transport_mode()?,
-                introduced,
-            }),
-        ))
+        let hash = self.state.get_handshake_hash();
+        Ok(Pairing {
+            hash: hash.try_into().map_err(|_| snow::Error::Input)?,
+            introduced,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use zeroize::Zeroizing;
+
     use super::*;
 
     fn fixed(private: u8) -> LinkKeys {
-        let private = [private; 32];
-        let mut key = snow::resolvers::CryptoResolver::resolve_dh(
-            &snow::resolvers::DefaultResolver,
-            &snow::params::DHChoice::Curve25519,
-        )
-        .unwrap();
-        key.set(&private);
-        LinkKeys::from_parts(
-            Zeroizing::new(private),
-            PublicKey(key.pubkey().try_into().unwrap()),
-        )
+        LinkKeys::from_private(Zeroizing::new([private; 32])).unwrap()
     }
 
     fn hex(bytes: &[u8]) -> String {
@@ -355,13 +362,17 @@ mod tests {
             let (second, answerer) = answerer.take(&first).unwrap();
             let second = second.unwrap();
             let (third, dialer) = dialer.take(&second).unwrap();
-            let words = dialer.ok().unwrap().words;
             let answered = match (&third, answerer) {
-                (Some(third), Err(answerer)) => answerer.take(third).unwrap().1.ok().unwrap(),
-                (None, Ok(answered)) => answered,
+                (Some(third), Step::Shaking(answerer)) => answerer.take(third).unwrap().1,
+                (None, answered) => answered,
                 _ => panic!("the two ends finish together"),
             };
-            assert_eq!(answered.words, words);
+            let [Step::Shaken(dialed), Step::Shaken(answered)] = [dialer, answered] else {
+                panic!("both ends finish");
+            };
+            let hash = |shaken: Box<Shaken>| shaken.pairing.map(|pairing| hex(&pairing.hash));
+            let ends = [dialed, answered].map(hash);
+            assert_eq!(ends[0], ends[1]);
             let messages = [Some(first), Some(second), third]
                 .into_iter()
                 .flatten()
@@ -369,7 +380,7 @@ mod tests {
                 .concat();
             (
                 blake3::hash(&messages).to_hex().to_string(),
-                words.map(|words| words.to_string()),
+                ends[0].clone(),
             )
         };
 
@@ -389,7 +400,7 @@ mod tests {
             ),
             (
                 "84ffa204be65d0d853d9993c7871073a5971017e08e207d60caf82b91a6624cf".into(),
-                Some("slide lazy advance".into())
+                Some("cb8fcc0fa0d81b2f107dd6f6bcba4190cd6dae73bc630e1eaf9efd3d22933200".into())
             )
         );
     }
@@ -406,8 +417,51 @@ mod tests {
         assert!(named("Kitchen phone").is_ok());
         assert!(named(&"é".repeat(MAX_NAME)).is_ok());
         assert!(named("  ").is_err());
-        assert!(named("a\nb").is_err());
+        assert!(
+            named("Family \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f466} \u{2764}\u{fe0f}").is_ok()
+        );
+        for misleading in [
+            "a\nb",
+            "\u{200b}",
+            "\u{3164}",
+            "a\u{2028}b",
+            "a\u{202e}b",
+            "\u{200d}\u{fe0f}",
+        ] {
+            assert_eq!(named(misleading), Err(LinkError::Name), "{misleading:?}");
+        }
         assert!(named(&"a".repeat(MAX_NAME + 1)).is_err());
-        assert!(Introduction::decode(br#"{"name":"","approvalKey":null}"#).is_err());
+        let read = |json: &str| Introduction::decode(json.as_bytes()).is_ok();
+        assert!(read(r#"{"name":"A phone","approvalKey":null}"#));
+        assert!(!read(r#"{"name":"","approvalKey":null}"#));
+        assert!(!read(r#"{"name":"A phone","approvalKey":null,"more":1}"#));
+    }
+
+    #[test]
+    fn nothing_is_said_before_the_handshake_is_done() {
+        let (phone, computer) = (fixed(1), fixed(2));
+        let id = Uuid::from_u128(5);
+        let room = RoomId([9; 32]);
+        let mut early = noise(
+            RECONNECT,
+            &prologue(&room, Who::Phone(id)),
+            &phone,
+            Some(&computer.public()),
+            None,
+        )
+        .unwrap()
+        .build_initiator()
+        .unwrap();
+        let mut message = vec![0; MAX_MESSAGE];
+        let length = early.write_message(b"early", &mut message).unwrap();
+        let admission = Admission::Paired {
+            phone: id,
+            key: phone.public(),
+        };
+        let answerer = Handshake::answer(&room, &computer, &admission).unwrap();
+        assert!(matches!(
+            answerer.take(&message[..length]),
+            Err(LinkError::Protocol("early data"))
+        ));
     }
 }

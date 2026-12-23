@@ -52,4 +52,10 @@ pub enum LinkError {
     NoCapacity,
     #[error("too large for one message")]
     TooLarge,
+    #[error("a name needs 1 to 64 characters that can be seen")]
+    Name,
+    #[error("a key that shares no secret")]
+    WeakKey,
+    #[error("a phone is given what it keeps when it is being paired, and only then")]
+    WrongWelcome,
 }

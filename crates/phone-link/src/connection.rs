@@ -1,13 +1,15 @@
 use std::collections::VecDeque;
+use std::fmt;
 use std::time::Instant;
 
 use bytes::Bytes;
+use rand::RngCore;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::frame::{Frame, Priority, ResetReason, StreamId};
-use crate::handshake::{Access, Admission, Handshake, Introduction, Shaken};
+use crate::handshake::{Access, Admission, Handshake, Introduction, Pairing, Shaken, Step};
 use crate::keys::{LinkKeys, PublicKey, RoomId, Secret};
 use crate::session::Session;
 use crate::streams::Streams;
@@ -37,7 +39,7 @@ pub enum Welcome {
         protocol: u32,
         #[serde(default)]
         features: Vec<String>,
-        /// What the phone keeps, when this connection paired it.
+        /// What the phone keeps, when this connection paired it and only then.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paired: Option<Paired>,
     },
@@ -61,18 +63,21 @@ pub struct Paired {
 }
 
 /// Something that happened on a connection.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[cfg_attr(test, derive(PartialEq))]
 pub enum Event {
     /// On a phone being paired: the words for the person to compare.
     Words(Words),
-    /// On the computer: a phone holding the offer's secret asks to be paired.
+    /// On the computer: a phone holding the offer's secret asks to be paired,
+    /// and waits for a [`Connection::welcome`]. It is a stranger until the
+    /// person has compared the words and allowed it.
     Introduced {
         key: PublicKey,
         introduction: Introduction,
         words: Words,
+        hello: Hello,
     },
-    /// On the computer: the phone is who it says, and waits for a
+    /// On the computer: a paired phone is who it says, and waits for a
     /// [`Connection::welcome`]. Until this, a repeated old message could be
     /// all that arrived.
     Greeted(Hello),
@@ -83,12 +88,36 @@ pub enum Event {
         priority: Priority,
         head: Bytes,
     },
+    /// Copy it into the stream's own buffer: kept as it is, a window of tiny
+    /// pieces takes far more memory than it holds.
     Data(StreamId, Bytes),
     /// More may be sent: see [`Connection::capacity`].
     Writable(StreamId),
     /// The other end has sent all it will on this stream.
     Ended(StreamId),
     Reset(StreamId, ResetReason),
+}
+
+/// Says what happened, never what was said.
+impl fmt::Debug for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let on = |f: &mut fmt::Formatter<'_>, name, stream: &StreamId, detail: &dyn fmt::Debug| {
+            f.debug_tuple(name).field(&stream.0).field(detail).finish()
+        };
+        match self {
+            Self::Words(_) => f.write_str("Words"),
+            Self::Introduced { key, .. } => f.debug_tuple("Introduced").field(key).finish(),
+            Self::Greeted(hello) => f.debug_tuple("Greeted").field(hello).finish(),
+            Self::Welcomed(welcome) => f.debug_tuple("Welcomed").field(welcome).finish(),
+            Self::Opened {
+                stream, priority, ..
+            } => on(f, "Opened", stream, priority),
+            Self::Data(stream, data) => on(f, "Data", stream, &data.len()),
+            Self::Writable(stream) => f.debug_tuple("Writable").field(&stream.0).finish(),
+            Self::Ended(stream) => f.debug_tuple("Ended").field(&stream.0).finish(),
+            Self::Reset(stream, reason) => on(f, "Reset", stream, reason),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -101,9 +130,19 @@ impl PartialEq for Welcome {
 struct Live {
     session: Session,
     streams: Streams,
-    /// The hello or welcome this end has yet to send.
-    greeting: Option<Frame>,
+    /// What this end has yet to say before any stream.
+    greeting: VecDeque<Frame>,
     progress: Progress,
+    /// Whether the phone is being paired here.
+    pairing: bool,
+    /// What that waits on: the computer's addition to the words on the phone,
+    /// the phone's hello on the computer.
+    pending: Option<Pending>,
+}
+
+enum Pending {
+    Words([u8; 32]),
+    Hello(Words, PublicKey, Introduction),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,6 +155,15 @@ enum Progress {
     Ready,
     /// The computer answered anything but ready.
     TurnedAway,
+}
+
+impl Welcome {
+    fn fits(&self, pairing: bool) -> bool {
+        match self {
+            Self::Ready { paired, .. } => paired.is_some() == pairing,
+            _ => true,
+        }
+    }
 }
 
 impl From<&Welcome> for Progress {
@@ -140,12 +188,15 @@ enum Stage {
 ///
 /// The caller passes in every message that arrives ([`Self::receive`]), and
 /// after each call sends what [`Self::outgoing`] gives until it gives none.
+/// The other end may stop at any point and say nothing: how long to wait for
+/// it, up to the welcome above all, is the caller's to decide.
 pub struct Connection {
     stage: Stage,
     /// Handshake messages to send.
     shaking: VecDeque<Vec<u8>>,
-    /// The phone's; none on the computer.
-    hello: Option<Hello>,
+    /// The phone's hello, which waits for the handshake; none on the computer.
+    hello: Option<Frame>,
+    phone: bool,
 }
 
 impl Connection {
@@ -155,13 +206,15 @@ impl Connection {
         keys: &LinkKeys,
         computer: &PublicKey,
         access: &Access,
-        hello: Hello,
+        hello: &Hello,
     ) -> Result<Self, LinkError> {
+        let hello = json(hello).map(Frame::Hello)?;
         let (handshake, first) = Handshake::dial(room, keys, computer, access)?;
         Ok(Self {
             stage: Stage::Shaking(handshake),
             shaking: VecDeque::from([first]),
             hello: Some(hello),
+            phone: true,
         })
     }
 
@@ -175,52 +228,41 @@ impl Connection {
             stage: Stage::Shaking(Handshake::answer(room, keys, admission)?),
             shaking: VecDeque::new(),
             hello: None,
+            phone: false,
         })
     }
 
     /// Takes the next message from the other end. An error ends the
     /// connection.
-    pub fn receive(&mut self, message: &[u8]) -> Result<Option<Event>, LinkError> {
-        match std::mem::replace(&mut self.stage, Stage::Over) {
-            Stage::Shaking(handshake) => {
-                let (answer, next) = handshake.take(message)?;
-                self.shaking.extend(answer);
-                match next {
-                    Err(handshake) => {
-                        self.stage = Stage::Shaking(handshake);
-                        Ok(None)
-                    }
-                    Ok(shaken) => self.begin(shaken),
-                }
-            }
-            Stage::Live(mut live) => {
-                let event = live.receive(message, self.hello.is_some())?;
-                self.stage = Stage::Live(live);
+    pub fn receive(&mut self, message: &[u8], now: Instant) -> Result<Option<Event>, LinkError> {
+        let taken = match std::mem::replace(&mut self.stage, Stage::Over) {
+            Stage::Shaking(handshake) => self.shake(handshake, message).map(|stage| (stage, None)),
+            Stage::Live(mut live) => live
+                .receive(message, self.phone, now)
+                .map(|event| (Stage::Live(live), event)),
+            Stage::Over => Err(LinkError::Over),
+        };
+        match taken {
+            Ok((stage, event)) => {
+                self.stage = stage;
                 Ok(event)
             }
-            Stage::Over => Err(LinkError::Over),
+            Err(error) => {
+                self.shaking.clear();
+                Err(error)
+            }
         }
     }
 
-    fn begin(&mut self, shaken: Shaken) -> Result<Option<Event>, LinkError> {
-        self.stage = Stage::Live(Box::new(Live {
-            session: Session::new(shaken.transport),
-            streams: Streams::new(self.hello.is_some()),
-            greeting: self
-                .hello
-                .as_ref()
-                .map(|hello| json(hello).map(Frame::Hello))
-                .transpose()?,
-            progress: Progress::Waiting,
-        }));
-        Ok(shaken.words.map(|words| match shaken.introduced {
-            Some((key, introduction)) => Event::Introduced {
-                key,
-                introduction,
-                words,
-            },
-            None => Event::Words(words),
-        }))
+    fn shake(&mut self, handshake: Handshake, message: &[u8]) -> Result<Stage, LinkError> {
+        let (answer, step) = handshake.take(message)?;
+        self.shaking.extend(answer);
+        Ok(match step {
+            Step::Shaking(handshake) => Stage::Shaking(handshake),
+            Step::Shaken(shaken) => {
+                Stage::Live(Box::new(Live::new(*shaken, self.hello.take(), self.phone)))
+            }
+        })
     }
 
     /// The next message to send, if there is one now.
@@ -238,12 +280,16 @@ impl Connection {
         sent
     }
 
-    /// Answers the phone's hello, once. Anything but [`Welcome::Ready`] is
-    /// the last thing to send before closing.
+    /// Answers the phone, once. [`Welcome::Ready`] says what it keeps to a
+    /// phone being paired, and to no other. Anything else is the last thing to
+    /// send before closing.
     pub fn welcome(&mut self, welcome: &Welcome) -> Result<(), LinkError> {
         match &mut self.stage {
             Stage::Live(live) if live.progress == Progress::Greeted => {
-                live.greeting = Some(Frame::Welcome(json(welcome)?));
+                if !welcome.fits(live.pairing) {
+                    return Err(LinkError::WrongWelcome);
+                }
+                live.greeting.push_back(Frame::Welcome(json(welcome)?));
                 live.progress = welcome.into();
                 Ok(())
             }
@@ -259,8 +305,11 @@ impl Connection {
 
     /// How much [`Self::send`] takes now: none for a stream that isn't open
     /// for sending.
-    pub fn capacity(&mut self, stream: StreamId) -> usize {
-        self.streams().map_or(0, |streams| streams.capacity(stream))
+    pub fn capacity(&self, stream: StreamId) -> usize {
+        match &self.stage {
+            Stage::Live(live) if live.progress == Progress::Ready => live.streams.capacity(stream),
+            _ => 0,
+        }
     }
 
     pub fn send(&mut self, stream: StreamId, data: Bytes) -> Result<(), LinkError> {
@@ -296,15 +345,64 @@ impl Connection {
 }
 
 impl Live {
-    fn receive(&mut self, message: &[u8], phone: bool) -> Result<Option<Event>, LinkError> {
-        match (self.session.open(message)?, self.progress) {
+    fn new(shaken: Shaken, hello: Option<Frame>, phone: bool) -> Self {
+        let pairing = shaken.pairing.is_some();
+        let (adding, pending) = match shaken.pairing {
+            Some(Pairing {
+                hash,
+                introduced: Some((key, introduction)),
+            }) => {
+                let mut added = [0; 32];
+                rand::rngs::OsRng.fill_bytes(&mut added);
+                let words = Words::of(&hash, &added);
+                (
+                    Some(Frame::Compare(added)),
+                    Some(Pending::Hello(words, key, introduction)),
+                )
+            }
+            Some(Pairing { hash, .. }) => (None, Some(Pending::Words(hash))),
+            None => (None, None),
+        };
+        Self {
+            session: Session::new(shaken.transport),
+            streams: Streams::new(phone),
+            greeting: hello.into_iter().chain(adding).collect(),
+            progress: Progress::Waiting,
+            pairing,
+            pending,
+        }
+    }
+
+    fn receive(
+        &mut self,
+        message: &[u8],
+        phone: bool,
+        now: Instant,
+    ) -> Result<Option<Event>, LinkError> {
+        match (self.session.open(message, now)?, self.progress) {
             (Frame::Rekey, _) => Ok(None),
             (Frame::Hello(body), Progress::Waiting) if !phone => {
                 self.progress = Progress::Greeted;
-                read(&body).map(Event::Greeted).map(Some)
+                let hello = read(&body)?;
+                Ok(Some(match self.pending.take() {
+                    Some(Pending::Hello(words, key, introduction)) => Event::Introduced {
+                        key,
+                        introduction,
+                        words,
+                        hello,
+                    },
+                    _ => Event::Greeted(hello),
+                }))
             }
-            (Frame::Welcome(body), Progress::Waiting) if phone => {
-                let welcome = read(&body)?;
+            (Frame::Compare(added), Progress::Waiting) if phone => match self.pending.take() {
+                Some(Pending::Words(hash)) => Ok(Some(Event::Words(Words::of(&hash, &added)))),
+                _ => Err(LinkError::Protocol("words out of place")),
+            },
+            (Frame::Welcome(body), Progress::Waiting) if phone && self.pending.is_none() => {
+                let welcome: Welcome = read(&body)?;
+                if !welcome.fits(self.pairing) {
+                    return Err(LinkError::Protocol("a welcome for another phone"));
+                }
                 self.progress = Progress::from(&welcome);
                 Ok(Some(Event::Welcomed(welcome)))
             }
@@ -314,13 +412,13 @@ impl Live {
     }
 
     fn outgoing(&mut self, now: Instant) -> Result<Option<Vec<u8>>, LinkError> {
-        if self.greeting.is_none() && !self.streams.has_next() {
+        if self.greeting.is_empty() && !self.streams.has_next() {
             return Ok(None);
         }
         let frame = if self.session.rekey_due(now) {
             Some(Frame::Rekey)
         } else {
-            self.greeting.take().or_else(|| self.streams.next())
+            self.greeting.pop_front().or_else(|| self.streams.next())
         };
         frame
             .map(|frame| self.session.seal(&frame, now))
@@ -338,4 +436,181 @@ fn json(value: &impl Serialize) -> Result<Bytes, LinkError> {
 
 fn read<T: DeserializeOwned>(body: &[u8]) -> Result<T, LinkError> {
     serde_json::from_slice(body).map_err(|_| LinkError::Protocol("an unreadable greeting"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOM: RoomId = RoomId([1; 32]);
+
+    /// Both ends with the handshake done and nothing said since.
+    fn shaken(pairing: bool) -> (Connection, Connection) {
+        let [phone, computer] = [(); 2].map(|()| LinkKeys::generate().unwrap());
+        let id = Uuid::new_v4();
+        let secret = Secret::generate();
+        let (access, admission) = if pairing {
+            let access = Access::Offer {
+                offer: id,
+                secret: secret.clone(),
+                introduction: Introduction {
+                    name: "A phone".into(),
+                    approval_key: None,
+                },
+            };
+            let key = secret.offer_key();
+            (access, Admission::Offer { offer: id, key })
+        } else {
+            let key = phone.public();
+            (
+                Access::Paired { phone: id },
+                Admission::Paired { phone: id, key },
+            )
+        };
+        let hello = Hello {
+            protocol: 1,
+            features: Vec::new(),
+        };
+        let mut dialer =
+            Connection::dial(&ROOM, &phone, &computer.public(), &access, &hello).unwrap();
+        let mut answerer = Connection::answer(&ROOM, &computer, &admission).unwrap();
+        while let Some(message) = dialer.shaking.pop_front() {
+            answerer.receive(&message, Instant::now()).unwrap();
+            if let Some(message) = answerer.shaking.pop_front() {
+                dialer.receive(&message, Instant::now()).unwrap();
+            }
+        }
+        (dialer, answerer)
+    }
+
+    /// `frame` from an end that keeps to no order, taken by the other.
+    fn said(
+        from: &mut Connection,
+        to: &mut Connection,
+        frame: Frame,
+    ) -> Result<Option<Event>, LinkError> {
+        let Stage::Live(live) = &mut from.stage else {
+            panic!("the handshake is done");
+        };
+        let now = Instant::now();
+        to.receive(&live.session.seal(&frame, now).unwrap(), now)
+    }
+
+    fn hello() -> Frame {
+        Frame::Hello(r#"{"protocol":1}"#.into())
+    }
+
+    fn ready() -> Frame {
+        Frame::Welcome(r#"{"kind":"ready","protocol":1}"#.into())
+    }
+
+    fn opening() -> Frame {
+        Frame::Open {
+            stream: StreamId(1),
+            priority: Priority::Normal,
+            head: Bytes::new(),
+        }
+    }
+
+    #[test]
+    fn a_phone_not_let_in_opens_nothing() {
+        for pairing in [false, true] {
+            let (mut phone, mut computer) = shaken(pairing);
+            assert!(said(&mut phone, &mut computer, opening()).is_err());
+
+            let (mut phone, mut computer) = shaken(pairing);
+            said(&mut phone, &mut computer, hello()).unwrap();
+            assert!(said(&mut phone, &mut computer, opening()).is_err());
+        }
+    }
+
+    #[test]
+    fn each_end_says_only_its_own_part_and_once() {
+        let (mut phone, mut computer) = shaken(false);
+        assert!(said(&mut computer, &mut phone, hello()).is_err());
+
+        let (mut phone, mut computer) = shaken(false);
+        assert!(said(&mut phone, &mut computer, ready()).is_err());
+
+        let (mut phone, mut computer) = shaken(false);
+        said(&mut phone, &mut computer, hello()).unwrap();
+        assert!(said(&mut phone, &mut computer, hello()).is_err());
+
+        let (mut phone, mut computer) = shaken(false);
+        said(&mut computer, &mut phone, ready()).unwrap();
+        assert!(said(&mut computer, &mut phone, ready()).is_err());
+    }
+
+    #[test]
+    fn a_pairing_phone_is_welcomed_only_after_its_words() {
+        let (mut phone, mut computer) = shaken(true);
+        let kept = || {
+            let paired = Paired {
+                phone: Uuid::nil(),
+                pass: Secret::generate(),
+            };
+            let ready = Welcome::Ready {
+                protocol: 1,
+                features: Vec::new(),
+                paired: Some(paired),
+            };
+            Frame::Welcome(json(&ready).unwrap())
+        };
+        assert!(said(&mut computer, &mut phone, kept()).is_err(), "no words");
+
+        let (mut phone, mut computer) = shaken(true);
+        said(&mut computer, &mut phone, Frame::Compare([1; 32])).unwrap();
+        assert!(said(&mut computer, &mut phone, kept()).is_ok());
+
+        let (mut phone, mut computer) = shaken(true);
+        let compare = || Frame::Compare([1; 32]);
+        said(&mut computer, &mut phone, compare()).unwrap();
+        assert!(said(&mut computer, &mut phone, compare()).is_err(), "twice");
+
+        let (mut phone, mut computer) = shaken(true);
+        said(&mut computer, &mut phone, compare()).unwrap();
+        assert!(
+            said(&mut computer, &mut phone, ready()).is_err(),
+            "nothing to keep"
+        );
+
+        let (mut phone, mut computer) = shaken(false);
+        assert!(said(&mut computer, &mut phone, compare()).is_err());
+    }
+
+    #[test]
+    fn a_connection_that_failed_says_nothing_more() {
+        let (_, mut computer) = shaken(false);
+        computer.shaking.push_back(vec![1]);
+        assert!(computer.receive(&[0; 32], Instant::now()).is_err());
+        assert_eq!(computer.outgoing(Instant::now()), Ok(None));
+    }
+
+    #[test]
+    fn a_hello_too_large_to_send_is_refused_at_once() {
+        let keys = LinkKeys::generate().unwrap();
+        let hello = Hello {
+            protocol: 1,
+            features: vec!["x".repeat(crate::frame::MAX_FRAME)],
+        };
+        let access = Access::Paired {
+            phone: Uuid::new_v4(),
+        };
+        let dialed = Connection::dial(&ROOM, &keys, &keys.public(), &access, &hello);
+        assert_eq!(dialed.err(), Some(LinkError::TooLarge));
+    }
+
+    #[test]
+    fn an_event_never_prints_what_was_said() {
+        let printed = format!(
+            "{:?} {:?}",
+            Event::Data(StreamId(1), "hunter2".into()),
+            Event::Opened {
+                stream: StreamId(1),
+                priority: Priority::Normal,
+                head: "hunter2".into()
+            }
+        );
+        assert_eq!(printed, "Data(1, 7) Opened(1, Normal)");
+    }
 }

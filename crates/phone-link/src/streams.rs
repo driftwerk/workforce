@@ -11,6 +11,10 @@ pub const MAX_STREAMS: usize = 64;
 /// How much a stream may send that the other end hasn't taken yet.
 pub const WINDOW: usize = 256 * 1024;
 const OPEN_HEADER: usize = 6;
+/// How many resets may wait for a phone that isn't reading. An honest one
+/// can't open more until it reads them: each of its 64 streams leaves at most
+/// one, and one more where its own end crossed ours.
+const MAX_UNHEARD: usize = 2 * MAX_STREAMS;
 
 struct Stream {
     priority: Priority,
@@ -65,8 +69,7 @@ pub(crate) struct Streams {
     open: BTreeMap<StreamId, Stream>,
     /// Openings, credit and resets, which go before any data.
     control: VecDeque<Frame>,
-    /// Streams with something to send, by priority, each taking its turn. One
-    /// since cut off may still be listed.
+    /// Streams with something to send, by priority, each taking its turn.
     ready: [VecDeque<StreamId>; 3],
 }
 
@@ -134,7 +137,7 @@ impl Streams {
     /// Cuts a stream off, dropping what it had queued. One already over is
     /// left as it is.
     pub(crate) fn reset(&mut self, id: StreamId, reason: ResetReason) {
-        if self.open.remove(&id).is_some() {
+        if self.cut(id) {
             self.control.push_back(Frame::Reset(id, reason));
         }
     }
@@ -145,8 +148,12 @@ impl Streams {
         let Some(stream) = self.open.get_mut(&id).filter(|s| !s.theirs_ended) else {
             return;
         };
-        stream.taken = (stream.taken + bytes).min(WINDOW - stream.window);
-        if stream.taken >= WINDOW / 2 {
+        stream.taken = stream
+            .taken
+            .saturating_add(bytes)
+            .min(WINDOW - stream.window);
+        let telling = |frame: &Frame| matches!(frame, Frame::Credit(to, _) if *to == id);
+        if stream.taken >= WINDOW / 2 && !self.control.iter().any(telling) {
             stream.window += stream.taken;
             let credit = u32::try_from(stream.taken).unwrap_or(u32::MAX);
             stream.taken = 0;
@@ -155,21 +162,13 @@ impl Streams {
     }
 
     pub(crate) fn has_next(&self) -> bool {
-        !self.control.is_empty()
-            || self
-                .ready
-                .iter()
-                .flatten()
-                .any(|id| self.open.contains_key(id))
+        !self.control.is_empty() || self.ready.iter().any(|ids| !ids.is_empty())
     }
 
     pub(crate) fn next(&mut self) -> Option<Frame> {
         self.control.pop_front().or_else(|| {
-            (0..self.ready.len()).find_map(|priority| {
-                std::iter::from_fn(|| self.ready[priority].pop_front())
-                    .find(|id| self.open.contains_key(id))
-                    .and_then(|id| self.next_of(id))
-            })
+            let id = self.ready.iter_mut().find_map(VecDeque::pop_front)?;
+            self.next_of(id)
         })
     }
 
@@ -199,7 +198,7 @@ impl Streams {
                 if self.opens || self.last.checked_add(1) != Some(stream.0) {
                     return Err(LinkError::Protocol("a stream opened out of turn"));
                 }
-                if self.open.len() >= MAX_STREAMS {
+                if self.open.len() >= MAX_STREAMS || self.unheard() >= MAX_UNHEARD {
                     return Err(LinkError::Protocol("too many streams"));
                 }
                 self.last = stream.0;
@@ -228,9 +227,10 @@ impl Streams {
                         return Err(LinkError::Protocol("credit for nothing sent"));
                     }
                     stream.credit = credit;
-                    Ok(Event::Writable(id))
+                    Ok((!stream.ending).then_some(Event::Writable(id)))
                 })
-                .transpose(),
+                .transpose()
+                .map(Option::flatten),
             Frame::End(id) => {
                 let Some(stream) = self.receiving(id)? else {
                     return Ok(None);
@@ -243,9 +243,11 @@ impl Streams {
             }
             Frame::Reset(id, reason) => {
                 self.known(id)?;
-                Ok(self.open.remove(&id).map(|_| Event::Reset(id, reason)))
+                self.control
+                    .retain(|frame| !matches!(frame, Frame::Reset(ours, _) if *ours == id));
+                Ok(self.cut(id).then_some(Event::Reset(id, reason)))
             }
-            Frame::Hello(_) | Frame::Welcome(_) | Frame::Rekey => {
+            Frame::Hello(_) | Frame::Welcome(_) | Frame::Compare(_) | Frame::Rekey => {
                 Err(LinkError::Protocol("a frame out of place"))
             }
         }
@@ -276,6 +278,23 @@ impl Streams {
         }
     }
 
+    /// Forgets a stream that is over, whatever it still had to send.
+    fn cut(&mut self, id: StreamId) -> bool {
+        self.open
+            .remove(&id)
+            .inspect(|stream| {
+                self.ready[stream.priority as usize].retain(|waiting| *waiting != id);
+            })
+            .is_some()
+    }
+
+    fn unheard(&self) -> usize {
+        self.control
+            .iter()
+            .filter(|frame| matches!(frame, Frame::Reset(..)))
+            .count()
+    }
+
     fn wait(&mut self, id: StreamId) {
         if let Some(stream) = self.open.get_mut(&id).filter(|stream| !stream.waiting) {
             stream.waiting = true;
@@ -292,7 +311,6 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::frame::tests::any_frame;
 
     fn bytes(length: usize) -> Bytes {
         Bytes::from(vec![7; length])
@@ -391,7 +409,8 @@ mod tests {
         let id = opened(&mut phone, &mut computer, Priority::Bulk);
         computer.send(id, bytes(WINDOW / 2)).unwrap();
         pass(&mut computer, &mut phone);
-        phone.took(id, usize::MAX / 2);
+        phone.took(id, 1);
+        phone.took(id, usize::MAX);
         pass(&mut phone, &mut computer);
         assert_eq!(computer.capacity(id), WINDOW);
     }
@@ -411,6 +430,16 @@ mod tests {
         );
         assert!(!computer.has_next());
         assert_eq!(computer.next(), None);
+    }
+
+    #[test]
+    fn a_stream_both_ends_cut_off_needs_no_answer() {
+        let (mut phone, mut computer) = both();
+        let id = opened(&mut phone, &mut computer, Priority::Normal);
+        computer.reset(id, ResetReason::Failed);
+        phone.reset(id, ResetReason::Cancelled);
+        assert!(pass(&mut phone, &mut computer).is_empty());
+        assert!(!computer.has_next());
     }
 
     #[test]
@@ -468,19 +497,191 @@ mod tests {
         );
     }
 
-    proptest! {
-        #[test]
-        fn any_frames_at_all_leave_it_within_its_limits(frames in vec(any_frame(), 0..200)) {
-            let mut computer = Streams::new(false);
-            for frame in frames {
-                if computer.receive(frame).is_err() {
-                    break;
+    #[test]
+    fn a_phone_that_never_reads_cant_fill_the_computers_memory() {
+        let mut computer = Streams::new(false);
+        let opening = |stream| Frame::Open {
+            stream: StreamId(stream),
+            priority: Priority::Bulk,
+            head: Bytes::new(),
+        };
+        let refused = (1..10_000)
+            .take_while(|stream| {
+                computer.receive(opening(*stream)).is_ok() && {
+                    computer.reset(StreamId(*stream), ResetReason::Refused);
+                    true
                 }
-                prop_assert!(computer.open.len() <= MAX_STREAMS);
-                prop_assert!(computer.open.values().all(|s| s.window <= WINDOW && s.credit + s.queued_bytes <= WINDOW));
-            }
+            })
+            .count();
+        assert_eq!(refused, MAX_UNHEARD);
+
+        let mut computer = Streams::new(false);
+        for stream in 1..10_000 {
+            computer.receive(opening(stream)).unwrap();
+            computer.send(StreamId(stream), bytes(1)).unwrap();
+            let cancelled = Frame::Reset(StreamId(stream), ResetReason::Cancelled);
+            computer.receive(cancelled).unwrap();
+        }
+        assert!(!computer.has_next());
+        assert!(computer.ready.iter().all(VecDeque::is_empty));
+    }
+
+    #[test]
+    fn credit_waiting_to_be_sent_isnt_added_to() {
+        let mut computer = Streams::new(false);
+        let id = StreamId(1);
+        computer
+            .receive(Frame::Open {
+                stream: id,
+                priority: Priority::Bulk,
+                head: Bytes::new(),
+            })
+            .unwrap();
+        computer.receive(Frame::Data(id, bytes(WINDOW))).unwrap();
+        computer.took(id, WINDOW / 2);
+        computer.took(id, WINDOW / 2);
+        assert_eq!(computer.control.len(), 1);
+        assert!(computer
+            .receive(Frame::Data(id, bytes(WINDOW / 2 + 1)))
+            .is_err());
+    }
+
+    #[test]
+    fn only_the_phone_opens_and_a_largest_head_fits() {
+        let (mut phone, mut computer) = both();
+        let open = |end: &mut Streams, length| end.open(Priority::Normal, bytes(length));
+        assert_eq!(open(&mut computer, 0), Err(LinkError::NotReady));
+        let largest = MAX_FRAME - OPEN_HEADER;
+        assert_eq!(open(&mut phone, largest + 1), Err(LinkError::TooLarge));
+        open(&mut phone, largest).unwrap();
+        assert_eq!(phone.next().unwrap().encode().len(), MAX_FRAME);
+    }
+
+    /// Something one end does, or some of what it sent arriving.
+    #[derive(Debug, Clone)]
+    enum Act {
+        Open(Priority),
+        Send(usize, usize),
+        End(usize),
+        Reset(usize),
+        Took(usize, usize),
+        Pop(usize),
+        Deliver(usize),
+    }
+
+    fn any_act() -> impl Strategy<Value = (usize, Act)> {
+        let at = || 0..MAX_STREAMS;
+        let priority = prop_oneof![
+            Just(Priority::Urgent),
+            Just(Priority::Normal),
+            Just(Priority::Bulk)
+        ];
+        (
+            0_usize..2,
+            prop_oneof![
+                4 => priority.prop_map(Act::Open),
+                4 => (at(), 0..WINDOW).prop_map(|(at, length)| Act::Send(at, length)),
+                2 => at().prop_map(Act::End),
+                1 => at().prop_map(Act::Reset),
+                3 => (at(), 0..WINDOW).prop_map(|(at, length)| Act::Took(at, length)),
+                4 => (1_usize..40).prop_map(Act::Pop),
+                4 => (1_usize..40).prop_map(Act::Deliver),
+            ],
+        )
+    }
+
+    /// Two honest ends, with what each has sent on its way to the other.
+    struct Talk {
+        ends: [Streams; 2],
+        wire: [VecDeque<Frame>; 2],
+        untaken: [HashMap<StreamId, usize>; 2],
+    }
+
+    impl Talk {
+        fn nth(&self, end: usize, at: usize) -> Option<StreamId> {
+            let open = &self.ends[end].open;
+            open.keys().nth(at % open.len().max(1)).copied()
         }
 
+        fn act(&mut self, end: usize, act: Act) -> Option<()> {
+            let acting = &mut self.ends[end];
+            match act {
+                Act::Open(priority) => drop(acting.open(priority, Bytes::new())),
+                Act::Send(at, length) => {
+                    let id = self.nth(end, at)?;
+                    let length = length.min(self.ends[end].capacity(id));
+                    self.ends[end].send(id, bytes(length)).ok()?;
+                }
+                Act::End(at) => {
+                    let id = self.nth(end, at)?;
+                    self.ends[end].end(id).ok()?;
+                }
+                Act::Reset(at) => {
+                    let id = self.nth(end, at)?;
+                    self.ends[end].reset(id, ResetReason::Failed);
+                }
+                Act::Took(at, length) => {
+                    let id = self.nth(end, at)?;
+                    let untaken = self.untaken[end].get_mut(&id)?;
+                    let length = length.min(*untaken);
+                    *untaken -= length;
+                    self.ends[end].took(id, length);
+                }
+                Act::Pop(count) => {
+                    self.wire[end].extend(std::iter::from_fn(|| acting.next()).take(count));
+                }
+                Act::Deliver(count) => {
+                    let count = count.min(self.wire[end].len());
+                    for frame in self.wire[end].drain(..count) {
+                        let event = self.ends[1 - end].receive(frame);
+                        if let Some(Event::Data(id, data)) = event.expect("honest ends agree") {
+                            *self.untaken[1 - end].entry(id).or_default() += data.len();
+                        }
+                    }
+                }
+            }
+            Some(())
+        }
+
+        fn finish(&mut self) {
+            for _ in 0..8 {
+                for end in 0..2 {
+                    for id in self.ends[end].open.keys().copied().collect::<Vec<_>>() {
+                        let untaken = self.untaken[end].remove(&id).unwrap_or_default();
+                        self.ends[end].took(id, untaken);
+                        let _ = self.ends[end].end(id);
+                    }
+                    self.act(end, Act::Pop(usize::MAX));
+                    self.act(end, Act::Deliver(usize::MAX));
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1_000))]
+
+        #[test]
+        fn two_honest_ends_never_disagree(acts in vec(any_act(), 1..400)) {
+            let (phone, computer) = both();
+            let mut talk = Talk {
+                ends: [phone, computer],
+                wire: Default::default(),
+                untaken: Default::default(),
+            };
+            for (end, act) in acts {
+                talk.act(end, act);
+                for end in &talk.ends {
+                    prop_assert!(end.open.len() <= MAX_STREAMS);
+                    prop_assert!(end.open.values().all(|s| s.window <= WINDOW && s.credit + s.queued_bytes <= WINDOW));
+                }
+            }
+            talk.finish();
+            prop_assert!(talk.ends.iter().all(|end| end.open.is_empty() && !end.has_next()));
+        }
+    }
+
+    proptest! {
         #[test]
         fn every_byte_arrives_once_and_in_order(
             writes in vec((0_usize..4, 1_usize..60_000, any::<bool>()), 1..60)
