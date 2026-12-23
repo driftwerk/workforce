@@ -4,6 +4,7 @@
     "index",
     "tiers",
     "vault",
-    "policies"
+    "policies",
+    "phone-relay"
   ]
 }

@@ -199,6 +199,10 @@ pages = ["configuration/vault.mdx"]
 paths = ["crates/policy-engine/**/*"]
 pages = ["configuration/policies.mdx"]
 
+[[watch]]
+paths = ["crates/phone-relay/src/**/*"]
+pages = ["configuration/phone-relay.mdx"]
+
 # ─── CLI ─────────────────────────────────────────────────────────────
 
 [[watch]]

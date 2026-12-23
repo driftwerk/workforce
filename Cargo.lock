@@ -12906,8 +12906,39 @@ dependencies = [
  "serde_json",
  "snow",
  "thiserror 2.0.18",
+ "url",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "workforce-phone-relay"
+version = "0.1.7"
+dependencies = [
+ "async-trait",
+ "axum",
+ "blake3",
+ "bytes",
+ "clap",
+ "eyre",
+ "futures",
+ "ipnetwork",
+ "parking_lot",
+ "rand 0.8.6",
+ "refinery",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "workforce-build-support",
+ "workforce-phone-link",
+ "workforce-postgres",
 ]
 
 [[package]]

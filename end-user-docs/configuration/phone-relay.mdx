@@ -1,0 +1,83 @@
+---
+title: Phone relay
+description: Run your own relay, which lets a phone reach a computer from anywhere.
+---
+
+# Phone relay
+
+A phone and the computer it is paired with meet at a relay. The computer connects out to it, so nothing has to be opened on the computer's network, and the phone connects to the same address. They encrypt everything between themselves: the relay moves the messages and can't read them.
+
+<Callout type="info">
+Desk and the phone app can't be pointed at a relay yet. This page is for running the server.
+</Callout>
+
+## What it can and can't see
+
+The relay sees which computers and phones are connected, when, from which addresses, and how much they send. It never has the keys to what they say.
+
+Its database holds a hash of each computer's public key, the random ids of its phones, hashes of their passes, and counts of recent connection attempts under a keyed hash. Its log names computers only by a short hash, never by address.
+
+## Requirements
+
+- Postgres 14 or later. The relay creates its own tables when it starts. Give it a database of its own.
+- A proxy or load balancer that holds the certificate for an `https://` address, since the relay itself serves plain HTTP. It must pass WebSockets through, and leave one open that is quiet for 20 seconds. It must also give up on clients that never finish their request, since the relay's own limits count only finished ones.
+
+## Run it
+
+Build it from the workforce repository:
+
+```bash
+cargo build --release -p workforce-phone-relay
+```
+
+Then start it:
+
+```bash
+export PHONE_RELAY_ADDRESS=https://relay.example.com
+export PHONE_RELAY_POSTGRES_URL=postgres://relay:password@db.example.com/relay
+export PHONE_RELAY_TRUSTED_PROXIES=10.0.0.7
+./target/release/workforce-phone-relay
+```
+
+| Setting | Default | What it does |
+|---|---|---|
+| `PHONE_RELAY_ADDRESS` | required | The address computers and phones connect to. Each computer signs the address it connects to, so it must match exactly. |
+| `PHONE_RELAY_POSTGRES_URL` | required | The database. |
+| `PHONE_RELAY_POSTGRES_TLS` | `false` | Encrypts the connection to Postgres, without checking its certificate. |
+| `PHONE_RELAY_POSTGRES_POOL` | `16` | The most connections to Postgres one copy opens. |
+| `PHONE_RELAY_LISTEN` | `0.0.0.0:8080` | What it listens on. |
+| `PHONE_RELAY_TRUSTED_PROXIES` | none | The proxies in front of it: see below. |
+| `PHONE_RELAY_ATTEMPTS_PER_ADDRESS` | `120` | Connections one address may try a minute, on all copies together. |
+| `PHONE_RELAY_SOCKETS` | `10000` | Connections one copy holds open. |
+| `PHONE_RELAY_SOCKETS_PER_ADDRESS` | `256` | Connections one copy holds open from one address. |
+
+Each setting is also an option, such as `--listen`. `--help` lists them all.
+
+`GET /health` answers 200 while the relay can hold its connections, and 503 when it has lost its database or is stopping. Use it for your load balancer's check.
+
+## Client addresses
+
+Limits are counted by client address. By default the relay believes no header and counts whichever address connected. Behind a proxy that is the proxy itself, so everyone would share one limit, and the relay logs a warning.
+
+Set `PHONE_RELAY_TRUSTED_PROXIES` to the addresses or networks of your proxies, separated by commas. The relay then reads `X-Forwarded-For` from the end, and takes the first address that isn't one of them. Name only proxies: a client that connects from a trusted network can claim any address.
+
+## More than one copy
+
+Run several copies on the same database, and a phone finds its computer whichever copy each of them reaches. Give each copy these three settings:
+
+| Setting | What it does |
+|---|---|
+| `PHONE_RELAY_COPY_LISTEN` | What it listens on for the other copies, such as `0.0.0.0:8081`. |
+| `PHONE_RELAY_COPY_ADDRESS` | The host and port the others reach that at. Each copy has its own. |
+| `PHONE_RELAY_COPY_KEY` | A random secret of at least 32 characters, the same for all copies. |
+
+Copies prove to each other that they hold the key, but the traffic between them isn't encrypted a second time. Keep that port on a private network.
+
+A copy that is told to stop closes its connections with a reason that sends computers and phones to another copy. When a copy dies, its computers connect again and their new copy takes over at once.
+
+## Limits that don't change
+
+- One phone may send and receive 1 MiB a second.
+- One computer may have 8 phones connected at once.
+- A pairing code lets one phone in, once, within 2 minutes.
+- A connection that answers nothing for 60 seconds is closed.
