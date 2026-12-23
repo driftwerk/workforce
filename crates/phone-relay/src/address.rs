@@ -1,132 +1,78 @@
-use std::net::{IpAddr, Ipv6Addr};
-use std::ops::ControlFlow;
+use std::net::IpAddr;
 
 use axum::http::HeaderMap;
-use ipnetwork::IpNetwork;
+use ipnetwork::{IpNetwork, Ipv6Network};
+use workforce_client_address::TrustedProxyConfig;
 
-const FORWARDED_FOR: &str = "x-forwarded-for";
+/// The networks a client is counted under, and how many times one address's
+/// limit each may have. An IPv6 client holds a whole /64 and often a /56 or
+/// a /48, so each of those has a limit too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Client(Vec<(IpNetwork, u32)>);
 
-/// The proxies whose word is taken for where a connection came from. With
-/// none, the address that connected is the client, whatever it says.
-#[derive(Debug, Clone, Default)]
-pub struct TrustedProxies(Vec<IpNetwork>);
-
-impl TrustedProxies {
-    pub fn new(networks: Vec<IpNetwork>) -> eyre::Result<Self> {
-        if let Some(all) = networks.iter().find(|network| network.prefix() == 0) {
-            eyre::bail!(
-                "the trusted proxies must not hold {all}: any client could then choose its own address"
-            );
-        }
-        Ok(Self(networks))
+impl Client {
+    pub(crate) fn at(address: IpAddr) -> Self {
+        Self(match address {
+            IpAddr::V4(_) => vec![(address.into(), 1)],
+            IpAddr::V6(address) => [(64, 1), (56, 4), (48, 16)]
+                .into_iter()
+                .filter_map(|(prefix, times)| {
+                    let network = Ipv6Network::new(address, prefix).ok()?;
+                    let start = Ipv6Network::new(network.network(), prefix).ok()?;
+                    Some((start.into(), times))
+                })
+                .collect(),
+        })
     }
 
-    fn trusts(&self, address: IpAddr) -> bool {
-        self.0.iter().any(|network| network.contains(address))
+    /// Each network, and its limit when one address's is `most`.
+    pub(crate) fn limits(&self, most: u32) -> impl Iterator<Item = (IpNetwork, u32)> + '_ {
+        self.0
+            .iter()
+            .map(move |(network, times)| (*network, most.saturating_mul(*times)))
     }
+}
 
-    /// The address to count a connection from `peer` under: an IPv6 client's
-    /// /64, which one client holds whole.
-    ///
-    /// Each proxy adds the address it was reached from to the end of
-    /// `X-Forwarded-For`, and what comes before is the client's own word. So
-    /// the hops are read from the last, and the first that isn't a trusted
-    /// proxy is the client. An unreadable hop ends the reading at the one
-    /// after it.
-    pub(crate) fn client(&self, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
-        let peer = peer.to_canonical();
-        let hops = std::iter::once(Some(peer)).chain(
-            headers
-                .get_all(FORWARDED_FOR)
-                .iter()
-                .rev()
-                .flat_map(|line| line.to_str().unwrap_or_default().rsplit(','))
-                .map(|hop| {
-                    hop.trim()
-                        .parse()
-                        .ok()
-                        .map(|hop: IpAddr| hop.to_canonical())
-                }),
-        );
-        let client = hops.into_iter().try_fold(peer, |nearest, hop| match hop {
-            Some(hop) if self.trusts(hop) => ControlFlow::Continue(hop),
-            Some(hop) => ControlFlow::Break(hop),
-            None => ControlFlow::Break(nearest),
-        });
-        match client {
-            ControlFlow::Continue(IpAddr::V6(client)) | ControlFlow::Break(IpAddr::V6(client)) => {
-                Ipv6Addr::from(u128::from(client) & (u128::MAX << 64)).into()
-            }
-            ControlFlow::Continue(client) | ControlFlow::Break(client) => client,
-        }
-    }
-
-    /// Whether `peer` looks like a proxy that should have been trusted, so its
-    /// clients are all counted as one.
-    pub(crate) fn overlooks(&self, peer: IpAddr, headers: &HeaderMap) -> bool {
-        headers.contains_key(FORWARDED_FOR) && !self.trusts(peer.to_canonical())
-    }
+/// Whether `peer` looks like a proxy that should have been trusted, so its
+/// clients are all counted as one.
+pub(crate) fn overlooked(proxies: &TrustedProxyConfig, peer: IpAddr, headers: &HeaderMap) -> bool {
+    headers.contains_key("x-forwarded-for") && !proxies.is_trusted(peer.to_canonical())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn client(proxies: &[&str], peer: &str, lines: &[&'static str]) -> String {
-        let proxies = proxies.iter().map(|network| network.parse().unwrap());
-        let headers = lines
-            .iter()
-            .map(|line| (FORWARDED_FOR.parse().unwrap(), line.parse().unwrap()))
-            .collect();
-        TrustedProxies::new(proxies.collect())
-            .unwrap()
-            .client(peer.parse().unwrap(), &headers)
-            .to_string()
-    }
-
     #[test]
-    fn no_header_is_believed_unless_a_proxy_is_trusted() {
-        let said = ["203.0.113.7"];
-        assert_eq!(client(&[], "10.0.0.1", &said), "10.0.0.1");
+    fn an_ipv6_client_is_counted_with_the_networks_it_may_hold() {
+        let limits = |address: &str| -> Vec<_> {
+            Client::at(address.parse().unwrap())
+                .limits(10)
+                .map(|(network, most)| (network.to_string(), most))
+                .collect()
+        };
+        let of = |network: &str, most| (network.to_string(), most);
+        assert_eq!(limits("203.0.113.7"), [of("203.0.113.7/32", 10)]);
         assert_eq!(
-            client(&["10.0.0.0/8"], "198.51.100.5", &said),
-            "198.51.100.5"
-        );
-        assert_eq!(client(&["10.0.0.0/8"], "10.0.0.1", &said), "203.0.113.7");
-        assert_eq!(client(&["10.0.0.0/8"], "10.0.0.1", &[]), "10.0.0.1");
-    }
-
-    #[test]
-    fn what_a_client_says_of_itself_loses_to_what_the_proxies_saw() {
-        let proxies = ["10.0.0.0/8", "172.31.0.0/16"];
-        for lines in [
-            ["9.9.9.9, 203.0.113.7", "172.31.2.2, 10.1.1.1"].as_slice(),
-            &["9.9.9.9, 203.0.113.7, 172.31.2.2"],
-            &["nonsense, 203.0.113.7"],
-        ] {
-            assert_eq!(client(&proxies, "10.0.0.5", lines), "203.0.113.7");
-        }
-        assert_eq!(client(&proxies, "10.0.0.5", &["9.9.9.9, ?"]), "10.0.0.5");
-        assert_eq!(
-            client(&proxies, "10.0.0.5", &["9.9.9.9, ?, 10.2.2.2"]),
-            "10.2.2.2"
+            limits("2001:db8:1:2ff:3::7"),
+            [
+                of("2001:db8:1:2ff::/64", 10),
+                of("2001:db8:1:200::/56", 40),
+                of("2001:db8:1::/48", 160),
+            ]
         );
     }
 
     #[test]
-    fn an_ipv6_client_is_its_whole_network() {
-        assert_eq!(client(&[], "2001:db8::7", &[]), "2001:db8::");
-        assert_eq!(client(&[], "::ffff:203.0.113.7", &[]), "203.0.113.7");
-        assert_eq!(
-            client(&["10.0.0.0/8"], "::ffff:10.0.0.5", &["2001:db8:1:2:3::7"]),
-            "2001:db8:1:2::"
-        );
-    }
-
-    #[test]
-    fn trusting_every_address_is_refused() {
-        for all in ["0.0.0.0/0", "::/0"] {
-            assert!(TrustedProxies::new(vec![all.parse().unwrap()]).is_err());
-        }
+    fn a_header_from_a_peer_that_isnt_trusted_is_noticed() {
+        let proxies = TrustedProxyConfig::new(vec!["10.0.0.0/8".parse().unwrap()], None).unwrap();
+        let forwarded = HeaderMap::from_iter([(
+            axum::http::HeaderName::from_static("x-forwarded-for"),
+            axum::http::HeaderValue::from_static("203.0.113.7"),
+        )]);
+        let sees = |peer: &str, headers| overlooked(&proxies, peer.parse().unwrap(), headers);
+        assert!(sees("172.16.0.1", &forwarded));
+        assert!(!sees("::ffff:10.0.0.1", &forwarded));
+        assert!(!sees("172.16.0.1", &HeaderMap::new()));
     }
 }

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::Message;
 use bytes::Bytes;
@@ -9,6 +10,7 @@ use tokio::time::Instant;
 use workforce_phone_link::envelope::{ConnectionNo, Reason, ToComputer, CONNECTION_WINDOW};
 use workforce_phone_link::{RoomId, Who};
 
+use crate::limits::Entered;
 use crate::store::Holding;
 use crate::wire::text;
 
@@ -19,10 +21,14 @@ const TO_COMPUTER: usize = 64;
 /// A computer connected to this copy, and the phones connected to it.
 pub(crate) struct Room {
     pub(crate) holding: Holding,
+    /// The computer's own socket, which is a known one once a phone came to it.
+    entered: Entered,
     to_computer: mpsc::Sender<Message>,
     seats: Mutex<Seats>,
     /// When the lease was last asked for and given.
     leased: Mutex<Instant>,
+    /// When a phone was last here, or could have come.
+    used: Mutex<Instant>,
     over: watch::Sender<Option<Reason>>,
 }
 
@@ -65,16 +71,22 @@ impl Drop for Seated {
 }
 
 impl Room {
-    pub(crate) fn new(holding: Holding, leased: Instant) -> (Arc<Self>, mpsc::Receiver<Message>) {
+    pub(crate) fn new(
+        holding: Holding,
+        entered: Entered,
+        leased: Instant,
+    ) -> (Arc<Self>, mpsc::Receiver<Message>) {
         let (to_computer, queue) = mpsc::channel(TO_COMPUTER);
         let room = Self {
             holding,
+            entered,
             to_computer,
             seats: Mutex::new(Seats::Open {
                 next: 1,
                 taken: HashMap::new(),
             }),
             leased: Mutex::new(leased),
+            used: Mutex::new(leased),
             over: watch::Sender::new(None),
         };
         (Arc::new(room), queue)
@@ -173,8 +185,29 @@ impl Room {
         *self.leased.lock() = at;
     }
 
-    pub(crate) fn last_leased(&self) -> Instant {
-        *self.leased.lock()
+    /// Returns once the lease, renewed or not, has been held for `held`.
+    pub(crate) async fn lease_runs_out(&self, held: Duration) {
+        loop {
+            let leased = *self.leased.lock();
+            tokio::time::sleep_until(leased + held).await;
+            if *self.leased.lock() == leased {
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn a_phone_came(&self) {
+        // Only a stranger's socket is ever refused.
+        let _ = self.entered.settle(true);
+    }
+
+    /// How long this room has been of no use, given whether a pass opens it.
+    pub(crate) fn unused(&self, opens: bool) -> Duration {
+        let mut used = self.used.lock();
+        if opens || matches!(&*self.seats.lock(), Seats::Open { taken, .. } if !taken.is_empty()) {
+            *used = Instant::now();
+        }
+        used.elapsed()
     }
 
     /// Ends the computer's connection, and the room with it.
@@ -186,7 +219,6 @@ impl Room {
         });
     }
 
-    /// Why the room was ended, once it is.
     pub(crate) async fn over(&self) -> Reason {
         self.over
             .subscribe()
@@ -198,7 +230,6 @@ impl Room {
     }
 }
 
-/// The computers connected to this copy.
 #[derive(Default)]
 pub(crate) struct Rooms(Mutex<HashMap<RoomId, Arc<Room>>>);
 
@@ -246,13 +277,17 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::address::Client;
+    use crate::limits::Doors;
 
     fn room(epoch: i64) -> (Arc<Room>, mpsc::Receiver<Message>) {
         let holding = Holding {
             room: RoomId([1; 32]),
             epoch,
         };
-        Room::new(holding, Instant::now())
+        let client = Client::at([192, 0, 2, 1].into());
+        let entered = Arc::new(Doors::new(1, 1)).enter(client).unwrap();
+        Room::new(holding, entered, Instant::now())
     }
 
     fn phone(n: u128) -> Who {
@@ -298,6 +333,33 @@ mod tests {
         room.empty(Reason::Restarting);
         assert_eq!((&mut seated.closed).await, Ok(Reason::Restarting));
         assert_eq!(room.seat(phone(1), 8).err(), Some(Reason::Restarting));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_runs_out_unless_it_is_renewed() {
+        let (room, _queue) = room(1);
+        let (started, held) = (Instant::now(), Duration::from_secs(27));
+        let renewed = async {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            room.leased(Instant::now());
+        };
+        tokio::join!(room.lease_runs_out(held), renewed);
+        assert_eq!(started.elapsed(), Duration::from_secs(47));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_room_is_of_use_while_a_phone_is_there_or_could_come() {
+        let (room, _queue) = room(1);
+        let minute = Duration::from_secs(60);
+        tokio::time::advance(minute).await;
+        assert_eq!(room.unused(false), minute);
+        assert_eq!(room.unused(true), Duration::ZERO);
+        let seated = room.seat(phone(1), 8).unwrap();
+        tokio::time::advance(minute).await;
+        assert_eq!(room.unused(false), Duration::ZERO);
+        drop(seated);
+        tokio::time::advance(minute).await;
+        assert_eq!(room.unused(false), minute);
     }
 
     #[tokio::test]

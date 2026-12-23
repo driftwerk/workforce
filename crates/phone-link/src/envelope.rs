@@ -12,10 +12,13 @@
 //! with its relay key's Ed25519 signature of [`challenge_message`], naming the
 //! relay it dialed. The relay answers [`ToComputer::Ready`]. From then on:
 //!
-//! - the computer registers and removes the passes phones come with, and each
-//!   is answered by [`ToComputer::Done`] or [`ToComputer::NotDone`], in order.
+//! - the computer registers its phones' passes and its offers', and removes
+//!   them. Each is answered by [`ToComputer::Done`] or
+//!   [`ToComputer::NotDone`], in order.
 //!   It reads while it writes: with many unanswered, the relay reads no more
-//!   from it, phones' messages included, until it has taken the answers;
+//!   from it, phones' messages included, until it has taken the answers. It
+//!   may ask 80 things at once, and then one a second, however often it
+//!   connects again: so it registers only what [`ToComputer::Ready`] lacks;
 //! - [`ToComputer::Opened`] begins a connection and one
 //!   [`ToComputer::Closed`] ends it, whichever end closed it. A number is
 //!   never used again on the same socket, and a message for a connection that
@@ -25,6 +28,16 @@
 //!   connection sent more than that is closed. This is how a slow phone holds
 //!   up only its own messages, and how what the person is waiting on can still
 //!   overtake the rest before it leaves the computer.
+//!
+//! A computer connects while it has a phone, or a code on its screen. One that
+//! has had no pass and no phone here for 5 minutes is closed, with
+//! [`Reason::Unused`].
+//!
+//! **A phone that was removed** is told so by the computer, inside the
+//! encrypted link, with [`Welcome::Removed`](crate::Welcome). So the computer
+//! keeps its pass registered until then, and sends [`FromComputer::Remove`]
+//! once the phone was told, or after 30 days. [`Reason::Refused`] never means
+//! that anything is to be deleted.
 //!
 //! **A phone** opens [`RelayAddress::phone_url`], sends its [`Opening`] and,
 //! without waiting, its first encrypted message.
@@ -73,7 +86,7 @@ pub enum ToComputer {
     /// The room is this computer's, and phones may come.
     Ready {
         /// Whose passes the relay still holds: the computer removes those it
-        /// no longer knows, and registers its own again.
+        /// no longer knows, and registers those of its own that are missing.
         passes: Vec<Who>,
     },
     /// The pass was registered or removed.
@@ -81,8 +94,8 @@ pub enum ToComputer {
         who: Who,
     },
     /// The pass wasn't registered or removed: [`Reason::Full`] for too many,
-    /// [`Reason::Refused`] for an offer already used or late, anything else to
-    /// try again.
+    /// [`Reason::Refused`] for an offer already used, removed or late, anything
+    /// else to try again.
     NotDone {
         who: Who,
         reason: Reason,
@@ -121,10 +134,19 @@ pub enum FromComputer {
         key: RelayKey,
         signature: RelaySignature,
     },
-    /// Lets `who` in with the pass of this hash. An offer's lasts 2 minutes
-    /// from when it is first registered, and one connection.
-    Register { who: Who, pass: PassHash },
-    /// Refuses `who` from now on, and closes its connection.
+    /// Lets a paired phone in with the pass of this hash.
+    Register { phone: Uuid, pass: PassHash },
+    /// Lets one connection in with the pass of this hash, for as many seconds
+    /// as the computer still takes the offer: 2 minutes at most, and none for
+    /// one it no longer takes. It is sent as what is left, since the two ends'
+    /// clocks may differ. Said again, it changes nothing.
+    Offer {
+        offer: Uuid,
+        pass: PassHash,
+        seconds: u32,
+    },
+    /// Refuses `who` from now on, and closes its connection. An offer removed
+    /// can't be registered again.
     Remove { who: Who },
     /// Closes a connection once the phone was sent what came before this.
     Close {
@@ -207,7 +229,9 @@ impl ConnectionNo {
 ///
 /// This is the relay's word, and nothing vouches for it: a phone learns that
 /// it was removed from [`Welcome::Removed`](crate::Welcome) alone, and never
-/// deletes anything for one of these.
+/// deletes anything for one of these. What a computer is told of a connection
+/// is what the relay saw: a phone that closes its socket has
+/// [`Self::Ended`], whatever code it closed it with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[repr(u16)]
@@ -241,13 +265,16 @@ pub enum Reason {
     Unavailable = 4012,
     /// The socket went without a word.
     Lost = 4013,
+    /// To a computer: it has no phone and no code to show, and may connect when
+    /// it does.
+    Unused = 4014,
     /// One this end doesn't know.
     #[serde(other)]
     Other = 4999,
 }
 
 impl Reason {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::Ended,
         Self::Refused,
         Self::Away,
@@ -262,6 +289,7 @@ impl Reason {
         Self::Broke,
         Self::Unavailable,
         Self::Lost,
+        Self::Unused,
         Self::Other,
     ];
 
@@ -434,10 +462,18 @@ mod tests {
             ),
             (
                 FromComputer::Register {
-                    who: Who::Phone(ID),
+                    phone: ID,
                     pass: PassHash::from([0; 32]),
                 },
-                json!({"kind": "register", "who": {"phone": ID}, "pass": zeros}),
+                json!({"kind": "register", "phone": ID, "pass": zeros}),
+            ),
+            (
+                FromComputer::Offer {
+                    offer: ID,
+                    pass: PassHash::from([0; 32]),
+                    seconds: 90,
+                },
+                json!({"kind": "offer", "offer": ID, "pass": zeros, "seconds": 90}),
             ),
             (
                 FromComputer::Remove {

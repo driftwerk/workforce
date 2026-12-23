@@ -11,7 +11,7 @@
 //! that copy leases the room and renews it, and each connection has an epoch.
 //! The newest epoch wins: an older connection is closed at its copy's next
 //! renewal, and whatever it still asks of Postgres is refused at once. A copy
-//! that can't renew closes the room before its lease runs out. A phone is
+//! that can't renew closes its rooms before their leases run out. A phone is
 //! carried on to its computer's copy over a socket between the two
 //! (`copies`).
 //!
@@ -48,20 +48,26 @@ use axum::Router;
 use eyre::Context;
 use futures::{Sink, Stream};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio::time::{interval, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tracing_subscriber::EnvFilter;
+use tracing::level_filters::LevelFilter;
+use tracing::Subscriber;
+use tracing_subscriber::filter::{filter_fn, EnvFilter, FilterExt};
+use tracing_subscriber::layer::Filter;
+use tracing_subscriber::registry::LookupSpan;
+use workforce_client_address::TrustedProxyConfig;
 use workforce_phone_link::envelope::{Reason, RelayAddress, COMPUTER_PATH, PHONE_PATH};
 use workforce_phone_link::{RoomId, MAX_MESSAGE};
 
-pub use address::TrustedProxies;
+use address::{overlooked, Client};
 pub use copies::Copy;
-use limits::{Attempts, Doors, Subject};
+use limits::{Asks, Attempts, Doors, Entered, Seldom, Subject};
 use room::Rooms;
+use store::Holding;
 pub use store::Store;
-use store::{Holding, PassLimits};
 use wire::Wire;
 
 /// The largest message any socket takes: the largest encrypted one with room
@@ -74,7 +80,9 @@ const SOCKET_BUFFER: usize = 16 * 1024;
 pub struct Settings {
     /// Where computers and phones reach the relay: every copy has the same.
     pub address: RelayAddress,
-    pub proxies: TrustedProxies,
+    /// The proxies whose word is taken for where a connection came from. With
+    /// none, the address that connected is the client, whatever it says.
+    pub proxies: TrustedProxyConfig,
     /// None when this is the only copy.
     pub copy: Option<Copy>,
     pub limits: Limits,
@@ -93,13 +101,25 @@ pub struct Limits {
     pub offer_passes: u32,
     /// Connections one address may try a minute, on all copies together.
     pub attempts_per_address: u32,
-    /// Connections one computer, and its phones together, may each try a
-    /// minute, on all copies together.
+    /// Computers never seen before that one address may bring a day.
+    pub rooms_per_address: u32,
+    /// Connections one computer may try a minute, on all copies together.
+    pub attempts_per_computer: u32,
+    /// Connections one phone may try a minute.
+    pub attempts_per_phone: u32,
+    /// Connections one computer's phones may try a minute between them.
     pub attempts_per_room: u32,
-    /// Open on this copy at once.
+    /// Passes one computer may register or remove at once. After those it may
+    /// one a second.
+    pub asks_at_once: u32,
+    /// Open on this copy at once. A fifth of them is kept for computers that
+    /// phones have come to, and those phones.
     pub sockets: usize,
     /// Open on this copy at once from one address.
-    pub sockets_per_address: usize,
+    pub sockets_per_address: u32,
+    /// Open on this copy at once from what hasn't yet proved to be another
+    /// copy.
+    pub copies_arriving: usize,
 }
 
 impl Default for Limits {
@@ -110,9 +130,14 @@ impl Default for Limits {
             phone_passes: 64,
             offer_passes: 8,
             attempts_per_address: 120,
-            attempts_per_room: 30,
+            rooms_per_address: 100,
+            attempts_per_computer: 30,
+            attempts_per_phone: 30,
+            attempts_per_room: 120,
+            asks_at_once: 80,
             sockets: 10_000,
             sockets_per_address: 256,
+            copies_arriving: 256,
         }
     }
 }
@@ -121,7 +146,13 @@ impl Default for Limits {
 pub struct Timing {
     pub lease: Duration,
     pub renew_every: Duration,
+    /// How long before its lease runs out a room that wasn't renewed is
+    /// closed.
+    pub lease_margin: Duration,
     pub offer_lasts: Duration,
+    /// For a computer without a phone to have no pass one could come with.
+    pub unused_within: Duration,
+    pub sweep_every: Duration,
     /// For the other end to say who it is, and for a copy to answer.
     pub answer_within: Duration,
     pub ping_every: Duration,
@@ -138,23 +169,16 @@ impl Default for Timing {
         Self {
             lease: Duration::from_secs(30),
             renew_every: Duration::from_secs(10),
+            lease_margin: Duration::from_secs(3),
             offer_lasts: Duration::from_secs(2 * 60),
+            unused_within: Duration::from_secs(5 * 60),
+            sweep_every: Duration::from_secs(60),
             answer_within: Duration::from_secs(10),
             ping_every: Duration::from_secs(20),
             quiet_within: Duration::from_secs(60),
             write_within: Duration::from_secs(10),
             linger: Duration::from_secs(2),
             stop_within: Duration::from_secs(20),
-        }
-    }
-}
-
-impl Settings {
-    fn pass_limits(&self) -> PassLimits {
-        PassLimits {
-            phones: self.limits.phone_passes,
-            offers: self.limits.offer_passes,
-            offer_lasts: self.timing.offer_lasts,
         }
     }
 }
@@ -169,6 +193,9 @@ pub(crate) struct Relay {
     rooms: Rooms,
     doors: Arc<Doors>,
     attempts: Attempts,
+    asks: Asks,
+    arriving: Arc<Semaphore>,
+    bad_proofs: Seldom,
     healthy: AtomicBool,
     stopping: CancellationToken,
     sockets: TaskTracker,
@@ -193,6 +220,9 @@ pub async fn run(
         ),
         doors: Arc::new(Doors::new(limits.sockets, limits.sockets_per_address)),
         attempts: Attempts::new(copy.map_or_else(computer::nonce, Copy::attempts_key)),
+        asks: Asks::new(limits.asks_at_once),
+        arriving: Arc::new(Semaphore::new(limits.copies_arriving)),
+        bad_proofs: Seldom::default(),
         rooms: Rooms::default(),
         healthy: AtomicBool::new(true),
         stopping: stop.clone(),
@@ -270,7 +300,12 @@ async fn phone_socket(
 }
 
 async fn copy_socket(State(relay): State<Arc<Relay>>, upgrade: WebSocketUpgrade) -> Response {
-    relay.upgrade(upgrade, copies::serve)
+    match Arc::clone(&relay.arriving).try_acquire_owned() {
+        Ok(arrival) => relay.upgrade(upgrade, |relay, socket| {
+            copies::serve(relay, socket, arrival)
+        }),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 async fn health(State(relay): State<Arc<Relay>>) -> StatusCode {
@@ -291,26 +326,26 @@ impl Relay {
         serve: S,
     ) -> Response
     where
-        S: FnOnce(Arc<Self>, WebSocket) -> F + Send + 'static,
+        S: FnOnce(Arc<Self>, WebSocket, Entered) -> F + Send + 'static,
         F: Future<Output = ()> + Send + 'static,
     {
         let proxies = &self.settings.proxies;
-        if proxies.overlooks(peer.ip(), headers) {
+        if overlooked(proxies, peer.ip(), headers) {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!("connections come through a proxy that isn't among the trusted ones, so all of its clients are counted as one address");
             });
         }
-        let address = proxies.client(peer.ip(), headers);
-        let Some(entered) = self.doors.enter(address) else {
+        let client = Client::at(proxies.client_ip(Some(peer), headers));
+        let limits = client.limits(self.settings.limits.attempts_per_address);
+        let tried: Vec<_> = limits
+            .map(|(network, most)| (Subject::Network(network), most))
+            .collect();
+        let Some(entered) = self.doors.enter(client) else {
             return (StatusCode::TOO_MANY_REQUESTS, "too many open sockets").into_response();
         };
-        let most = self.settings.limits.attempts_per_address;
-        match self.attempt(Subject::Address(address), most).await {
-            Ok(()) => self.upgrade(upgrade, move |relay, socket| async move {
-                serve(relay, socket).await;
-                drop(entered);
-            }),
+        match self.attempt(tried).await {
+            Ok(()) => self.upgrade(upgrade, move |relay, socket| serve(relay, socket, entered)),
             Err(Reason::TooMany) => {
                 (StatusCode::TOO_MANY_REQUESTS, "too many attempts").into_response()
             }
@@ -334,8 +369,11 @@ impl Relay {
             .on_upgrade(move |socket| sockets.track_future(serve(self, socket)))
     }
 
-    async fn attempt(&self, subject: Subject, most: u32) -> Result<(), Reason> {
-        self.attempts.count(&self.store, subject, most).await
+    async fn attempt(
+        &self,
+        subjects: impl IntoIterator<Item = (Subject, u32)>,
+    ) -> Result<(), Reason> {
+        self.attempts.count(&self.store, subjects).await
     }
 
     fn wire<S, E>(&self, socket: S, bytes_per_second: u32) -> Wire<S>
@@ -374,8 +412,8 @@ fn socket_config() -> WebSocketConfig {
         .max_frame_size(Some(MAX_SOCKET_MESSAGE))
 }
 
-/// Renews this copy's leases, and ends the rooms another connection has taken
-/// or whose lease could run out before the next renewal.
+/// Renews this copy's leases, and ends the rooms that another connection has
+/// taken or that are of no use.
 async fn keep_leases(relay: &Relay) {
     let timing = &relay.settings.timing;
     let mut renewals = interval(timing.renew_every);
@@ -385,45 +423,45 @@ async fn keep_leases(relay: &Relay) {
         let asked = Instant::now();
         let rooms = relay.rooms.all();
         let held: Vec<Holding> = rooms.iter().map(|room| room.holding).collect();
-        let renewed = relay.store.lease(&held, timing.lease).await;
+        let renewed = relay.store.renew(&held, timing.lease).await;
         relay.healthy.store(renewed.is_ok(), Ordering::Relaxed);
-        match renewed {
-            Ok(renewed) => rooms.iter().for_each(|room| {
-                if renewed.contains(&room.holding.room) {
-                    room.leased(asked);
-                } else {
-                    room.end(Reason::Replaced);
-                }
-            }),
-            Err(_) => rooms
-                .iter()
-                .filter(|room| room.last_leased().elapsed() + timing.renew_every >= timing.lease)
-                .for_each(|room| room.end(Reason::Unavailable)),
+        for room in rooms {
+            let Ok(renewed) = &renewed else { break };
+            let Some(found) = renewed.get(&room.holding.room) else {
+                room.end(Reason::Replaced);
+                continue;
+            };
+            room.leased(asked);
+            if found.admitted {
+                room.a_phone_came();
+            }
+            if room.unused(found.opens) >= timing.unused_within {
+                room.end(Reason::Unused);
+            }
         }
     }
 }
 
 async fn keep_tidy(relay: &Relay) {
-    let mut sweeps = interval(Duration::from_secs(60));
+    let mut sweeps = interval(relay.settings.timing.sweep_every);
     sweeps.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         sweeps.tick().await;
-        let _ = relay.store.sweep().await;
+        relay.asks.forget_the_rested();
+        relay.store.sweep().await;
     }
 }
 
-/// `filter`, but never so detailed that the libraries below log what a socket
-/// carried or what Postgres was asked.
-pub fn without_contents(filter: EnvFilter) -> eyre::Result<EnvFilter> {
-    [
-        "tokio_postgres=info",
-        "tungstenite=info",
-        "tokio_tungstenite=info",
-    ]
-    .into_iter()
-    .try_fold(filter, |filter, most| {
-        Ok(filter.add_directive(most.parse()?))
-    })
+/// `filter`, but with details of nothing but the relay itself: libraries can
+/// log what a socket carried and what Postgres was asked.
+pub fn without_contents<S>(filter: EnvFilter) -> impl Filter<S>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    filter.and(filter_fn(|logged| {
+        *logged.level() <= LevelFilter::INFO
+            || logged.target().starts_with(env!("CARGO_CRATE_NAME"))
+    }))
 }
 
 /// What the log calls a room: a hash of its id, which opens and finds

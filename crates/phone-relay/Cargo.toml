@@ -37,6 +37,7 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
+workforce-client-address = { workspace = true }
 workforce-phone-link = { workspace = true }
 workforce-postgres = { workspace = true, features = ["postgres"] }
 

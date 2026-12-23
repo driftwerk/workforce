@@ -7,12 +7,13 @@ use rand::RngCore;
 use ring::signature::{UnparsedPublicKey, ED25519};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
+use uuid::Uuid;
 use workforce_phone_link::envelope::{
     challenge_message, ConnectionNo, FromComputer, Nonce, PassHash, Reason, ToComputer,
 };
 use workforce_phone_link::{RoomId, Who, MAX_MESSAGE};
 
-use crate::limits::Subject;
+use crate::limits::{Entered, Subject};
 use crate::room::Room;
 use crate::store::Holding;
 use crate::wire::{read, text, Reader, Wire, Writer};
@@ -22,32 +23,50 @@ use crate::{tag, Relay};
 const REQUESTS: usize = 16;
 
 /// Serves a computer's socket: its proof, and then its room.
-pub(crate) async fn serve(relay: Arc<Relay>, socket: WebSocket) {
+pub(crate) async fn serve(relay: Arc<Relay>, socket: WebSocket, entered: Entered) {
     let limits = &relay.settings.limits;
     let phones = u32::try_from(limits.phones).unwrap_or(u32::MAX);
     let pace = limits
         .bytes_per_second
         .saturating_mul(phones.saturating_add(1));
     let mut wire = relay.wire(socket, pace);
-    let reason = match relay.unless_stopping(claim(&relay, &mut wire)).await {
-        Ok((room, queue)) => hold(&relay, &mut wire, room, queue).await,
-        Err(reason) => reason,
-    };
-    wire.farewell(reason).await;
+    match relay
+        .unless_stopping(claim(&relay, &mut wire, entered))
+        .await
+    {
+        Ok((room, queue)) => {
+            let holding = room.holding;
+            let reason = hold(&relay, &mut wire, room, queue).await;
+            let _ = tokio::join!(wire.farewell(reason), relay.store.give_up(holding));
+        }
+        Err(reason) => wire.farewell(reason).await,
+    }
 }
 
 async fn claim(
     relay: &Relay,
     wire: &mut Wire<WebSocket>,
+    entered: Entered,
 ) -> Result<(Arc<Room>, mpsc::Receiver<Message>), Reason> {
     let (limits, timing) = (&relay.settings.limits, &relay.settings.timing);
     let id = prove(relay, wire).await?;
     relay
-        .attempt(Subject::Computer(id), limits.attempts_per_room)
+        .attempt([(Subject::Computer(id), limits.attempts_per_computer)])
         .await?;
+    if !relay.store.knows(id).await? {
+        let networks = entered.client().limits(limits.rooms_per_address);
+        relay
+            .attempt(networks.map(|(network, most)| (Subject::NewRooms(network), most)))
+            .await?;
+    }
     let asked = Instant::now();
-    let epoch = relay.store.claim(id, &relay.name, timing.lease).await?;
-    let (room, queue) = Room::new(Holding { room: id, epoch }, asked);
+    let claimed = relay.store.claim(id, &relay.name, timing.lease).await?;
+    entered.settle(claimed.admitted)?;
+    let holding = Holding {
+        room: id,
+        epoch: claimed.epoch,
+    };
+    let (room, queue) = Room::new(holding, entered, asked);
     let passes = relay.store.passes(id).await?;
     room.tell(ToComputer::Ready { passes }).await?;
     Ok((room, queue))
@@ -88,6 +107,7 @@ async fn hold(
     room: Arc<Room>,
     queue: mpsc::Receiver<Message>,
 ) -> Reason {
+    let timing = &relay.settings.timing;
     let log =
         tracing::info_span!("room", room = %tag(&room.holding.room), epoch = room.holding.epoch);
     relay.rooms.enter(&room);
@@ -98,6 +118,7 @@ async fn hold(
         Err(reason) = listen(&mut wire.reader, &room, ask) => reason,
         Err(reason) = keep_passes(relay, &room, asked) => reason,
         reason = room.over() => reason,
+        () = room.lease_runs_out(timing.lease.saturating_sub(timing.lease_margin)) => Reason::Unavailable,
         () = relay.stopping.cancelled() => Reason::Restarting,
     };
     relay.rooms.leave(&room);
@@ -105,9 +126,22 @@ async fn hold(
         Reason::Restarting => Reason::Restarting,
         _ => Reason::Away,
     });
-    let _ = relay.store.lease(&[room.holding], Duration::ZERO).await;
     tracing::info!(parent: &log, ?reason, "a computer's connection ended");
     reason
+}
+
+/// What a computer asks of its passes.
+enum Asked {
+    Register {
+        phone: Uuid,
+        pass: PassHash,
+    },
+    Offer {
+        offer: Uuid,
+        pass: PassHash,
+        lasts: Duration,
+    },
+    Remove(Who),
 }
 
 async fn send(
@@ -123,7 +157,7 @@ async fn send(
 async fn listen(
     reader: &mut Reader<WebSocket>,
     room: &Room,
-    ask: mpsc::Sender<(Who, Option<PassHash>)>,
+    ask: mpsc::Sender<Asked>,
 ) -> Result<Infallible, Reason> {
     loop {
         let said = match reader.next().await? {
@@ -138,8 +172,17 @@ async fn listen(
             _ => continue,
         };
         let asked = match said {
-            FromComputer::Register { who, pass } => (who, Some(pass)),
-            FromComputer::Remove { who } => (who, None),
+            FromComputer::Register { phone, pass } => Asked::Register { phone, pass },
+            FromComputer::Offer {
+                offer,
+                pass,
+                seconds,
+            } => Asked::Offer {
+                offer,
+                pass,
+                lasts: Duration::from_secs(seconds.into()),
+            },
+            FromComputer::Remove { who } => Asked::Remove(who),
             FromComputer::Close { connection, reason } => {
                 room.close(connection, reason);
                 continue;
@@ -156,18 +199,34 @@ async fn listen(
 async fn keep_passes(
     relay: &Relay,
     room: &Room,
-    mut asked: mpsc::Receiver<(Who, Option<PassHash>)>,
+    mut asked: mpsc::Receiver<Asked>,
 ) -> Result<Infallible, Reason> {
-    while let Some((who, pass)) = asked.recv().await {
-        let done = match pass {
-            Some(pass) => {
-                let limits = relay.settings.pass_limits();
-                relay.store.register(room.holding, who, pass, limits).await
+    let (store, settings) = (&relay.store, &relay.settings);
+    let (limits, held) = (&settings.limits, room.holding);
+    while let Some(asked) = asked.recv().await {
+        relay.asks.take(held.room).await;
+        let (who, done) = match asked {
+            Asked::Register { phone, pass } => {
+                let who = Who::Phone(phone);
+                let kept = store.register(held, who, pass, limits.phone_passes, None);
+                (who, kept.await)
             }
-            None => {
-                let removed = relay.store.remove(room.holding, who).await;
+            Asked::Offer { offer, pass, lasts } => {
+                let who = Who::Offer(offer);
+                let lasts = lasts.min(settings.timing.offer_lasts);
+                let kept = match lasts.is_zero() {
+                    true => Err(Reason::Refused),
+                    false => {
+                        let most = limits.offer_passes;
+                        store.register(held, who, pass, most, Some(lasts)).await
+                    }
+                };
+                (who, kept)
+            }
+            Asked::Remove(who) => {
+                let removed = store.remove(held, who).await;
                 room.close_all_of(who, Reason::Refused);
-                removed
+                (who, removed)
             }
         };
         let answer = match done {

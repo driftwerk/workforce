@@ -5,11 +5,12 @@ use eyre::Context;
 use ipnetwork::IpNetwork;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer};
+use workforce_client_address::TrustedProxyConfig;
 use workforce_phone_link::envelope::RelayAddress;
-use workforce_phone_relay::{
-    run, without_contents, Copy, Limits, Settings, Store, Timing, TrustedProxies,
-};
+use workforce_phone_relay::{run, without_contents, Copy, Limits, Settings, Store, Timing};
 use workforce_postgres::{PostgresConfig, SslMode};
 
 /// The relay that lets a phone reach the person's own computer from anywhere.
@@ -38,7 +39,8 @@ struct Args {
     #[arg(long, env = "PHONE_RELAY_POSTGRES_TLS")]
     postgres_tls: bool,
 
-    /// The most connections to Postgres this copy opens.
+    /// The most connections to Postgres this copy opens, besides one that only
+    /// renews leases.
     #[arg(long, env = "PHONE_RELAY_POSTGRES_POOL", default_value_t = 16, value_parser = clap::value_parser!(u16).range(2..))]
     postgres_pool: u16,
 
@@ -71,20 +73,25 @@ struct Args {
     #[arg(long, env = "PHONE_RELAY_ATTEMPTS_PER_ADDRESS", default_value_t = Limits::default().attempts_per_address)]
     attempts_per_address: u32,
 
-    /// Sockets this copy holds open at once.
+    /// Computers never seen before that one address may bring a day.
+    #[arg(long, env = "PHONE_RELAY_ROOMS_PER_ADDRESS", default_value_t = Limits::default().rooms_per_address)]
+    rooms_per_address: u32,
+
+    /// Sockets this copy holds open at once. The system's limit on open files
+    /// has to be higher.
     #[arg(long, env = "PHONE_RELAY_SOCKETS", default_value_t = Limits::default().sockets)]
     sockets: usize,
 
     /// Sockets this copy holds open at once from one address.
     #[arg(long, env = "PHONE_RELAY_SOCKETS_PER_ADDRESS", default_value_t = Limits::default().sockets_per_address)]
-    sockets_per_address: usize,
+    sockets_per_address: u32,
 }
 
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(without_contents(filter)?)
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(without_contents(filter)))
         .init();
 
     let args = Args::parse();
@@ -101,7 +108,8 @@ async fn main() -> eyre::Result<()> {
     };
     let settings = Settings {
         address: args.address,
-        proxies: TrustedProxies::new(args.trusted_proxies)?,
+        proxies: TrustedProxyConfig::new(args.trusted_proxies, None)
+            .context("PHONE_RELAY_TRUSTED_PROXIES")?,
         copy: args
             .copy_address
             .zip(args.copy_key)
@@ -109,6 +117,7 @@ async fn main() -> eyre::Result<()> {
             .transpose()?,
         limits: Limits {
             attempts_per_address: args.attempts_per_address,
+            rooms_per_address: args.rooms_per_address,
             sockets: args.sockets,
             sockets_per_address: args.sockets_per_address,
             ..Limits::default()

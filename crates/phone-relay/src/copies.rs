@@ -10,11 +10,14 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use bytes::Bytes;
 use futures::{Sink, SinkExt, Stream, TryStreamExt};
 use serde::{Deserialize, Serialize};
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::timeout;
 use tokio_tungstenite::tungstenite;
 use workforce_phone_link::envelope::Reason;
 use workforce_phone_link::RoomId;
@@ -53,9 +56,12 @@ impl Copy {
         blake3::derive_key("desk phone relay 2026-12 attempts", &self.key)
     }
 
-    fn proof(&self, nonce: &[u8], dialed: &str, ticket: &[u8]) -> blake3::Hash {
+    fn proof(&self, nonce: &[u8; 32], dialed: &str, ticket: &[u8]) -> blake3::Hash {
         let dialed = blake3::hash(dialed.as_bytes());
-        blake3::keyed_hash(&self.key, &[nonce, dialed.as_bytes(), ticket].concat())
+        blake3::keyed_hash(
+            &self.key,
+            &[nonce.as_slice(), dialed.as_bytes(), ticket].concat(),
+        )
     }
 }
 
@@ -66,10 +72,13 @@ struct Ticket {
     visitor: Visitor,
 }
 
-/// Serves another copy's socket, for one of its phones.
-pub(crate) async fn serve(relay: Arc<Relay>, socket: WebSocket) {
-    let mut wire = relay.wire(socket, relay.settings.limits.bytes_per_second);
+/// `arrival` is given back once the other copy has proved that it is one.
+pub(crate) async fn serve(relay: Arc<Relay>, socket: WebSocket, arrival: OwnedSemaphorePermit) {
+    let mut wire = relay
+        .wire(socket, relay.settings.limits.bytes_per_second)
+        .vouched();
     let ticket = relay.unless_stopping(accept(&relay, &mut wire)).await;
+    drop(arrival);
     let here = ticket.and_then(|(holding, visitor)| {
         let room = relay.rooms.at(holding).ok_or(Reason::Away)?;
         Ok((room, visitor))
@@ -89,7 +98,9 @@ async fn accept(relay: &Relay, wire: &mut Wire<WebSocket>) -> Result<(Holding, V
     let message = relay.in_time(wire.reader.binary()).await?;
     let (proof, ticket) = message.split_first_chunk::<32>().ok_or(Reason::Broke)?;
     if copy.proof(&nonce, &copy.address, ticket) != *proof {
-        tracing::error!("another copy's proof failed: do all copies have the same key, and dial this one by its own address?");
+        if relay.bad_proofs.now() {
+            tracing::error!("another copy's proof failed: do all copies have the same key, and dial this one by its own address?");
+        }
         return Err(Reason::Unavailable);
     }
     let ticket: Ticket = serde_json::from_slice(ticket).map_err(|_| Reason::Broke)?;
@@ -100,7 +111,6 @@ async fn accept(relay: &Relay, wire: &mut Wire<WebSocket>) -> Result<(Holding, V
     Ok((holding, ticket.visitor))
 }
 
-/// Carries a phone to the copy its computer is connected to.
 pub(crate) async fn bridge(
     relay: &Relay,
     address: &str,
@@ -118,18 +128,40 @@ pub(crate) async fn bridge(
     let reason = tokio::select! {
         ended = pass(&mut phone.reader, &mut there.writer) => match ended {
             Ended::From(reason) => reason,
-            Ended::To(_) => Reason::Away,
+            Ended::To(_) => said_there(&mut there.reader, relay.settings.timing.linger).await,
         },
         ended = pass(&mut there.reader, &mut phone.writer) => match ended {
-            Ended::From(Reason::Lost | Reason::Quiet) => Reason::Away,
-            Ended::From(reason) | Ended::To(reason) => reason,
+            Ended::From(reason) => from_there(reason),
+            Ended::To(reason) => reason,
         },
         () = relay.stopping.cancelled() => Reason::Restarting,
     };
     tokio::join!(phone.farewell(reason), there.farewell(reason));
 }
 
-/// Which socket ended the passing on.
+/// What a phone is told when the copy it is carried to ended it so.
+fn from_there(reason: Reason) -> Reason {
+    match reason {
+        Reason::Lost | Reason::Quiet => Reason::Away,
+        reason => reason,
+    }
+}
+
+/// Why the other copy closed its socket, when it said.
+async fn said_there<S, E>(there: &mut Reader<S>, within: Duration) -> Reason
+where
+    S: Stream<Item = Result<Message, E>> + Unpin,
+{
+    let closed = async {
+        loop {
+            if let Err(reason) = there.next().await {
+                return from_there(reason);
+            }
+        }
+    };
+    timeout(within, closed).await.unwrap_or(Reason::Away)
+}
+
 enum Ended {
     From(Reason),
     To(Reason),
@@ -194,11 +226,15 @@ async fn dial(
     let socket = socket
         .map_ok(from_copy)
         .with(|message| std::future::ready(Ok::<_, tungstenite::Error>(to_copy(message))));
-    let mut wire = relay.wire(socket, relay.settings.limits.bytes_per_second);
+    let mut wire = relay
+        .wire(socket, relay.settings.limits.bytes_per_second)
+        .vouched();
     let nonce = relay
         .in_time(wire.reader.binary())
         .await
-        .map_err(|_| Reason::Away)?;
+        .ok()
+        .and_then(|nonce| <[u8; 32]>::try_from(nonce.as_ref()).ok())
+        .ok_or(Reason::Away)?;
     let proof = copy.proof(&nonce, address, &ticket);
     let message = [proof.as_bytes().as_slice(), &ticket].concat();
     wire.writer

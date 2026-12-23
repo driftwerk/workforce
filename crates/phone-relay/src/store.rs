@@ -1,17 +1,18 @@
 //! What the copies of the relay agree on, in Postgres: which one each
-//! computer is connected to, whose passes open its room, and how many
-//! connections were tried this minute. Every time is the database's, so the
+//! computer is connected to, whose passes open its room, and how much was
+//! tried this minute and today. Every time is the database's, so the
 //! copies' own clocks never matter.
 //!
 //! A pass is only ever compared as its hash, inside Postgres. How long that
 //! takes says nothing about the pass: it is 32 random bytes, and nobody can
 //! choose what they hash to.
 
-use std::collections::HashSet;
-use std::future::Future;
+use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use tokio::time::{timeout_at, Instant};
+use tokio_postgres::types::ToSql;
 use tokio_postgres::Row;
 use uuid::Uuid;
 use workforce_phone_link::envelope::{PassHash, Reason};
@@ -26,16 +27,22 @@ mod embedded {
 
 const SCHEMA: &str = "phone_relay";
 const SEARCH_PATH: &str = "SET search_path TO phone_relay, public";
-/// How long one question may take, on both ends of its connection.
+/// How long one question may take. Postgres is to give up on it a little
+/// sooner, so that only a connection that went without a word is given up.
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
-const STATEMENT_TIMEOUT: &str = "SET statement_timeout TO '5s'";
+const STATEMENT_TIMEOUT: &str = "SET statement_timeout TO '4s'";
+const UNACKNOWLEDGED_WITHIN: Duration = Duration::from_secs(10);
+/// How many rows one statement of a sweep deletes.
+const SWEPT_AT_ONCE: usize = 500;
 
 /// Whether a stored pass still opens its room.
 const OPENS: &str = "(p.expires_at IS NULL OR (NOT p.used AND p.expires_at > now()))";
+
 /// The room, held at this epoch until the statement ends: nothing is done for
 /// a computer that has since connected again.
-const HELD: &str =
-    "held AS (SELECT room FROM relay_rooms WHERE room = $1 AND epoch = $2 FOR SHARE)";
+fn held(lock: &str) -> String {
+    format!("held AS (SELECT room FROM relay_rooms WHERE room = $1 AND epoch = $2 FOR {lock})")
+}
 
 struct Migrations;
 
@@ -58,19 +65,31 @@ pub struct Holding {
 pub struct Location {
     pub copy: String,
     pub epoch: i64,
+    /// Whether a phone has ever come to it.
+    pub admitted: bool,
 }
 
-/// How many passes one room may have.
-#[derive(Debug, Clone, Copy)]
-pub struct PassLimits {
-    pub phones: u32,
-    pub offers: u32,
-    pub offer_lasts: Duration,
+/// A computer's new connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Claim {
+    pub epoch: i64,
+    pub admitted: bool,
+}
+
+/// What a renewed room was found to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Renewed {
+    pub admitted: bool,
+    /// Whether a phone could come to it.
+    pub opens: bool,
 }
 
 #[derive(Clone)]
 pub struct Store {
     pool: PostgresPool,
+    /// One connection that only renews leases, which nothing asked for
+    /// elsewhere can then hold up.
+    leases: PostgresPool,
 }
 
 impl Store {
@@ -83,13 +102,33 @@ impl Store {
             &[MigrationSet::new(SCHEMA, Box::new(Migrations))],
         )
         .await?;
-        PostgresPool::from_config_with_session_init(config, &[SEARCH_PATH, STATEMENT_TIMEOUT])
-            .map(|pool| Self { pool })
+        let pool = |pool_size| {
+            let config = PostgresConfig {
+                pool_size,
+                unacknowledged_within: Some(UNACKNOWLEDGED_WITHIN),
+                ..config.clone()
+            };
+            PostgresPool::from_config_with_session_init(&config, &[SEARCH_PATH, STATEMENT_TIMEOUT])
+        };
+        Ok(Self {
+            pool: pool(config.pool_size)?,
+            leases: pool(1)?,
+        })
+    }
+
+    pub async fn knows(&self, room: RoomId) -> Result<bool, Reason> {
+        self.row(
+            "look for a room",
+            "SELECT FROM relay_rooms WHERE room = $1",
+            &[&room.0.as_slice()],
+        )
+        .await
+        .map(|row| row.is_some())
     }
 
     /// Gives `room` to `copy`, whoever had it: the computer has just proved it
-    /// is its own. Its epoch, unless an even newer connection has it already.
-    pub async fn claim(&self, room: RoomId, copy: &str, lease: Duration) -> Result<i64, Reason> {
+    /// is its own. Fails when an even newer connection has it already.
+    pub async fn claim(&self, room: RoomId, copy: &str, lease: Duration) -> Result<Claim, Reason> {
         self.row(
             "claim a room",
             "INSERT INTO relay_rooms (room, copy, epoch, lease_until) \
@@ -97,37 +136,61 @@ impl Store {
              ON CONFLICT (room) DO UPDATE SET copy = EXCLUDED.copy, epoch = EXCLUDED.epoch, \
                  lease_until = EXCLUDED.lease_until \
              WHERE relay_rooms.epoch < EXCLUDED.epoch \
-             RETURNING epoch",
+             RETURNING epoch, admitted",
             &[&room.0.as_slice(), &copy, &lease.as_secs_f64()],
         )
         .await?
-        .map(|row| row.get(0))
+        .map(|row| Claim {
+            epoch: row.get(0),
+            admitted: row.get(1),
+        })
         .ok_or(Reason::Replaced)
     }
 
-    /// Leases the rooms for this much longer from now, or gives them up with
-    /// no time at all. The rooms still held as given.
-    pub async fn lease(
+    /// Leases the rooms for this much longer from now. Those still held as
+    /// given are in the answer.
+    pub async fn renew(
         &self,
         held: &[Holding],
         lease: Duration,
-    ) -> Result<HashSet<RoomId>, Reason> {
+    ) -> Result<HashMap<RoomId, Renewed>, Reason> {
         let rooms: Vec<&[u8]> = held.iter().map(|held| held.room.0.as_slice()).collect();
         let epochs: Vec<i64> = held.iter().map(|held| held.epoch).collect();
-        let rows = self
-            .rows(
-                "renew the leases",
+        let rows = ask(
+            &self.leases,
+            "renew the leases",
+            &format!(
                 "UPDATE relay_rooms r SET lease_until = now() + make_interval(secs => $3) \
                  FROM unnest($1::bytea[], $2::bigint[]) AS held (room, epoch) \
                  WHERE r.room = held.room AND r.epoch = held.epoch \
-                 RETURNING r.room",
-                &[&rooms, &epochs, &lease.as_secs_f64()],
-            )
-            .await?;
+                 RETURNING r.room, r.admitted, \
+                     EXISTS (SELECT FROM relay_passes p WHERE p.room = r.room AND {OPENS})"
+            ),
+            &[&rooms, &epochs, &lease.as_secs_f64()],
+        )
+        .await?;
         Ok(rows
             .iter()
-            .filter_map(|row| row.get::<_, &[u8]>(0).try_into().ok().map(RoomId))
+            .filter_map(|row| {
+                let room = row.get::<_, &[u8]>(0).try_into().ok().map(RoomId)?;
+                let renewed = Renewed {
+                    admitted: row.get(1),
+                    opens: row.get(2),
+                };
+                Some((room, renewed))
+            })
             .collect())
+    }
+
+    /// Ends the lease of a room, unless a newer connection has it.
+    pub async fn give_up(&self, held: Holding) -> Result<(), Reason> {
+        self.rows(
+            "give up a room",
+            "UPDATE relay_rooms SET lease_until = now() WHERE room = $1 AND epoch = $2",
+            &[&held.room.0.as_slice(), &held.epoch],
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Whose passes open `room`.
@@ -148,25 +211,24 @@ impl Store {
             .collect())
     }
 
-    /// Lets `who` into the room with `pass`. An offer registered before is
-    /// left as it was: neither its time nor its one use comes back.
+    /// Lets `who` into the room with `pass`, as one of `most` of its kind, and
+    /// an offer for as long as it `lasts`. An offer registered before is left
+    /// as it was: neither its time nor its one use comes back.
     pub async fn register(
         &self,
-        held: Holding,
+        holding: Holding,
         who: Who,
         pass: PassHash,
-        limits: PassLimits,
+        most: u32,
+        lasts: Option<Duration>,
     ) -> Result<(), Reason> {
         let (kind, id) = parts(who);
-        let (most, lasts) = match who {
-            Who::Phone(_) => (limits.phones, None),
-            Who::Offer(_) => (limits.offers, Some(limits.offer_lasts.as_secs_f64())),
-        };
+        let lasts = lasts.map(|lasts| lasts.as_secs_f64());
         let row = self
             .one(
                 "register a pass",
                 &format!(
-                    "WITH {HELD}, \
+                    "WITH {}, \
                      others AS (SELECT count(*) < $7 AS fits FROM relay_passes p \
                          WHERE room = $1 AND kind = $3 AND id <> $4 AND {OPENS}), \
                      kept AS (INSERT INTO relay_passes AS p (room, kind, id, pass, expires_at) \
@@ -176,11 +238,12 @@ impl Store {
                          WHERE p.expires_at IS NULL OR (p.pass = EXCLUDED.pass AND {OPENS}) \
                          RETURNING 1) \
                      SELECT EXISTS (SELECT FROM held), fits, EXISTS (SELECT FROM kept) \
-                     FROM others"
+                     FROM others",
+                    held("SHARE")
                 ),
                 &[
-                    &held.room.0.as_slice(),
-                    &held.epoch,
+                    &holding.room.0.as_slice(),
+                    &holding.epoch,
                     &kind,
                     &id,
                     &pass.as_bytes().as_slice(),
@@ -197,19 +260,24 @@ impl Store {
         }
     }
 
-    /// Refuses `who` from now on.
-    pub async fn remove(&self, held: Holding, who: Who) -> Result<(), Reason> {
+    /// Refuses `who` from now on. An offer is kept as a used one, so that it
+    /// can't be registered again.
+    pub async fn remove(&self, holding: Holding, who: Who) -> Result<(), Reason> {
         let (kind, id) = parts(who);
+        let gone = match who {
+            Who::Phone(_) => "DELETE FROM relay_passes p USING held",
+            Who::Offer(_) => "UPDATE relay_passes p SET used = TRUE FROM held",
+        };
         let row = self
             .one(
                 "remove a pass",
                 &format!(
-                    "WITH {HELD}, \
-                     gone AS (DELETE FROM relay_passes p USING held \
-                         WHERE p.room = held.room AND p.kind = $3 AND p.id = $4) \
-                     SELECT EXISTS (SELECT FROM held)"
+                    "WITH {}, \
+                     gone AS ({gone} WHERE p.room = held.room AND p.kind = $3 AND p.id = $4) \
+                     SELECT EXISTS (SELECT FROM held)",
+                    held("SHARE")
                 ),
-                &[&held.room.0.as_slice(), &held.epoch, &kind, &id],
+                &[&holding.room.0.as_slice(), &holding.epoch, &kind, &id],
             )
             .await?;
         row.get::<_, bool>(0).then_some(()).ok_or(Reason::Replaced)
@@ -223,7 +291,7 @@ impl Store {
             .row(
                 "look for a pass",
                 &format!(
-                    "SELECT r.copy, r.epoch, r.lease_until > now() \
+                    "SELECT r.copy, r.epoch, r.admitted, r.lease_until > now() \
                      FROM relay_passes p JOIN relay_rooms r USING (room) \
                      WHERE p.room = $1 AND p.kind = $2 AND p.id = $3 AND p.pass = $4 AND {OPENS}"
                 ),
@@ -231,31 +299,37 @@ impl Store {
             )
             .await?
             .ok_or(Reason::Refused)?;
-        row.get::<_, bool>(2)
+        row.get::<_, bool>(3)
             .then(|| Location {
                 copy: row.get(0),
                 epoch: row.get(1),
+                admitted: row.get(2),
             })
             .ok_or(Reason::Away)
     }
 
     /// Lets `who` in with `pass`, once for an offer, to the computer that
-    /// holds the room as given.
-    pub async fn admit(&self, held: Holding, who: Who, pass: PassHash) -> Result<(), Reason> {
+    /// holds the room as given. The room is one that a phone has come to from
+    /// then on.
+    pub async fn admit(&self, holding: Holding, who: Who, pass: PassHash) -> Result<(), Reason> {
         let (kind, id) = parts(who);
         let row = self
             .one(
                 "admit a phone",
                 &format!(
-                    "WITH {HELD}, \
+                    "WITH {}, \
                      admitted AS (UPDATE relay_passes p SET used = p.expires_at IS NOT NULL \
                          FROM held WHERE p.room = held.room AND p.kind = $3 AND p.id = $4 \
-                         AND p.pass = $5 AND {OPENS} RETURNING 1) \
-                     SELECT EXISTS (SELECT FROM held), EXISTS (SELECT FROM admitted)"
+                         AND p.pass = $5 AND {OPENS} RETURNING p.room, p.kind), \
+                     known AS (UPDATE relay_rooms r SET admitted = TRUE FROM admitted \
+                         WHERE r.room = admitted.room AND admitted.kind = 'phone' \
+                         AND NOT r.admitted) \
+                     SELECT EXISTS (SELECT FROM held), EXISTS (SELECT FROM admitted)",
+                    held("NO KEY UPDATE")
                 ),
                 &[
-                    &held.room.0.as_slice(),
-                    &held.epoch,
+                    &holding.room.0.as_slice(),
+                    &holding.epoch,
                     &kind,
                     &id,
                     &pass.as_bytes().as_slice(),
@@ -269,65 +343,84 @@ impl Store {
         }
     }
 
-    /// Counts one more attempt of `subject`: how many there were this minute,
-    /// and how long the minute still lasts.
-    pub async fn attempt(&self, subject: &[u8; 32]) -> Result<(i32, Duration), Reason> {
-        let row = self
-            .one(
+    /// Counts one more attempt of each subject: how many there were in its
+    /// window, which is a minute or a day, and how long that still lasts.
+    pub async fn attempt(
+        &self,
+        subjects: &[([u8; 32], Duration)],
+    ) -> Result<HashMap<[u8; 32], (i32, Duration)>, Reason> {
+        let names: Vec<&[u8]> = subjects.iter().map(|(name, _)| name.as_slice()).collect();
+        let windows: Vec<f64> = subjects
+            .iter()
+            .map(|(_, window)| window.as_secs_f64())
+            .collect();
+        let rows = self
+            .rows(
                 "count an attempt",
-                "INSERT INTO relay_attempts AS a (subject, minute, attempts) \
-                 VALUES ($1, date_trunc('minute', now()), 1) \
-                 ON CONFLICT (subject, minute) DO UPDATE SET attempts = a.attempts + 1 \
-                 RETURNING attempts, \
-                     extract(epoch FROM minute + interval '1 minute' - now())::float8",
-                &[&subject.as_slice()],
+                "INSERT INTO relay_attempts AS a (subject, until, attempts) \
+                 SELECT name, to_timestamp( \
+                     (floor(extract(epoch FROM now())::float8 / secs) + 1) * secs), 1 \
+                 FROM unnest($1::bytea[], $2::float8[]) AS tried (name, secs) ORDER BY name \
+                 ON CONFLICT (subject, until) DO UPDATE SET attempts = a.attempts + 1 \
+                 RETURNING subject, attempts, extract(epoch FROM until - now())::float8",
+                &[&names, &windows],
             )
             .await?;
-        Ok((
-            row.get(0),
-            Duration::try_from_secs_f64(row.get(1)).unwrap_or_default(),
-        ))
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let name = row.get::<_, &[u8]>(0).try_into().ok()?;
+                let left = Duration::try_from_secs_f64(row.get(2)).unwrap_or_default();
+                Some((name, (row.get(1), left)))
+            })
+            .collect())
     }
 
-    /// Deletes what is of no more use: past minutes, offers long expired, and
-    /// the rooms of computers that have been away for a day with no phone, or
-    /// for 90 with one. Those register their phones again if they come back.
-    pub async fn sweep(&self) -> Result<(), Reason> {
-        self.ask("sweep", async {
-            self.pool
-                .get()
-                .await?
-                .batch_execute(
-                    "DELETE FROM relay_attempts WHERE minute < now() - interval '2 minutes'; \
-                     DELETE FROM relay_passes WHERE expires_at < now() - interval '1 hour'; \
-                     DELETE FROM relay_rooms r WHERE lease_until < now() - interval '1 day' \
-                         AND (lease_until < now() - interval '90 days' \
-                             OR NOT EXISTS (SELECT FROM relay_passes p WHERE p.room = r.room));",
-                )
+    /// Deletes what is of no more use: counts of the past, offers long over,
+    /// and the rooms of computers that no phone ever came to and that have been
+    /// away for a day, or for 90 days when one did. Those register their phones
+    /// again if they come back.
+    pub async fn sweep(&self) {
+        for (table, past) in [
+            ("relay_attempts", "until < now()"),
+            ("relay_passes", "expires_at < now() - interval '1 hour'"),
+            (
+                "relay_rooms",
+                "NOT admitted AND lease_until < now() - interval '1 day'",
+            ),
+            (
+                "relay_rooms",
+                "admitted AND lease_until < now() - interval '90 days'",
+            ),
+        ] {
+            let statement = format!(
+                "DELETE FROM {table} WHERE ctid = ANY (ARRAY( \
+                     SELECT ctid FROM {table} WHERE {past} \
+                     LIMIT {SWEPT_AT_ONCE} FOR UPDATE SKIP LOCKED)) \
+                 RETURNING 1"
+            );
+            while self
+                .rows("sweep", &statement, &[])
                 .await
-                .map_err(PostgresError::from)
-        })
-        .await
+                .is_ok_and(|swept| swept.len() == SWEPT_AT_ONCE)
+            {}
+        }
     }
 
     async fn rows(
         &self,
         what: &str,
         statement: &str,
-        values: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+        values: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, Reason> {
-        self.ask(what, async {
-            let connection = self.pool.get().await?;
-            Ok(connection.query(statement, values).await?)
-        })
-        .await
+        ask(&self.pool, what, statement, values).await
     }
 
     async fn row(
         &self,
         what: &str,
         statement: &str,
-        values: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+        values: &[&(dyn ToSql + Sync)],
     ) -> Result<Option<Row>, Reason> {
         self.rows(what, statement, values)
             .await
@@ -339,26 +432,36 @@ impl Store {
         &self,
         what: &str,
         statement: &str,
-        values: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+        values: &[&(dyn ToSql + Sync)],
     ) -> Result<Row, Reason> {
         self.row(what, statement, values)
             .await?
             .ok_or(Reason::Unavailable)
     }
+}
 
-    async fn ask<T>(
-        &self,
-        what: &str,
-        answer: impl Future<Output = Result<T, PostgresError>>,
-    ) -> Result<T, Reason> {
-        let answer = tokio::time::timeout(ANSWER_WITHIN, answer)
-            .await
-            .unwrap_or_else(|_| Err(PostgresError::Pool("no answer in time".into())));
-        answer.map_err(|error| {
-            tracing::warn!(%error, "the relay couldn't {what}");
-            Reason::Unavailable
-        })
-    }
+async fn ask(
+    pool: &PostgresPool,
+    what: &str,
+    statement: &str,
+    values: &[&(dyn ToSql + Sync)],
+) -> Result<Vec<Row>, Reason> {
+    let until = Instant::now() + ANSWER_WITHIN;
+    let late = || PostgresError::Pool("no answer in time".into());
+    let answer = async {
+        let connection = timeout_at(until, pool.get()).await.map_err(|_| late())??;
+        match timeout_at(until, connection.query(statement, values)).await {
+            Ok(rows) => Ok(rows?),
+            Err(_) => {
+                pool.abandon(connection);
+                Err(late())
+            }
+        }
+    };
+    answer.await.map_err(|error: PostgresError| {
+        tracing::warn!(%error, "the relay couldn't {what}");
+        Reason::Unavailable
+    })
 }
 
 const PHONE: &str = "phone";
@@ -373,43 +476,45 @@ fn parts(who: Who) -> (&'static str, Uuid) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, OnceLock};
+    use std::future::Future;
 
     use workforce_phone_link::Secret;
-    use workforce_postgres::test_support::with_test_pool;
+    use workforce_postgres::test_support::with_test_database;
 
     use super::*;
 
     const LEASE: Duration = Duration::from_secs(30);
+    const LASTS: Option<Duration> = Some(Duration::from_secs(120));
     const ROOM: RoomId = RoomId([1; 32]);
-    const LIMITS: PassLimits = PassLimits {
-        phones: 2,
-        offers: 1,
-        offer_lasts: Duration::from_secs(120),
-    };
 
     async fn with_store<F, Fut>(test: F)
     where
         F: FnOnce(Store) -> Fut,
         Fut: Future<Output = ()>,
     {
-        let config = Arc::new(OnceLock::new());
-        let given = Arc::clone(&config);
-        with_test_pool(
-            move |config| {
-                given.set(config.clone()).unwrap();
-                PostgresPool::from_config(config)
-            },
-            |_| async move { test(Store::open(config.get().unwrap()).await.unwrap()).await },
-        )
-        .await;
+        with_test_database(|config| async move { test(Store::open(&config).await.unwrap()).await })
+            .await;
     }
 
     async fn claimed(store: &Store, copy: &str) -> Holding {
         Holding {
             room: ROOM,
-            epoch: store.claim(ROOM, copy, LEASE).await.unwrap(),
+            epoch: store.claim(ROOM, copy, LEASE).await.unwrap().epoch,
         }
+    }
+
+    /// As one of 2 phones, or as the one offer.
+    async fn register(
+        store: &Store,
+        holding: Holding,
+        who: Who,
+        pass: PassHash,
+    ) -> Result<(), Reason> {
+        let (most, lasts) = match who {
+            Who::Phone(_) => (2, None),
+            Who::Offer(_) => (1, LASTS),
+        };
+        store.register(holding, who, pass, most, lasts).await
     }
 
     fn phone() -> (Who, PassHash) {
@@ -427,26 +532,31 @@ mod tests {
         with_store(|store| async move {
             let old = claimed(&store, "a").await;
             let (who, pass) = phone();
-            store.register(old, who, pass, LIMITS).await.unwrap();
+            register(&store, old, who, pass).await.unwrap();
             let new = claimed(&store, "b").await;
             assert!(new.epoch > old.epoch);
-            assert!(store.lease(&[old], LEASE).await.unwrap().is_empty());
+            assert!(store.renew(&[old], LEASE).await.unwrap().is_empty());
+            let renewed = Renewed {
+                admitted: false,
+                opens: true,
+            };
             assert_eq!(
-                store.lease(&[new], LEASE).await.unwrap(),
-                HashSet::from([ROOM])
+                store.renew(&[new], LEASE).await.unwrap(),
+                HashMap::from([(ROOM, renewed)])
             );
             let at = Location {
                 copy: "b".into(),
                 epoch: new.epoch,
+                admitted: false,
             };
             assert_eq!(store.find(ROOM, who, pass).await, Ok(at));
 
-            store.lease(&[old], Duration::ZERO).await.unwrap();
+            store.give_up(old).await.unwrap();
             assert!(
                 store.find(ROOM, who, pass).await.is_ok(),
                 "an old connection's end gives up nothing"
             );
-            store.lease(&[new], Duration::ZERO).await.unwrap();
+            store.give_up(new).await.unwrap();
             assert_eq!(store.find(ROOM, who, pass).await, Err(Reason::Away));
         })
         .await;
@@ -457,10 +567,10 @@ mod tests {
         with_store(|store| async move {
             let old = claimed(&store, "a").await;
             let (who, pass) = phone();
-            store.register(old, who, pass, LIMITS).await.unwrap();
+            register(&store, old, who, pass).await.unwrap();
             let new = claimed(&store, "a").await;
             let (stranger, strange) = phone();
-            let late = store.register(old, stranger, strange, LIMITS).await;
+            let late = register(&store, old, stranger, strange).await;
             assert_eq!(late, Err(Reason::Replaced));
             assert_eq!(store.remove(old, who).await, Err(Reason::Replaced));
             assert_eq!(store.admit(old, who, pass).await, Err(Reason::Away));
@@ -477,11 +587,11 @@ mod tests {
         with_store(|store| async move {
             let held = claimed(&store, "a").await;
             let (who, pass) = offer();
-            store.register(held, who, pass, LIMITS).await.unwrap();
-            assert_eq!(store.register(held, who, pass, LIMITS).await, Ok(()));
+            register(&store, held, who, pass).await.unwrap();
+            assert_eq!(register(&store, held, who, pass).await, Ok(()));
             let (_, other) = offer();
             assert_eq!(
-                store.register(held, who, other, LIMITS).await,
+                register(&store, held, who, other).await,
                 Err(Reason::Refused),
                 "its pass can't be changed"
             );
@@ -489,21 +599,28 @@ mod tests {
                 tokio::join!(store.admit(held, who, pass), store.admit(held, who, pass));
             assert!(first.is_ok() != second.is_ok(), "{first:?} {second:?}");
             assert_eq!(
-                store.register(held, who, pass, LIMITS).await,
+                register(&store, held, who, pass).await,
                 Err(Reason::Refused)
             );
 
             let (late, pass) = offer();
-            let gone = PassLimits {
-                offer_lasts: Duration::ZERO,
-                ..LIMITS
-            };
-            store.register(held, late, pass, gone).await.unwrap();
+            let over = Some(Duration::ZERO);
+            store.register(held, late, pass, 1, over).await.unwrap();
             assert_eq!(store.admit(held, late, pass).await, Err(Reason::Refused));
             assert_eq!(store.find(ROOM, late, pass).await, Err(Reason::Refused));
             assert_eq!(
-                store.register(held, late, pass, LIMITS).await,
+                register(&store, held, late, pass).await,
                 Err(Reason::Refused)
+            );
+
+            let (removed, pass) = offer();
+            register(&store, held, removed, pass).await.unwrap();
+            store.remove(held, removed).await.unwrap();
+            assert_eq!(store.passes(ROOM).await, Ok(Vec::new()));
+            assert_eq!(
+                register(&store, held, removed, pass).await,
+                Err(Reason::Refused),
+                "nor does removing it"
             );
         })
         .await;
@@ -515,20 +632,20 @@ mod tests {
             let held = claimed(&store, "a").await;
             let ((first, pass), (second, _), (third, _)) = (phone(), phone(), phone());
             for who in [first, second] {
-                store.register(held, who, pass, LIMITS).await.unwrap();
+                register(&store, held, who, pass).await.unwrap();
             }
-            let full = store.register(held, third, pass, LIMITS).await;
+            let full = register(&store, held, third, pass).await;
             assert_eq!(full, Err(Reason::Full));
             let (_, changed) = phone();
-            store.register(held, first, changed, LIMITS).await.unwrap();
+            register(&store, held, first, changed).await.unwrap();
             assert_eq!(store.admit(held, first, pass).await, Err(Reason::Refused));
             assert_eq!(store.admit(held, first, changed).await, Ok(()));
             let (code, pass) = offer();
-            store.register(held, code, pass, LIMITS).await.unwrap();
+            register(&store, held, code, pass).await.unwrap();
             store.admit(held, code, pass).await.unwrap();
             let (code, pass) = offer();
             assert_eq!(
-                store.register(held, code, pass, LIMITS).await,
+                register(&store, held, code, pass).await,
                 Ok(()),
                 "a used offer takes no place"
             );
@@ -541,12 +658,15 @@ mod tests {
         with_store(|store| async move {
             let held = claimed(&store, "a").await;
             let ((who, pass), (code, secret)) = (phone(), offer());
-            store.register(held, who, pass, LIMITS).await.unwrap();
-            store.register(held, code, secret, LIMITS).await.unwrap();
-            assert_eq!(store.attempt(&[7; 32]).await.unwrap().0, 1);
-            store.sweep().await.unwrap();
+            register(&store, held, who, pass).await.unwrap();
+            register(&store, held, code, secret).await.unwrap();
+            let day = Duration::from_secs(24 * 60 * 60);
+            let tried = || async { store.attempt(&[([7; 32], day)]).await.unwrap()[&[7; 32]] };
+            assert_eq!(tried().await.0, 1);
+            store.sweep().await;
             assert_eq!(store.passes(ROOM).await.unwrap().len(), 2);
-            assert_eq!(store.attempt(&[7; 32]).await.unwrap().0, 2);
+            let (twice, left) = tried().await;
+            assert!(twice == 2 && left <= day, "{twice} {left:?}");
 
             let counted = || async {
                 let of = "SELECT (SELECT count(*) FROM relay_rooms), \
@@ -561,22 +681,48 @@ mod tests {
                 let statement = format!("UPDATE {table} SET {column} = {column} - interval '{by}'");
                 async move {
                     store.rows("age", &statement, &[]).await.unwrap();
-                    store.sweep().await.unwrap();
+                    store.sweep().await;
                 }
             };
-            age("relay_attempts", "minute", "5 minutes").await;
+            age("relay_attempts", "until", "1 day").await;
             age("relay_passes", "expires_at", "2 hours").await;
             assert_eq!(counted().await, (1, 1, 0));
+            store.admit(held, who, pass).await.unwrap();
+            let stranger = Holding {
+                room: RoomId([2; 32]),
+                epoch: store
+                    .claim(RoomId([2; 32]), "a", LEASE)
+                    .await
+                    .unwrap()
+                    .epoch,
+            };
+            register(&store, stranger, who, pass).await.unwrap();
+            assert_eq!(counted().await, (2, 2, 0));
             age("relay_rooms", "lease_until", "2 days").await;
-            assert_eq!(counted().await, (1, 1, 0), "it has a phone");
-            let stranger = store.claim(RoomId([2; 32]), "a", LEASE).await;
-            assert!(stranger.is_ok());
-            assert_eq!(counted().await, (2, 1, 0));
-            age("relay_rooms", "lease_until", "2 days").await;
-            assert_eq!(counted().await, (1, 1, 0), "it had none");
+            assert_eq!(counted().await, (1, 1, 0), "no phone ever came to it");
+            assert!(store.claim(ROOM, "a", LEASE).await.unwrap().admitted);
             age("relay_rooms", "lease_until", "91 days").await;
             assert_eq!(counted().await, (0, 0, 0));
             assert!(claimed(&store, "a").await.epoch > held.epoch);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_sweep_deletes_all_there_is_a_part_at_a_time() {
+        with_store(|store| async move {
+            let many = 2 * SWEPT_AT_ONCE + 1;
+            let fill = format!(
+                "INSERT INTO relay_attempts SELECT sha256(int4send(n)), now() - interval '1 hour', 1 \
+                 FROM generate_series(1, {many}) n"
+            );
+            store.rows("fill", &fill, &[]).await.unwrap();
+            store.sweep().await;
+            let left = store
+                .one("count", "SELECT count(*) FROM relay_attempts", &[])
+                .await
+                .unwrap();
+            assert_eq!(left.get::<_, i64>(0), 0);
         })
         .await;
     }

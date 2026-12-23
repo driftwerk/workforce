@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures::future::FusedFuture;
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use workforce_phone_link::envelope::{
     ConnectionNo, PassHash, Reason, ToComputer, CONNECTION_WINDOW,
 };
@@ -54,6 +54,9 @@ async fn admit(relay: &Relay, room: Arc<Room>, visitor: Visitor) -> Result<Seate
         .admit(room.holding, visitor.who, visitor.pass)
         .await?;
     room.close_before(visitor.who, seated.connection);
+    if matches!(visitor.who, Who::Phone(_)) {
+        room.a_phone_came();
+    }
     Ok(seated)
 }
 
@@ -70,7 +73,7 @@ async fn carry(
         version: visitor.version,
     };
     if let Err(reason) = room.tell(opened).await {
-        return reason;
+        return why_ended(&mut seated.closed, reason).await;
     }
     let pace = Pace::new(relay.settings.limits.bytes_per_second);
     let mut to_phone =
@@ -83,12 +86,23 @@ async fn carry(
             Err(reason) => reason,
         },
     };
+    let reason = why_ended(&mut seated.closed, reason).await;
     room.close(connection, reason);
     if !to_phone.is_terminated() {
         let _ = tokio::time::timeout(relay.settings.timing.write_within, &mut to_phone).await;
     }
     let _ = room.tell(ToComputer::Closed { connection, reason }).await;
     reason
+}
+
+/// Why a connection ended when `reason` is what was noticed first: the room's
+/// own reason, when it has closed the connection or is about to. It stops
+/// taking messages a moment before it says why.
+async fn why_ended(closed: &mut oneshot::Receiver<Reason>, reason: Reason) -> Reason {
+    match reason {
+        Reason::Away if !closed.is_terminated() => closed.await.unwrap_or(reason),
+        _ => closed.try_recv().unwrap_or(reason),
+    }
 }
 
 /// Sends the phone what waits for it, and tells the computer as it goes. Ends

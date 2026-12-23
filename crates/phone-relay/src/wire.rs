@@ -26,6 +26,8 @@ pub(crate) struct Reader<S> {
     stream: SplitStream<S>,
     pace: Pace,
     quiet_within: Duration,
+    /// Whether the other end is the relay itself, so why it closed is so.
+    vouched: bool,
 }
 
 pub(crate) struct Writer<S> {
@@ -48,6 +50,7 @@ where
                 stream,
                 pace: Pace::new(bytes_per_second),
                 quiet_within: timing.quiet_within,
+                vouched: false,
             },
             writer: Writer {
                 sink,
@@ -56,6 +59,12 @@ where
             },
             linger: timing.linger,
         }
+    }
+
+    /// For a socket to another copy.
+    pub(crate) fn vouched(mut self) -> Self {
+        self.reader.vouched = true;
+        self
     }
 
     /// Closes the socket saying why, and waits a moment for the other end to
@@ -91,13 +100,14 @@ where
                 Message::Text(_) | Message::Binary(_) => return Ok(message),
                 Message::Ping(_) | Message::Pong(_) => {}
                 Message::Close(frame) => {
-                    return Err(frame.map_or(Reason::Ended, |frame| Reason::from_code(frame.code)))
+                    return Err(frame
+                        .filter(|_| self.vouched)
+                        .map_or(Reason::Ended, |frame| Reason::from_code(frame.code)))
                 }
             }
         }
     }
 
-    /// The next message, which has to be binary.
     pub(crate) async fn binary(&mut self) -> Result<Bytes, Reason> {
         match self.next().await? {
             Message::Binary(message) => Ok(message),
@@ -105,7 +115,6 @@ where
         }
     }
 
-    /// The next message, which has to be a `T` in text.
     pub(crate) async fn json<T: DeserializeOwned>(&mut self) -> Result<T, Reason> {
         match self.next().await? {
             Message::Text(text) => read(&text),
