@@ -296,6 +296,7 @@ pub(super) async fn heard(store: &dyn BossStore) {
         "given to a follow-up of it"
     );
     assert!(!store.heard(c, "c:31").await.unwrap());
+    store.settle(c, "c:3:1").await.unwrap();
 
     let words = record(c, NoticeKind::Person, "words 4").await;
     let ended = record(c, NoticeKind::TurnEnd, "ended 4").await;
@@ -319,6 +320,22 @@ pub(super) async fn heard(store: &dyn BossStore) {
     assert!(
         !store.heard(c, "c:5").await.unwrap(),
         "nor the turn that answers for it"
+    );
+
+    assert_eq!(
+        store.release(c, None).await.unwrap(),
+        2,
+        "both go back when that turn is lost"
+    );
+    store.give(c, &[words, ended], "c:55").await.unwrap();
+    assert!(!store.heard(c, "c:55").await.unwrap(), "nor the next");
+    store.settle(c, "c:55").await.unwrap();
+    let late = record(c, NoticeKind::Person, "late").await;
+    store.give(c, &[late], "c:55").await.unwrap();
+    assert_eq!(
+        store.release(c, None).await.unwrap(),
+        1,
+        "what a turn settled itself stays done"
     );
 
     let ended = record(c, NoticeKind::TurnEnd, "ended 6").await;

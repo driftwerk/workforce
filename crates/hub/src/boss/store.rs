@@ -801,7 +801,8 @@ pub trait BossStore: Send + Sync {
     async fn regive(&self, conversation: Uuid, from: &str, to: &str) -> Result<u64>;
     /// Returns what `turn` was given to pending, its turn having ended
     /// unkept; with no `turn`, what every turn was given, its claim having
-    /// been found stale.
+    /// been found stale. What came to it with [`BossStore::regive`] goes
+    /// back whole, the done with the rest.
     async fn release(&self, conversation: Uuid, turn: Option<&str>) -> Result<u64>;
     /// Returns what `turn` was given to pending as never given, as it never
     /// reached the boss.

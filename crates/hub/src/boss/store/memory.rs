@@ -839,42 +839,47 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn regive(&self, conversation: Uuid, from: &str, to: &str) -> Result<u64> {
-        Ok(count(
-            self.rows
-                .lock()
-                .notices(conversation)
-                .filter(|n| {
-                    n.state == NoticeState::Done
-                        && n.given_turn.as_deref().is_some_and(|given| {
-                            crate::boss::newer_word::given_to_turn(given, from)
-                        })
-                })
-                .map(|n| {
-                    n.given_turn = Some(to.into());
-                    n
-                })
-                .filter(|n| n.notice.kind == NoticeKind::Person)
-                .map(|n| {
-                    n.state = NoticeState::Given;
-                    n.done_at = None;
-                })
-                .count(),
-        ))
+        let mut words = 0;
+        for n in self.rows.lock().notices(conversation).filter(|n| {
+            n.state == NoticeState::Done
+                && n.given_turn
+                    .as_deref()
+                    .is_some_and(|given| crate::boss::newer_word::given_to_turn(given, from))
+        }) {
+            n.given_turn = Some(to.into());
+            if n.notice.kind == NoticeKind::Person {
+                n.state = NoticeState::Given;
+                n.done_at = None;
+                words += 1;
+            }
+        }
+        Ok(words)
     }
 
     async fn release(&self, conversation: Uuid, turn: Option<&str>) -> Result<u64> {
+        let mut rows = self.rows.lock();
+        let held: HashSet<String> = rows
+            .notices(conversation)
+            .filter(|n| {
+                n.state == NoticeState::Given
+                    && turn.is_none_or(|turn| n.given_turn.as_deref() == Some(turn))
+            })
+            .filter_map(|n| n.given_turn.clone())
+            .collect();
         Ok(count(
-            self.rows
-                .lock()
-                .notices(conversation)
+            rows.notices(conversation)
                 .filter(|n| {
-                    n.state == NoticeState::Given
-                        && turn.is_none_or(|turn| n.given_turn.as_deref() == Some(turn))
+                    n.given_turn.as_ref().is_some_and(|given| {
+                        held.contains(given)
+                            && (n.state == NoticeState::Given
+                                || given.ends_with(crate::boss::newer_word::ANSWERING))
+                    })
                 })
                 .map(|n| {
                     n.state = NoticeState::Pending;
                     n.given_turn = None;
                     n.given_at = None;
+                    n.done_at = None;
                 })
                 .count(),
         ))

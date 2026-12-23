@@ -1071,9 +1071,12 @@ impl BossStore for PostgresBossStore {
 
     async fn release(&self, conversation: Uuid, turn: Option<&str>) -> Result<u64> {
         self.changed(
-            "UPDATE inbox SET state = 'pending', given_turn = NULL, given_at = NULL \
-             WHERE conversation = $1 AND state = 'given' AND ($2::text IS NULL OR given_turn = $2)",
-            &[&conversation, &turn],
+            "UPDATE inbox SET state = 'pending', given_turn = NULL, given_at = NULL, \
+             done_at = NULL \
+             WHERE conversation = $1 AND (state = 'given' OR right(given_turn, length($3::text)) = $3::text) \
+             AND given_turn IN (SELECT given_turn FROM inbox \
+             WHERE conversation = $1 AND state = 'given' AND ($2::text IS NULL OR given_turn = $2))",
+            &[&conversation, &turn, &crate::boss::newer_word::ANSWERING],
         )
         .await
     }
