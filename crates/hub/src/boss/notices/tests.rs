@@ -1787,16 +1787,26 @@ async fn the_classic_look_for_silent_waits_leaves_a_conversing_boss_alone() {
             )
             .await
             .unwrap();
+            let waits = async || {
+                d.store()
+                    .items_not_closed(Some(BOSS))
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|i| i.dedupe_key.starts_with("waiting:"))
+            };
+            if carded {
+                // The crew's look, each of its minutes, passes the wait over
+                // while the boss's turn on the report still works.
+                eventually("the classic boss's wait given to the person", async || {
+                    waits().await.then_some(())
+                })
+                .await;
+                return;
+            }
             tokio::time::sleep(PAST_THE_BOUND).await;
             crew.look_for_silent_waits().await;
-            let waits = d
-                .store()
-                .items_not_closed(Some(BOSS))
-                .await
-                .unwrap()
-                .iter()
-                .any(|i| i.dedupe_key.starts_with("waiting:"));
-            assert_eq!(waits, carded, "{oversight}");
+            assert!(!waits().await, "{oversight}");
         })
         .await;
     }
