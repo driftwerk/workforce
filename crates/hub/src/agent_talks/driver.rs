@@ -2,8 +2,10 @@
 //! talk here is given something to send. Each pass claims the open talks
 //! due, by a lease kept in Postgres, so a talk is stepped by one replica at
 //! a time and any replica picks it up after another stops. A step's every
-//! write checks the talk is still open, so a Stop or a revoke that lands
-//! while a call is out wins: the late reply is not kept.
+//! write checks the talk is still open and its lease still the one it
+//! claimed, so a Stop or a revoke that lands while a call is out wins (the
+//! late reply is not kept), and a step that outlived its lease writes
+//! nothing. A message whose step died after sending it is sent again.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,12 +70,12 @@ pub async fn step(
     now: DateTime<Utc>,
 ) -> Result<Step, TalkError> {
     if talk.ends_at.is_some_and(|ends| ends <= now) {
-        return Ok(ended(store.timed_out(talk.id, now).await?));
+        return Ok(ended(store.timed_out(talk, now).await?));
     }
     let Some(origin) = talk.origin.as_deref() else {
         return Ok(ended(
             store
-                .failed(talk.id, "the hub is no longer linked", true, now)
+                .failed(talk, "the hub is no longer linked", true, now)
                 .await?,
         ));
     };
@@ -88,7 +90,7 @@ pub async fn step(
         Some(turn) => (None, polled(store, peers, &at, talk, turn).await?),
         None => match store.queued(talk.id).await? {
             None => {
-                store.idle(talk.id).await?;
+                store.idle(talk).await?;
                 return Ok(Step::Idle);
             }
             Some(m) => (
@@ -104,9 +106,7 @@ pub async fn step(
         Ok(polled) => polled,
         Err(e) => {
             return Ok(ended(
-                store
-                    .failed(talk.id, &e.to_string(), e.fatal(), now)
-                    .await?,
+                store.failed(talk, &e.to_string(), e.fatal(), now).await?,
             ))
         }
     };
@@ -132,7 +132,7 @@ pub async fn step(
     };
     Ok(
         match store
-            .heard(talk.id, sent, session, heard, now + POLL, now)
+            .heard(talk, sent, session, heard, now + POLL, now)
             .await?
         {
             Some(kept) => Step::Kept(kept),

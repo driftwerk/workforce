@@ -199,6 +199,10 @@ pub struct Talk {
     pub remote_session: Option<String>,
     #[serde(skip)]
     pub remote_turn: Option<String>,
+    /// The lease of the replica stepping it: each of the step's writes
+    /// holds only while it is still the one kept.
+    #[serde(skip)]
+    pub lease_until: Option<DateTime<Utc>>,
 }
 
 /// One message of a talk.
@@ -316,10 +320,20 @@ impl Settings {
         })
     }
 
-    /// When a talk that opens at `now` stops by itself.
-    pub fn ends_at(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        self.stop_after_minutes
-            .map(|m| now + TimeDelta::minutes(i64::from(m)))
+    /// When a talk that opens at `now` stops by itself: after the person's
+    /// stop, and when its OK runs `until` then at the latest.
+    pub fn ends_at(
+        &self,
+        now: DateTime<Utc>,
+        until: Option<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
+        let stop = self
+            .stop_after_minutes
+            .map(|m| now + TimeDelta::minutes(i64::from(m)));
+        match (stop, until) {
+            (Some(stop), Some(until)) => Some(stop.min(until)),
+            (stop, until) => stop.or(until),
+        }
     }
 
     /// Whether a talk with an agent on `hub` needs no OK: the person frees
@@ -387,6 +401,11 @@ fn said(text: &str, max: usize, line: bool) -> Option<String> {
         && text.chars().count() <= max
         && !(line && text.chars().any(char::is_control)))
     .then(|| text.to_string())
+}
+
+/// A remote agent's reply as it is kept: at most [`TEXT_MAX`] characters.
+pub fn clipped(text: &str) -> String {
+    text.chars().take(TEXT_MAX).collect()
 }
 
 /// A message, checked.
@@ -469,7 +488,12 @@ pub(crate) async fn link(
     person: &str,
     hub: &str,
 ) -> Option<Linked> {
-    let kept = desk.sync_hub(hub).await.ok().flatten()?;
+    let kept = desk
+        .sync_hub(hub)
+        .await
+        .ok()
+        .flatten()
+        .filter(|kept| kept.person == person)?;
     let token = crate::desk_board_sync::read_token(state.vault.as_deref()?, person, hub)?;
     Some(Linked {
         origin: origin(&kept.url)?,
