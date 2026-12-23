@@ -2629,10 +2629,10 @@ impl CrewHub {
                 let id = item.rsplit('/').next().and_then(|i| i.parse::<Uuid>().ok());
                 let now = listed.iter().find(|x| Some(x.id) == id);
                 let was = self.machine_seen.lock().get(&item).cloned();
-                let gone = |was: &MachineSeen| {
+                let gone = || {
                     format!(
                         "{}'s session on {machine} is gone from it. Move {} with crew.move_ticket as its work stands.",
-                        was.key, was.key
+                        fresh.key, fresh.key
                     )
                 };
                 // Ended as it started, in Doing: said once as it is first
@@ -2654,11 +2654,9 @@ impl CrewHub {
                         machine_line(&machine, was, now, answered)
                             .filter(|l| !(review && l.contains("finished a turn")))
                     }
-                    (None, Some(was)) if was.state == "starting" && was.misses >= 1 => {
-                        Some(gone(was))
-                    }
+                    (None, Some(was)) if was.state == "starting" && was.misses >= 1 => Some(gone()),
                     (None, Some(was)) if was.state != "starting" && was.state != "gone" => {
-                        Some(gone(was))
+                        Some(gone())
                     }
                     _ => None,
                 };
@@ -2686,7 +2684,17 @@ impl CrewHub {
                         self.machine_moved(&item);
                     }
                 }
-                let mut next = was.unwrap_or(fresh);
+                // Its plan, ticket and boss as they are now: a plan proposed
+                // again for its ticket holds it in its own grant.
+                let mut next = match was {
+                    Some(was) => MachineSeen {
+                        state: was.state,
+                        reply: was.reply,
+                        misses: was.misses,
+                        ..fresh
+                    },
+                    None => fresh,
+                };
                 match now {
                     Some(now) => {
                         next.state.clone_from(&now.state);

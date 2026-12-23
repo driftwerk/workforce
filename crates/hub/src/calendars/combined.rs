@@ -1,13 +1,20 @@
 //! Many calendars as one: each read at once, a failing one said beside
-//! the rest rather than failing them, and everything in time order.
+//! the rest rather than failing them, an event the Mac also has shown once
+//! from where it comes, and everything in time order.
 
+use std::collections::HashSet;
+
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
 use super::recur::Occurrence;
 use super::sources::{self, Tools};
 use super::when::Window;
-use super::{Calendar, CalendarStore};
+use super::{Calendar, CalendarStore, Source};
+
+/// What an event shown once says of its copy on the Mac.
+pub const ALSO_ON_MAC: &str = "Also on this Mac";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Problem {
@@ -56,6 +63,7 @@ pub async fn read(
             }
             all
         });
+    combined.occurrences = one_each(std::mem::take(&mut combined.occurrences), calendars);
     combined.occurrences.sort_by(|a, b| {
         let (sa, ea) = a.when.span(window.zone);
         let (sb, eb) = b.when.span(window.zone);
@@ -66,6 +74,39 @@ pub async fn read(
             .then(a.key.cmp(&b.key))
     });
     combined
+}
+
+/// `occurrences` with each a Mac calendar shares with one read directly
+/// (the same iCalendar UID and start) shown once, from the direct one,
+/// which says so.
+fn one_each(occurrences: Vec<Occurrence>, calendars: &[Calendar]) -> Vec<Occurrence> {
+    let mac: HashSet<Uuid> = calendars
+        .iter()
+        .filter(|c| matches!(c.source, Source::Mac { .. }))
+        .map(|c| c.id)
+        .collect();
+    let named = |o: &Occurrence| o.uid.clone().map(|uid| (uid, o.when.key()));
+    let (on_mac, direct): (Vec<Occurrence>, Vec<Occurrence>) = occurrences
+        .into_iter()
+        .partition(|o| mac.contains(&o.calendar));
+    let direct_names: HashSet<(String, DateTime<Utc>)> = direct.iter().filter_map(named).collect();
+    let doubled: HashSet<(String, DateTime<Utc>)> = on_mac
+        .iter()
+        .filter_map(named)
+        .filter(|n| direct_names.contains(n))
+        .collect();
+    let shared = |o: &Occurrence| named(o).is_some_and(|n| doubled.contains(&n));
+    direct
+        .into_iter()
+        .map(|o| match shared(&o) {
+            true => Occurrence {
+                also: Some(ALSO_ON_MAC.into()),
+                ..o
+            },
+            false => o,
+        })
+        .chain(on_mac.into_iter().filter(|o| !shared(o)))
+        .collect()
 }
 
 /// The busy spans of `combined`: what free time keeps clear of.

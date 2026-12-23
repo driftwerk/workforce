@@ -259,27 +259,6 @@ impl Desk {
         self.0.store.put_ticket(t).await.map_err(stale)
     }
 
-    /// Writes `t` as `change` makes it, read again and changed afresh when
-    /// it was written meanwhile (a plan's start giving it to its session),
-    /// up to [`MOVE_READS`] times; `change` saying no leaves it as it is.
-    pub(super) async fn rewrite_ticket(
-        &self,
-        mut t: Ticket,
-        change: impl Fn(&mut Ticket) -> bool,
-    ) -> Result<(), DeskError> {
-        for _ in 0..MOVE_READS {
-            if !change(&mut t) {
-                return Ok(());
-            }
-            match self.0.store.put_ticket(&mut t).await {
-                Ok(()) => return Ok(()),
-                Err(TicketWrite::Stale) => t = self.ticket_of(t.id).await?,
-                Err(e) => return Err(stale(e)),
-            }
-        }
-        Err(stale(TicketWrite::Stale))
-    }
-
     // ── Boards ───────────────────────────────────────────────────────────
 
     pub async fn boards(&self) -> Result<Vec<Board>, DeskError> {
@@ -947,7 +926,7 @@ impl Desk {
     /// Writes `t` moved as `mv` says, held back with `held_back`: the
     /// ticket as written, with whoever it was taken off. None when it
     /// changed since it was read, and nothing was written.
-    async fn move_written(
+    pub(super) async fn move_written(
         &self,
         mut t: Ticket,
         mv: &Move,
@@ -975,7 +954,7 @@ impl Desk {
 
     /// `t`, moved from `from`, said; the session it was taken off (`off`)
     /// is told it is no longer theirs.
-    async fn ticket_moved_off(
+    pub(super) async fn ticket_moved_off(
         &self,
         t: Ticket,
         from: TicketState,

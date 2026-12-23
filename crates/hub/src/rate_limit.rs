@@ -1,19 +1,25 @@
-//! Sliding-window rate limiter for authentication endpoints.
+//! The limits on signing in, pairing a device and expensive signed-in actions.
 //!
-//! Tracks failed auth attempts per key and returns 429 Too Many Requests when
-//! the threshold is exceeded. Includes automatic lockout and periodic cleanup.
-//!
-//! Password logins bucket on a [`CredentialKey`] — the attempted account scoped
-//! to the client IP — rather than the IP alone, so one account's failures never
-//! lock out everyone when a reverse proxy or overlay network collapses all
-//! clients to a single source IP.
+//! Each sign-in and pairing limit decides over a [`Bucket`] from a
+//! [`LimitStore`], which every hub instance shares when Postgres is on, so
+//! more instances never mean more guesses. [`IdentityActionLimiter`] bounds
+//! what a signed-in person costs, and is each instance's own.
 
-use std::hash::Hash;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use dashmap::DashMap;
+
+pub mod buckets;
+#[cfg(feature = "postgres")]
+pub mod postgres;
+
+pub use buckets::LimitStore;
+use buckets::{Bucket, BucketId, Decision, Moment, Verdict};
+
+use crate::refusals::Refusal;
 
 /// Rate limiter configuration.
 #[derive(Debug, Clone)]
@@ -22,54 +28,11 @@ pub struct RateLimitConfig {
     pub max_attempts: u32,
     /// Sliding window duration.
     pub window: Duration,
-    /// Lockout duration after exceeding max_attempts.
-    pub lockout: Duration,
+    /// Lockout duration after exceeding max_attempts. `None` refuses only
+    /// until the oldest attempt leaves the window.
+    pub lockout: Option<Duration>,
     /// Exempt loopback addresses (127.0.0.1, ::1).
     pub exempt_loopback: bool,
-}
-
-impl Default for RateLimitConfig {
-    fn default() -> Self {
-        Self {
-            max_attempts: 10,
-            window: Duration::from_secs(60),
-            lockout: Duration::from_secs(300),
-            exempt_loopback: true,
-        }
-    }
-}
-
-/// Key a [`RateLimiter`] can bucket on. The `is_loopback` hook lets a limiter
-/// honour [`RateLimitConfig::exempt_loopback`] whether the key is a bare IP or
-/// a composite that carries one.
-pub trait RateLimitKey: Clone + Eq + Hash {
-    fn is_loopback(&self) -> bool {
-        false
-    }
-}
-
-impl RateLimitKey for IpAddr {
-    fn is_loopback(&self) -> bool {
-        IpAddr::is_loopback(self)
-    }
-}
-
-/// Bucket for password logins: the attempted account scoped to the client IP.
-/// Keying on the account keeps one user's failures from locking out everyone
-/// when a proxy or overlay network collapses all clients to one source IP.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct CredentialKey {
-    ip: IpAddr,
-    email: String,
-}
-
-impl CredentialKey {
-    pub fn new(ip: IpAddr, email: &str) -> Self {
-        Self {
-            ip,
-            email: normalise_email(email),
-        }
-    }
 }
 
 fn normalise_email(email: &str) -> String {
@@ -95,130 +58,239 @@ impl std::fmt::Display for AccountDigest {
     }
 }
 
-impl RateLimitKey for CredentialKey {
-    fn is_loopback(&self) -> bool {
-        self.ip.is_loopback()
+/// Whom a limit counts against.
+struct LimitKey {
+    name: String,
+    loopback: bool,
+}
+
+impl LimitKey {
+    fn address(client: IpAddr) -> Self {
+        Self {
+            name: client.to_string(),
+            loopback: client.is_loopback(),
+        }
+    }
+
+    /// `account`, as `client` alone tries it.
+    fn credential(client: IpAddr, account: &AccountDigest) -> Self {
+        Self {
+            name: format!("{client} {account}"),
+            loopback: client.is_loopback(),
+        }
+    }
+
+    fn person(person: &str) -> Self {
+        Self {
+            name: person.to_string(),
+            loopback: false,
+        }
     }
 }
 
-/// Per-key tracking entry.
-#[derive(Default)]
-struct Entry {
-    /// Timestamps of failed attempts within the window.
-    attempts: Vec<Instant>,
-    /// If locked out, when the lockout expires.
-    locked_until: Option<Instant>,
-}
-
-/// In-memory sliding-window rate limiter keyed on `K`.
-pub struct RateLimiter<K: RateLimitKey> {
+/// Sliding-window limiter over one kind of key in a [`LimitStore`].
+struct RateLimiter {
     config: RateLimitConfig,
-    entries: DashMap<K, Entry>,
+    store: Arc<LimitStore>,
+    kind: &'static str,
+    /// What a lockout beginning is counted as.
+    lockout: Option<Refusal>,
 }
 
-impl<K: RateLimitKey> RateLimiter<K> {
-    pub fn new(config: RateLimitConfig) -> Self {
+impl RateLimiter {
+    fn new(
+        store: &Arc<LimitStore>,
+        kind: &'static str,
+        config: RateLimitConfig,
+        lockout: Option<Refusal>,
+    ) -> Self {
         Self {
             config,
-            entries: DashMap::new(),
+            store: Arc::clone(store),
+            kind,
+            lockout,
+        }
+    }
+
+    /// Counts the lockout `decision` begins, if it does: on whichever instance
+    /// gets there first, and once.
+    fn count(&self, decision: &Decision) {
+        if let Some(lockout) = self.lockout.filter(|_| decision.begins_lockout()) {
+            lockout.count();
         }
     }
 
     /// Check whether `key` is allowed to make a request.
     /// Returns `Ok(())` if allowed, `Err(retry_after_secs)` if rate limited.
     ///
-    /// Only reads existing buckets — an unknown key is always allowed and
-    /// never allocates. Buckets are created solely by [`Self::record_failure`]
-    /// and [`Self::check_and_record`], so an unauthenticated caller cannot grow
-    /// the map by probing keys that never fail.
-    pub fn check(&self, key: &K) -> Result<(), u64> {
-        if self.exempt(key) {
+    /// An unknown key is always allowed and never gets a bucket. Buckets are
+    /// created solely by [`Self::record_failure`] and
+    /// [`Self::check_and_record`], so an unauthenticated caller cannot grow
+    /// the store by probing keys that never fail.
+    async fn check(&self, key: &LimitKey) -> Verdict {
+        let Some(id) = self.id(key) else {
             return Ok(());
+        };
+        self.held(&id)?;
+        let (Some(bucket), now) = self.store.read(&id).await else {
+            return Ok(());
+        };
+        let decision = self.config.check(bucket, now);
+        if decision.keep.is_some() {
+            let locked = self
+                .store
+                .update(&id, &|bucket, now| self.config.check(bucket, now))
+                .await;
+            self.count(&locked);
         }
-        self.entries
-            .get_mut(key)
-            .map_or(Ok(()), |mut entry| self.verdict(&mut entry, Instant::now()))
+        self.answer(&id, decision.verdict)
     }
 
-    /// Check `key` and count this request against it, allowed or not, so
+    /// Check `key` and count this request against it unless it is refused, so
     /// every request spends from the window rather than only failures. For
     /// keys a caller can't mint at will, such as its own client address.
-    pub fn check_and_record(&self, key: K) -> Result<(), u64> {
-        if self.exempt(&key) {
-            return Ok(());
-        }
-        let now = Instant::now();
-        let mut entry = self.entries.entry(key).or_default();
-        self.verdict(&mut entry, now)
-            .inspect(|()| entry.attempts.push(now))
-    }
-
-    /// Record a failed authentication attempt for `key`.
-    pub fn record_failure(&self, key: K) {
-        if self.exempt(&key) {
-            return;
-        }
-        self.entries
-            .entry(key)
-            .or_default()
-            .attempts
-            .push(Instant::now());
-    }
-
-    fn exempt(&self, key: &K) -> bool {
-        self.config.exempt_loopback && key.is_loopback()
-    }
-
-    /// Whether `entry` may make one more request at `now`, locking it out
-    /// once its window is full.
-    fn verdict(&self, entry: &mut Entry, now: Instant) -> Result<(), u64> {
-        if let Some(locked_until) = entry.locked_until {
-            if now < locked_until {
-                return Err(locked_until.duration_since(now).as_secs().max(1));
+    async fn check_and_record(&self, key: &LimitKey) -> Verdict {
+        match self.id(key) {
+            Some(id) => {
+                self.held(&id)?;
+                let decision = self
+                    .store
+                    .update(&id, &|bucket, now| self.config.spend(bucket, now))
+                    .await;
+                self.count(&decision);
+                self.answer(&id, decision.verdict)
             }
-            entry.locked_until = None;
-            entry.attempts.clear();
-        }
-
-        let window_start = now - self.config.window;
-        entry.attempts.retain(|t| *t > window_start);
-
-        if entry.attempts.len() >= self.config.max_attempts as usize {
-            entry.locked_until = Some(now + self.config.lockout);
-            Err(self.config.lockout.as_secs())
-        } else {
-            Ok(())
+            None => Ok(()),
         }
     }
 
-    /// Remove stale entries (called periodically).
-    pub fn cleanup(&self) {
-        let now = Instant::now();
-        self.entries.retain(|_key, entry| {
-            if let Some(locked_until) = entry.locked_until {
-                if now < locked_until {
-                    return true;
-                }
+    /// Record a failed attempt for `key`.
+    async fn record_failure(&self, key: &LimitKey) {
+        if let Some(id) = self.id(key) {
+            self.store
+                .update(&id, &|bucket, now| self.config.fail(bucket, now))
+                .await;
+        }
+    }
+
+    /// Refuses while a lockout this instance has seen lasts.
+    fn held(&self, id: &BucketId) -> Verdict {
+        self.store
+            .held(id)
+            .map_or(Ok(()), |wait| Err(whole_secs(wait)))
+    }
+
+    /// `verdict`, remembered here when it is a lockout.
+    fn answer(&self, id: &BucketId, verdict: Verdict) -> Verdict {
+        verdict.inspect_err(|secs| {
+            if self.config.lockout.is_some() {
+                self.store.hold(id, Duration::from_secs(*secs));
             }
-            let window_start = now - self.config.window;
-            entry.attempts.retain(|t| *t > window_start);
-            !entry.attempts.is_empty()
-        });
+        })
+    }
+
+    /// The bucket of `key`; `None` when this limit exempts it.
+    fn id(&self, key: &LimitKey) -> Option<BucketId> {
+        (!(self.config.exempt_loopback && key.loopback))
+            .then(|| self.store.id(self.kind, &key.name))
     }
 }
 
-/// Shared rate limiter handle.
-pub type SharedRateLimiter<K> = Arc<RateLimiter<K>>;
+impl RateLimitConfig {
+    /// Whether `bucket` may make one more request at `now`, locking it out
+    /// once its window is full.
+    fn check(&self, bucket: Bucket, now: Moment) -> Decision {
+        let bucket = self.standing(bucket, now);
+        if let Some(until) = bucket.locked_until {
+            return refused(None, until.since(now));
+        }
+        if bucket.times.len() < self.max_attempts as usize {
+            return Decision {
+                keep: None,
+                verdict: Ok(()),
+            };
+        }
+        match (self.lockout, bucket.times.first()) {
+            (Some(lockout), _) => {
+                let until = now.after(lockout);
+                let locked = Bucket {
+                    locked_until: Some(until),
+                    ..bucket
+                };
+                refused(Some((locked, until)), lockout)
+            }
+            (None, oldest) => refused(
+                None,
+                oldest.map_or(self.window, |at| at.after(self.window).since(now)),
+            ),
+        }
+    }
+
+    /// [`Self::check`], counting the request when it is allowed.
+    fn spend(&self, bucket: Bucket, now: Moment) -> Decision {
+        let decision = self.check(bucket.clone(), now);
+        match decision.verdict {
+            Ok(()) => self.fail(bucket, now),
+            Err(_) => decision,
+        }
+    }
+
+    /// One more attempt against `bucket`, which a lockout already running
+    /// ignores. No more are kept than it takes to fill the window.
+    fn fail(&self, bucket: Bucket, now: Moment) -> Decision {
+        let mut bucket = self.standing(bucket, now);
+        let keep = bucket.locked_until.is_none().then(|| {
+            bucket.times.push(now);
+            let spare = bucket
+                .times
+                .len()
+                .saturating_sub(self.max_attempts as usize);
+            bucket.times.drain(..spare);
+            (bucket, now.after(self.window))
+        });
+        Decision {
+            keep,
+            verdict: Ok(()),
+        }
+    }
+
+    /// `bucket` without a lockout that is over, nor the attempts that led to
+    /// it or have left the window.
+    fn standing(&self, bucket: Bucket, now: Moment) -> Bucket {
+        match bucket.locked_until {
+            Some(until) if now < until => bucket,
+            Some(_) => Bucket::default(),
+            None => Bucket {
+                times: bucket
+                    .times
+                    .into_iter()
+                    .filter(|at| now.since(*at) < self.window)
+                    .collect(),
+                ..bucket
+            },
+        }
+    }
+}
+
+fn refused(keep: Option<(Bucket, Moment)>, wait: Duration) -> Decision {
+    Decision {
+        keep,
+        verdict: Err(whole_secs(wait)),
+    }
+}
+
+/// `wait` in seconds, rounded up, and never none.
+fn whole_secs(wait: Duration) -> u64 {
+    (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1)
+}
 
 /// Sliding-window limiter keyed on a caller identity (string), used to
 /// throttle expensive **authenticated** operations like chat, vault writes,
 /// and session mutations (audit finding F4, 2026-05-15).
 ///
-/// Distinct shape from `RateLimiter`:
-///   * Keyed on `String` (identity_id / device_id), not `IpAddr`.
-///   * Every check counts — there is no separate `record_failure`. The
-///     limiter throttles successful operations, not failed auth attempts.
-///   * No loopback exemption (the key is per-user, not per-network).
+/// Distinct from [`RateLimiter`]: it throttles successful operations, not
+/// failed attempts, on hot paths where each instance keeping its own count
+/// costs less than sharing one.
 pub struct IdentityActionLimiter {
     entries: DashMap<String, Vec<Instant>>,
     max_per_window: u32,
@@ -241,14 +313,6 @@ impl IdentityActionLimiter {
         let now = Instant::now();
         let mut entry = self.entries.entry(identity.to_string()).or_default();
         self.verdict(&mut entry, now).inspect(|()| entry.push(now))
-    }
-
-    /// Whether `identity` has budget left, without spending any. An unknown
-    /// identity is allowed and never allocates.
-    pub fn check(&self, identity: &str) -> Result<(), u64> {
-        self.entries
-            .get_mut(identity)
-            .map_or(Ok(()), |mut entry| self.verdict(&mut entry, Instant::now()))
     }
 
     fn verdict(&self, attempts: &mut Vec<Instant>, now: Instant) -> Result<(), u64> {
@@ -308,156 +372,248 @@ impl BackoffConfig {
         strikes.saturating_sub(u32::try_from(forgiven).unwrap_or(u32::MAX))
     }
 
-    /// How long a key holding `strikes`, the last `since` ago, still waits.
-    fn wait(&self, strikes: u32, since: Duration) -> Option<Duration> {
-        self.lockout(strikes)
-            .checked_sub(since)
-            .filter(|wait| !wait.is_zero())
-    }
-}
-
-struct Strikes {
-    count: u32,
-    last: Instant,
-}
-
-/// Exponential backoff keyed on `K`: each failure locks the key out for
-/// twice as long as the one before, up to a ceiling, and strikes are
-/// forgiven as time passes. A refused attempt is no strike, so whoever keeps
-/// failing at every expiry holds the lockout near `forgive_every`, not at
-/// its ceiling.
-pub struct Backoff<K> {
-    config: BackoffConfig,
-    entries: DashMap<K, Strikes>,
-}
-
-impl<K: Clone + Eq + Hash> Backoff<K> {
-    pub fn new(config: BackoffConfig) -> Self {
-        Self {
-            config,
-            entries: DashMap::new(),
+    /// One more strike against `bucket`, after forgiving what time has.
+    fn strike(&self, bucket: Bucket, now: Moment) -> Decision {
+        let standing = bucket
+            .times
+            .last()
+            .map_or(0, |last| self.standing(bucket.strikes, now.since(*last)));
+        let strikes = standing.saturating_add(1);
+        let until = now.after(self.lockout(strikes));
+        Decision {
+            keep: Some((
+                Bucket {
+                    times: vec![now],
+                    strikes,
+                    locked_until: Some(until),
+                },
+                until.max(now.after(self.forgive_every.saturating_mul(strikes))),
+            )),
+            verdict: Ok(()),
         }
     }
+}
+
+/// Exponential backoff over one kind of key in a [`LimitStore`]: each failure
+/// locks the key out for twice as long as the one before, up to a ceiling,
+/// and strikes are forgiven as time passes. A refused attempt is no strike,
+/// so whoever keeps failing at every expiry holds the lockout near
+/// `forgive_every`, not at its ceiling.
+///
+/// The first lockouts last seconds and say nothing, so a failure counts as an
+/// account locked out from its [`Self::REPEATED`]th strike on.
+struct Backoff {
+    config: BackoffConfig,
+    store: Arc<LimitStore>,
+    kind: &'static str,
+}
+
+impl Backoff {
+    const REPEATED: u32 = 8;
 
     /// `Err(retry_after_secs)` while `key` is locked out.
-    pub fn check(&self, key: &K) -> Result<(), u64> {
-        self.entries
-            .get(key)
-            .and_then(|strikes| self.config.wait(strikes.count, strikes.last.elapsed()))
-            .map_or(Ok(()), |wait| {
-                Err(wait.as_secs() + u64::from(wait.subsec_nanos() > 0))
-            })
+    async fn check(&self, key: &str) -> Verdict {
+        let (bucket, now) = self.store.read(&self.store.id(self.kind, key)).await;
+        bucket
+            .and_then(|bucket| bucket.locked_until)
+            .filter(|until| now < *until)
+            .map_or(Ok(()), |until| Err(whole_secs(until.since(now))))
     }
 
-    /// One more strike against `key`, after forgiving what time has.
-    pub fn record_failure(&self, key: K) {
-        let now = Instant::now();
-        self.entries
-            .entry(key)
-            .and_modify(|strikes| {
-                strikes.count = self
-                    .config
-                    .standing(strikes.count, now.duration_since(strikes.last))
-                    .saturating_add(1);
-                strikes.last = now;
+    async fn record_failure(&self, key: &str) {
+        let struck = self
+            .store
+            .update(&self.store.id(self.kind, key), &|bucket, now| {
+                self.config.strike(bucket, now)
             })
-            .or_insert(Strikes {
-                count: 1,
-                last: now,
-            });
+            .await;
+        if struck
+            .keep
+            .is_some_and(|(bucket, _)| bucket.strikes >= Self::REPEATED)
+        {
+            Refusal::AccountLockout.count();
+        }
     }
 
     /// Clear every strike against `key`.
-    pub fn forget(&self, key: &K) {
-        self.entries.remove(key);
-    }
-
-    /// Drop keys with no strike standing and no lockout left.
-    pub fn cleanup(&self) {
-        self.entries.retain(|_key, strikes| {
-            let since = strikes.last.elapsed();
-            self.config.standing(strikes.count, since) > 0
-                || self.config.wait(strikes.count, since).is_some()
-        });
+    async fn forget(&self, key: &str) {
+        self.store.forget(&self.store.id(self.kind, key)).await;
     }
 }
 
-/// The limits on password sign-in beyond the per-(address, account) one:
-/// failures per client address, which catch one password tried across many
-/// accounts, and a backoff per account from any address. An account skips
-/// both at the addresses it last signed in from, so nobody can lock a person
-/// out of the places they use.
-pub struct LoginLimits {
-    accounts: Backoff<AccountDigest>,
-    addresses: RateLimiter<IpAddr>,
-    known: DashMap<(AccountDigest, IpAddr), Instant>,
-    remember_for: Duration,
+/// How password sign-in is limited; see [`LoginLimits`].
+#[derive(Debug, Clone)]
+pub struct LoginLimitsConfig {
+    /// Failures per client address and account.
+    pub credentials: RateLimitConfig,
+    /// The backoff per account, from any address.
+    pub accounts: BackoffConfig,
+    /// Failures per client address.
+    pub addresses: RateLimitConfig,
+    /// How long an account is known where it signed in.
+    pub remember_for: Duration,
 }
 
-impl LoginLimits {
-    pub fn new(
-        accounts: BackoffConfig,
-        addresses: RateLimitConfig,
-        remember_for: Duration,
-    ) -> Self {
-        Self {
-            accounts: Backoff::new(accounts),
-            addresses: RateLimiter::new(addresses),
-            known: DashMap::new(),
-            remember_for,
-        }
-    }
-
-    /// Whether `client` may try a password for `account` now. Where the
-    /// account signed in before, neither limit holds it back: only its own
-    /// password opens that pair, so nobody else at the address can spend it.
-    pub fn check(&self, client: IpAddr, account: &AccountDigest) -> Result<(), u64> {
-        if self.knows(client, account) {
-            return Ok(());
-        }
-        self.addresses.check(&client)?;
-        self.accounts.check(account)
-    }
-
-    /// `client` gave a wrong password, or named no account.
-    pub fn failed(&self, client: IpAddr, account: AccountDigest) {
-        self.addresses.record_failure(client);
-        self.accounts.record_failure(account);
-    }
-
-    /// `client` signed in to `account`.
-    pub fn succeeded(&self, client: IpAddr, account: AccountDigest) {
-        self.accounts.forget(&account);
-        self.known.insert((account, client), Instant::now());
-    }
-
-    fn knows(&self, client: IpAddr, account: &AccountDigest) -> bool {
-        self.known
-            .get(&(account.clone(), client))
-            .is_some_and(|at| at.elapsed() < self.remember_for)
-    }
-}
-
-impl Default for LoginLimits {
-    /// An account's lockout runs from a second to fifteen minutes, one
-    /// strike forgiven every five; an address may fail thirty times in
-    /// fifteen minutes; an account is known where it signed in for thirty
-    /// days.
+impl Default for LoginLimitsConfig {
+    /// Ten failures in five minutes for one account at one address, which
+    /// leaves ample room for typos; an account's lockout runs from a second
+    /// to fifteen minutes, one strike forgiven every five; an address may
+    /// fail thirty times in fifteen minutes; an account is known where it
+    /// signed in for thirty days.
     fn default() -> Self {
-        Self::new(
-            BackoffConfig {
+        Self {
+            credentials: RateLimitConfig {
+                max_attempts: 10,
+                window: Duration::from_secs(300),
+                lockout: Some(Duration::from_secs(300)),
+                exempt_loopback: true,
+            },
+            accounts: BackoffConfig {
                 first: Duration::from_secs(1),
                 max: Duration::from_secs(900),
                 forgive_every: Duration::from_secs(300),
             },
-            RateLimitConfig {
+            addresses: RateLimitConfig {
                 max_attempts: 30,
                 window: Duration::from_secs(900),
-                lockout: Duration::from_secs(900),
+                lockout: Some(Duration::from_secs(900)),
                 exempt_loopback: true,
             },
-            Duration::from_secs(30 * 24 * 3600),
-        )
+            remember_for: Duration::from_secs(30 * 24 * 3600),
+        }
+    }
+}
+
+/// The limits on password sign-in: failures per account at one address,
+/// which no sign-in lifts; failures per client address, which catch one
+/// password tried across many accounts; and a backoff per account from any
+/// address. An account skips the last two at the addresses it last signed in
+/// from, so nobody can lock a person out of the places they use.
+pub struct LoginLimits {
+    credentials: RateLimiter,
+    accounts: Backoff,
+    addresses: RateLimiter,
+    store: Arc<LimitStore>,
+    remember_for: Duration,
+}
+
+impl LoginLimits {
+    pub fn new(store: &Arc<LimitStore>, config: LoginLimitsConfig) -> Self {
+        Self {
+            credentials: RateLimiter::new(
+                store,
+                "sign_in_credential",
+                config.credentials,
+                Some(Refusal::CredentialLockout),
+            ),
+            accounts: Backoff {
+                config: config.accounts,
+                store: Arc::clone(store),
+                kind: "sign_in_account",
+            },
+            addresses: RateLimiter::new(
+                store,
+                "sign_in_address",
+                config.addresses,
+                Some(Refusal::AddressLockout),
+            ),
+            store: Arc::clone(store),
+            remember_for: config.remember_for,
+        }
+    }
+
+    /// Whether `client` may try a password for `account` now. Where the
+    /// account signed in before, only its failures there hold it back: only
+    /// its own password opens that pair, so nobody else at the address can
+    /// spend it.
+    pub async fn check(&self, client: IpAddr, account: &AccountDigest) -> Verdict {
+        let pair = LimitKey::credential(client, account);
+        self.credentials.check(&pair).await?;
+        if self.knows(&pair).await {
+            return Ok(());
+        }
+        self.addresses.check(&LimitKey::address(client)).await?;
+        self.accounts.check(&account.to_string()).await
+    }
+
+    /// `client` gave a wrong password, or named no account.
+    pub async fn failed(&self, client: IpAddr, account: &AccountDigest) {
+        self.credentials
+            .record_failure(&LimitKey::credential(client, account))
+            .await;
+        self.addresses
+            .record_failure(&LimitKey::address(client))
+            .await;
+        self.accounts.record_failure(&account.to_string()).await;
+    }
+
+    /// `client` signed in to `account`.
+    pub async fn succeeded(&self, client: IpAddr, account: &AccountDigest) {
+        self.accounts.forget(&account.to_string()).await;
+        self.store
+            .update(
+                &self.known(&LimitKey::credential(client, account)),
+                &|_, now| Decision {
+                    keep: Some((
+                        Bucket {
+                            times: vec![now],
+                            ..Bucket::default()
+                        },
+                        now.after(self.remember_for),
+                    )),
+                    verdict: Ok(()),
+                },
+            )
+            .await;
+    }
+
+    async fn knows(&self, pair: &LimitKey) -> bool {
+        let (bucket, now) = self.store.read(&self.known(pair)).await;
+        bucket
+            .and_then(|bucket| bucket.times.last().copied())
+            .is_some_and(|at| now.since(at) < self.remember_for)
+    }
+
+    /// The bucket that says an account signed in from an address.
+    fn known(&self, pair: &LimitKey) -> BucketId {
+        self.store.id("sign_in_known", &pair.name)
+    }
+}
+
+/// How pairing a device is limited; see [`PairingLimits`].
+#[derive(Debug, Clone)]
+pub struct PairingLimitsConfig {
+    pub requests: RateLimitConfig,
+    pub polls: RateLimitConfig,
+    pub approvals: RateLimitConfig,
+}
+
+impl Default for PairingLimitsConfig {
+    /// Thirty codes asked for or guessed a minute, five polls a second (ten
+    /// clients behind one address polling every two seconds), and ten
+    /// approvals or missed lookups in ten minutes: well above any person
+    /// connecting their own devices, far below sweeping 12-character codes.
+    fn default() -> Self {
+        Self {
+            requests: RateLimitConfig {
+                max_attempts: 30,
+                window: Duration::from_secs(60),
+                lockout: Some(Duration::from_secs(300)),
+                exempt_loopback: true,
+            },
+            polls: RateLimitConfig {
+                max_attempts: 300,
+                window: Duration::from_secs(60),
+                lockout: Some(Duration::from_secs(60)),
+                exempt_loopback: true,
+            },
+            approvals: RateLimitConfig {
+                max_attempts: 10,
+                window: Duration::from_secs(600),
+                lockout: None,
+                exempt_loopback: false,
+            },
+        }
     }
 }
 
@@ -465,115 +621,85 @@ impl Default for LoginLimits {
 /// asked for and codes guessed share one budget, and status polls have a
 /// roomier one of their own; per person: approvals and rejections.
 pub struct PairingLimits {
-    requests: RateLimiter<IpAddr>,
-    polls: RateLimiter<IpAddr>,
-    approvals: IdentityActionLimiter,
+    requests: RateLimiter,
+    polls: RateLimiter,
+    approvals: RateLimiter,
 }
 
 impl PairingLimits {
-    pub fn new(
-        requests: RateLimitConfig,
-        polls: RateLimitConfig,
-        approvals: IdentityActionLimiter,
-    ) -> Self {
+    pub fn new(store: &Arc<LimitStore>, config: PairingLimitsConfig) -> Self {
         Self {
-            requests: RateLimiter::new(requests),
-            polls: RateLimiter::new(polls),
-            approvals,
+            requests: RateLimiter::new(
+                store,
+                "pairing_request",
+                config.requests,
+                Some(Refusal::PairingRequestLockout),
+            ),
+            polls: RateLimiter::new(
+                store,
+                "pairing_poll",
+                config.polls,
+                Some(Refusal::PairingPollLockout),
+            ),
+            approvals: RateLimiter::new(store, "pairing_approval", config.approvals, None),
         }
     }
 
     /// A device at `client` asks for a code.
-    pub fn ask(&self, client: IpAddr) -> Result<(), u64> {
-        self.requests.check_and_record(client)
+    pub async fn ask(&self, client: IpAddr) -> Verdict {
+        self.requests
+            .check_and_record(&LimitKey::address(client))
+            .await
     }
 
     /// A device at `client` polls a code's status. A client locked out for
     /// guessing codes can't poll either.
-    pub fn poll(&self, client: IpAddr) -> Result<(), u64> {
-        self.requests
-            .check(&client)
-            .and_then(|()| self.polls.check_and_record(client))
+    pub async fn poll(&self, client: IpAddr) -> Verdict {
+        let client = LimitKey::address(client);
+        self.requests.check(&client).await?;
+        self.polls.check_and_record(&client).await
     }
 
     /// `client` named a code that doesn't exist or has expired.
-    pub fn miss(&self, client: IpAddr) {
-        self.requests.record_failure(client)
+    pub async fn miss(&self, client: IpAddr) {
+        self.requests
+            .record_failure(&LimitKey::address(client))
+            .await;
     }
 
     /// `person` approves or turns down a code.
-    pub fn approve(&self, person: &str) -> Result<(), u64> {
-        self.approvals.check_and_record(person)
+    pub async fn approve(&self, person: &str) -> Verdict {
+        self.approvals
+            .check_and_record(&LimitKey::person(person))
+            .await
     }
 
     /// `person` looks a code up before approving it. Only a lookup that
     /// misses spends from the approval budget (see [`Self::missed_lookup`]),
     /// so reloading the page never does, but guessing does.
-    pub fn look_up(&self, person: &str) -> Result<(), u64> {
-        self.approvals.check(person)
+    pub async fn look_up(&self, person: &str) -> Verdict {
+        self.approvals.check(&LimitKey::person(person)).await
     }
 
     /// `person` looked up a code that doesn't exist or has expired.
-    pub fn missed_lookup(&self, person: &str) {
-        let _ = self.approvals.check_and_record(person);
-    }
-}
-
-impl Default for PairingLimits {
-    /// Thirty codes asked for or guessed a minute, five polls a second (ten
-    /// clients behind one address polling every two seconds), and ten
-    /// approvals or missed lookups in ten minutes: well above any person
-    /// connecting their own devices, far below sweeping 12-character codes.
-    fn default() -> Self {
-        Self::new(
-            RateLimitConfig {
-                max_attempts: 30,
-                window: Duration::from_secs(60),
-                lockout: Duration::from_secs(300),
-                exempt_loopback: true,
-            },
-            RateLimitConfig {
-                max_attempts: 300,
-                window: Duration::from_secs(60),
-                lockout: Duration::from_secs(60),
-                exempt_loopback: true,
-            },
-            IdentityActionLimiter::new(10, Duration::from_secs(600)),
-        )
+    pub async fn missed_lookup(&self, person: &str) {
+        let _ = self
+            .approvals
+            .check_and_record(&LimitKey::person(person))
+            .await;
     }
 }
 
 /// A limiter whose stale buckets are dropped periodically.
+#[async_trait]
 pub trait Sweep: Send + Sync + 'static {
-    fn sweep(&self);
+    async fn sweep(&self);
 }
 
-impl<K: RateLimitKey + Send + Sync + 'static> Sweep for RateLimiter<K> {
-    fn sweep(&self) {
-        self.cleanup()
-    }
-}
-
+#[async_trait]
 impl Sweep for IdentityActionLimiter {
-    fn sweep(&self) {
+    async fn sweep(&self) {
         self.cleanup()
-    }
-}
-
-impl Sweep for LoginLimits {
-    fn sweep(&self) {
-        self.addresses.cleanup();
-        self.accounts.cleanup();
-        self.known
-            .retain(|_key, at| at.elapsed() < self.remember_for);
-    }
-}
-
-impl Sweep for PairingLimits {
-    fn sweep(&self) {
-        self.requests.cleanup();
-        self.polls.cleanup();
-        self.approvals.cleanup();
     }
 }
 
@@ -583,7 +709,7 @@ pub fn spawn_cleanup_task<L: Sweep>(limiter: Arc<L>) {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         loop {
             interval.tick().await;
-            limiter.sweep();
+            limiter.sweep().await;
         }
     });
 }
@@ -592,173 +718,81 @@ pub fn spawn_cleanup_task<L: Sweep>(limiter: Arc<L>) {
 mod tests {
     use super::*;
 
-    fn test_limiter() -> RateLimiter<IpAddr> {
-        RateLimiter::new(RateLimitConfig {
-            max_attempts: 3,
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    fn window(max_attempts: u32, lockout: Option<Duration>) -> RateLimitConfig {
+        RateLimitConfig {
+            max_attempts,
             window: Duration::from_secs(60),
-            lockout: Duration::from_secs(10),
-            exempt_loopback: false,
-        })
-    }
-
-    fn credential_limiter(exempt_loopback: bool) -> RateLimiter<CredentialKey> {
-        RateLimiter::new(RateLimitConfig {
-            max_attempts: 3,
-            window: Duration::from_secs(60),
-            lockout: Duration::from_secs(10),
-            exempt_loopback,
-        })
-    }
-
-    #[test]
-    fn credential_keys_isolate_accounts() {
-        // The core guarantee: one account's failures never lock out another,
-        // even when both arrive from the same (collapsed) source IP.
-        let limiter = credential_limiter(false);
-        let ip: IpAddr = "10.0.0.2".parse().unwrap();
-        let alice = CredentialKey::new(ip, "alice@example.com");
-        let bob = CredentialKey::new(ip, "bob@example.com");
-
-        for _ in 0..3 {
-            limiter.record_failure(alice.clone());
-        }
-        assert!(limiter.check(&alice).is_err());
-        assert!(limiter.check(&bob).is_ok());
-    }
-
-    #[test]
-    fn check_does_not_allocate_for_unknown_key() {
-        // An unauthenticated probe of an unseen account must not grow the map;
-        // only recorded failures create buckets.
-        let limiter = credential_limiter(false);
-        let key = CredentialKey::new("10.0.0.2".parse().unwrap(), "ghost@example.com");
-        assert!(limiter.check(&key).is_ok());
-        assert_eq!(limiter.entries.len(), 0);
-    }
-
-    #[test]
-    fn credential_key_normalises_email() {
-        let ip: IpAddr = "10.0.0.2".parse().unwrap();
-        assert_eq!(
-            CredentialKey::new(ip, "  Alice@Example.COM "),
-            CredentialKey::new(ip, "alice@example.com"),
-        );
-    }
-
-    #[test]
-    fn credential_key_loopback_exempt() {
-        let limiter = credential_limiter(true);
-        let key = CredentialKey::new("127.0.0.1".parse().unwrap(), "admin@example.com");
-
-        limiter.record_failure(key.clone());
-        limiter.record_failure(key.clone());
-        limiter.record_failure(key.clone());
-        assert!(limiter.check(&key).is_ok());
-    }
-
-    #[test]
-    fn allows_under_threshold() {
-        let limiter = test_limiter();
-        let ip: IpAddr = "10.0.0.1".parse().unwrap();
-
-        limiter.record_failure(ip);
-        limiter.record_failure(ip);
-        assert!(limiter.check(&ip).is_ok());
-    }
-
-    #[test]
-    fn blocks_at_threshold() {
-        let limiter = test_limiter();
-        let ip: IpAddr = "10.0.0.1".parse().unwrap();
-
-        for _ in 0..3 {
-            limiter.record_failure(ip);
-        }
-        assert!(limiter.check(&ip).is_err());
-    }
-
-    #[test]
-    fn different_ips_independent() {
-        let limiter = test_limiter();
-        let ip1: IpAddr = "10.0.0.1".parse().unwrap();
-        let ip2: IpAddr = "10.0.0.2".parse().unwrap();
-
-        for _ in 0..3 {
-            limiter.record_failure(ip1);
-        }
-
-        assert!(limiter.check(&ip1).is_err());
-        assert!(limiter.check(&ip2).is_ok());
-    }
-
-    #[test]
-    fn loopback_exempt_when_configured() {
-        let limiter = RateLimiter::new(RateLimitConfig {
-            max_attempts: 1,
-            window: Duration::from_secs(60),
-            lockout: Duration::from_secs(10),
+            lockout,
             exempt_loopback: true,
-        });
-        let ip: IpAddr = "127.0.0.1".parse().unwrap();
-
-        limiter.record_failure(ip);
-        limiter.record_failure(ip);
-        assert!(limiter.check(&ip).is_ok());
-    }
-
-    #[test]
-    fn loopback_not_exempt_when_disabled() {
-        let limiter = RateLimiter::new(RateLimitConfig {
-            max_attempts: 1,
-            window: Duration::from_secs(60),
-            lockout: Duration::from_secs(10),
-            exempt_loopback: false,
-        });
-        let ip: IpAddr = "127.0.0.1".parse().unwrap();
-
-        limiter.record_failure(ip);
-        assert!(limiter.check(&ip).is_err());
-    }
-
-    #[test]
-    fn cleanup_removes_stale_entries() {
-        let limiter = RateLimiter::new(RateLimitConfig {
-            max_attempts: 10,
-            window: Duration::from_millis(1), // Very short window
-            lockout: Duration::from_millis(1),
-            exempt_loopback: false,
-        });
-        let ip: IpAddr = "10.0.0.1".parse().unwrap();
-
-        limiter.record_failure(ip);
-        assert_eq!(limiter.entries.len(), 1);
-
-        std::thread::sleep(Duration::from_millis(5));
-        limiter.cleanup();
-        assert_eq!(limiter.entries.len(), 0);
-    }
-
-    #[test]
-    fn returns_retry_after() {
-        let limiter = test_limiter();
-        let ip: IpAddr = "10.0.0.1".parse().unwrap();
-
-        for _ in 0..3 {
-            limiter.record_failure(ip);
         }
+    }
 
-        match limiter.check(&ip) {
-            Err(retry_after) => assert!(retry_after > 0),
-            Ok(()) => panic!("Expected rate limit"),
-        }
+    fn at(secs: u64) -> Moment {
+        Moment::default().after(Duration::from_secs(secs))
+    }
+
+    /// `config` over the attempts of one key made at `secs`, each spending.
+    fn spent(config: &RateLimitConfig, secs: impl IntoIterator<Item = u64>) -> Bucket {
+        secs.into_iter().fold(Bucket::default(), |bucket, sec| {
+            let decision = config.spend(bucket.clone(), at(sec));
+            decision.keep.map_or(bucket, |(kept, _)| kept)
+        })
+    }
+
+    #[test]
+    fn a_full_window_locks_out_and_a_refusal_never_extends_it() {
+        let config = window(3, Some(Duration::from_secs(300)));
+        let full = spent(&config, [0, 1, 2]);
+        assert!(full.locked_until.is_none());
+
+        let refused = config.spend(full, at(10));
+        assert!(refused.begins_lockout());
+        assert_eq!(refused.verdict, Err(300));
+        let (locked, expires) = refused.keep.unwrap();
+        assert_eq!((locked.locked_until, expires), (Some(at(310)), at(310)));
+
+        let again = config.spend(locked.clone(), at(200));
+        assert!(again.keep.is_none() && !again.begins_lockout());
+        assert_eq!(again.verdict, Err(110));
+        assert!(config.fail(locked.clone(), at(200)).keep.is_none());
+
+        let after = config.spend(locked, at(310));
+        assert_eq!(after.verdict, Ok(()));
+        assert_eq!(after.keep.unwrap().0.times, [at(310)]);
+    }
+
+    #[test]
+    fn attempts_leave_the_window_one_by_one() {
+        let config = window(3, Some(HOUR));
+        let bucket = spent(&config, [0, 30, 59]);
+        assert!(config.check(bucket.clone(), at(59)).verdict.is_err());
+        assert_eq!(config.check(bucket, at(60)).verdict, Ok(()));
+    }
+
+    #[test]
+    fn without_a_lockout_a_refusal_lasts_until_the_oldest_attempt_leaves() {
+        let config = window(2, None);
+        let bucket = spent(&config, [0, 40]);
+        let refused = config.spend(bucket.clone(), at(45));
+        assert!(refused.keep.is_none());
+        assert_eq!(refused.verdict, Err(15));
+        assert_eq!(config.spend(bucket, at(60)).verdict, Ok(()));
+    }
+
+    #[test]
+    fn failures_past_the_limit_keep_only_the_newest_that_fill_the_window() {
+        let config = window(3, Some(HOUR));
+        let bucket = (0..10).fold(Bucket::default(), |bucket, sec| {
+            config.fail(bucket, at(sec)).keep.unwrap().0
+        });
+        assert_eq!(bucket.times, [at(7), at(8), at(9)]);
+        assert!(config.check(bucket, at(9)).verdict.is_err());
     }
 
     fn backoff_config() -> BackoffConfig {
-        BackoffConfig {
-            first: Duration::from_secs(1),
-            max: Duration::from_secs(900),
-            forgive_every: Duration::from_secs(300),
-        }
+        LoginLimitsConfig::default().accounts
     }
 
     #[test]
@@ -783,49 +817,34 @@ mod tests {
     #[test]
     fn whoever_fails_at_every_expiry_holds_an_account_near_its_forgiveness_not_its_ceiling() {
         let config = backoff_config();
-        let mut strikes = 1;
-        let lockouts: Vec<Duration> = (0..200)
-            .map(|_| {
-                let lockout = config.lockout(strikes);
-                strikes = config.standing(strikes, lockout) + 1;
-                config.lockout(strikes)
+        let (strikes, lockouts): (Vec<u32>, Vec<Duration>) =
+            std::iter::successors(Some((Bucket::default(), at(0))), |(bucket, now)| {
+                let (struck, _) = config.strike(bucket.clone(), *now).keep.unwrap();
+                let expiry = struck.locked_until.unwrap();
+                Some((struck, expiry))
             })
-            .collect();
+            .skip(1)
+            .take(200)
+            .map(|(bucket, expiry)| (bucket.strikes, expiry.since(bucket.times[0])))
+            .unzip();
         let sustained = lockouts[100..].iter().max().unwrap();
         assert!(*sustained <= config.forgive_every * 2, "{sustained:?}");
         assert!(*sustained < config.max, "{sustained:?}");
+        assert!(
+            strikes[100..].iter().all(|n| *n >= Backoff::REPEATED),
+            "one who never stops keeps being counted: {strikes:?}"
+        );
     }
 
     #[test]
-    fn a_backoff_locks_a_key_until_it_is_forgotten() {
-        let backoff = Backoff::new(BackoffConfig {
-            first: Duration::from_secs(3600),
-            ..backoff_config()
-        });
-        assert!(backoff.check(&"a").is_ok());
-        backoff.record_failure("a");
-        assert!(matches!(backoff.check(&"a"), Err(secs) if secs > 0 && secs <= 3600));
-        assert!(backoff.check(&"b").is_ok());
-        backoff.forget(&"a");
-        assert!(backoff.check(&"a").is_ok());
-    }
-
-    #[test]
-    fn a_backoff_sweep_keeps_standing_strikes_and_drops_spent_ones() {
-        let spent = Backoff::new(BackoffConfig {
-            first: Duration::from_millis(1),
-            max: Duration::from_millis(1),
-            forgive_every: Duration::from_millis(1),
-        });
-        spent.record_failure("a");
-        let standing = Backoff::new(backoff_config());
-        standing.record_failure("a");
-
-        std::thread::sleep(Duration::from_millis(5));
-        spent.cleanup();
-        standing.cleanup();
-        assert!(spent.entries.is_empty());
-        assert_eq!(standing.entries.len(), 1);
+    fn a_strike_is_kept_until_it_is_forgiven_and_its_lockout_is_over() {
+        let config = backoff_config();
+        let (one, expires) = config.strike(Bucket::default(), at(0)).keep.unwrap();
+        assert_eq!((one.strikes, one.locked_until), (1, Some(at(1))));
+        assert_eq!(expires, at(300));
+        let (two, expires) = config.strike(one, at(10)).keep.unwrap();
+        assert_eq!((two.strikes, two.locked_until), (2, Some(at(12))));
+        assert_eq!(expires, at(610));
     }
 
     #[test]
@@ -838,78 +857,6 @@ mod tests {
         assert!(!format!("{digest:?}").contains("example"));
     }
 
-    fn account(email: &str) -> AccountDigest {
-        AccountDigest::of(&[7; 32], email)
-    }
-
-    fn login_limits(address_failures: u32) -> LoginLimits {
-        LoginLimits::new(
-            BackoffConfig {
-                first: Duration::from_secs(60),
-                ..backoff_config()
-            },
-            RateLimitConfig {
-                max_attempts: address_failures,
-                window: Duration::from_secs(900),
-                lockout: Duration::from_secs(900),
-                exempt_loopback: true,
-            },
-            Duration::from_secs(3600),
-        )
-    }
-
-    #[test]
-    fn one_address_trying_many_accounts_is_locked_out_of_all_of_them() {
-        let limits = login_limits(3);
-        let sprayer: IpAddr = "203.0.113.9".parse().unwrap();
-        for n in 0..3 {
-            let account = account(&format!("person{n}@example.com"));
-            assert!(limits.check(sprayer, &account).is_ok());
-            limits.failed(sprayer, account);
-        }
-        let fresh = account("fresh@example.com");
-        assert!(limits.check(sprayer, &fresh).is_err());
-        assert!(limits
-            .check("203.0.113.10".parse().unwrap(), &fresh)
-            .is_ok());
-    }
-
-    #[test]
-    fn an_account_backs_off_from_every_address_but_the_ones_it_signed_in_from() {
-        let limits = login_limits(30);
-        let home: IpAddr = "198.51.100.4".parse().unwrap();
-        let elsewhere: IpAddr = "203.0.113.9".parse().unwrap();
-        let account = account("member@example.com");
-
-        limits.succeeded(home, account.clone());
-        limits.failed(elsewhere, account.clone());
-        assert!(limits.check(elsewhere, &account).is_err());
-        assert!(limits
-            .check("192.0.2.1".parse().unwrap(), &account)
-            .is_err());
-        assert!(limits.check(home, &account).is_ok());
-
-        limits.succeeded(home, account.clone());
-        assert!(
-            limits.check(elsewhere, &account).is_ok(),
-            "a sign-in clears its strikes"
-        );
-    }
-
-    #[test]
-    fn a_locked_out_address_still_lets_in_whoever_signed_in_there_before() {
-        let limits = login_limits(2);
-        let office: IpAddr = "198.51.100.4".parse().unwrap();
-        let member = account("member@example.com");
-        limits.succeeded(office, member.clone());
-
-        for n in 0..2 {
-            limits.failed(office, account(&format!("person{n}@example.com")));
-        }
-        assert!(limits.check(office, &account("fresh@example.com")).is_err());
-        assert!(limits.check(office, &member).is_ok());
-    }
-
     #[test]
     fn an_account_digest_depends_on_its_key() {
         assert_ne!(
@@ -918,172 +865,519 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sweeping_login_limits_forgets_spent_entries() {
-        let limits = LoginLimits::new(
-            BackoffConfig {
-                first: Duration::from_millis(1),
-                max: Duration::from_millis(1),
-                forgive_every: Duration::from_millis(1),
-            },
-            RateLimitConfig {
-                max_attempts: 10,
-                window: Duration::from_millis(1),
-                lockout: Duration::from_millis(1),
-                exempt_loopback: false,
-            },
-            Duration::from_millis(1),
-        );
-        let client: IpAddr = "203.0.113.9".parse().unwrap();
-        limits.failed(client, account("a@example.com"));
-        limits.succeeded(client, account("b@example.com"));
-
-        std::thread::sleep(Duration::from_millis(5));
-        limits.sweep();
-        assert!(limits.addresses.entries.is_empty());
-        assert!(limits.accounts.entries.is_empty());
-        assert!(limits.known.is_empty());
+    fn account(email: &str) -> AccountDigest {
+        AccountDigest::of(&[7; 32], email)
     }
 
-    #[test]
-    fn check_and_record_counts_every_request() {
-        let limiter = test_limiter();
-        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+    fn ip(address: &str) -> IpAddr {
+        address.parse().unwrap()
+    }
 
-        for _ in 0..3 {
-            assert!(limiter.check_and_record(ip).is_ok());
+    fn login_config() -> LoginLimitsConfig {
+        LoginLimitsConfig {
+            credentials: window(5, Some(HOUR)),
+            accounts: BackoffConfig {
+                first: Duration::from_secs(60),
+                ..backoff_config()
+            },
+            addresses: window(3, Some(HOUR)),
+            remember_for: HOUR,
         }
-        assert!(limiter.check_and_record(ip).is_err());
-        assert!(
-            limiter.check(&ip).is_err(),
-            "the lockout holds for plain checks"
-        );
-        assert!(limiter
-            .check_and_record("10.0.0.2".parse().unwrap())
+    }
+
+    fn pairing_config() -> PairingLimitsConfig {
+        PairingLimitsConfig {
+            requests: window(3, Some(HOUR)),
+            polls: window(20, Some(HOUR)),
+            approvals: window(2, None),
+        }
+    }
+
+    /// What the limits promise, asked of two hub instances, `a` and `b`,
+    /// whose stores hold the same buckets.
+    mod contract {
+        use super::*;
+
+        pub async fn every_promise(a: Arc<LimitStore>, b: Arc<LimitStore>) {
+            let logins = [&a, &b].map(|store| LoginLimits::new(store, login_config()));
+            one_address_trying_many_accounts_is_locked_out_of_all_of_them(&logins).await;
+            an_account_backs_off_everywhere_but_where_it_signed_in(&logins).await;
+            a_known_address_still_has_its_own_failures_counted(&logins).await;
+            let pairing = [&a, &b].map(|store| PairingLimits::new(store, pairing_config()));
+            polls_never_spend_the_request_budget(&pairing).await;
+            guessing_codes_locks_out_asking_and_polling(&pairing).await;
+            only_approvals_and_missed_lookups_spend_the_approval_budget(&pairing).await;
+            loopback_is_exempt(&logins, &pairing).await;
+        }
+
+        async fn one_address_trying_many_accounts_is_locked_out_of_all_of_them(
+            [a, b]: &[LoginLimits; 2],
+        ) {
+            let sprayer = ip("203.0.113.9");
+            for (n, hub) in [a, b, a].into_iter().enumerate() {
+                let account = account(&format!("person{n}@example.com"));
+                assert!(hub.check(sprayer, &account).await.is_ok());
+                hub.failed(sprayer, &account).await;
+            }
+            let fresh = account("fresh@example.com");
+            for hub in [a, b] {
+                assert!(hub.check(sprayer, &fresh).await.is_err());
+                assert!(hub.check(ip("203.0.113.10"), &fresh).await.is_ok());
+            }
+        }
+
+        async fn an_account_backs_off_everywhere_but_where_it_signed_in([a, b]: &[LoginLimits; 2]) {
+            let (home, elsewhere) = (ip("198.51.100.4"), ip("203.0.113.20"));
+            let member = account("member@example.com");
+
+            a.succeeded(home, &member).await;
+            a.failed(elsewhere, &member).await;
+            for hub in [a, b] {
+                assert!(hub.check(elsewhere, &member).await.is_err());
+                assert!(hub.check(ip("192.0.2.1"), &member).await.is_err());
+                assert!(hub.check(home, &member).await.is_ok());
+            }
+
+            b.succeeded(home, &member).await;
+            assert!(
+                a.check(elsewhere, &member).await.is_ok(),
+                "a sign-in anywhere clears the account's strikes"
+            );
+
+            for n in 0..3 {
+                b.failed(home, &account(&format!("colleague{n}@example.com")))
+                    .await;
+            }
+            assert!(a.check(home, &account("new@example.com")).await.is_err());
+            assert!(a.check(home, &member).await.is_ok());
+        }
+
+        async fn a_known_address_still_has_its_own_failures_counted([a, b]: &[LoginLimits; 2]) {
+            let office = ip("198.51.100.77");
+            let (member, colleague) = (account("m@example.com"), account("c@example.com"));
+            a.succeeded(office, &member).await;
+            a.succeeded(office, &colleague).await;
+            for hub in [a, b, a, b, a] {
+                assert!(hub.check(office, &member).await.is_ok());
+                hub.failed(office, &member).await;
+            }
+            for hub in [a, b] {
+                assert!(hub.check(office, &member).await.is_err());
+                assert!(hub.check(office, &colleague).await.is_ok());
+            }
+        }
+
+        async fn polls_never_spend_the_request_budget([a, b]: &[PairingLimits; 2]) {
+            let client = ip("203.0.113.4");
+            assert!(a.ask(client).await.is_ok());
+            for n in 0..20 {
+                let hub = if n % 2 == 0 { a } else { b };
+                assert!(hub.poll(client).await.is_ok(), "poll {n}");
+            }
+            assert!(a.poll(client).await.is_err());
+            assert!(b.poll(client).await.is_err());
+            assert!(b.ask(client).await.is_ok());
+            assert!(a.ask(client).await.is_ok());
+            assert!(b.ask(client).await.is_err());
+        }
+
+        async fn guessing_codes_locks_out_asking_and_polling([a, b]: &[PairingLimits; 2]) {
+            let client = ip("203.0.113.5");
+            for hub in [a, b, a] {
+                assert!(hub.poll(client).await.is_ok());
+                hub.miss(client).await;
+            }
+            for hub in [a, b] {
+                assert!(hub.poll(client).await.is_err());
+                assert!(hub.ask(client).await.is_err());
+                assert!(hub.poll(ip("203.0.113.6")).await.is_ok());
+            }
+        }
+
+        async fn only_approvals_and_missed_lookups_spend_the_approval_budget(
+            [a, b]: &[PairingLimits; 2],
+        ) {
+            for _ in 0..10 {
+                assert!(a.look_up("alice").await.is_ok());
+            }
+            a.missed_lookup("alice").await;
+            assert!(b.approve("alice").await.is_ok());
+            for hub in [a, b] {
+                assert!(hub.look_up("alice").await.is_err());
+                assert!(hub.approve("alice").await.is_err());
+                assert!(hub.look_up("bob").await.is_ok());
+            }
+        }
+
+        async fn loopback_is_exempt([login, _]: &[LoginLimits; 2], [pair, _]: &[PairingLimits; 2]) {
+            let local = ip("::1");
+            for n in 0..10 {
+                login
+                    .failed(local, &account(&format!("l{n}@example.com")))
+                    .await;
+                assert!(pair.ask(local).await.is_ok());
+            }
+            assert!(login
+                .check(local, &account("fresh2@example.com"))
+                .await
+                .is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn one_instance_keeps_every_promise_in_memory() {
+        let store = Arc::new(LimitStore::in_memory());
+        contract::every_promise(Arc::clone(&store), store).await;
+    }
+
+    #[tokio::test]
+    async fn checking_an_unknown_key_keeps_nothing() {
+        let store = Arc::new(LimitStore::in_memory());
+        let logins = LoginLimits::new(&store, login_config());
+        let pairing = PairingLimits::new(&store, pairing_config());
+        let client = ip("203.0.113.9");
+        assert!(logins
+            .check(client, &account("ghost@example.com"))
+            .await
             .is_ok());
+        assert!(pairing.look_up("nobody").await.is_ok());
+        assert_eq!(store.local_len(), 0);
     }
 
-    #[test]
-    fn check_and_record_exempts_loopback_without_allocating() {
-        let limiter = RateLimiter::new(RateLimitConfig {
-            max_attempts: 1,
-            window: Duration::from_secs(60),
-            lockout: Duration::from_secs(10),
-            exempt_loopback: true,
-        });
-        let ip: IpAddr = "::1".parse().unwrap();
-
-        for _ in 0..3 {
-            assert!(limiter.check_and_record(ip).is_ok());
-        }
-        assert_eq!(limiter.entries.len(), 0);
-    }
-
-    fn pairing_limits() -> PairingLimits {
-        PairingLimits::new(
-            RateLimitConfig {
-                max_attempts: 3,
-                window: Duration::from_secs(60),
-                lockout: Duration::from_secs(300),
-                exempt_loopback: true,
+    #[tokio::test]
+    async fn sweeping_drops_only_what_no_longer_matters() {
+        let spent = Duration::from_millis(1);
+        let store = Arc::new(LimitStore::in_memory());
+        let stale = LoginLimits::new(
+            &store,
+            LoginLimitsConfig {
+                credentials: RateLimitConfig {
+                    window: spent,
+                    ..window(5, Some(spent))
+                },
+                accounts: BackoffConfig {
+                    first: spent,
+                    max: spent,
+                    forgive_every: spent,
+                },
+                addresses: RateLimitConfig {
+                    window: spent,
+                    ..window(5, Some(spent))
+                },
+                remember_for: spent,
             },
-            RateLimitConfig {
-                max_attempts: 20,
-                window: Duration::from_secs(60),
-                lockout: Duration::from_secs(60),
-                exempt_loopback: true,
-            },
-            IdentityActionLimiter::new(2, Duration::from_secs(600)),
-        )
-    }
-
-    #[test]
-    fn pairing_polls_never_spend_the_request_budget() {
-        let limits = pairing_limits();
-        let ip: IpAddr = "203.0.113.4".parse().unwrap();
-
-        assert!(limits.ask(ip).is_ok());
-        for _ in 0..20 {
-            assert!(limits.poll(ip).is_ok());
-        }
-        assert!(limits.poll(ip).is_err(), "polls have a budget of their own");
-        assert!(limits.ask(ip).is_ok());
-        assert!(limits.ask(ip).is_ok());
-        assert!(limits.ask(ip).is_err());
-    }
-
-    #[test]
-    fn guessing_pairing_codes_locks_out_asking_and_polling() {
-        let limits = pairing_limits();
-        let ip: IpAddr = "203.0.113.5".parse().unwrap();
-
-        for _ in 0..3 {
-            assert!(limits.poll(ip).is_ok());
-            limits.miss(ip);
-        }
-        assert!(limits.poll(ip).is_err());
-        assert!(limits.ask(ip).is_err());
-        assert!(limits.poll("203.0.113.6".parse().unwrap()).is_ok());
-    }
-
-    #[test]
-    fn pairing_approvals_are_limited_per_person() {
-        let limits = pairing_limits();
-
-        assert!(limits.approve("alice").is_ok());
-        assert!(limits.approve("alice").is_ok());
-        assert!(limits.approve("alice").is_err());
-        assert!(limits.approve("bob").is_ok());
-    }
-
-    #[test]
-    fn only_missed_lookups_spend_the_approval_budget() {
-        let limits = pairing_limits();
-
-        for _ in 0..10 {
-            assert!(limits.look_up("alice").is_ok());
-        }
-        limits.missed_lookup("alice");
-        limits.missed_lookup("alice");
-        assert!(limits.look_up("alice").is_err());
-        assert!(limits.approve("alice").is_err());
-        assert!(limits.look_up("bob").is_ok());
-    }
-
-    #[test]
-    fn default_poll_budget_covers_several_clients_behind_one_address() {
-        let limits = PairingLimits::default();
-        let ip: IpAddr = "203.0.113.8".parse().unwrap();
-        let ten_clients_polling_every_two_seconds = 10 * 30;
-
-        for _ in 0..ten_clients_polling_every_two_seconds {
-            assert!(limits.poll(ip).is_ok());
-        }
-    }
-
-    #[test]
-    fn sweeping_pairing_limits_drops_every_stale_bucket() {
-        let stale = RateLimitConfig {
-            max_attempts: 10,
-            window: Duration::from_millis(1),
-            lockout: Duration::from_millis(1),
-            exempt_loopback: false,
-        };
-        let limits = PairingLimits::new(
-            stale.clone(),
-            stale,
-            IdentityActionLimiter::new(10, Duration::from_millis(1)),
         );
-        let ip: IpAddr = "203.0.113.7".parse().unwrap();
-        limits.ask(ip).unwrap();
-        limits.poll(ip).unwrap();
-        limits.approve("alice").unwrap();
+        stale
+            .failed(ip("203.0.113.9"), &account("a@example.com"))
+            .await;
+        stale
+            .succeeded(ip("203.0.113.9"), &account("b@example.com"))
+            .await;
+        PairingLimits::new(&store, pairing_config())
+            .miss(ip("203.0.113.9"))
+            .await;
+        assert_eq!(store.local_len(), 5);
 
-        std::thread::sleep(Duration::from_millis(5));
-        limits.sweep();
-        assert!(limits.requests.entries.is_empty());
-        assert!(limits.polls.entries.is_empty());
-        assert!(limits.approvals.entries.is_empty());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        store.sweep().await;
+        assert_eq!(store.local_len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lockout_and_a_persistent_failure_are_counted() {
+        let store = Arc::new(LimitStore::in_memory());
+        let pairing = PairingLimits::new(&store, pairing_config());
+        let counted = Refusal::PairingRequestLockout.counted();
+        for _ in 0..4 {
+            let _ = pairing.ask(ip("203.0.113.9")).await;
+        }
+        assert!(Refusal::PairingRequestLockout.counted() > counted);
+
+        let logins = LoginLimits::new(&store, login_config());
+        let counted = Refusal::AccountLockout.counted();
+        for _ in 0..Backoff::REPEATED {
+            logins
+                .failed(ip("203.0.113.9"), &account("member@example.com"))
+                .await;
+        }
+        assert!(Refusal::AccountLockout.counted() > counted);
+    }
+
+    #[test]
+    fn the_poll_budget_covers_several_clients_behind_one_address() {
+        let ten_clients_polling_every_two_seconds = 10 * 30;
+        assert!(
+            PairingLimitsConfig::default().polls.max_attempts
+                >= ten_clients_polling_every_two_seconds
+        );
+    }
+
+    /// A shared store that errors, or never answers.
+    struct Unreachable {
+        hangs: bool,
+    }
+
+    impl Unreachable {
+        async fn answer<T>(&self) -> eyre::Result<T> {
+            if self.hangs {
+                std::future::pending::<()>().await;
+            }
+            Err(eyre::eyre!("connection refused"))
+        }
+    }
+
+    #[async_trait]
+    impl buckets::SharedBuckets for Unreachable {
+        async fn read(&self, _: &BucketId) -> eyre::Result<(Option<Bucket>, Moment)> {
+            self.answer().await
+        }
+        async fn update(&self, _: &BucketId, _: &buckets::Decide<'_>) -> eyre::Result<Decision> {
+            self.answer().await
+        }
+        async fn forget(&self, _: &BucketId) -> eyre::Result<()> {
+            self.answer().await
+        }
+        async fn sweep(&self) -> eyre::Result<()> {
+            self.answer().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_instance_that_cannot_reach_the_shared_store_still_limits() {
+        for hangs in [false, true] {
+            let shared = Arc::new(Unreachable { hangs });
+            let store = Arc::new(LimitStore::shared(shared, b"secret"));
+            contract::every_promise(Arc::clone(&store), store).await;
+        }
+    }
+
+    /// A shared store that says every key is full, then fails to lock it.
+    struct FullButReadOnly;
+
+    #[async_trait]
+    impl buckets::SharedBuckets for FullButReadOnly {
+        async fn read(&self, _: &BucketId) -> eyre::Result<(Option<Bucket>, Moment)> {
+            let full = Bucket {
+                times: vec![at(100); 10],
+                ..Bucket::default()
+            };
+            Ok((Some(full), at(100)))
+        }
+        async fn update(&self, _: &BucketId, _: &buckets::Decide<'_>) -> eyre::Result<Decision> {
+            Err(eyre::eyre!("canceling statement due to lock timeout"))
+        }
+        async fn forget(&self, _: &BucketId) -> eyre::Result<()> {
+            Ok(())
+        }
+        async fn sweep(&self) -> eyre::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_stands_though_its_lockout_could_not_be_kept() {
+        let store = Arc::new(LimitStore::shared(Arc::new(FullButReadOnly), b"secret"));
+        let pairing = PairingLimits::new(&store, pairing_config());
+        for _ in 0..3 {
+            assert!(pairing.poll(ip("203.0.113.9")).await.is_err());
+        }
+        assert!(!store.is_adrift(), "one key failing leaves the rest shared");
+    }
+
+    /// A shared store that answers a read late and refuses everything else.
+    struct LateReads;
+
+    #[async_trait]
+    impl buckets::SharedBuckets for LateReads {
+        async fn read(&self, _: &BucketId) -> eyre::Result<(Option<Bucket>, Moment)> {
+            tokio::time::sleep(buckets::SHARED_TIMEOUT / 2).await;
+            Ok((None, at(100)))
+        }
+        async fn update(&self, _: &BucketId, _: &buckets::Decide<'_>) -> eyre::Result<Decision> {
+            Err(eyre::eyre!("connection refused"))
+        }
+        async fn forget(&self, _: &BucketId) -> eyre::Result<()> {
+            Err(eyre::eyre!("connection refused"))
+        }
+        async fn sweep(&self) -> eyre::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_asked_for_before_the_store_was_lost_does_not_find_it() {
+        let store = LimitStore::shared(Arc::new(LateReads), b"secret");
+        let id = store.id("test", "key");
+        let lose = async {
+            for _ in 0..buckets::FAILURES {
+                store.forget(&id).await;
+            }
+            assert!(store.is_adrift());
+        };
+        tokio::join!(store.read(&id), lose);
+        assert!(store.is_adrift());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shared_store_that_keeps_hanging_is_left_alone_a_while() {
+        let hanging = Arc::new(Unreachable { hangs: true });
+        let store = Arc::new(LimitStore::shared(hanging, b"secret"));
+        let pairing = PairingLimits::new(&store, pairing_config());
+        let started = tokio::time::Instant::now();
+        for person in ["alice", "bob", "carol", "dave", "erin"] {
+            assert!(pairing.approve(person).await.is_ok());
+        }
+        assert_eq!(
+            started.elapsed(),
+            buckets::SHARED_TIMEOUT * buckets::FAILURES
+        );
+        assert!(store.is_adrift());
+    }
+
+    #[cfg(feature = "postgres")]
+    mod across_instances {
+        use super::*;
+        use crate::rate_limit::postgres::PostgresBuckets;
+        use workforce_postgres::test_support::with_test_pool;
+        use workforce_postgres::PostgresPool;
+
+        const SECRET: &[u8] = b"a signing secret both instances hold";
+
+        /// Two hub instances over one database.
+        async fn instances(pool: &PostgresPool) -> [Arc<LimitStore>; 2] {
+            let open = || async {
+                let buckets = PostgresBuckets::with_pool(pool.clone()).await.unwrap();
+                let store = LimitStore::shared(Arc::new(buckets), SECRET);
+                Arc::new(store.with_timeout(Duration::from_secs(30)))
+            };
+            [open().await, open().await]
+        }
+
+        async fn count(pool: &PostgresPool) -> i64 {
+            pool.get()
+                .await
+                .unwrap()
+                .query_one("SELECT count(*) FROM buckets", &[])
+                .await
+                .unwrap()
+                .get(0)
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn two_instances_keep_every_promise_as_one() {
+            with_test_pool(PostgresBuckets::build_pool, |pool| async move {
+                let [a, b] = instances(&pool).await;
+                contract::every_promise(Arc::clone(&a), Arc::clone(&b)).await;
+                assert!(!a.is_adrift() && !b.is_adrift());
+            })
+            .await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn racing_instances_share_one_budget() {
+            with_test_pool(PostgresBuckets::build_pool, |pool| async move {
+                let stores = instances(&pool).await;
+                let limits = stores.each_ref().map(|store| {
+                    PairingLimits::new(
+                        store,
+                        PairingLimitsConfig {
+                            requests: window(10, Some(HOUR)),
+                            ..pairing_config()
+                        },
+                    )
+                });
+                for round in 0..5 {
+                    let client = ip(&format!("203.0.113.{round}"));
+                    let asked =
+                        futures::future::join_all((0..40).map(|n| limits[n % 2].ask(client))).await;
+                    let allowed = asked.iter().filter(|verdict| verdict.is_ok()).count();
+                    assert_eq!(allowed, 10, "round {round}");
+                }
+                assert!(!stores.iter().any(|store| store.is_adrift()));
+            })
+            .await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_client_locked_out_costs_the_database_nothing_more() {
+            with_test_pool(PostgresBuckets::build_pool, |pool| async move {
+                let [a, b] = instances(&pool).await;
+                let limits = [&a, &b].map(|store| PairingLimits::new(store, pairing_config()));
+                let client = ip("203.0.113.9");
+                for _ in 0..4 {
+                    let _ = limits[0].ask(client).await;
+                }
+                assert!(limits[1].ask(client).await.is_err());
+
+                pool.get()
+                    .await
+                    .unwrap()
+                    .batch_execute("DROP TABLE buckets")
+                    .await
+                    .unwrap();
+                for hub in limits.iter().cycle().take(10) {
+                    assert!(hub.ask(client).await.is_err());
+                    assert!(hub.poll(client).await.is_err());
+                }
+                assert!(!a.is_adrift() && !b.is_adrift(), "neither was asked");
+            })
+            .await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn nothing_in_the_database_names_anyone() {
+            with_test_pool(PostgresBuckets::build_pool, |pool| async move {
+                let [a, _] = instances(&pool).await;
+                let client = ip("203.0.113.9");
+                let limits = LoginLimits::new(&a, login_config());
+                limits.failed(client, &account("member@example.com")).await;
+                limits
+                    .succeeded(client, &account("member@example.com"))
+                    .await;
+                PairingLimits::new(&a, pairing_config())
+                    .missed_lookup("a-person")
+                    .await;
+
+                let rows = pool
+                    .get()
+                    .await
+                    .unwrap()
+                    .query("SELECT kind, key FROM buckets", &[])
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), 4);
+                for row in rows {
+                    let (kind, key): (String, Vec<u8>) = (row.get("kind"), row.get("key"));
+                    assert_eq!(key.len(), 32, "{kind}");
+                    for name in ["203.0.113.9", "a-person"] {
+                        assert_ne!(key, blake3::hash(name.as_bytes()).as_bytes());
+                    }
+                }
+            })
+            .await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_unknown_key_writes_nothing_and_a_sweep_keeps_what_matters() {
+            with_test_pool(PostgresBuckets::build_pool, |pool| async move {
+                let [a, b] = instances(&pool).await;
+                let limits = PairingLimits::new(&a, pairing_config());
+                assert!(limits.look_up("nobody").await.is_ok());
+                assert_eq!(count(&pool).await, 0);
+
+                limits.miss(ip("203.0.113.1")).await;
+                pool.get()
+                    .await
+                    .unwrap()
+                    .execute("UPDATE buckets SET expires_at = 1", &[])
+                    .await
+                    .unwrap();
+                limits.miss(ip("203.0.113.2")).await;
+                b.sweep().await;
+                assert_eq!(count(&pool).await, 1);
+            })
+            .await;
+        }
     }
 
     // ── F4: IdentityActionLimiter ──────────────────────────────────────

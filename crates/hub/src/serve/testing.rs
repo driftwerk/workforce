@@ -28,11 +28,31 @@ pub(crate) async fn service_with_members(
     (service, active, suspended)
 }
 
-pub(crate) async fn plain_service(data_dir: &std::path::Path) -> Arc<AgentService> {
+fn plain_config(data_dir: &std::path::Path) -> WorkforceConfig {
     let mut config = WorkforceConfig::default();
     config.hub.data_dir = data_dir.to_string_lossy().to_string();
     config.memory.db_path = data_dir.join("memory.db").to_string_lossy().into_owned();
     config.llm.api_key = Some("test-key".into());
+    config
+}
+
+pub(crate) async fn plain_service(data_dir: &std::path::Path) -> Arc<AgentService> {
+    AgentService::from_config(plain_config(data_dir), None)
+        .await
+        .unwrap()
+}
+
+/// [`plain_service`] on a hub whose policy file, kept in `data_dir`, asks
+/// before every connector write.
+pub(crate) async fn service_asking_before_writes(data_dir: &std::path::Path) -> Arc<AgentService> {
+    let policy = data_dir.join("policy.yaml");
+    std::fs::write(
+        &policy,
+        "rules:\n  - { name: allow-all, scope: global, tool: \"*\", action: allow }\ndefaults:\n  - { name: ask-writes, scope: global, tool: \"@connector_write\", action: ask }\n",
+    )
+    .unwrap();
+    let mut config = plain_config(data_dir);
+    config.hub.policy_path = Some(policy.to_string_lossy().into_owned());
     AgentService::from_config(config, None).await.unwrap()
 }
 

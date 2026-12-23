@@ -5,6 +5,7 @@
 
 pub mod feed;
 pub mod frame;
+pub mod inline;
 pub mod memory;
 pub mod ops;
 #[cfg(feature = "postgres")]

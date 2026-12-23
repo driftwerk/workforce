@@ -282,6 +282,8 @@ async fn a_merge_moves_everything_unions_notes_and_retires_the_source() {
     hub.write_note(&alice, "profile.md", "alice's profile");
     hub.write_note(&alice, "active-task.meta.json", "{}");
     hub.write_note(&bob, "active-task.meta.json", "{\"bob\": true}");
+    let team = workforce_identity::team::Team::new("Ops", alice.id);
+    hub.identities.create_team(&team).unwrap();
 
     let report = hub
         .lifecycle
@@ -314,6 +316,13 @@ async fn a_merge_moves_everything_unions_notes_and_retires_the_source() {
         .conflicts
         .iter()
         .any(|c| c.starts_with("slack")));
+
+    let ops = hub.identities.get_team(team.id).unwrap().unwrap();
+    assert_eq!(
+        (ops.creator_id, ops.members),
+        (bob.id, vec![bob.id]),
+        "the team they made is the target's to manage"
+    );
 
     let moved = hub.scheduler().get_job(&job).await.unwrap();
     assert_eq!(moved.creator_identity_id, Some(bob.id.to_string()));
