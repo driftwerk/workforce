@@ -1438,6 +1438,9 @@ async fn what_is_done_while_the_agent_starts_waits_for_it() {
             .await
             .unwrap()
             .unwrap();
+        let long_ago = "UPDATE boss.slack_line SET taken_in_at = now() - interval '1 minute' \
+                        WHERE conversation = $1";
+        assert_eq!(restarting.sql(long_ago).await, 4);
         registry.load_failed(&config, "its folder is gone".into());
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(restarting.slack.sent().is_empty(), "being given elsewhere");
