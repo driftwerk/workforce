@@ -422,13 +422,10 @@ where
 }
 
 /// How a card of `c`'s made at `now` is weighed: as the boss's answer when
-/// its turn running now was given the person's words while they are
+/// the turn it answers for was given the person's words while they are
 /// likely still there, as its own words to them are, else as what needs
 /// them.
 async fn card_saying(store: &dyn BossStore, c: &Conversation, now: DateTime<Utc>) -> Saying {
-    if !super::hands::in_round() {
-        return Saying::NeedsYou;
-    }
     let heard = match super::dm::last_given(store, c.id, None).await {
         Ok(n) => n
             .filter(|n| super::work::asks::given_this_turn(c, n))
@@ -822,7 +819,7 @@ mod tests {
         assert_eq!(
             card_saying(&store, &c, Utc::now()).await,
             Saying::NeedsYou,
-            "made outside a turn, none of the person's words given"
+            "none of the person's words given"
         );
     }
 }

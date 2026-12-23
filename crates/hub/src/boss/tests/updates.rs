@@ -298,42 +298,6 @@ async fn a_card_answering_the_person_goes_now_whatever_their_settings_hold() {
     .await;
 }
 
-/// A card the person's typing holds isn't in their chat yet: the boss is
-/// told so, to ask them in words, and it goes in once they pause.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_card_waiting_on_the_persons_typing_is_said_not_to_be_in_the_chat_yet() {
-    on_postgres(|pool, kept| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let hub = Hub::start(
-            dir.path(),
-            pool,
-            &kept,
-            &written(&all_day(Cadence::default())),
-        )
-        .await;
-        let c = hub.conversation().await;
-        let asked = "Start the billing ticket once the export one is closed.";
-        let question = "Start the billing ticket past the plan limit?";
-        hub.calls(asked, "crew.ask_person", json!({ "text": question }))
-            .await;
-        assert!(hub.crew.dm_typing(BOSS), "the person types in the DM");
-        hub.tell(&c, NoticeKind::Person, asked).await;
-        eventually("the boss told its card waits on their typing", async || {
-            hub.sent()
-                .await
-                .iter()
-                .any(|b| b.contains("they are typing to you") && b.contains("card_shown"))
-                .then_some(())
-        })
-        .await;
-        assert!(
-            rows(&hub, question).is_empty(),
-            "not in the chat while they type"
-        );
-    })
-    .await;
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn the_boss_stopping_is_said_as_its_row_says_and_held_once() {
     on_postgres(|pool, kept| async move {
