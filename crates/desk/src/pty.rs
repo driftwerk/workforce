@@ -244,6 +244,10 @@ impl Screen {
         self.core.lock().term.text()
     }
 
+    fn visible(&self) -> String {
+        self.core.lock().term.visible()
+    }
+
     fn primary_text(&self) -> Option<String> {
         let core = self.core.lock();
         (!core.term.alternate()).then(|| core.term.text())
@@ -689,6 +693,11 @@ impl Pty {
     /// screen while a program has it.
     pub fn text(&self) -> String {
         self.screen.text()
+    }
+
+    /// The rows it shows now as plain text, without its history.
+    pub fn visible(&self) -> String {
+        self.screen.visible()
     }
 
     /// The same, only while no program has the alternate screen.
