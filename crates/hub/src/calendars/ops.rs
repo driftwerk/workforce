@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Days, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -699,6 +699,46 @@ pub struct Free {
     pub slots: Vec<Slot>,
     pub read: Combined,
     pub teammates: Vec<Teammate>,
+}
+
+/// The days an agenda covers, today first.
+pub const AGENDA_DAYS: u64 = 4;
+
+/// What a person's agenda shows: their shown calendars, and what those hold
+/// from the start of today in the hub's zone for [`AGENDA_DAYS`] days.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Agenda {
+    pub calendars: Vec<Calendar>,
+    pub read: Combined,
+}
+
+/// `person`'s agenda as of `now`, or why it can't be read: every calendar
+/// failing is said in their words; otherwise what did read shows.
+pub async fn agenda(parts: &Parts, person: &str, now: DateTime<Utc>) -> Result<Agenda, String> {
+    let zone = hub_zone();
+    let today = zone.date_of(now);
+    let window = Window::new(
+        zone.midnight(today),
+        zone.midnight(today + Days::new(AGENDA_DAYS)),
+        zone,
+    )?;
+    let calendars = chosen(parts.store.as_ref(), person, None, None)
+        .await
+        .map_err(Refusal::said)?;
+    let read = events(parts, &window, &calendars).await;
+    let all_failed = !calendars.is_empty()
+        && calendars
+            .iter()
+            .all(|c| read.problems.iter().any(|p| p.calendar == c.id));
+    match all_failed && read.occurrences.is_empty() {
+        true => Err(read
+            .problems
+            .iter()
+            .map(|p| p.said.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")),
+        false => Ok(Agenda { calendars, read }),
+    }
 }
 
 /// Free slots in `window` across `calendars` and `teammates`, whose busy

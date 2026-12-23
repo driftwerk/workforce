@@ -2301,6 +2301,7 @@ async fn desk_reads_and_changes_its_own_persons_calendars_alone() {
     }
 }
 
+mod agenda;
 mod card;
 mod changes;
 mod icloud;
