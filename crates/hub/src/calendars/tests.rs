@@ -803,13 +803,16 @@ async fn two_replicas_never_take_the_same_link() {
 struct FakeTools {
     answers: HashMap<&'static str, Result<Value, String>>,
     calls: Mutex<Vec<(String, String, Value)>>,
+    asked: Mutex<Vec<(String, acts::Asked)>>,
+    /// Google's events by id, as `google.calendar.event_get` gives them.
+    events: HashMap<&'static str, Value>,
 }
 
 impl FakeTools {
     fn with(answers: impl IntoIterator<Item = (&'static str, Result<Value, String>)>) -> Self {
         Self {
             answers: answers.into_iter().collect(),
-            calls: Mutex::default(),
+            ..Self::default()
         }
     }
 
@@ -834,14 +837,19 @@ impl FakeTools {
     }
 
     fn answer(&self, agent: &str, tool: &str, args: Value) -> Result<Value, String> {
+        let event = args["event_id"]
+            .as_str()
+            .and_then(|id| self.events.get(id))
+            .cloned();
         self.calls
             .lock()
             .unwrap()
             .push((agent.to_string(), tool.to_string(), args));
-        self.answers
-            .get(tool)
-            .cloned()
-            .unwrap_or_else(|| Err(format!("{tool} isn't loaded")))
+        match (tool, self.answers.get(tool)) {
+            (_, Some(answer)) => answer.clone(),
+            ("google.calendar.event_get", None) => event.ok_or_else(|| "Not Found".to_string()),
+            _ => Err(format!("{tool} isn't loaded")),
+        }
     }
 }
 
@@ -853,6 +861,14 @@ impl Tools for FakeTools {
 
     async fn write(&self, agent: &str, _: &str, tool: &str, args: Value) -> Result<Value, String> {
         self.answer(agent, tool, args)
+    }
+
+    async fn ask(&self, owner: &str, asked: &acts::Asked) -> Result<Value, String> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((owner.to_string(), asked.clone()));
+        Ok(json!({ "id": format!("batch-{}", asked.request), "since": at(0), "card": "card" }))
     }
 }
 
@@ -2240,5 +2256,6 @@ async fn desk_reads_and_changes_its_own_persons_calendars_alone() {
     }
 }
 
+mod changes;
 mod icloud;
 mod mac;

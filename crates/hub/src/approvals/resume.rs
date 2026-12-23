@@ -105,6 +105,12 @@ async fn resume_turn(
     resolver_display: &str,
 ) {
     decided.retain(|(row, _)| super::resumes(row));
+    // A change the person asked on Desk's calendars is made, or ended, by
+    // the calendars; no turn asked it.
+    let (acts, decided): (Vec<_>, Vec<_>) = decided
+        .into_iter()
+        .partition(|(row, _)| crate::calendars::acts::of(row).is_some());
+    crate::calendars::acts::decided(acts).await;
     let Some(row) = decided.first().map(|(row, _)| row.clone()) else {
         return;
     };
