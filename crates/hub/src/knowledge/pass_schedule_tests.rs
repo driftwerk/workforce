@@ -55,19 +55,15 @@ fn report() -> PassReport {
 }
 
 /// A pass that counts its runs and completes.
-fn completes(runs: &AtomicUsize) -> impl Future<Output = Result<PassRunOutcome>> + '_ {
-    async move {
-        runs.fetch_add(1, Ordering::SeqCst);
-        Ok(PassRunOutcome::Completed(report()))
-    }
+async fn completes(runs: &AtomicUsize) -> Result<PassRunOutcome> {
+    runs.fetch_add(1, Ordering::SeqCst);
+    Ok(PassRunOutcome::Completed(report()))
 }
 
 /// A pass that counts its runs and fails.
-fn fails(runs: &AtomicUsize) -> impl Future<Output = Result<PassRunOutcome>> + '_ {
-    async move {
-        runs.fetch_add(1, Ordering::SeqCst);
-        Err(eyre::eyre!("enumerating targets failed"))
-    }
+async fn fails(runs: &AtomicUsize) -> Result<PassRunOutcome> {
+    runs.fetch_add(1, Ordering::SeqCst);
+    Err(eyre::eyre!("enumerating targets failed"))
 }
 
 /// Runs `test` with two handles on one Postgres slot (two replicas), the
