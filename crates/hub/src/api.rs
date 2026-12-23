@@ -1656,24 +1656,37 @@ async fn get_job_history(
         );
     }
 
-    let history = scheduler.job_run_history(&id).await;
-    let records: Vec<_> = history.iter().map(serialize_run_record).collect();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "history": records })),
-    )
+    run_history_answer(scheduler.job_run_history(&id).await)
+}
+
+/// How a history route answers what was read: the runs, or 500 when they
+/// can't be read, never as a job that has none.
+pub(crate) fn run_history_answer(
+    read: eyre::Result<Vec<crate::hub_core::schedules::JobRunRecord>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    match read {
+        Ok(runs) => {
+            let runs: Vec<_> = runs.iter().map(serialize_run_record).collect();
+            (StatusCode::OK, Json(serde_json::json!({ "history": runs })))
+        }
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "Reading the scheduler's run history failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "The run history can't be read right now" })),
+            )
+        }
+    }
 }
 
 /// `GET /api/scheduler/history` — Get global run history across all jobs.
-async fn get_global_history(State(state): State<Arc<HubState>>) -> Json<serde_json::Value> {
-    let history = if let Some(ref scheduler) = state.scheduler {
-        let records = scheduler.run_history().await;
-        records.iter().map(serialize_run_record).collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-
-    Json(serde_json::json!({ "history": history }))
+async fn get_global_history(
+    State(state): State<Arc<HubState>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    run_history_answer(match state.scheduler {
+        Some(ref scheduler) => scheduler.run_history().await,
+        None => Ok(Vec::new()),
+    })
 }
 
 // ─── Workflow endpoints ───

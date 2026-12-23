@@ -38,6 +38,21 @@ Actions: `create`, `list` (each job with its session, run count and spend so far
 `set_bill_to` for administrators to charge a job to a system lane instead of the
 owner's budget.
 
+### Run history
+
+`history` answers the latest 20 runs, of one job you own or of every job you can see
+(administrators can ask for any job). How far back they go depends on where the hub keeps
+its jobs:
+
+- **In Postgres:** each job keeps its newest 100 runs, the same on every copy of the hub
+  and after a restart. They are deleted with the job; a one-time job is deleted a day
+  after it runs.
+- **In files (the default):** the hub remembers the newest 100 runs across all of an
+  agent's jobs, and starts again when it restarts.
+
+A run you start yourself with `run` gives you its result there and then, and isn't added
+to the history.
+
 ### Changing a job
 
 `update` changes a job in place: its name, schedule, whether it is enabled, its
