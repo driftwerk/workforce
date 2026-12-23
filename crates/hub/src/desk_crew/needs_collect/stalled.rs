@@ -295,9 +295,16 @@ mod tests {
             i
         };
         let none = |_| None;
-        assert_eq!(settled_of(&item_of(&left), &[left.clone()], none), None);
         assert_eq!(
-            settled_of(&item_of(&left), &[left.clone()], |_| Some(now())),
+            settled_of(&item_of(&left), std::slice::from_ref(&left), none),
+            None
+        );
+        assert_eq!(
+            settled_of(
+                &item_of(&left),
+                std::slice::from_ref(&left),
+                |_| Some(now())
+            ),
             Some(How::Outside("you went back to it.".into()))
         );
         assert_eq!(

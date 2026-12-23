@@ -596,6 +596,7 @@ Read through `CalendarReader`, a seam with two methods: `accounts()` and `events
 
 Found by the hub from Desk's own state, with no provider and no model, as a collector with no provider (`Stalled(&Desk)`).
 - A session qualifies when all of these hold:
+  - it is in the main boss's scope (a group's own boss has its group's, and its items are the main boss's);
   - no boss drives it (no wheel, or the person's);
   - it waits on an answer (`asking` or `blocked`), or it holds a ticket in Doing while it isn't working;
   - nothing of it is in the person's list already (an open item with `needs` about the session);
@@ -609,7 +610,7 @@ Found by the hub from Desk's own state, with no provider and no model, as a coll
 Read from Desk's own boards, so no provider is called: a board synced with Linear or Jira already carries each issue's assignee, state and due date.
 - **A ticket waits on the person** when all of these hold:
   - it is assigned to them;
-  - it is on a board in `scope.boards`, matched by the board's name or prefix (every board when empty);
+  - it is on a board the main boss sees, and in `scope.boards`, matched by the board's name or prefix (every board when empty);
   - it isn't Done or Dropped;
   - it is blocked on them (its state there says blocked, waiting or on hold, or open tickets need it) or it is due by tomorrow.
 - `Found { key: ticket:<key>, kind: ticket, title: "<key> <title>", what: why it waits ("Due tomorrow.", "3 tickets wait on it."), source: the board's name, options: "Start it", "Hand it to Desk", "Not now" }`.
