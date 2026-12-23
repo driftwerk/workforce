@@ -195,14 +195,14 @@ Registered for every agent on a `[desk]` hub with Postgres. Actions:
 ### 1.7 The driver (`crates/hub/src/agent_talks/driver.rs`)
 
 One loop per replica, every 2 s and at once when kicked locally. Each pass:
-1. **Claims** due talks: `UPDATE … SET lease_until = now() + 60 s WHERE state = 'open' AND next_at <= now() AND (lease_until IS NULL OR lease_until < now()) … FOR UPDATE SKIP LOCKED LIMIT 8 RETURNING`.
-2. For each claimed talk, re-reads it, and does one step:
+1. **Claims** due talks: `UPDATE … SET lease_until = now() + 300 s WHERE state = 'open' AND next_at <= now() AND (lease_until IS NULL OR lease_until < now()) … FOR UPDATE SKIP LOCKED LIMIT 8 RETURNING`.
+2. Each claimed talk is stepped once in a task of its own, so a slow hub holds up no other talk, and within 270 s, so no step outlives its lease and no second replica steps the same talk meanwhile:
    - past `ends_at`: stops it ("time").
    - a remote turn running: `agent.poll`. If done, the reply is kept as a `peer` message. If the turn is unknown (the remote replica restarted), it reads `agent.history` on `remote_session` and keeps its last reply when that differs from the last one kept; otherwise a `hub` line says the reply was lost. If it is waiting on an approval on the remote hub, a `hub` line says so once ("Lattice is waiting for your OK on Patchwork"), and the poll waits.
    - no remote turn and a queued message: sends it with `agent.chat {agent_id: peer, message: outbound(..), session: remote_session or "new", wait_seconds: 20}`, then marks it `sent` and keeps `remote_session` and `remote_turn`.
    - nothing to do: `next_at` is cleared.
 3. **Every write checks the state in the same statement** (`… WHERE id = $1 AND state = 'open'`). A Stop or revoke that lands while a call is in flight wins: the late reply is not kept.
-4. Failures back off (`next_at = now() + 2^failures s`, at most 5 minutes). A missing link or a refused token fails the talk at once, with why. Five failures in a row fail it too.
+4. Failures back off (`next_at = now() + 2^failures s`, at most 5 minutes). A missing link or a refused token fails the talk at once, with why. Five failures in a row fail it too. A talk that fails, or whose time runs out, keeps a `hub` line saying why, and that line is told to its agent (§1.8), so a boss that asked and ended its turn learns the talk is over. A talk idle past its `ends_at` is stopped when it is next read.
 
 The transport is a trait, so tests use a fake:
 
