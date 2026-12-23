@@ -296,7 +296,9 @@ pub(super) async fn heard(store: &dyn BossStore) {
         "given to a follow-up of it"
     );
     assert!(!store.heard(c, "c:31").await.unwrap());
-    store.settle(c, "c:3:1").await.unwrap();
+    for turn in ["c:1", "c:3:1"] {
+        store.settle(c, turn).await.unwrap();
+    }
 
     let words = record(c, NoticeKind::Person, "words 4").await;
     let ended = record(c, NoticeKind::TurnEnd, "ended 4").await;
