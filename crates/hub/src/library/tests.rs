@@ -1800,9 +1800,13 @@ fn a_click_acts_on_the_rows_its_action_is_for() {
     assert!(count("many", &too_many).unwrap_err().contains("at most"));
 }
 
-/// Asks every approval of the person alone, keeping what it was asked.
+/// Asks every approval of `approver`, else of the person alone, keeping
+/// what it was asked.
 #[derive(Default)]
-struct Asking(Mutex<Vec<workforce_agent::runner::PendingApprovalCore>>);
+struct Asking {
+    asked: Mutex<Vec<workforce_agent::runner::PendingApprovalCore>>,
+    approver: Option<&'static str>,
+}
 
 impl workforce_agent::runner::ApprovalRouter for Asking {
     fn route(
@@ -1810,14 +1814,14 @@ impl workforce_agent::runner::ApprovalRouter for Asking {
         ctx: &workforce_agent::runner::ApprovalRouteCtx<'_>,
     ) -> workforce_agent::runner::ApprovalDecision {
         workforce_agent::runner::ApprovalDecision::Routed(workforce_agent::runner::ApprovalRoute {
-            approver_user_ids: vec![ctx.user_id.to_string()],
+            approver_user_ids: vec![self.approver.unwrap_or(ctx.user_id).to_string()],
             allow_self_approval: true,
             ttl: std::time::Duration::from_secs(600),
         })
     }
 
     fn defer(&self, record: &workforce_agent::runner::PendingApprovalCore) -> eyre::Result<()> {
-        self.0.lock().unwrap().push(record.clone());
+        self.asked.lock().unwrap().push(record.clone());
         Ok(())
     }
 }
@@ -1831,6 +1835,11 @@ struct Clicking {
 
 impl Clicking {
     fn over(tools: Arc<ToolRegistry>) -> Self {
+        Self::asking(tools, None)
+    }
+
+    /// As [`Self::over`], with the hub naming `approver` for every ask.
+    fn asking(tools: Arc<ToolRegistry>, approver: Option<&'static str>) -> Self {
         let invoker = GovernedInvoker::new(
             tools,
             Arc::new(
@@ -1858,7 +1867,10 @@ impl Clicking {
         .from_origin(act::ACTOR);
         Self {
             invoker,
-            router: Arc::default(),
+            router: Arc::new(Asking {
+                approver,
+                ..Asking::default()
+            }),
         }
     }
 }
@@ -2052,7 +2064,7 @@ async fn a_click_on_a_published_app_is_the_go_ahead_and_can_be_undone() {
         ]
     );
     assert!(
-        actor.router.0.lock().unwrap().is_empty(),
+        actor.router.asked.lock().unwrap().is_empty(),
         "nobody was asked"
     );
     assert!(
@@ -2114,7 +2126,7 @@ async fn a_click_on_a_draft_or_a_changed_version_waits_in_needs_you() {
     assert_eq!(drafted["undo"], Value::Null);
     assert!(drafted["said"].as_str().unwrap().contains("Needs you"));
     assert!(written(&fx).is_empty(), "nothing ran before its go-ahead");
-    let asked = actor.router.0.lock().unwrap().clone();
+    let asked = actor.router.asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 2);
     assert!(asked.iter().all(|core| core.requester_user_id == ANN
         && core.session_key == workforce_common::channels::desk::DESK_CHANNEL
@@ -2149,6 +2161,36 @@ async fn a_click_on_a_draft_or_a_changed_version_waits_in_needs_you() {
     .await
     .unwrap();
     assert_eq!(published["done"], json!(1));
+}
+
+#[tokio::test]
+async fn a_click_never_stands_in_for_an_approver_the_hub_names() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let lines = fx.call(ANN, "library.define_feed", daily()).await;
+    let feed: Uuid = serde_json::from_value(lines.output["item"]["id"].clone()).unwrap();
+    let made = fx.call(ANN, "library.save_app", explain_app(feed)).await;
+    let id: Uuid = serde_json::from_value(made.output["item"]["id"].clone()).unwrap();
+    ops::publish(store, ANN, id, None, false).await.unwrap();
+    let actor = Clicking::asking(fx.parts.runner.tools("atlas").unwrap(), Some(BOB));
+
+    let clicked = act::act(
+        store,
+        &actor,
+        ANN,
+        id,
+        &a_click_on(1, "explain", two_lines()[..1].to_vec()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (clicked["done"].clone(), clicked["asked"].clone()),
+        (json!(0), json!(1))
+    );
+    assert!(written(&fx).is_empty(), "nothing ran before BOB's go-ahead");
+    let asked = actor.router.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].approver_user_ids, vec![BOB.to_string()]);
 }
 
 fn a_widget_over(owner: &str, name: &str, feeds: &[Uuid]) -> Draft {

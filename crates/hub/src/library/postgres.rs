@@ -880,7 +880,7 @@ impl OwnedRows for PostgresLibrary {
             .query_one(
                 "SELECT (SELECT count(*) FROM entries WHERE owner = $1) \
                       + (SELECT count(*) FROM feed_watches WHERE person = $1) \
-                      + (SELECT count(*) FROM action_log WHERE owner = $1)
+                      + (SELECT count(*) FROM action_log WHERE owner = $1) \
                       + (SELECT count(*) FROM dashboards WHERE owner = $1) AS held",
                 &[&owner],
             )

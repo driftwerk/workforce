@@ -13,7 +13,7 @@ import { CATEGORICAL, SEQUENTIAL } from "./palette";
 import { useThemeVersion } from "./theme";
 import type { FeedFrame } from "./widget";
 export const CUSTOM_POLICY =
-  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:";
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'";
 const MIN_HEIGHT = 24;
 const MAX_HEIGHT = 4000;
 const FIRST_HEIGHT = 160;

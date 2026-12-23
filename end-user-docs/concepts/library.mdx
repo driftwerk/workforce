@@ -13,7 +13,7 @@ and Desk shows it beside Boards and Grids.
   FreeAgent bank transactions, GitHub runs) or a wasm skill's tool. A skill
   can also shape other feeds: their data is handed to it as its inputs.
 - A **widget** shows feeds. Desk draws it in its own theme, and agent-written
-  code never runs in Desk.
+  code only ever runs in a sandbox, apart from Desk.
 - An **app** is a widget with actions the person runs with a click, such as
   explaining the bank lines they picked in FreeAgent.
 
@@ -108,8 +108,9 @@ be undone" before it's clicked.
 **Your click is the go-ahead.** An action runs as you, in the app's agent,
 through every check your agent's own calls face: your permissions, the hub's
 policy and the tool's own rules. When you click an action in the published
-version of an app, the click counts as the go-ahead for exactly that call, so
-it runs at once and you can undo it for ten minutes. A click on a draft's
+version of an app, the click counts as your go-ahead for exactly that call, so
+it runs at once and you can undo it for ten minutes. When the hub names
+someone else to approve that tool, they're still asked. A click on a draft's
 action, or on a version that has since changed, waits for a go-ahead in
 **Needs you**, like any other ask from that agent. The app's feeds are fetched
 again after a click, so what it changed shows.

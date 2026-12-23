@@ -155,7 +155,7 @@ pub struct Click {
     pub form: Map<String, Value>,
 }
 
-/// One call to make, the row it was bound from, and its undo's template.
+/// One call to make, and the values bound into it, which its undo binds too.
 struct Planned<'a> {
     call: Call,
     bound: Bound<'a>,

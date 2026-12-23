@@ -164,7 +164,8 @@ the first table when left out); `args`, the tool's arguments, where \"{row.k}\" 
 column k and \"{form.k}\" the form's field k (a string that is only that keeps the value's type); \
 and `undo` {tool, args}, the call that puts it back, which may also use \"{result.k}\" from the \
 action's answer. Without `undo` the person is told it can't be undone. Once published, the \
-person's click is the go-ahead for exactly that call and they can undo it for ten minutes; while \
+person's click is their go-ahead for exactly that call (an approver the hub names is still \
+asked) and they can undo it for ten minutes; while \
 it's a draft each click waits for a go-ahead in Needs you. Pass `id` to save a new version of one \
 of the person's apps.";
 

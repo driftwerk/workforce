@@ -29,8 +29,8 @@ use crate::hub_core::skill_loads::{Settled, SkillLoads};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use workforce_agent::runner::{
-    route_approval, ApprovalRouter, RouteResolution, CURRENT_AGENT_ID, CURRENT_AUTOMATED_ORIGIN,
-    UNREACHABLE_APPROVER,
+    approval_route, route_approval, ApprovalDecision, ApprovalRouter, RouteResolution,
+    CURRENT_AGENT_ID, CURRENT_AUTOMATED_ORIGIN, UNREACHABLE_APPROVER,
 };
 use workforce_agent::tools::access::ToolAccessSnapshot;
 use workforce_agent::tools::dispatch::{
@@ -224,10 +224,11 @@ impl GovernedInvoker {
 
     /// Puts a call a person clicked for, to a tool [`Self::resolve_for`]
     /// found, through the gauntlet an agent's call faces with them there,
-    /// and runs it as `call.owner`. Where it would ask them, `go_ahead` (their
-    /// click on exactly this call) is the answer, unless it moves money; else
-    /// it is asked through `router` as a turn's ask is, from the routing
-    /// scope the caller set.
+    /// and runs it as `call.owner`. Where only they would be asked, `go_ahead`
+    /// (their click on exactly this call) is the answer, unless it moves
+    /// money; else it is asked through `router` as a turn's ask is, from the
+    /// routing scope the caller set, so an approver the hub names is always
+    /// asked.
     pub async fn run_clicked(
         &self,
         call: ToolCall<'_>,
@@ -238,21 +239,21 @@ impl GovernedInvoker {
             run_as: call.owner.map(str::to_string),
             bill_to: None,
         };
-        crate::user_config::as_principal(
-            &principal,
-            self.clicked(call.actor, call.tool, call.input, go_ahead, router),
-        )
-        .await
+        crate::user_config::as_principal(&principal, self.clicked(call, go_ahead, router)).await
     }
 
     async fn clicked(
         &self,
-        actor: &str,
-        tool: &str,
-        input: Value,
+        call: ToolCall<'_>,
         go_ahead: bool,
         router: Option<&dyn ApprovalRouter>,
     ) -> Result<Clicked, InvokeError> {
+        let ToolCall {
+            owner,
+            actor,
+            tool,
+            input,
+        } = call;
         if let Some(refusal) = workforce_agent::tools::access::program_only_refusal(tool) {
             return Err(InvokeError::Denied(refusal));
         }
@@ -263,7 +264,22 @@ impl GovernedInvoker {
                 tracing::warn!(target: "sentinel.audit", actor = %actor, tool = %tool, reason = %reason, "clicked tool call denied");
                 return Err(InvokeError::Denied(reason));
             }
-            GateOutcome::RequireApproval { .. } if go_ahead && !moves_money(tool) => Go::Approved,
+            GateOutcome::RequireApproval { trustable, .. }
+                if go_ahead
+                    && !moves_money(tool)
+                    && theirs_alone(
+                        &approval_route(
+                            router,
+                            gates.agent_id.as_str(),
+                            tool,
+                            &input,
+                            trustable.then_some(self.tools.as_ref()),
+                        ),
+                        owner,
+                    ) =>
+            {
+                Go::Approved
+            }
             GateOutcome::RequireApproval {
                 reason, trustable, ..
             } => match route_approval(
@@ -562,6 +578,20 @@ impl GovernedInvoker {
             )
             .await;
         settled(run)
+    }
+}
+
+/// Whether only `person` would be asked for a call routed by `decision`, so
+/// their click can be its go-ahead: nobody is named, the call is trusted, or
+/// they alone are named and may answer for themselves.
+fn theirs_alone(decision: &ApprovalDecision, person: Option<&str>) -> bool {
+    match decision {
+        ApprovalDecision::SelfServe | ApprovalDecision::Trusted => true,
+        ApprovalDecision::Routed(route) => {
+            route.allow_self_approval
+                && person.is_some_and(|p| route.approver_user_ids.iter().all(|a| a == p))
+        }
+        ApprovalDecision::DenyUnreachable => false,
     }
 }
 
