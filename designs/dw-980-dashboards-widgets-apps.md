@@ -187,7 +187,8 @@ A widget is presentation only. Its spec is a small declarative document that Des
 - A `custom` view's `html` is at most 65536 characters.
 - Every `feed` must name a feed of the owner on the same hub.
 - Every column a view names must be in that feed's current schema. This is checked at save time against the feed's latest frame (when it was made from the version the feed runs), else the columns its `select` takes; a feed with neither (a skill that answers a frame, never fetched) is checked when it has data, and the save says so. It's checked again at render time; a missing column renders "This widget needs the column 'month', which its feed no longer has."
-- A shared widget shows its feeds to everyone on the hub, so saving one with `shared: true` is refused while any of its feeds isn't shared.
+- A shared widget shows its feeds to everyone on the hub, so saving one with `shared: true` is refused while any of its feeds isn't shared. Publishing a version checks its feeds again, as saving does.
+- Optional labels are trimmed as JavaScript trims, in Rust too, so both sides drop the same ones. A `text` view's markdown draws a remote image only as a link, whatever the host allows.
 - Labels follow the rich limits (`MAX_LABEL`).
 
 **Custom code, the escape hatch.** A `custom` view is HTML that an agent wrote. It is rendered only inside `<iframe sandbox="allow-scripts" srcdoc=…>`:
@@ -240,7 +241,7 @@ Changes are compare-and-swapped on `revision`. A stale save gets the current das
 
 ### Library
 
-The Library lists widgets, apps and feeds, filtered by kind, by status (All, Published or Draft) and by search over name, description, source tool and column names. `library.list` and `GET /api/desk/library` give each item its `wired` (a feed's tool and refresh and its inputs; a widget's feeds, each with its name, tool and refresh, or a null name once removed) and its `used_by` (the reader's items that read it: widgets and feeds that take a feed as an input; dashboards join in phase 3). The route also gives each item's live `spec`, for the cards; `GET /api/desk/library/{id}` gives the same `wired` and `used_by` on its `entry`. Each item shows:
+The Library lists widgets, apps and feeds, filtered by kind, by status (All, Published or Draft) and by search over name, description, source tool and column names. `library.list` and `GET /api/desk/library` give each item `mine` (the reader owns it, so may publish, change or delete it), its `wired` (a feed's tool and refresh and its inputs; a widget's feeds, each with its name, tool and refresh, or a null name once removed) and its `used_by` (the reader's items that read it: widgets and feeds that take a feed as an input; dashboards join in phase 3). The route also gives each item's live `spec`, for the cards; `GET /api/desk/library/{id}` gives the same `wired` and `used_by` on its `entry`. Each item shows:
 - what it's wired to: its feeds, their tools and their refresh, and an app's actions;
 - where it's used: the dashboards that place it, counted from placements on the person's own hub;
 - its look: "Follows the dashboard's theme".

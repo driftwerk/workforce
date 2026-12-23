@@ -5875,6 +5875,160 @@ fn load_policy_registers_builtin_rules_in_default_config() {
     }
 }
 
+fn policy_decision(
+    engine: &workforce_policy::engine::PolicyEngine,
+    agent: &str,
+    tool: &str,
+) -> workforce_core::policy::PolicyDecision {
+    engine
+        .evaluate(&workforce_core::policy::PolicyRequest {
+            agent_id: AgentId::new(agent),
+            tool_name: tool.to_string(),
+            parameters: serde_json::Value::Null,
+            context: workforce_core::policy::PolicyContext::empty(),
+        })
+        .decision
+}
+
+fn asks_by_default(decision: &workforce_core::policy::PolicyDecision) -> bool {
+    *decision
+        == workforce_core::policy::PolicyDecision::RequireApproval {
+            reason: workforce_policy::engine::DEFAULT_ASK.to_string(),
+            allow_save_allow: false,
+        }
+}
+
+/// The tools a compiled-in adapter suggests holding for a person.
+fn held_by_their_skills() -> Vec<String> {
+    workforce_skills::adapters::definitions()
+        .into_iter()
+        .flat_map(|skill| skill.default_policies)
+        .filter(|policy| policy.action == "require_approval")
+        .map(|policy| policy.tool)
+        .collect()
+}
+
+#[test]
+fn a_hub_without_desk_asks_before_every_connector_write_and_never_before_a_read() {
+    let engine = load_policy(&WorkforceConfig::default()).expect("load_policy");
+    for tool in [
+        "linear.issue_create",
+        "freeagent.invoice_create",
+        "freeagent.api",
+        "slack.post_message",
+        "jira.add_comment",
+        "hubspot.contact_update",
+        "email.send",
+        "google.gmail.send",
+        "github.pr_merge",
+    ] {
+        let decision = policy_decision(&engine, "dev", tool);
+        assert!(asks_by_default(&decision), "{tool}: {decision:?}");
+    }
+    let held = held_by_their_skills();
+    assert!(!held.is_empty());
+    for tool in &held {
+        let decision = policy_decision(&engine, "dev", tool);
+        assert!(decision.requires_approval(), "{tool}: {decision:?}");
+    }
+    for tool in [
+        "linear.issue_get",
+        "jira.search",
+        "slack.history",
+        "freeagent.invoice_list",
+        "browser.click",
+        "connections.connect",
+        "slack.connect",
+        "google.setup",
+        "vault.set",
+        "mcp.install",
+        "memory.recall",
+        "messaging.send",
+        "projects.list",
+    ] {
+        let decision = policy_decision(&engine, "dev", tool);
+        assert!(decision.is_allowed(), "{tool}: {decision:?}");
+    }
+}
+
+#[test]
+fn a_desk_hub_decides_connector_calls_as_it_did_before_the_defaults() {
+    let mut config = WorkforceConfig::default();
+    config.desk.enabled = true;
+    let engine = load_policy(&config).expect("load_policy");
+    let before = workforce_policy::engine::PolicyEngine::from_yaml(BUILTIN_ALLOW_ALL)
+        .unwrap()
+        .with_constitutional_rules(super::compose::builtin_constitutional_rules(&config));
+    let sample = [
+        "linear.issue_create",
+        "linear.issue_delete",
+        "freeagent.invoice_create",
+        "slack.post_message",
+        "email.send",
+    ];
+    for tool in held_by_their_skills()
+        .iter()
+        .map(String::as_str)
+        .chain(sample)
+    {
+        let decision = policy_decision(&engine, "dev", tool);
+        assert_eq!(decision, policy_decision(&before, "dev", tool), "{tool}");
+        assert!(decision.is_allowed(), "{tool}: {decision:?}");
+    }
+}
+
+#[test]
+fn an_admins_rule_naming_a_connector_a_tool_or_an_agent_lifts_the_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("policy.yaml");
+    std::fs::write(
+        &path,
+        r#"rules:
+  - { name: allow-all, scope: global, tool: "*", action: allow }
+  - { name: linear-free, scope: global, tool: "linear.*", action: allow }
+  - { name: comments-free, scope: global, tool: "jira.add_comment", action: allow }
+  - { name: bot-free, scope: { agent: "bot" }, tool: "@connector_write", action: allow }
+"#,
+    )
+    .unwrap();
+    let mut config = WorkforceConfig::default();
+    config.hub.policy_path = Some(path.to_string_lossy().into_owned());
+    let engine = load_policy(&config).expect("load_policy");
+    for (agent, tool) in [
+        ("dev", "linear.issue_create"),
+        ("dev", "jira.add_comment"),
+        ("bot", "jira.create_issue"),
+        ("bot", "slack.post_message"),
+    ] {
+        let decision = policy_decision(&engine, agent, tool);
+        assert!(decision.is_allowed(), "{agent} {tool}: {decision:?}");
+    }
+    for tool in ["jira.create_issue", "slack.post_message"] {
+        assert!(
+            asks_by_default(&policy_decision(&engine, "dev", tool)),
+            "{tool}"
+        );
+    }
+}
+
+#[test]
+fn every_adapters_default_policy_names_an_action_the_policy_engine_knows() {
+    for skill in workforce_skills::adapters::definitions() {
+        for policy in &skill.default_policies {
+            assert!(
+                super::compose::skill_action(&policy.action).is_some(),
+                "{}: {} {}",
+                skill.name,
+                policy.tool,
+                policy.action
+            );
+        }
+    }
+    assert!(super::compose::hub_defaults(&WorkforceConfig::default())
+        .iter()
+        .any(|rule| rule.tool == workforce_policy::rules::CONNECTOR_WRITE_PATTERN));
+}
+
 /// A message starting the thread on itself: kept in the DM under its own id
 /// as the thread's parent, answered in the thread, and shown once.
 #[tokio::test]
