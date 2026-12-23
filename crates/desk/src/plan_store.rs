@@ -421,13 +421,22 @@ impl DeskStore {
 
     /// Adds `r`; a revision is never written twice, so two edits from the
     /// same read can't both be kept.
+    ///
+    /// One past the plan's own revision was left by a change that failed
+    /// before the plan took it up (plan writes are held through both, so
+    /// none is under way): this one takes its place, or no change of the
+    /// plan would ever be written again.
     pub async fn add_revision(&self, r: &Revision) -> Result<bool> {
         let client = self.pool().get().await?;
         let added = client
             .execute(
                 &format!(
                     "INSERT INTO plan_revisions ({REVISION}) VALUES ($1, $2, $3, $4, $5, $6, $7) \
-                     ON CONFLICT (plan, revision) DO NOTHING"
+                     ON CONFLICT (plan, revision) DO UPDATE SET at = EXCLUDED.at, \
+                       made_by = EXCLUDED.made_by, change = EXCLUDED.change, \
+                       summary = EXCLUDED.summary, snapshot = EXCLUDED.snapshot \
+                     WHERE EXCLUDED.revision > \
+                       (SELECT p.revision FROM plans p WHERE p.id = EXCLUDED.plan)"
                 ),
                 &[
                     &r.plan,

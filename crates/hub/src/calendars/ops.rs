@@ -29,14 +29,34 @@ pub const MAX_LOCATION: usize = 300;
 pub struct Parts {
     pub store: Arc<dyn CalendarStore>,
     pub tools: Arc<dyn Tools>,
+    /// Desk.app on the Mac this hub runs on.
+    pub mac: Arc<super::mac::Link>,
+    pub icloud: Arc<super::icloud::Icloud>,
 }
+
+static PARTS: std::sync::OnceLock<Parts> = std::sync::OnceLock::new();
 
 impl Parts {
     pub fn of_hub() -> Option<Self> {
-        Some(Self {
-            store: super::installed()?,
-            tools: sources::tools()?,
-        })
+        PARTS.get().cloned()
+    }
+
+    /// This hub's parts, with `store` and `agents`, made once.
+    pub(super) fn keep(
+        store: Arc<dyn CalendarStore>,
+        agents: Arc<crate::agent_registry::AgentRegistry>,
+    ) -> Self {
+        PARTS
+            .get_or_init(|| Self {
+                store,
+                tools: Arc::new(sources::HubTools(Arc::clone(&agents))),
+                mac: super::mac::link(),
+                icloud: Arc::new(super::icloud::Icloud {
+                    dav: super::caldav::Dav::icloud(),
+                    keys: Arc::new(super::icloud::VaultKeys(agents)),
+                }),
+            })
+            .clone()
     }
 }
 
@@ -118,26 +138,42 @@ pub fn shown(calendar: &Calendar, problem: Option<&str>) -> Value {
     v
 }
 
-/// The person's calendars, their views, and the sources this hub offers.
+/// The person's calendars, their views, and the sources this hub offers:
+/// the Mac's on the hub Desk runs on a Mac, and iCloud's everywhere.
 pub async fn listing(store: &dyn CalendarStore, owner: &str) -> Done<Value> {
     let calendars = store.calendars(owner).await.map_err(|e| broken(&e))?;
-    let links: Vec<Uuid> = calendars
-        .iter()
-        .filter(|c| matches!(c.source, Source::Ics { .. }))
-        .map(|c| c.id)
-        .collect();
-    let snapshots = store.snapshots(&links).await.map_err(|e| broken(&e))?;
-    let problem = |c: &Calendar| {
-        snapshots
+    let of = |wanted: fn(&Source) -> bool| -> Vec<Uuid> {
+        calendars
+            .iter()
+            .filter(|c| wanted(&c.source))
+            .map(|c| c.id)
+            .collect()
+    };
+    let snapshots = store
+        .snapshots(&of(Source::fetched))
+        .await
+        .map_err(|e| broken(&e))?;
+    let synced = store
+        .synced(&of(|s| matches!(s, Source::Mac { .. })))
+        .await
+        .map_err(|e| broken(&e))?;
+    let now = Utc::now();
+    let problem = |c: &Calendar| match c.source {
+        Source::Mac { .. } => super::mac::stale(
+            synced.iter().find(|s| s.calendar == c.id),
+            now,
+            super::when::hub_zone(),
+        ),
+        _ => snapshots
             .iter()
             .find(|s| s.calendar == c.id)
-            .and_then(|s| s.error.clone())
+            .and_then(|s| s.error.clone()),
     };
     let views = store.views(owner).await.map_err(|e| broken(&e))?;
     Ok(json!({
         "calendars": calendars.iter().map(|c| shown(c, problem(c).as_deref())).collect::<Vec<_>>(),
         "views": views,
-        "sources": { "mac": false, "caldav": false },
+        "sources": { "mac": super::mac::offered_here(), "caldav": true },
     }))
 }
 
@@ -161,6 +197,22 @@ pub enum Adding {
         name: String,
         #[serde(default = "default_every")]
         every_secs: i32,
+    },
+    /// A calendar of the Mac this hub runs on, by its identifier or name.
+    Mac {
+        calendar: String,
+        name: Option<String>,
+        colour: Option<i16>,
+    },
+    /// An iCloud calendar of one of the person's connected Apple IDs (of
+    /// `account`, when said), by its address or name.
+    #[serde(alias = "icloud")]
+    Caldav {
+        calendar: String,
+        #[serde(default)]
+        account: Option<String>,
+        name: Option<String>,
+        colour: Option<i16>,
     },
 }
 
@@ -192,10 +244,11 @@ pub struct GoogleCalendar {
     pub added: Option<Uuid>,
 }
 
-/// The colour slot nearest Google's `#rrggbb`: by hue, six slots round
-/// the wheel and the two greys.
+/// The colour slot nearest `#rrggbb` (any alpha after it aside): by hue,
+/// six slots round the wheel and the two greys.
 pub fn nearest_colour(hex: &str) -> i16 {
-    let rgb = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0);
+    let digits = hex.trim().trim_start_matches('#');
+    let rgb = u32::from_str_radix(digits.get(..6).unwrap_or(digits), 16).unwrap_or(0);
     let [r, g, b] =
         [(rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff].map(|c| f64::from(c) / 255.0);
     let (max, min) = (r.max(g).max(b), r.min(g).min(b));
@@ -400,6 +453,49 @@ pub async fn add(parts: &Parts, owner: &str, agent: &str, adding: Adding) -> Don
                 agent: agent.into(),
             }
         }
+        Adding::Mac {
+            calendar,
+            name,
+            colour,
+        } => {
+            let found = super::mac::calendar_of(parts, &calendar).await?;
+            NewCalendar {
+                owner: owner.into(),
+                name: named(name.as_deref().unwrap_or(&found.name))?,
+                colour: coloured(
+                    colour.unwrap_or_else(|| found.colour.as_deref().map_or(1, nearest_colour)),
+                )?,
+                writable: found.writable,
+                agent: agent.into(),
+                source: Source::Mac {
+                    source: found.source,
+                    calendar: found.id,
+                },
+            }
+        }
+        Adding::Caldav {
+            calendar,
+            account,
+            name,
+            colour,
+        } => {
+            let (login, found) =
+                super::icloud::calendar_of(&parts.icloud, owner, account.as_deref(), &calendar)
+                    .await?;
+            NewCalendar {
+                owner: owner.into(),
+                name: named(name.as_deref().unwrap_or(&found.name))?,
+                colour: coloured(
+                    colour.unwrap_or_else(|| found.colour.as_deref().map_or(1, nearest_colour)),
+                )?,
+                writable: found.writable,
+                agent: agent.into(),
+                source: Source::Caldav {
+                    account: login.apple_id,
+                    calendar: found.href,
+                },
+            }
+        }
     };
     if matches!(new.source, Source::Google { .. }) {
         let moved = parts
@@ -422,6 +518,10 @@ pub async fn add(parts: &Parts, owner: &str, agent: &str, adding: Adding) -> Don
         .add(&new, Utc::now())
         .await
         .map_err(|e| broken(&e))??;
+    if matches!(added.source, Source::Mac { .. }) {
+        let (parts, added) = (parts.clone(), added.clone());
+        tokio::spawn(async move { super::mac::send(&parts, &[added]).await });
+    }
     changed(owner).await;
     Ok(added)
 }
@@ -788,7 +888,7 @@ fn occurrence_in(series: &[Kept], master: &Kept, key: DateTime<Utc>) -> Done<Dat
 
 /// The writes that make `fields` true of `scope` of the series `series`
 /// (its first is the series itself), at occurrence `key`.
-fn edits(
+pub(super) fn edits(
     series: &[Kept],
     fields: &Fields,
     scope: Scope,
@@ -899,6 +999,43 @@ fn edits(
                 .chain(next.map(Write::Insert))
                 .collect()
         }
+    })
+}
+
+/// The writes that remove `scope` of the series `series` (its first is the
+/// series itself) at occurrence `key`.
+pub(super) fn removals(
+    series: &[Kept],
+    scope: Scope,
+    key: Option<DateTime<Utc>>,
+) -> Done<Vec<Write>> {
+    let master = series
+        .iter()
+        .find(|k| k.series.is_none())
+        .cloned()
+        .ok_or_else(|| Refusal::from(Refused::Missing))?;
+    let key = match (master.rrule.is_some(), key) {
+        (true, Some(k)) => Some(occurrence_in(series, &master, k)?),
+        _ => None,
+    };
+    Ok(match (master.rrule.as_deref(), key, scope) {
+        (Some(_), Some(k), Scope::This) => vec![Write::Skip {
+            series: master.id,
+            key: k,
+        }],
+        (Some(rule), Some(k), Scope::Following) if k > master.when.key() => {
+            let (ended, _) = recur::split(master.when, rule, k).map_err(Refusal::Invalid)?;
+            series
+                .iter()
+                .filter(|s| s.occurrence.is_some_and(|o| o >= k))
+                .map(|s| Write::Delete(s.id))
+                .chain(std::iter::once(Write::Update(Kept {
+                    rrule: Some(ended),
+                    ..master
+                })))
+                .collect()
+        }
+        _ => vec![Write::Delete(master.id)],
     })
 }
 
@@ -1028,31 +1165,7 @@ pub async fn delete_event(
     removal: Removal,
 ) -> Done<()> {
     let series = series_at(store, owner, calendar, id, removal.revision).await?;
-    let master = series
-        .iter()
-        .find(|k| k.series.is_none())
-        .cloned()
-        .ok_or_else(|| Refusal::from(Refused::Missing))?;
-    let key = match (master.rrule.is_some(), removal.occurrence) {
-        (true, Some(k)) => Some(occurrence_in(&series, &master, k)?),
-        _ => None,
-    };
-    let writes = match (master.rrule.as_deref(), key, removal.scope) {
-        (Some(_), Some(k), Scope::This) => vec![Write::Skip { series: id, key: k }],
-        (Some(rule), Some(k), Scope::Following) if k > master.when.key() => {
-            let (ended, _) = recur::split(master.when, rule, k).map_err(Refusal::Invalid)?;
-            series
-                .iter()
-                .filter(|s| s.occurrence.is_some_and(|o| o >= k))
-                .map(|s| Write::Delete(s.id))
-                .chain(std::iter::once(Write::Update(Kept {
-                    rrule: Some(ended),
-                    ..master
-                })))
-                .collect()
-        }
-        _ => vec![Write::Delete(id)],
-    };
+    let writes = removals(&series, removal.scope, removal.occurrence)?;
     store
         .apply(owner, calendar, &writes, Utc::now())
         .await

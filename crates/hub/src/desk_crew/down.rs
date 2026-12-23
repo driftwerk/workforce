@@ -132,14 +132,40 @@ pub(crate) async fn data_volume_filling(
     headline: String,
     text: String,
 ) {
+    let stuck = Stuck {
+        key: key.to_string(),
+        headline,
+        text,
+        holding_up: format!("{}'s sessions, builds and saves", super::name_of(service)),
+        why: "Only you can free space on the volume or give it more.".to_string(),
+    };
+    raise(service, stuck).await;
+}
+
+/// Gives the person the item keyed `key` saying a skill's call of
+/// `service`'s agent was refused for want of anyone to ask, as `headline`
+/// and `text` say, when Desk is on for its hub.
+pub(crate) async fn skill_call_refused(
+    service: &AgentService,
+    key: &str,
+    headline: String,
+    text: String,
+) {
+    let stuck = Stuck {
+        key: key.to_string(),
+        headline,
+        text,
+        holding_up: format!("{}'s workflow", super::name_of(service)),
+        why: "Only you can approve the call, and a workflow's step can't wait for your answer."
+            .to_string(),
+    };
+    raise(service, stuck).await;
+}
+
+/// Gives the person `stuck` of `service`'s agent, when Desk is on for its
+/// hub.
+async fn raise(service: &AgentService, stuck: Stuck) {
     if let Some(crew) = super::for_service(service) {
-        let stuck = Stuck {
-            key: key.to_string(),
-            headline,
-            text,
-            holding_up: format!("{}'s sessions, builds and saves", super::name_of(service)),
-            why: "Only you can free space on the volume or give it more.".to_string(),
-        };
         crew.raise_stuck(service.agent_id.as_str(), stuck).await;
     }
 }
