@@ -984,12 +984,20 @@ impl CrewHub {
             self.refresh_relayed_spent(boss).await;
             return;
         }
+        let read = self.served_spent_read(boss).await;
+        self.keep_served_spent(boss, read);
+    }
+
+    /// Reads what [`Self::read_served_spent`] keeps, with its place in the
+    /// order of reads ([`super::SpentOrder`]): none when it can't be read,
+    /// or no live grant of `boss`'s has a budget to count.
+    pub(crate) async fn served_spent_read(&self, boss: &str) -> (u64, Option<f64>) {
+        let n = self.spent_order.lock().begin();
         let now = chrono::Utc::now();
         let midnight = self
             .desk
             .period_start(workforce_desk::ledger::Period::Day, now);
-        let mut total = 0.0;
-        let mut any = false;
+        let mut total = None;
         for (g, not_live) in self.desk.grants_bossed() {
             if not_live.is_some() || g.boss.as_ref().map(BossRef::party_id).as_deref() != Some(boss)
             {
@@ -1004,21 +1012,28 @@ impl CrewHub {
                 ..Default::default()
             };
             match self.desk.billed_usd(midnight, now, &filter).await {
-                Ok(usd) => {
-                    total += usd;
-                    any = true;
-                }
+                Ok(usd) => total = Some(total.unwrap_or(0.0) + usd),
                 Err(e) => {
                     tracing::warn!(%boss, error = %e, "couldn't read a served boss's spend today; Act fully waits until it can");
-                    self.spent_today.lock().remove(boss);
-                    return;
+                    return (n, None);
                 }
             }
         }
+        (n, total)
+    }
+
+    /// Keeps what `boss`'s read `n` found, unless one begun after it was
+    /// kept already: an older one would undo what that one counted.
+    pub(crate) fn keep_served_spent(&self, boss: &str, (n, usd): (u64, Option<f64>)) {
+        let mut order = self.spent_order.lock();
+        let last = order.served.entry(boss.to_string()).or_default();
+        if !super::SpentOrder::latest(last, n) {
+            return;
+        }
         let mut today = self.spent_today.lock();
-        match any {
-            true => today.insert(boss.to_string(), total),
-            false => today.remove(boss),
+        match usd {
+            Some(usd) => today.insert(boss.to_string(), usd),
+            None => today.remove(boss),
         };
     }
 
@@ -1277,6 +1292,26 @@ impl CrewHub {
         // A session the person took back: not done, nor suggested.
         if let Some(why) = self.left_alone(&action) {
             return Err(why);
+        }
+        // A session of a plan the person approved is its boss's: taken for
+        // it first, as Desk would as its grant settles.
+        let named = match &action {
+            Action::TakeOn { session } => Some(*session),
+            other => Self::session_of(other),
+        };
+        if let Some(s) = named.filter(|s| o.level != Level::Watch && !self.runs(*s, boss)) {
+            self.desk
+                .plan_take(s, true)
+                .await
+                .map_err(super::actions::board_plain)?;
+        }
+        if let Action::TakeOn { session } = &action {
+            if self.runs(*session, boss) {
+                return Ok((
+                    ServedStatus::Ok,
+                    json!({ "done": format!("You run {}.", self.session_name(*session)) }),
+                ));
+            }
         }
         // A session it may never start here isn't the person's to start
         // for it either.

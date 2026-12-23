@@ -3489,6 +3489,7 @@ async fn spawn_and_wire_agent(
     workforce_hub::desk_themes::register(&service);
     workforce_hub::desk_voice::register(&service);
     workforce_hub::library::tools::register(&service);
+    workforce_hub::library::dashboard_tools::register(&service);
     workforce_hub::calendars::tools::register(&service);
     workforce_hub::agent_registry::AgentRegistry::wire_coding_session_tools_for(
         &service,
@@ -3521,6 +3522,7 @@ async fn spawn_and_wire_agent(
         Arc::clone(&manager),
         Arc::clone(&service.tools),
         config.hub.public_url.clone(),
+        workforce_hub::authz::make_admin_policy(Arc::clone(&service.identity_store)),
     );
     let access = Arc::new(workforce_hub::mcp_servers::McpToolAccess::new(
         manager.registry(),
@@ -4668,6 +4670,7 @@ rules:
                     Arc::clone(&manager),
                     Arc::clone(&service.tools),
                     wf_config.hub.public_url.clone(),
+                    workforce_hub::authz::make_admin_policy(Arc::clone(&service.identity_store)),
                 );
                 let access = Arc::new(workforce_hub::mcp_servers::McpToolAccess::new(
                     manager.registry(),
@@ -5018,6 +5021,7 @@ rules:
                             .with_ask_ttl(std::time::Duration::from_secs(
                                 wf_config.sentinel.ask_ttl_minutes.saturating_mul(60),
                             ))
+                            .routing_unattended_runs(!wf_config.desk.enabled)
                             .with_owners({
                                 let registry = Arc::downgrade(&registry);
                                 Arc::new(move |agent: &str| {
@@ -5149,37 +5153,31 @@ rules:
                 });
             let jwt_config = Some(workforce_hub::jwt::JwtConfig::new(jwt_secret, 86400)?);
 
-            // Password logins bucket per `(account, client IP)` so one user's
-            // failures never lock out everyone behind a shared proxy IP. 10
-            // attempts per 5-minute window before a 5-minute cooldown leaves
-            // ample room for typos while still throttling per-account brute
-            // force. OIDC / token logins are unaffected.
-            let rate_limiter = {
-                let limiter = std::sync::Arc::new(workforce_hub::rate_limit::RateLimiter::<
-                    workforce_hub::rate_limit::CredentialKey,
-                >::new(
-                    workforce_hub::rate_limit::RateLimitConfig {
-                        max_attempts: 10,
-                        window: std::time::Duration::from_secs(300),
-                        lockout: std::time::Duration::from_secs(300),
-                        exempt_loopback: true,
-                    },
-                ));
-                workforce_hub::rate_limit::spawn_cleanup_task(std::sync::Arc::clone(&limiter));
-                limiter
+            // Password sign-in and device pairing, limited as one hub however
+            // many instances there are (see `LoginLimitsConfig::default` and
+            // `PairingLimitsConfig::default`). OIDC / token logins are
+            // unaffected.
+            // Each has a store of its own, so a flood of polls never takes the
+            // connections sign-in needs.
+            let limit_store = async || {
+                let secret = jwt_config
+                    .as_ref()
+                    .map_or(&[][..], |jwt| jwt.secret.as_bytes());
+                let store = std::sync::Arc::new(
+                    workforce_hub::rate_limit::LimitStore::open(&wf_config, secret).await?,
+                );
+                workforce_hub::rate_limit::spawn_cleanup_task(std::sync::Arc::clone(&store));
+                eyre::Ok(store)
             };
-
-            // Password sign-in: failures per address and a backoff per
-            // account (see `LoginLimits::default`).
-            let login_limits =
-                std::sync::Arc::new(workforce_hub::rate_limit::LoginLimits::default());
-            workforce_hub::rate_limit::spawn_cleanup_task(std::sync::Arc::clone(&login_limits));
-
-            // Pairing: codes asked for and guessed, status polls, and
-            // approvals, each limited (see `PairingLimits::default`).
+            let login_limits = std::sync::Arc::new(workforce_hub::rate_limit::LoginLimits::new(
+                &limit_store().await?,
+                Default::default(),
+            ));
             let pairing_limits =
-                std::sync::Arc::new(workforce_hub::rate_limit::PairingLimits::default());
-            workforce_hub::rate_limit::spawn_cleanup_task(std::sync::Arc::clone(&pairing_limits));
+                std::sync::Arc::new(workforce_hub::rate_limit::PairingLimits::new(
+                    &limit_store().await?,
+                    Default::default(),
+                ));
 
             // Per-identity action limiter for expensive authenticated
             // operations (chat, vault writes, session mutations, agent
@@ -5378,7 +5376,6 @@ rules:
                     && wf_config.permissions.destructive_baseline,
                 telemetry_store: Some(Arc::clone(&hub_state_for_gateway.telemetry_store)),
                 jwt_config,
-                rate_limiter: Some(rate_limiter),
                 login_limits: Some(login_limits),
                 password_checks: Default::default(),
                 pairing_limits: Some(pairing_limits),
@@ -5854,6 +5851,7 @@ rules:
                     workforce_hub::desk_themes::register(&agent_svc);
                     workforce_hub::desk_voice::register(&agent_svc);
                     workforce_hub::library::tools::register(&agent_svc);
+                    workforce_hub::library::dashboard_tools::register(&agent_svc);
                     workforce_hub::calendars::tools::register(&agent_svc);
                 }
 
@@ -6062,49 +6060,73 @@ rules:
                     let bg_runner = Arc::clone(&runner);
                     let maintenance_flag = leader_flag.clone();
                     let recheck_config = wf_config.clone();
+                    // DW-1004: due by when the last pass completed, kept where
+                    // every replica and restart sees it — not by this hub's boot.
                     tokio::spawn(async move {
+                        use workforce_hub::knowledge::pass_schedule::{
+                            PassSchedule, Tick, CHECK_EVERY,
+                        };
+                        let mut schedule: Option<PassSchedule> = None;
                         loop {
                             tokio::select! {
                                 _ = drain.cancelled() => break,
-                                _ = tokio::time::sleep(interval) => {
-                                    // Shared vector index — one writer per fleet.
-                                    let lead = maintenance_flag
-                                        .as_ref()
-                                        .map(|f| f.load(std::sync::atomic::Ordering::Relaxed))
-                                        .unwrap_or(true);
-                                    if !lead {
+                                _ = tokio::time::sleep(CHECK_EVERY) => {}
+                            }
+                            // Shared vector index — one writer per fleet.
+                            let lead = maintenance_flag
+                                .as_ref()
+                                .map(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                                .unwrap_or(true);
+                            if !lead {
+                                continue;
+                            }
+                            if schedule.is_none() {
+                                match PassSchedule::open(&recheck_config, interval).await {
+                                    Ok(s) => schedule = Some(s),
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            error = %e,
+                                            "knowledge maintenance schedule unavailable; retrying",
+                                        );
                                         continue;
                                     }
-                                    match bg_runner
-                                        .run_pass(workforce_hub::knowledge::IndexMode::Incremental)
-                                        .await
-                                    {
-                                        Ok(workforce_hub::knowledge::PassRunOutcome::Completed(report)) => {
-                                            tracing::info!(
-                                                target_count = report.target_count,
-                                                duration_ms = report.duration_ms,
-                                                "knowledge maintenance pass succeeded",
-                                            );
-                                            workforce_hub::know_how::stale::after_code_maintenance(
-                                                &recheck_config,
-                                            )
-                                            .await;
-                                        }
-                                        Ok(workforce_hub::knowledge::PassRunOutcome::AlreadyInFlight { .. }) => {
-                                            tracing::info!(
-                                                "knowledge maintenance pass skipped — another pass already in flight",
-                                            )
-                                        }
-                                        // The scheduler uses the blocking `run_pass`, which never
-                                        // returns `Started` (that's `start_pass` only); arm kept
-                                        // for exhaustiveness.
-                                        Ok(workforce_hub::knowledge::PassRunOutcome::Started { .. }) => {}
-                                        Err(e) => tracing::warn!(
-                                            error = %e,
-                                            "knowledge maintenance pass errored",
-                                        ),
-                                    }
                                 }
+                            }
+                            let Some(sched) = schedule.as_ref() else {
+                                continue;
+                            };
+                            match sched
+                                .tick_until(lead, drain.cancelled(), || {
+                                    bg_runner.run_pass(
+                                        workforce_hub::knowledge::IndexMode::Incremental,
+                                    )
+                                })
+                                .await
+                            {
+                                Tick::Completed(report) => {
+                                    tracing::info!(
+                                        target_count = report.target_count,
+                                        duration_ms = report.duration_ms,
+                                        "knowledge maintenance pass succeeded",
+                                    );
+                                    workforce_hub::know_how::stale::after_code_maintenance(
+                                        &recheck_config,
+                                    )
+                                    .await;
+                                }
+                                Tick::Busy => tracing::info!(
+                                    "knowledge maintenance pass skipped — another pass already in flight",
+                                ),
+                                Tick::Failed(error) => tracing::warn!(
+                                    %error,
+                                    "knowledge maintenance pass errored; retrying later",
+                                ),
+                                Tick::SlotError(error) => tracing::warn!(
+                                    %error,
+                                    "knowledge maintenance schedule unreadable; retrying",
+                                ),
+                                Tick::Stopped => break,
+                                Tick::NotLeader | Tick::NotDue => {}
                             }
                         }
                     });
@@ -6410,7 +6432,11 @@ rules:
                     axum::Router::new()
                 }
             };
-            let gateway_app = gateway_app.merge(teams_router);
+            let gateway_app = gateway_app
+                .merge(teams_router)
+                .layer(axum::middleware::from_fn(
+                    workforce_hub::refusals::count_refused,
+                ));
 
             // Every store is open: say what the Postgres pools may open
             // between them against what the server allows.

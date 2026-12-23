@@ -1,6 +1,6 @@
 ---
 title: Library
-description: Feeds of live data, and the widgets and apps that show them, made by agents for a person and kept as drafts until published.
+description: Feeds of live data, the widgets and apps that show them, and the dashboards that arrange them, made by agents for a person and kept as drafts until published.
 ---
 
 # Library
@@ -84,6 +84,49 @@ status and search them by name, description, tool or column. Each item shows
 what it's wired to, which widgets use a feed, and a live preview. You can
 publish an item, take it back to a draft, or delete it from there.
 
+## Dashboards
+
+A **dashboard** arranges widgets and apps on a grid in Desk. Dashboards are
+kept on the hub on your own computer, and Desk lists them in its sidebar,
+under **Dashboards**.
+
+- **Areas.** A dashboard is split into areas that cover its grid, as a grid
+  of panes is. Pick a layout (one area, halves, thirds, 2 × 2, one large with
+  two beside it, sidebar and main, or a big view with a strip below it), drag
+  the edges between areas to resize them, and drop a widget between two areas
+  to make a new one. When a layout has fewer areas than the dashboard shows,
+  what doesn't fit is kept aside and comes back when there's room again.
+- **Placing.** In **Edit layout**, drag a widget or app from the drawer onto
+  an area. It shows its published version (its latest while it's a draft).
+- **Theme.** A dashboard follows Desk's theme, or one of its own, which its
+  widgets follow too. If its theme is no longer on this Desk, it follows
+  Desk's and says so.
+- **Kept current.** A feed that refreshes on a schedule keeps refreshing
+  while a dashboard shows it, even when nobody has it open.
+- **Two at once.** If the dashboard was changed somewhere else meanwhile, a
+  save shows it as it is now and says so, and nothing is lost.
+
+An item shown on a dashboard can't be deleted from the Library unless you
+ask for it anyway; the dashboard then says it was removed.
+
+## In a conversation
+
+Any agent can show one of your widgets or apps right in its reply, live:
+the boss Desk, your other agents, and agents on the other hubs you talk to
+through Desk. Desk draws it with its data from the hub the conversation is
+on, as you, so it shows only what that hub lets you see there, and a remote
+agent can show only its own hub's items. When that hub can't be reached, the
+card keeps what it last showed, greyed, and says when it's from; it catches
+up by itself once the hub is back.
+
+From the card you can open it in the Library, add it to a dashboard, or
+**copy it to your Library**. A copy is a draft of your own, and each feed it shows becomes a
+**linked feed**: Desk reads its data from the hub it came from, as you, and
+your own hub never fetches it, so no hub ever reads another hub's data.
+
+Outside Desk, as in Slack, the agent says the item's name and where to find
+it in the Library instead.
+
 ## Drafts and versions
 
 Every save keeps a new version. An item is a **draft** until it's published.
@@ -100,7 +143,13 @@ the item is published again.
 | `library.preview_feed` | Runs a feed's definition once without saving it. |
 | `library.save_widget` | Makes a widget, or a new version of one. |
 | `library.publish` | Publishes a version, or takes an item back to a draft. |
-| `library.delete` | Removes an item. |
+| `library.delete` | Removes an item, while no dashboard shows it unless forced. |
+| `dashboard.list` | Lists the person's dashboards and what each area shows. |
+| `dashboard.save` | Makes a dashboard, or renames one, lays it out anew or sets its theme. |
+| `dashboard.place` | Shows a widget or app in an area, a new area or the first free one. |
+| `dashboard.remove` | Takes an item off a dashboard. |
+| `library.show` | Gives the line that shows a widget or an app in the conversation. |
 
 Every call belongs to the person whose conversation it's in. Agents can see
-only that person's items and the items shared with everyone on the hub.
+only that person's items and dashboards, and the items shared with everyone
+on the hub.

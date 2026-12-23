@@ -1,6 +1,8 @@
 //! Desk's routes for the person's Library on this hub: what it holds, one
-//! item, the data of the feeds on their screen (which they so watch), and
-//! publishing or removing their own items.
+//! item, the data of the feeds on their screen (which they so watch),
+//! publishing or removing their own items, copying an item Desk was shown on
+//! another hub into it, and their dashboards, each saved only over the
+//! revision it was read at.
 
 use std::sync::Arc;
 
@@ -15,6 +17,8 @@ use serde_json::json;
 use uuid::Uuid;
 use workforce_desk::conversations::ConversationError;
 
+use super::dashboard::{self, Plan};
+use super::inline::{self, CopyAsk};
 use super::ops::{self, Ask, Refusal};
 use super::{Filter, Kind, LibraryStore, Status};
 use crate::desk_conversations::HubConversations;
@@ -24,14 +28,28 @@ pub fn router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .route("/api/desk/library", get(list))
         .route("/api/desk/library/feeds/read", post(read))
+        .route("/api/desk/library/copy", post(copy))
         .route("/api/desk/library/{id}", get(one).delete(remove))
         .route("/api/desk/library/{id}/publish", post(publish))
+        .route("/api/desk/dashboards", get(dashboards).post(new_dashboard))
+        .route(
+            "/api/desk/dashboards/{id}",
+            get(one_dashboard)
+                .put(save_dashboard)
+                .delete(remove_dashboard),
+        )
         .with_state(state)
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct TokenQuery {
     token: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OneQuery {
+    token: Option<String>,
+    v: Option<i32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -45,6 +63,25 @@ struct ListQuery {
 #[derive(Debug, Deserialize)]
 struct ReadBody {
     feeds: Vec<Ask>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RemoveQuery {
+    token: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct NewDashboardBody {
+    name: String,
+    preset: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveDashboardBody {
+    revision: i32,
+    plan: Plan,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -102,11 +139,11 @@ async fn one(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<OneQuery>,
 ) -> Response {
     async {
         let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
-        let view = ops::view(store.as_ref(), &person, id)
+        let view = ops::view(store.as_ref(), &person, id, q.v)
             .await
             .map_err(refused)?;
         Ok::<_, ConversationError>(Json(view))
@@ -127,6 +164,26 @@ async fn read(
             .await
             .map_err(refused)?;
         Ok::<_, ConversationError>(Json(read))
+    }
+    .await
+    .into_response()
+}
+
+async fn copy(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<CopyAsk>,
+) -> Response {
+    async {
+        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let hub = body.hub.clone();
+        let entry = inline::copy(store.as_ref(), &person, body)
+            .await
+            .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(
+            json!({ "item": ops::summary(&entry), "said": inline::copied_said(&entry, &hub) }),
+        ))
     }
     .await
     .into_response()
@@ -156,11 +213,108 @@ async fn remove(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    Query(q): Query<RemoveQuery>,
+) -> Response {
+    async {
+        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        ops::delete(store.as_ref(), &person, id, q.force)
+            .await
+            .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(json!({ "removed": true })))
+    }
+    .await
+    .into_response()
+}
+
+async fn dashboards(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
     async {
         let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
-        ops::delete(store.as_ref(), &person, id)
+        let found = ops::dashboards(store.as_ref(), &person)
+            .await
+            .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(json!({ "dashboards": found })))
+    }
+    .await
+    .into_response()
+}
+
+async fn new_dashboard(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<NewDashboardBody>,
+) -> Response {
+    async {
+        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let preset = dashboard::preset(body.preset.as_deref().unwrap_or(dashboard::NEW_PRESET))
+            .ok_or_else(|| {
+                ConversationError::Invalid(format!(
+                    "A layout is one of {}.",
+                    dashboard::preset_ids()
+                ))
+            })?;
+        let made = ops::new_dashboard(store.as_ref(), &person, &body.name, preset)
+            .await
+            .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(json!({ "dashboard": made })))
+    }
+    .await
+    .into_response()
+}
+
+async fn one_dashboard(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    async {
+        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let found = ops::dashboard(store.as_ref(), &person, id)
+            .await
+            .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(json!({ "dashboard": found })))
+    }
+    .await
+    .into_response()
+}
+
+async fn save_dashboard(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<SaveDashboardBody>,
+) -> Response {
+    async {
+        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        let kept = ops::save_dashboard(
+            store.as_ref(),
+            &person,
+            Some((id, body.revision)),
+            body.plan,
+        )
+        .await
+        .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(kept.json()))
+    }
+    .await
+    .into_response()
+}
+
+async fn remove_dashboard(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    async {
+        let (person, store) = caller(&state, &headers, q.token.as_deref()).await?;
+        ops::delete_dashboard(store.as_ref(), &person, id)
             .await
             .map_err(refused)?;
         Ok::<_, ConversationError>(Json(json!({ "removed": true })))

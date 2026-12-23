@@ -127,6 +127,12 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     ),
     (
         "common",
+        "knowledge_pass_slot",
+        "claimed_by",
+        NotPersonal(INSTANCE),
+    ),
+    (
+        "common",
         "workflow_defs",
         "owner_identity_id",
         By(C::Definitions),
@@ -559,6 +565,7 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     ("hub", "items", "identity_id", By(C::Memories)),
     ("hub", "entries", "owner", By(C::Library)),
     ("hub", "feed_watches", "person", By(C::Library)),
+    ("hub", "dashboards", "owner", By(C::Library)),
     ("hub", "calendars", "owner", By(C::Calendars)),
     ("hub", "views", "owner", By(C::Calendars)),
     ("hub", "notices", "owner", By(C::Notifications)),

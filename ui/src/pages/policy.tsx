@@ -195,12 +195,28 @@ function RuleRow({ rule }: { rule: PolicyRule }) {
 function RulesTab() {
   const { data, isLoading, error } = usePolicyRules();
   const rules = data?.rules ?? [];
+  const refused = data?.refused ?? [];
 
   return (
     <div className="space-y-4">
       <div className="flex justify-end">
         <CreateRuleDialog />
       </div>
+      {refused.length > 0 && (
+        <Card role="alert">
+          <CardContent className="flex items-start gap-2 p-4 text-destructive">
+            <AlertCircle className="mt-0.5 h-5 w-5 shrink-0" />
+            <div className="space-y-1 text-sm">
+              <p className="font-medium">
+                The policy file has rules this hub left out
+              </p>
+              {refused.map((why) => (
+                <p key={why}>{why}</p>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      )}
       {error ? (
         <Card>
           <CardContent className="flex items-center gap-2 p-6 text-destructive">

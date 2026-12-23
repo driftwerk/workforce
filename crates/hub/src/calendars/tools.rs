@@ -118,9 +118,11 @@ pub fn register(service: &crate::serve::AgentService) {
 }
 
 const LIST: &str = "The person's calendars in Desk: each one's `ref` (what the other calendar \
-tools take), name, where it comes from (Desk, a Google account, a subscribed link), whether it's \
-shown and can be written to, and their saved views. `google: true` also lists the Google accounts \
-they connected and each account's calendars, marking those already added.";
+tools take), name, where it comes from (Desk, a Google account, a subscribed link, this Mac, \
+iCloud), whether it's shown and can be written to, and their saved views. `google: true` also \
+lists the Google accounts they connected and each account's calendars; `mac: true` the calendars \
+of the Mac Desk runs on (whatever accounts the Mac keeps: iCloud, Google, Exchange, subscribed); \
+`icloud: true` the calendars of each Apple ID they connected. Each marks those already added.";
 
 const EVENTS: &str = "What the person's calendars show between `from` and `to` (at most 92 days; \
 dates or times like 2026-12-24T14:00, read in `zone`, an IANA name such as Europe/London, else \
@@ -137,7 +139,11 @@ const CONNECT: &str = "Add a calendar to the person's Desk: `{desk: {name, colou
 calendar kept in Desk; `{google: {account, calendar, name?, colour?}}` adds one of a connected \
 Google account's calendars (with no `calendar`, it lists that account's calendars; connecting one \
 already added moves it to this agent); `{ics: {url, name, every_secs?}}` subscribes to a calendar \
-link (webcal, https), checked every 900, 3600 (default) or 86400 seconds. Colours are 1 to 8.";
+link (webcal, https), checked every 900, 3600 (default) or 86400 seconds; `{mac: {calendar, name?, \
+colour?}}` adds a calendar of the Mac Desk runs on (calendar.list with mac: true shows them); \
+`{icloud: {calendar, account?, name?, colour?}}` adds an iCloud calendar of one of their Apple IDs \
+(`account`, when they connected several), once they connected iCloud in Desk (Calendars › Add a calendar › iCloud by password: never ask for the \
+password in chat). Colours are 1 to 8.";
 
 const CHANGE: &str = "Rename a calendar, give it another colour (1 to 8), show or hide it, or \
 `remove: true` to take it off Desk (a Desk calendar's events go with it; a connected calendar's \
@@ -150,19 +156,21 @@ const CREATE: &str = "Put an event on one of the person's calendars. `when` is {
 zone?} with times (like 2026-12-24T14:00, read in `zone`, else the hub's), or {date, until} for \
 whole days (until is the day after the last). `hold: true` keeps the time as busy, titled \
 \"… (hold)\", with no guests. A Desk calendar can repeat it (`rrule`, like FREQ=WEEKLY;BYDAY=MO) \
-and saves it at once; on a Google calendar it waits for the person's go-ahead, and `invite` sends \
+and saves it at once; on a Google, Mac or iCloud calendar it waits for the person's go-ahead, and \
+on Google `invite` sends \
 invitations to those emails.";
 
 const UPDATE: &str = "Change an event: give only what changes. For a repeating Desk event, \
 `occurrence` (its start as calendar.events gives it) with `scope` this, following or all; \
 `revision` stops it when the event changed meanwhile. On Google, `event` is the occurrence's id \
-to change that one, or `series` with `scope: all` to change every occurrence; it waits for the \
+to change that one, or `series` with `scope: all` to change every occurrence. On a Mac or iCloud \
+calendar, `event` with `occurrence` and `scope` as for Desk. Outside Desk it waits for the \
 person's go-ahead.";
 
-const DELETE: &str = "Remove an event. For a repeating Desk event, `occurrence` with `scope` \
-this, following or all; `revision` stops it when the event changed meanwhile. On Google, `event` \
-is the occurrence's id to remove that one, or `series` with `scope: all` to remove every \
-occurrence; it waits for the person's go-ahead.";
+const DELETE: &str = "Remove an event. For a repeating Desk, Mac or iCloud event, `occurrence` \
+with `scope` this, following or all; `revision` stops it when a Desk event changed meanwhile. On \
+Google, `event` is the occurrence's id to remove that one, or `series` with `scope: all` to remove \
+every occurrence. Outside Desk it waits for the person's go-ahead.";
 
 const GOOGLE_FOLLOWING: &str = "On Google, change one occurrence (`event`, scope this) or every \
 occurrence (`series`, scope all); \"this and following\" is for Desk calendars.";
@@ -221,6 +229,10 @@ const REMOVE_VIEW: ViewSpec = ViewSpec {
 struct ListInput {
     #[serde(default)]
     google: bool,
+    #[serde(default)]
+    mac: bool,
+    #[serde(default)]
+    icloud: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -378,6 +390,16 @@ impl CalendarTool {
                     .map_err(ops::Refusal::said)?;
                 if ask.google {
                     listed["google"] = json!(ops::google_accounts(parts, person, &self.agent)
+                        .await
+                        .map_err(ops::Refusal::said)?);
+                }
+                if ask.mac {
+                    listed["mac"] = json!(super::mac::offer(parts, person)
+                        .await
+                        .map_err(ops::Refusal::said)?);
+                }
+                if ask.icloud {
+                    listed["icloud"] = json!(super::icloud::accounts(&parts.icloud, store, person)
                         .await
                         .map_err(ops::Refusal::said)?);
                 }
@@ -555,8 +577,76 @@ impl CalendarTool {
                 self.write_google(person, parts, &calendar, ask, scope)
                     .await
             }
+            Source::Mac { .. } | Source::Caldav { .. } => {
+                self.write_elsewhere(person, parts, &calendar, ask).await
+            }
             Source::Ics { .. } => Err(format!("\"{}\" can only be read.", calendar.name)),
         }
+    }
+
+    /// A write to a Mac or iCloud calendar, which the person let go ahead.
+    async fn write_elsewhere(
+        &self,
+        person: &str,
+        parts: &Parts,
+        calendar: &Calendar,
+        ask: EventInput,
+    ) -> Result<Value, String> {
+        if !ask.invite.is_empty() {
+            return Err(
+                "Invitations go out from Google calendars; put the event on one to invite people."
+                    .into(),
+            );
+        }
+        let event = || {
+            ask.event
+                .clone()
+                .ok_or_else(|| "Say which event (`event`).".to_string())
+        };
+        let Edit {
+            fields,
+            scope,
+            occurrence,
+            ..
+        } = ask.edit.clone();
+        let said = match &calendar.source {
+            Source::Mac { .. } => {
+                let change = match self.op {
+                    Op::Create => super::mac::Change::Create(fields),
+                    Op::Update => super::mac::Change::Update {
+                        event: event()?,
+                        fields,
+                        scope,
+                        occurrence,
+                    },
+                    _ => super::mac::Change::Delete {
+                        event: event()?,
+                        scope,
+                        occurrence,
+                    },
+                };
+                super::mac::write(parts, calendar, change).await?
+            }
+            _ => {
+                let change = match self.op {
+                    Op::Create => super::icloud::Change::Create(fields),
+                    Op::Update => super::icloud::Change::Update {
+                        event: event()?,
+                        fields,
+                        scope,
+                        occurrence,
+                    },
+                    _ => super::icloud::Change::Delete {
+                        event: event()?,
+                        scope,
+                        occurrence,
+                    },
+                };
+                super::icloud::write(&parts.icloud, parts.store.as_ref(), calendar, change).await?
+            }
+        };
+        super::changed(person).await;
+        Ok(json!({ "said": said }))
     }
 
     async fn write_desk(
@@ -751,7 +841,9 @@ impl Tool for CalendarTool {
         };
         match self.op {
             Op::List => json!({ "type": "object", "properties": {
-                "google": { "type": "boolean", "description": "Also list the connected Google accounts and their calendars" }
+                "google": { "type": "boolean", "description": "Also list the connected Google accounts and their calendars" },
+                "mac": { "type": "boolean", "description": "Also list the calendars of the Mac Desk runs on" },
+                "icloud": { "type": "boolean", "description": "Also list each connected Apple ID's iCloud calendars" }
             } }),
             Op::Events => {
                 json!({ "type": "object", "properties": window, "required": ["from", "to"] })
@@ -772,7 +864,9 @@ impl Tool for CalendarTool {
             Op::Connect => json!({ "type": "object", "properties": {
                 "desk": { "type": "object", "properties": { "name": text, "colour": { "type": "integer" } }, "required": ["name"] },
                 "google": { "type": "object", "properties": { "account": text, "calendar": text, "name": text, "colour": { "type": "integer" } }, "required": ["account"] },
-                "ics": { "type": "object", "properties": { "url": text, "name": text, "every_secs": { "type": "integer", "enum": [900, 3600, 86400] } }, "required": ["url", "name"] }
+                "ics": { "type": "object", "properties": { "url": text, "name": text, "every_secs": { "type": "integer", "enum": [900, 3600, 86400] } }, "required": ["url", "name"] },
+                "mac": { "type": "object", "properties": { "calendar": text, "name": text, "colour": { "type": "integer" } }, "required": ["calendar"] },
+                "icloud": { "type": "object", "properties": { "calendar": text, "account": text, "name": text, "colour": { "type": "integer" } }, "required": ["calendar"] }
             } }),
             Op::Change => json!({ "type": "object", "properties": {
                 "calendar": calendar,

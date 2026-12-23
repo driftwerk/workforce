@@ -16,13 +16,15 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use workforce_common::settings::{McpAuthBinding, McpAuthConfig, McpServerConfig};
-use workforce_hub::mcp_servers::{InstallReport, McpServerManager};
+use workforce_hub::mcp_servers::{InstallReport, Installer, McpServerManager};
 use workforce_hub::vault::Vault;
-use workforce_mcp_store::{InstalledVia, McpServerStore};
+use workforce_mcp_store::McpServerStore;
 use workforce_oauth_client::{InMemorySignInStateStore, OAuthStates, STATE_TTL};
 
 const SITE_URL_PATH: &str = "skills/metabase/site_url";
 const PUBLIC_URL: &str = "https://hub.example";
+const ADMINS_AGENT: Installer = Installer::Agent { for_admin: true };
+const MEMBERS_AGENT: Installer = Installer::Agent { for_admin: false };
 
 struct Fixture {
     _tmp: TempDir,
@@ -81,6 +83,7 @@ fn dynamic_config() -> McpServerConfig {
         env: None,
         default: false,
         external: false,
+        private_hosts: None,
     }
 }
 
@@ -191,6 +194,7 @@ fn discover_config(endpoint: String, provider: &str) -> McpServerConfig {
         env: None,
         default: false,
         external: false,
+        private_hosts: None,
     }
 }
 
@@ -209,7 +213,7 @@ async fn install_dynamic_discovers_registers_and_caches() {
             Some(SITE_URL_PATH),
             Some(PUBLIC_URL),
             None,
-            InstalledVia::Api,
+            Installer::Api,
         )
         .await
         .unwrap();
@@ -262,7 +266,7 @@ async fn reinstall_rediscovers_but_does_not_reregister() {
                 Some(SITE_URL_PATH),
                 Some(PUBLIC_URL),
                 None,
-                InstalledVia::Api,
+                Installer::Api,
             )
             .await
             .unwrap();
@@ -290,7 +294,7 @@ async fn reinstall_against_new_issuer_reregisters() {
             Some(SITE_URL_PATH),
             Some(PUBLIC_URL),
             None,
-            InstalledVia::Api,
+            Installer::Api,
         )
         .await
         .unwrap();
@@ -310,7 +314,7 @@ async fn reinstall_against_new_issuer_reregisters() {
             Some(SITE_URL_PATH),
             Some(PUBLIC_URL),
             None,
-            InstalledVia::Api,
+            Installer::Api,
         )
         .await
         .unwrap();
@@ -341,7 +345,7 @@ async fn install_dynamic_without_base_url_persists_nothing() {
             Some(SITE_URL_PATH),
             Some(PUBLIC_URL),
             None,
-            InstalledVia::Api,
+            Installer::Api,
         )
         .await
         .unwrap();
@@ -376,7 +380,7 @@ async fn authorize_uses_discovered_endpoints_and_persists_tokens() {
             Some(SITE_URL_PATH),
             Some(PUBLIC_URL),
             None,
-            InstalledVia::Api,
+            Installer::Api,
         )
         .await
         .unwrap();
@@ -434,7 +438,7 @@ async fn install_dynamic_reuses_preseeded_client_and_skips_registration() {
             None,
             Some(PUBLIC_URL),
             None,
-            InstalledVia::Agent,
+            ADMINS_AGENT,
         )
         .await
         .unwrap();
@@ -489,7 +493,7 @@ async fn install_dynamic_without_registration_or_client_asks_to_register() {
             None,
             Some(PUBLIC_URL),
             None,
-            InstalledVia::Agent,
+            ADMINS_AGENT,
         )
         .await
         .unwrap();
@@ -538,7 +542,7 @@ async fn discovery_issuer_overrides_mcp_endpoint() {
             None,
             Some(PUBLIC_URL),
             Some(&issuer.uri()),
-            InstalledVia::Agent,
+            ADMINS_AGENT,
         )
         .await
         .unwrap();
@@ -555,14 +559,7 @@ async fn discovery_issuer_overrides_mcp_endpoint() {
     // proving the issuer override is what made the first call work.
     let err = f
         .manager
-        .install_dynamic(
-            "kc2",
-            config,
-            None,
-            Some(PUBLIC_URL),
-            None,
-            InstalledVia::Agent,
-        )
+        .install_dynamic("kc2", config, None, Some(PUBLIC_URL), None, ADMINS_AGENT)
         .await;
     assert!(
         err.is_err(),
@@ -589,7 +586,7 @@ async fn discovery_failure_names_no_endpoint_secret() {
             None,
             Some(PUBLIC_URL),
             None,
-            InstalledVia::Api,
+            Installer::Api,
         )
         .await
         .unwrap_err();
@@ -608,7 +605,7 @@ async fn discovery_failure_names_no_endpoint_secret() {
             None,
             Some(PUBLIC_URL),
             Some("https://opsuser7:hunter2@[bad"),
-            InstalledVia::Api,
+            Installer::Api,
         )
         .await
         .unwrap_err();
@@ -617,4 +614,77 @@ async fn discovery_failure_names_no_endpoint_secret() {
     for secret in SECRETS {
         assert!(!text.contains(secret), "`{secret}` leaked: {text}");
     }
+}
+
+/// The server is allowed on `localhost`; its discovery documents name
+/// `127.0.0.1`, a private host nobody allowed.
+#[tokio::test]
+async fn discovery_may_not_name_a_private_host_nobody_allowed() {
+    let names_its_issuer = MockServer::start().await;
+    mount_instance(&names_its_issuer, "cid", None).await;
+    let names_its_endpoints = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-authorization-server"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "authorization_endpoint": "https://auth.example/auth",
+            "token_endpoint": format!("{}/token", names_its_endpoints.uri()),
+            "registration_endpoint": format!("{}/register", names_its_endpoints.uri()),
+        })))
+        .mount(&names_its_endpoints)
+        .await;
+
+    for (server, last_reached) in [
+        (&names_its_issuer, "/.well-known/oauth-protected-resource"),
+        (
+            &names_its_endpoints,
+            "/.well-known/oauth-authorization-server",
+        ),
+    ] {
+        let f = fixture();
+        let endpoint = format!("http://localhost:{}/mcp", server.address().port());
+        let refused = f
+            .manager
+            .install_dynamic(
+                "acme",
+                discover_config(endpoint, "acme"),
+                None,
+                Some(PUBLIC_URL),
+                None,
+                ADMINS_AGENT,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(refused.contains("private host `127.0.0.1`"), "{refused}");
+        let reached = server.received_requests().await.unwrap();
+        assert_eq!(reached.last().unwrap().url.path(), last_reached);
+        assert!(f.store.get("agent", "acme").unwrap().is_none());
+        assert!(f.vault.get("mcp/v1/acme/client_id").is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_member_may_not_discover_against_a_private_issuer() {
+    let issuer = MockServer::start().await;
+    mount_instance(&issuer, "cid", None).await;
+    let f = fixture();
+
+    let refused = f
+        .manager
+        .install_dynamic(
+            "acme",
+            discover_config("https://93.184.216.34/mcp".to_string(), "acme"),
+            None,
+            Some(PUBLIC_URL),
+            Some(&issuer.uri()),
+            MEMBERS_AGENT,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(refused.contains("Ask an admin"), "{refused}");
+    assert!(issuer.received_requests().await.unwrap().is_empty());
+    assert!(f.store.get("agent", "acme").unwrap().is_none());
 }

@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use eyre::Result;
 use tracing::{debug, info, warn};
-use workforce_core::policy::{PolicyContext, PolicyRequest};
 use workforce_core::types::AgentId;
 pub use workforce_core::types::StreamDiscardReason;
 use workforce_policy::engine::PolicyEngine;
@@ -33,7 +32,7 @@ use crate::tools::approval::{Decision, GatedCall, OpenPrompt, Refusal, TurnAppro
 pub use crate::tools::dispatch::{apply_capability_gate, apply_cascade_gate, ToolGates};
 use crate::tools::dispatch::{
     execute_approved, execute_decided, gate_tool_call_decided, gate_tool_call_unattended,
-    would_execute, GateOutcome, ToolExecution,
+    tell_guard_refused, would_execute, GateOutcome, ToolExecution,
 };
 use crate::tools::loading::{PlanContext, ToolPlan};
 use crate::tools::registry::ToolRegistry;
@@ -2090,19 +2089,6 @@ pub fn guard_for_turn(
     guard
 }
 
-/// A call the content guard held was refused where nobody could be asked:
-/// the turn's owner is told, as a refusing scope's owner is.
-fn tell_guard_refused(
-    gates: &ToolGates,
-    tools: &ToolRegistry,
-    tool: &str,
-    input: &serde_json::Value,
-) {
-    if let Some((guard, held)) = crate::tools::dispatch::guard_hold(gates, tools, tool, input) {
-        guard.refused(&held.signal);
-    }
-}
-
 /// Arm `guard` when `tool`'s result is outside content: a fence in it, or a
 /// successful call of a tool that returns outside content as it is. The
 /// URLs it carries are then ones the turn may open.
@@ -2292,7 +2278,7 @@ pub(crate) fn with_loaded(message: LlmMessage, loads: &HashMap<String, Loaded>) 
 
 /// Who asks and in which session, when the current scope can route an
 /// approval at all: a call with neither is always self-serve.
-fn routing_scope() -> Option<(String, String)> {
+pub fn routing_scope() -> Option<(String, String)> {
     Some((
         task_local_value(&CURRENT_USER_ID, false)?,
         task_local_value(&CURRENT_SESSION_KEY, false)?,
@@ -4130,13 +4116,15 @@ impl AgentRunner {
         }
     }
 
-    /// The program context a `program_run` call in this turn runs with.
+    /// The program context a `program_run` call in this turn runs with;
+    /// `attended` when somebody could answer a prompt of the turn.
     fn program_context(
         &self,
         offered: &OfferedTools,
         access: &Arc<ToolAccessSnapshot>,
         messages: &[LlmMessage],
         guard: &Arc<crate::security::monitor::ContentGuard>,
+        attended: bool,
     ) -> Option<crate::tools::program::ProgramContext> {
         self.config
             .programs
@@ -4149,6 +4137,8 @@ impl AgentRunner {
                 plan: offered.plan.clone(),
                 programs: Arc::clone(programs),
                 earlier: crate::tools::program::earlier_programs(messages),
+                router: self.config.approval_router.clone(),
+                attended,
             })
     }
 
@@ -4169,17 +4159,14 @@ impl AgentRunner {
     /// Whether policy, as it stands now, denies `tool_name` with `input`: the
     /// check for a call decided earlier and run only now.
     fn denied_now(&self, tool_name: &str, input: &serde_json::Value) -> bool {
-        let request = PolicyRequest {
-            agent_id: self.config.agent_id.clone(),
-            tool_name: tool_name.to_string(),
-            parameters: input.clone(),
-            context: PolicyContext {
-                node_id: None,
-                team_id: self.config.team_id.clone(),
-                task_id: None,
-                role: self.config.role.clone(),
-            },
-        };
+        let request = crate::tools::dispatch::policy_request(
+            self.config.agent_id.clone(),
+            self.config.team_id.clone(),
+            self.config.role.clone(),
+            &self.tools,
+            tool_name,
+            input,
+        );
         apply_cascade_gate(
             &ToolGates::from(&self.config),
             self.policy.evaluate(&request),
@@ -4978,9 +4965,13 @@ impl AgentRunner {
                     continue;
                 }
                 if crate::tools::program::is_program_call(&tool_name) {
-                    if let Some(program) =
-                        self.program_context(&offered, &access_snapshot, &messages, &content_guard)
-                    {
+                    if let Some(program) = self.program_context(
+                        &offered,
+                        &access_snapshot,
+                        &messages,
+                        &content_guard,
+                        false,
+                    ) {
                         let ctx = SessionContext::capture().with_content_guard(&content_guard);
                         let call = self.call_for(&mut round_calls, tool_use_id, input);
                         let nested = Arc::clone(&round_nested);
@@ -6362,9 +6353,13 @@ impl AgentRunner {
                     continue;
                 }
                 if crate::tools::program::is_program_call(&tool_name) {
-                    if let Some(program) =
-                        self.program_context(&offered, &access_snapshot, &messages, &content_guard)
-                    {
+                    if let Some(program) = self.program_context(
+                        &offered,
+                        &access_snapshot,
+                        &messages,
+                        &content_guard,
+                        approvals.is_some(),
+                    ) {
                         let _ = progress_tx
                             .send(ProgressEvent::ToolStart {
                                 name: crate::tools::program::PROGRAM_TOOL.to_string(),
@@ -16892,6 +16887,58 @@ issue?"#;
             program.contains(&("vault.set", "require_approval", false)),
             "the program's read armed the turn: {program:?}"
         );
+    }
+
+    /// Routes every approval to `bob`.
+    struct ToBob;
+
+    impl ApprovalRouter for ToBob {
+        fn route(&self, _: &ApprovalRouteCtx<'_>) -> ApprovalDecision {
+            ApprovalDecision::Routed(ApprovalRoute {
+                approver_user_ids: vec!["bob".into()],
+                allow_self_approval: false,
+                ttl: std::time::Duration::from_secs(60),
+            })
+        }
+        fn defer(&self, _: &PendingApprovalCore) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A program asks nobody, so a call of it the guard holds is refused:
+    /// kept as refused, unless the turn could have got it approved by making
+    /// the call itself.
+    #[tokio::test]
+    async fn what_the_guard_refused_a_program_is_kept_when_nobody_could_approve_it() {
+        for (router, refused) in [
+            (None, 1),
+            (Some(Arc::new(ToBob) as Arc<dyn ApprovalRouter>), 0),
+        ] {
+            for streaming in [false, true] {
+                let llm = ScriptedLoadingProvider::new(vec![
+                    vec![program("let mail = email_inbox({})\nreturn mail")],
+                    vec![program("let set = vault_set({})\nreturn set")],
+                ]);
+                let tools = registry_with(&["vault.set"]);
+                tools.register(Arc::new(Inbox));
+                let mut runner = with_programs(
+                    make_runner_with_tools(
+                        Arc::clone(&llm) as Arc<dyn LlmProvider>,
+                        Arc::new(tools),
+                    ),
+                    &["email", "vault"],
+                );
+                runner.config.approval_router = router.clone();
+                let result = CURRENT_USER_ID
+                    .scope(
+                        "alice".into(),
+                        CURRENT_SESSION_KEY.scope("s1".into(), run_either(&runner, streaming)),
+                    )
+                    .await;
+                let guard = result.guard.as_ref().expect("the mail armed it");
+                assert_eq!(guard.stops.len(), refused, "streaming: {streaming}");
+            }
+        }
     }
 
     #[tokio::test]

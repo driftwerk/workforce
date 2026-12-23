@@ -7733,6 +7733,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -11840,6 +11841,7 @@ dependencies = [
  "workforce-core",
  "workforce-nats",
  "workforce-policy",
+ "workforce-postgres",
  "workforce-sift",
  "x509-cert",
  "zip",
@@ -12476,6 +12478,7 @@ dependencies = [
  "workforce-knowledge-service",
  "workforce-mcp-client",
  "workforce-memory",
+ "workforce-policy",
  "workforce-skills",
 ]
 

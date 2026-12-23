@@ -15,7 +15,9 @@ use async_trait::async_trait;
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
 use eyre::{eyre, Result};
 use tokio_postgres::config::SslMode;
+use tokio_postgres::error::Severity;
 use tokio_postgres::{NoTls, SimpleQueryMessage};
+use workforce_postgres::HeldTransaction;
 
 use super::{text_to_json, Backend, Engine, ExecOutcome, Flow, QueryResult, RowSink};
 
@@ -146,15 +148,44 @@ async fn connect(pool: &Pool) -> Result<Object> {
     }
 }
 
-/// Run end-of-transaction statements with their own bound — if the connection
-/// is wedged, cleanup can't hang either (the connection is then dropped).
-async fn finalize(client: &tokio_postgres::Client, statements: &[&str]) {
-    let _ = tokio::time::timeout(CLEANUP_TIMEOUT, async {
-        for stmt in statements {
-            let _ = client.batch_execute(stmt).await;
-        }
-    })
-    .await;
+/// End a transaction that only read, giving its connection back to the pool.
+/// There is nothing to lose if it fails or takes too long: the connection is
+/// closed.
+async fn end_read(tx: HeldTransaction) {
+    let _ = tokio::time::timeout(CLEANUP_TIMEOUT, tx.commit()).await;
+}
+
+/// The error of a statement that failed in `tx`. One the database refused
+/// leaves the connection sound, so it is rolled back and kept; otherwise the
+/// connection is closed.
+async fn failed(tx: HeldTransaction, e: tokio_postgres::Error) -> eyre::Report {
+    if e.as_db_error().is_some() {
+        let _ = tokio::time::timeout(CLEANUP_TIMEOUT, tx.rollback()).await;
+    }
+    e.into()
+}
+
+/// Why a write whose commit failed can't be reported as done.
+fn commit_failed(e: &tokio_postgres::Error) -> eyre::Report {
+    let Some(db) = e.as_db_error() else {
+        return eyre!(
+            "the connection failed during the commit ({e}): whether the write was saved is not \
+             known, so check before running it again"
+        );
+    };
+    // Redshift and servers before 9.6 send the severity only as a word.
+    let refused = match db.parsed_severity() {
+        Some(severity) => severity == Severity::Error,
+        None => db.severity() == "ERROR",
+    };
+    match refused {
+        true => eyre!("the statement ran, but its commit was refused and nothing was saved: {db}"),
+        // The server went away under the commit.
+        false => eyre!(
+            "the database ended the connection during the commit ({db}): whether the write was \
+             saved is not known, so check before running it again"
+        ),
+    }
 }
 
 #[async_trait]
@@ -183,17 +214,20 @@ impl Backend for PgBackend {
     ) -> Result<usize> {
         let client = connect(&self.pool).await?;
         let drive = async {
-            client.batch_execute("BEGIN READ ONLY").await?;
-            client.batch_execute(&timeout_stmt(timeout)).await?;
-            client
-                .batch_execute(&format!("DECLARE {CURSOR} NO SCROLL CURSOR FOR {sql}"))
-                .await?;
+            let tx = HeldTransaction::begin(client, "BEGIN READ ONLY").await?;
+            tx.batch_execute(&timeout_stmt(timeout)).await?;
+            let declare = format!("DECLARE {CURSOR} NO SCROLL CURSOR FOR {sql}");
+            if let Err(e) = tx.batch_execute(&declare).await {
+                return Err(failed(tx, e).await);
+            }
             let mut total = 0usize;
             let mut sent_columns = false;
             loop {
-                let msgs = client
-                    .simple_query(&format!("FETCH FORWARD {FETCH_BATCH} FROM {CURSOR}"))
-                    .await?;
+                let fetch = format!("FETCH FORWARD {FETCH_BATCH} FROM {CURSOR}");
+                let msgs = match tx.simple_query(&fetch).await {
+                    Ok(msgs) => msgs,
+                    Err(e) => return Err(failed(tx, e).await),
+                };
                 let mut fetched = 0usize;
                 let mut stop = false;
                 for msg in msgs {
@@ -218,12 +252,15 @@ impl Backend for PgBackend {
                     break;
                 }
             }
-            Ok::<usize, eyre::Report>(total)
+            Ok::<_, eyre::Report>((tx, total))
         };
         let outcome = tokio::time::timeout(timeout + CLEANUP_TIMEOUT, drive).await;
-        finalize(&client, &[&format!("CLOSE {CURSOR}"), "COMMIT"]).await;
         match outcome {
-            Ok(result) => result,
+            Ok(read) => {
+                let (tx, total) = read?;
+                end_read(tx).await;
+                Ok(total)
+            }
             Err(_) => Err(eyre!(
                 "query exceeded the {}ms statement timeout",
                 timeout.as_millis()
@@ -234,9 +271,12 @@ impl Backend for PgBackend {
     async fn execute(&self, sql: &str, timeout: Duration) -> Result<ExecOutcome> {
         let client = connect(&self.pool).await?;
         let drive = async {
-            client.batch_execute("BEGIN").await?;
-            client.batch_execute(&timeout_stmt(timeout)).await?;
-            let msgs = client.simple_query(sql).await?;
+            let tx = HeldTransaction::begin(client, "BEGIN").await?;
+            tx.batch_execute(&timeout_stmt(timeout)).await?;
+            let msgs = match tx.simple_query(sql).await {
+                Ok(msgs) => msgs,
+                Err(e) => return Err(failed(tx, e).await),
+            };
             let mut outcome = ExecOutcome::default();
             for msg in msgs {
                 if let SimpleQueryMessage::CommandComplete(n) = msg {
@@ -244,25 +284,27 @@ impl Backend for PgBackend {
                     outcome.statements += 1;
                 }
             }
-            Ok::<ExecOutcome, eyre::Report>(outcome)
+            Ok::<_, eyre::Report>((tx, outcome))
         };
-        let result = tokio::time::timeout(timeout + CLEANUP_TIMEOUT, drive).await;
-        match result {
-            Ok(Ok(outcome)) => {
-                finalize(&client, &["COMMIT"]).await;
-                Ok(outcome)
-            }
-            Ok(Err(e)) => {
-                finalize(&client, &["ROLLBACK"]).await;
-                Err(e)
-            }
+        // Failed or given up, the transaction is dropped, and so rolled back.
+        let (tx, outcome) = match tokio::time::timeout(timeout + CLEANUP_TIMEOUT, drive).await {
+            Ok(ran) => ran?,
             Err(_) => {
-                finalize(&client, &["ROLLBACK"]).await;
-                Err(eyre!(
+                return Err(eyre!(
                     "statement exceeded the {}ms timeout and was rolled back",
                     timeout.as_millis()
                 ))
             }
+        };
+        // The write is done only once Postgres says so: a deferred constraint
+        // is checked here, and the connection can fail here.
+        match tokio::time::timeout(timeout + CLEANUP_TIMEOUT, tx.commit()).await {
+            Ok(Ok(())) => Ok(outcome),
+            Ok(Err(e)) => Err(commit_failed(&e)),
+            Err(_) => Err(eyre!(
+                "the database did not answer the commit in time: whether the write was saved is \
+                 not known, so check before running it again"
+            )),
         }
     }
 
@@ -275,9 +317,12 @@ impl Backend for PgBackend {
     async fn explain(&self, sql: &str, timeout: Duration) -> Result<QueryResult> {
         let client = connect(&self.pool).await?;
         let drive = async {
-            client.batch_execute("BEGIN READ ONLY").await?;
-            client.batch_execute(&timeout_stmt(timeout)).await?;
-            let msgs = client.simple_query(&format!("EXPLAIN {sql}")).await?;
+            let tx = HeldTransaction::begin(client, "BEGIN READ ONLY").await?;
+            tx.batch_execute(&timeout_stmt(timeout)).await?;
+            let msgs = match tx.simple_query(&format!("EXPLAIN {sql}")).await {
+                Ok(msgs) => msgs,
+                Err(e) => return Err(failed(tx, e).await),
+            };
             let mut result = QueryResult {
                 columns: vec!["QUERY PLAN".to_string()],
                 ..QueryResult::default()
@@ -287,10 +332,115 @@ impl Backend for PgBackend {
                     result.rows.push(vec![text_to_json(row.get(0))]);
                 }
             }
-            Ok::<QueryResult, eyre::Report>(result)
+            Ok::<_, eyre::Report>((tx, result))
         };
         let outcome = tokio::time::timeout(timeout + CLEANUP_TIMEOUT, drive).await;
-        finalize(&client, &["COMMIT"]).await;
-        outcome.unwrap_or_else(|_| Err(eyre!("EXPLAIN exceeded the statement timeout")))
+        let (tx, result) =
+            outcome.unwrap_or_else(|_| Err(eyre!("EXPLAIN exceeded the statement timeout")))?;
+        end_read(tx).await;
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, OnceLock};
+
+    use workforce_postgres::test_support::with_test_pool;
+    use workforce_postgres::PostgresPool;
+
+    use super::*;
+
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    /// Runs `test` with a writing backend on a database of its own, and a
+    /// pool that sees the database from other connections.
+    async fn with_backend<F, Fut>(test: F)
+    where
+        F: FnOnce(PgBackend, PostgresPool) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let dsn = Arc::new(OnceLock::new());
+        let set = dsn.clone();
+        with_test_pool(
+            move |config| {
+                set.set(config.url.clone().unwrap()).unwrap();
+                PostgresPool::from_config(config)
+            },
+            |other| async move {
+                let backend =
+                    PgBackend::new(dsn.get().unwrap(), Engine::Postgres, true, true).unwrap();
+                test(backend, other).await;
+            },
+        )
+        .await;
+    }
+
+    async fn saved(other: &PostgresPool) -> Vec<String> {
+        let rows = other.get().await.unwrap();
+        let rows = rows.query("SELECT v FROM t ORDER BY v", &[]).await.unwrap();
+        rows.iter().map(|r| r.get(0)).collect()
+    }
+
+    /// A write given up part way is rolled back, not left open on a pooled
+    /// connection for the next write's commit to save.
+    #[tokio::test]
+    async fn a_write_given_up_part_way_is_not_saved_by_the_next() {
+        with_backend(|db, other| async move {
+            db.execute("CREATE TABLE t (v text)", LIMIT).await.unwrap();
+            let given_up = db.execute("INSERT INTO t VALUES ('a'); SELECT pg_sleep(5)", LIMIT);
+            tokio::time::timeout(Duration::from_millis(300), given_up)
+                .await
+                .expect_err("given up while it runs");
+            db.execute("INSERT INTO t VALUES ('b')", LIMIT)
+                .await
+                .unwrap();
+            assert_eq!(saved(&other).await, ["b"]);
+        })
+        .await;
+    }
+
+    /// A read given up part way leaves no read-only transaction for the next
+    /// write to run in.
+    #[tokio::test]
+    async fn a_read_given_up_part_way_does_not_stop_the_next_write() {
+        with_backend(|db, other| async move {
+            db.execute("CREATE TABLE t (v text)", LIMIT).await.unwrap();
+            let given_up = db.query("SELECT pg_sleep(5)", 10, LIMIT);
+            tokio::time::timeout(Duration::from_millis(300), given_up)
+                .await
+                .expect_err("given up while it runs");
+            db.execute("INSERT INTO t VALUES ('b')", LIMIT)
+                .await
+                .unwrap();
+            assert_eq!(saved(&other).await, ["b"]);
+        })
+        .await;
+    }
+
+    /// A write whose commit Postgres refuses was not saved, and says so.
+    #[tokio::test]
+    async fn a_write_whose_commit_is_refused_is_an_error() {
+        with_backend(|db, other| async move {
+            db.execute(
+                "CREATE TABLE t (v text UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+                LIMIT,
+            )
+            .await
+            .unwrap();
+            db.execute("INSERT INTO t VALUES ('a')", LIMIT)
+                .await
+                .unwrap();
+            let refused = db
+                .execute("INSERT INTO t VALUES ('a')", LIMIT)
+                .await
+                .unwrap_err();
+            assert!(
+                refused.to_string().contains("nothing was saved"),
+                "{refused}"
+            );
+            assert_eq!(saved(&other).await, ["a"]);
+        })
+        .await;
     }
 }

@@ -15,10 +15,14 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolName;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{JsonObject, Tool as RmcpTool};
+use rmcp::service::{ElicitationError, RoleServer};
+use rmcp::{schemars, Peer};
+use serde::Deserialize;
 use workforce_agent::llm::tool_schema::sanitize_tool_schema;
 use workforce_agent::tools::Tool;
 
 use crate::adapters::{AdapterHandle, Adapters};
+use crate::asks::OFF;
 use crate::LocalMcpServer;
 
 /// Build a router populated with one rmcp route per underlying skill tool
@@ -64,9 +68,12 @@ fn rmcp_tool_for(tool: &Arc<dyn Tool>) -> RmcpTool {
 /// without going through `#[tool]` per call.
 ///
 /// Dispatches on the tool name's namespace prefix to find the right
-/// [`AdapterHandle`], then forwards the JSON args through.
+/// [`AdapterHandle`], then forwards the JSON args through, asking the
+/// person first when the tool holds the call for them and they turned
+/// asks on for its connector.
 fn passthrough<'s>(
     server: &'s LocalMcpServer,
+    peer: Peer<RoleServer>,
     ToolName(name): ToolName,
     Parameters(args): Parameters<JsonObject>,
 ) -> BoxFuture<'s, Result<String, String>> {
@@ -87,14 +94,56 @@ fn passthrough<'s>(
                 "adapter for '{name}' is not loaded; run `workforce-local-mcp config <adapter>`"
             )
         })?;
-        let output = handle.call(&name, serde_json::Value::Object(args)).await?;
+        let output = handle
+            .call_asking(
+                &server.state.asks,
+                &name,
+                serde_json::Value::Object(args),
+                |question| approved(&peer, &name, question),
+            )
+            .await?;
         Ok(output.to_string())
     })
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct Approval {
+    #[schemars(description = "Tick to let it go ahead")]
+    approve: bool,
+}
+
+rmcp::elicit_safe!(Approval);
+
+/// How long the person has to answer before a held call is refused.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Whether the person, asked `question` through the client, lets `tool`'s
+/// call go ahead within [`PATIENCE`].
+async fn approved(peer: &Peer<RoleServer>, tool: &str, question: String) -> Result<(), String> {
+    match tokio::time::timeout(PATIENCE, peer.elicit::<Approval>(question)).await {
+        Ok(answer) => answered(tool, answer),
+        Err(_) => Err(format!("Nobody answered in time, so {tool} did not run.")),
+    }
+}
+
+/// The person's `answer` to the ask before `tool`'s call: it goes ahead
+/// only on a ticked yes.
+fn answered(tool: &str, answer: Result<Option<Approval>, ElicitationError>) -> Result<(), String> {
+    match answer {
+        Ok(Some(Approval { approve: true })) => Ok(()),
+        Err(ElicitationError::CapabilityNotSupported) => Err(format!(
+            "{tool} needs a person's approval before it runs, and this client can't ask for it, \
+             so it did not run. To let such calls run without asking, run `{OFF}` and restart \
+             the MCP server."
+        )),
+        _ => Err(format!("You didn't approve {tool}, so it did not run.")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::asks::Asks;
     use async_trait::async_trait;
     use eyre::Result;
     use workforce_agent::tools::ToolResult;
@@ -125,6 +174,53 @@ mod tests {
         async fn execute(&self, _input: serde_json::Value) -> Result<ToolResult> {
             Ok(ToolResult::success(serde_json::Value::Null, 1))
         }
+    }
+
+    #[test]
+    fn only_a_ticked_yes_lets_a_held_call_go_ahead() {
+        assert!(answered("linear.issue_delete", Ok(Some(Approval { approve: true }))).is_ok());
+        for answer in [
+            Ok(Some(Approval { approve: false })),
+            Ok(None),
+            Err(ElicitationError::UserDeclined),
+            Err(ElicitationError::UserCancelled),
+            Err(ElicitationError::NoContent),
+        ] {
+            let refused = answered("linear.issue_delete", answer).unwrap_err();
+            assert_eq!(
+                refused,
+                "You didn't approve linear.issue_delete, so it did not run."
+            );
+        }
+        let unasked = answered(
+            "linear.issue_delete",
+            Err(ElicitationError::CapabilityNotSupported),
+        )
+        .unwrap_err();
+        assert!(unasked.contains("can't ask for it"), "{unasked}");
+        assert!(unasked.contains(OFF), "{unasked}");
+    }
+
+    #[tokio::test]
+    async fn with_asks_on_a_client_that_cant_ask_is_refused_and_told_how_to_stop_asking() {
+        let (handle, ran) = crate::adapters::tests::deleting();
+        let refused = handle
+            .call_asking(
+                &Asks::every(),
+                "linear.issue_delete",
+                serde_json::json!({ "id": "DW-1" }),
+                |_| async {
+                    answered(
+                        "linear.issue_delete",
+                        Err(ElicitationError::CapabilityNotSupported),
+                    )
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.contains("did not run"), "{refused}");
+        assert!(refused.contains(OFF), "{refused}");
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

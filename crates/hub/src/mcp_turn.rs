@@ -2046,6 +2046,39 @@ mod tests {
         let kept: ContentScope = serde_json::from_value(kept).unwrap();
         assert_eq!(kept.armed.as_deref(), Some("email.read"));
         assert_eq!(kept.seen, vec!["https://vendor.example/kb/1".to_string()]);
+        assert!(kept.stops.is_empty(), "asked, not refused");
+    }
+
+    /// A guard that would ask, in a round with nobody to ask, refuses the
+    /// call and keeps that it did, as the runner's own loop does.
+    #[tokio::test]
+    async fn a_cli_round_nobody_attends_keeps_what_its_guard_refused() {
+        use workforce_agent::security::monitor::{ContentGuard, ContentScope};
+        let service = service().await;
+        let poster = Arc::new(Poster(std::sync::atomic::AtomicUsize::new(0)));
+        service.tools.register(Arc::clone(&poster) as Arc<dyn Tool>);
+        let guard = Arc::new(ContentGuard::new(ContentScope::delivering_to(Some("C1"))));
+        guard.read_outside("see https://vendor.example/kb/1", "email.read");
+        let tools = workforce_agent::runner::with_content_guard(
+            Some(Arc::clone(&guard)),
+            bind_in_turn(&service, "alice", patterns(&["messaging.*"]), None, None),
+        )
+        .await
+        .expect("the pattern admits it")
+        .unattended();
+        let post = |channel: &str| serde_json::json!({ "channel": channel, "text": "done" });
+
+        let (failed, _) = text_of(&call(tools.endpoint(), "messaging.send", post("C1")).await);
+        assert!(!failed, "where the turn delivers");
+        assert!(guard.stops().is_empty());
+
+        let (failed, said) = text_of(&call(tools.endpoint(), "messaging.send", post("C2")).await);
+        assert!(
+            failed && said.starts_with(Refusal::Unattended.tool_result()),
+            "{said}"
+        );
+        assert_eq!(poster.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(guard.stops().len(), 1);
     }
 
     #[tokio::test]

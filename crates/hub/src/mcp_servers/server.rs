@@ -20,6 +20,7 @@ use workforce_mcp_client::{
 use super::access::SignInCheck;
 use super::auth::{LayeredAuth, PatAuth, TokenStoreAuth};
 use super::discovery::DiscoveryIdentity;
+use super::private_hosts;
 use super::refresh;
 use super::registry::{McpServerRegistry, ServerSummary};
 use super::tool::McpTool;
@@ -210,6 +211,7 @@ pub(super) fn build_client(
             ));
         }
     }
+    let http = private_hosts::client(cfg, &http)?;
     let auth = build_auth(id, &cfg.auth, &http, agent_vault, global_vault)?;
     let discovery = DiscoveryIdentity::from_config(id, &cfg.auth, global_vault.clone());
     let client = Arc::new(McpClient::new(

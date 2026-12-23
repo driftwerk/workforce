@@ -9,9 +9,12 @@ use eyre::Result;
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::dashboard::Follow;
+use super::feed::{self, Refresh};
 use super::frame::fingerprint;
 use super::{
-    free_name, Draft, Due, Entry, Filter, Kind, LibraryStore, Refused, Settled, Snapshot, Version,
+    free_name, ops, Clash, Dashboard, Draft, Due, Entry, Filter, Kind, LibraryStore, Placed, Plan,
+    Refused, Settled, Snapshot, Version,
 };
 use crate::identity_lifecycle::OwnedRows;
 
@@ -27,6 +30,7 @@ struct Kept {
     versions: HashMap<(Uuid, i32), Version>,
     snapshots: HashMap<Uuid, Row>,
     watches: HashMap<(Uuid, String), DateTime<Utc>>,
+    dashboards: Vec<Dashboard>,
 }
 
 impl Kept {
@@ -66,6 +70,51 @@ impl Kept {
                 row.lease_until = None;
             }
         }
+    }
+
+    fn live_spec(&self, id: Uuid, follow: Follow) -> Option<(&Entry, &Value)> {
+        let entry = self.entries.iter().find(|e| e.id == id)?;
+        let version = match follow {
+            Follow::Published => entry.live(),
+            Follow::Version(v) => v,
+        };
+        Some((entry, &self.versions.get(&(id, version))?.spec))
+    }
+
+    /// The feeds on a schedule that a dashboard here shows, and those they
+    /// read through.
+    fn placed(&self) -> Vec<Uuid> {
+        let shown: Vec<Uuid> = self
+            .dashboards
+            .iter()
+            .flat_map(|d| {
+                d.placements
+                    .iter()
+                    .filter(|p| p.here())
+                    .filter_map(move |p| self.live_spec(p.item, p.follow))
+                    .filter(move |(e, _)| e.kind != Kind::Feed && e.readable_by(&d.owner))
+                    .flat_map(|(e, spec)| ops::reads(e.kind, spec))
+            })
+            .collect();
+        let all = (0..feed::MAX_DEPTH).fold(shown, |mut all, _| {
+            let next: Vec<Uuid> = all
+                .iter()
+                .filter_map(|id| self.live_spec(*id, Follow::Published))
+                .flat_map(|(_, spec)| feed::inputs_of(spec))
+                .filter(|id| !all.contains(id))
+                .collect();
+            all.extend(next);
+            all.sort();
+            all.dedup();
+            all
+        });
+        all.into_iter()
+            .filter(|id| {
+                self.live_spec(*id, Follow::Published)
+                    .and_then(|(_, spec)| feed::parse(spec).ok())
+                    .is_some_and(|spec| matches!(spec.refresh, Refresh::Every { .. }))
+            })
+            .collect()
     }
 
     fn remove(&mut self, ids: &[Uuid]) {
@@ -262,16 +311,26 @@ impl LibraryStore for MemoryLibrary {
         limit: usize,
     ) -> Result<Vec<Due>> {
         let mut kept = self.kept();
+        let placed = kept.placed();
         let watched = |kept: &Kept, id: Uuid| {
-            kept.watches
+            placed.contains(&id)
+                || kept
+                    .watches
+                    .iter()
+                    .any(|((feed, _), until)| *feed == id && *until > at)
+        };
+        let fetched = |kept: &Kept, id: Uuid| {
+            kept.entries
                 .iter()
-                .any(|((feed, _), until)| *feed == id && *until > at)
+                .find(|e| e.id == id)
+                .and_then(|e| kept.versions.get(&(id, e.live())))
+                .is_some_and(|v| feed::linked(&v.spec).is_none())
         };
         let mut due: Vec<(DateTime<Utc>, Uuid)> = kept
             .snapshots
             .values()
             .filter(|r| r.snapshot.next_at <= at && r.lease_until.is_none_or(|l| l <= at))
-            .filter(|r| watched(&kept, r.snapshot.feed))
+            .filter(|r| watched(&kept, r.snapshot.feed) && fetched(&kept, r.snapshot.feed))
             .map(|r| (r.snapshot.next_at, r.snapshot.feed))
             .collect();
         due.sort();
@@ -343,6 +402,107 @@ impl LibraryStore for MemoryLibrary {
         kept.watches.retain(|_, until| *until >= before);
         Ok(u64::try_from(was - kept.watches.len()).unwrap_or(u64::MAX))
     }
+
+    async fn dashboards(&self, owner: &str) -> Result<Vec<Dashboard>> {
+        let mut theirs: Vec<Dashboard> = self
+            .kept()
+            .dashboards
+            .iter()
+            .filter(|d| d.owner == owner)
+            .cloned()
+            .collect();
+        theirs.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then(a.id.cmp(&b.id))
+        });
+        Ok(theirs)
+    }
+
+    async fn dashboard(&self, owner: &str, id: Uuid) -> Result<Option<Dashboard>> {
+        Ok(self
+            .kept()
+            .dashboards
+            .iter()
+            .find(|d| d.id == id && d.owner == owner)
+            .cloned())
+    }
+
+    async fn save_dashboard(
+        &self,
+        owner: &str,
+        at_revision: Option<(Uuid, i32)>,
+        plan: &Plan,
+        at: DateTime<Utc>,
+    ) -> Result<Result<Dashboard, Clash>> {
+        let mut kept = self.kept();
+        let was = match at_revision {
+            None => None,
+            Some((id, revision)) => {
+                match kept
+                    .dashboards
+                    .iter()
+                    .find(|d| d.id == id && d.owner == owner)
+                {
+                    None => return Ok(Err(Clash::Missing)),
+                    Some(d) if d.revision != revision => {
+                        return Ok(Err(Clash::Stale(Box::new(d.clone()))))
+                    }
+                    Some(d) => Some(d.clone()),
+                }
+            }
+        };
+        let id = was.as_ref().map(|d| d.id);
+        if kept.dashboards.iter().any(|d| {
+            d.owner == owner
+                && d.name.to_lowercase() == plan.name.to_lowercase()
+                && Some(d.id) != id
+        }) {
+            return Ok(Err(Clash::NameTaken(plan.name.clone())));
+        }
+        let saved = Dashboard {
+            id: id.unwrap_or_else(Uuid::new_v4),
+            owner: owner.to_string(),
+            name: plan.name.clone(),
+            areas: plan.areas.clone(),
+            placements: plan.placements.clone(),
+            theme: plan.theme.clone(),
+            revision: was.as_ref().map_or(1, |d| d.revision + 1),
+            created_at: was.as_ref().map_or(at, |d| d.created_at),
+            updated_at: at,
+        };
+        kept.dashboards.retain(|d| d.id != saved.id);
+        kept.dashboards.push(saved.clone());
+        Ok(Ok(saved))
+    }
+
+    async fn delete_dashboard(&self, owner: &str, id: Uuid) -> Result<bool> {
+        let mut kept = self.kept();
+        let was = kept.dashboards.len();
+        kept.dashboards
+            .retain(|d| !(d.id == id && d.owner == owner));
+        Ok(kept.dashboards.len() < was)
+    }
+
+    async fn placing(&self, items: &[Uuid]) -> Result<Vec<Placed>> {
+        Ok(self
+            .kept()
+            .dashboards
+            .iter()
+            .flat_map(|d| {
+                d.placements
+                    .iter()
+                    .filter(|p| p.here() && items.contains(&p.item))
+                    .map(|p| Placed {
+                        item: p.item,
+                        dashboard: d.id,
+                        owner: d.owner.clone(),
+                        name: d.name.clone(),
+                    })
+            })
+            .collect())
+    }
 }
 
 #[async_trait]
@@ -354,6 +514,7 @@ impl OwnedRows for MemoryLibrary {
             .iter()
             .map(|e| &e.owner)
             .chain(kept.watches.keys().map(|(_, person)| person))
+            .chain(kept.dashboards.iter().map(|d| &d.owner))
             .for_each(|person| *held.entry(person.clone()).or_default() += 1);
         let mut people: Vec<(String, u64)> = held.into_iter().collect();
         people.sort();
@@ -364,7 +525,8 @@ impl OwnedRows for MemoryLibrary {
         let kept = self.kept();
         let entries = kept.entries.iter().filter(|e| e.owner == owner).count();
         let watches = kept.watches.keys().filter(|(_, p)| p == owner).count();
-        Ok(u64::try_from(entries + watches).unwrap_or(u64::MAX))
+        let dashboards = kept.dashboards.iter().filter(|d| d.owner == owner).count();
+        Ok(u64::try_from(entries + watches + dashboards).unwrap_or(u64::MAX))
     }
 
     async fn reassign(&self, from: &str, into: &str) -> Result<()> {
@@ -404,6 +566,24 @@ impl OwnedRows for MemoryLibrary {
                 .or_insert(until);
             *was = (*was).max(until);
         }
+        let moving: Vec<Uuid> = kept
+            .dashboards
+            .iter()
+            .filter(|d| d.owner == from)
+            .map(|d| d.id)
+            .collect();
+        for id in moving {
+            let taken: Vec<String> = kept
+                .dashboards
+                .iter()
+                .filter(|d| d.owner == into)
+                .map(|d| d.name.clone())
+                .collect();
+            if let Some(d) = kept.dashboards.iter_mut().find(|d| d.id == id) {
+                d.name = free_name(&d.name, &taken);
+                d.owner = into.to_string();
+            }
+        }
         Ok(())
     }
 
@@ -417,6 +597,7 @@ impl OwnedRows for MemoryLibrary {
             .collect();
         kept.remove(&theirs);
         kept.watches.retain(|(_, p), _| p != owner);
+        kept.dashboards.retain(|d| d.owner != owner);
         Ok(())
     }
 }

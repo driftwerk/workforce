@@ -49,6 +49,42 @@ fn no_args() -> Value {
     json!({})
 }
 
+/// Where a linked feed's data is: a feed on another hub, which Desk reads
+/// there as the person. This hub never fetches it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Link {
+    pub hub: String,
+    pub feed: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Linked {
+    source: LinkedSource,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkedSource {
+    linked: Link,
+}
+
+/// The feed of another hub's that `spec` links to, when it is a linked
+/// feed's.
+pub fn linked(spec: &Value) -> Option<Link> {
+    serde_json::from_value::<Linked>(spec.clone())
+        .ok()
+        .map(|l| l.source.linked)
+}
+
+pub fn linked_spec(link: &Link) -> Value {
+    json!({ "source": { "linked": link } })
+}
+
+const LINKED: &str = "A linked feed shows another hub's feed, which Desk reads there, so this \
+hub never fetches it. One is made by copying a widget into the Library from Desk.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Refresh {
@@ -134,6 +170,9 @@ pub struct FeedSpec {
 /// `value` as a feed's spec, its shape checked: what it reads with is
 /// checked by [`checked`].
 pub fn parse(value: &Value) -> Result<FeedSpec, String> {
+    if linked(value).is_some() {
+        return Err(LINKED.into());
+    }
     let spec: FeedSpec = serde_json::from_value(value.clone())
         .map_err(|e| format!("That isn't a feed this hub can keep: {e}."))?;
     if spec.source.tool.trim().is_empty() {
@@ -289,6 +328,16 @@ pub async fn inputs_ok(
                 .any(|(e, _)| e.id == **input && e.owner == owner && e.kind == Kind::Feed)
         }) {
             return Err(format!("An input ({input}) isn't one of your feeds."));
+        }
+        if let Some((input, link)) = found
+            .iter()
+            .find_map(|(e, spec)| linked(spec).map(|link| (e, link)))
+        {
+            return Err(format!(
+                "\"{}\" is linked from {}, whose data this hub never reads, so it can't be an \
+                 input.",
+                input.name, link.hub
+            ));
         }
         level = found.iter().flat_map(|(_, spec)| inputs_of(spec)).collect();
     }
