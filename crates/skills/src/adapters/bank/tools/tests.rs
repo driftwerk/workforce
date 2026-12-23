@@ -357,10 +357,7 @@ async fn a_skill_reads_only_the_accounts_its_person_ticked() {
         assert_eq!(balance.error.as_deref(), Some(scope::NOT_TICKED));
     })
     .await;
-    let asked = |name: &str| {
-        let (clients, _) = ctx.clients.for_caller();
-        clients[name].asked.lock().unwrap().len()
-    };
+    let asked = |name: &str| ctx.clients.for_caller().0[name].asked.lock().unwrap().len();
     assert_eq!((asked("natwest"), asked("revolut")), (0, 0));
     assert!(grant.read().is_empty());
 

@@ -97,7 +97,7 @@ async fn asking(
     let ask = Ask::of_row(&row)
         .filter(Ask::reads_bank)
         .ok_or_else(|| decide_refusal(DecideError::Unknown))?;
-    if row.requester_user_id != person {
+    if row.requester_id != person {
         return Err(decide_refusal(DecideError::NotAnApprover));
     }
     if !row.is_pending() {
