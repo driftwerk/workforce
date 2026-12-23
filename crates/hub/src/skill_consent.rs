@@ -186,8 +186,7 @@ impl ToolsStatus {
 
 /// What a person is shown when asked to let a skill call the tools it
 /// declares: the skill, the contract their approval pins, the tools, how it
-/// stands for them now, who can use it, and whether they may allow it for
-/// everyone.
+/// stands for them now, and who can use it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolsAsk {
     pub skill: String,
@@ -197,7 +196,6 @@ pub struct ToolsAsk {
     pub hosts: Vec<String>,
     pub standing: ToolsStatus,
     pub reach: String,
-    pub everyone: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -559,7 +557,6 @@ impl Consent {
             hosts: skill.manifest.allowed_hosts.clone(),
             standing,
             reach: reach_words(&skill, &self.uid),
-            everyone: self.caller.is_admin,
         })
     }
 

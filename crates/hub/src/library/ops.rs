@@ -1,12 +1,17 @@
 //! What agents' tools and Desk's routes both do with the Library, each in
 //! one place, said in plain words.
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{feed, widget, Entry, Filter, Kind, LibraryStore, Snapshot, Status};
+use super::dashboard::{Follow, Placement, Plan, Preset};
+use super::{
+    feed, widget, Clash, Dashboard, Entry, Filter, Kind, LibraryStore, Placed, Snapshot, Status,
+};
 
 /// How long a read keeps a feed watched: Desk reads again well before.
 pub const WATCH_FOR: TimeDelta = TimeDelta::minutes(2);
@@ -192,6 +197,21 @@ async fn wiring(
         }
         false => Vec::new(),
     };
+    let shown: Vec<Uuid> = items
+        .iter()
+        .filter(|(e, _)| e.kind != Kind::Feed)
+        .map(|(e, _)| e.id)
+        .collect();
+    let placed: Vec<Placed> = match shown.is_empty() {
+        true => Vec::new(),
+        false => store
+            .placing(&shown)
+            .await
+            .map_err(|e| unreadable(&e))?
+            .into_iter()
+            .filter(|p| p.owner == reader)
+            .collect(),
+    };
     Ok(items
         .into_iter()
         .map(|(entry, spec)| Listed {
@@ -201,6 +221,12 @@ async fn wiring(
                 .iter()
                 .filter(|(_, read)| read.contains(&entry.id))
                 .map(|(user, _)| json!({ "id": user.id, "kind": user.kind, "name": user.name }))
+                .chain(
+                    placed
+                        .iter()
+                        .filter(|p| p.item == entry.id)
+                        .map(|p| json!({ "id": p.dashboard, "kind": "dashboard", "name": p.name })),
+                )
                 .collect(),
             entry,
             spec,
@@ -233,15 +259,6 @@ pub async fn list(
     wiring(store, reader, items).await
 }
 
-/// The version of `entry` `reader` is shown when they ask for `asked`: its
-/// owner, any of theirs; everyone else, the one published.
-fn shown_version(entry: &Entry, reader: &str, asked: i32) -> i32 {
-    match entry.owner == reader && (1..=entry.head).contains(&asked) {
-        true => asked,
-        false => entry.live(),
-    }
-}
-
 /// `reader`'s view of entry `id`: what it is, what it's wired to and what
 /// uses it, its live spec, its latest draft when that is newer, a feed's
 /// data as it is kept now, and when `asked` names a version, the one of it
@@ -265,7 +282,7 @@ pub async fn view(
         true => spec(entry.head).await?,
         false => None,
     };
-    let shown = match asked.map(|v| shown_version(&entry, reader, v)) {
+    let shown = match asked.map(|v| entry.shown_version(reader, v)) {
         Some(version) => spec(version)
             .await?
             .map(|spec| json!({ "version": version, "spec": spec })),
@@ -532,7 +549,25 @@ pub fn published_said(entry: &Entry) -> String {
     }
 }
 
-pub async fn delete(store: &dyn LibraryStore, owner: &str, id: Uuid) -> Result<(), Refusal> {
+/// The owner removes entry `id`. While dashboards show it, only with
+/// `force`: they then say it was removed.
+pub async fn delete(
+    store: &dyn LibraryStore,
+    owner: &str,
+    id: Uuid,
+    force: bool,
+) -> Result<(), Refusal> {
+    let entry = store.entry(id).await.map_err(|e| unreadable(&e))?;
+    if entry.is_none_or(|e| e.owner != owner) {
+        return Err(Refusal::Missing(NOT_YOURS.into()));
+    }
+    let placed = match force {
+        true => Vec::new(),
+        false => store.placing(&[id]).await.map_err(|e| unreadable(&e))?,
+    };
+    if !placed.is_empty() {
+        return Err(Refusal::Invalid(on_dashboards(owner, &placed)));
+    }
     match store
         .delete(owner, id, Utc::now())
         .await
@@ -543,5 +578,198 @@ pub async fn delete(store: &dyn LibraryStore, owner: &str, id: Uuid) -> Result<(
             Ok(())
         }
         false => Err(Refusal::Missing(NOT_YOURS.into())),
+    }
+}
+
+fn on_dashboards(owner: &str, placed: &[Placed]) -> String {
+    let (theirs, others): (Vec<&Placed>, Vec<&Placed>) =
+        placed.iter().partition(|p| p.owner == owner);
+    let named: Vec<String> = theirs
+        .iter()
+        .map(|p| (&p.name, p.dashboard))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|(name, _)| format!("\"{name}\""))
+        .collect();
+    let others = others.iter().map(|p| p.dashboard).collect::<BTreeSet<_>>();
+    let whose = match (named.is_empty(), others.len()) {
+        (false, 0) => format!("your dashboards {}", named.join(", ")),
+        (true, n) => format!("{n} of other people's dashboards"),
+        (false, n) => format!(
+            "your dashboards {} and {n} of other people's",
+            named.join(", ")
+        ),
+    };
+    format!(
+        "It's shown on {whose}. Take it off them first, or delete it anyway with force: they'll \
+         then say it was removed from the Library."
+    )
+}
+
+/// What became of a dashboard's save.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Kept {
+    Saved(Dashboard),
+    /// Someone saved it meanwhile: as it stands now.
+    Stale(Dashboard),
+}
+
+impl Kept {
+    pub fn dashboard(&self) -> &Dashboard {
+        match self {
+            Self::Saved(d) | Self::Stale(d) => d,
+        }
+    }
+
+    pub fn json(&self) -> Value {
+        match self {
+            Self::Saved(d) => json!({ "dashboard": d }),
+            Self::Stale(d) => {
+                json!({ "dashboard": d, "stale": true, "said": super::dashboard::STALE })
+            }
+        }
+    }
+}
+
+pub async fn dashboards(store: &dyn LibraryStore, owner: &str) -> Result<Vec<Dashboard>, Refusal> {
+    store.dashboards(owner).await.map_err(|e| unreadable(&e))
+}
+
+pub async fn dashboard(
+    store: &dyn LibraryStore,
+    owner: &str,
+    id: Uuid,
+) -> Result<Dashboard, Refusal> {
+    store
+        .dashboard(owner, id)
+        .await
+        .map_err(|e| unreadable(&e))?
+        .ok_or_else(|| Refusal::Missing(super::dashboard::MISSING.into()))
+}
+
+/// Why `owner` can't show `p`, one of this hub's items, if so: it isn't
+/// one of their widgets or apps, or what they may see of one.
+pub async fn placeable(
+    store: &dyn LibraryStore,
+    owner: &str,
+    p: &Placement,
+) -> Result<(), Refusal> {
+    let entry = readable(store, owner, p.item).await?;
+    if entry.kind == Kind::Feed {
+        return Err(Refusal::Invalid(format!(
+            "\"{}\" is a feed; a dashboard shows widgets and apps. Make a widget that shows it.",
+            entry.name
+        )));
+    }
+    match p.follow {
+        Follow::Version(v) if entry.shown_version(owner, v) != v => {
+            Err(Refusal::Invalid(match entry.owner == owner {
+                true => format!(
+                    "\"{}\" has versions 1 to {}; there's no version {v}.",
+                    entry.name, entry.head
+                ),
+                false => format!(
+                    "\"{}\" is someone else's: you can show its published version, {}, not \
+                     version {v}.",
+                    entry.name,
+                    entry.live()
+                ),
+            }))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Keeps `plan` as the owner's dashboard: a new one when `at_revision` is
+/// none, else theirs when nobody has saved it since that revision. What it
+/// shows of this hub must be the owner's to see.
+pub async fn save_dashboard(
+    store: &dyn LibraryStore,
+    owner: &str,
+    at_revision: Option<(Uuid, i32)>,
+    plan: Plan,
+) -> Result<Kept, Refusal> {
+    let plan = plan.checked().map_err(Refusal::Invalid)?;
+    for p in plan.placements.iter().filter(|p| p.here()) {
+        placeable(store, owner, p).await?;
+    }
+    let kept = match store
+        .save_dashboard(owner, at_revision, &plan, Utc::now())
+        .await
+        .map_err(|e| unreadable(&e))?
+    {
+        Ok(saved) => Kept::Saved(saved),
+        Err(Clash::Stale(now)) => Kept::Stale(*now),
+        Err(Clash::Missing) => return Err(Refusal::Missing(Clash::Missing.said())),
+        Err(clash @ Clash::NameTaken(_)) => return Err(Refusal::Invalid(clash.said())),
+    };
+    if matches!(kept, Kept::Saved(_)) {
+        super::changed(&[owner.to_string()]).await;
+    }
+    Ok(kept)
+}
+
+/// The owner changes dashboard `id` by `change`, from it as it stands now,
+/// trying again from the newest when someone saved it meanwhile.
+pub async fn change_dashboard<F>(
+    store: &dyn LibraryStore,
+    owner: &str,
+    id: Uuid,
+    change: F,
+) -> Result<Dashboard, Refusal>
+where
+    F: Fn(Plan) -> Result<Plan, Refusal> + Send + Sync,
+{
+    let mut now = dashboard(store, owner, id).await?;
+    for _ in 0..CHANGE_TRIES {
+        let plan = change(now.plan())?;
+        match save_dashboard(store, owner, Some((id, now.revision)), plan).await? {
+            Kept::Saved(saved) => return Ok(saved),
+            Kept::Stale(newer) => now = newer,
+        }
+    }
+    Err(Refusal::Broken(
+        "The dashboard kept changing while this was saved; try again.".into(),
+    ))
+}
+
+const CHANGE_TRIES: usize = 3;
+
+/// `plan` kept as a new dashboard of the owner's.
+pub async fn create_dashboard(
+    store: &dyn LibraryStore,
+    owner: &str,
+    plan: Plan,
+) -> Result<Dashboard, Refusal> {
+    match save_dashboard(store, owner, None, plan).await? {
+        Kept::Saved(saved) | Kept::Stale(saved) => Ok(saved),
+    }
+}
+
+/// A new dashboard of the owner's called `name`, laid out as `preset`.
+pub async fn new_dashboard(
+    store: &dyn LibraryStore,
+    owner: &str,
+    name: &str,
+    preset: &Preset,
+) -> Result<Dashboard, Refusal> {
+    create_dashboard(store, owner, super::dashboard::blank(name, preset)).await
+}
+
+pub async fn delete_dashboard(
+    store: &dyn LibraryStore,
+    owner: &str,
+    id: Uuid,
+) -> Result<(), Refusal> {
+    match store
+        .delete_dashboard(owner, id)
+        .await
+        .map_err(|e| unreadable(&e))?
+    {
+        true => {
+            super::changed(&[owner.to_string()]).await;
+            Ok(())
+        }
+        false => Err(Refusal::Missing(super::dashboard::MISSING.into())),
     }
 }

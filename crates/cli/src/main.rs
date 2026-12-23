@@ -3489,6 +3489,7 @@ async fn spawn_and_wire_agent(
     workforce_hub::desk_themes::register(&service);
     workforce_hub::desk_voice::register(&service);
     workforce_hub::library::tools::register(&service);
+    workforce_hub::library::dashboard_tools::register(&service);
     workforce_hub::calendars::tools::register(&service);
     workforce_hub::approvals::grant_tool::register(&service);
     workforce_hub::agent_registry::AgentRegistry::wire_coding_session_tools_for(
@@ -5851,6 +5852,7 @@ rules:
                     workforce_hub::desk_themes::register(&agent_svc);
                     workforce_hub::desk_voice::register(&agent_svc);
                     workforce_hub::library::tools::register(&agent_svc);
+                    workforce_hub::library::dashboard_tools::register(&agent_svc);
                     workforce_hub::calendars::tools::register(&agent_svc);
                     workforce_hub::approvals::grant_tool::register(&agent_svc);
                 }

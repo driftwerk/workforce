@@ -40,15 +40,19 @@ pub(crate) fn resumes(row: &PendingApproval) -> bool {
 }
 
 /// What needs each of `approvers` changed: a request now asks them, or one
-/// that did is resolved. Their Desk floors are told.
+/// that did is resolved. Their Desk floors are told, and their Needs you
+/// lists synced.
 pub(crate) fn approvers_changed<'a>(approvers: impl IntoIterator<Item = &'a str>) {
     #[cfg(feature = "postgres")]
-    approvers.into_iter().for_each(|approver| {
-        crate::floor::signal::changed(
-            workforce_common::channels::desk::DeskSignal::Floor,
-            Some(approver),
-        )
-    });
+    {
+        approvers.into_iter().for_each(|approver| {
+            crate::floor::signal::changed(
+                workforce_common::channels::desk::DeskSignal::Floor,
+                Some(approver),
+            )
+        });
+        crate::desk_crew::approvals_moved();
+    }
     #[cfg(not(feature = "postgres"))]
     let _ = approvers.into_iter();
 }

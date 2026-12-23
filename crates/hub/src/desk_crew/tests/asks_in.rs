@@ -151,8 +151,8 @@ async fn a_jobs_asks_open_in_the_boss_chat_and_only_the_person_decides_them() {
         let mark = posted[0].desk.clone().unwrap();
         assert_eq!(
             mark.notify,
-            Some(true),
-            "it notifies as the boss's cadence weighs it"
+            Some(false),
+            "it is quiet: its Needs you item's popup is the one alert of it"
         );
         let card = store.get("r1").unwrap().unwrap().card.unwrap();
         assert_eq!(card.agent, "desk", "the card is the boss's");

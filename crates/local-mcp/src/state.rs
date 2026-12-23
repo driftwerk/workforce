@@ -9,6 +9,7 @@ use workforce_memory::embedding::EmbeddingBackend;
 use workforce_memory::sqlite::{SqliteMemoryConfig, SqliteMemoryStore};
 
 use crate::adapters::Adapters;
+use crate::asks::Asks;
 use crate::config::LocalMcpConfig;
 use crate::embedding::FastembedBackend;
 use crate::mirror::MirrorManager;
@@ -49,6 +50,7 @@ pub struct AppState {
     pub knowledge: Arc<KnowledgeService>,
     pub memory: Arc<SqliteMemoryStore>,
     pub adapters: Adapters,
+    pub asks: Asks,
     pub owner: AgentId,
     pub mirror: Arc<MirrorManager>,
     pub remote: Arc<RemoteHubs>,
@@ -118,6 +120,7 @@ impl AppState {
             knowledge,
             memory: Arc::new(memory),
             adapters: Adapters::load(),
+            asks: Asks::load(&LocalSecretStore::new()),
             owner: AgentId::new(LOCAL_OWNER),
             mirror,
             remote,

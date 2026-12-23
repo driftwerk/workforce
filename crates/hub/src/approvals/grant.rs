@@ -2,7 +2,8 @@
 //! one Allow (DW-1057). The ask is a routed approval of that person alone,
 //! raised by an agent's `wasm_skill.ask_grant` or by the person's own Allow
 //! on a feed waiting for it, and asked where its other approvals are: a card
-//! in the conversation, the Floor, and an item of their Needs you list.
+//! in the conversation, an item of their Needs you list as every card is,
+//! and the Floor.
 //!
 //! - What the card shows is the hub's, read from the installed skill when it
 //!   is asked: its declared tools, whether each only reads, the hosts it may
@@ -39,11 +40,6 @@ pub const TOOL: &str = "approvals.skill_grant";
 
 /// How long a grant ask stays answerable.
 const LIVES: TimeDelta = TimeDelta::days(7);
-
-/// The answers a grant ask offers.
-pub const ALLOW: &str = "Allow";
-pub const NO: &str = "No";
-pub const EVERYONE: &str = "Allow for everyone";
 
 /// One declared tool, as the card says it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,12 +104,6 @@ impl Ask {
             ),
             None => format!("{agent} made a helper, {}. Allow it?", self.skill),
         }
-    }
-
-    /// Its question in one sentence, as a list of asks heads it: "Allow
-    /// Desk's helper pr-board to use its tools?"
-    pub fn headline(&self, agent: &str) -> String {
-        format!("Allow {agent}’s helper {} to use its tools?", self.skill)
     }
 
     /// What it may do and who can use it, a line each.
@@ -214,7 +204,7 @@ pub enum Raised {
 pub enum Asking<'a> {
     /// Where the turn running now, answering to `desk`, asks its approvals.
     Turn(Option<&'a DeskScope>),
-    /// On the Floor and in Needs you alone: the person is answering it now.
+    /// On the Floor alone: the person is answering it now.
     Floor,
 }
 
@@ -296,11 +286,6 @@ pub async fn raise(
         Asking::Floor => Place::Floor,
     };
     super::card::ask(svc, &store, &row, Some(person), place).await;
-    #[cfg(feature = "postgres")]
-    if let Some((crew, _)) = crate::desk_crew::for_agent(svc) {
-        crew.grant_asked(svc, person, &row, &ask, asked.everyone)
-            .await;
-    }
     Ok(Raised::Asked(row.request_id))
 }
 
@@ -354,34 +339,6 @@ pub(crate) fn offered(svc: &AgentService, person: &str) -> Value {
     json!({ "everyone": crate::authz::is_admin(svc, person) })
 }
 
-/// What follows `row`, a grant ask, decided `choice` or run out (none): its
-/// Needs you item closes, saying which. The grant itself wakes the feeds
-/// that waited for it ([`Consent::grant_tools_pinned`]).
-pub(crate) async fn settled(
-    svc: &Arc<AgentService>,
-    row: &PendingApproval,
-    choice: Option<PermissionChoice>,
-) {
-    #[cfg(feature = "postgres")]
-    if let Some((crew, _)) = crate::desk_crew::for_agent(svc) {
-        crew.grant_settled(&row.request_id, choice.is_some(), settled_why(choice))
-            .await;
-    }
-    #[cfg(not(feature = "postgres"))]
-    let _ = (svc, row, choice);
-}
-
-/// What came of a grant ask, as its Needs you item says it closed.
-#[cfg(feature = "postgres")]
-fn settled_why(choice: Option<PermissionChoice>) -> &'static str {
-    match choice.map(granting) {
-        Some(Ok(Some(true))) => "Allowed for everyone.",
-        Some(Ok(Some(false))) => "Allowed.",
-        Some(_) => "Not allowed.",
-        None => "Nobody answered it in time.",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,7 +368,6 @@ mod tests {
                 shared: GrantStatus::Missing,
             },
             reach: "yours, visible to private".into(),
-            everyone: false,
         }
     }
 
@@ -435,10 +391,6 @@ mod tests {
         assert_eq!(
             ask.view().action.sentence(1),
             "let the helper pr-board use its tools"
-        );
-        assert_eq!(
-            ask.headline("Desk"),
-            "Allow Desk’s helper pr-board to use its tools?"
         );
     }
 

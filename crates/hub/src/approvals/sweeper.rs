@@ -85,10 +85,6 @@ async fn finalise_expired(
             crate::boss_links::asks::rewrite_expired(&svc, store, row).await;
             return;
         }
-        if row.tool_name == super::grant::TOOL {
-            super::grant::settled(&svc, row, None).await;
-            return;
-        }
         rewrite_all_targets(&svc, store, row, ApprovalOutcome::Expired, "").await;
         if kept == Some(Kept::Reminded) {
             if let Err(e) = super::remind::offer_again(&svc, store, row).await {

@@ -796,11 +796,13 @@ pub trait BossStore: Send + Sync {
     /// Marks what `turn` was given done.
     async fn settle(&self, conversation: Uuid, turn: &str) -> Result<u64>;
     /// Gives `to` the person's words `from` and its follow-ups were given
-    /// and settled, for a turn that answers them; how many.
+    /// and settled, for a turn that answers them; how many. What else they
+    /// were given and settled is `to`'s from then on too, still done.
     async fn regive(&self, conversation: Uuid, from: &str, to: &str) -> Result<u64>;
     /// Returns what `turn` was given to pending, its turn having ended
     /// unkept; with no `turn`, what every turn was given, its claim having
-    /// been found stale.
+    /// been found stale. What came to it with [`BossStore::regive`] goes
+    /// back whole, the done with the rest.
     async fn release(&self, conversation: Uuid, turn: Option<&str>) -> Result<u64>;
     /// Returns what `turn` was given to pending as never given, as it never
     /// reached the boss.
@@ -808,8 +810,9 @@ pub trait BossStore: Send + Sync {
     /// The person's words the model may not have seen: still pending, or
     /// given after `since`, a time read from [`BossStore::now`].
     async fn person_words(&self, conversation: Uuid, since: DateTime<Utc>) -> Result<Vec<Notice>>;
-    /// Whether its turn `turn`, or a follow-up of it, was given the
-    /// person's own words.
+    /// Whether its turn `turn`, its follow-ups with it, was given the
+    /// person's own words and nothing else: words given again count only
+    /// when nothing else went back to be given again since they came.
     async fn heard(&self, conversation: Uuid, turn: &str) -> Result<bool>;
     /// Unpaused conversations with a notice pending, or given to a turn, for
     /// longer than `age`: one a kick missed, or whose turn was lost with its

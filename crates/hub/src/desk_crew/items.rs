@@ -37,6 +37,7 @@ use workforce_desk::crew::By;
 use workforce_desk::crew::{self, Card, Extras, ItemRefused, MentionedApproval};
 use workforce_desk::line::{Asked, Delivery, LineKind, LineMessage};
 use workforce_desk::model::{DeskEvent, SessionState};
+use workforce_desk::needs_you::approvals::{decided_only, Decided, DECIDED_ONLY};
 use workforce_desk::needs_you::{follows, NeedsKind, SourceSetting};
 use workforce_desk::open_item::{
     self, ClosedBy, NewItem, OpenItem, OpenKind, OpenState, DONE_WHY, DROPPED_WHY, FIRST_RESTATE,
@@ -1596,6 +1597,9 @@ impl CrewHub {
         if item.state == OpenState::Closed {
             return Err(ItemRefused::Closed);
         }
+        if let Some(decided) = Decided::of(&item.dedupe_key) {
+            return self.decide_item(&decided, answer).await;
+        }
         // What a session waits on: the answer goes to it, and closes it.
         if waiting::is_waiting(&item.dedupe_key) {
             self.answer_wait(&item, answer)
@@ -1643,9 +1647,6 @@ impl CrewHub {
             return Ok(said);
         }
         if let Some(said) = self.ending_answer(&closed, answer).await {
-            return said.map_err(ItemRefused::Cant);
-        }
-        if let Some(said) = self.grant_answer(&closed, answer).await {
             return said.map_err(ItemRefused::Cant);
         }
         // "You undid … Should I change that preference?": keeping or
@@ -1917,6 +1918,9 @@ impl CrewHub {
             .ok_or(ItemRefused::NotFound)?;
         if item.state == OpenState::Closed {
             return Err(ItemRefused::Closed);
+        }
+        if decided_only(&item.dedupe_key) {
+            return Err(ItemRefused::Cant(DECIDED_ONLY.into()));
         }
         if let Some(ask) = item.line_message {
             // Set aside, or already settled: either way the item closes.
@@ -2551,6 +2555,7 @@ impl CrewHub {
         self.look_for_silent_waits().await;
         self.look_at_plans().await;
         self.collect_needs(&items, &sources).await;
+        self.sync_approvals().await;
         self.nudge_needs(&items, &sources).await;
         self.roundup_needs(&sources).await;
         self.settle_alerts().await;
@@ -2575,7 +2580,12 @@ pub(super) fn items_loop(
             .unwrap_or(SWEEP_AFTER);
         loop {
             tokio::select! {
-                () = cancel.cancelled() => return,
+                () = cancel.cancelled() => {
+                    #[cfg(test)]
+                    crew.items_looped
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
                 received = events.recv() => match received {
                     Ok(DeskEvent::Line { message, removed: false })
                         if message.kind != LineKind::Ask && message.from_session().is_some() =>
@@ -2644,14 +2654,15 @@ fn answer_said(item: &OpenItem, answer: &str) -> String {
 
 /// Whether an item keyed `key` is the person's alone to settle, never its
 /// boss's: a runaway stop, a plan-limit pause, a plan's ending, a
-/// conversation boss's go-on or move card, or a skill's grant ask.
+/// conversation boss's go-on or move card, or an approval or plan decided
+/// only by its own decisions.
 pub(super) fn persons_own(key: &str) -> bool {
-    super::runaway::asks_of(key)
+    decided_only(key)
+        || super::runaway::asks_of(key)
         || crate::boss::limit::card_of(key).is_some()
         || crate::boss::channels::move_card_of(key).is_some()
         || workforce_desk::plan::limit_plan(key).is_some()
         || workforce_desk::plan::ending_of(key).is_some()
-        || super::skill_grants::request_of(key).is_some()
 }
 
 /// Whether the person's `answer` to `item` is for its boss: not a session's
@@ -2665,7 +2676,6 @@ pub(crate) fn goes_to_boss(item: &OpenItem, answer: &str) -> bool {
         && crate::boss::limit::go_on_of(&item.dedupe_key, &item.options, answer).is_none()
         && crate::boss::channels::move_card_of(&item.dedupe_key).is_none()
         && super::plan::ending_answered(item, answer).is_none()
-        && super::skill_grants::choice_of(item, answer).is_none()
 }
 
 /// The id the person's answer to `item` is said to its boss under: the

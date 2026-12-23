@@ -341,7 +341,7 @@ pub(crate) async fn said(
     let store = bosses.store.as_ref();
     if input["roundup_now"].as_bool() == Some(true) {
         if !heard(store, c).await {
-            return Err("Only the person asks for their roundup now, in their own message to you: tell them they can.".into());
+            return Err("Only the person asks for their roundup now, in a message of their own. If they just did, ask them to say it again; else tell them they can.".into());
         }
         return match super::roundup::asked(bosses, hands, c).await {
             Ok(super::roundup::Asked::Coming) => Ok(json!("Asked: the roundup comes now.")),
@@ -373,8 +373,8 @@ pub(crate) async fn said(
     )))
 }
 
-/// Whether the turn of `c` now running was given the person's own words:
-/// a change of theirs, or their roundup now, is theirs to ask for alone.
+/// Whether the turn of `c` now running was given the person's own words
+/// alone: a change of theirs, or their roundup now, is theirs to ask for.
 pub(crate) async fn heard(store: &dyn BossStore, c: &Conversation) -> bool {
     store
         .heard(c.id, &c.latest_turn())

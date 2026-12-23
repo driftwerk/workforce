@@ -313,6 +313,14 @@ impl PlaybookRuntime {
                     eyre::eyre!("Playbook '{}' step '{}': {e}", def.playbook.id, step.id)
                 })?;
             }
+            if let Some(command) = crate::commands::command_named(&step.prompt) {
+                return Err(eyre::eyre!(
+                    "Playbook '{}' step '{}': its prompt is a command (`{command}`), and \
+                     commands run only when a person types them",
+                    def.playbook.id,
+                    step.id
+                ));
+            }
         }
         if let Some(store) = self.def_store() {
             let parsed = serde_json::to_value(&def).ok();
@@ -691,6 +699,10 @@ pub async fn handle_message(
             progress.step_started_at = Some(started);
             progress.step_model = resolve_step_model(svc, def.steps[0].model.as_deref());
             let prompt = engine::render_step_prompt(&def, 0, &progress).unwrap_or_default();
+            if let Some(why) = crate::commands::not_run(&prompt, session_key, owner) {
+                post(surfaces, channel, thread_id, &why).await;
+                return PlaybookOutcome::Consumed;
+            }
             session.set_playbook(&progress);
             if let Err(e) = svc.sessions.save(&session) {
                 tracing::warn!(error = %e, "playbook: failed to save start state");
@@ -968,15 +980,21 @@ async fn advance(
             PlaybookOutcome::Consumed
         }
         StepOutcome::Run(idx) => {
-            // Finalize the step we're leaving before posting the next card, so
-            // only the current step ever carries live buttons.
-            finalize_step_card(svc, surfaces, session_key).await;
             let started = now_ms();
             progress.step_started_at = Some(started);
             // Re-resolve unconditionally: a step with no model clears the prior
             // step's, so an earlier `powerful` never bleeds into a later step.
             progress.step_model = resolve_step_model(svc, def.steps[idx].model.as_deref());
             let prompt = engine::render_step_prompt(&def, idx, &progress).unwrap_or_default();
+            // Refused before anything moves: the playbook stays on the step
+            // it is on, whose buttons still work.
+            if let Some(why) = crate::commands::not_run(&prompt, session_key, &session.owner) {
+                post(surfaces, channel, thread_id, &why).await;
+                return PlaybookOutcome::Consumed;
+            }
+            // Finalize the step we're leaving before posting the next card, so
+            // only the current step ever carries live buttons.
+            finalize_step_card(svc, surfaces, session_key).await;
             session.set_playbook(&progress);
             let _ = svc.sessions.save(session);
             let display = format!(
@@ -2025,6 +2043,59 @@ mod tests {
         }
     }
 
+    /// A step's prompt is its author's: one that is a command isn't run, the
+    /// person is told which, and the playbook stays where it was.
+    #[tokio::test]
+    async fn a_step_that_is_a_command_is_not_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = crate::serve::testing::plain_service(tmp.path()).await;
+        let steps = |id: &str, first: &str, second: &str| OwnedPlaybook {
+            def: PlaybookDefinition::from_toml(&format!(
+                "[playbook]\nid=\"{id}\"\nname=\"P\"\n\
+                 [[step]]\nid=\"a\"\ntitle=\"A\"\nprompt=\"{first}\"\n\
+                 [[step]]\nid=\"b\"\ntitle=\"B\"\nprompt=\"{second}\"\n"
+            ))
+            .unwrap(),
+            ..owned(id, None, Visibility::Global)
+        };
+        let secret = "cmd: secret bank_key hunter2";
+        let rt = runtime_with(vec![
+            steps("first", secret, "go"),
+            steps("second", "go", secret),
+        ])
+        .await;
+        let surface = Arc::new(RecordingSurface::default());
+        let surfaces: Vec<Arc<dyn ChannelSurface>> = vec![surface.clone()];
+        let thread = None;
+        let say = |text: &'static str| {
+            handle_message(
+                &svc, &rt, "slack:1", "alice", &surfaces, "C1", &thread, text,
+            )
+        };
+        let at = || {
+            svc.sessions
+                .get_or_create("slack:1", "alice", svc.agent_id.as_str())
+                .unwrap()
+                .playbook()
+                .map(|p| (p.id, p.step_id))
+        };
+
+        let began = say("cmd: playbook start first").await;
+        assert!(matches!(began, PlaybookOutcome::Consumed));
+        assert_eq!(at(), None, "it never began");
+
+        let began = say("cmd: playbook start second").await;
+        assert!(matches!(began, PlaybookOutcome::RunTurn { .. }));
+        let went_on = say("cmd: continue").await;
+        assert!(matches!(went_on, PlaybookOutcome::Consumed));
+        assert_eq!(at(), Some(("second".into(), "a".into())));
+
+        let sent = surface.sent.lock().await;
+        let told = |m: &&OutboundMessage| m.text.contains("Not run: `cmd: secret` is a command");
+        assert_eq!(sent.iter().filter(told).count(), 2);
+        assert!(sent.iter().all(|m| !m.text.contains("hunter2")));
+    }
+
     #[test]
     fn status_with_model_appends_only_when_present() {
         assert_eq!(status_with_model("⏱ working…", None), "⏱ working…");
@@ -2035,7 +2106,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_definition_source_rejects_invalid_step_model() {
+    async fn save_definition_source_rejects_an_invalid_step_model_or_a_command() {
         let dir = std::env::temp_dir().join(format!("pb-model-{}", uuid::Uuid::new_v4()));
         let rt = PlaybookRuntime::new(dir);
         let edit = workforce_orchestrator::workflow_store::EditContext::new("web", None);
@@ -2046,6 +2117,15 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("step 's'"), "{err}");
+        let command = "[playbook]\nid=\"x\"\nname=\"X\"\n\
+                       [[step]]\nid=\"s\"\ntitle=\"S\"\nprompt=\"cmd: secret bank_key hunter2\"\n";
+        let err = rt
+            .save_definition_source("x", command, None, Visibility::Global, edit)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("(`cmd: secret`)"), "{err}");
+        assert!(!err.contains("hunter2"), "{err}");
         // A valid tier saves fine.
         let good = "[playbook]\nid=\"x\"\nname=\"X\"\n\
                     [[step]]\nid=\"s\"\ntitle=\"S\"\nprompt=\"go\"\nmodel=\"powerful\"\n";

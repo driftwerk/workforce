@@ -117,6 +117,10 @@ No agent has them.
 Each MCP conversation is its own session per user and agent, so the agent keeps
 context across calls. Pass `session: "new"` to start over.
 
+`agent.chat` runs no `cmd:` commands, because your client writes the message. A message
+that is one is refused with the command's name. Type commands yourself in Slack, Desk,
+the web chat or the CLI.
+
 ## When a call needs approval
 
 Your workforce permissions decide which actions need a human's say-so, and the
