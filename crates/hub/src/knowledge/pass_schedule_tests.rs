@@ -66,6 +66,22 @@ async fn fails(runs: &AtomicUsize) -> Result<PassRunOutcome> {
     Err(eyre::eyre!("enumerating targets failed"))
 }
 
+/// A check whose hub starts draining once its pass is running.
+async fn drained_mid_pass(hub: &PassSchedule) -> Tick {
+    let (drain, drained) = tokio::sync::oneshot::channel::<()>();
+    hub.tick_until(
+        true,
+        async move {
+            let _ = drained.await;
+        },
+        move || async move {
+            let _ = drain.send(());
+            std::future::pending::<Result<PassRunOutcome>>().await
+        },
+    )
+    .await
+}
+
 /// Runs `test` with two handles on one Postgres slot (two replicas), the
 /// telemetry tables made; passes over only when Postgres tests are skipped.
 async fn with_postgres<F, Fut>(test: F)
@@ -362,12 +378,7 @@ async fn a_draining_hub_frees_the_slot_for_the_next_leader() {
         let runs = AtomicUsize::new(0);
         let a = replica(slot_a, &clock);
         let b = replica(slot_b, &clock);
-        let tick = a
-            .tick_until(true, std::future::ready(()), || {
-                std::future::pending::<Result<PassRunOutcome>>()
-            })
-            .await;
-        assert!(matches!(tick, Tick::Stopped));
+        assert!(matches!(drained_mid_pass(&a).await, Tick::Stopped));
         assert_eq!(a.slot.state().await.unwrap().last_completed_at, None);
 
         // Not while the stopped pass's repo lease may still be fresh.
@@ -384,6 +395,24 @@ async fn a_draining_hub_frees_the_slot_for_the_next_leader() {
         assert_eq!(runs.load(Ordering::SeqCst), 1);
     })
     .await;
+}
+
+/// A hub already draining when its check comes claims nothing and starts
+/// no pass, so the next leader is not put off.
+#[tokio::test]
+async fn a_hub_already_draining_claims_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let slot: Arc<dyn PassSlot> =
+        Arc::new(LocalPassSlot::open(dir.path().join("pass_slot.json")).unwrap());
+    let clock = TestClock::at(t0());
+    let runs = AtomicUsize::new(0);
+    let hub = replica(Arc::clone(&slot), &clock);
+    let tick = hub
+        .tick_until(true, std::future::ready(()), || completes(&runs))
+        .await;
+    assert!(matches!(tick, Tick::Stopped));
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    assert_eq!(slot.state().await.unwrap(), SlotState::default());
 }
 
 /// Runs `test` on two Postgres-backed replicas, then on two sharing the file
@@ -652,14 +681,7 @@ async fn a_request_outlives_a_drained_pass() {
         let draining = replica(slot_a, &clock);
         let next = replica(slot_b, &clock);
         draining.request().await.unwrap();
-        assert!(matches!(
-            draining
-                .tick_until(true, std::future::ready(()), || {
-                    std::future::pending::<Result<PassRunOutcome>>()
-                })
-                .await,
-            Tick::Stopped
-        ));
+        assert!(matches!(drained_mid_pass(&draining).await, Tick::Stopped));
         assert!(next.requested().await.unwrap());
 
         clock.set(t0() + chrono_dur(DRAIN_HANDOFF) + chrono::Duration::seconds(1));
