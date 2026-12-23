@@ -1,18 +1,22 @@
 //! Postgres backend for [`JobStore`]: one row per job in the `scheduler`
 //! schema, per-change writes so concurrent hub instances only ever touch the
 //! rows they mutated. Pool + migrations are process-wide and memoised; each
-//! agent's store scopes queries by `agent_id`.
+//! agent's store scopes queries by `agent_id`. Each job's latest runs are
+//! rows of their own (`job_runs`), deleted with the job.
+
+use std::path::PathBuf;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use eyre::{Context, Result};
 use tokio::sync::OnceCell;
+use workforce_common::pg_text::strip_nuls_str;
 use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
 
-use super::{JobChange, JobStore};
-use crate::scheduler::ScheduledJob;
+use super::{JobChange, JobStore, RUNS_KEPT};
+use crate::scheduler::{JobRunRecord, ScheduledJob};
 
 // Own directory, NOT a subdir of `migrations/`: the approvals store embeds
 // that whole tree, and refinery's embed is recursive — a shared parent put
@@ -66,11 +70,24 @@ impl MigrationRun for EmbeddedSchedulerMigrations {
 pub struct PostgresJobStore {
     pool: PostgresPool,
     agent_id: String,
+    old_run_log: Option<PathBuf>,
 }
 
 impl PostgresJobStore {
     pub fn new(pool: PostgresPool, agent_id: String) -> Self {
-        Self { pool, agent_id }
+        Self {
+            pool,
+            agent_id,
+            old_run_log: None,
+        }
+    }
+
+    /// With the run log an earlier build, or the file backend, left on this
+    /// hub's disk: nothing is added to it, and runs forgotten here are
+    /// dropped from it too.
+    pub fn with_old_run_log(mut self, path: PathBuf) -> Self {
+        self.old_run_log = Some(path);
+        self
     }
 
     async fn upsert<C: deadpool_postgres::GenericClient>(
@@ -157,6 +174,24 @@ impl PostgresJobStore {
     }
 }
 
+/// The columns [`run_of`] reads.
+const RUN: &str =
+    "job_id, job_name, started_at, finished_at, duration_ms, success, output, delivered, note";
+
+fn run_of(row: &tokio_postgres::Row) -> Result<JobRunRecord> {
+    Ok(JobRunRecord {
+        job_id: row.try_get("job_id")?,
+        job_name: row.try_get("job_name")?,
+        started_at: row.try_get("started_at")?,
+        finished_at: row.try_get("finished_at")?,
+        duration_ms: u64::try_from(row.try_get::<_, i64>("duration_ms")?)?,
+        success: row.try_get("success")?,
+        output: row.try_get("output")?,
+        delivered: row.try_get("delivered")?,
+        note: row.try_get("note")?,
+    })
+}
+
 /// The fields of a job's definition that the running scheduler owns; a
 /// [`JobChange::Refreshed`] leaves the stored values in place.
 const BOOKKEEPING_KEYS: [&str; 5] = [
@@ -212,6 +247,101 @@ impl JobStore for PostgresJobStore {
 
     fn is_shared(&self) -> bool {
         true
+    }
+
+    /// The job's row is locked against deletion while its run is kept, so a
+    /// run that ends as its job is deleted on another instance is either
+    /// deleted with it or never kept.
+    async fn record_run(&self, run: &JobRunRecord) -> Result<()> {
+        let (name, output) = (strip_nuls_str(&run.job_name), strip_nuls_str(&run.output));
+        let (name, output) = (name.into_owned(), output.into_owned());
+        let mut conn = self.pool.get().await?;
+        let tx = conn.transaction().await?;
+        let kept = tx
+            .execute(
+                "INSERT INTO job_runs (agent_id, job_id, job_name, started_at, finished_at,
+                     duration_ms, success, output, delivered, note)
+                 SELECT agent_id, id, $3::text, $4::timestamptz, $5::timestamptz,
+                     $6::bigint, $7::boolean, $8::text, $9::boolean, $10::text
+                 FROM jobs WHERE agent_id = $1 AND id = $2
+                 FOR KEY SHARE",
+                &[
+                    &self.agent_id,
+                    &run.job_id,
+                    &name,
+                    &run.started_at,
+                    &run.finished_at,
+                    &i64::try_from(run.duration_ms)?,
+                    &run.success,
+                    &output,
+                    &run.delivered,
+                    &run.note,
+                ],
+            )
+            .await?;
+        if kept > 0 {
+            tx.execute(
+                "DELETE FROM job_runs WHERE agent_id = $1 AND job_id = $2 AND id <= (
+                     SELECT id FROM job_runs WHERE agent_id = $1 AND job_id = $2
+                     ORDER BY id DESC OFFSET $3 LIMIT 1)",
+                &[&self.agent_id, &run.job_id, &(RUNS_KEPT as i64)],
+            )
+            .await?;
+        }
+        tx.commit().await.context("keeping a job's run")
+    }
+
+    async fn runs(&self, job: Option<&str>) -> Result<Vec<JobRunRecord>> {
+        let conn = self.pool.get().await?;
+        let most = RUNS_KEPT as i64;
+        let rows = match job {
+            Some(job) => {
+                conn.query(
+                    &format!(
+                        "SELECT {RUN} FROM job_runs WHERE agent_id = $1 AND job_id = $2
+                         ORDER BY id DESC LIMIT $3"
+                    ),
+                    &[&self.agent_id, &job, &most],
+                )
+                .await?
+            }
+            None => {
+                conn.query(
+                    &format!(
+                        "SELECT {RUN} FROM job_runs WHERE agent_id = $1
+                         ORDER BY id DESC LIMIT $2"
+                    ),
+                    &[&self.agent_id, &most],
+                )
+                .await?
+            }
+        };
+        rows.iter().rev().map(run_of).collect()
+    }
+
+    async fn latest_runs(&self, jobs: &[String], n: usize) -> Result<Vec<JobRunRecord>> {
+        let conn = self.pool.get().await?;
+        let rows = conn
+            .query(
+                &format!(
+                    "SELECT {RUN} FROM unnest($2::text[]) AS asked (job)
+                     CROSS JOIN LATERAL (
+                         SELECT id, {RUN} FROM job_runs
+                         WHERE agent_id = $1 AND job_id = asked.job
+                         ORDER BY id DESC LIMIT $3) AS latest
+                     ORDER BY latest.id"
+                ),
+                &[&self.agent_id, &jobs, &i64::try_from(n)?],
+            )
+            .await?;
+        rows.iter().map(run_of).collect()
+    }
+
+    /// The kept runs went with their jobs' rows; what is left is the old log.
+    async fn forget_runs(&self, jobs: &[String]) {
+        if let Some(log) = &self.old_run_log {
+            super::drop_from_run_log(log, jobs);
+        }
     }
 }
 

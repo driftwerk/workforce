@@ -38,6 +38,13 @@ Actions: `create`, `list` (each job with its session, run count and spend so far
 `set_bill_to` for administrators to charge a job to a system lane instead of the
 owner's budget.
 
+The history holds a job's newest 100 runs and goes when the job is deleted. A one-time
+job is deleted a day after it runs. A run you start yourself with `run` gives you its
+result there and then, and isn't added to the history. On a hub that keeps its jobs in
+Postgres, the history is the same on every copy of the hub and after a restart;
+otherwise it starts again when the hub restarts, and the 100 are shared by all of an
+agent's jobs.
+
 ### Changing a job
 
 `update` changes a job in place: its name, schedule, whether it is enabled, its

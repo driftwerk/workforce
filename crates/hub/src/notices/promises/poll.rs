@@ -201,6 +201,7 @@ impl Readers for AsPerson {
         let latest = jobs
             .job_run_history(job_id)
             .await
+            .map_err(|e| Unread::Other(format!("its runs can't be read: {e:#}")))?
             .last()
             .map(|run| (run.finished_at, run.success));
         Ok(Some(JobSeen {

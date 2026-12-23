@@ -15710,6 +15710,10 @@ async fn schedule_history(
     let history: Vec<_> = scheduler
         .job_run_history(&id)
         .await
+        .map_err(|e| {
+            warn!(job_id = %id, error = %format!("{e:#}"), "Reading a job's run history failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
         .iter()
         .map(crate::api::serialize_run_record)
         .collect();

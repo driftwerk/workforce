@@ -956,12 +956,18 @@ impl SchedulerTool {
             if let Err(denied) = self.job_if_mutable(job_id).await {
                 return Ok(denied);
             }
-            self.scheduler.job_run_history(job_id).await
+            match self.scheduler.job_run_history(job_id).await {
+                Ok(runs) => runs,
+                Err(e) => return Ok(unread_history(&e, start)),
+            }
         } else {
             // Cross-job history: keep only records whose underlying job the
             // caller may see. Records for jobs that no longer exist are dropped
             // for non-admins (fail-closed); admins keep everything.
-            let all = self.scheduler.run_history().await;
+            let all = match self.scheduler.run_history().await {
+                Ok(runs) => runs,
+                Err(e) => return Ok(unread_history(&e, start)),
+            };
             let mut visible = Vec::with_capacity(all.len());
             for r in all {
                 let keep = if is_admin {
@@ -1005,6 +1011,16 @@ impl SchedulerTool {
             start.elapsed().as_millis() as u64,
         ))
     }
+}
+
+/// The answer when the run history can't be read: said, so it is never taken
+/// for a job that hasn't run.
+fn unread_history(e: &eyre::Report, start: Instant) -> ToolResult {
+    tracing::warn!(error = %format!("{e:#}"), "Reading the scheduler's run history failed");
+    ToolResult::failure(
+        "The run history can't be read right now. Try again in a moment.",
+        start.elapsed().as_millis() as u64,
+    )
 }
 
 #[cfg(test)]

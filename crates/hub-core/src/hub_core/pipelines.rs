@@ -139,7 +139,7 @@ pub struct ScheduleFacts {
     pub enabled: bool,
     pub next_run: Option<DateTime<Utc>>,
     pub last_run: Option<DateTime<Utc>>,
-    /// The latest [`LAST_RUNS`] runs this hub holds, classified.
+    /// The latest [`LAST_RUNS`] runs the job store holds, classified.
     pub last_12: Outcomes,
 }
 

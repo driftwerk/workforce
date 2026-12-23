@@ -8555,13 +8555,18 @@ impl crate::pipeline::HubReads for WorkflowRuntime {
         use crate::pipeline::facts;
         let schedules = match self.service.scheduler.as_deref() {
             Some(scheduler) => {
-                futures::future::join_all(scheduler.list_jobs().await.into_iter().map(
-                    |job| async move {
-                        let last = scheduler.recent_outcomes(&job.id, facts::LAST_RUNS).await;
+                let jobs = scheduler.list_jobs().await;
+                let ids: Vec<String> = jobs.iter().map(|job| job.id.clone()).collect();
+                let mut latest = scheduler
+                    .recent_outcomes(&ids, facts::LAST_RUNS)
+                    .await
+                    .wrap_err("reading the schedules' latest runs")?;
+                jobs.into_iter()
+                    .map(|job| {
+                        let last = latest.remove(&job.id).unwrap_or_default();
                         (job, last)
-                    },
-                ))
-                .await
+                    })
+                    .collect()
             }
             None => Vec::new(),
         };

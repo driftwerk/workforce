@@ -359,12 +359,9 @@ pub struct Scheduler {
     owner: OnceLock<Weak<AgentService>>,
     /// Default timezone for cron evaluation when a job doesn't specify one.
     default_tz: Tz,
-    /// Directory for persisting jobs and run history.
+    /// The agent's workspace, where the file-backed job store keeps its
+    /// jobs and logs its runs.
     data_dir: PathBuf,
-    /// Run history ring buffer.
-    run_history: Arc<RwLock<Vec<JobRunRecord>>>,
-    /// Max history entries to keep.
-    max_history: usize,
     /// Per-session messaging context (channel_id, thread_id) keyed by session_key.
     /// Used as fallback when the LLM doesn't pass these to the scheduler tool.
     messaging_contexts: Arc<RwLock<MessagingContexts>>,
@@ -418,8 +415,6 @@ impl Scheduler {
             owner: OnceLock::new(),
             default_tz,
             data_dir,
-            run_history: Arc::new(RwLock::new(Vec::new())),
-            max_history: 100,
             messaging_contexts: Arc::new(RwLock::new(HashMap::new())),
             leader: OnceLock::new(),
             voice_announcer: OnceLock::new(),
@@ -1065,9 +1060,10 @@ impl Scheduler {
         Some(record)
     }
 
-    /// Get run history.
-    pub async fn run_history(&self) -> Vec<JobRunRecord> {
-        self.run_history.read().await.clone()
+    /// The latest runs of every job the store holds, oldest first: on a
+    /// shared store, whichever instance ran them.
+    pub async fn run_history(&self) -> eyre::Result<Vec<JobRunRecord>> {
+        self.job_store().await?.runs(None).await
     }
 
     /// Whether a job on `schedule` may keep one session across its runs: a
@@ -1524,7 +1520,7 @@ impl Scheduler {
         changed.into_iter().map(|(job, _)| job).collect()
     }
 
-    /// Remove the jobs `ids` and every run of theirs this hub recorded: a
+    /// Remove the jobs `ids` and every run of theirs the store holds: a
     /// run's output is the person's. Returns how many jobs went.
     pub async fn forget_jobs(&self, ids: &[String]) -> usize {
         let removed = {
@@ -1539,38 +1535,11 @@ impl Scheduler {
             }
             removed
         };
-        let mut history = self.run_history.write().await;
-        history.retain(|run| !ids.contains(&run.job_id));
-        self.rewrite_run_history(|run| !ids.contains(&run.job_id));
-        removed
-    }
-
-    /// Rewrite the persisted run history keeping the runs `keep` admits.
-    /// Called with the history lock held, which [`Self::push_history`] also
-    /// takes before it appends, so no run is lost to the rewrite.
-    fn rewrite_run_history(&self, keep: impl Fn(&JobRunRecord) -> bool) {
-        let path = self.data_dir.join("scheduler").join("run-history.jsonl");
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        let kept: String = raw
-            .lines()
-            .filter(|line| {
-                serde_json::from_str::<JobRunRecord>(line).map_or(true, |run| keep(&run))
-            })
-            .map(|line| format!("{line}\n"))
-            .collect();
-        let staged = path.with_extension("jsonl.rewrite");
-        let written = workforce_common::private_fs::private_file_options()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&staged)
-            .and_then(|mut file| std::io::Write::write_all(&mut file, kept.as_bytes()))
-            .and_then(|()| std::fs::rename(&staged, &path));
-        if let Err(e) = written {
-            warn!(error = %e, path = %path.display(), "Rewriting scheduler run history failed");
+        match self.job_store().await {
+            Ok(store) => store.forget_runs(ids).await,
+            Err(e) => warn!(error = %e, "Scheduler job store unavailable — runs not forgotten"),
         }
+        removed
     }
 
     /// Set the creator identity on a job (for per-user scheduled tasks).
@@ -1646,27 +1615,25 @@ impl Scheduler {
         }
     }
 
-    /// How the latest `n` runs of `job_id` this hub holds went.
-    pub async fn recent_outcomes(&self, job_id: &str, n: usize) -> Outcomes {
-        outcomes(
-            self.run_history
-                .read()
-                .await
-                .iter()
-                .filter(|run| run.job_id == job_id),
-            n,
-        )
+    /// How the latest `n` runs of each of the jobs `ids` went, by job.
+    pub async fn recent_outcomes(
+        &self,
+        ids: &[String],
+        n: usize,
+    ) -> eyre::Result<HashMap<String, Outcomes>> {
+        let mut runs: HashMap<String, Vec<JobRunRecord>> = HashMap::new();
+        for run in self.job_store().await?.latest_runs(ids, n).await? {
+            runs.entry(run.job_id.clone()).or_default().push(run);
+        }
+        Ok(runs
+            .into_iter()
+            .map(|(id, runs)| (id, outcomes(&runs, n)))
+            .collect())
     }
 
-    /// Get run history for a specific job.
-    pub async fn job_run_history(&self, job_id: &str) -> Vec<JobRunRecord> {
-        self.run_history
-            .read()
-            .await
-            .iter()
-            .filter(|r| r.job_id == job_id)
-            .cloned()
-            .collect()
+    /// The latest runs of `job_id` the store holds, oldest first.
+    pub async fn job_run_history(&self, job_id: &str) -> eyre::Result<Vec<JobRunRecord>> {
+        self.job_store().await?.runs(Some(job_id)).await
     }
 
     /// Load persisted jobs from the configured store. Fail-closed: a backend
@@ -3063,33 +3030,15 @@ impl Scheduler {
         }
     }
 
-    /// Push a run record into history and persist.
+    /// Keep a run in the job store. One that can't be kept is said in the
+    /// log and missing from the history, never retried.
     async fn push_history(&self, record: JobRunRecord) {
-        let mut history = self.run_history.write().await;
-        self.persist_run_record(&record);
-        history.push(record);
-        if history.len() > self.max_history {
-            let excess = history.len() - self.max_history;
-            history.drain(..excess);
-        }
-    }
-
-    /// Persist a run record to JSONL file.
-    fn persist_run_record(&self, record: &JobRunRecord) {
-        let dir = self.data_dir.join("scheduler");
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-        let path = dir.join("run-history.jsonl");
-        if let Ok(line) = serde_json::to_string(record) {
-            use std::io::Write;
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                let _ = writeln!(file, "{}", line);
-            }
+        let kept = match self.job_store().await {
+            Ok(store) => store.record_run(&record).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = kept {
+            warn!(job_id = %record.job_id, error = %format!("{e:#}"), "Keeping a scheduled job's run failed");
         }
     }
 
@@ -3323,8 +3272,12 @@ impl crate::hosts::SchedulerHost for Scheduler {
         Scheduler::run_job_now(self, job_id).await
     }
 
-    async fn recent_outcomes(&self, job_id: &str, n: usize) -> Outcomes {
-        Scheduler::recent_outcomes(self, job_id, n).await
+    async fn recent_outcomes(
+        &self,
+        ids: &[String],
+        n: usize,
+    ) -> eyre::Result<HashMap<String, Outcomes>> {
+        Scheduler::recent_outcomes(self, ids, n).await
     }
 
     async fn current_jobs(&self) -> Vec<ScheduledJob> {
@@ -3404,7 +3357,7 @@ impl crate::hosts::SchedulerHost for Scheduler {
         Scheduler::update_job_bill_to(self, job_id, identity_id).await
     }
 
-    async fn job_run_history(&self, job_id: &str) -> Vec<JobRunRecord> {
+    async fn job_run_history(&self, job_id: &str) -> eyre::Result<Vec<JobRunRecord>> {
         Scheduler::job_run_history(self, job_id).await
     }
 
@@ -3429,6 +3382,9 @@ async fn run_capped<F: std::future::Future>(turn: F, minutes: u32) -> Option<F::
     .await
     .ok()
 }
+
+#[cfg(all(test, feature = "postgres"))]
+mod run_history_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -3604,7 +3560,7 @@ pub(crate) mod tests {
         cfg
     }
 
-    async fn test_service() -> Arc<AgentService> {
+    pub(super) async fn test_service() -> Arc<AgentService> {
         crate::serve::AgentService::from_config(test_config(), None)
             .await
             .expect("test service")
@@ -3887,7 +3843,7 @@ pub(crate) mod tests {
             job.next_run = Some(Utc::now() - chrono::Duration::seconds(1));
         }
         sched.tick().await;
-        sched.run_history().await.len()
+        sched.run_history().await.unwrap().len()
     }
 
     #[tokio::test]
@@ -3978,7 +3934,7 @@ pub(crate) mod tests {
             }
             sched.tick().await;
         }
-        let runs = sched.run_history().await;
+        let runs = sched.run_history().await.unwrap();
         assert_eq!(runs.len(), 6);
         assert!(
             runs.iter()
@@ -4004,6 +3960,7 @@ pub(crate) mod tests {
         let ran: Vec<String> = sched
             .run_history()
             .await
+            .unwrap()
             .into_iter()
             .map(|run| run.job_id)
             .collect();
@@ -4368,8 +4325,8 @@ pub(crate) mod tests {
 
         assert_eq!(sched.forget_jobs(std::slice::from_ref(&job)).await, 1);
         assert!(sched.get_job(&job).await.is_none());
-        assert!(sched.job_run_history(&job).await.is_empty());
-        assert_eq!(sched.job_run_history(&reminder).await.len(), 1);
+        assert!(sched.job_run_history(&job).await.unwrap().is_empty());
+        assert_eq!(sched.job_run_history(&reminder).await.unwrap().len(), 1);
         let persisted =
             std::fs::read_to_string(sched.data_dir.join("scheduler").join("run-history.jsonl"))
                 .unwrap();
@@ -5199,7 +5156,10 @@ pub(crate) mod tests {
     /// A store other instances write too, holding encoded rows and applying
     /// each change as the Postgres store does.
     #[derive(Default)]
-    pub(crate) struct SharedStore(std::sync::Mutex<Vec<serde_json::Value>>);
+    pub(crate) struct SharedStore(
+        std::sync::Mutex<Vec<serde_json::Value>>,
+        std::sync::Mutex<Vec<JobRunRecord>>,
+    );
 
     impl SharedStore {
         /// Write `job` whole, as a peer instance would.
@@ -5258,11 +5218,12 @@ pub(crate) mod tests {
                 JobChange::Refreshed(_) => eyre::bail!("no test here refreshes a definition"),
                 JobChange::Fields(job, fields) => self.merge(job, fields),
                 JobChange::FieldsWhile(job, fields, flag) => self.merge_while(job, fields, flag),
-                JobChange::Removed(ids) => self
-                    .0
-                    .lock()
-                    .unwrap()
-                    .retain(|row| !ids.iter().any(|id| row["id"] == id.as_str())),
+                JobChange::Removed(ids) => {
+                    let gone = |id: &serde_json::Value| ids.iter().any(|gone| *id == gone.as_str());
+                    self.0.lock().unwrap().retain(|row| !gone(&row["id"]));
+                    let mut runs = self.1.lock().unwrap();
+                    runs.retain(|run| !ids.contains(&run.job_id));
+                }
                 JobChange::Replaced => all.iter().for_each(|job| self.peer_writes(job)),
             }
             Ok(())
@@ -5271,6 +5232,27 @@ pub(crate) mod tests {
         fn is_shared(&self) -> bool {
             true
         }
+
+        async fn record_run(&self, run: &JobRunRecord) -> eyre::Result<()> {
+            let rows = self.0.lock().unwrap();
+            if rows.iter().any(|row| row["id"] == run.job_id.as_str()) {
+                self.1.lock().unwrap().push(run.clone());
+            }
+            Ok(())
+        }
+
+        async fn runs(&self, job: Option<&str>) -> eyre::Result<Vec<JobRunRecord>> {
+            let mut runs = self.1.lock().unwrap().clone();
+            runs.retain(|run| job.is_none_or(|job| run.job_id == job));
+            Ok(runs)
+        }
+
+        async fn latest_runs(&self, jobs: &[String], n: usize) -> eyre::Result<Vec<JobRunRecord>> {
+            let runs = self.1.lock().unwrap();
+            Ok(crate::scheduler_store::latest_of_each(runs.iter(), jobs, n))
+        }
+
+        async fn forget_runs(&self, _: &[String]) {}
     }
 
     /// A scheduler on a store shared with a peer, and that store.
