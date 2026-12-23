@@ -44,7 +44,7 @@ use super::tools::Bound;
 use super::watcher::{as_carried, reported};
 use super::{down, goal};
 use super::{name_of, CrewHub};
-use crate::boss::deliver::Carded;
+use crate::boss::deliver::{Carded, CARD_SHOWN};
 use crate::serve::AgentService;
 
 /// What a plan turn's prompt starts with: the person never typed it.
@@ -400,8 +400,30 @@ const NOT_WITH_AGREED_CHANGE: [&str; 14] = [
 /// Refused when the person's answer comes with other changes in one call.
 const ANSWER_ALONE: &str = "Pass the person's answer with only the change it answers (goal, result or met): send ticket, limit, budget or board changes in a call of their own, before or after.";
 /// Said when the person's answer covers a goal change but other changes
-/// of the plan wait on them with it.
-const OTHERS_WAIT: &str = "The person's answer covers the goal change, but this plan has other changes waiting on them too, which only they approve: they approve them all together on the plan's card. Tell them it waits there.";
+/// of the plan wait on them with it, which they approve where `on` says.
+fn others_wait(on: &str) -> String {
+    format!("The person's answer covers the goal change, but this plan has other changes waiting on them too, which only they approve, all together: {on}.")
+}
+
+/// What a plan's card is kept under in the DM: the plan and the revision
+/// it shows, so whether it is there is read from the DM itself.
+pub(super) fn plan_request(plan: Uuid, revision: i32) -> String {
+    format!("plan:{plan}:{revision}")
+}
+
+/// Where the person approves plan `p`, as the boss may tell them: on its
+/// card, by the button it shows, only while that card is in their chat
+/// (`in_chat`).
+fn approve_on(p: &Plan, in_chat: bool) -> String {
+    let button = match p.approved_revision {
+        Some(_) => "Approve the change",
+        None => "Approve and start",
+    };
+    match in_chat {
+        true => format!("they approve it on the plan's card in your chat with them, with its {button} button"),
+        false => "no card of it is in your chat with them, so never point them to one: they approve it in words in your chat, or on its board's Plans panel".into(),
+    }
+}
 
 /// The approved and the newest revision of `p`, when it has both.
 fn approved_and_newest(p: &PlanDetail) -> Option<(&plan::Revision, &plan::Revision)> {
@@ -1077,7 +1099,7 @@ impl Placed {
             },
         };
         format!(
-            "Its sessions start in {group}{why}. Tell the person; they can change it on its card, or you can with crew.plan_update's group."
+            "Its sessions start in {group}{why}. Tell the person; you can change it with crew.plan_update's group."
         )
     }
 }
@@ -1720,13 +1742,10 @@ impl CrewHub {
         let approves = agreed.is_some() || unbound || o.level != Level::Suggest;
         let Some((words, at)) = said.filter(|_| approves) else {
             let note = match start_now.is_some() {
-                true => "It is a draft: only the person approves a plan at your level, so it waits in Backlog on the board for them to review and approve. Say it is ready for review on the board.",
-                false => "It is a draft: its tickets wait in Backlog on the board for the person to review (where and how each runs too) and approve; nothing of it runs until they do. Say it is ready for review on the board.",
+                true => "It is a draft: only the person approves a plan at your level, so it waits in Backlog on the board for them to review and approve.",
+                false => "It is a draft: its tickets wait in Backlog on the board for the person to review (where and how each runs too) and approve; nothing of it runs until they do.",
             };
-            return Ok(json!({
-                "proposed": plan_out(&p),
-                "note": format!("{note} {placed}"),
-            }));
+            return Ok(self.plan_said(b, "proposed", &p, format!("{note} {placed}")));
         };
         self.approve_words(b, &p, &words, at).await?;
         let approved = self.desk.plan(id).await.map_err(plain)?;
@@ -1734,7 +1753,7 @@ impl CrewHub {
         self.met_at_once(&approved).await;
         let note = match agreed.is_some() {
             true => "The person agreed it, so it is approved and Desk starts its ready tickets. Desk said the goal back to them in your DM and keeps it until it is met.",
-            false => "The person asked you to start it, so it is approved and Desk starts its ready tickets; they see it as a plan card in your DM and on the board.",
+            false => "The person asked you to start it, so it is approved and Desk starts its ready tickets; it is on the board.",
         };
         Ok(json!({
             "proposed": plan_out(&approved),
@@ -1782,17 +1801,18 @@ impl CrewHub {
             return Err("agreed_change agrees a change of the plan's tickets only: pass it with tickets or tickets_edit, or alone, and send any other change in a call of its own.".into());
         }
         let o = &b.oversight;
-        if o.level == Level::Suggest && !self.unbound_given(b.service.agent_id.as_str(), o) {
-            return Err("At Suggest you only propose changes; the person approves them on the plan's card. Leave agreed_change out.".into());
-        }
         let p = &detail.summary.plan;
+        let on = || approve_on(p, self.plan_in_chat(b, p));
+        if o.level == Level::Suggest && !self.unbound_given(b.service.agent_id.as_str(), o) {
+            return Err(format!("At Suggest you only propose changes, which only the person approves: {}. Leave agreed_change out.", on()));
+        }
         if p.approved_revision.is_none() {
-            return Err("A draft's changes apply at once, and only the person approves it, on its card or by asking you to start it (start_now): leave agreed_change out.".into());
+            return Err(format!("A draft's changes apply at once, and only the person approves it, or asks you to start it (start_now): {}. Leave agreed_change out.", on()));
         }
         match (given("tickets") || given("tickets_edit"), p.awaiting()) {
-            (true, true) => return Err("Another change of this plan waits on the person already, and their words apply one change at a time: pass agreed_change alone to apply the waiting one on their words, or they approve it on the plan's card; then send this change.".into()),
+            (true, true) => return Err(format!("Another change of this plan waits on the person already, and their words apply one change at a time: pass agreed_change alone to apply the waiting one on their words ({}), then send this change.", on())),
             (false, false) => return Err("Nothing of this plan waits on the person: pass agreed_change with the change of its tickets (tickets or tickets_edit).".into()),
-            (false, true) if !only_tickets_wait(detail) => return Err("The change waiting on the person changes more than the plan's tickets (its goal, how it's measured, its limit or budget): they approve it on the plan's card, and a goal change on their answer as person_said.".into()),
+            (false, true) if !only_tickets_wait(detail) => return Err(format!("The change waiting on the person changes more than the plan's tickets (its goal, how it's measured, its limit or budget), and a goal change applies on their answer as person_said: {}.", on())),
             _ => {}
         }
         let proposed = detail
@@ -2013,10 +2033,12 @@ impl CrewHub {
         if !more && to.is_none() && regroup.is_none() && goal_edit.any() {
             let (now, said) = self.goal_answered(b, detail, &goal_edit).await?;
             let mut out = self.goal_kept(b, &now, goal_edit).await?;
-            out["plan"] = plan_out(&self.desk.plan(id).await.map_err(plain)?);
+            let latest = self.desk.plan(id).await.map_err(plain)?;
+            out["plan"] = plan_out(&latest);
             if let Some(said) = said {
                 out["note"] = json!(said);
             }
+            out[CARD_SHOWN] = json!(self.plan_in_chat(b, &latest.summary.plan));
             return Ok(out);
         }
         // The change first, by the keys the boss read: the move after it
@@ -2158,10 +2180,15 @@ impl CrewHub {
         if let Some(answered) = answered {
             note = format!("{note} {answered}").trim().to_string();
         }
-        if let Some(asking) = goal_edit.asking(&now) {
-            note = format!("{note} {asking}").trim().to_string();
-        }
+        let asking = goal_edit.asking(&now);
         let goal_said = self.goal_kept(b, &now, goal_edit).await?;
+        let in_chat = self.plan_in_chat(b, &now.summary.plan);
+        let on = approve_on(&now.summary.plan, in_chat);
+        if let Some(asking) = asking {
+            note = format!("{note} {asking} Otherwise {on}.")
+                .trim()
+                .to_string();
+        }
         let home = self.desk.home_folder().unwrap_or_default();
         let unseen = unseen_on_machines(&detail, &now, &home.to_string_lossy());
         if let Some(unseen) = &unseen {
@@ -2189,7 +2216,7 @@ impl CrewHub {
                 }));
             }
             if draft {
-                note = format!("{note} Only the person approves a plan at your level: it waits for them on its card.")
+                note = format!("{note} Only the person approves a plan at your level: {on}.")
                     .trim()
                     .to_string();
             }
@@ -2199,6 +2226,7 @@ impl CrewHub {
             "change": change,
             "applied": applied,
             "note": note,
+            CARD_SHOWN: in_chat,
         });
         if let (Some(out), Value::Object(said)) = (out.as_object_mut(), goal_said) {
             out.extend(said);
@@ -2216,14 +2244,15 @@ impl CrewHub {
         b: &Bound,
         now: PlanDetail,
         edit: &goal::GoalEdit,
-    ) -> Result<(PlanDetail, Option<&'static str>), String> {
+    ) -> Result<(PlanDetail, Option<String>), String> {
         let Some((words, item, at)) = edit.answer() else {
             return Ok((now, None));
         };
         let p = &now.summary.plan;
         let waits = p.approved_revision.is_some() && p.awaiting();
         if waits && !only_goal_waits(&now) {
-            return Ok((now, Some(OTHERS_WAIT)));
+            let on = approve_on(p, self.plan_in_chat(b, p));
+            return Ok((now, Some(others_wait(&on))));
         }
         if let Some(item) = item {
             if !self.ask_applied(item).await? {
@@ -2244,7 +2273,7 @@ impl CrewHub {
         let now = self.desk.plan(p.id).await.map_err(plain)?;
         Ok((
             now,
-            waits.then_some("The person's answer approves it, so it applies now."),
+            waits.then(|| "The person's answer approves it, so it applies now.".to_string()),
         ))
     }
 
@@ -2268,11 +2297,29 @@ impl CrewHub {
         out.join("\n")
     }
 
+    /// Whether the card of plan `p` at the revision it is at now is in the
+    /// DM of its boss `b`.
+    fn plan_in_chat(&self, b: &Bound, p: &Plan) -> bool {
+        self.in_dm(b.service.agent_id.as_str(), &plan_request(p.id, p.revision))
+    }
+
+    /// What the boss `b` is told of its plan `detail` waiting for the
+    /// person to review, as `key`, after `note`.
+    fn plan_said(&self, b: &Bound, key: &str, detail: &PlanDetail, note: String) -> Value {
+        let shown = self.plan_in_chat(b, &detail.summary.plan);
+        json!({
+            key: plan_out(detail),
+            "note": format!("{note} Say it is ready for review: {}.", approve_on(&detail.summary.plan, shown)),
+            CARD_SHOWN: shown,
+        })
+    }
+
     /// Puts `text` about plan `p` in its boss's DM, as a plan card for the
     /// revision it is at now, when the person's update settings let it: one
     /// they hold comes with their roundup. With no DM yet, or meanwhile, the
-    /// Floor still shows it. One waiting on the person comes quietly while
-    /// their Needs you list carries it: its item's popup is the alert.
+    /// board's Plans panel still shows it. One waiting on the person comes
+    /// quietly while their Needs you list carries it: its item's popup is
+    /// the alert.
     pub(super) async fn post_plan(&self, service: &Arc<AgentService>, p: &Plan, text: &str) {
         let Some(owner) = self.person(Some(service)) else {
             return;
@@ -2297,7 +2344,10 @@ impl CrewHub {
         {
             return;
         }
-        let delivery = crate::desk_surface::Delivery::text(DeliveryKind::Plan, text.to_string());
+        let delivery = crate::desk_surface::Delivery {
+            request_id: Some(plan_request(p.id, p.revision)),
+            ..crate::desk_surface::Delivery::text(DeliveryKind::Plan, text.to_string())
+        };
         let delivery = match p.awaiting() && self.carries_approvals().await {
             true => delivery.stamped(crate::desk_surface::Stamp::QUIET),
             false => delivery,

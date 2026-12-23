@@ -144,7 +144,7 @@ impl Hub for DeskHub {
                     tracing::warn!(conversation = %c.id, why, "a boss's limit couldn't be said in its Slack thread");
                 }
             }
-            Ok(Delivered::Held(_) | Delivered::Kept) => {}
+            Ok(Delivered::Held(_) | Delivered::Kept | Delivered::AfterTyping(_)) => {}
             Err(e) => {
                 tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's limit couldn't be said in its DM");
             }
@@ -169,7 +169,7 @@ impl Hub for DeskHub {
                         Vec::new(),
                     )
                     .await;
-                if delivered != Some(Delivered::Now) {
+                if !delivered.is_some_and(Delivered::reaches) {
                     return;
                 }
                 if let Some(Err(why)) = slack::post(&crew, c, Post::Card(&i)).await {

@@ -1191,6 +1191,11 @@ pub enum DeskSignal {
     /// changed, or a calendar link gave something new: their Desks read
     /// their calendars again.
     Calendars,
+    /// An item moved through a pipeline, or a pipeline was defined or
+    /// removed: the Desks that show pipelines read them again. A person's
+    /// own pipeline tells them; any other tells everyone, since it may be
+    /// anyone's to read and each Desk reads only what its person may see.
+    Pipelines,
     /// One of the person's talks between agents, or their OKs for them,
     /// changed: their Desks read their talks again.
     Talks,
@@ -1207,6 +1212,7 @@ impl DeskSignal {
             Self::Channels => "channels_changed",
             Self::Library => "library_changed",
             Self::Calendars => "calendars_changed",
+            Self::Pipelines => "pipelines_changed",
             Self::Talks => "talks_changed",
         }
     }
@@ -1221,6 +1227,7 @@ impl DeskSignal {
             Self::Channels => "desk.channels",
             Self::Library => "desk.library",
             Self::Calendars => "desk.calendars",
+            Self::Pipelines => "desk.pipelines",
             Self::Talks => "desk.talks",
         }
     }
@@ -1239,6 +1246,12 @@ impl DeskSignal {
         )
     }
 
+    /// Whether, said to no one in particular, every person's links hear it
+    /// rather than only the hub holder's.
+    pub fn everyones(self) -> bool {
+        matches!(self, Self::Pipelines)
+    }
+
     /// The signal a frame is, if it is one.
     pub fn of_frame(frame: &str) -> Option<Self> {
         [
@@ -1249,6 +1262,7 @@ impl DeskSignal {
             Self::Channels,
             Self::Library,
             Self::Calendars,
+            Self::Pipelines,
             Self::Talks,
         ]
         .into_iter()
