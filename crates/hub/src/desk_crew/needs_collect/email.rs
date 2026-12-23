@@ -19,6 +19,9 @@ use crate::desk_crew::reading::Reading;
 
 /// How many of an inbox's newest messages a read looks at.
 const WINDOW: u64 = 50;
+/// How many uids past its mark a read looks up when more came since than
+/// its window holds.
+const GAP_UIDS: u32 = 100;
 /// How far back the first read of an account looks.
 const FIRST_LOOK: Duration = Duration::hours(24);
 
@@ -195,8 +198,10 @@ fn found(account: &str, mail: &Mail) -> Found {
             subject => subject.to_string(),
         },
         what: format!(
-            "{} wrote to {account}: {}",
+            "{} wrote to {account} (message {}:{}): {}",
             mail.sender.trim(),
+            mail.validity,
+            mail.uid,
             mail.preview.trim()
         ),
         source: format!("Email from {}", mail.who()),
@@ -278,18 +283,40 @@ fn settled_of(open: &[(Uuid, Keyed)], window: &[Mail], looked_up: Option<&[Mail]
         .collect()
 }
 
-/// One account's inbox, read now.
+/// One account's inbox, read now: what came since its mark, and how its
+/// open items ended.
 struct Inbox {
     account: Account,
-    window: Vec<Mail>,
+    fresh: Vec<Mail>,
+    /// The newest message the read reached, read or not.
+    reached: Option<Mark>,
     settled: Vec<Settled>,
 }
 
+/// The uids past `mark` to look up when more came since it than `window`,
+/// the inbox's newest, holds, up to the last of them: none when the window
+/// reaches back to it.
+fn gap(window: &[Mail], mark: Option<Mark>) -> Option<(Vec<u32>, Mark)> {
+    let mark = mark.filter(|m| window.first().is_some_and(|w| w.validity == m.validity))?;
+    let oldest = window.iter().map(|m| m.uid).min()?;
+    let last = mark.uid.saturating_add(GAP_UIDS);
+    (window.len() as u64 >= WINDOW && oldest > mark.uid + 1).then(|| {
+        (
+            (mark.uid + 1..=last).collect(),
+            Mark {
+                validity: mark.validity,
+                uid: last,
+            },
+        )
+    })
+}
+
 impl Email {
-    /// `account`'s inbox read now, with how its open items ended.
+    /// `account`'s inbox read now, from `mark`.
     async fn inbox(
         tools: Tools<'_>,
         account: Account,
+        mark: Option<Mark>,
         open: &[&OpenItem],
     ) -> Result<Inbox, String> {
         let window = mails(
@@ -300,6 +327,29 @@ impl Email {
                 )
                 .await?,
         )?;
+        let (fresh, reached) = match gap(&window, mark) {
+            Some((uids, last)) => (
+                mails(
+                    &tools
+                        .call(
+                            "email.inbox",
+                            json!({"account": account.name, "uids": uids}),
+                        )
+                        .await?,
+                )?,
+                Some(last),
+            ),
+            None => (
+                window.clone(),
+                window
+                    .iter()
+                    .map(|m| Mark {
+                        validity: m.validity,
+                        uid: m.uid,
+                    })
+                    .max_by_key(|m| m.uid),
+            ),
+        };
         let open: Vec<(Uuid, Keyed)> = open
             .iter()
             .filter_map(|i| keyed(&i.dedupe_key).map(|k| (i.id, k)))
@@ -327,7 +377,8 @@ impl Email {
         let settled = settled_of(&open, &window, looked_up.as_deref());
         Ok(Inbox {
             account,
-            window,
+            fresh,
+            reached,
             settled,
         })
     }
@@ -364,7 +415,8 @@ impl Collector for Email {
         let mut failed = Vec::new();
         for account in wanted {
             let name = account.name.clone();
-            match Self::inbox(looking.tools, account, looking.open).await {
+            let mark = cursor.accounts.get(&name).copied();
+            match Self::inbox(looking.tools, account, mark, looking.open).await {
                 Ok(inbox) => inboxes.push(inbox),
                 Err(why) => failed.push(format!("{name}: {why}")),
             }
@@ -376,7 +428,7 @@ impl Collector for Email {
             .iter()
             .flat_map(|inbox| {
                 let mark = cursor.accounts.get(&inbox.account.name).copied();
-                new_since(&inbox.window, mark, looking.now)
+                new_since(&inbox.fresh, mark, looking.now)
                     .into_iter()
                     .map(|mail| Thing {
                         key: key_of(&inbox.account.name, &mail),
@@ -404,21 +456,15 @@ impl Collector for Email {
                 .iter()
                 .skip(read.passed)
                 .any(|(name, _)| *name == inbox.account.name);
-            let newest = inbox
-                .window
-                .iter()
-                .map(|m| (m.validity, m.uid))
-                .max_by_key(|(_, u)| *u);
             let passed = order
                 .iter()
                 .take(read.passed)
                 .filter(|(name, _)| *name == inbox.account.name)
                 .map(|(_, mark)| *mark)
                 .max_by_key(|m| m.uid);
-            let next = match (unread, passed, newest) {
-                (true, passed, _) => passed,
-                (false, _, Some((validity, uid))) => Some(Mark { validity, uid }),
-                (false, passed, None) => passed,
+            let next = match unread {
+                true => passed,
+                false => inbox.reached.or(passed),
             };
             if let Some(next) = next {
                 marks.insert(inbox.account.name.clone(), next);
@@ -624,6 +670,37 @@ mod tests {
         assert!(home.found.is_empty());
         let read: Vec<Value> = t.called("email.inbox").into_iter().skip(before).collect();
         assert_eq!(read, [json!({"account": "home", "limit": WINDOW})]);
+    }
+
+    #[tokio::test]
+    async fn more_mail_than_the_window_holds_is_read_on_from_the_mark() {
+        let window: Vec<Value> = (200..200 + WINDOW as u32)
+            .map(|uid| mail(uid, "Ann <ann@client.example>", "Lunch?"))
+            .collect();
+        let t = tools(window);
+        let gap: Vec<u32> = (11..=110).collect();
+        t.says(
+            "email.inbox",
+            json!({"account": "work", "uids": gap}),
+            Ok(json!({"messages": [mail(12, "Bo <bo@client.example>", "Can you sign it?")]})),
+        );
+        let cursor = json!({"accounts": {"work": {"validity": 7, "uid": 10}}});
+        let looked = look(
+            &t,
+            &FakeReads::yes_to(&["sign"]),
+            &default_setting(NeedsFrom::Email),
+            &cursor,
+            &[],
+        )
+        .await
+        .unwrap();
+        let keys: Vec<&str> = looked.found.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(keys, ["email:work:7:12"]);
+        assert_eq!(
+            looked.cursor["accounts"]["work"],
+            json!({"validity": 7, "uid": 110}),
+            "it reads on from the end of what it looked up, never past the rest"
+        );
     }
 
     #[tokio::test]
