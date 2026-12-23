@@ -53,7 +53,7 @@ pub fn start(store: Arc<dyn CalendarStore>, agents: Arc<AgentRegistry>, cancel: 
                 tracing::warn!(target: "calendars", error = %format!("{e:#}"), "calendar links couldn't be fetched");
             }
             if tidied.is_none_or(|at| at.elapsed() >= TIDY_EVERY) {
-                super::acts::tidy(store.as_ref(), Utc::now()).await;
+                super::acts::tidy(parts.store.as_ref(), Utc::now()).await;
                 tidied = Some(std::time::Instant::now());
             }
         }

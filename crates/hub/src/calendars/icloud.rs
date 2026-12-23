@@ -751,6 +751,7 @@ fn rewritten(
                         .map(|(_, i)| *i),
                 );
             }
+            Write::Check { .. } => {}
         }
     }
     ical.components = ical
