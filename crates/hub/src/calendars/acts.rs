@@ -545,8 +545,10 @@ pub async fn made(parts: &Parts, owner: &str, agent: &str, id: Uuid) -> Ended {
         Ok(done) => {
             let inverse = back(&acted.act, before.as_ref(), &done);
             Ended::Done {
-                said: (inverse.is_none() && matches!(acted.act, Act::Delete { .. }))
-                    .then(|| REPEATS_STAY.to_string()),
+                said: (inverse.is_none()
+                    && matches!(acted.act, Act::Delete { .. })
+                    && matches!(calendar.source, Source::Google { .. }))
+                .then(|| REPEATS_STAY.to_string()),
                 inverse: inverse.map(|back| Box::new(Inverse::Ask(back))),
             }
         }

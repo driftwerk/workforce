@@ -1,6 +1,6 @@
 ---
 title: Calendars
-description: Every calendar a person keeps, from Desk, Google accounts and calendar links, seen together in Desk, with free time found across them and events made by agents.
+description: Every calendar a person keeps, from Desk, Google accounts, calendar links, their Mac and iCloud, seen together in Desk, with free time found across them and events made by agents.
 ---
 
 # Calendars
@@ -23,7 +23,28 @@ A calendar comes from one of these places:
   Windows way, are read in the right zone; a zone the hub doesn't know is read
   as UTC and said beside the calendar.
 
-Calendars on the Mac and iCloud come in later releases of this feature.
+- **This Mac**: any calendar the Mac's Calendar app has, whichever account it
+  comes from (iCloud, Google, Exchange, a subscription). Only on the hub Desk
+  runs on a Mac. macOS asks once, for Desk, the first time the person picks
+  This Mac; if access is off (or only lets Desk add events), Desk says how to
+  turn it on in System Settings › Privacy & Security › Calendars. Desk sends what each calendar shows (30 days
+  back, 400 ahead) to the hub when it's added, whenever the Mac's calendars
+  change, and at least daily, so agents read it while Desk's window is closed.
+  Changes go back through Desk, so Desk must be open on the Mac to make them.
+- **iCloud**: the calendars of one or more Apple IDs, for a hub that isn't on
+  the Mac.
+  The person makes an app-specific password for Desk at account.apple.com
+  (Sign-In and Security › App-Specific Passwords) and gives it with their
+  Apple ID in Desk's iCloud pane. It's kept in their own part of the hub's
+  vault, never shown to an agent. Connect as many Apple IDs as you have; each
+  can be disconnected alone. The hub reads each iCloud calendar every
+  15 minutes, only what changed, and only one replica reads it at a time. A
+  time zone it doesn't know is read as UTC and said beside the calendar, as
+  for links.
+
+When the same event shows on a Mac calendar and on a calendar Desk reads
+directly, such as the Google calendar the Mac also shows, it appears once,
+from the direct one, marked "Also on this Mac".
 
 Each calendar has a name, one of eight colours, and can be hidden without
 being removed. A **view** is a named set of calendars shown together, such as
@@ -57,12 +78,13 @@ way. Times keep to the event's time zone, so a weekly 09:00 meeting stays at
 
 ## Asking first
 
-Changes to a Desk calendar happen at once. A change to a Google calendar,
-which other people may see, waits for the person's go-ahead on an approval
-card first, whether an agent asked for it or the person made it in Desk.
-Desk shows the card beside the calendar, and the event where it would go
-until the go-ahead comes; said no to, or not made, it goes back. Removing a
-calendar from Desk asks first too.
+Changes to a Desk calendar happen at once. A change to a Google, Mac or
+iCloud calendar, which other people may see, waits for the person's go-ahead
+on an approval card first, whether an agent asked for it or the person made
+it in Desk. Desk shows the card beside the calendar, and the event where it
+would go until the go-ahead comes; said no to, or not made, it goes back.
+Removing a calendar from Desk asks first too. A change to an iCloud event is
+only made if it hasn't changed in iCloud since the hub last read it.
 
 ## Privacy
 
@@ -73,10 +95,10 @@ a Library feed that reads them can't be shared.
 
 | Tool | What it does |
 |---|---|
-| `calendar.list` | Lists the person's calendars and views; with `google: true`, the Google calendars they could add. |
+| `calendar.list` | Lists the person's calendars and views; with `google`, `mac` or `icloud`, the calendars they could add from there. |
 | `calendar.events` | Reads what the calendars show between two times. |
 | `calendar.free_time` | Finds free time, with teammates' Google free/busy. |
-| `calendar.connect` | Adds a Desk calendar, a Google calendar or a calendar link; given only a Google account, lists its calendars. |
+| `calendar.connect` | Adds a Desk calendar, a Google calendar, a calendar link, a Mac calendar or an iCloud calendar; given only a Google account, lists its calendars. |
 | `calendar.change` | Renames, recolours, shows, hides or removes a calendar. |
 | `calendar.save_view` | Keeps, changes or removes a view. |
 | `calendar.create_event` | Puts an event on a calendar, inviting people on Google, or holds the time (busy, with no guests). |

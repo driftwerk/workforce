@@ -1,6 +1,6 @@
 //! `library.*`: an agent makes the person feeds and the widgets that show
-//! them, previews what a feed would give, publishes and removes them, and
-//! finds what the Library holds.
+//! them, previews what a feed would give, publishes and removes them, finds
+//! what the Library holds, and shows an item inline in the conversation.
 //! Every call is the turn's person's, about their own Library on this hub.
 
 use std::collections::BTreeMap;
@@ -17,9 +17,9 @@ use workforce_agent::tools::{Reach, Tool, ToolResult};
 use super::feed::{self, FeedSpec, Skills};
 use super::refresh::{gone, Runner};
 use super::widget::{self, WidgetSpec};
-use super::{ops, Draft, Entry, Filter, Kind, LibraryStore, Refused, Status};
+use super::{inline, ops, Draft, Entry, Filter, Kind, LibraryStore, Refused, Status};
 
-const OPS: [(&str, Op); 7] = [
+const OPS: [(&str, Op); 8] = [
     ("library.list", Op::List),
     ("library.get", Op::Get),
     ("library.define_feed", Op::DefineFeed),
@@ -27,6 +27,7 @@ const OPS: [(&str, Op); 7] = [
     ("library.save_widget", Op::SaveWidget),
     ("library.publish", Op::Publish),
     ("library.delete", Op::Delete),
+    ("library.show", Op::Show),
 ];
 
 const PREVIEW_ROWS: usize = 20;
@@ -43,11 +44,15 @@ enum Op {
     SaveWidget,
     Publish,
     Delete,
+    Show,
 }
 
 impl Op {
     const fn reads(self) -> bool {
-        matches!(self, Self::List | Self::Get | Self::PreviewFeed)
+        matches!(
+            self,
+            Self::List | Self::Get | Self::PreviewFeed | Self::Show
+        )
     }
 }
 
@@ -152,6 +157,12 @@ after it stay a draft until published again. `draft: true` takes it back to a dr
 
 const DELETE: &str = "Remove an item from the person's Library, by its id. Its data goes with it.";
 
+const SHOW: &str = "Show one of the person's widgets or apps right here in the conversation, \
+live: this gives the line to put in your reply, on a line of its own and exactly as it is, and \
+Desk draws the item there with its data, which the person can copy into their own Library. \
+Pass the item's `id`, and `version` to show one other than its latest. Where the conversation \
+isn't in Desk, the line is the item's name and where to find it.";
+
 fn kind_schema() -> Value {
     json!({ "type": "string", "enum": ["feed", "widget", "app"] })
 }
@@ -233,6 +244,12 @@ struct ListInput {
 #[derive(Debug, Deserialize)]
 struct IdInput {
     id: Uuid,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShowInput {
+    id: Uuid,
+    version: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -343,7 +360,7 @@ impl LibraryTool {
             }
             Op::Get => {
                 let ask: IdInput = input(given)?;
-                Ok(ops::view(store, person, ask.id).await?)
+                Ok(ops::view(store, person, ask.id, None).await?)
             }
             Op::DefineFeed => self.define(person, parts, given).await,
             Op::PreviewFeed => self.preview(person, parts, given).await,
@@ -357,6 +374,11 @@ impl LibraryTool {
                 let ask: IdInput = input(given)?;
                 ops::delete(store, person, ask.id).await?;
                 Ok(json!({ "said": "Removed from the Library." }))
+            }
+            Op::Show => {
+                let ask: ShowInput = input(given)?;
+                let in_desk = workforce_agent::runner::current_desk().is_some();
+                Ok(inline::show(store, person, ask.id, ask.version, in_desk).await?)
             }
         }
     }
@@ -534,6 +556,7 @@ impl Tool for LibraryTool {
             Op::SaveWidget => SAVE_WIDGET,
             Op::Publish => PUBLISH,
             Op::Delete => DELETE,
+            Op::Show => SHOW,
         }
     }
 
@@ -551,6 +574,10 @@ impl Tool for LibraryTool {
             Op::DefineFeed => feed_schema(true),
             Op::PreviewFeed => feed_schema(false),
             Op::SaveWidget => widget_schema(),
+            Op::Show => json!({ "type": "object", "properties": {
+                "id": id,
+                "version": { "type": "integer", "minimum": 1, "description": "The version to show; its latest when left out" }
+            }, "required": ["id"] }),
             Op::Publish => json!({ "type": "object", "properties": {
                 "id": id,
                 "version": { "type": "integer", "description": "The version to publish; the latest when left out" },

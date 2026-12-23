@@ -9,7 +9,9 @@ use workforce_agent::runner::CURRENT_USER_ID;
 use workforce_agent::tools::{Tool, ToolResult};
 use workforce_common::channels::desk::DeskSignal;
 
+use super::caldav::{Dav, Login};
 use super::free::{self, Wanted};
+use super::icloud::{Icloud, Keys};
 use super::ics::{self, Fetch, Fetched};
 use super::ops::{self, Adding, Edit, Fields, Parts, Refusal, Scope};
 use super::recur::{self, Event, Rule};
@@ -620,6 +622,7 @@ async fn contract(store: &dyn CalendarStore) {
         note: note.map(str::to_string),
         etag: Some("v1".into()),
         modified: None,
+        items: None,
         at: at(n),
         next_at: at(n + 60),
     };
@@ -948,15 +951,64 @@ fn google_events_are_read_with_free_declined_cancelled_and_repeats_as_google_say
     assert!(!read.cut);
 }
 
-fn parts(tools: FakeTools) -> (Parts, Arc<FakeTools>) {
+/// Each person's Apple IDs and app-specific passwords, as a test keeps
+/// them.
+#[derive(Default)]
+struct HeldKeys(Mutex<Vec<(String, Login)>>);
+
+impl Keys for HeldKeys {
+    fn logins(&self, owner: &str) -> Vec<Login> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(o, _)| o == owner)
+            .map(|(_, l)| l.clone())
+            .collect()
+    }
+
+    fn keep(&self, owner: &str, login: &Login) -> Result<(), String> {
+        self.forget(owner, &login.apple_id)?;
+        self.0.lock().unwrap().push((owner.into(), login.clone()));
+        Ok(())
+    }
+
+    fn forget(&self, owner: &str, apple_id: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|(o, l)| !(o == owner && l.apple_id.eq_ignore_ascii_case(apple_id)));
+        Ok(())
+    }
+}
+
+/// Parts with an iCloud at `dav`.
+fn parts_at(tools: FakeTools, dav: Dav) -> (Parts, Arc<FakeTools>) {
     let tools = Arc::new(tools);
     (
         Parts {
             store: Arc::new(MemoryCalendars::default()),
             tools: Arc::clone(&tools) as Arc<dyn Tools>,
+            mac: Arc::new(super::mac::Link::of(|| true)),
+            icloud: Arc::new(Icloud {
+                dav,
+                keys: Arc::new(HeldKeys::default()),
+            }),
         },
         tools,
     )
+}
+
+/// An iCloud no test's calendar reaches.
+fn no_icloud() -> Icloud {
+    Icloud {
+        dav: Dav::icloud(),
+        keys: Arc::new(HeldKeys::default()),
+    }
+}
+
+fn parts(tools: FakeTools) -> (Parts, Arc<FakeTools>) {
+    parts_at(tools, Dav::icloud())
 }
 
 #[tokio::test]
@@ -1255,7 +1307,7 @@ async fn adding_a_calendar_checks_its_name_colour_link_and_google_access() {
     let listed = ops::listing(parts.store.as_ref(), ANN).await.unwrap();
     assert_eq!(listed["calendars"][0]["ref"], format!("google:{}", team.id));
     assert_eq!(listed["calendars"][1]["group"], "Subscribed");
-    assert_eq!(listed["sources"], json!({ "mac": false, "caldav": false }));
+    assert_eq!(listed["sources"], json!({ "mac": false, "caldav": true }));
     assert_eq!(ops::nearest_colour("#d50000"), 2);
     assert_eq!(ops::nearest_colour("#616161"), 8);
 }
@@ -1287,12 +1339,13 @@ async fn a_link_is_fetched_kept_and_tried_again_later_when_it_fails() {
         etag: Some("v1".into()),
         modified: None,
     })]));
-    assert_eq!(refresh::pass(&store, &links).await.unwrap(), 1);
+    let icloud = no_icloud();
+    assert_eq!(refresh::pass(&store, &links, &icloud).await.unwrap(), 1);
     let snap = store.snapshots(&[feed.id]).await.unwrap().remove(0);
     assert_eq!(snap.events.map(|e| e.len()), Some(3));
     assert_eq!(snap.etag.as_deref(), Some("v1"));
     assert_eq!(
-        refresh::pass(&store, &links).await.unwrap(),
+        refresh::pass(&store, &links, &icloud).await.unwrap(),
         0,
         "not due again for an hour"
     );
@@ -1312,12 +1365,15 @@ async fn a_link_is_fetched_kept_and_tried_again_later_when_it_fails() {
         }),
         Ok(Fetched::Unchanged),
     ]));
-    assert!(refresh::refresh(&store, &fails, due.clone()).await.unwrap());
+    assert!(refresh::refresh(&store, &fails, &icloud, due.clone())
+        .await
+        .unwrap());
     let snap = store.snapshots(&[feed.id]).await.unwrap().remove(0);
     assert_eq!((snap.failures, snap.events.map(|e| e.len())), (1, Some(3)));
     refresh::refresh(
         &store,
         &fails,
+        &icloud,
         Due {
             failures: 1,
             ..due.clone()
@@ -1327,7 +1383,9 @@ async fn a_link_is_fetched_kept_and_tried_again_later_when_it_fails() {
     .unwrap();
     let snap = store.snapshots(&[feed.id]).await.unwrap().remove(0);
     assert_eq!(snap.error.as_deref(), Some(ics::NOT_A_CALENDAR));
-    refresh::refresh(&store, &fails, due).await.unwrap();
+    refresh::refresh(&store, &fails, &icloud, due)
+        .await
+        .unwrap();
     let snap = store.snapshots(&[feed.id]).await.unwrap().remove(0);
     assert_eq!((snap.failures, snap.error), (0, None));
 
@@ -1616,7 +1674,10 @@ async fn a_link_naming_an_unknown_zone_says_so_beside_its_events() {
         etag: None,
         modified: None,
     })]));
-    assert_eq!(refresh::pass(&store, &links).await.unwrap(), 1);
+    assert_eq!(
+        refresh::pass(&store, &links, &no_icloud()).await.unwrap(),
+        1
+    );
     let read = sources::read(
         &store,
         &FakeTools::default(),
@@ -1974,6 +2035,11 @@ async fn desk_reads_and_changes_its_own_persons_calendars_alone() {
     let (state, [(alice, alice_token), (_, bob_token)]) =
         crate::desk_attachments::tests::gateway(&scout);
     let (parts, _) = parts(FakeTools::default());
+    let parts = Parts {
+        mac: Arc::new(super::mac::Link::of(|| false)),
+        ..parts
+    };
+    let hub_token = state.auth_token.clone();
     let app = routes::with(state, Some(parts.clone()));
     let send = |token: &str, method: &str, uri: String, body: Option<Value>| {
         let request = Request::builder()
@@ -2141,6 +2207,55 @@ async fn desk_reads_and_changes_its_own_persons_calendars_alone() {
     assert_eq!(listed["calendars"][0]["ref"], format!("desk:{home}"));
     let (status, _) = send("not-a-token", "GET", "/api/desk/calendars".into(), None).await;
     assert_ne!(status, StatusCode::OK);
+
+    assert_eq!(listed["sources"], json!({ "mac": false, "caldav": true }));
+    let (status, icloud) = send(
+        &alice_token,
+        "GET",
+        "/api/desk/calendars/icloud".into(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, icloud),
+        (StatusCode::OK, json!({ "accounts": [] }))
+    );
+    let (status, refused) = send(
+        &alice_token,
+        "POST",
+        "/api/desk/calendars/icloud".into(),
+        Some(json!({ "apple_id": "alice", "password": "abcd-efgh-ijkl-mnop" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, _) = send(&alice_token, "GET", "/api/desk/calendars/mac".into(), None).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "only the hub Desk runs on a Mac has its calendars"
+    );
+    for (method, uri) in [
+        ("GET", "/api/desk/calendars/mac/relay".to_string()),
+        (
+            "POST",
+            format!("/api/desk/calendars/mac/relay/{}", Uuid::new_v4()),
+        ),
+        ("POST", "/api/desk/calendars/mac/changed".to_string()),
+    ] {
+        let (status, _) = send(&alice_token, method, uri.clone(), Some(json!({ "ok": {} }))).await;
+        assert!(
+            status.is_client_error(),
+            "{uri} is Desk.app's own, not a person's"
+        );
+        let (status, said) = send(&hub_token, method, uri.clone(), Some(json!({ "ok": {} }))).await;
+        assert_eq!(
+            (status, said["error"].as_str()),
+            (StatusCode::NOT_FOUND, Some(super::mac::NOT_HERE)),
+            "{uri} carries nothing on a hub that isn't Desk's on a Mac"
+        );
+    }
 }
 
 mod changes;
+mod icloud;
+mod mac;

@@ -199,7 +199,6 @@ impl DeskStore {
                     enabled: r.get(1),
                     loudness: Route::parse(r.get(2)).unwrap_or(default_setting(from).loudness),
                     scope: serde_json::from_value::<Scope>(r.get(3)).unwrap_or_default(),
-                    live: from.live(),
                 })
             })
             .collect();

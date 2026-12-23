@@ -121,9 +121,9 @@ impl HubState {
         Self {
             config,
             orchestrator: Orchestrator::new(),
-            policy_engine: Arc::new(PolicyEngine::new(workforce_policy::rules::PolicyConfig {
-                rules: vec![],
-            })),
+            policy_engine: Arc::new(PolicyEngine::new(
+                workforce_policy::rules::PolicyConfig::default(),
+            )),
             memory: Arc::new(InMemoryStore::new()),
             cost_tracker: Arc::new(CostTracker::with_store(Arc::clone(&telemetry_store))),
             audit_log: Arc::new(AuditLog::new(1_000)),

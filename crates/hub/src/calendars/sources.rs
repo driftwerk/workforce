@@ -2,7 +2,7 @@
 //! from what it last gave, and Google's from Google through the agent the
 //! calendar reads with, as its owner, unattended.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -181,16 +181,6 @@ pub fn gone(agent: &str) -> String {
     )
 }
 
-static TOOLS: OnceLock<Arc<dyn Tools>> = OnceLock::new();
-
-pub fn tools() -> Option<Arc<dyn Tools>> {
-    TOOLS.get().cloned()
-}
-
-pub(super) fn keep_tools(agents: Arc<AgentRegistry>) -> Arc<dyn Tools> {
-    Arc::clone(TOOLS.get_or_init(|| Arc::new(HubTools(agents))))
-}
-
 /// What a calendar gave a window.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Read {
@@ -199,18 +189,20 @@ pub struct Read {
     pub problems: Vec<String>,
 }
 
-fn expanded(calendar: &Calendar, events: &[Event], window: &Window, editable: bool) -> Read {
+/// The occurrences `events` of `calendar` give `window`; their ids are
+/// iCalendar UIDs when `uids`.
+fn expanded(calendar: &Calendar, events: &[Event], window: &Window, uids: bool) -> Read {
     events
         .iter()
         .map(|event| recur::expand(event, window))
         .fold(Read::default(), |mut read, ex| {
             read.cut |= ex.cut;
             read.problems.extend(ex.problem);
-            read.occurrences.extend(
-                ex.occurrences
-                    .iter()
-                    .map(|(e, key)| Occurrence::of(calendar.id, e, *key, None, editable)),
-            );
+            read.occurrences
+                .extend(ex.occurrences.iter().map(|(e, key)| {
+                    Occurrence::of(calendar.id, e, *key, None, calendar.writable)
+                        .with_uid(uids.then(|| super::ics::uid_of(&e.id).to_string()))
+                }));
             read
         })
 }
@@ -272,9 +264,9 @@ pub async fn read(
                 .events(&[calendar.id], window.from, window.to)
                 .await
                 .map_err(|e| unread(&e))?;
-            Ok(expanded(calendar, &desk_events(kept), window, true))
+            Ok(expanded(calendar, &desk_events(kept), window, false))
         }
-        Source::Ics { .. } => {
+        Source::Ics { .. } | Source::Caldav { .. } => {
             let snapshot = store
                 .snapshots(&[calendar.id])
                 .await
@@ -299,10 +291,32 @@ pub async fn read(
                             })
                             .into_iter()
                             .collect(),
-                        ..expanded(calendar, &events.unwrap_or_default(), window, false)
+                        ..expanded(calendar, &events.unwrap_or_default(), window, true)
                     }),
                 },
             }
+        }
+        Source::Mac { .. } => {
+            let ids = [calendar.id];
+            let (mirrored, synced) = futures::try_join!(
+                store.mirrored(&ids, window.from, window.to),
+                store.synced(&ids)
+            )
+            .map_err(|e| unread(&e))?;
+            Ok(Read {
+                occurrences: mirrored
+                    .into_iter()
+                    .filter(|(_, m)| m.event.when.overlaps(window))
+                    .map(|(_, m)| {
+                        Occurrence::of(calendar.id, &m.event, m.occurrence, None, calendar.writable)
+                            .with_uid(m.uid)
+                    })
+                    .collect(),
+                cut: false,
+                problems: super::mac::stale(synced.first(), Utc::now(), window.zone)
+                    .into_iter()
+                    .collect(),
+            })
         }
         Source::Google {
             account,
@@ -359,8 +373,8 @@ pub fn unread(e: &eyre::Report) -> String {
     "Your calendars couldn't be read just now; try again in a moment.".into()
 }
 
-/// The time of a Google event as Google gives it.
-pub fn google_when(item: &Value) -> Option<When> {
+/// When a Google event (`start` and `end`) happens.
+pub(crate) fn google_when(item: &Value) -> Option<When> {
     let (start, end) = (item.get("start")?, item.get("end")?);
     let date = |v: &Value| {
         v.get("date")
@@ -467,13 +481,20 @@ pub fn google_read(calendar: &Calendar, answer: &Value, window: &Window) -> Read
                 .get("originalStartTime")
                 .and_then(|o| google_when(&json!({ "start": o, "end": o })))
                 .map(When::key);
-            Some(Occurrence::of(
-                calendar.id,
-                &event,
-                series.and(key),
-                series,
-                calendar.writable,
-            ))
+            Some(
+                Occurrence::of(
+                    calendar.id,
+                    &event,
+                    series.and(key),
+                    series,
+                    calendar.writable,
+                )
+                .with_uid(
+                    item.get("iCalUID")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                ),
+            )
         })
         .filter(|o| o.when.overlaps(window))
         .collect();
