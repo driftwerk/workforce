@@ -149,7 +149,7 @@
 //! checked here, so what is wrong with it is said in plain words, without
 //! key names: Desk shows the refusal to the person as it is.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use toml::Value;
 pub use workforce_core::scope::Scope;
 
@@ -524,7 +524,7 @@ pub struct Updates {
 }
 
 /// Where one kind of event goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Route {
     /// A message of its own, at once.
@@ -544,7 +544,7 @@ impl Route {
         }
     }
 
-    fn parse(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s.trim() {
             "right_away" => Some(Self::RightAway),
             "roundup" => Some(Self::Roundup),
@@ -751,6 +751,9 @@ pub struct Cadence {
     pub quiet_hours: Option<((u32, u32), (u32, u32))>,
     /// What needs the person still comes at once in the quiet hours.
     pub quiet_needs_you: bool,
+    /// When, local time, the morning roundup of what needs the person
+    /// comes; none: no roundup.
+    pub needs_you_roundup: Option<(u32, u32)>,
     pub decisions: Decided,
     pub also_to: AlsoTo,
     pub working_notes: WorkingNotes,
@@ -762,6 +765,21 @@ pub struct Cadence {
     pub channels: bool,
     /// How many of its channels and threads take a turn at once.
     pub max_parallel: u32,
+}
+
+/// When the morning roundup of what needs the person comes, unless said.
+pub const NEEDS_YOU_ROUNDUP: (u32, u32) = (8, 30);
+
+/// `(h, m)` as `[oversight.updates]` says a time: `08:30`.
+pub fn clock_text((h, m): (u32, u32)) -> String {
+    format!("{h:02}:{m:02}")
+}
+
+/// `"08:30"` as hours and minutes: two digits of minutes, a real time.
+fn clock(x: &str) -> Option<(u32, u32)> {
+    let (h, m) = x.trim().split_once(':')?;
+    let (hours, minutes): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    (hours <= 23 && minutes <= 59 && m.len() == 2).then_some((hours, minutes))
 }
 
 /// How many of a boss's channels take a turn at once, unless said.
@@ -836,7 +854,7 @@ impl Cadence {
     ];
 
     /// Every cadence key of `[oversight.updates]`.
-    pub const KEYS: [&'static str; 16] = [
+    pub const KEYS: [&'static str; 17] = [
         "needs_you",
         "problems",
         "finished",
@@ -846,6 +864,7 @@ impl Cadence {
         "roundup",
         "quiet_hours",
         "quiet_needs_you",
+        "needs_you_roundup",
         "decisions",
         "also_to",
         "working_notes",
@@ -880,6 +899,7 @@ impl Cadence {
             roundup,
             quiet_hours: Some(((22, 0), (7, 0))),
             quiet_needs_you: true,
+            needs_you_roundup: Some(NEEDS_YOU_ROUNDUP),
             decisions: Decided::Important,
             also_to: AlsoTo {
                 desk: true,
@@ -918,11 +938,9 @@ impl Cadence {
 
     /// Every key, as `[oversight.updates]` says it.
     pub fn written(&self) -> toml::Table {
-        let quiet = self
-            .quiet_hours
-            .map_or(String::new(), |((fh, fm), (uh, um))| {
-                format!("{fh:02}:{fm:02}-{uh:02}:{um:02}")
-            });
+        let quiet = self.quiet_hours.map_or(String::new(), |(from, until)| {
+            format!("{}-{}", clock_text(from), clock_text(until))
+        });
         let also_to = [
             ("desk", self.also_to.desk),
             ("slack", self.also_to.slack),
@@ -937,6 +955,10 @@ impl Cadence {
             .chain([
                 ("quiet_hours".into(), Value::from(quiet)),
                 ("quiet_needs_you".into(), Value::from(self.quiet_needs_you)),
+                (
+                    "needs_you_roundup".into(),
+                    Value::from(self.needs_you_roundup.map_or(String::new(), clock_text)),
+                ),
                 ("decisions".into(), Value::from(self.decisions.as_str())),
                 ("also_to".into(), Value::Array(also_to)),
                 ("move".into(), Value::from(self.moves.as_str())),
@@ -1256,17 +1278,20 @@ fn cadence_of(t: Option<&Table>) -> Result<Cadence, String> {
         Some(Value::String(s)) if s.trim().is_empty() => None,
         Some(Value::String(s)) => {
             let (from, until) = s.trim().split_once('-').ok_or(quiet_wrong)?;
-            let at = |x: &str| -> Option<(u32, u32)> {
-                let (h, m) = x.trim().split_once(':')?;
-                let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
-                (h <= 23 && m <= 59 && x.trim().split_once(':')?.1.len() == 2).then_some((h, m))
-            };
-            match (at(from), at(until)) {
+            match (clock(from), clock(until)) {
                 (Some(f), Some(u)) if f != u => Some((f, u)),
                 _ => return Err(quiet_wrong.into()),
             }
         }
         Some(_) => return Err(quiet_wrong.into()),
+    };
+    let roundup_wrong =
+        "The morning roundup of what needs you must be a time like 08:30, or empty for none.";
+    let needs_you_roundup = match t.and_then(|t| t.get("needs_you_roundup")) {
+        None => d.needs_you_roundup,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => Some(clock(s).ok_or(roundup_wrong)?),
+        Some(_) => return Err(roundup_wrong.into()),
     };
     let decisions_wrong = "Which of its decisions you hear of must be the important ones in the roundup, the important ones right away, every one in the roundup, or only when you ask.";
     let decisions = match t.and_then(|t| t.get("decisions")) {
@@ -1352,6 +1377,7 @@ fn cadence_of(t: Option<&Table>) -> Result<Cadence, String> {
             d.quiet_needs_you,
             "telling you at once in the quiet hours when something needs you",
         )?,
+        needs_you_roundup,
         decisions,
         also_to,
         working_notes,
@@ -2413,6 +2439,36 @@ mod tests {
     }
 
     #[test]
+    fn the_morning_roundup_of_what_needs_you_is_a_time_or_off() {
+        let keys = |t: &str| -> toml::Table { toml::from_str(t).unwrap() };
+        let d = Cadence::default();
+        assert_eq!(d.needs_you_roundup, Some((8, 30)));
+        assert_eq!(d.written()["needs_you_roundup"].as_str(), Some("08:30"));
+        assert_eq!(
+            d.laid(&keys("needs_you_roundup = \"9:05\""))
+                .unwrap()
+                .needs_you_roundup,
+            Some((9, 5))
+        );
+        assert_eq!(
+            d.laid(&keys("needs_you_roundup = \"\""))
+                .unwrap()
+                .needs_you_roundup,
+            None
+        );
+        for wrong in ["\"25:00\"", "\"9:5\"", "\"soon\"", "9"] {
+            assert!(
+                d.laid(&keys(&format!("needs_you_roundup = {wrong}")))
+                    .unwrap_err()
+                    .starts_with("The morning roundup of what needs you"),
+                "{wrong}"
+            );
+        }
+        assert!(Cadence::preset("very_quiet")
+            .is_some_and(|c| c.needs_you_roundup == d.needs_you_roundup));
+    }
+
+    #[test]
     fn a_cadence_written_reads_back_as_itself_and_keys_laid_over_it_are_checked() {
         let custom = Cadence {
             quiet_hours: None,
@@ -2423,6 +2479,7 @@ mod tests {
             },
             decisions: Decided::All,
             needs_you: Route::Ask,
+            needs_you_roundup: None,
             ..Cadence::preset("very_quiet").unwrap()
         };
         for c in PRESETS

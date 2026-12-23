@@ -473,8 +473,8 @@ mod tests {
 
     #[test]
     fn the_request_is_desks_own_words() {
-        let body = request("Kat");
-        assert!(body.ends_with("Sent by Desk on behalf of Kat."));
+        let body = request("Robin");
+        assert!(body.ends_with("Sent by Desk on behalf of Robin."));
     }
 
     #[tokio::test]

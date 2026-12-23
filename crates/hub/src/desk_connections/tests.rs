@@ -5160,7 +5160,7 @@ mod apps {
         );
     }
 
-    /// Kat's setup for every agent never signs in again, or takes over,
+    /// Robin's setup for every agent never signs in again, or takes over,
     /// another agent's own connection of the same account.
     #[tokio::test]
     async fn a_sign_in_for_every_agent_never_reaches_another_agents_own() {

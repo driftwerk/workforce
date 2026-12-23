@@ -1564,7 +1564,7 @@ mod tests {
             "flock -w 5 /tmp/merge.lock gh pr merge 7",
             "flock /tmp/merge.lock -c 'gh pr merge 7'",
             "caffeinate -i -t 60 gh pr merge 7",
-            "sudo -u kat GH_TOKEN=x gh pr merge 7",
+            "sudo -u robin GH_TOKEN=x gh pr merge 7",
             "find . -name x -exec gh pr merge 7 ';'",
             "find . -execdir echo {} ';' -exec gh pr merge {} +",
             "timeout 60 env -S 'flock /tmp/l -c \"gh pr merge 7\"'",

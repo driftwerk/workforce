@@ -1028,27 +1028,27 @@ mod tests {
         let other = serde_json::json!({ "workspace": "Other" });
         let trusted =
             |ctx: ApprovalRouteCtx<'_>| matches!(router.route(&ctx), ApprovalDecision::Trusted);
-        assert!(!trusted(trusting(&person, "kat", EXPLAIN, &acme, &tools)));
+        assert!(!trusted(trusting(&person, "robin", EXPLAIN, &acme, &tools)));
         let until = chrono::Utc::now() + chrono::Duration::hours(1);
         router
             .pending
             .grant_trust(
                 &Trust {
                     person: person.clone(),
-                    agent: "kat".into(),
+                    agent: "robin".into(),
                     tool: EXPLAIN.into(),
                     connection: Some("Acme".into()),
                 },
                 until,
             )
             .unwrap();
-        assert!(trusted(trusting(&person, "kat", EXPLAIN, &acme, &tools)));
+        assert!(trusted(trusting(&person, "robin", EXPLAIN, &acme, &tools)));
         let someone = Uuid::new_v4().to_string();
         for (user, agent, tool, input) in [
-            (someone.as_str(), "kat", EXPLAIN, &acme),
+            (someone.as_str(), "robin", EXPLAIN, &acme),
             (person.as_str(), "sam", EXPLAIN, &acme),
-            (person.as_str(), "kat", "books.explanation_update", &acme),
-            (person.as_str(), "kat", EXPLAIN, &other),
+            (person.as_str(), "robin", "books.explanation_update", &acme),
+            (person.as_str(), "robin", EXPLAIN, &other),
         ] {
             assert!(
                 !trusted(trusting(user, agent, tool, input, &tools)),
@@ -1058,14 +1058,14 @@ mod tests {
         assert!(
             !trusted(ApprovalRouteCtx {
                 input: &acme,
-                ..ctx(&person, "kat", EXPLAIN)
+                ..ctx(&person, "robin", EXPLAIN)
             }),
             "another gate holds it"
         );
         assert!(
             !trusted(trusting(
                 &person,
-                "kat",
+                "robin",
                 EXPLAIN,
                 &acme,
                 &books(Undo::Delete)
@@ -1103,7 +1103,7 @@ mod tests {
         let person = Uuid::new_v4().to_string();
         let tools = books(workforce_agent::tools::view::Undo::Undoable);
         let acme = serde_json::json!({ "workspace": "Acme" });
-        for agent in ["kat", "sam"] {
+        for agent in ["robin", "sam"] {
             f.router
                 .pending
                 .grant_trust(
@@ -1150,7 +1150,7 @@ mod tests {
         };
         let routed = workforce_agent::runner::with_desk(Some(scope), async {
             f.router
-                .route(&trusting(&person, "kat", EXPLAIN, &acme, &tools))
+                .route(&trusting(&person, "robin", EXPLAIN, &acme, &tools))
         })
         .await;
         assert!(matches!(routed, ApprovalDecision::Trusted));
@@ -1171,7 +1171,7 @@ mod tests {
             .grant_trust(
                 &Trust {
                     person: person.clone(),
-                    agent: "kat".into(),
+                    agent: "robin".into(),
                     tool: EXPLAIN.into(),
                     connection: Some("Acme".into()),
                 },
@@ -1183,7 +1183,7 @@ mod tests {
             CURRENT_USER_ID.scope(
                 person.clone(),
                 CURRENT_SESSION_KEY.scope("desk:s1".into(), async move {
-                    route_approval(Some(router), "kat", EXPLAIN, "books", acme, None, trust)
+                    route_approval(Some(router), "robin", EXPLAIN, "books", acme, None, trust)
                 }),
             )
         };

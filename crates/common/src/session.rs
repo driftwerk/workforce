@@ -7895,7 +7895,7 @@ mod tests {
 
     #[test]
     fn having_read_the_person_s_bank_follows_every_successor_and_a_save() {
-        let mut current = Session::new("desk", "u1", "kat");
+        let mut current = Session::new("desk", "u1", "robin");
         assert!(!current.read_personal());
         current.mark_read_personal();
         let next = current.successor().successor();
@@ -7909,7 +7909,7 @@ mod tests {
         let scopes = |names: &[&str]| -> crate::seal::Scopes {
             names.iter().map(|n| n.to_string()).collect()
         };
-        let mut current = Session::new("desk", "u1", "kat");
+        let mut current = Session::new("desk", "u1", "robin");
         assert!(current.read_scopes().is_empty());
         current.mark_read_personal();
         assert_eq!(
@@ -7917,7 +7917,7 @@ mod tests {
             scopes(&["bank"]),
             "read before scopes were kept"
         );
-        let mut fresh = Session::new("desk", "u1", "kat");
+        let mut fresh = Session::new("desk", "u1", "robin");
         fresh.mark_read_scopes(&scopes(&["private"]));
         assert!(fresh.read_personal());
         assert_eq!(fresh.read_scopes(), scopes(&["private"]));
