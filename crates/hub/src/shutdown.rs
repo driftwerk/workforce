@@ -59,6 +59,17 @@ impl Drop for Settling {
     }
 }
 
+/// Waits until nothing is settling, `within` at most: whether nothing is.
+pub async fn settled(within: Duration) -> bool {
+    tokio::time::timeout(within, async {
+        while settling() > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
 /// How long the drain waits for ended detached work to unwind.
 const DETACHED_GRACE: Duration = Duration::from_secs(5);
 
