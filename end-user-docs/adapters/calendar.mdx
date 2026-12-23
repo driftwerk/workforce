@@ -87,6 +87,8 @@ The Google Calendar adapter provides these tools:
 }
 ```
 
+Other options: `q` (free-text filter), `single_events` (expand recurring events, default true) and `order_by` (`startTime` or `updated`). `max_results` defaults to 25. Creating an event also accepts `send_updates` (`all`, `externalOnly` or `none`).
+
 ### Create an event
 
 ```json
@@ -168,5 +170,4 @@ google.setup(action='list')
 
 - [Google Drive adapter](/docs/adapters/drive)
 - [Google Gmail adapter](/docs/adapters/gmail)
-- [Google Sheets adapter](/docs/adapters/drive) {/* CURATOR: needs verification — check if Sheets has its own page or is part of Drive. */}
 - [Workforce CLI](/docs/cli) for command-line Google authentication
