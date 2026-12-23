@@ -21,7 +21,7 @@ const DESK: &str = "desk";
 
 /// The gateway's per-agent routes Desk calls by its paired device, each
 /// gated on the caller reaching the agent.
-const GATED: [&str; 12] = [
+const GATED: [&str; 15] = [
     "/api/agents/desk",
     "/api/agents/desk/reminders",
     "/api/agents/desk/tools",
@@ -34,6 +34,9 @@ const GATED: [&str; 12] = [
     "/api/agents/desk/memory/stats",
     "/api/agents/desk/memory/summary",
     "/api/agents/desk/slack",
+    "/api/agents/desk/config",
+    "/api/agents/desk/config/revisions",
+    "/api/agents/desk/config/revisions/1",
 ];
 
 /// A Desk hub: its local agent with no owner, the computer's owner (a
@@ -171,7 +174,11 @@ async fn the_owners_desk_reaches_desks_local_agent_once_it_is_theirs() {
 
     let reached = answers(&state, &mine).await;
     assert_eq!(not_found(&reached), Vec::<&str>::new(), "{reached:?}");
-    for route in ["/api/agents/desk", "/api/agents/desk/reminders"] {
+    for route in [
+        "/api/agents/desk",
+        "/api/agents/desk/reminders",
+        "/api/agents/desk/config",
+    ] {
         assert!(
             reached.contains(&(route, StatusCode::OK)),
             "{route}: {reached:?}"

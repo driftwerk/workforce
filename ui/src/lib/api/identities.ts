@@ -12,6 +12,18 @@ export interface Identity {
   updated_at?: string;
 }
 
+/** What a people picker shows; `email` and `status` only where the caller may
+ * read them. */
+export type Person = Pick<Identity, "id" | "display_name"> &
+  Partial<Pick<Identity, "email" | "status">>;
+
+export interface DirectoryResponse {
+  people: Person[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
 export interface IdentityListParams {
   limit: number;
   offset: number;
@@ -145,6 +157,9 @@ export const identitiesApi = {
     if (params.search) query.set("search", params.search);
     return gateway.get<IdentityListResponse>(`/api/identities?${query}`);
   },
+  /** Everyone's id and display name, for any signed-in person. */
+  directory: ({ limit, offset }: Pick<IdentityListParams, "limit" | "offset">) =>
+    gateway.get<DirectoryResponse>(`/api/identity/directory?limit=${limit}&offset=${offset}`),
   get: (id: string) => gateway.get<Identity>(`/api/identities/${id}`),
   create: (data: { display_name: string; email?: string; role?: string }) =>
     gateway.post<{ id: string; status: string }>("/api/identities", data),
