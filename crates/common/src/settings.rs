@@ -654,9 +654,9 @@ impl std::fmt::Debug for RemoteRunnerConfig {
             .field("ca_pem", &self.ca_pem.len())
             .field("cert_pem", &self.cert_pem.len())
             .field("key_pem", &"<redacted>")
-            .field("ca_file", &self.ca_file)
-            .field("cert_file", &self.cert_file)
-            .field("key_file", &self.key_file)
+            .field("ca_file", &printable_path(&self.ca_file))
+            .field("cert_file", &printable_path(&self.cert_file))
+            .field("key_file", &printable_path(&self.key_file))
             .finish()
     }
 }
@@ -675,6 +675,12 @@ impl RemoteRunnerConfig {
             ("cert_pem", &self.cert_pem, "cert_file", &self.cert_file),
             ("key_pem", &self.key_pem, "key_file", &self.key_file),
         ] {
+            // Refused here, before anything can say the path.
+            if named_file(file).is_some_and(|path| !is_path(path)) {
+                return Err(eyre::eyre!(
+                    "[exec.remote] {file_key} must be a file's path; the text itself goes in {key}"
+                ));
+            }
             match (!pem.trim().is_empty(), named_file(file).is_some()) {
                 (true, true) => {
                     return Err(eyre::eyre!(
@@ -736,6 +742,18 @@ fn named_file(file: &Option<String>) -> Option<&str> {
 
 fn is_pem(text: &str) -> bool {
     text.contains("-----BEGIN ")
+}
+
+/// Whether a `*_file` value can be a path, not the secret text put there by
+/// mistake: whole, or a piece of it.
+fn is_path(value: &str) -> bool {
+    !value.contains("-----") && !value.contains(['\n', '\r'])
+}
+
+/// A `*_file` value as it may be printed.
+fn printable_path(file: &Option<String>) -> Option<&str> {
+    file.as_deref()
+        .map(|value| if is_path(value) { value } else { "<redacted>" })
 }
 
 /// `[games]` — team-building games site configuration.
@@ -12206,13 +12224,13 @@ impl WorkforceConfig {
     }
 
     /// Resolve config paths that are meant to live beside the deployment
-    /// (`hub.data_dir`, the vault file/key and the `[exec.remote]` files) against the config file's own
-    /// directory when they are relative.
+    /// (`hub.data_dir`, the vault file/key and the `[exec.remote]` files)
+    /// against the config file's own directory when they are relative.
     ///
     /// A relative `data_dir = "./data"` otherwise resolves against the process
     /// CWD, which is fine for the hub (it runs from the app root) but wrong for
     /// any subprocess that loads the same `--config /app/workforce.toml` from a
-    /// different CWD. `coding.session` spawns `mcp-serve` with its CWD set to a
+    /// different CWD. An `mcp-serve` was once started with its CWD set to a
     /// code worktree; `./data/vault.enc` then resolved to `<worktree>/data`,
     /// where `Vault::open` created a fresh EMPTY vault — so every per-user skill
     /// credential vanished and jira/github/datadog/… all failed to load. This
@@ -13496,7 +13514,8 @@ oauth_system_prefix = ""
     fn a_remote_runner_file_that_cannot_be_used_is_named_without_its_contents() {
         let dir = remote_config_dir(REMOTE_FILES);
         let key = dir.path().join("certs/key.pem");
-        let unusable: [Option<&[u8]>; 3] = [Some(b"private-text"), Some(b"private-text \xff"), None];
+        let unusable: [Option<&[u8]>; 3] =
+            [Some(b"private-text"), Some(b"private-text \xff"), None];
         for contents in unusable {
             match contents {
                 Some(contents) => std::fs::write(&key, contents).unwrap(),
@@ -13508,6 +13527,30 @@ oauth_system_prefix = ""
                 "{err}"
             );
             assert!(!err.contains("private-text"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_remote_runner_key_put_where_its_path_goes_is_never_printed() {
+        for key in [
+            "-----BEGIN PRIVATE KEY-----\\nprivate-text\\n-----END PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----private-text",
+            "private-text\\nprivate-text",
+        ] {
+            let settings = format!(
+                "ca_file = \"certs/ca.pem\"\ncert_file = \"certs/hub.pem\"\nkey_file = \"{key}\"\n"
+            );
+            let err = format!(
+                "{:?}",
+                load_remote(&remote_config_dir(&settings)).unwrap_err()
+            );
+            assert!(err.contains("key_file") && err.contains("key_pem"), "{err}");
+            assert!(!err.contains("private-text"), "{err}");
+
+            let config = WorkforceConfig::from_toml(&remote_toml(&settings)).unwrap();
+            let printed = format!("{config:?}");
+            assert!(!printed.contains("private-text"), "the key was printed");
+            assert!(printed.contains("certs/hub.pem"), "a path is still shown");
         }
     }
 

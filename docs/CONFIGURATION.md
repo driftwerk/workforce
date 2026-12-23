@@ -895,7 +895,10 @@ key_file    = "/run/secrets/hub-key.pem" # the hub's private key
 
 `ca_pem`, `cert_pem` and `key_pem` take the PEM text itself instead, usually through `${VAR}`. Set one of each pair: both, or neither, is refused, and a blank value counts as unset. Relative paths are resolved against the config file's directory.
 
-The certificates are read whenever the config is loaded, by the hub and by every `workforce` command given this file, and a missing or unreadable one stops either. Prefer the files: a variable exported by a container's entrypoint reaches the hub but not a command run with `docker exec`. The hub's user must be able to read them, and nobody else needs to.
+The certificates are read whenever the config is loaded, by the hub and by the `workforce` commands given this file. The hub doesn't start without them, and a command that needs the config stops, naming the file. Prefer the files: a variable exported by a container's entrypoint reaches the hub but not a command run with `docker exec`.
+
+* The files must be owned by the user the hub runs as, with mode `0400` or `0600`. A key its group or anyone else can read is open to the commands agents run.
+* Keep them in place while the hub runs, as it loads the config again when agents change. After replacing them, restart the hub.
 
 ### `[skills]` — Skills System
 
