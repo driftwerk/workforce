@@ -1733,10 +1733,10 @@ pub enum SessionEvent {
     Planned(Vec<(String, workforce_common::channels::desk::PlanState)>),
 }
 
-/// What heads the person's follow-ups a run takes in mid-way: they never
-/// end its work, and are answered between its calls.
-pub const FOLLOW_UP: &str = "[FOLLOW-UP from the user, sent while you work: answer it now, \
-briefly, before your next call, then carry on with your current task, taking it into account]";
+/// What heads the follow-ups a run takes in mid-way: they never end its
+/// work, and what the person asks in them is answered between its calls.
+pub const FOLLOW_UP: &str = "[FOLLOW-UP, sent while you work: answer what the person asks in it \
+before your next call, then carry on with your current task, taking it into account]";
 
 /// A follow-up user message absorbed into a run, reported on [`RunResult`]
 /// so the hub can persist it into the session transcript.
@@ -14060,6 +14060,10 @@ mod tests {
         assert!(
             draft_pos < follow_pos,
             "follow-up must read as a reply to the draft"
+        );
+        assert!(
+            round2_texts[follow_pos].1.starts_with(FOLLOW_UP),
+            "it is answered between calls and the work carries on"
         );
     }
 

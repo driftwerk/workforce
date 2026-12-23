@@ -187,7 +187,7 @@ async fn answer(
         Some(REPLY_TOKENS),
         true,
     )));
-    let principal = service.background_principal(Some(person));
+    let principal = crate::desk_calls::principal(service, Some(person));
     let (response, served) = service
         .in_background(&principal, Route::Model(Some(&model)), call)
         .await?;
