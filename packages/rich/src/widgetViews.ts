@@ -41,7 +41,7 @@ export type Shown =
   | { kind: "waiting" }
   | { kind: "missing"; column: string }
   | { kind: "empty" }
-  | { kind: "custom" }
+  | { kind: "custom"; html: string }
   | { kind: "broken"; error: string }
   | { kind: "stat"; stat: StatShown }
   | { kind: "chart"; spec: ChartSpec; note?: string }
@@ -231,7 +231,7 @@ function flow(view: Extract<WidgetView, { kind: "flow" }>, rows: readonly Row[])
 /** What `view` shows of `frame`: nothing while it has no data, which column
  *  it lacks when its feed no longer gives one, else what to draw. */
 export function showPart(view: WidgetView, frame: FeedFrame | undefined): Shown {
-  if (view.kind === "custom") return { kind: "custom" };
+  if (view.kind === "custom") return { kind: "custom", html: view.html };
   if (!frame) return { kind: "waiting" };
   const missing = viewColumns(view).find((key) => !frame.columns.some((c) => c.key === key));
   if (missing !== undefined) return { kind: "missing", column: missing };

@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import { layoutDiagram } from "./diagramLayout";
-import { CHART_GOLDEN_CASES, GOLDEN_CASES, GOLDEN_METRICS, WIDGET_GOLDEN_CASES } from "./goldens";
+import { validateApp } from "./app";
+import { APP_GOLDEN_CASES, CHART_GOLDEN_CASES, GOLDEN_CASES, GOLDEN_METRICS, WIDGET_GOLDEN_CASES } from "./goldens";
 import { validateChart, validateDiagram } from "./spec";
 import { validateWidget } from "./widget";
 
@@ -30,6 +31,13 @@ const charts = corpus(
 
 const widgets = corpus(
   import.meta.glob("../../../fixtures/widgets/*.json", { eager: true }) as Record<
+    string,
+    { default: { input: unknown; result: unknown } }
+  >,
+);
+
+const apps = corpus(
+  import.meta.glob("../../../fixtures/apps/*.json", { eager: true }) as Record<
     string,
     { default: { input: unknown; result: unknown } }
   >,
@@ -110,6 +118,29 @@ describe("golden widget validation", () => {
     if (!result.ok) continue;
     it(`${name}'s normalised spec, as the hub keeps it, validates unchanged`, () => {
       expect(roundTrip(validateWidget(roundTrip(result.spec)))).toStrictEqual({ ok: true, spec: result.spec });
+    });
+  }
+});
+
+describe("golden app validation", () => {
+  it("has a committed fixture for every case", () => {
+    expect([...apps.keys()].sort()).toEqual(APP_GOLDEN_CASES.map((c) => c.name).sort());
+  });
+
+  for (const { name, input } of APP_GOLDEN_CASES) {
+    it(`${name} still validates exactly as committed`, () => {
+      const golden = apps.get(name);
+      expect(golden, `run \`npm run goldens\` to create ${name}.json`).toBeDefined();
+      expect(golden!.input).toStrictEqual(roundTrip(input));
+      expect(roundTrip(validateApp(input))).toStrictEqual(golden!.result);
+    });
+  }
+
+  for (const [name, golden] of apps) {
+    const result = golden.result as { ok: boolean; spec?: unknown };
+    if (!result.ok) continue;
+    it(`${name}'s normalised spec, as the hub keeps it, validates unchanged`, () => {
+      expect(roundTrip(validateApp(roundTrip(result.spec)))).toStrictEqual({ ok: true, spec: result.spec });
     });
   }
 });

@@ -192,8 +192,10 @@ pub fn runner() -> Option<Arc<dyn Runner>> {
     RUNNER.get().cloned()
 }
 
-/// Starts refreshing this hub's feeds with its agents until `cancel`.
+/// Starts refreshing this hub's feeds with its agents until `cancel`, and
+/// running its apps' actions with them.
 pub fn start(store: Arc<dyn LibraryStore>, agents: Arc<AgentRegistry>, cancel: CancellationToken) {
+    super::act::install(Arc::clone(&agents));
     let runner: Arc<dyn Runner> = Arc::clone(RUNNER.get_or_init(|| Arc::new(HubRunner(agents))));
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(PASS);

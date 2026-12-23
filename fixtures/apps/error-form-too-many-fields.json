@@ -1,0 +1,301 @@
+{
+  "input": {
+    "title": "Bank lines",
+    "parts": [
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "stat",
+          "value": "count"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "table",
+          "columns": [
+            "date",
+            "amount",
+            "id"
+          ]
+        }
+      }
+    ],
+    "actions": [
+      {
+        "name": "explain",
+        "label": "Explain",
+        "tool": "freeagent.explain_transaction",
+        "for": "form",
+        "form": {
+          "fields": [
+            {
+              "name": "f0",
+              "type": "text"
+            },
+            {
+              "name": "f1",
+              "type": "text"
+            },
+            {
+              "name": "f2",
+              "type": "text"
+            },
+            {
+              "name": "f3",
+              "type": "text"
+            },
+            {
+              "name": "f4",
+              "type": "text"
+            },
+            {
+              "name": "f5",
+              "type": "text"
+            },
+            {
+              "name": "f6",
+              "type": "text"
+            },
+            {
+              "name": "f7",
+              "type": "text"
+            },
+            {
+              "name": "f8",
+              "type": "text"
+            },
+            {
+              "name": "f9",
+              "type": "text"
+            },
+            {
+              "name": "f10",
+              "type": "text"
+            },
+            {
+              "name": "f11",
+              "type": "text"
+            },
+            {
+              "name": "f12",
+              "type": "text"
+            },
+            {
+              "name": "f13",
+              "type": "text"
+            },
+            {
+              "name": "f14",
+              "type": "text"
+            },
+            {
+              "name": "f15",
+              "type": "text"
+            },
+            {
+              "name": "f16",
+              "type": "text"
+            },
+            {
+              "name": "f17",
+              "type": "text"
+            },
+            {
+              "name": "f18",
+              "type": "text"
+            },
+            {
+              "name": "f19",
+              "type": "text"
+            },
+            {
+              "name": "f20",
+              "type": "text"
+            },
+            {
+              "name": "f21",
+              "type": "text"
+            },
+            {
+              "name": "f22",
+              "type": "text"
+            },
+            {
+              "name": "f23",
+              "type": "text"
+            },
+            {
+              "name": "f24",
+              "type": "text"
+            },
+            {
+              "name": "f25",
+              "type": "text"
+            },
+            {
+              "name": "f26",
+              "type": "text"
+            },
+            {
+              "name": "f27",
+              "type": "text"
+            },
+            {
+              "name": "f28",
+              "type": "text"
+            },
+            {
+              "name": "f29",
+              "type": "text"
+            },
+            {
+              "name": "f30",
+              "type": "text"
+            },
+            {
+              "name": "f31",
+              "type": "text"
+            },
+            {
+              "name": "f32",
+              "type": "text"
+            },
+            {
+              "name": "f33",
+              "type": "text"
+            },
+            {
+              "name": "f34",
+              "type": "text"
+            },
+            {
+              "name": "f35",
+              "type": "text"
+            },
+            {
+              "name": "f36",
+              "type": "text"
+            },
+            {
+              "name": "f37",
+              "type": "text"
+            },
+            {
+              "name": "f38",
+              "type": "text"
+            },
+            {
+              "name": "f39",
+              "type": "text"
+            },
+            {
+              "name": "f40",
+              "type": "text"
+            },
+            {
+              "name": "f41",
+              "type": "text"
+            },
+            {
+              "name": "f42",
+              "type": "text"
+            },
+            {
+              "name": "f43",
+              "type": "text"
+            },
+            {
+              "name": "f44",
+              "type": "text"
+            },
+            {
+              "name": "f45",
+              "type": "text"
+            },
+            {
+              "name": "f46",
+              "type": "text"
+            },
+            {
+              "name": "f47",
+              "type": "text"
+            },
+            {
+              "name": "f48",
+              "type": "text"
+            },
+            {
+              "name": "f49",
+              "type": "text"
+            },
+            {
+              "name": "f50",
+              "type": "text"
+            },
+            {
+              "name": "f51",
+              "type": "text"
+            },
+            {
+              "name": "f52",
+              "type": "text"
+            },
+            {
+              "name": "f53",
+              "type": "text"
+            },
+            {
+              "name": "f54",
+              "type": "text"
+            },
+            {
+              "name": "f55",
+              "type": "text"
+            },
+            {
+              "name": "f56",
+              "type": "text"
+            },
+            {
+              "name": "f57",
+              "type": "text"
+            },
+            {
+              "name": "f58",
+              "type": "text"
+            },
+            {
+              "name": "f59",
+              "type": "text"
+            },
+            {
+              "name": "f60",
+              "type": "text"
+            },
+            {
+              "name": "f61",
+              "type": "text"
+            },
+            {
+              "name": "f62",
+              "type": "text"
+            },
+            {
+              "name": "f63",
+              "type": "text"
+            },
+            {
+              "name": "f64",
+              "type": "text"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "result": {
+    "ok": false,
+    "error": "action 1: a form asks for at most 64 fields"
+  }
+}

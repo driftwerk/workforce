@@ -11,7 +11,8 @@ use uuid::Uuid;
 use super::builtin::{self, Stream, Streams};
 use super::dashboard::{Follow, Placement, Plan, Preset};
 use super::{
-    feed, widget, Clash, Dashboard, Entry, Filter, Kind, LibraryStore, Placed, Snapshot, Status,
+    app, feed, widget, Clash, Dashboard, Entry, Filter, Kind, LibraryStore, Placed, Snapshot,
+    Status,
 };
 
 /// How long a read keeps a feed watched: Desk reads again well before.
@@ -132,8 +133,31 @@ fn feed_wire(id: Uuid, feeds: &[(Entry, Value)]) -> Value {
     wire
 }
 
+/// What an app's actions run: each one's label, tool, what it's run on, and
+/// whether it can be undone.
+fn actions_wired(spec: &Value) -> Vec<Value> {
+    app::validate(spec)
+        .map(|app| {
+            app.actions
+                .iter()
+                .map(|action| {
+                    json!({
+                        "kind": "action",
+                        "name": action.name,
+                        "label": action.label,
+                        "tool": action.tool,
+                        "for": action.binds,
+                        "undo": action.undo.as_ref().map(|u| &u.tool),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// What `entry` reads with: a feed's tool and its inputs, the hub's own
-/// stream, or the feed of another hub's it's linked to; a widget's feeds.
+/// stream, or the feed of another hub's it's linked to; a widget's feeds;
+/// an app's feeds and actions.
 fn wired(entry: &Entry, spec: &Value, feeds: &[(Entry, Value)]) -> Vec<Value> {
     if let (Kind::Feed, Some(link)) = (entry.kind, feed::linked(spec)) {
         return vec![json!({ "kind": "linked", "hub": link.hub, "feed": link.feed })];
@@ -158,6 +182,10 @@ fn wired(entry: &Entry, spec: &Value, feeds: &[(Entry, Value)]) -> Vec<Value> {
         (Kind::Widget | Kind::App, _) => reads(entry.kind, spec)
             .into_iter()
             .map(|id| feed_wire(id, feeds))
+            .chain(match entry.kind {
+                Kind::App => actions_wired(spec),
+                _ => Vec::new(),
+            })
             .collect(),
     }
 }
@@ -491,8 +519,8 @@ pub async fn read_feeds(
 }
 
 /// The owner publishes `version` of entry `id` (its latest when none), or
-/// takes it back to draft. A feed's inputs and a widget's feeds are
-/// checked again, as the version published may read others than the one
+/// takes it back to draft. A feed's inputs and a widget's or an app's
+/// feeds are checked again, as the version published may read others than the one
 /// live now, and its feeds may have changed since it was saved.
 pub async fn publish(
     store: &dyn LibraryStore,
@@ -520,7 +548,7 @@ pub async fn publish(
             entry.name, entry.head
         )));
     }
-    if let (Kind::Widget, Some(v)) = (entry.kind, version) {
+    if let (Kind::Widget | Kind::App, Some(v)) = (entry.kind, version) {
         let spec = store
             .version(id, v)
             .await

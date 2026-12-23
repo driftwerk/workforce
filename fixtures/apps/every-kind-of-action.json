@@ -1,0 +1,172 @@
+{
+  "input": {
+    "title": "Bank lines",
+    "parts": [
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "stat",
+          "value": "count"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "table",
+          "columns": [
+            "date",
+            "amount",
+            "id"
+          ]
+        }
+      }
+    ],
+    "actions": [
+      {
+        "name": "explain",
+        "label": "Explain",
+        "tool": "freeagent.explain_transaction",
+        "for": "picked",
+        "args": {
+          "id": "{row.id}",
+          "note": "Paid on {row.date}"
+        },
+        "undo": {
+          "tool": "freeagent.unexplain_transaction",
+          "args": {
+            "id": "{row.id}",
+            "was": "{result.explanation}"
+          }
+        }
+      },
+      {
+        "name": "one",
+        "label": "  Explain this one  ",
+        "tool": "freeagent.explain_transaction",
+        "for": "row",
+        "part": 2,
+        "args": {
+          "id": "{row.id}"
+        }
+      },
+      {
+        "name": "refresh",
+        "label": "Look again",
+        "tool": "freeagent.sync",
+        "for": "none"
+      },
+      {
+        "name": "ask",
+        "label": "Add a note",
+        "tool": "freeagent.note",
+        "for": "form",
+        "form": {
+          "fields": [
+            {
+              "name": "note",
+              "label": "Note",
+              "type": "textarea",
+              "required": true
+            }
+          ],
+          "submit_label": "Add"
+        },
+        "args": {
+          "note": "{form.note}",
+          "plain": 4
+        },
+        "part": 1
+      }
+    ]
+  },
+  "result": {
+    "ok": true,
+    "spec": {
+      "title": "Bank lines",
+      "parts": [
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "stat",
+            "value": "count"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "table",
+            "columns": [
+              {
+                "key": "date"
+              },
+              {
+                "key": "amount"
+              },
+              {
+                "key": "id"
+              }
+            ]
+          }
+        }
+      ],
+      "actions": [
+        {
+          "name": "explain",
+          "label": "Explain",
+          "tool": "freeagent.explain_transaction",
+          "for": "picked",
+          "part": 2,
+          "args": {
+            "id": "{row.id}",
+            "note": "Paid on {row.date}"
+          },
+          "undo": {
+            "tool": "freeagent.unexplain_transaction",
+            "args": {
+              "id": "{row.id}",
+              "was": "{result.explanation}"
+            }
+          }
+        },
+        {
+          "name": "one",
+          "label": "Explain this one",
+          "tool": "freeagent.explain_transaction",
+          "for": "row",
+          "part": 2,
+          "args": {
+            "id": "{row.id}"
+          }
+        },
+        {
+          "name": "refresh",
+          "label": "Look again",
+          "tool": "freeagent.sync",
+          "for": "none",
+          "args": {}
+        },
+        {
+          "name": "ask",
+          "label": "Add a note",
+          "tool": "freeagent.note",
+          "for": "form",
+          "args": {
+            "note": "{form.note}",
+            "plain": 4
+          },
+          "form": {
+            "fields": [
+              {
+                "name": "note",
+                "label": "Note",
+                "type": "textarea",
+                "required": true
+              }
+            ],
+            "submit_label": "Add"
+          }
+        }
+      ]
+    }
+  }
+}

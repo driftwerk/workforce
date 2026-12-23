@@ -17,8 +17,8 @@ use workforce_common::channels::desk::DeskSignal;
 use super::dashboard::{Area, Follow, Placement, Plan, Rect, DESK_THEME, HERE};
 use super::frame::{self, Column, ColumnType, Frame};
 use super::{
-    Clash, Dashboard, Draft, Due, Entry, Filter, Kind, LibraryStore, Placed, Refused, Settled,
-    Snapshot, Version,
+    ActionLog, Call, Clash, Dashboard, Draft, Due, Entry, Filter, Kind, LibraryStore, Placed,
+    Refused, Settled, Snapshot, Version,
 };
 use crate::identity_lifecycle::OwnedRows;
 
@@ -436,6 +436,28 @@ impl LibraryStore for Builtins {
 
     async fn settle(&self, feed: Uuid, version: i32, settled: &Settled) -> Result<bool> {
         self.0.settle(feed, version, settled).await
+    }
+
+    async fn due_now(&self, feeds: &[Uuid], at: DateTime<Utc>) -> Result<()> {
+        self.0.due_now(&kept(feeds), at).await
+    }
+
+    async fn log_action(&self, log: &ActionLog) -> Result<()> {
+        self.0.log_action(log).await
+    }
+
+    async fn claim_undo(
+        &self,
+        owner: &str,
+        id: Uuid,
+        since: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> Result<Option<ActionLog>> {
+        self.0.claim_undo(owner, id, since, at).await
+    }
+
+    async fn undo_left(&self, id: Uuid, left: &[Call]) -> Result<()> {
+        self.0.undo_left(id, left).await
     }
 
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {

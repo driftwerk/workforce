@@ -1,0 +1,16 @@
+{
+  "input": {
+    "parts": [],
+    "actions": [
+      {
+        "name": "explain",
+        "label": "Explain",
+        "tool": "freeagent.explain_transaction"
+      }
+    ]
+  },
+  "result": {
+    "ok": false,
+    "error": "a widget needs \"parts\", at least one"
+  }
+}

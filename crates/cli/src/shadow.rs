@@ -322,6 +322,78 @@ mod tests {
         assert!(said.contains("already has"), "{said}");
     }
 
+    /// Every subcommand loads a config whose worker certificates are files,
+    /// with nothing in its environment: each gets as far as finding that
+    /// nothing is shadowed. With a file gone, each stops at naming it.
+    #[tokio::test]
+    async fn every_command_loads_a_config_whose_worker_certificates_are_files() {
+        fn commands(config: &Path) -> Vec<ShadowCommand> {
+            let config = config.to_path_buf();
+            let mut all = vec![
+                ShadowCommand::Status {
+                    config: config.clone(),
+                    hub: None,
+                    token: None,
+                },
+                ShadowCommand::Pause {
+                    config: config.clone(),
+                },
+                ShadowCommand::Resume {
+                    config: config.clone(),
+                },
+                ShadowCommand::Report {
+                    config: config.clone(),
+                    store: "memories".into(),
+                    week: None,
+                    json: false,
+                },
+            ];
+            for store in [ShadowedStore::Memories, ShadowedStore::Artifacts] {
+                all.push(ShadowCommand::Promote {
+                    store,
+                    config: config.clone(),
+                    accept_too_few: false,
+                });
+                all.push(ShadowCommand::Rollback {
+                    store,
+                    config: config.clone(),
+                });
+            }
+            all
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workforce.toml");
+        std::fs::write(
+            &path,
+            "[exec.remote]\naddr = \"worker:7444\"\nserver_name = \"worker\"\n\
+             ca_file = \"ca.pem\"\ncert_file = \"hub.pem\"\nkey_file = \"hub-key.pem\"\n",
+        )
+        .unwrap();
+        for name in ["ca.pem", "hub.pem", "hub-key.pem"] {
+            std::fs::write(dir.path().join(name), "-----BEGIN TEST-----\n").unwrap();
+        }
+        for (i, command) in commands(&path).into_iter().enumerate() {
+            let changes_a_store = matches!(
+                command,
+                ShadowCommand::Promote { .. } | ShadowCommand::Rollback { .. }
+            );
+            match handle(command).await {
+                Ok(()) => assert!(!changes_a_store, "command {i} had nothing to change"),
+                Err(e) => assert!(!format!("{e:?}").contains("[exec.remote]"), "{e:?}"),
+            }
+        }
+
+        std::fs::remove_file(dir.path().join("hub-key.pem")).unwrap();
+        for command in commands(&path) {
+            let err = format!("{:?}", handle(command).await.unwrap_err());
+            assert!(
+                err.contains("[exec.remote] key_file") && err.contains("hub-key.pem"),
+                "{err}"
+            );
+        }
+    }
+
     /// `--hub` reads health with the gateway token, as a bearer.
     #[test]
     fn health_is_read_with_the_token() {
