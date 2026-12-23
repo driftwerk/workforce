@@ -728,15 +728,19 @@ async fn a_thread_is_let_go_once_when_its_person_no_longer_has_the_boss_in_slack
         for _ in 0..2 {
             assert_eq!(s.heard(&thread, "9.1", SLACK_USER, wrote).await, None);
         }
-        let told: Vec<_> = s
-            .slack
-            .sent()
-            .into_iter()
-            .filter(|(_, t, text)| {
-                t.as_deref() == Some(thread.as_str())
-                    && text.contains("no longer our Desk conversation")
-            })
-            .collect();
+        let told = eventually("told", async || {
+            let told: Vec<_> = s
+                .slack
+                .sent()
+                .into_iter()
+                .filter(|(_, t, text)| {
+                    t.as_deref() == Some(thread.as_str())
+                        && text.contains("no longer our Desk conversation")
+                })
+                .collect();
+            (!told.is_empty()).then_some(told)
+        })
+        .await;
         assert_eq!(told.len(), 1, "told once: {told:?}");
         assert_eq!(s.store.slack_thread(s.c.id).await.unwrap(), None);
         assert!(s.persons().await.is_empty());
@@ -1458,6 +1462,23 @@ async fn what_is_done_while_the_agent_starts_waits_for_it() {
         );
         let sent = restarting.slack.sent();
         assert_eq!(sent.len(), 1, "told once: {sent:?}");
+
+        // Gone again, though nothing was done while it was back.
+        restarting.crew.state.registry.remove("desk").unwrap();
+        restarting
+            .crew
+            .state
+            .registry
+            .load_failed(&config, "its folder is gone".into());
+        dispatching
+            .actions
+            .send(typed(Some(&thread), "9.6", "still there?"))
+            .await
+            .unwrap();
+        eventually("told of this time too", async || {
+            (restarting.slack.sent().len() == 2).then_some(())
+        })
+        .await;
     })
     .await;
 }
@@ -1563,16 +1584,9 @@ async fn words_shown_but_not_given_when_a_hub_died_are_given_whole() {
             c.pause.map(|p| p.why)
         };
 
-        for pressed_since in [false, true] {
-            // As the hub that died left it: the row and what was said of
-            // the files kept, the notice not, and its claim lapsed.
-            let untold = "DELETE FROM boss.inbox WHERE conversation = $1 AND source = 'slack'";
-            assert_eq!(s.sql(untold).await, 1);
-            if !pressed_since {
-                s.store.pause(s.c.id, PauseWhy::Stop, None).await.unwrap();
-            }
-            let id = format!("{WORKSPACE}:{DM}:9.1");
-            let line = NewSlackLine {
+        let left = |ts: &str| {
+            let id = format!("{WORKSPACE}:{DM}:{ts}");
+            NewSlackLine {
                 conversation: s.c.id,
                 key: id.clone(),
                 said_at: chrono::Utc::now(),
@@ -1584,8 +1598,17 @@ async fn words_shown_but_not_given_when_a_hub_died_are_given_whole() {
                     text: "see attached".into(),
                     files: files.to_vec(),
                 },
-            };
-            assert!(s.store.put_line(&line).await.unwrap());
+            }
+        };
+        for pressed_since in [false, true] {
+            // As the hub that died left it: the row and what was said of
+            // the files kept, the notice not, and its claim lapsed.
+            let untold = "DELETE FROM boss.inbox WHERE conversation = $1 AND source = 'slack'";
+            assert_eq!(s.sql(untold).await, 1);
+            if !pressed_since {
+                s.store.pause(s.c.id, PauseWhy::Stop, None).await.unwrap();
+            }
+            assert!(s.store.put_line(&left("9.1")).await.unwrap());
             let (died, hold) = (Uuid::new_v4(), Duration::from_secs(60));
             let taken = s
                 .store
@@ -1594,7 +1617,11 @@ async fn words_shown_but_not_given_when_a_hub_died_are_given_whole() {
                 .unwrap()
                 .unwrap();
             let missed = ["`clip.mov` was not downloaded.".to_string()];
-            assert!(s.store.note_line(taken.id, died, &missed).await.unwrap());
+            assert!(s
+                .store
+                .note_line(taken.id, died, &missed, None)
+                .await
+                .unwrap());
             if pressed_since {
                 s.store.pause(s.c.id, PauseWhy::Stop, None).await.unwrap();
             }
@@ -1608,6 +1635,33 @@ async fn words_shown_but_not_given_when_a_hub_died_are_given_whole() {
             let stopped = pressed_since.then_some(PauseWhy::Stop);
             assert_eq!(paused().await, stopped);
         }
+
+        // One that died before the row was kept left what it had fetched.
+        let shot = crate::boss::person::kept(
+            s.overseer.sessions.as_ref(),
+            &s.c,
+            &format!("{WORKSPACE}:{DM}:9.1"),
+        )
+        .unwrap();
+        assert_eq!(shot.len(), 1, "{shot:?}");
+        assert!(s.store.put_line(&left("9.2")).await.unwrap());
+        let (died, hold) = (Uuid::new_v4(), Duration::from_secs(60));
+        let taken = s
+            .store
+            .take_line(s.c.id, died, hold)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(s
+            .store
+            .note_line(taken.id, died, &[], Some(&shot))
+            .await
+            .unwrap());
+        s.lapse().await;
+        s.sweeps().await;
+        let said = s.all_given(2).await;
+        assert!(said[1].contains(r#""shot.png""#), "{said:?}");
+
         assert_eq!(s.slack.fetches(), fetched, "nothing fetched again");
         assert_eq!(s.rows(&format!("{WORKSPACE}:{DM}:9.1")).len(), 1);
     })
@@ -1752,14 +1806,13 @@ async fn what_is_done_while_its_person_cant_be_read_is_said_not_to_be_kept() {
             .await
             .unwrap();
         dispatching.finish().await;
-        eventually("asked to say it again", async || {
-            s.slack
-                .sent()
-                .iter()
-                .any(|(_, _, text)| text.contains("send it again"))
-                .then_some(())
-        })
-        .await;
+        assert!(crate::shutdown::settled(Duration::from_secs(10)).await);
+        let sent = s.slack.sent();
+        assert!(
+            sent.iter()
+                .any(|(_, _, text)| text.contains("send it again")),
+            "a stopping hub says so before it goes: {sent:?}"
+        );
     })
     .await;
 }

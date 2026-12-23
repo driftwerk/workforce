@@ -7,7 +7,7 @@ use eyre::{eyre, Result};
 use parking_lot::Mutex;
 use uuid::Uuid;
 use workforce_common::channels::desk::Weight;
-use workforce_common::session::reassigned_channel;
+use workforce_common::session::{reassigned_channel, SessionAttachment};
 
 use super::{
     owned_by, BossStore, ChannelState, Charge, Child, Conversation, Held, HeldKind, Holder,
@@ -1888,6 +1888,7 @@ impl BossStore for MemoryBossStore {
             id,
             line: line.clone(),
             missed: None,
+            fetched: None,
             tries: 0,
             taken_in_at: Utc::now(),
             unfetched_since: None,
@@ -1947,12 +1948,19 @@ impl BossStore for MemoryBossStore {
         Ok(Some(*begun))
     }
 
-    async fn note_line(&self, id: i64, holder: Uuid, missed: &[String]) -> Result<bool> {
+    async fn note_line(
+        &self,
+        id: i64,
+        holder: Uuid,
+        missed: &[String],
+        fetched: Option<&[SessionAttachment]>,
+    ) -> Result<bool> {
         let mut rows = self.rows.lock();
         let Some((line, _)) = rows.claimed(id, holder) else {
             return Ok(false);
         };
         line.missed = Some(missed.to_vec());
+        line.fetched = fetched.map(<[_]>::to_vec);
         Ok(true)
     }
 

@@ -6,7 +6,8 @@
 --
 -- `done` holds the person's words with secrets replaced and identifiers
 -- masked, as the inbox keeps them, and Slack's description of each file
--- (its name and where Slack keeps it), never its content.
+-- (its name and where Slack keeps it); `fetched` names those already kept
+-- in the artifact store. Neither holds a file's content.
 --
 -- A new table: no lock on anything that exists.
 CREATE TABLE IF NOT EXISTS slack_line (
@@ -19,6 +20,7 @@ CREATE TABLE IF NOT EXISTS slack_line (
     thread          TEXT NOT NULL,
     done            JSONB NOT NULL,
     missed          JSONB,
+    fetched         JSONB,
     tries           INT NOT NULL DEFAULT 0,
     fetches         INT NOT NULL DEFAULT 0,
     taken_in_at     TIMESTAMPTZ NOT NULL DEFAULT now(),

@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use workforce_common::channels::desk::Weight;
 use workforce_common::channels::SharedFile;
+use workforce_common::session::SessionAttachment;
 use workforce_common::settings::WorkforceConfig;
 use workforce_core::text_enum;
 
@@ -599,13 +600,16 @@ pub struct NewSlackLine {
 }
 
 /// A [`NewSlackLine`] kept, claimed by `holder` to be given.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SlackLine {
     pub id: i64,
     pub line: NewSlackLine,
     /// What the conversation is to be told of its files that it can't see,
     /// once they were fetched.
     pub missed: Option<Vec<String>>,
+    /// Those of its files it can see, once they were fetched and are held by
+    /// reference.
+    pub fetched: Option<Vec<SessionAttachment>>,
     /// How often it was claimed, this time included.
     pub tries: i32,
     pub taken_in_at: DateTime<Utc>,
@@ -1025,8 +1029,15 @@ pub trait BossStore: Send + Sync {
     /// included. `None` when `holder` no longer claims it.
     async fn fetching_line(&self, id: i64, holder: Uuid) -> Result<Option<i32>>;
     /// Keeps what the conversation is to be told of the files of the line
-    /// `id` it can't see; whether `holder` still claims it.
-    async fn note_line(&self, id: i64, holder: Uuid, missed: &[String]) -> Result<bool>;
+    /// `id` it can't see, and the `fetched` ones, each held by reference;
+    /// whether `holder` still claims it.
+    async fn note_line(
+        &self,
+        id: i64,
+        holder: Uuid,
+        missed: &[String],
+        fetched: Option<&[SessionAttachment]>,
+    ) -> Result<bool>;
     /// Lets `holder`'s claim on the line `id` go, its try not counted, nor
     /// the fetching it had begun: `unreached` when Slack couldn't be reached
     /// for its files, so none was. Whether

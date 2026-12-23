@@ -1749,7 +1749,15 @@ pub(super) async fn slack_line(store: &dyn BossStore) {
     }
     assert_eq!(store.fetching_line(taken.id, two).await.unwrap(), None);
     let missed = ["shot.png is missing".to_string()];
-    assert!(store.note_line(taken.id, one, &missed).await.unwrap());
+    let shot = [SessionAttachment::from_artifact(
+        "shot.png",
+        "image/png",
+        "a1",
+    )];
+    assert!(store
+        .note_line(taken.id, one, &missed, Some(&shot))
+        .await
+        .unwrap());
     assert!(store.leave_line(taken.id, one, true).await.unwrap());
     assert!(!store.leave_line(taken.id, one, true).await.unwrap());
     assert!(waiting().await, "let go");
@@ -1762,12 +1770,13 @@ pub(super) async fn slack_line(store: &dyn BossStore) {
         .unwrap();
     assert_eq!(lapsing.tries, 1, "a try left isn't counted");
     assert_eq!(lapsing.missed.as_deref(), Some(&missed[..]));
+    assert_eq!(lapsing.fetched.as_deref(), Some(&shot[..]));
     assert!(lapsing.unfetched_since.is_some());
     assert!(!store.renew_line(taken.id, one, lease).await.unwrap());
     let retaken = store.take_line(c, two, lease).await.unwrap().unwrap();
     assert_eq!((retaken.id, retaken.tries), (taken.id, 2));
     assert!(!store.renew_line(taken.id, one, lease).await.unwrap());
-    assert!(!store.note_line(taken.id, one, &[]).await.unwrap());
+    assert!(!store.note_line(taken.id, one, &[], None).await.unwrap());
     assert!(!store.leave_line(taken.id, one, false).await.unwrap());
     assert!(!store.drop_line(taken.id, one).await.unwrap());
     assert!(store.renew_line(taken.id, two, lease).await.unwrap());

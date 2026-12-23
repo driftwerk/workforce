@@ -7,7 +7,7 @@ use eyre::{eyre, Context, Result};
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{GenericClient, Row, Transaction};
 use uuid::Uuid;
-use workforce_common::session::reassigned_channel;
+use workforce_common::session::{reassigned_channel, SessionAttachment};
 use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
@@ -415,6 +415,10 @@ fn slack_line_of(row: &Row) -> Result<SlackLine> {
         },
         missed: row
             .try_get::<_, Option<serde_json::Value>>("missed")?
+            .map(serde_json::from_value)
+            .transpose()?,
+        fetched: row
+            .try_get::<_, Option<serde_json::Value>>("fetched")?
             .map(serde_json::from_value)
             .transpose()?,
         tries: row.try_get("tries")?,
@@ -2234,11 +2238,19 @@ impl BossStore for PostgresBossStore {
         Ok(begun.map(|row| row.try_get(0)).transpose()?)
     }
 
-    async fn note_line(&self, id: i64, holder: Uuid, missed: &[String]) -> Result<bool> {
+    async fn note_line(
+        &self,
+        id: i64,
+        holder: Uuid,
+        missed: &[String],
+        fetched: Option<&[SessionAttachment]>,
+    ) -> Result<bool> {
+        let missed = serde_json::to_value(missed)?;
+        let fetched = fetched.map(serde_json::to_value).transpose()?;
         Ok(self
             .changed(
-                "UPDATE slack_line SET missed = $3 WHERE id = $1 AND holder = $2",
-                &[&id, &holder, &serde_json::to_value(missed)?],
+                "UPDATE slack_line SET missed = $3, fetched = $4 WHERE id = $1 AND holder = $2",
+                &[&id, &holder, &missed, &fetched],
             )
             .await?
             == 1)

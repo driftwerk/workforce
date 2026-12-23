@@ -1,5 +1,5 @@
-//! What people do in Slack DM threads, ahead of everything else Slack sends:
-//! a boss's conversation may be had in one, and what its person does there
+//! What Slack sends, in order, ahead of the dispatch loop: a boss's
+//! conversation may be had in a DM's thread, and what its person does there
 //! is kept for the boss ([`crate::boss::slack`]) before the next event is
 //! read, never waiting behind another person's turn. A stopping hub still
 //! keeps it. What isn't a boss's goes on to the dispatch loop as it came.
@@ -8,7 +8,7 @@ use super::*;
 use crate::boss::slack::{At, Bound, Change};
 use workforce_common::channels::SharedFile;
 
-/// What the threads' loop reads of the hub, as the dispatch loop does.
+/// What the loop ahead of the dispatch loop reads of the hub, as the dispatch loop does.
 pub(super) struct Threads {
     pub registry: Arc<AgentRegistry>,
     pub bindings: HashMap<String, String>,
@@ -25,20 +25,22 @@ pub(super) struct Threads {
     /// Which hub task says what a message is answered with, when Slack gives
     /// it to more than one.
     pub claims: Option<Arc<dyn SlackMessageClaimer>>,
-    /// The conversations whose boss wasn't live when last heard in.
+    /// The conversations whose boss is waited for.
     pub away: Arc<parking_lot::Mutex<HashMap<uuid::Uuid, Away>>>,
     /// Cancelled once the sockets are closed: what is left is dealt with at
     /// once, asking Slack nothing.
     pub finish: tokio_util::sync::CancellationToken,
 }
 
-/// How a boss that isn't live is waited for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Away {
-    /// It is, for its person to be told if it isn't back.
-    Waiting,
-    /// Its person was told: once is enough.
-    Told,
+/// A boss that isn't live, waited for since something was done in its
+/// conversation.
+#[derive(Default)]
+pub(super) struct Away {
+    /// What its person can be told through, once something this hub task
+    /// answers was done there.
+    surface: Option<Arc<dyn ChannelSurface>>,
+    /// Whether they were: once is enough.
+    told: bool,
 }
 
 /// How long Slack is given to say whether a sender is from outside, before
@@ -47,7 +49,7 @@ const ORIGIN_WITHIN: Duration = Duration::from_secs(5);
 
 /// The thread `action` was done in, when it is one a boss's conversation
 /// could be had in: words in a DM's thread, or a change of a message in one.
-pub(super) fn thread_of(action: &SlackAction) -> Option<At<'_>> {
+fn thread_of(action: &SlackAction) -> Option<At<'_>> {
     let (workspace, channel, user, thread) = match action {
         SlackAction::ProcessMessage {
             workspace_id,
@@ -88,6 +90,8 @@ pub(super) fn thread_of(action: &SlackAction) -> Option<At<'_>> {
 /// How long an agent that is starting is waited for before its person is
 /// told it isn't back.
 const BACK_WITHIN: Duration = Duration::from_secs(60);
+/// How long after a wait for it another is begun.
+const LOOKED_AGAIN: Duration = Duration::from_secs(5);
 /// What the person is told once a boss that isn't live hasn't come back.
 const NOT_BACK: &str = "_Your boss isn't available right now. What you do here is kept for up to 30 days, and reaches it once it is back._";
 
@@ -275,8 +279,13 @@ impl Threads {
     ) -> Result<Option<String>, Refused> {
         let thread = Some(at.thread.to_string());
         let pairing = self.channel_pairing.as_ref();
-        if !pairing_allows(pairing, surface, at.channel, at.user, thread.clone()) {
-            return Err(Refused::Answered);
+        match pairing_allows(pairing, surface, at.channel, at.user, thread.clone()) {
+            Ok(true) => {}
+            Ok(false) => return Err(Refused::Answered),
+            Err(e) => {
+                warn!(user = %at.user, error = %format!("{e:#}"), "whether someone may write in a boss's Slack thread couldn't be read: they are asked to say it again");
+                return Err(Refused::Unread(crate::boss::person::UNKEPT.into()));
+            }
         }
         // The person a boss has is known already, so none is made here.
         let known = self
@@ -400,33 +409,38 @@ impl Threads {
         }
         let id = bound.conversation();
         if bound.is_live() {
-            self.away.lock().remove(&id);
             tokio::spawn(bound.give());
             return;
         }
-        // Whoever waits already gives this too.
-        let was = self.away.lock().insert(id, Away::Waiting);
-        if was == Some(Away::Waiting) {
-            return;
-        }
-        let away = Arc::clone(&self.away);
-        let surface = surface.cloned();
-        let (channel, thread) = (at.channel.to_string(), at.thread.to_string());
-        tokio::spawn(async move {
-            if bound.given_once_back(BACK_WITHIN).await {
-                away.lock().remove(&id);
+        {
+            // Whoever waits already gives this too, and may now have what to
+            // tell its person through.
+            let mut away = self.away.lock();
+            let waited = away.contains_key(&id);
+            let boss = away.entry(id).or_default();
+            if boss.surface.is_none() {
+                boss.surface = surface.cloned();
+            }
+            if waited {
                 return;
             }
-            // Told only if someone could be: else the next event's is.
-            let mut told = was;
-            if let (None, Some(surface)) = (was, surface) {
-                answer_apart(&surface, &channel, Some(thread), NOT_BACK.to_string());
-                told = Some(Away::Told);
+        }
+        let away = Arc::clone(&self.away);
+        let (channel, thread) = (at.channel.to_string(), at.thread.to_string());
+        tokio::spawn(async move {
+            while !bound.back(BACK_WITHIN).await {
+                let untold = away.lock().get_mut(&id).and_then(|boss| {
+                    let surface = boss.surface.clone().filter(|_| !boss.told)?;
+                    boss.told = true;
+                    Some(surface)
+                });
+                if let Some(surface) = untold {
+                    answer_apart(&surface, &channel, Some(thread.clone()), NOT_BACK.into());
+                }
+                tokio::time::sleep(LOOKED_AGAIN).await;
             }
-            match told {
-                Some(told) => away.lock().insert(id, told),
-                None => away.lock().remove(&id),
-            };
+            away.lock().remove(&id);
+            bound.give().await;
         });
     }
 

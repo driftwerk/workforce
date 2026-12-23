@@ -2265,10 +2265,10 @@ fn spawn_cc_open(
 #[cfg(feature = "postgres")]
 const ACTIONS_WAITING: usize = 256;
 
-/// Passes each action on in order: what is done in a thread to `threads`,
-/// when there is a loop for them, the rest to `rest`. Once `finish` is
-/// cancelled it takes no more than was sent by then, and ends when that is
-/// passed on, which ends the loops it passes them to.
+/// Passes each action on in order: to `threads`, when there is a loop for
+/// them, which passes on to `rest` what isn't a boss's, else to `rest`. Once
+/// `finish` is cancelled it takes no more than was sent by then, and ends
+/// when that is passed on, which ends the loops it passes them to.
 async fn route_actions(
     mut actions: mpsc::Receiver<SlackAction>,
     threads: Option<mpsc::Sender<SlackAction>>,
@@ -2291,25 +2291,13 @@ async fn route_actions(
         };
         log_change(&action);
         let sent = match &threads {
-            Some(threads) if in_a_thread(&action) => threads.send(action).await.is_ok(),
-            _ => rest.send(action).is_ok(),
+            Some(threads) => threads.send(action).await.is_ok(),
+            None => rest.send(action).is_ok(),
         };
         if !sent {
             return;
         }
     }
-}
-
-/// Whether `action` is done in a thread a boss's conversation could be had
-/// in.
-#[cfg(feature = "postgres")]
-fn in_a_thread(action: &SlackAction) -> bool {
-    threads::thread_of(action).is_some()
-}
-
-#[cfg(not(feature = "postgres"))]
-fn in_a_thread(_: &SlackAction) -> bool {
-    false
 }
 
 /// Logs an edit or delete, whoever's it is.
@@ -2365,27 +2353,23 @@ fn pairing_allows(
     channel: &str,
     user: &str,
     thread: Option<String>,
-) -> bool {
+) -> Result<bool> {
     let Some(pairing) = pairing else {
-        return true;
+        return Ok(true);
     };
-    match pairing.check_sender("slack", channel, user, user) {
-        Ok(SenderCheckResult::Allowed) => true,
-        Ok(SenderCheckResult::Blocked) => {
+    Ok(match pairing.check_sender("slack", channel, user, user)? {
+        SenderCheckResult::Allowed => true,
+        SenderCheckResult::Blocked => {
             info!(user = %user, channel = %channel, "Blocked sender (pairing policy)");
             false
         }
-        Ok(SenderCheckResult::PairingRequired { message, .. }) => {
+        SenderCheckResult::PairingRequired { message, .. } => {
             if let Some(surface) = surface {
                 answer_apart(surface, channel, thread, message);
             }
             false
         }
-        Err(e) => {
-            warn!(error = %e, "Pairing check failed");
-            false
-        }
-    }
+    })
 }
 
 /// Who wrote a message, and where they are answered.
@@ -2485,8 +2469,12 @@ async fn access_allows(
     false
 }
 
+/// How long Slack is given to take what [`answer_apart`] posts.
+const ANSWERED_WITHIN: Duration = Duration::from_secs(10);
+
 /// Posts `text` in `channel`, apart from the caller, whose next events never
-/// wait for Slack to take it.
+/// wait for Slack to take it. A shutdown does, for [`ANSWERED_WITHIN`] at
+/// most: it may be all that says a message wasn't kept.
 fn answer_apart(
     surface: &Arc<dyn ChannelSurface>,
     channel: &str,
@@ -2498,9 +2486,13 @@ fn answer_apart(
         thread_id: thread,
         ..channels::OutboundMessage::text(channel, text)
     };
+    let settling = crate::shutdown::Settling::begin();
     tokio::spawn(async move {
-        if let Err(e) = surface.send_message(&answer).await {
-            warn!(error = %e, "Answering a Slack message failed");
+        let _settling = settling;
+        match tokio::time::timeout(ANSWERED_WITHIN, surface.send_message(&answer)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => warn!(error = %e, "Answering a Slack message failed"),
+            Err(_) => warn!("Slack didn't take the answer to a message in time"),
         }
     });
 }
@@ -2745,13 +2737,18 @@ pub fn spawn_slack_dispatch_loop(
                     }
 
                     // ── Pairing gate ──
-                    if !pairing_allows(
+                    let paired = pairing_allows(
                         channel_pairing.as_ref(),
                         surfaces.first(),
                         &channel,
                         &user,
                         thread_ts.clone().or_else(|| message_ts.clone()),
-                    ) {
+                    )
+                    .unwrap_or_else(|e| {
+                        warn!(error = %e, "Pairing check failed");
+                        false
+                    });
+                    if !paired {
                         continue;
                     }
 

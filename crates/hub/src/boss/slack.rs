@@ -636,7 +636,7 @@ pub(crate) async fn bound(
         // Read first: what is asked after it is then never of a config that
         // couldn't be.
         if crew.oversight_read(agent) && in_slack(crew, &c).is_none() {
-            let_go(service, store, &t).await;
+            let_go(service, store, t).await;
             return None;
         }
     }
@@ -738,21 +738,15 @@ impl Bound {
         self.crew.service(&self.c.key.agent).is_some()
     }
 
-    /// Gives what waits once the boss's agent, which isn't live, is, when it
-    /// is starting and that takes no longer than `within`: `false` when it
-    /// isn't back by then. A stopping hub leaves it to another, and is done.
-    pub(crate) async fn given_once_back(self, within: Duration) -> bool {
-        let Self {
-            crew, bosses, c, ..
-        } = self;
-        let back = tokio::select! {
-            () = crew.stopping().cancelled() => return true,
-            back = crew.once_serving(&c.key.agent, within) => back,
-        };
-        if back {
-            give_waiting(crew, bosses, c.id).await;
+    /// Waits until the boss's agent, which isn't live, is, while it is
+    /// starting and for no longer than `within`: whether the wait is over,
+    /// as it is too once this hub is stopping, which leaves what waits to
+    /// another.
+    pub(crate) async fn back(&self, within: Duration) -> bool {
+        tokio::select! {
+            () = self.crew.stopping().cancelled() => true,
+            back = self.crew.once_serving(&self.c.key.agent, within) => back,
         }
-        back
     }
 }
 
@@ -1095,7 +1089,8 @@ impl Held {
                 .await;
         }
         let sessions = &service.sessions;
-        let kept = person::kept(sessions.as_ref(), &self.c, id);
+        let kept =
+            person::kept(sessions.as_ref(), &self.c, id).or_else(|| self.line.fetched.clone());
         let fetched = match kept {
             Some(files) => Fetched {
                 files,
@@ -1118,10 +1113,17 @@ impl Held {
             .into_iter()
             .chain(person::not_opened(&unopened))
             .collect();
-        // Kept before its row is, so a try after this one says it too.
+        // Kept before its row is, so a try after this one says it too, and
+        // fetches nothing again unless a file is held inline.
+        let by_reference = files.iter().all(|f| f.artifact_id.is_some());
         let still_held = self
             .store()
-            .note_line(self.line.id, self.line.holder, &unseen)
+            .note_line(
+                self.line.id,
+                self.line.holder,
+                &unseen,
+                by_reference.then_some(files.as_slice()),
+            )
             .await?;
         if !still_held {
             return Ok(Came::Lost);
@@ -1282,13 +1284,19 @@ fn words(id: String, text: &str, edited: bool) -> Words<'_> {
 }
 
 /// Lets `t` go, its boss no longer having its conversation in Slack: told
-/// so once, in the thread, by whichever replica let it go.
-async fn let_go(service: &AgentService, store: &dyn BossStore, t: &SlackThread) {
-    match store.drop_slack_thread(t).await {
+/// so once, in the thread, by whichever replica let it go, apart from the
+/// caller, whose next events never wait for Slack to take it.
+async fn let_go(service: &Arc<AgentService>, store: &dyn BossStore, t: SlackThread) {
+    match store.drop_slack_thread(&t).await {
         Ok(true) => {
-            if let Err(why) = send(service, t, LET_GO, Vec::new()).await {
-                tracing::warn!(conversation = %t.conversation, why, "a Slack thread let go of wasn't told so");
-            }
+            let service = Arc::clone(service);
+            let settling = crate::shutdown::Settling::begin();
+            tokio::spawn(async move {
+                let _settling = settling;
+                if let Err(why) = send(&service, &t, LET_GO, Vec::new()).await {
+                    tracing::warn!(conversation = %t.conversation, why, "a Slack thread let go of wasn't told so");
+                }
+            });
         }
         Ok(false) => {}
         Err(e) => {
