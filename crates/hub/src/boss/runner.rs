@@ -785,7 +785,7 @@ impl Runner {
             turn,
             owed.clone(),
         );
-        let answering = format!("{}:answering", again.id());
+        let answering = super::newer_word::answering(again.id());
         store.regive(c.id, turn.id(), &answering).await?;
         let ended = self
             .ran(c, &super::closing::unanswered(c, owed), &again, gives, work)

@@ -1,0 +1,504 @@
+//! Approvals and plans in the person's Needs you list (DW-972 §6): one item
+//! a card of an agent's grouped asks, one a plan's revision waiting on
+//! their go-ahead. Each is decided only by its own decisions: answered
+//! with them, never dismissed, left to Desk or taken back, and settled
+//! once nothing of it waits.
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use uuid::Uuid;
+
+use super::{Found, NeedsKind, Offer};
+use crate::open_item::{ClosedBy, NewItem};
+use crate::plan::{Plan, PlanState};
+
+/// What the key of a card's item starts with.
+pub const CARD_KEY: &str = "approval-card:";
+/// What the key of a plan revision's item starts with.
+pub const PLAN_KEY: &str = "plan:";
+
+pub const APPROVE_ALL: &str = "Approve all";
+pub const DENY_ALL: &str = "Deny all";
+pub const APPROVE_PLAN: &str = "Approve and run";
+pub const APPROVE_CHANGE: &str = "Approve the change";
+pub const KEEP_PLAN: &str = "Keep the plan as it is";
+
+/// Why its boss never decides one, even at Act fully: so its answers are
+/// always offered.
+const ONLY_THE_PERSON: &str = "Only you decide what waits on your go-ahead.";
+
+/// What a person is told when they try to settle one another way.
+pub const DECIDED_ONLY: &str =
+    "This is settled only by deciding it: approve or deny it here or on its card.";
+
+const CARD_OFFERS: &[Offer] = &[
+    Offer {
+        label: APPROVE_ALL,
+        then: "Every request on the card that still waits runs.",
+    },
+    Offer {
+        label: DENY_ALL,
+        then: "None of them runs, and the agent is told.",
+    },
+];
+
+const PLAN_OFFERS: &[Offer] = &[Offer {
+    label: APPROVE_PLAN,
+    then: "Desk starts its tickets as the plan says.",
+}];
+
+const CHANGE_OFFERS: &[Offer] = &[
+    Offer {
+        label: APPROVE_CHANGE,
+        then: "The plan runs as changed from here.",
+    },
+    Offer {
+        label: KEEP_PLAN,
+        then: "The plan runs as you approved it before.",
+    },
+];
+
+/// One card of grouped asks: its batch, its message, and when it began.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardRef {
+    pub batch: String,
+    pub card: Uuid,
+    pub since: DateTime<Utc>,
+}
+
+/// A plan at the revision that waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanRef {
+    pub id: Uuid,
+    pub revision: i32,
+}
+
+/// What an item decided only by its own decisions is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decided {
+    Card(CardRef),
+    Plan(PlanRef),
+}
+
+impl CardRef {
+    /// The card of `batch` whose message is `card`, standing since `since`
+    /// to the microsecond its key keeps.
+    pub fn new(batch: String, card: Uuid, since: DateTime<Utc>) -> Option<Self> {
+        Some(Self {
+            batch,
+            card,
+            since: DateTime::from_timestamp_micros(since.timestamp_micros())?,
+        })
+    }
+
+    /// Its item's key: one word after its family, so the masking of what
+    /// an item keeps never touches it.
+    pub fn key(&self) -> String {
+        format!(
+            "{CARD_KEY}_{}_{}_{}",
+            self.batch,
+            self.card.simple(),
+            self.since.timestamp_micros()
+        )
+    }
+}
+
+impl PlanRef {
+    /// Its item's key, one word after its family as a card's is.
+    pub fn key(&self) -> String {
+        format!("{PLAN_KEY}_{}_{}", self.id.simple(), self.revision)
+    }
+}
+
+impl Decided {
+    /// What the item keyed `key` is about, when it is decided only by its
+    /// own decisions.
+    pub fn of(key: &str) -> Option<Self> {
+        match key.strip_prefix(CARD_KEY) {
+            Some(rest) => card_of(rest).map(Self::Card),
+            None => plan_of(key.strip_prefix(PLAN_KEY)?).map(Self::Plan),
+        }
+    }
+
+    /// Whether the person's `answer` allows it or turns it down; none for
+    /// an answer that is neither.
+    pub fn allows(&self, answer: &str) -> Option<bool> {
+        let said = |label: &str| answer.trim().eq_ignore_ascii_case(label);
+        match self {
+            Self::Card(_) if said(APPROVE_ALL) => Some(true),
+            Self::Card(_) if said(DENY_ALL) => Some(false),
+            Self::Plan(_) if said(APPROVE_PLAN) || said(APPROVE_CHANGE) => Some(true),
+            Self::Plan(_) if said(KEEP_PLAN) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// What the person is told of an answer it doesn't take.
+    pub const fn refusal(&self) -> &'static str {
+        match self {
+            Self::Card(_) => "Approve all or deny all here, or pick some on the card.",
+            Self::Plan(_) => "Approve it here, or open the plan to change it.",
+        }
+    }
+}
+
+fn card_of(rest: &str) -> Option<CardRef> {
+    let mut parts = rest.strip_prefix('_')?.rsplitn(3, '_');
+    let (since, card, batch) = (parts.next()?, parts.next()?, parts.next()?);
+    if batch.is_empty() {
+        return None;
+    }
+    Some(CardRef {
+        batch: batch.to_string(),
+        card: Uuid::parse_str(card).ok()?,
+        since: DateTime::from_timestamp_micros(since.parse().ok()?)?,
+    })
+}
+
+fn plan_of(rest: &str) -> Option<PlanRef> {
+    let (id, revision) = rest.strip_prefix('_')?.split_once('_')?;
+    Some(PlanRef {
+        id: Uuid::parse_str(id).ok()?,
+        revision: revision.parse().ok()?,
+    })
+}
+
+/// Whether the item keyed `key` is settled only by its own decisions.
+pub fn decided_only(key: &str) -> bool {
+    Decided::of(key).is_some()
+}
+
+/// What waits, as its item says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked<'a> {
+    /// Its one line.
+    pub title: &'a str,
+    /// What it is, where it came from and why it asks.
+    pub what: &'a str,
+    /// Who asks: the agent, or the plan's boss.
+    pub source: &'a str,
+    /// What waits on the answer.
+    pub waits: String,
+}
+
+fn item(boss: &str, key: String, asked: &Asked<'_>, offers: &'static [Offer]) -> NewItem {
+    let found = Found {
+        key,
+        kind: NeedsKind::Approval,
+        title: asked.title.to_string(),
+        what: asked.what.to_string(),
+        source: asked.source.to_string(),
+        offers,
+        session: None,
+    };
+    NewItem {
+        holding_up: Some(asked.waits.clone()),
+        cant_decide: Some(ONLY_THE_PERSON.into()),
+        ..found.item(boss)
+    }
+}
+
+/// The item of `card`, kept by `boss`.
+pub fn card_item(boss: &str, card: &CardRef, asked: &Asked<'_>) -> NewItem {
+    item(boss, card.key(), asked, CARD_OFFERS)
+}
+
+/// The item of `plan` at its revision now, kept by its boss: approving it,
+/// or a change of it, which the person may also turn down. Its first
+/// revision has no turning down: that leaves it proposed, still waiting.
+pub fn plan_item(plan: &Plan, asked: &Asked<'_>) -> NewItem {
+    let at = PlanRef {
+        id: plan.id,
+        revision: plan.revision,
+    };
+    let offers = match plan.approved_revision {
+        None => PLAN_OFFERS,
+        Some(_) => CHANGE_OFFERS,
+    };
+    item(&plan.boss, at.key(), asked, offers)
+}
+
+/// How a card whose requests are all settled closes: the person's, when
+/// they decided any of it (`approved` and `denied` of theirs), in the
+/// fold's words; else settled without them, by someone else (`others`) or
+/// by lapsing.
+pub fn card_settled(approved: usize, denied: usize, others: bool) -> (ClosedBy, String) {
+    let all = |n: usize| match n {
+        1 => "it".to_string(),
+        n => format!("all {n}"),
+    };
+    match (approved, denied) {
+        (0, 0) if others => (ClosedBy::Lapsed, "It was settled without you.".into()),
+        (0, 0) => (ClosedBy::Lapsed, "It lapsed.".into()),
+        (a, 0) => (ClosedBy::Person, format!("You approved {}.", all(a))),
+        (0, d) => (ClosedBy::Person, format!("You denied {}.", all(d))),
+        (a, d) => (
+            ClosedBy::Person,
+            format!("You approved {a} and denied {d}."),
+        ),
+    }
+}
+
+/// How the item of `at` closes once its plan, now `plan` (none when it is
+/// gone), no longer waits at that revision; none while it still does.
+pub fn plan_settled(plan: Option<&Plan>, at: PlanRef) -> Option<(ClosedBy, String)> {
+    let Some(p) = plan else {
+        return Some((ClosedBy::Lapsed, "The plan is gone.".into()));
+    };
+    match p.state {
+        PlanState::Dropped => return Some((ClosedBy::Lapsed, "The plan was dropped.".into())),
+        PlanState::Done => return Some((ClosedBy::Lapsed, "The plan ended.".into())),
+        PlanState::Proposed | PlanState::Running | PlanState::Paused => {}
+    }
+    match (p.awaiting(), p.revision, p.approved_revision) {
+        (_, _, Some(approved)) if approved == at.revision => {
+            Some((ClosedBy::Person, "You approved it.".into()))
+        }
+        (_, now, _) if now > at.revision => Some((
+            ClosedBy::Lapsed,
+            "A newer version of the plan replaced it.".into(),
+        )),
+        (true, _, _) => None,
+        (false, _, _) => Some((ClosedBy::Person, "You kept the plan as it was.".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::needs_you::{needs_item, NeedsFrom, NeedsState};
+    use crate::open_item::{OpenState, DROPPED_WHY};
+
+    fn card() -> CardRef {
+        CardRef {
+            batch: "3f2a9c0d1e4b5a6978c0d1e2f3a4b5c6".into(),
+            card: Uuid::new_v4(),
+            since: DateTime::from_timestamp_micros(1_766_480_000_123_456).unwrap(),
+        }
+    }
+
+    fn plan(revision: i32, approved: Option<i32>, state: PlanState) -> Plan {
+        let now = Utc::now();
+        Plan {
+            id: Uuid::new_v4(),
+            board: Uuid::new_v4(),
+            group: None,
+            boss: "desk".into(),
+            goal: "Ship the new checkout".into(),
+            state,
+            paused: None,
+            paused_why: None,
+            paused_until: None,
+            paused_at: None,
+            paused_for: None,
+            parallel: None,
+            revision,
+            approved_revision: approved,
+            approved_at: None,
+            created_at: now,
+            updated_at: now,
+            result: None,
+            agreed: None,
+            agreed_at: None,
+            read_back_at: None,
+            goal_ticket: None,
+            met: None,
+        }
+    }
+
+    fn asked() -> Asked<'static> {
+        Asked {
+            title: "Robin wants to explain a bank transaction in FreeAgent",
+            what: "From the scheduled job “Daily books”.",
+            source: "Robin",
+            waits: "Robin waits on your answer.".into(),
+        }
+    }
+
+    #[test]
+    fn each_key_reads_back_what_it_is_about_and_nothing_else_does() {
+        let c = card();
+        assert_eq!(Decided::of(&c.key()), Some(Decided::Card(c.clone())));
+        let p = PlanRef {
+            id: Uuid::new_v4(),
+            revision: 3,
+        };
+        assert_eq!(Decided::of(&p.key()), Some(Decided::Plan(p)));
+        for key in [
+            "approval:s:a",
+            "approval-card:",
+            "approval-card:_b_c",
+            "approval-card:__00000000000000000000000000000000_1",
+            "plan:x",
+            "plan:_nope_1",
+            "plan-limit:p",
+            "line:1",
+        ] {
+            assert_eq!(Decided::of(key), None, "{key}");
+        }
+        assert_eq!(
+            workforce_common::financial::masked_text(&c.key()),
+            c.key(),
+            "masking leaves a card's key as it is"
+        );
+        assert_eq!(workforce_common::financial::masked_text(&p.key()), p.key());
+        assert_eq!(NeedsFrom::of(&c.key()), NeedsFrom::Agents);
+        assert_eq!(NeedsFrom::of(&p.key()), NeedsFrom::Agents);
+    }
+
+    #[test]
+    fn a_card_is_answered_by_approving_or_denying_all_of_it() {
+        let c = Decided::Card(card());
+        assert_eq!(c.allows("approve all"), Some(true));
+        assert_eq!(c.allows(" Deny all "), Some(false));
+        assert_eq!(c.allows("Only the first"), None);
+        let p = Decided::Plan(PlanRef {
+            id: Uuid::new_v4(),
+            revision: 1,
+        });
+        assert_eq!(p.allows(APPROVE_PLAN), Some(true));
+        assert_eq!(p.allows(APPROVE_CHANGE), Some(true));
+        assert_eq!(p.allows(KEEP_PLAN), Some(false));
+        assert_eq!(p.allows(DENY_ALL), None);
+    }
+
+    #[test]
+    fn a_cards_item_is_an_approval_that_holds_up_work_and_names_its_card() {
+        let c = card();
+        let new = card_item("desk", &c, &asked());
+        assert_eq!(NeedsKind::of(&new), Some(NeedsKind::Approval));
+        assert_eq!(new.options, [APPROVE_ALL, DENY_ALL]);
+        assert_eq!(new.source.as_deref(), Some("Robin"));
+        let mut i = crate::needs_you::test_item(Some(NeedsKind::Approval));
+        i.dedupe_key = new.dedupe_key.clone();
+        i.holding_up = new.holding_up.clone();
+        i.options = new.options.clone();
+        let n = needs_item(&i, false, Utc::now()).unwrap();
+        assert!(n.blocking);
+        assert_eq!(n.approval, Some(c));
+        assert_eq!(n.plan, None);
+        let v = serde_json::to_value(&n).unwrap();
+        assert!(v["approval"]["since"].is_string());
+        assert!(v["approval"]["card"].is_string());
+
+        let closed = |by: ClosedBy, why: &str| crate::open_item::OpenItem {
+            state: OpenState::Closed,
+            closed_by: Some(by),
+            closed_why: Some(why.into()),
+            closed_at: Some(Utc::now()),
+            ..i.clone()
+        };
+        let answered = needs_item(
+            &closed(ClosedBy::Person, "You approved all 2."),
+            false,
+            Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(
+            (answered.state, answered.undo),
+            (NeedsState::Answered, false),
+            "a decision can't be taken back from the list"
+        );
+        assert!(
+            !needs_item(&closed(ClosedBy::Person, DROPPED_WHY), false, Utc::now())
+                .unwrap()
+                .undo
+        );
+    }
+
+    #[test]
+    fn a_card_stands_since_the_microsecond_its_key_keeps() {
+        let since = DateTime::from_timestamp(1_766_480_000, 123_456_789).unwrap();
+        let at = CardRef::new("b1".into(), Uuid::new_v4(), since).unwrap();
+        assert_eq!(
+            at.since.timestamp_nanos_opt(),
+            Some(1_766_480_000_123_456_000)
+        );
+        assert_eq!(Decided::of(&at.key()), Some(Decided::Card(at)));
+    }
+
+    #[test]
+    fn a_plans_item_offers_turning_down_only_a_change() {
+        let first = plan_item(&plan(1, None, PlanState::Proposed), &asked());
+        assert_eq!(first.options, [APPROVE_PLAN]);
+        assert!(
+            first.cant_decide.is_some(),
+            "its answers are offered at Act fully too"
+        );
+        let change = plan_item(&plan(3, Some(2), PlanState::Running), &asked());
+        assert_eq!(change.options, [APPROVE_CHANGE, KEEP_PLAN]);
+        assert!(matches!(
+            Decided::of(&change.dedupe_key),
+            Some(Decided::Plan(PlanRef { revision: 3, .. }))
+        ));
+    }
+
+    #[test]
+    fn a_settled_card_closes_in_the_folds_words() {
+        assert_eq!(
+            card_settled(2, 0, false),
+            (ClosedBy::Person, "You approved all 2.".into())
+        );
+        assert_eq!(
+            card_settled(1, 0, true),
+            (ClosedBy::Person, "You approved it.".into())
+        );
+        assert_eq!(
+            card_settled(0, 1, false),
+            (ClosedBy::Person, "You denied it.".into())
+        );
+        assert_eq!(
+            card_settled(10, 2, false),
+            (ClosedBy::Person, "You approved 10 and denied 2.".into())
+        );
+        assert_eq!(
+            card_settled(0, 0, true),
+            (ClosedBy::Lapsed, "It was settled without you.".into())
+        );
+        assert_eq!(
+            card_settled(0, 0, false),
+            (ClosedBy::Lapsed, "It lapsed.".into())
+        );
+    }
+
+    #[test]
+    fn a_plans_item_closes_once_its_revision_no_longer_waits() {
+        let at = |revision| PlanRef {
+            id: Uuid::new_v4(),
+            revision,
+        };
+        assert_eq!(
+            plan_settled(Some(&plan(2, Some(1), PlanState::Running)), at(2)),
+            None
+        );
+        assert_eq!(
+            plan_settled(Some(&plan(1, None, PlanState::Proposed)), at(1)),
+            None
+        );
+        assert_eq!(
+            plan_settled(Some(&plan(2, Some(2), PlanState::Running)), at(2)),
+            Some((ClosedBy::Person, "You approved it.".into()))
+        );
+        assert_eq!(
+            plan_settled(Some(&plan(3, Some(1), PlanState::Running)), at(2)),
+            Some((
+                ClosedBy::Lapsed,
+                "A newer version of the plan replaced it.".into()
+            ))
+        );
+        assert_eq!(
+            plan_settled(Some(&plan(2, Some(1), PlanState::Dropped)), at(2)),
+            Some((ClosedBy::Lapsed, "The plan was dropped.".into()))
+        );
+        assert_eq!(
+            plan_settled(None, at(1)),
+            Some((ClosedBy::Lapsed, "The plan is gone.".into()))
+        );
+        assert_eq!(
+            plan_settled(Some(&plan(2, Some(1), PlanState::Done)), at(2)),
+            Some((ClosedBy::Lapsed, "The plan ended.".into()))
+        );
+    }
+}

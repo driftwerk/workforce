@@ -1165,12 +1165,26 @@ async fn overseeing_on(
     crew_agents: &[Arc<AgentService>],
     timing: Timing,
 ) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
+    let stop = CancellationToken::new();
+    overseeing_until(dir, d, reply, oversight, crew_agents, timing, stop).await
+}
+
+/// [`overseeing_on`], its crew's loops running until `stop`.
+async fn overseeing_until(
+    dir: &Path,
+    d: Desk,
+    reply: &str,
+    oversight: &str,
+    crew_agents: &[Arc<AgentService>],
+    timing: Timing,
+    stop: CancellationToken,
+) -> (Arc<AgentService>, Arc<CrewHub>, Desk, wiremock::MockServer) {
     let (overseer, llm) = agent(dir, "desk", reply).await;
     write_config(&overseer, oversight);
     let mut all = vec![Arc::clone(&overseer)];
     all.extend(crew_agents.iter().cloned());
     let state = hub(&all);
-    let crew = CrewHub::start(state, d.clone(), timing, CancellationToken::new());
+    let crew = CrewHub::start(state, d.clone(), timing, stop);
     crew.tooled(&overseer).await;
     let dm = overseer
         .sessions
@@ -2482,6 +2496,7 @@ mod items;
 mod learning;
 mod left_alone;
 mod logins;
+mod needs_approvals;
 mod needs_collect;
 mod needs_follow;
 mod needs_you;
@@ -5666,13 +5681,21 @@ mod board {
             assert_eq!(r.output["done"], "moved ACM-2 to Doing", "{r:?}");
             assert_eq!(state_of(&d, "ACM-2").await.0, TicketState::Doing);
 
-            // It is the overseer's doing in Activity, with its reason.
-            let page = d.activity(Filter::All, None, 50).await.unwrap();
-            assert!(page.events.iter().any(|e| e.kind == Kind::TicketMoved
-                && e.actor.kind == PartyKind::Manager
-                && e.reason.as_deref() == Some("Work began.")));
-            assert!(page.events.iter().any(|e| e.kind == Kind::TicketAssigned
-                && e.actor.kind == PartyKind::Manager));
+            // It is the overseer's doing in Activity, with its reason,
+            // written there once the ticket is.
+            eventually("both in Activity as the overseer's", async || {
+                let page = d.activity(Filter::All, None, 50).await.unwrap();
+                let moved = page.events.iter().any(|e| {
+                    e.kind == Kind::TicketMoved
+                        && e.actor.kind == PartyKind::Manager
+                        && e.reason.as_deref() == Some("Work began.")
+                });
+                let given = page.events.iter().any(|e| {
+                    e.kind == Kind::TicketAssigned && e.actor.kind == PartyKind::Manager
+                });
+                (moved && given).then_some(())
+            })
+            .await;
 
             // A ticket's key must be one, and a ticket must be there.
             let r = tool("crew.move_ticket").execute(mv("ACM-99", "doing")).await.unwrap();
@@ -5731,12 +5754,14 @@ mod board {
             let kept = d.store().suggestions(10).await.unwrap().remove(0);
             crew.accept(&kept).await.unwrap();
             assert_eq!(state_of(&d, "ACM-1").await.0, TicketState::Dropped);
-            let page = d.activity(Filter::All, None, 50).await.unwrap();
-            let moved = page
-                .events
-                .iter()
-                .find(|e| e.kind == Kind::TicketMoved && e.text.contains("Dropped"))
-                .unwrap();
+            // Activity has it once it is written there, after the ticket is.
+            let moved = eventually("the drop in Activity", async || {
+                let page = d.activity(Filter::All, None, 50).await.unwrap();
+                page.events
+                    .into_iter()
+                    .find(|e| e.kind == Kind::TicketMoved && e.text.contains("Dropped"))
+            })
+            .await;
             assert_eq!(moved.actor.kind, PartyKind::You);
         })
         .await;
@@ -6074,8 +6099,11 @@ mod board {
                 said.author,
                 Some(json!({"kind": "overseer", "id": "desk", "name": "Desk"}))
             );
-            let events = d.activity(Filter::All, None, 50).await.unwrap().events;
-            let gave = events.iter().find(|e| e.kind == Kind::Assigned).expect("an assigned event");
+            let gave = eventually("an assigned event", async || {
+                let page = d.activity(Filter::All, None, 50).await.unwrap();
+                page.events.into_iter().find(|e| e.kind == Kind::Assigned)
+            })
+            .await;
             assert_eq!(gave.actor.kind, PartyKind::Manager);
             assert_eq!(gave.reason.as_deref(), Some("Next up."));
             assert_eq!(crew.sent.lock().len(), 1, "counted against the turn budget");

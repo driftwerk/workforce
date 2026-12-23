@@ -5,6 +5,7 @@ pub mod code_citation;
 pub mod computer;
 pub mod connector;
 pub mod desk;
+pub mod formula_text;
 pub mod home_secrets;
 pub mod instances;
 pub mod message;

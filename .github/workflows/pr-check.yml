@@ -341,6 +341,7 @@ jobs:
       GITHUB_TOKEN: ${{ github.token }}
       WORKFORCE_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
       WORKFORCE_TEST_NATS_URL: nats://127.0.0.1:4222
+      WORKFORCE_TEST_MYSQL_URL: mysql://root:root@127.0.0.1:3306/mysql
       # A debug build's deep futures overflow the default 2 MiB stack of a
       # spawned thread (SIGABRT, "has overflowed its stack").
       RUST_MIN_STACK: "16777216"
@@ -358,6 +359,9 @@ jobs:
         with:
           name: nats
           image: ${{ env.NATS_IMAGE }}
+      # The runner's own MySQL, which is installed but not started.
+      - name: Start MySQL
+        run: sudo systemctl start mysql.service
       - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2
         with:
           tool: cargo-nextest

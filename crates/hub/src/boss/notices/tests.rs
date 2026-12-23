@@ -1787,16 +1787,34 @@ async fn the_classic_look_for_silent_waits_leaves_a_conversing_boss_alone() {
             )
             .await
             .unwrap();
+            let waits = async || {
+                d.store()
+                    .items_not_closed(Some(BOSS))
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|i| {
+                        i.dedupe_key.starts_with("waiting:")
+                            && !i.dedupe_key.ends_with(":stall")
+                    })
+            };
+            if carded {
+                // The crew's look, each of its minutes, passes the wait over
+                // while any turn holds the boss's mind.
+                eventually("the classic boss's wait given to the person", async || {
+                    waits().await.then_some(())
+                })
+                .await;
+                return;
+            }
+            let (_, o) = crew.overseer_named(BOSS).unwrap();
+            assert!(
+                crew.waiting_bound(BOSS, &o).to_std().unwrap() < PAST_THE_BOUND,
+                "the look below is past the bound"
+            );
             tokio::time::sleep(PAST_THE_BOUND).await;
             crew.look_for_silent_waits().await;
-            let waits = d
-                .store()
-                .items_not_closed(Some(BOSS))
-                .await
-                .unwrap()
-                .iter()
-                .any(|i| i.dedupe_key.starts_with("waiting:"));
-            assert_eq!(waits, carded, "{oversight}");
+            assert!(!waits().await, "{oversight}");
         })
         .await;
     }
@@ -1883,7 +1901,14 @@ async fn a_question_claimed_by_a_replica_that_stopped_is_given_once_by_another()
         crew.give_question_to_person(BOSS, &view, q, n.notice.at, "again".into())
             .await
             .unwrap();
-        assert_eq!(waits(&d).await, vec![given]);
+        let [now] = waits(&d).await.try_into().unwrap();
+        // The crew's look, each of its minutes, plans a new item's first
+        // reminder: before the read above, or since.
+        let given = workforce_desk::open_item::OpenItem {
+            next_nudge_at: now.next_nudge_at,
+            ..given
+        };
+        assert_eq!(now, given, "the same item, given once");
         assert_eq!(posted(&crew, "acme-docs waits on a decision"), 1);
     })
     .await;

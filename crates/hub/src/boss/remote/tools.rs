@@ -367,7 +367,7 @@ impl RemoteTool {
             return updates::said(&bosses, &hands, &c, input).await;
         }
         if !updates::heard(self.store.as_ref(), &c).await {
-            return Err("Not changed: only the person changes how you tell them things, in their own message to you. Tell them what you'd change.".into());
+            return Err("Not changed: only the person changes how you tell them things, in a message of their own. If they just asked, ask them to say it again; else tell them what you'd change.".into());
         }
         let (base, _) = hands
             .updates(&c)

@@ -5,8 +5,9 @@
 //! [`text_to_json`] — no per-type binary decoding, and the simple/text path is
 //! the Redshift-friendly mode. Each read runs inside a `READ ONLY` transaction
 //! with `statement_timeout` set, the defense-in-depth layer beneath the
-//! least-privilege database role. Connect, work, and cleanup are each bounded so
-//! a dead or slow host can never hang the tool.
+//! least-privilege database role. The caller's SQL is sent with the extended
+//! protocol, where the server takes exactly one statement. Connect, work, and
+//! cleanup are each bounded so a dead or slow host can never hang the tool.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -217,7 +218,7 @@ impl Backend for PgBackend {
             let tx = HeldTransaction::begin(client, "BEGIN READ ONLY").await?;
             tx.batch_execute(&timeout_stmt(timeout)).await?;
             let declare = format!("DECLARE {CURSOR} NO SCROLL CURSOR FOR {sql}");
-            if let Err(e) = tx.batch_execute(&declare).await {
+            if let Err(e) = tx.execute_typed(&declare, &[]).await {
                 return Err(failed(tx, e).await);
             }
             let mut total = 0usize;
@@ -319,18 +320,27 @@ impl Backend for PgBackend {
         let drive = async {
             let tx = HeldTransaction::begin(client, "BEGIN READ ONLY").await?;
             tx.batch_execute(&timeout_stmt(timeout)).await?;
-            let msgs = match tx.simple_query(&format!("EXPLAIN {sql}")).await {
-                Ok(msgs) => msgs,
+            // With its options in the list, only a statement to plan can follow.
+            // Redshift has no list, and no `ANALYZE` to turn off. The server is
+            // asked, as a Redshift instance may be configured as Postgres.
+            let version = tx.query_typed("SELECT pg_catalog.version()", &[]).await?;
+            let version: String = version
+                .first()
+                .map_or(Ok(String::new()), |v| v.try_get(0))?;
+            let explain = match version.contains("Redshift") {
+                true => format!("EXPLAIN {sql}"),
+                false => format!("EXPLAIN (ANALYZE false) {sql}"),
+            };
+            let plan = match tx.query_typed(&explain, &[]).await {
+                Ok(plan) => plan,
                 Err(e) => return Err(failed(tx, e).await),
             };
             let mut result = QueryResult {
                 columns: vec!["QUERY PLAN".to_string()],
                 ..QueryResult::default()
             };
-            for msg in msgs {
-                if let SimpleQueryMessage::Row(row) = msg {
-                    result.rows.push(vec![text_to_json(row.get(0))]);
-                }
+            for row in plan {
+                result.rows.push(vec![text_to_json(row.try_get(0)?)]);
             }
             Ok::<_, eyre::Report>((tx, result))
         };
@@ -440,6 +450,41 @@ mod tests {
                 "{refused}"
             );
             assert_eq!(saved(&other).await, ["a"]);
+        })
+        .await;
+    }
+
+    /// The server takes the caller's SQL as one statement, so nothing after a
+    /// first one runs.
+    #[tokio::test]
+    async fn a_read_is_exactly_one_statement() {
+        with_backend(|db, _| async move {
+            let two = "SELECT 1; SELECT 2";
+            assert!(db.query(two, 10, LIMIT).await.is_err(), "query");
+            let mut sink = super::super::CollectSink::new(10);
+            assert!(db.export(two, LIMIT, &mut sink).await.is_err(), "export");
+            assert!(db.explain(two, LIMIT).await.is_err(), "explain");
+
+            let one = db.query("SELECT 'a;b' AS v; -- done", 10, LIMIT).await;
+            assert_eq!(one.unwrap().rows, [["a;b"]]);
+        })
+        .await;
+    }
+
+    /// An explained statement is planned, never run.
+    #[tokio::test]
+    async fn explain_only_plans() {
+        with_backend(|db, _| async move {
+            let plan = db.explain("SELECT 1 AS v", LIMIT).await.unwrap();
+            assert_eq!(plan.columns, ["QUERY PLAN"]);
+            assert!(
+                plan.rows[0][0].as_str().unwrap().starts_with("Result"),
+                "{plan:?}"
+            );
+            assert!(
+                db.explain("ANALYZE SELECT 1", LIMIT).await.is_err(),
+                "a statement that would run"
+            );
         })
         .await;
     }

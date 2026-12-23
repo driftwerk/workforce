@@ -2317,7 +2317,9 @@ impl CrewHub {
     /// Puts `text` about plan `p` in its boss's DM, as a plan card for the
     /// revision it is at now, when the person's update settings let it: one
     /// they hold comes with their roundup. With no DM yet, or meanwhile, the
-    /// board's Plans panel still shows it.
+    /// board's Plans panel still shows it. One waiting on the person comes
+    /// quietly while their Needs you list carries it: its item's popup is
+    /// the alert.
     pub(super) async fn post_plan(&self, service: &Arc<AgentService>, p: &Plan, text: &str) {
         let Some(owner) = self.person(Some(service)) else {
             return;
@@ -2345,6 +2347,10 @@ impl CrewHub {
         let delivery = crate::desk_surface::Delivery {
             request_id: Some(plan_request(p.id, p.revision)),
             ..crate::desk_surface::Delivery::text(DeliveryKind::Plan, text.to_string())
+        };
+        let delivery = match p.awaiting() && self.carries_approvals().await {
+            true => delivery.stamped(crate::desk_surface::Stamp::QUIET),
+            false => delivery,
         };
         if let Err(e) = self
             .deliver_with_extras(service, &owner, delivery, &extras)

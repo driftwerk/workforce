@@ -3,9 +3,27 @@
 
 import type { Cell } from "./spec";
 
+// The rule of `crates/core/src/formula_text.rs`: text a spreadsheet could run
+// as a formula gets a leading `'`, also after a character that may start a new
+// cell on import; signed numbers and phone numbers don't.
+const CELL_BREAK = /([;\t\r\n])/;
+const FORMULA = /^[\s\p{Cc}\u200b\ufeff]*[=+\-@＝＋－＠]/u;
+const FORMULA_AFTER_BREAK = /^[\s\p{Cc}\u200b\ufeff"]*[=+\-@＝＋－＠]/u;
+const SIGNED_NUMBER =
+  /^[\s\p{Cc}\u200b\ufeff]*[+-](?:[\d \u00a0\u202f.,()%$£€¥]*|\.*\d[\d.]*[eE][+-]?\d+)$/u;
+
+function defuse(text: string): string {
+  const [first, ...rest] = text.split(CELL_BREAK);
+  const runs = /^[\t\r\n]/.test(text) || (FORMULA.test(first) && !SIGNED_NUMBER.test(first));
+  return [
+    runs ? `'${first}` : first,
+    ...rest.map((piece) => (FORMULA_AFTER_BREAK.test(piece) ? `'${piece}` : piece)),
+  ].join("");
+}
+
 function field(cell: Cell): string {
   if (cell === null) return "";
-  const s = String(cell);
+  const s = typeof cell === "string" ? defuse(cell) : String(cell);
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 

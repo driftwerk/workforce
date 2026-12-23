@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tracing::{info, warn};
 use workforce_common::settings::WorkforceConfig;
 
+use super::pass_schedule::SharedPassSchedule;
 use super::MaintenanceRunner;
 use crate::serve::AgentService;
 
@@ -359,8 +360,7 @@ pub fn start_background(ks: &Arc<super::KnowledgeService>, config: &WorkforceCon
 }
 
 /// Late-bind the hub knowledge maintenance runner (see the field). Called
-/// from `cli::main` once the runner exists so the push webhook can drive a
-/// canonical re-index.
+/// from `cli::main` once the runner exists.
 pub fn set_maintenance_runner(service: &AgentService, runner: Arc<MaintenanceRunner>) {
     service.maintenance_runner.set(runner);
 }
@@ -368,6 +368,14 @@ pub fn set_maintenance_runner(service: &AgentService, runner: Arc<MaintenanceRun
 /// The hub knowledge maintenance runner, once wired.
 pub fn maintenance_runner(service: &AgentService) -> Option<Arc<MaintenanceRunner>> {
     service.maintenance_runner.get::<MaintenanceRunner>()
+}
+
+pub fn set_maintenance_schedule(service: &AgentService, schedule: Arc<SharedPassSchedule>) {
+    service.maintenance_schedule.set(schedule);
+}
+
+pub fn maintenance_schedule(service: &AgentService) -> Option<Arc<SharedPassSchedule>> {
+    service.maintenance_schedule.get::<SharedPassSchedule>()
 }
 
 /// Re-register every read-side knowledge query tool on `service` with the

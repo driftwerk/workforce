@@ -81,6 +81,12 @@ impl Stamp {
         notify: true,
         said: None,
     };
+
+    /// Nothing the person is notified of.
+    pub(crate) const QUIET: Self = Self {
+        notify: false,
+        said: None,
+    };
 }
 
 impl Delivery {
