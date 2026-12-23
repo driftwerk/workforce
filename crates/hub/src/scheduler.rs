@@ -864,6 +864,31 @@ impl Scheduler {
         )
     }
 
+    /// Add a cadence the hub's code defines. What it writes runs on the
+    /// code's say ([`ScheduledJob::approved_writes`]).
+    async fn add_code_cadence(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        schedule: Schedule,
+        payload: JobPayload,
+    ) -> Result<String, String> {
+        let id = self
+            .add_job_reporting(name, description, schedule, payload, None, Alarm::default())
+            .await?;
+        let mut jobs = self.jobs.write().await;
+        if let Some(job) = jobs.iter_mut().find(|j| j.id == id) {
+            job.approved_writes = true;
+            let approved = job.clone();
+            self.persist_change(
+                &jobs,
+                crate::scheduler_store::JobChange::Fields(&approved, &["approved_writes"]),
+            )
+            .await;
+        }
+        Ok(id)
+    }
+
     /// Add a job only if one with the same name doesn't already exist.
     /// Returns the existing job's ID if it's already registered.
     pub async fn ensure_job(
@@ -879,7 +904,7 @@ impl Scheduler {
             return Ok(existing.id.clone());
         }
         drop(jobs);
-        self.add_job_reporting(name, description, schedule, payload, None, Alarm::default())
+        self.add_code_cadence(name, description, schedule, payload)
             .await
     }
 
@@ -912,6 +937,7 @@ impl Scheduler {
             }
             existing.description = description.map(str::to_string);
             existing.payload = payload;
+            existing.approved_writes = true;
             // Re-arm only when the cadence actually changed. Recomputing on an
             // unchanged schedule skips the pending occurrence whenever a reload
             // lands between a job falling due and the tick firing it.
@@ -937,7 +963,7 @@ impl Scheduler {
             return Ok(id);
         }
         drop(jobs);
-        self.add_job_reporting(name, description, schedule, payload, None, Alarm::default())
+        self.add_code_cadence(name, description, schedule, payload)
             .await
     }
 
@@ -6136,12 +6162,31 @@ pub(crate) mod tests {
             None
         );
         assert_eq!(
-            job_fixture(None, None, agent_turn())
+            job_fixture(None, None, agent_turn()).writes_approved_by(),
+            None
+        );
+        let sched = test_scheduler().await;
+        let cadence = sched
+            .upsert_job(
+                "consolidation",
+                None,
+                Schedule::Cron {
+                    expr: "0 3 * * *".into(),
+                    tz: None,
+                },
+                agent_turn(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sched
+                .get_job(&cadence)
+                .await
+                .unwrap()
                 .writes_approved_by()
                 .as_deref(),
             Some(workforce_common::subscription::SCHEDULER)
         );
-        let sched = test_scheduler().await;
         sched.jobs.write().await.push(legacy);
         let renamed = JobEdit {
             name: Some("Morning triage".into()),

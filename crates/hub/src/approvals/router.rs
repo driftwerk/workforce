@@ -46,6 +46,10 @@ pub struct HubApprovalRouter {
     ask_ttl: Duration,
     /// The person who owns an agent, asked on a turn that isn't a person's.
     owner_of: OwnerOf,
+    /// Whether a job's, monitor's or workflow's ask is routed to a person
+    /// as an agent acting on its own's is: on a hub without Desk, where
+    /// Desk's own unattended routing doesn't reach.
+    routes_unattended_runs: bool,
     /// Where each call a person's trust for the day lets run is kept.
     audit: Option<Arc<dyn workforce_common::telemetry::TelemetryStore>>,
     team_cache: Mutex<HashMap<Uuid, (Vec<String>, Instant)>>,
@@ -69,6 +73,7 @@ impl HubApprovalRouter {
             default_ttl,
             ask_ttl: default_ttl,
             owner_of: Arc::new(|_| None),
+            routes_unattended_runs: false,
             audit: None,
             team_cache: Mutex::new(HashMap::new()),
         }
@@ -85,6 +90,13 @@ impl HubApprovalRouter {
     /// turn that isn't a person's (a system job's).
     pub fn with_owners(mut self, owner_of: OwnerOf) -> Self {
         self.owner_of = owner_of;
+        self
+    }
+
+    /// Route every unattended run's ask to a person
+    /// ([`Self::routes_unattended_runs`]).
+    pub fn routing_unattended_runs(mut self, on: bool) -> Self {
+        self.routes_unattended_runs = on;
         self
     }
 
@@ -244,14 +256,6 @@ fn for_boss_wake(decision: ApprovalDecision, requester: &str, ttl: Duration) -> 
     }
 }
 
-/// Whether the turn running here is one nobody sits in on: an agent's
-/// that acts on its own, or a run of a job, monitor, workflow or other
-/// unattended work ([`workforce_agent::runner::current_run_source`]).
-fn unattended() -> bool {
-    workforce_agent::runner::acting_on_its_own()
-        || workforce_agent::runner::current_run_source().is_some()
-}
-
 /// What unattended work asks never waits on a prompt in one process, nor
 /// is refused with nobody told: it is asked durably of `asked` (the person
 /// whose turn it is, else the agent's owner, else the hub's admins),
@@ -306,7 +310,7 @@ impl ApprovalRouter for HubApprovalRouter {
             self.default_ttl,
         );
         let decision = for_boss_wake(decision, ctx.user_id, self.default_ttl);
-        let decision = match unattended() {
+        let decision = match self.unattended() {
             true => for_unattended(decision, || self.asked(ctx), self.ask_ttl),
             false => decision,
         };
@@ -321,7 +325,7 @@ impl ApprovalRouter for HubApprovalRouter {
     /// declined, said, when it lapses.
     fn defer(&self, record: &PendingApprovalCore) -> eyre::Result<()> {
         self.defer_core(record)?;
-        if !unattended() {
+        if !self.unattended() {
             return Ok(());
         }
         let targeted = self.pending.targets(&record.request_id)?;
@@ -337,6 +341,16 @@ impl ApprovalRouter for HubApprovalRouter {
 }
 
 impl HubApprovalRouter {
+    /// Whether the turn running here is routed as one nobody sits in on:
+    /// an agent's that acts on its own, or, where
+    /// [`Self::routes_unattended_runs`], a run of a job, monitor, workflow
+    /// or other unattended work ([`workforce_agent::runner::current_run_source`]).
+    fn unattended(&self) -> bool {
+        workforce_agent::runner::acting_on_its_own()
+            || (self.routes_unattended_runs
+                && workforce_agent::runner::current_run_source().is_some())
+    }
+
     /// Who unattended work's ask goes to: the person whose turn it is, else
     /// the agent's owner, else the hub's active admins. When there is
     /// nobody, the log says so and the run is told it wasn't approved.
@@ -615,7 +629,8 @@ mod tests {
             identity,
             pending,
             Duration::from_secs(3600),
-        );
+        )
+        .routing_unattended_runs(true);
         Fixture {
             router,
             permissions,
@@ -1059,6 +1074,17 @@ mod tests {
             .await,
             ApprovalDecision::SelfServe
         ));
+        let on_desk = router.routing_unattended_runs(false);
+        assert!(
+            matches!(
+                workforce_agent::runner::with_run_source(a_job(), async {
+                    on_desk.route(&ctx("system", "atlas", "linear.issue_create"))
+                })
+                .await,
+                ApprovalDecision::SelfServe
+            ),
+            "a Desk hub's job is routed as it was"
+        );
     }
 
     /// The owner a system job asks may trust it for the day, and their

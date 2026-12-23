@@ -71,7 +71,7 @@ A hub without `[desk]` (a team or server hub) adds defaults beneath the rules ab
 
 The ask reaches the person on the usual routes: the agent's chat, the boss chat for work with no chat behind it, Slack, or the web UI. An agent that acts on its own is asked too.
 
-**Unattended work asks a person, never refuses on the spot.** A job, monitor, workflow, heartbeat or other run nobody sits in on asks durably: the person it runs as, else the agent's owner, else the hub's active admins. The ask shows on the grouped approval card in their boss chat, in Slack and on Desk's floor, is kept reminded, and waits `[sentinel] ask_ttl_minutes` (240 by default) before it is declined and the run told so. "Don't ask again today" is offered to the one person asked, the owner of a system job included, for calls whose connector declares them undoable. This holds for every ask of unattended work on any hub, not only the defaults' asks.
+**Unattended work asks a person, never refuses on the spot.** A job, monitor, workflow, heartbeat or other run nobody sits in on asks durably: the person it runs as, else the agent's owner, else the hub's active admins. The ask shows on the grouped approval card in their boss chat, in Slack and on Desk's floor, is kept reminded, and waits `[sentinel] ask_ttl_minutes` (240 by default) before it is declined and the run told so. "Don't ask again today" is offered to the one person asked, the owner of a system job included, for calls whose connector declares them undoable. On a hub without Desk this holds for every ask of unattended work, not only the defaults' asks. A Desk hub routes unattended work as before (its own unattended Desk runs go to their person; an agent acting on its own asks its person or owner).
 
 **WASM skills.** A skill's connector write that policy asks about is asked the same way, as from "the skill “name”" when no job or monitor runs it, and the skill is told it waits. Once approved, the agent's turn resumes and runs that one call; the rest of the skill's logic does not run again. A workflow's tool step has no turn to resume, so there the call is refused in plain words, logged, and the step fails with them on the workflow's failure card; an admin's rule lifts it.
 
@@ -96,7 +96,7 @@ rules:
   - { name: hub-free, scope: global, tool: "@connector_write", action: allow }
 ```
 
-A rule added through `/api/policy/rules` (or an approved proposal) names the call too, but it holds only on the default agent of the hub process that took it, and only until that process restarts; the answer says so in `reach`. Use the policy file for any rule meant to last.
+A rule added through `/api/policy/rules` (or an approved proposal) names the call too, but it holds only on the default agent of the hub process that took it, and only until that process restarts; the answer says so in `reach`. Use a policy file for any rule meant to last: set `hub.policy_path` to it (without one, the hub reads `policies/default.yaml` from its working directory if present, else allows everything bar its built-in rules).
 
 ### Built-in Tools
 

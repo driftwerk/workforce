@@ -22,8 +22,8 @@ use super::errors::ApiError;
 
 /// What a rule added here reaches, said with every answer that adds one.
 pub const RUNTIME_RULE_REACH: &str = "This rule holds on this hub process's default agent only, \
-     until it restarts. For a rule every replica and agent keeps, put it in the hub's policy \
-     file (hub.policy_path, or policies/default.yaml).";
+     until it restarts. For a rule every replica and agent keeps, put it in a policy file and \
+     point the hub's `hub.policy_path` at it.";
 
 // ── Query / Body types ────────────────────────────────────────────────────
 

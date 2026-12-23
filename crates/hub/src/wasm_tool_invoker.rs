@@ -821,7 +821,8 @@ mod tests {
                 Arc::clone(&pending),
                 std::time::Duration::from_secs(3600),
             )
-            .with_owners(Arc::new(move |_| Some(known.clone()))),
+            .with_owners(Arc::new(move |_| Some(known.clone())))
+            .routing_unattended_runs(true),
         );
         let invoker = Arc::new(
             invoker_under(registry, crate::serve::load_policy(&config).unwrap()).with_approvals(

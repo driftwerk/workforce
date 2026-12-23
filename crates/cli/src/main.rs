@@ -5017,6 +5017,7 @@ rules:
                             .with_ask_ttl(std::time::Duration::from_secs(
                                 wf_config.sentinel.ask_ttl_minutes.saturating_mul(60),
                             ))
+                            .routing_unattended_runs(!wf_config.desk.enabled)
                             .with_owners({
                                 let registry = Arc::downgrade(&registry);
                                 Arc::new(move |agent: &str| {
