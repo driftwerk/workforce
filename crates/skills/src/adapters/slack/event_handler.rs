@@ -1041,7 +1041,12 @@ mod tests {
                     "channel": "D1",
                     "ts": "20.5",
                     "deleted_ts": "10.1",
-                    "previous_message": { "user": "U1", "ts": "10.1", "thread_ts": "9.0" },
+                    "previous_message": {
+                        "type": "message",
+                        "user": "U1",
+                        "ts": "10.1",
+                        "thread_ts": "9.0",
+                    },
                 },
             }))
             .await;
