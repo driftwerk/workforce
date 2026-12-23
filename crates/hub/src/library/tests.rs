@@ -256,6 +256,7 @@ async fn contract(store: &dyn LibraryStore) {
     );
     let failed = Settled::Failed {
         error: "Datadog said no".into(),
+        needs_grant: None,
         next_at: at(20),
     };
     assert!(store.settle(first.id, 1, &failed).await.unwrap());
@@ -265,13 +266,41 @@ async fn contract(store: &dyn LibraryStore) {
         (kept.failures, kept.frame.is_some(), kept.next_at),
         (2, true, at(20))
     );
+    let ungranted = Settled::Failed {
+        error: "pr-board needs your OK before it can fetch this.".into(),
+        needs_grant: Some("pr-board".into()),
+        next_at: at(40),
+    };
+    assert!(store.settle(first.id, 1, &ungranted).await.unwrap());
+    let kept = store.snapshots(&[first.id]).await.unwrap().remove(0);
+    assert_eq!(
+        (kept.needs_grant.as_deref(), kept.failures),
+        (Some("pr-board"), 3)
+    );
+    assert_eq!(store.granted("other", None, at(30)).await.unwrap(), 0);
+    assert_eq!(
+        store.granted("pr-board", Some(BOB), at(30)).await.unwrap(),
+        0,
+        "a grant of someone else's leaves the owner's feeds waiting"
+    );
+    assert_eq!(
+        store.granted("pr-board", Some(ANN), at(30)).await.unwrap(),
+        1
+    );
+    let kept = store.snapshots(&[first.id]).await.unwrap().remove(0);
+    assert_eq!((kept.next_at, kept.failures), (at(30), 0));
+    assert_eq!(store.granted("pr-board", None, at(31)).await.unwrap(), 1);
+    assert!(store.settle(first.id, 1, &failed).await.unwrap());
+    let kept = store.snapshots(&[first.id]).await.unwrap().remove(0);
+    assert_eq!((kept.needs_grant, kept.failures), (None, 1));
+    assert_eq!(store.granted("pr-board", None, at(32)).await.unwrap(), 0);
     let waiting = Settled::Waiting {
         error: "Its input 'x' has no data yet".into(),
         next_at: at(21),
     };
     assert!(store.settle(first.id, 1, &waiting).await.unwrap());
     let kept = store.snapshots(&[first.id]).await.unwrap().remove(0);
-    assert_eq!((kept.failures, kept.next_at), (2, at(21)));
+    assert_eq!((kept.failures, kept.next_at), (1, at(21)));
 
     let back = store
         .publish(ANN, first.id, None, at(9))
@@ -355,6 +384,74 @@ async fn contract(store: &dyn LibraryStore) {
     );
     store.forget(ANN).await.unwrap();
     assert_eq!(store.held(ANN).await.unwrap(), 0);
+}
+
+#[test]
+fn a_skills_failure_is_said_in_words_and_names_the_grant_it_waits_for() {
+    let raw = "skill tool `pr-board.list` failed: has not been granted tool access (skill \
+               reported: call `wasm_skill.ask_grant`)";
+    let waiting = refresh::failed(
+        raw.into(),
+        refresh::Standing::Ungranted("pr-board".into()),
+        at(1),
+    );
+    assert_eq!(waiting.needs_grant(), Some("pr-board"));
+    let Settled::Failed { error, .. } = &waiting else {
+        panic!("a failure settles failed");
+    };
+    assert_eq!(error, "pr-board needs your OK before it can fetch this.");
+    let Settled::Failed {
+        error, needs_grant, ..
+    } = refresh::failed(
+        raw.into(),
+        refresh::Standing::Granted("pr-board".into()),
+        at(1),
+    )
+    else {
+        panic!("a failure settles failed");
+    };
+    assert_eq!(needs_grant, None);
+    assert!(error.starts_with("pr-board couldn't fetch this.") && !error.contains("wasm_skill"));
+    let Settled::Failed { error, .. } = refresh::failed(
+        "Datadog said no".into(),
+        refresh::Standing::NotASkill,
+        at(1),
+    ) else {
+        panic!("a failure settles failed");
+    };
+    assert_eq!(error, "Datadog said no");
+}
+
+#[test]
+fn only_a_feeds_owner_is_offered_the_grant_it_waits_for() {
+    let waiting = Snapshot {
+        feed: Uuid::new_v4(),
+        version: 1,
+        frame: None,
+        fingerprint: None,
+        error: Some("pr-board needs your OK before it can fetch this.".into()),
+        needs_grant: Some("pr-board".into()),
+        failures: 1,
+        sealed_scopes: vec![],
+        fetched_at: None,
+        next_at: at(2),
+    };
+    let owner = ops::data(&waiting, at(1), true, None, true);
+    assert_eq!(
+        (owner["grant"].clone(), owner["error"].clone()),
+        (
+            json!("pr-board"),
+            json!("pr-board needs your OK before it can fetch this.")
+        )
+    );
+    let other = ops::data(&waiting, at(1), true, None, false);
+    assert_eq!(
+        (other["grant"].clone(), other["error"].clone()),
+        (
+            Value::Null,
+            json!("pr-board needs its owner's OK before it can fetch this.")
+        )
+    );
 }
 
 #[tokio::test]

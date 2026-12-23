@@ -185,7 +185,8 @@ impl PipelineOp {
                 grant (valid, stale or missing) of the calling identity and of the org; and each workflow — an \
                 agent's workflows on its pipeline, else those its `sources` name — with its version, content \
                 hash, tools and schedules, each schedule with how its latest runs went (`last_12`: \
-                considered, started, skipped at the concurrency cap, failed).",
+                considered, started, skipped at the concurrency cap, failed; null when the run history \
+                can't be read).",
         }
     }
 }

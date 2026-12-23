@@ -1041,7 +1041,7 @@ async fn invoke_many_without_current_grant_is_refused_with_remedy() {
         .contains("denied by platform policy"));
     let notice = response.policy_notice.unwrap();
     assert!(notice.contains("stale"));
-    assert!(notice.contains("cmd: skill grant echo-skill tools"));
+    assert!(notice.contains(r#"`wasm_skill.ask_grant` with {"skill": "echo-skill"}"#));
 }
 
 #[tokio::test]

@@ -22,6 +22,7 @@ use super::inline::{self, CopyAsk};
 use super::ops::{self, Ask, Refusal};
 use super::streams::HubStreams;
 use super::{Filter, Kind, LibraryStore, Status};
+use crate::approvals::grant;
 use crate::desk_conversations::desk_person;
 use crate::gateway::{resolve_caller_context, GatewayState};
 
@@ -32,6 +33,7 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/desk/library/copy", post(copy))
         .route("/api/desk/library/{id}", get(one).delete(remove))
         .route("/api/desk/library/{id}/publish", post(publish))
+        .route("/api/desk/library/{id}/allow", post(allow))
         .route("/api/desk/dashboards", get(dashboards).post(new_dashboard))
         .route(
             "/api/desk/dashboards/{id}",
@@ -223,6 +225,55 @@ async fn publish(
         Ok::<_, ConversationError>(Json(
             json!({ "item": ops::summary(&entry), "said": ops::published_said(&entry) }),
         ))
+    }
+    .await
+    .into_response()
+}
+
+/// `POST /api/desk/library/{id}/allow`: the grant ask for the skill the
+/// caller's feed `id` waits for, raised or the one already waiting, for
+/// them to answer as they would its card: the request, its question and
+/// what it may do, and whether they may allow it for everyone. None when
+/// the skill may already use its tools.
+async fn allow(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    async {
+        let Caller { person, store, .. } = caller(&state, &headers, q.token.as_deref()).await?;
+        let (agent, skill) = ops::waiting_grant(store.as_ref(), &person, id)
+            .await
+            .map_err(refused)?;
+        let service = state.registry.get(&agent).ok_or_else(|| {
+            ConversationError::NotFound("The agent that made it isn't here any more.".into())
+        })?;
+        let raised = grant::raise(&service, &person, &skill, grant::Asking::Floor)
+            .await
+            .map_err(|refusal| ConversationError::Invalid(refusal.to_string()))?;
+        let request_id = match raised {
+            grant::Raised::Held => {
+                super::granted(&skill, Some(&person)).await;
+                return Ok(Json(json!({ "ask": null })));
+            }
+            grant::Raised::Asked { request_id, .. } => request_id,
+        };
+        let ask = service
+            .pending_approval_store
+            .read()
+            .clone()
+            .and_then(|kept| kept.get(&request_id).ok().flatten())
+            .and_then(|row| grant::Ask::of_row(&row))
+            .ok_or_else(|| ConversationError::Internal("The ask couldn't be read.".into()))?;
+        Ok::<_, ConversationError>(Json(json!({
+            "ask": {
+                "request_id": request_id,
+                "question": ask.question(&crate::desk_crew::name_of(&service)),
+                "lines": ask.lines(),
+                "everyone": grant::offered(&service, &person)["everyone"],
+            }
+        })))
     }
     .await
     .into_response()

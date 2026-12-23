@@ -300,6 +300,7 @@ pub async fn snapshot(streams: &dyn Streams, stream: Stream, at: DateTime<Utc>) 
         frame,
         error,
         failures: 0,
+        needs_grant: None,
         sealed_scopes: Vec::new(),
         fetched_at: Some(at),
         next_at: DateTime::<Utc>::MAX_UTC,
@@ -439,6 +440,10 @@ impl LibraryStore for Builtins {
 
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {
         self.0.prune(before).await
+    }
+
+    async fn granted(&self, skill: &str, owner: Option<&str>, at: DateTime<Utc>) -> Result<u64> {
+        self.0.granted(skill, owner, at).await
     }
 
     async fn dashboards(&self, owner: &str) -> Result<Vec<Dashboard>> {

@@ -745,7 +745,7 @@ pub struct JobRunRecord {
 /// How a job's latest runs went.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Outcomes {
-    /// The runs classified: fewer than asked for when the hub holds fewer.
+    /// The runs classified: fewer than asked for when fewer are kept.
     pub considered: usize,
     pub started: usize,
     /// Slots skipped because the workflow was at its `max_concurrent`.
