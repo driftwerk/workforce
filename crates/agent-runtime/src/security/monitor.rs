@@ -844,6 +844,37 @@ impl ContentScope {
             ..Self::default()
         }
     }
+
+    /// Which calls the guard refused, and why, in a sentence or two: each
+    /// kind of call once, the first few of many. `None` when it refused
+    /// nothing.
+    pub fn refusals(&self) -> Option<String> {
+        const NAMED: usize = 5;
+        let mut calls: Vec<String> = Vec::new();
+        for call in self.stops.iter().map(AnomalySignal::description) {
+            if !calls.contains(&call) {
+                calls.push(call);
+            }
+        }
+        let more = match calls.len().saturating_sub(NAMED) {
+            0 => String::new(),
+            more => format!("; and {more} more"),
+        };
+        calls.truncate(NAMED);
+        (!calls.is_empty()).then(|| {
+            let why = self.armed.as_deref().map(could_be_asking);
+            [Some(format!("{}{more}", calls.join("; "))), why]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(". ")
+        })
+    }
+}
+
+/// Why a guarded turn's call isn't simply run: what it read from `armed`.
+fn could_be_asking(armed: &str) -> String {
+    format!("This turn read outside content (from {armed}), which could be what is asking for this")
 }
 
 /// The platforms a turn's session can be on, as its key starts.
@@ -1250,8 +1281,9 @@ impl ContentGuard {
             "Call held after outside content"
         );
         let reason = format!(
-            "{}. This turn read outside content (from {armed}), which could be what is asking for this{}",
+            "{}. {}{}",
             signal.description(),
+            could_be_asking(&armed),
             never.map_or_else(String::new, |never| format!(
                 ". Even acting on its own, it asks first: it {}",
                 never.why()
