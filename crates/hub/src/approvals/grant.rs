@@ -506,6 +506,14 @@ fn refused(request_id: &str, skill: &str, refusal: Refusal) -> DecideError {
     }
 }
 
+/// What keeps `row` on a card of its own: a bank ask, answered by ticking
+/// accounts, never shares one with other asks.
+pub(crate) fn apart(row: &PendingApproval) -> Option<&str> {
+    Ask::of_row(row)
+        .is_some_and(|ask| ask.reads_bank())
+        .then_some(row.request_id.as_str())
+}
+
 /// The answers `person` is offered on `row`, a grant ask, as the card shows
 /// them: a bank skill's is answered with the accounts ticked, never for
 /// everyone.
@@ -745,6 +753,16 @@ mod tests {
         assert_eq!(off_card(&row, None).unwrap(), None);
         row.tool_input = serde_json::to_value(Ask::of(&asked(), |_| true)).unwrap();
         assert_eq!(off_card(&row, Some(true)).unwrap(), Some(true));
+    }
+
+    #[test]
+    fn a_bank_ask_keeps_a_card_of_its_own() {
+        let mut row = super::super::store::pending_fixture("r1");
+        row.tool_name = TOOL.into();
+        row.tool_input = serde_json::to_value(bank_ask()).unwrap();
+        assert_eq!(apart(&row), Some("r1"));
+        row.tool_input = serde_json::to_value(Ask::of(&asked(), |_| true)).unwrap();
+        assert_eq!(apart(&row), None);
     }
 
     #[test]
