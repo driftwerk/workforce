@@ -615,14 +615,15 @@ async fn contract(store: &dyn CalendarStore) {
             until: day(2026, 12, 26),
         },
     );
-    let fetched = |n: i64| Settled::Fetched {
+    let noting = |n: i64, note: Option<&str>| Settled::Fetched {
         events: vec![holiday.clone()],
-        note: None,
+        note: note.map(str::to_string),
         etag: Some("v1".into()),
         modified: None,
         at: at(n),
         next_at: at(n + 60),
     };
+    let fetched = |n: i64| noting(n, None);
     assert!(store.settle(feed.id, &fetched(12)).await.unwrap());
     assert!(
         !store.settle(feed.id, &fetched(13)).await.unwrap(),
@@ -660,12 +661,10 @@ async fn contract(store: &dyn CalendarStore) {
         .unwrap();
     assert_eq!(due[0].etag.as_deref(), Some("v1"));
 
-    let noted = Settled::Fetched {
-        note: Some(
-            "It names time zones Desk doesn't know (Mars), so their times are read as UTC.".into(),
-        ),
-        ..fetched(263)
-    };
+    let noted = noting(
+        263,
+        Some("It names time zones Desk doesn't know (Mars), so their times are read as UTC."),
+    );
     assert!(
         store.settle(feed.id, &noted).await.unwrap(),
         "a new note is a change"
