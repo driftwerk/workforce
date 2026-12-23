@@ -1771,12 +1771,12 @@ pub(super) async fn slack_line(store: &dyn BossStore) {
     assert!(!store.leave_line(taken.id, one, false).await.unwrap());
     assert!(!store.drop_line(taken.id, one).await.unwrap());
     assert!(store.renew_line(taken.id, two, lease).await.unwrap());
-    // Counted from when the files were last fetched, not once let go of.
-    assert_eq!(store.fetching_line(taken.id, two).await.unwrap(), Some(1));
+    // Counted unless let go of, and Slack was reached.
+    assert_eq!(store.fetching_line(taken.id, two).await.unwrap(), Some(3));
     assert!(store.leave_line(taken.id, two, false).await.unwrap());
     let retaken = store.take_line(c, two, lease).await.unwrap().unwrap();
-    assert_eq!(retaken.id, taken.id);
-    assert_eq!(store.fetching_line(taken.id, two).await.unwrap(), Some(1));
+    assert_eq!((retaken.id, retaken.unfetched_since), (taken.id, None));
+    assert_eq!(store.fetching_line(taken.id, two).await.unwrap(), Some(3));
     assert!(store.drop_line(taken.id, two).await.unwrap());
 
     for next in [&edit, &delete] {

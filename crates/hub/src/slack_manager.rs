@@ -2262,6 +2262,7 @@ fn spawn_cc_open(
 }
 
 /// Actions that may wait for a loop before what sends them to it waits too.
+#[cfg(feature = "postgres")]
 const ACTIONS_WAITING: usize = 256;
 
 /// Passes each action on in order: what is done in a thread to `threads`,
@@ -2271,7 +2272,7 @@ const ACTIONS_WAITING: usize = 256;
 async fn route_actions(
     mut actions: mpsc::Receiver<SlackAction>,
     threads: Option<mpsc::Sender<SlackAction>>,
-    rest: mpsc::Sender<SlackAction>,
+    rest: mpsc::UnboundedSender<SlackAction>,
     finish: tokio_util::sync::CancellationToken,
 ) {
     let mut closing = false;
@@ -2289,11 +2290,11 @@ async fn route_actions(
             return;
         };
         log_change(&action);
-        let to = match &threads {
-            Some(threads) if in_a_thread(&action) => threads,
-            _ => &rest,
+        let sent = match &threads {
+            Some(threads) if in_a_thread(&action) => threads.send(action).await.is_ok(),
+            _ => rest.send(action).is_ok(),
         };
-        if to.send(action).await.is_err() {
+        if !sent {
             return;
         }
     }
@@ -2358,7 +2359,7 @@ fn log_change(action: &SlackAction) {
 
 /// Whether the pairing policy lets `user` write in `channel`, telling them
 /// in `thread` how to pair when they must first.
-async fn pairing_allows(
+fn pairing_allows(
     pairing: Option<&Arc<ChannelPairingService>>,
     surface: Option<&Arc<dyn ChannelSurface>>,
     channel: &str,
@@ -2376,12 +2377,7 @@ async fn pairing_allows(
         }
         Ok(SenderCheckResult::PairingRequired { message, .. }) => {
             if let Some(surface) = surface {
-                let _ = surface
-                    .send_message(&channels::OutboundMessage {
-                        thread_id: thread,
-                        ..channels::OutboundMessage::text(channel, message)
-                    })
-                    .await;
+                answer_apart(surface, channel, thread, message);
             }
             false
         }
@@ -2484,14 +2480,29 @@ async fn access_allows(
         "Access denied by agent access policy"
     );
     if let (Some(message), Some(surface)) = (message, surface) {
-        let _ = surface
-            .send_message(&channels::OutboundMessage {
-                thread_id: sender.reply_thread.clone(),
-                ..channels::OutboundMessage::text(channel, message)
-            })
-            .await;
+        answer_apart(surface, channel, sender.reply_thread.clone(), message);
     }
     false
+}
+
+/// Posts `text` in `channel`, apart from the caller, whose next events never
+/// wait for Slack to take it.
+fn answer_apart(
+    surface: &Arc<dyn ChannelSurface>,
+    channel: &str,
+    thread: Option<String>,
+    text: String,
+) {
+    let surface = Arc::clone(surface);
+    let answer = channels::OutboundMessage {
+        thread_id: thread,
+        ..channels::OutboundMessage::text(channel, text)
+    };
+    tokio::spawn(async move {
+        if let Err(e) = surface.send_message(&answer).await {
+            warn!(error = %e, "Answering a Slack message failed");
+        }
+    });
 }
 
 /// Logs the secrets `captured` from a message of `user`'s, and tells them in
@@ -2572,7 +2583,8 @@ pub fn spawn_slack_dispatch_loop(
             drain_token.clone(),
         );
     }
-    let (rest_tx, mut rest_rx) = mpsc::channel(ACTIONS_WAITING);
+    // Unbounded, so a busy dispatch loop never holds up what is a boss's.
+    let (rest_tx, mut rest_rx) = mpsc::unbounded_channel();
     #[cfg(feature = "postgres")]
     let (threads_tx, threads_loop) = {
         let (tx, rx) = mpsc::channel(ACTIONS_WAITING);
@@ -2589,6 +2601,8 @@ pub fn spawn_slack_dispatch_loop(
             identity_store: identity_store.clone(),
             claude_chat: claude_chat.is_some(),
             claims: slack_claim_store.clone(),
+            away: Arc::default(),
+            finish: finish.clone(),
         };
         (
             Some(tx),
@@ -2737,9 +2751,7 @@ pub fn spawn_slack_dispatch_loop(
                         &channel,
                         &user,
                         thread_ts.clone().or_else(|| message_ts.clone()),
-                    )
-                    .await
-                    {
+                    ) {
                         continue;
                     }
 

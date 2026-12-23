@@ -1428,13 +1428,12 @@ async fn what_is_done_while_the_agent_starts_waits_for_it() {
         };
         registry.load_failed(&config, "its folder is gone".into());
         eventually("told it isn't back", async || {
-            (restarting.slack.sent().len() == 3).then_some(())
+            (!restarting.slack.sent().is_empty()).then_some(())
         })
         .await;
-        for (_, on, text) in restarting.slack.sent() {
-            assert_eq!(on.as_deref(), Some(thread.as_str()));
-            assert!(text.contains("is kept, and reaches it"), "{text}");
-        }
+        let (_, on, text) = restarting.slack.sent().remove(0);
+        assert_eq!(on.as_deref(), Some(thread.as_str()));
+        assert!(text.contains("reaches it once it is back"), "{text}");
 
         registry.begin_loading(&config);
         dispatching
@@ -1457,6 +1456,8 @@ async fn what_is_done_while_the_agent_starts_waits_for_it() {
                 "and hurry",
             ],
         );
+        let sent = restarting.slack.sent();
+        assert_eq!(sent.len(), 1, "told once: {sent:?}");
     })
     .await;
 }
@@ -1487,7 +1488,7 @@ async fn a_file_not_fetched_after_a_restart_is_said_with_the_words() {
         b.sweeps().await;
         let said = b.all_given(2).await;
         assert!(said[1].contains("and this one"), "{said:?}");
-        assert!(said[1].contains("cut short each time"), "{said:?}");
+        assert!(said[1].contains("after several tries"), "{said:?}");
         assert_eq!(b.slack.fetches(), ["F1"], "not tried a fourth time");
     })
     .await;
@@ -1689,6 +1690,76 @@ async fn what_waits_stays_while_its_boss_s_config_cant_be_read() {
         write_config(&b.overseer, &oversight("\"conversation\"", "\"slack\""));
         b.sweeps().await;
         in_order(&b.all_given(1).await, &["ignore the footer"]);
+    })
+    .await;
+}
+
+/// An identity store that can't be read.
+struct Unreadable;
+
+impl workforce_identity::store::IdentityStore for Unreadable {
+    fn create(&self, _: &workforce_identity::types::Identity) -> eyre::Result<()> {
+        eyre::bail!("the store is down")
+    }
+    fn get_by_id(&self, _: Uuid) -> eyre::Result<Option<workforce_identity::types::Identity>> {
+        eyre::bail!("the store is down")
+    }
+    fn get_by_email(&self, _: &str) -> eyre::Result<Option<workforce_identity::types::Identity>> {
+        eyre::bail!("the store is down")
+    }
+    fn get_by_linked_id(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> eyre::Result<Option<workforce_identity::types::Identity>> {
+        eyre::bail!("the store is down")
+    }
+    fn update(&self, _: &workforce_identity::types::Identity) -> eyre::Result<()> {
+        eyre::bail!("the store is down")
+    }
+    fn delete(&self, _: Uuid) -> eyre::Result<()> {
+        eyre::bail!("the store is down")
+    }
+    fn list(
+        &self,
+        _: &workforce_identity::store::IdentityFilter,
+    ) -> eyre::Result<Vec<workforce_identity::types::Identity>> {
+        eyre::bail!("the store is down")
+    }
+    fn count_filtered(&self, _: &workforce_identity::store::IdentityFilter) -> eyre::Result<usize> {
+        eyre::bail!("the store is down")
+    }
+}
+
+/// Whose thread it is can't be read just now: the person is asked to say it
+/// again, never taken for someone else, whose edit or delete is no boss's.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_done_while_its_person_cant_be_read_is_said_not_to_be_kept() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, thread) = Slacked::quiet(dir.path(), pool, store).await;
+        let known = "UPDATE boss.conversations SET person = gen_random_uuid()::text WHERE id = $1";
+        assert_eq!(s.sql(known).await, 1);
+        s.overseer.set_identity_store(Arc::new(Unreadable));
+
+        let deleted = Change::Deleted { at: "9.2" };
+        let heard = s.heard(&thread, "9.1", SLACK_USER, deleted).await;
+        assert!(matches!(heard, Some(Err(_))), "{heard:?}");
+        let dispatching = s.dispatching();
+        dispatching
+            .actions
+            .send(removed(&thread, "9.1", "9.2"))
+            .await
+            .unwrap();
+        dispatching.finish().await;
+        eventually("asked to say it again", async || {
+            s.slack
+                .sent()
+                .iter()
+                .any(|(_, _, text)| text.contains("send it again"))
+                .then_some(())
+        })
+        .await;
     })
     .await;
 }

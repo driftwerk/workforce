@@ -597,17 +597,25 @@ pub(crate) async fn bound(
     let bosses = crew.bosses()?.clone();
     let store = bosses.store.as_ref();
     let service = crew.service(agent);
-    let read: eyre::Result<Option<(SlackThread, Conversation)>> = async {
+    let read: eyre::Result<Option<(SlackThread, Conversation, String)>> = async {
         let t = store
             .slack_thread_at(at.workspace, at.channel, at.thread)
             .await?;
-        Ok(match t {
-            Some(t) => store.conversation(t.conversation).await?.map(|c| (t, c)),
-            None => None,
-        })
+        let Some(t) = t else {
+            return Ok(None);
+        };
+        let Some(c) = store.conversation(t.conversation).await? else {
+            return Ok(None);
+        };
+        let identities = service
+            .as_ref()
+            .and_then(|service| service.identity_store.read().clone())
+            .or_else(|| identities.cloned());
+        let person = crate::serve::read_platform_user_id(&c.key.person, identities)?;
+        Ok(Some((t, c, person)))
     }
     .await;
-    let (t, c) = match read {
+    let (t, c, person) = match read {
         Ok(found) => found?,
         Err(e) => {
             // Only a boss has threads: any other agent's DM is as ever. One
@@ -621,15 +629,13 @@ pub(crate) async fn bound(
     };
     // The thread is one this hub opened in the person's DM, and Slack says
     // it is their account as linked now that spoke in it.
-    let person = match &service {
-        Some(service) => service.resolve_platform_user_id(&c.key.person),
-        None => crate::serve::platform_user_id(&c.key.person, identities.cloned()),
-    };
     if c.key.agent != agent || person.is_empty() || at.user != person {
         return None;
     }
     if let Some(service) = &service {
-        if in_slack(crew, &c).is_none() && crew.oversight_read(agent) {
+        // Read first: what is asked after it is then never of a config that
+        // couldn't be.
+        if crew.oversight_read(agent) && in_slack(crew, &c).is_none() {
             let_go(service, store, &t).await;
             return None;
         }
@@ -650,19 +656,36 @@ pub(crate) async fn heard(service: &Arc<AgentService>, h: Heard<'_>) -> Option<R
     }
     let crew = crate::desk_crew::for_service(service)?;
     let agent = service.agent_id.as_str();
-    Some(match bound(&crew, agent, None, h.at).await? {
-        Ok(bound) => bound.heard(h.ts, h.change).await,
-        Err(why) => Err(why),
-    })
+    let bound = match bound(&crew, agent, None, h.at).await? {
+        Ok(bound) => bound,
+        Err(why) => return Some(Err(why)),
+    };
+    if let Err(why) = bound.keep(h.ts, h.change).await {
+        return Some(Err(why));
+    }
+    // Given by the time this returns, unless that waits on files.
+    let Bound {
+        crew, bosses, c, ..
+    } = bound;
+    if let Some(held) = Held::next(&crew, &bosses, c.id).await {
+        let on_files = held.waits_on_files();
+        let giving = tokio::spawn(async move {
+            let then = held.give().await;
+            give_on(crew, bosses, c.id, then).await;
+        });
+        if !on_files {
+            giving.await.expect("given");
+        }
+    }
+    Some(Ok(()))
 }
 
 impl Bound {
-    /// Keeps `change`, done to the message `ts`, in the conversation's line
-    /// before anything else, so no restart loses it, then gives what waits
-    /// there oldest first: at once, unless that waits on files, or another
-    /// replica is giving it. Else what the person is answered with.
-    pub(crate) async fn heard(&self, ts: &str, change: Change<'_>) -> Result<(), String> {
-        let Self { crew, bosses, c, t } = self;
+    /// Keeps `change`, done to the message `ts`, in the conversation's line,
+    /// so no restart loses it, for [`Self::give`] to give: else what the
+    /// person is answered with.
+    pub(crate) async fn keep(&self, ts: &str, change: Change<'_>) -> Result<(), String> {
+        let Self { bosses, c, t, .. } = self;
         let id = format!("{}:{}:{ts}", t.workspace, t.channel);
         let (key, at, done) = match change {
             Change::Wrote { text, files } if text.trim().is_empty() && files.is_empty() => {
@@ -697,25 +720,17 @@ impl Bound {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "what the person did in a boss's Slack thread wasn't kept");
             return Err(person::UNKEPT.into());
         }
-        while let Some(held) = Held::next(crew, bosses, c.id).await {
-            let (crew, bosses, id) = (Arc::clone(crew), bosses.clone(), c.id);
-            if held.waits_on_files() {
-                tokio::spawn(async move {
-                    let then = held.give().await;
-                    give_on(crew, bosses, id, then).await;
-                });
-                break;
-            }
-            match held.give().await {
-                Then::Next => {}
-                Then::Leave => break,
-                again => {
-                    tokio::spawn(give_on(crew, bosses, id, again));
-                    break;
-                }
-            }
-        }
         Ok(())
+    }
+
+    /// The conversation had in the thread.
+    pub(crate) fn conversation(&self) -> Uuid {
+        self.c.id
+    }
+
+    /// Gives what waits in its line, unless another replica is.
+    pub(crate) async fn give(self) {
+        give_waiting(self.crew, self.bosses, self.c.id).await;
     }
 
     /// Whether the boss's agent is live here.
@@ -758,8 +773,7 @@ pub(crate) const SWEPT_AFTER: chrono::Duration = chrono::Duration::seconds(10);
 const LINE_WITHIN: Duration = Duration::from_secs(10 * 60);
 /// The longest a message's files are given to download.
 const FILES_WITHIN: Duration = Duration::from_secs(5 * 60);
-/// How often fetching a message's files may be cut short before it is given
-/// without them.
+/// How often a message's files are fetched before it is given without them.
 const FETCH_TRIES: i32 = 3;
 /// How long a message's files wait for a replica that can reach Slack,
 /// from when one first couldn't.
@@ -847,12 +861,12 @@ impl Giver {
     /// whether it runs it can't be read: another replica's to give, or this
     /// one's once it can.
     fn of(crew: &CrewHub, c: &Conversation) -> Option<Self> {
+        // Read first: a boss is then never taken to have left because its
+        // config couldn't be.
+        let read = crew.oversight_read(&c.key.agent);
         match conversation::running(crew, c) {
             Some((service, _)) => Some(Self::Boss(service)),
-            None => crew
-                .service(&c.key.agent)
-                .filter(|_| crew.oversight_read(&c.key.agent))
-                .map(Self::Left),
+            None => crew.service(&c.key.agent).filter(|_| read).map(Self::Left),
         }
     }
 
@@ -928,6 +942,7 @@ impl Held {
     }
 
     /// Whether giving it waits on its files.
+    #[cfg(test)]
     fn waits_on_files(&self) -> bool {
         matches!(&self.line.line.done, SlackDone::Wrote { files, .. } if !files.is_empty())
     }
@@ -1163,7 +1178,7 @@ impl Held {
         match begun {
             None => return Ok(Err(Came::Lost)),
             Some(begun) if begun > FETCH_TRIES => {
-                return Ok(Ok(none("fetching it was cut short each time")));
+                return Ok(Ok(none("it couldn't be taken in after several tries")));
             }
             Some(_) => {}
         }

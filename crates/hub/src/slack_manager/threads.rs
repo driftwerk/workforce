@@ -25,7 +25,25 @@ pub(super) struct Threads {
     /// Which hub task says what a message is answered with, when Slack gives
     /// it to more than one.
     pub claims: Option<Arc<dyn SlackMessageClaimer>>,
+    /// The conversations whose boss wasn't live when last heard in.
+    pub away: Arc<parking_lot::Mutex<HashMap<uuid::Uuid, Away>>>,
+    /// Cancelled once the sockets are closed: what is left is dealt with at
+    /// once, asking Slack nothing.
+    pub finish: tokio_util::sync::CancellationToken,
 }
+
+/// How a boss that isn't live is waited for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Away {
+    /// It is, for its person to be told if it isn't back.
+    Waiting,
+    /// Its person was told: once is enough.
+    Told,
+}
+
+/// How long Slack is given to say whether a sender is from outside, before
+/// their message is answered as not kept.
+const ORIGIN_WITHIN: Duration = Duration::from_secs(5);
 
 /// The thread `action` was done in, when it is one a boss's conversation
 /// could be had in: words in a DM's thread, or a change of a message in one.
@@ -71,7 +89,7 @@ pub(super) fn thread_of(action: &SlackAction) -> Option<At<'_>> {
 /// told it isn't back.
 const BACK_WITHIN: Duration = Duration::from_secs(60);
 /// What the person is told once a boss that isn't live hasn't come back.
-const NOT_BACK: &str = "_Your boss isn't available right now. What you did here is kept, and reaches it once it is back._";
+const NOT_BACK: &str = "_Your boss isn't available right now. What you do here is kept for up to 30 days, and reaches it once it is back._";
 
 impl Threads {
     /// Reads `actions` until there are none, in order, passing on to `rest`
@@ -79,13 +97,13 @@ impl Threads {
     pub(super) async fn run(
         self,
         mut actions: mpsc::Receiver<SlackAction>,
-        rest: mpsc::Sender<SlackAction>,
+        rest: mpsc::UnboundedSender<SlackAction>,
     ) {
         while let Some(action) = actions.recv().await {
             if self.kept(&action).await {
                 continue;
             }
-            if rest.send(action).await.is_err() {
+            if rest.send(action).is_err() {
                 return;
             }
         }
@@ -124,19 +142,23 @@ impl Threads {
                 if self.is_command(text, with_files) || self.is_command(body, with_files) {
                     return false;
                 }
-                let Some(bound) = self.bound(&crew, &agent, at).await else {
-                    return false;
-                };
-                let Ok(bound) = bound else {
-                    return true;
+                let identities = self.identity_store.as_ref();
+                let bound = match crate::boss::slack::bound(&crew, &agent, identities, at).await {
+                    Some(bound) => bound,
+                    None => return false,
                 };
                 // Kept whichever hub task hears it, answered by one.
                 let surface = match self.answers(at, ts).await {
                     true => self.surface(at),
                     false => None,
                 };
-                let Some(identity) = self.admitted(at, surface).await else {
-                    return true;
+                let (bound, identity) = match (bound, self.admitted(at, surface).await) {
+                    (_, Err(Refused::Answered)) => return true,
+                    (Ok(bound), Ok(identity)) => (bound, identity),
+                    (Err(why), Ok(_)) | (_, Err(Refused::Unread(why))) => {
+                        say(surface, at, why);
+                        return true;
+                    }
                 };
                 let service = self.registry.get(&agent);
                 let session_key = match service.zip(identity.as_deref()) {
@@ -177,7 +199,7 @@ impl Threads {
                     text: &texts.content,
                     files: &files,
                 };
-                self.given(bound, at, ts, change).await;
+                self.given(bound, at, ts, change, surface).await;
                 true
             }
             SlackAction::MessageChanged {
@@ -226,24 +248,6 @@ impl Threads {
                 })
     }
 
-    /// The boss conversation the thread `at` is `agent`'s person's in
-    /// ([`crate::boss::slack::bound`]), what they are answered when that
-    /// couldn't be read said to them.
-    async fn bound(
-        &self,
-        crew: &Arc<crate::desk_crew::CrewHub>,
-        agent: &str,
-        at: At<'_>,
-    ) -> Option<Result<Bound, ()>> {
-        match crate::boss::slack::bound(crew, agent, self.identity_store.as_ref(), at).await? {
-            Ok(bound) => Some(Ok(bound)),
-            Err(why) => {
-                self.say(at, why);
-                Some(Err(()))
-            }
-        }
-    }
-
     /// Whether this hub task answers the message `ts` in the thread `at`,
     /// when it is to be: no other has claimed that.
     async fn answers(&self, at: At<'_>, ts: &str) -> bool {
@@ -261,41 +265,39 @@ impl Threads {
     }
 
     /// Who `at`'s user is, when they are known, once the hub lets them write
-    /// to the agent: else `None`, having told them through `surface` what it
-    /// tells anyone.
+    /// to the agent, asking Slack only what it must, and not for long:
+    /// everyone else's events wait behind this. What they are told when they
+    /// may not is said through `surface`.
     async fn admitted(
         &self,
         at: At<'_>,
         surface: Option<&Arc<dyn ChannelSurface>>,
-    ) -> Option<Option<String>> {
+    ) -> Result<Option<String>, Refused> {
         let thread = Some(at.thread.to_string());
-        if !pairing_allows(
-            self.channel_pairing.as_ref(),
-            surface,
-            at.channel,
-            at.user,
-            thread.clone(),
-        )
-        .await
-        {
-            return None;
+        let pairing = self.channel_pairing.as_ref();
+        if !pairing_allows(pairing, surface, at.channel, at.user, thread.clone()) {
+            return Err(Refused::Answered);
         }
-        let identity = match resolve_slack_identity_for_request(
-            self.identity_store.as_ref(),
-            self.workspace_concrete_surfaces
-                .get(at.workspace)
-                .map(Arc::as_ref),
-            at.user,
-        )
-        .await
-        {
-            SlackIdentityForRequest::Resolved { identity_id, .. } => Some(identity_id),
-            SlackIdentityForRequest::Anonymous => None,
-            SlackIdentityForRequest::Suspended => {
+        // The person a boss has is known already, so none is made here.
+        let known = self
+            .identity_store
+            .as_ref()
+            .map(|store| store.get_by_linked_id("slack", at.user))
+            .transpose();
+        let identity = match known.map(Option::flatten) {
+            Ok(Some(i)) if i.status == workforce_identity::types::IdentityStatus::Suspended => {
                 info!(user = %at.user, "Suspended identity — dropping message");
-                return None;
+                return Err(Refused::Answered);
+            }
+            Ok(identity) => identity.map(|i| i.id.to_string()),
+            Err(e) => {
+                warn!(user = %at.user, error = %format!("{e:#}"), "who wrote in a boss's Slack thread couldn't be read: they are asked to say it again");
+                return Err(Refused::Unread(crate::boss::person::UNKEPT.into()));
             }
         };
+        if identity.is_none() && !self.origin_known(at).await {
+            return Err(Refused::Unread(crate::boss::person::UNKEPT.into()));
+        }
         let allowed = access_allows(
             &self.access_gate,
             &self.sentinel_config,
@@ -312,7 +314,51 @@ impl Threads {
             },
         )
         .await;
-        allowed.then_some(identity)
+        match allowed {
+            true => Ok(identity),
+            false => Err(Refused::Answered),
+        }
+    }
+
+    /// Whether where `at`'s user, who no identity is linked to, is from can
+    /// be told when the access gate asks it: Slack has said, or says now.
+    async fn origin_known(&self, at: At<'_>) -> bool {
+        let agent = resolve_agent_for_slack(
+            true,
+            at.user,
+            at.channel,
+            at.workspace,
+            &self.bindings,
+            &self.dm_routing,
+        );
+        let owners = &self.sentinel_config.owner_slack_ids;
+        if !self
+            .access_gate
+            .external_check_needed(agent.as_deref().unwrap_or(""))
+            || owners.iter().any(|id| id == at.user)
+        {
+            return true;
+        }
+        let Some(surface) = self.workspace_concrete_surfaces.get(at.workspace) else {
+            return true;
+        };
+        let asked = tokio::time::timeout(ORIGIN_WITHIN, surface.is_external_sender(at.user));
+        let said = tokio::select! {
+            biased;
+            said = asked => said,
+            () = self.finish.cancelled() => return false,
+        };
+        match said {
+            Ok(Ok(_)) => true,
+            Ok(Err(e)) => {
+                warn!(user = %at.user, error = %e, "where a boss's person is from couldn't be told");
+                false
+            }
+            Err(_) => {
+                warn!(user = %at.user, "Slack didn't say in time where a boss's person is from");
+                false
+            }
+        }
     }
 
     /// Gives `change`, of the message `ts` in the thread `at`, to the boss
@@ -328,30 +374,59 @@ impl Threads {
         if crate::standing::suspended_on(self.identity_store.as_ref(), "slack", at.user).is_some() {
             return;
         }
-        if let Some(Ok(bound)) = self.bound(crew, agent, at).await {
-            self.given(bound, at, ts, change).await;
+        let identities = self.identity_store.as_ref();
+        let surface = self.surface(at);
+        match crate::boss::slack::bound(crew, agent, identities, at).await {
+            Some(Ok(bound)) => self.given(bound, at, ts, change, surface).await,
+            Some(Err(why)) => say(surface, at, why),
+            None => {}
         }
     }
 
     /// Has `bound` keep `change`, done to the message `ts` in the thread
-    /// `at`, and give it: once its boss is back when it isn't live, its
-    /// person told when that takes long.
-    async fn given(&self, bound: Bound, at: At<'_>, ts: &str, change: Change<'_>) {
-        if let Err(why) = bound.heard(ts, change).await {
-            return self.say(at, why);
+    /// `at`, then give it, apart from the events behind it: once its boss is
+    /// back when it isn't live, its person told once when that takes long.
+    /// What they are told is said through `surface`.
+    async fn given(
+        &self,
+        bound: Bound,
+        at: At<'_>,
+        ts: &str,
+        change: Change<'_>,
+        surface: Option<&Arc<dyn ChannelSurface>>,
+    ) {
+        if let Err(why) = bound.keep(ts, change).await {
+            return say(surface, at, why);
         }
+        let id = bound.conversation();
         if bound.is_live() {
+            self.away.lock().remove(&id);
+            tokio::spawn(bound.give());
             return;
         }
-        let surface = self.surface(at).cloned();
+        // Whoever waits already gives this too.
+        let was = self.away.lock().insert(id, Away::Waiting);
+        if was == Some(Away::Waiting) {
+            return;
+        }
+        let away = Arc::clone(&self.away);
+        let surface = surface.cloned();
         let (channel, thread) = (at.channel.to_string(), at.thread.to_string());
         tokio::spawn(async move {
             if bound.given_once_back(BACK_WITHIN).await {
+                away.lock().remove(&id);
                 return;
             }
-            if let Some(surface) = surface {
-                post(surface.as_ref(), channel, thread, NOT_BACK.to_string()).await;
+            // Told only if someone could be: else the next event's is.
+            let mut told = was;
+            if let (None, Some(surface)) = (was, surface) {
+                answer_apart(&surface, &channel, Some(thread), NOT_BACK.to_string());
+                told = Some(Away::Told);
             }
+            match told {
+                Some(told) => away.lock().insert(id, told),
+                None => away.lock().remove(&id),
+            };
         });
     }
 
@@ -360,26 +435,20 @@ impl Threads {
             .get(at.workspace)
             .or_else(|| self.surfaces.first())
     }
-
-    /// Says `why` something wasn't kept in the thread `at`, apart from the
-    /// events behind it.
-    fn say(&self, at: At<'_>, why: String) {
-        let Some(surface) = self.surface(at).cloned() else {
-            return;
-        };
-        let (channel, thread) = (at.channel.to_string(), at.thread.to_string());
-        tokio::spawn(async move { post(surface.as_ref(), channel, thread, why).await });
-    }
 }
 
-/// Says `text` in a boss's Slack thread.
-async fn post(surface: &dyn ChannelSurface, channel: String, thread: String, text: String) {
-    let reply = channels::OutboundMessage {
-        thread_id: Some(thread),
-        ..channels::OutboundMessage::text(channel, text)
-    };
-    if let Err(e) = surface.send_message(&reply).await {
-        warn!(error = %e, "what became of words in a boss's Slack thread wasn't said there");
+/// Why what someone did isn't given to the boss whose thread it is in.
+enum Refused {
+    /// They may not write to it, and were told what anyone is.
+    Answered,
+    /// Whether they may couldn't be read: what they are told.
+    Unread(String),
+}
+
+/// Says `why` something wasn't kept in the thread `at`, through `surface`.
+fn say(surface: Option<&Arc<dyn ChannelSurface>>, at: At<'_>, why: String) {
+    if let Some(surface) = surface {
+        answer_apart(surface, at.channel, Some(at.thread.to_string()), why);
     }
 }
 

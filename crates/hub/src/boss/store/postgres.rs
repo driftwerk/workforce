@@ -1274,8 +1274,6 @@ impl BossStore for PostgresBossStore {
                    AND NOT EXISTS (SELECT 1 FROM sessions_seen s \
                      WHERE s.session::text = c.session AND s.holds_until >= now()) \
                  ORDER BY c.since LIMIT $2)",
-            "DELETE FROM slack_line WHERE id IN (SELECT id FROM slack_line \
-                 WHERE taken_in_at < $1 ORDER BY taken_in_at LIMIT $2)",
         ] {
             loop {
                 let batch = self.changed(sql, &[&before, &PRUNE_BATCH]).await?;
@@ -1285,7 +1283,18 @@ impl BossStore for PostgresBossStore {
                 }
             }
         }
-        Ok(removed)
+        // The person's words, and nobody's to give in all that time.
+        let lost: Vec<Uuid> = self
+            .many(
+                "DELETE FROM slack_line WHERE taken_in_at < $1 RETURNING conversation",
+                &[&before],
+                |row| Ok(row.try_get(0)?),
+            )
+            .await?;
+        for conversation in &lost {
+            tracing::error!(%conversation, "something the person did in a boss's Slack thread was dropped: its boss was never back to be given it");
+        }
+        Ok(removed + lost.len() as u64)
     }
 
     async fn seen_running(&self, sessions: &[Uuid], holder: &str, holds: Duration) -> Result<()> {
@@ -2216,7 +2225,8 @@ impl BossStore for PostgresBossStore {
             .get()
             .await?
             .query_opt(
-                "UPDATE slack_line SET fetches = fetches + 1 WHERE id = $1 AND holder = $2 \
+                "UPDATE slack_line SET fetches = fetches + 1, unfetched_since = NULL \
+                 WHERE id = $1 AND holder = $2 \
                  RETURNING fetches",
                 &[&id, &holder],
             )
@@ -2227,7 +2237,7 @@ impl BossStore for PostgresBossStore {
     async fn note_line(&self, id: i64, holder: Uuid, missed: &[String]) -> Result<bool> {
         Ok(self
             .changed(
-                "UPDATE slack_line SET missed = $3, fetches = 0 WHERE id = $1 AND holder = $2",
+                "UPDATE slack_line SET missed = $3 WHERE id = $1 AND holder = $2",
                 &[&id, &holder, &serde_json::to_value(missed)?],
             )
             .await?

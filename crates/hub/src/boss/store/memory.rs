@@ -1938,9 +1938,10 @@ impl BossStore for MemoryBossStore {
 
     async fn fetching_line(&self, id: i64, holder: Uuid) -> Result<Option<i32>> {
         let mut rows = self.rows.lock();
-        if rows.claimed(id, holder).is_none() {
+        let Some((line, _)) = rows.claimed(id, holder) else {
             return Ok(None);
-        }
+        };
+        line.unfetched_since = None;
         let begun = rows.fetches.entry(id).or_default();
         *begun += 1;
         Ok(Some(*begun))
@@ -1952,7 +1953,6 @@ impl BossStore for MemoryBossStore {
             return Ok(false);
         };
         line.missed = Some(missed.to_vec());
-        rows.fetches.remove(&id);
         Ok(true)
     }
 
