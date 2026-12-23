@@ -631,12 +631,12 @@ impl CalendarTool {
             Source::Google {
                 account,
                 calendar: remote,
-            } => google_call(self.op, account, remote, &ask, scope)?,
+            } => google_call(self.op, account, remote, &ask, scope).map(drop),
             Source::Mac {
                 calendar: on_mac, ..
-            } => super::mac::checked(on_mac, self.mac_change(ask)?)?,
-            _ => {}
-        }
+            } => super::mac::checked(on_mac, self.mac_change(ask)?),
+            _ => Ok(()),
+        }?;
         Ok(calendar)
     }
 
