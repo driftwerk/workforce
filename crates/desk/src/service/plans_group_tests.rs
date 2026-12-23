@@ -631,6 +631,38 @@ async fn a_deleted_group_is_never_written_back_and_reads_as_ungrouped() {
     .await;
 }
 
+/// A plan being written on one hub holds off a plan write on another hub
+/// of the same database, so neither writes the plan over the other's read.
+#[tokio::test]
+async fn a_plan_written_on_one_hub_holds_off_another_hubs_write() {
+    with_test_pool(build_pool, |pool| async move {
+        let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = desk(pool.clone(), here.path()).await;
+        let b = desk(pool, there.path()).await;
+        let id = a
+            .propose_plan(new_plan(here.path(), &[("a", &[])]), &sarah(), &by_sarah())
+            .await
+            .unwrap()
+            .summary
+            .plan
+            .id;
+        let writing = a.plan_write().await.unwrap();
+        let approving = tokio::spawn({
+            let b = b.clone();
+            async move { b.approve_plan(id, 1, &By::you()).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !approving.is_finished(),
+            "the other hub's write waits for this one"
+        );
+        drop(writing);
+        let approved = approving.await.unwrap().unwrap();
+        assert_eq!(approved.summary.plan.approved_revision, Some(1));
+    })
+    .await;
+}
+
 /// A finished plan keeps the group it ran in when that is deleted, and
 /// isn't announced again.
 #[tokio::test]
