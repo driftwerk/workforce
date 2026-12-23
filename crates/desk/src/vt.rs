@@ -560,6 +560,11 @@ impl Term {
         self.parser.screen().alternate_screen()
     }
 
+    /// The rows the terminal shows now as plain text, without its history.
+    pub fn visible(&self) -> String {
+        self.parser.screen().contents()
+    }
+
     /// What the terminal shows as plain text: the primary screen's history
     /// and screen, or the alternate screen while a program has it.
     pub fn text(&self) -> String {

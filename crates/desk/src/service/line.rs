@@ -535,7 +535,7 @@ impl Desk {
 
     /// The boss that has `id` now: its charge's while one runs it, else
     /// its scope's.
-    fn boss_of_session(&self, id: Uuid) -> Option<String> {
+    pub(super) fn boss_of_session(&self, id: Uuid) -> Option<String> {
         if let Some(boss) = self.running_boss(id) {
             return Some(boss);
         }

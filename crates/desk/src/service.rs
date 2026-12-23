@@ -28,7 +28,8 @@ use crate::floor::{Outcome, Scope, Subject, SubjectKey, Turn, TurnLog, TurnOp};
 use crate::holder::{Held, Holder};
 use crate::model::{
     Approvals, Decision, DeskEvent, Engine, Exited, ListedSession, NewSession, Origin,
-    PendingApproval, SessionPatch, SessionRecord, SessionState, SessionView,
+    PendingApproval, SessionPatch, SessionRecord, SessionState, SessionView, DIALOG_TOOL,
+    TRUST_TOOL,
 };
 use crate::procs;
 use crate::pty::{Exit, Pty};
@@ -71,6 +72,9 @@ mod deps;
 mod devin_sessions;
 #[cfg(test)]
 mod devin_tests;
+mod dialogs;
+#[cfg(test)]
+mod dialogs_tests;
 mod grants;
 #[cfg(test)]
 mod grants_tests;
@@ -387,6 +391,12 @@ pub(crate) struct Live {
     /// When its process started here, or the hub took it back: a `/login`
     /// its transcript shows after this is a sign-in inside it.
     started_at: DateTime<Utc>,
+    /// While its CLI's own dialog holds it ([`crate::dialog`]): the state
+    /// it goes back to once that is gone.
+    after_dialog: Option<SessionState>,
+    /// Its CLI didn't trust its folder as it started: the person approves
+    /// it in its terminal.
+    untrusted: bool,
 }
 
 /// A call a thread started that hasn't ended.
@@ -1868,6 +1878,13 @@ fn asking(p: &PendingApproval) -> String {
         "Plan" => "wants its plan approved".into(),
         "Bash" => format!("wants to run {}", crew::clip(&detail, 160)),
         "Edit" | "Write" | "MultiEdit" => format!("wants to edit {}", crew::clip(&detail, 160)),
+        TRUST_TOOL if p.cli_dialog() => {
+            format!("is waiting for you to trust {}", crew::clip(&p.detail, 160))
+        }
+        DIALOG_TOOL if p.cli_dialog() => format!(
+            "is waiting for you in its terminal: {}",
+            crew::clip(&p.detail, 160)
+        ),
         _ if p.in_terminal() => "is waiting for an answer in its terminal".into(),
         _ => format!("wants to use {}", crew::clip(&p.tool, 160)),
     }
@@ -2638,6 +2655,7 @@ impl Desk {
             }
             let pty = Arc::new(pty);
             let exited = Arc::downgrade(&pty);
+            let looked_at = (record.engine == Engine::Claude).then(|| Arc::downgrade(&pty));
             st.live.insert(
                 id,
                 Live {
@@ -2681,6 +2699,8 @@ impl Desk {
                     own_key: None,
                     started_at,
                     breaker: Default::default(),
+                    after_dialog: None,
+                    untrusted: false,
                 },
             );
             drop(st);
@@ -2688,6 +2708,9 @@ impl Desk {
                 self.devin_launched(id, started_at);
             }
             tokio::spawn(self.clone().on_exit(id, record.engine, exited, exit));
+            if let Some(screen) = looked_at {
+                tokio::spawn(Desk::watch_dialogs(Arc::downgrade(&self.0), id, screen));
+            }
             // Its process is the holder's, so it is Desk's: a record that
             // says another terminal's (as a stopping hub could leave it) is
             // put right.
@@ -2781,6 +2804,9 @@ impl Desk {
         view.waits_on_you = Self::waits_on_you(state, &view);
         view.boss_has = Self::boss_has(state, &view);
         view.waits = Self::waits_in(state, r.id);
+        view.untrusted = live
+            .filter(|l| l.untrusted && r.state == SessionState::Starting)
+            .map(|_| dialogs::untrusted_words(&r.cwd));
         view
     }
 
@@ -4997,6 +5023,7 @@ impl Desk {
     ) -> Result<SessionView, DeskError> {
         self.record(id)?;
         self.boss_holds(id, Some(&by))?;
+        self.dialog_holds(id, Some(&by))?;
         self.mode_lets(id, Some(&by))?;
         // A session Desk's breaker holds goes on only by the person.
         self.breaker_refuses_prompt(id, Some(&by))?;
@@ -5661,19 +5688,30 @@ impl Desk {
 
     /// Its terminal, only while no dialog shows there: a prompt it asks in
     /// its terminal, one held in Desk (for its boss or the person) or
-    /// Codex's. The Enter after a prompt would answer the dialog's
-    /// highlighted choice instead, so nothing is typed into one.
+    /// Codex's, or its CLI's own before it starts, even one Desk has yet to
+    /// see ([`crate::dialog`]). The Enter after a prompt would answer the
+    /// dialog's highlighted choice instead, so nothing is typed into one.
     fn attach_outside_dialog(&self, id: Uuid) -> Result<Arc<Pty>, DeskError> {
-        let st = self.0.state.lock();
-        let live = st
-            .live
-            .get(&id)
-            .ok_or_else(|| DeskError::Conflict("session is not running".into()))?;
-        let blocked = st.records.get(&id).map(|r| r.state) == Some(SessionState::Blocked);
-        if blocked || live.pending.is_some() {
-            return Err(DeskError::Conflict(WAITING_ON_DIALOG.into()));
+        let (pty, starting) = {
+            let st = self.0.state.lock();
+            let live = st
+                .live
+                .get(&id)
+                .ok_or_else(|| DeskError::Conflict("session is not running".into()))?;
+            dialogs::keys_refused(live)?;
+            let record = st.records.get(&id);
+            let blocked = record.map(|r| r.state) == Some(SessionState::Blocked);
+            if blocked || live.pending.is_some() {
+                return Err(DeskError::Conflict(WAITING_ON_DIALOG.into()));
+            }
+            let starting = record
+                .is_some_and(|r| r.engine == Engine::Claude && r.state == SessionState::Starting);
+            (Arc::clone(&live.pty), starting)
+        };
+        if starting && crate::dialog::shown(&pty.visible()).is_some() {
+            return Err(DeskError::Conflict(dialogs::DIALOG_REFUSED.into()));
         }
-        Ok(Arc::clone(&live.pty))
+        Ok(pty)
     }
 
     /// Ends the turn a running session is working on, as Esc in its terminal
@@ -5714,6 +5752,7 @@ impl Desk {
             if mark.is_some_and(|m| Self::mark_in(&st, id) != Some(m)) {
                 return Err(DeskError::Conflict("that turn is over".into()));
             }
+            dialogs::keys_refused(live)?;
             let record = st.records.get(&id);
             let keys = record.and_then(|r| engine::interrupt_keys(r.engine));
             let working = record.map(|r| r.state) == Some(SessionState::Working);
@@ -5799,6 +5838,7 @@ impl Desk {
                 .live
                 .get(&id)
                 .ok_or_else(|| DeskError::Conflict("session is not running".into()))?;
+            dialogs::keys_refused(live)?;
             let record = st.records.get(&id);
             // Claude Code's own prompts alone: Codex's, a question, an MCP
             // server's dialog are the person's, as before.
@@ -6436,6 +6476,7 @@ impl Desk {
             }
         }
         self.settle_first_run(r, cwd, &env).await;
+        let untrusted = r.engine == Engine::Claude && dialogs::untrusted(cwd, &env).await;
         // The colours Desk draws its terminals in, as it last said them: the
         // CLI reads its light or dark from them ([`crate::vt::Colors`]).
         let colors = self.0.palette.get();
@@ -6679,6 +6720,7 @@ impl Desk {
         let pty = Arc::new(pty);
         let exited = Arc::downgrade(&pty);
         let codex_tui = codex.is_some().then(|| Arc::downgrade(&pty));
+        let looked_at = (r.engine == Engine::Claude).then(|| Arc::downgrade(&pty));
         self.0.state.lock().live.insert(
             r.id,
             Live {
@@ -6716,6 +6758,8 @@ impl Desk {
                 own_key: None,
                 started_at,
                 breaker: Default::default(),
+                after_dialog: None,
+                untrusted,
             },
         );
         if start_in == modes::StartIn::Reset {
@@ -6736,6 +6780,9 @@ impl Desk {
             self.devin_launched_with(r.id, started_at, &env);
         }
         tokio::spawn(self.clone().on_exit(r.id, r.engine, exited, exit));
+        if let Some(screen) = looked_at {
+            tokio::spawn(Desk::watch_dialogs(Arc::downgrade(&self.0), r.id, screen));
+        }
         if let Some(tui) = codex_tui {
             let joins = resume && r.cli_session_id.is_some();
             tokio::spawn(Desk::watch_codex_start(
@@ -7660,11 +7707,18 @@ impl Desk {
                 // Started again (on another account, maybe): its last
                 // turn's failure was the run before's.
                 self.0.state.lock().turn_failures.remove(&id);
-                self.change(id, |r, _| {
+                self.change(id, |r, l| {
                     r.cli_session_id = session_id.or(r.cli_session_id.take());
                     r.transcript = transcript.or(r.transcript.take());
                     if r.state == SessionState::Starting {
                         r.state = SessionState::Idle;
+                    }
+                    // Started under its CLI's own dialog: it goes back to
+                    // idle once that is gone.
+                    if let Some(after) = l.and_then(|l| l.after_dialog.as_mut()) {
+                        if *after == SessionState::Starting {
+                            *after = SessionState::Idle;
+                        }
                     }
                 });
             }
