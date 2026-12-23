@@ -295,7 +295,7 @@ pub async fn inputs_ok(
     Ok(())
 }
 
-fn inputs_of(spec: &Value) -> Vec<Uuid> {
+pub(super) fn inputs_of(spec: &Value) -> Vec<Uuid> {
     parse(spec)
         .map(|spec| spec.source.inputs.into_values().collect())
         .unwrap_or_default()

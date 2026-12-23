@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use eyre::Result;
 use tracing::warn;
-use workforce_core::policy::PolicyDecision;
+use workforce_core::policy::{PolicyContext, PolicyDecision, PolicyRequest};
 use workforce_policy::engine::PolicyEngine;
 
 use crate::llm::provider::{with_tool_deferral, LlmProvider};
@@ -278,14 +278,17 @@ impl ChatSession {
                     continue;
                 }
 
-                let policy_request = crate::tools::dispatch::policy_request(
-                    self.config.agent_id.clone(),
-                    self.config.team_id.clone(),
-                    self.config.role.clone(),
-                    &self.tools,
-                    &tool_name,
-                    input,
-                );
+                let policy_request = PolicyRequest {
+                    agent_id: self.config.agent_id.clone(),
+                    tool_name: tool_name.clone(),
+                    parameters: (*input).clone(),
+                    context: PolicyContext {
+                        node_id: None,
+                        team_id: self.config.team_id.clone(),
+                        task_id: None,
+                        role: self.config.role.clone(),
+                    },
+                };
 
                 let policy_response = self.policy.evaluate(&policy_request);
                 let gates = crate::runner::ToolGates::from(&self.config);

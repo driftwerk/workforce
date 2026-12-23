@@ -1,0 +1,11 @@
+{
+  "input": {
+    "parts": [
+      "stat"
+    ]
+  },
+  "result": {
+    "ok": false,
+    "error": "part 1 must be an object"
+  }
+}

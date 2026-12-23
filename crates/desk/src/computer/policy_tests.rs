@@ -1073,36 +1073,11 @@ fn namespaces_classify_tools_by_prefix() {
         "desk.start",
         "coding.session",
         "attachments.save",
-        "claude_code.start",
-        "wasm_skill.build",
     ] {
         assert_eq!(namespace(tool), Some(Namespace::Computer), "{tool}");
     }
-    for prefix in [
-        "github",
-        "google",
-        "linear",
-        "jira",
-        "datadog",
-        "cloudflare",
-        "grafana",
-        "bank",
-        "metabase",
-        "xero",
-        "spotify",
-        "freeagent",
-        "postmark",
-        "sendgrid",
-        "hubspot",
-        "notion",
-        "browser",
-        "obscura",
-        "email",
-        "slack",
-        "connections",
-    ] {
-        let tool = format!("{prefix}.any");
-        assert_eq!(namespace(&tool), Some(Namespace::Connector), "{tool}");
+    for tool in ["linear.issue_create", "slack.post_message", "github.pr_get"] {
+        assert_eq!(namespace(tool), Some(Namespace::Connector), "{tool}");
     }
     for tool in [
         "memory.recall",

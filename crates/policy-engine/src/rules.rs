@@ -222,9 +222,6 @@ pub fn tool_matches(pattern: &str, tool_name: &str) -> bool {
     if pattern == DESTRUCTIVE_PATTERN {
         return is_destructive(tool_name);
     }
-    if pattern == CONNECTOR_WRITE_PATTERN {
-        return workforce_core::connector::writes(tool_name, None);
-    }
     if let Some(prefix) = pattern.strip_suffix(".*") {
         tool_name.starts_with(prefix)
             && tool_name.len() > prefix.len()
@@ -238,11 +235,6 @@ pub fn tool_matches(pattern: &str, tool_name: &str) -> bool {
 /// destructive — the target for an org-wide "confirm destructive actions"
 /// baseline rule.
 pub const DESTRUCTIVE_PATTERN: &str = "@destructive";
-
-/// Reserved tool pattern that matches a call that writes to a connected
-/// service ([`workforce_core::connector::writes`]): by name here, and by the
-/// call's own word where the policy engine has it.
-pub const CONNECTOR_WRITE_PATTERN: &str = "@connector_write";
 
 /// Best-effort classifier for destructive tool calls (delete / remove /
 /// destroy …) behind [`DESTRUCTIVE_PATTERN`], so one baseline rule can gate
@@ -328,25 +320,6 @@ mod tests {
             "exec.run",
         ] {
             assert!(!is_money(tool), "{tool}");
-        }
-    }
-
-    #[test]
-    fn the_connector_write_pattern_matches_writes_to_a_service_by_name() {
-        for tool in [
-            "linear.issue_create",
-            "slack.post_message",
-            "hubspot.deal_update",
-        ] {
-            assert!(tool_matches(CONNECTOR_WRITE_PATTERN, tool), "{tool}");
-        }
-        for tool in [
-            "linear.issue_get",
-            "browser.click",
-            "connections.connect",
-            "exec.run",
-        ] {
-            assert!(!tool_matches(CONNECTOR_WRITE_PATTERN, tool), "{tool}");
         }
     }
 

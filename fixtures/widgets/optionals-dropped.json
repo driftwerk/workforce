@@ -1,0 +1,75 @@
+{
+  "input": {
+    "title": "",
+    "extra": "ignored",
+    "parts": [
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "title": "   ",
+        "view": {
+          "kind": "stat",
+          "value": "n",
+          "delta": null,
+          "unit": ""
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "chart",
+          "chart": "area",
+          "x": "at",
+          "y": [
+            "a"
+          ],
+          "series_labels": null,
+          "unit": 4
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "bars",
+          "label": "l",
+          "value": "v",
+          "colour": "red"
+        }
+      }
+    ]
+  },
+  "result": {
+    "ok": true,
+    "spec": {
+      "parts": [
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "stat",
+            "value": "n"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "chart",
+            "chart": "area",
+            "x": "at",
+            "y": [
+              "a"
+            ],
+            "stacked": false,
+            "horizontal": false
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "bars",
+            "label": "l",
+            "value": "v"
+          }
+        }
+      ]
+    }
+  }
+}

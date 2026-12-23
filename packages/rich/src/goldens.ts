@@ -316,3 +316,152 @@ export const CHART_GOLDEN_CASES: { name: string; input: unknown }[] = [
     input: { kind: "scatter", series: [{ data: [[1, "x"]] }] },
   },
 ];
+
+// The widget corpus: what the Library's validators accept, how they normalise
+// it, and the words they refuse with. fixtures/widgets is generated from these.
+const FEED = "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b";
+const OTHER_FEED = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+const LONG = "A title that runs on far longer than any label a widget will ever show, past the limit";
+
+export const WIDGET_GOLDEN_CASES: { name: string; input: unknown }[] = [
+  {
+    name: "chart-bar-cashflow",
+    input: {
+      title: "Cash in and out, last 6 months",
+      parts: [
+        {
+          feed: FEED,
+          view: { kind: "chart", chart: "bar", x: "month", y: ["in", "out"], series_labels: ["Money in", "Money out"] },
+        },
+      ],
+    },
+  },
+  {
+    name: "chart-flags-normalised",
+    input: {
+      parts: [
+        { feed: FEED, view: { kind: "chart", chart: "pie", x: "category", y: ["spent"], stacked: true, horizontal: true } },
+        { feed: FEED, view: { kind: "chart", chart: "bar", x: "at", y: ["a", "b"], stacked: true, horizontal: true, unit: " £ " } },
+        { feed: FEED, view: { kind: "chart", chart: "line", x: "at", y: ["a"], stacked: "yes", horizontal: true } },
+        { feed: FEED, view: { kind: "chart", chart: "scatter", x: "size", y: ["cost", "time"], stacked: true } },
+      ],
+    },
+  },
+  {
+    name: "every-view",
+    input: {
+      title: "  Money and work  ",
+      parts: [
+        { feed: FEED, title: "Business account", view: { kind: "stat", value: "balance", delta: "change", tone: "mood", unit: "£" } },
+        { feed: FEED, view: { kind: "table", columns: ["date", { key: "amount", label: "Amount", format: "currency", unit: "£" }, { key: "who", format: "sideways" }] } },
+        { feed: FEED, view: { kind: "bars", label: "kind", value: "count", max: "limit" } },
+        { feed: FEED, view: { kind: "chips", label: "theme", tone: "tone" } },
+        { feed: FEED, view: { kind: "text", text: "summary" } },
+        { feed: FEED, view: { kind: "stages", name: "step", state: "state", order: "position" } },
+        { feed: OTHER_FEED, view: { kind: "flow", from: "from", to: "to", label: "count", tone: "tone" } },
+        { feed: OTHER_FEED, view: { kind: "custom", html: "<p>Hello</p>" } },
+      ],
+    },
+  },
+  {
+    name: "optionals-dropped",
+    input: {
+      title: "",
+      extra: "ignored",
+      parts: [
+        { feed: FEED, title: "   ", view: { kind: "stat", value: "n", delta: null, unit: "" } },
+        { feed: FEED, view: { kind: "chart", chart: "area", x: "at", y: ["a"], series_labels: null, unit: 4 } },
+        { feed: FEED, view: { kind: "bars", label: "l", value: "v", colour: "red" } },
+      ],
+    },
+  },
+  {
+    name: "labels-cut",
+    input: {
+      title: LONG,
+      parts: [{ feed: FEED, title: LONG, view: { kind: "chart", chart: "line", x: "at", y: ["a"], series_labels: [LONG] } }],
+    },
+  },
+  {
+    name: "labels-counted-by-character",
+    input: {
+      title: "\u{1F4C8}".repeat(81),
+      parts: [{ feed: FEED, view: { kind: "text", text: "summary" } }],
+    },
+  },
+  {
+    name: "labels-trimmed-as-javascript-trims",
+    input: {
+      title: "\u{FEFF}",
+      parts: [
+        { feed: FEED, title: "\u{85}", view: { kind: "stat", value: "n", unit: "\u{FEFF}£\u{FEFF}" } },
+        { feed: FEED, view: { kind: "custom", html: "\u{85}" } },
+      ],
+    },
+  },
+  {
+    name: "feed-id-lowercased",
+    input: { parts: [{ feed: FEED.toUpperCase(), view: { kind: "text", text: "summary" } }] },
+  },
+  {
+    name: "twelve-parts",
+    input: { parts: Array.from({ length: 12 }, (_, i) => ({ feed: FEED, view: { kind: "text", text: `t${i}` } })) },
+  },
+  { name: "error-not-an-object", input: ["parts"] },
+  { name: "error-no-parts", input: { title: "Empty", parts: [] } },
+  { name: "error-parts-not-a-list", input: { parts: { feed: FEED } } },
+  {
+    name: "error-too-many-parts",
+    input: { parts: Array.from({ length: 13 }, () => ({ feed: FEED, view: { kind: "text", text: "t" } })) },
+  },
+  { name: "error-part-not-an-object", input: { parts: ["stat"] } },
+  { name: "error-feed-missing", input: { parts: [{ view: { kind: "text", text: "t" } }] } },
+  { name: "error-feed-not-an-id", input: { parts: [{ feed: "hub-errors", view: { kind: "text", text: "t" } }] } },
+  { name: "error-feed-braced", input: { parts: [{ feed: `{${FEED}}`, view: { kind: "text", text: "t" } }] } },
+  { name: "error-view-missing", input: { parts: [{ feed: FEED }] } },
+  { name: "error-view-unknown-kind", input: { parts: [{ feed: FEED, view: { kind: "gauge", value: "v" } }] } },
+  { name: "error-stat-no-value", input: { parts: [{ feed: FEED, view: { kind: "stat", delta: "d" } }] } },
+  { name: "error-stat-empty-value", input: { parts: [{ feed: FEED, view: { kind: "stat", value: "" } }] } },
+  {
+    name: "error-key-too-long",
+    input: { parts: [{ feed: FEED, view: { kind: "text", text: "k".repeat(65) } }] },
+  },
+  { name: "error-key-with-a-space", input: { parts: [{ feed: FEED, view: { kind: "bars", label: "month name", value: "v" } }] } },
+  { name: "error-optional-key-not-text", input: { parts: [{ feed: FEED, view: { kind: "stat", value: "v", tone: 3 } }] } },
+  { name: "error-chart-unknown", input: { parts: [{ feed: FEED, view: { kind: "chart", chart: "donut", x: "a", y: ["b"] } }] } },
+  { name: "error-chart-no-x", input: { parts: [{ feed: FEED, view: { kind: "chart", chart: "bar", y: ["b"] } }] } },
+  { name: "error-chart-no-y", input: { parts: [{ feed: FEED, view: { kind: "chart", chart: "bar", x: "a", y: [] } }] } },
+  { name: "error-chart-y-not-keys", input: { parts: [{ feed: FEED, view: { kind: "chart", chart: "bar", x: "a", y: ["b", 2] } }] } },
+  {
+    name: "error-chart-too-many-y",
+    input: { parts: [{ feed: FEED, view: { kind: "chart", chart: "line", x: "a", y: ["1", "2", "3", "4", "5", "6", "7", "8", "9"] } }] },
+  },
+  { name: "error-pie-two-columns", input: { parts: [{ feed: FEED, view: { kind: "chart", chart: "pie", x: "a", y: ["b", "c"] } }] } },
+  {
+    name: "error-series-labels-short",
+    input: { parts: [{ feed: FEED, view: { kind: "chart", chart: "bar", x: "a", y: ["b", "c"], series_labels: ["B"] } }] },
+  },
+  {
+    name: "error-series-labels-blank",
+    input: { parts: [{ feed: FEED, view: { kind: "chart", chart: "bar", x: "a", y: ["b"], series_labels: [" "] } }] },
+  },
+  { name: "error-table-no-columns", input: { parts: [{ feed: FEED, view: { kind: "table", columns: [] } }] } },
+  { name: "error-table-bad-column", input: { parts: [{ feed: FEED, view: { kind: "table", columns: ["a", { label: "B" }] } }] } },
+  {
+    name: "error-table-too-many-columns",
+    input: { parts: [{ feed: FEED, view: { kind: "table", columns: Array.from({ length: 41 }, (_, i) => `c${i}`) } }] },
+  },
+  { name: "error-bars-no-label", input: { parts: [{ feed: FEED, view: { kind: "bars", value: "v" } }] } },
+  { name: "error-flow-no-to", input: { parts: [{ feed: FEED, view: { kind: "flow", from: "a" } }] } },
+  { name: "error-stages-no-state", input: { parts: [{ feed: FEED, view: { kind: "stages", name: "a" } }] } },
+  { name: "error-custom-no-html", input: { parts: [{ feed: FEED, view: { kind: "custom", html: "  " } }] } },
+  { name: "error-custom-only-a-bom", input: { parts: [{ feed: FEED, view: { kind: "custom", html: "\u{FEFF} " } }] } },
+  {
+    name: "error-custom-too-long",
+    input: { parts: [{ feed: FEED, view: { kind: "custom", html: "x".repeat(65537) } }] },
+  },
+  {
+    name: "error-second-part",
+    input: { parts: [{ feed: FEED, view: { kind: "text", text: "t" } }, { feed: FEED, view: { kind: "chips" } }] },
+  },
+];
