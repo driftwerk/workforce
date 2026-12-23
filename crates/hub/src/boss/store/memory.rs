@@ -11,8 +11,9 @@ use workforce_common::session::reassigned_channel;
 
 use super::{
     owned_by, BossStore, ChannelState, Charge, Child, Conversation, Held, HeldKind, Holder,
-    NewNotice, Notice, NoticeKind, NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot,
-    RoundupState, SetBy, SlackThread, Tally, Transcript, UpdateSettings, Watch, WorkItem,
+    NewNotice, NewSlackLine, Notice, NoticeKind, NoticeState, Opened, Pause, PauseWhy, Pausing,
+    RoundupSlot, RoundupState, SetBy, SlackLine, SlackThread, Tally, Transcript, UpdateSettings,
+    Watch, WorkItem,
 };
 use crate::boss::channels::MAX_OPEN;
 use crate::boss::BossKey;
@@ -126,6 +127,10 @@ struct Rows {
     charges: HashMap<String, Charge>,
     transcripts: HashMap<(Uuid, CliKind), Transcript>,
     slack_threads: HashMap<Uuid, SlackThread>,
+    /// Each conversation's Slack line, by id: what waits, and until when
+    /// its holder's claim holds.
+    slack_line: BTreeMap<i64, (SlackLine, Option<DateTime<Utc>>)>,
+    line: i64,
     update_settings: HashMap<Uuid, UpdateSettings>,
     owed: HashSet<(Uuid, String)>,
     held: BTreeMap<Uuid, Held>,
@@ -253,6 +258,17 @@ impl Rows {
             .collect()
     }
 
+    /// The line `id`, while `holder` claims it, and until when.
+    fn claimed(
+        &mut self,
+        id: i64,
+        holder: Uuid,
+    ) -> Option<&mut (SlackLine, Option<DateTime<Utc>>)> {
+        self.slack_line
+            .get_mut(&id)
+            .filter(|(l, until)| until.is_some() && l.holder == holder)
+    }
+
     fn drop_conversation(&mut self, id: Uuid) {
         let children: Vec<Uuid> = self
             .conversations
@@ -273,6 +289,8 @@ impl Rows {
         self.items.retain(|_, i| i.conversation != id);
         self.transcripts.retain(|(c, _), _| *c != id);
         self.slack_threads.remove(&id);
+        self.slack_line
+            .retain(|_, (l, _)| l.line.conversation != id);
         self.update_settings.remove(&id);
         self.owed.retain(|(c, _)| *c != id);
         self.held.retain(|_, h| h.conversation != id);
@@ -1089,7 +1107,10 @@ impl BossStore for MemoryBossStore {
         });
         let pruned = charged - charges.len();
         let left = rows.inbox.len() + rows.watches.len() + rows.roundups.len() + rows.held.len();
-        Ok(count(had - left + pruned))
+        let lines = rows.slack_line.len();
+        rows.slack_line.retain(|_, (l, _)| l.taken_in_at >= before);
+        let lines = lines - rows.slack_line.len();
+        Ok(count(had - left + pruned + lines))
     }
 
     async fn seen_running(&self, sessions: &[Uuid], holder: &str, holds: Duration) -> Result<()> {
@@ -1847,5 +1868,121 @@ impl BossStore for MemoryBossStore {
             rows.slack_threads.remove(&thread.conversation);
         }
         Ok(held)
+    }
+
+    async fn put_line(&self, line: &NewSlackLine) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        rows.conversation(line.conversation)?;
+        if rows
+            .slack_line
+            .values()
+            .any(|(l, _)| l.line.conversation == line.conversation && l.line.key == line.key)
+        {
+            return Ok(false);
+        }
+        rows.line += 1;
+        let id = rows.line;
+        let kept = SlackLine {
+            id,
+            line: line.clone(),
+            missed: None,
+            tries: 0,
+            taken_in_at: Utc::now(),
+            unfetched_since: None,
+            holder: Uuid::nil(),
+        };
+        rows.slack_line.insert(id, (kept, None));
+        Ok(true)
+    }
+
+    async fn take_line(
+        &self,
+        conversation: Uuid,
+        holder: Uuid,
+        lease: Duration,
+    ) -> Result<Option<SlackLine>> {
+        let (now, until) = (Utc::now(), after(lease)?);
+        let mut rows = self.rows.lock();
+        let mut waiting: Vec<_> = rows
+            .slack_line
+            .values_mut()
+            .filter(|(l, _)| l.line.conversation == conversation)
+            .collect();
+        if waiting
+            .iter()
+            .any(|(_, until)| until.is_some_and(|u| u > now))
+        {
+            return Ok(None);
+        }
+        waiting.sort_by_key(|(l, _)| (l.line.said_at, l.id));
+        Ok(waiting.into_iter().next().map(|(l, held)| {
+            *held = Some(until);
+            l.holder = holder;
+            l.tries += 1;
+            l.clone()
+        }))
+    }
+
+    async fn renew_line(&self, id: i64, holder: Uuid, lease: Duration) -> Result<bool> {
+        let (now, until) = (Utc::now(), after(lease)?);
+        Ok(self
+            .rows
+            .lock()
+            .claimed(id, holder)
+            .filter(|(_, held)| held.is_some_and(|u| u > now))
+            .map(|(_, held)| *held = Some(until))
+            .is_some())
+    }
+
+    async fn note_line(&self, id: i64, holder: Uuid, missed: &[String]) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .claimed(id, holder)
+            .map(|(l, _)| l.missed = Some(missed.to_vec()))
+            .is_some())
+    }
+
+    async fn leave_line(&self, id: i64, holder: Uuid, unreached: bool) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .claimed(id, holder)
+            .map(|(l, held)| {
+                *held = None;
+                l.tries -= 1;
+                if unreached {
+                    l.unfetched_since.get_or_insert_with(Utc::now);
+                }
+            })
+            .is_some())
+    }
+
+    async fn drop_line(&self, id: i64, holder: Uuid) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let held = rows.claimed(id, holder).is_some();
+        if held {
+            rows.slack_line.remove(&id);
+        }
+        Ok(held)
+    }
+
+    async fn lines_waiting(&self, before: DateTime<Utc>) -> Result<Vec<Uuid>> {
+        let now = Utc::now();
+        let rows = self.rows.lock();
+        let held: HashSet<Uuid> = rows
+            .slack_line
+            .values()
+            .filter(|(_, until)| until.is_some_and(|u| u > now))
+            .map(|(l, _)| l.line.conversation)
+            .collect();
+        let waiting: HashSet<Uuid> = rows
+            .slack_line
+            .values()
+            .filter(|(l, _)| l.taken_in_at < before)
+            .map(|(l, _)| l.line.conversation)
+            .filter(|c| !held.contains(c))
+            .collect();
+        Ok(waiting.into_iter().collect())
     }
 }

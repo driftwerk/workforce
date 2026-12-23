@@ -13,8 +13,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use eyre::{eyre, Result};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use workforce_common::channels::desk::Weight;
+use workforce_common::channels::SharedFile;
 use workforce_common::settings::WorkforceConfig;
 use workforce_core::text_enum;
 
@@ -565,6 +567,53 @@ pub struct SlackThread {
     pub claimed_at: DateTime<Utc>,
 }
 
+/// What the person did in their conversation's Slack thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "did", rename_all = "snake_case")]
+pub enum SlackDone {
+    /// Wrote `text`, its message `id`, with `files` as Slack describes them.
+    Wrote {
+        id: String,
+        text: String,
+        files: Vec<SharedFile>,
+    },
+    /// Changed a message of theirs to `text`, their edit's `id`.
+    Edited { id: String, text: String },
+    /// Deleted their message `id`.
+    Deleted { id: String },
+}
+
+/// Something the person did in their conversation's Slack thread, waiting
+/// to be given to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSlackLine {
+    pub conversation: Uuid,
+    /// Slack's own id for it: heard again, it is kept once.
+    pub key: String,
+    /// When they did it, by Slack's clock: the order it is given in.
+    pub said_at: DateTime<Utc>,
+    pub workspace: String,
+    pub channel: String,
+    pub thread: String,
+    pub done: SlackDone,
+}
+
+/// A [`NewSlackLine`] kept, claimed by `holder` to be given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackLine {
+    pub id: i64,
+    pub line: NewSlackLine,
+    /// What the conversation is to be told of its files that it can't see,
+    /// once they were fetched.
+    pub missed: Option<Vec<String>>,
+    /// How often it was claimed, this time included.
+    pub tries: i32,
+    pub taken_in_at: DateTime<Utc>,
+    /// Since when no replica that claimed it could reach Slack for its files.
+    pub unfetched_since: Option<DateTime<Utc>>,
+    pub holder: Uuid,
+}
+
 text_enum!(SetBy {
     Desk => "desk",
     Chat => "chat",
@@ -842,7 +891,8 @@ pub trait BossStore: Send + Sync {
     /// skipped (with the held rows folded into them) and the held rows
     /// settled, before `before`, and the charges made before it that went
     /// stale: an ask, or a session no hub sees running that holds no open
-    /// work of its family.
+    /// work of its family; and what was kept in a Slack line before it, its
+    /// boss not having been back to be given it.
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
 
     /// Stamps `sessions` as all `holder` runs, each stamp holding for
@@ -955,6 +1005,33 @@ pub trait BossStore: Send + Sync {
     ) -> Result<bool>;
     /// Drops `thread` while it is as read; whether this call dropped it.
     async fn drop_slack_thread(&self, thread: &SlackThread) -> Result<bool>;
+
+    /// Keeps `line` until it is given; whether it wasn't kept already.
+    async fn put_line(&self, line: &NewSlackLine) -> Result<bool>;
+    /// Claims for `holder`, for `lease` unless renewed, the oldest of what
+    /// waits in the conversation's Slack line: `None` when nothing does, or
+    /// while a claim on any of it holds.
+    async fn take_line(
+        &self,
+        conversation: Uuid,
+        holder: Uuid,
+        lease: Duration,
+    ) -> Result<Option<SlackLine>>;
+    /// Has `holder`'s claim on the line `id` hold for `lease` from now;
+    /// whether it still held.
+    async fn renew_line(&self, id: i64, holder: Uuid, lease: Duration) -> Result<bool>;
+    /// Keeps what the conversation is to be told of the files of the line
+    /// `id` it can't see; whether `holder` still claims it.
+    async fn note_line(&self, id: i64, holder: Uuid, missed: &[String]) -> Result<bool>;
+    /// Lets `holder`'s claim on the line `id` go, its try not counted:
+    /// `unreached` when Slack couldn't be reached for its files. Whether
+    /// `holder` still claimed it.
+    async fn leave_line(&self, id: i64, holder: Uuid, unreached: bool) -> Result<bool>;
+    /// Drops the line `id`, given; whether `holder` still claimed it.
+    async fn drop_line(&self, id: i64, holder: Uuid) -> Result<bool>;
+    /// The conversations with something kept before `before` in their Slack
+    /// line, and no claim on any of it that holds.
+    async fn lines_waiting(&self, before: DateTime<Utc>) -> Result<Vec<Uuid>>;
 
     /// The person's own update settings for the conversation.
     async fn update_settings(&self, conversation: Uuid) -> Result<Option<UpdateSettings>>;

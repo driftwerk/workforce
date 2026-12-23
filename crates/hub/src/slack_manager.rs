@@ -42,13 +42,16 @@ use crate::run_steering::SteerAction;
 use crate::slack_dispatch::agent_already_posted_to_thread;
 use crate::vault::Vault;
 
+#[cfg(feature = "postgres")]
+mod threads;
+
 /// Manages the full Slack skill lifecycle: transport, surfaces, and dispatch.
 ///
 /// Stored as `Arc<tokio::sync::Mutex<SlackManager>>` and shared with the
 /// `system.reload_slack` tool for runtime token updates.
 pub struct SlackManager {
-    /// JoinHandles for all spawned tasks (transport + event + dispatch).
-    task_handles: Vec<JoinHandle<()>>,
+    /// The open sockets and the loops their events go through, while running.
+    ingress: Option<Ingress>,
 
     /// Current trait-object surfaces.
     current_surfaces: Vec<Arc<dyn ChannelSurface>>,
@@ -107,6 +110,46 @@ pub struct SlackManager {
 
     /// Slack Web API base for identity lookups; `None` is Slack itself.
     api_base_url: Option<String>,
+}
+
+/// The longest events received before the sockets closed are given to be
+/// dealt with.
+const INGRESS_ENDS_WITHIN: Duration = Duration::from_secs(20);
+
+/// The open sockets, with their event handlers, and the loops that deal with
+/// what they receive.
+struct Ingress {
+    /// Closes the sockets, each between two events.
+    stop: tokio::sync::watch::Sender<bool>,
+    sockets: Vec<JoinHandle<()>>,
+    /// Ends the loops once they have dealt with what they were passed.
+    finish: tokio_util::sync::CancellationToken,
+    loops: Vec<JoinHandle<()>>,
+}
+
+impl Ingress {
+    /// Closes the sockets, then has each stage behind them finish what it
+    /// was passed: only what takes longer than [`INGRESS_ENDS_WITHIN`] is
+    /// cut short.
+    async fn end(self) {
+        let Self {
+            stop,
+            mut sockets,
+            finish,
+            mut loops,
+        } = self;
+        let _ = stop.send(true);
+        let ended = tokio::time::timeout(INGRESS_ENDS_WITHIN, async {
+            futures::future::join_all(sockets.iter_mut()).await;
+            finish.cancel();
+            futures::future::join_all(loops.iter_mut()).await;
+        })
+        .await;
+        if ended.is_err() {
+            warn!("SlackManager: Slack events received before the sockets closed were still being dealt with, and are cut short");
+            sockets.iter().chain(&loops).for_each(JoinHandle::abort);
+        }
+    }
 }
 
 /// Produced by `register_surfaces` (runs on every instance, no socket) and
@@ -193,7 +236,7 @@ impl SlackManager {
         identity_store: Option<Arc<dyn workforce_identity::store::IdentityStore>>,
     ) -> Self {
         Self {
-            task_handles: Vec::new(),
+            ingress: None,
             current_surfaces: Vec::new(),
             registry,
             skills_dir,
@@ -584,7 +627,8 @@ impl SlackManager {
         let Some((
             action_rx,
             action_tx,
-            task_handles,
+            sockets,
+            stop,
             bindings,
             surfaces,
             concrete,
@@ -602,6 +646,7 @@ impl SlackManager {
                 transport.action_rx,
                 transport.action_tx,
                 transport.task_handles,
+                transport.stop,
                 pending.bindings.clone(),
                 pending.surfaces.clone(),
                 pending.concrete_surfaces.clone(),
@@ -616,7 +661,8 @@ impl SlackManager {
             return Ok(());
         };
 
-        let dispatch_handle = spawn_slack_dispatch_loop(
+        let finish = tokio_util::sync::CancellationToken::new();
+        let loops = spawn_slack_dispatch_loop(
             action_rx,
             action_tx,
             Arc::clone(&self.registry),
@@ -636,11 +682,14 @@ impl SlackManager {
             self.claude_chat.clone(),
             self.slack_claim_store.clone(),
             channel_overrides,
+            finish.clone(),
         );
-
-        let mut handles = task_handles;
-        handles.push(dispatch_handle);
-        self.task_handles = handles;
+        self.ingress = Some(Ingress {
+            stop,
+            sockets,
+            finish,
+            loops,
+        });
         self.running = true;
         crate::health_gauges::SLACK_INGRESS_UP.store(true, std::sync::atomic::Ordering::Relaxed);
         info!(
@@ -653,13 +702,20 @@ impl SlackManager {
     /// Tear down the ingress sockets + dispatch loop, leaving the outbound
     /// surfaces registered (so this instance can still post to Slack) and the
     /// skill retained for a later `start_ingress`. Used on loss of leadership.
+    /// Slack was told every event received has arrived, so those are dealt
+    /// with first ([`Ingress::end`]), apart from the caller, who may hold the
+    /// manager's lock; a shutdown waits for it.
     pub fn stop_ingress(&mut self) {
         if !self.running {
             return;
         }
         info!("SlackManager: stopping Slack ingress (surfaces retained)...");
-        for handle in self.task_handles.drain(..) {
-            handle.abort();
+        if let Some(ingress) = self.ingress.take() {
+            let settling = crate::shutdown::Settling::begin();
+            tokio::spawn(async move {
+                ingress.end().await;
+                drop(settling);
+            });
         }
         self.running = false;
         crate::health_gauges::SLACK_INGRESS_UP.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2205,15 +2261,289 @@ fn spawn_cc_open(
     true
 }
 
+/// Actions that may wait for a loop before what sends them to it waits too.
+const ACTIONS_WAITING: usize = 256;
+
+/// Passes each action on in order: what is done in a thread to `threads`,
+/// when there is a loop for them, the rest to `rest`. Once `finish` is
+/// cancelled it takes no more than was sent by then, and ends when that is
+/// passed on, which ends the loops it passes them to.
+async fn route_actions(
+    mut actions: mpsc::Receiver<SlackAction>,
+    threads: Option<mpsc::Sender<SlackAction>>,
+    rest: mpsc::Sender<SlackAction>,
+    finish: tokio_util::sync::CancellationToken,
+) {
+    let mut closing = false;
+    loop {
+        let action = tokio::select! {
+            biased;
+            action = actions.recv() => action,
+            () = finish.cancelled(), if !closing => {
+                closing = true;
+                actions.close();
+                continue;
+            }
+        };
+        let Some(action) = action else {
+            return;
+        };
+        log_change(&action);
+        let to = match &threads {
+            Some(threads) if in_a_thread(&action) => threads,
+            _ => &rest,
+        };
+        if to.send(action).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Whether `action` is done in a thread a boss's conversation could be had
+/// in.
+#[cfg(feature = "postgres")]
+fn in_a_thread(action: &SlackAction) -> bool {
+    threads::thread_of(action).is_some()
+}
+
+#[cfg(not(feature = "postgres"))]
+fn in_a_thread(_: &SlackAction) -> bool {
+    false
+}
+
+/// Logs an edit or delete, whoever's it is.
+fn log_change(action: &SlackAction) {
+    match action {
+        SlackAction::MessageChanged {
+            workspace_id,
+            channel,
+            user,
+            old_text,
+            new_text,
+            message_ts,
+            thread_ts,
+            edit_ts,
+        } => info!(
+            target: "slack.edit",
+            workspace = %workspace_id,
+            channel = %channel,
+            user = %user,
+            message_ts = %message_ts,
+            thread_ts = ?thread_ts,
+            edit_ts = ?edit_ts,
+            old_len = old_text.len(),
+            new_len = new_text.len(),
+            "message changed"
+        ),
+        SlackAction::MessageDeleted {
+            workspace_id,
+            channel,
+            deleted_ts,
+            event_ts,
+            user,
+            thread_ts,
+        } => info!(
+            target: "slack.edit",
+            workspace = %workspace_id,
+            channel = %channel,
+            deleted_ts = %deleted_ts,
+            event_ts = ?event_ts,
+            user = ?user,
+            thread_ts = ?thread_ts,
+            "message deleted"
+        ),
+        _ => {}
+    }
+}
+
+/// Whether the pairing policy lets `user` write in `channel`, telling them
+/// in `thread` how to pair when they must first.
+async fn pairing_allows(
+    pairing: Option<&Arc<ChannelPairingService>>,
+    surface: Option<&Arc<dyn ChannelSurface>>,
+    channel: &str,
+    user: &str,
+    thread: Option<String>,
+) -> bool {
+    let Some(pairing) = pairing else {
+        return true;
+    };
+    match pairing.check_sender("slack", channel, user, user) {
+        Ok(SenderCheckResult::Allowed) => true,
+        Ok(SenderCheckResult::Blocked) => {
+            info!(user = %user, channel = %channel, "Blocked sender (pairing policy)");
+            false
+        }
+        Ok(SenderCheckResult::PairingRequired { message, .. }) => {
+            if let Some(surface) = surface {
+                let _ = surface
+                    .send_message(&channels::OutboundMessage {
+                        thread_id: thread,
+                        ..channels::OutboundMessage::text(channel, message)
+                    })
+                    .await;
+            }
+            false
+        }
+        Err(e) => {
+            warn!(error = %e, "Pairing check failed");
+            false
+        }
+    }
+}
+
+/// Who wrote a message, and where they are answered.
+struct Sender<'a> {
+    workspace_id: &'a str,
+    channel: &'a str,
+    user: &'a str,
+    /// Who they are on this hub, once known.
+    identity_id: Option<&'a str>,
+    is_dm: bool,
+    reply_thread: Option<String>,
+}
+
+/// Whether the access policy of the agent `sender`'s message is routed to
+/// lets them write to it (DW-149), telling them so when it says to.
+async fn access_allows(
+    access_gate: &crate::access_gate::AccessGate,
+    sentinel_config: &SentinelConfig,
+    (bindings, dm_routing): (&HashMap<String, String>, &DmRoutingConfig),
+    workspace_concrete_surfaces: &HashMap<String, Arc<SlackSurface>>,
+    surface: Option<&Arc<dyn ChannelSurface>>,
+    sender: &Sender<'_>,
+) -> bool {
+    let Sender {
+        workspace_id,
+        channel,
+        user,
+        identity_id,
+        is_dm,
+        ..
+    } = *sender;
+    let target_agent = if is_dm {
+        dm_routing
+            .user_routes
+            .get(user)
+            .or(dm_routing.default_agent.as_ref())
+            .map(|s| s.as_str())
+    } else {
+        None
+    };
+    let agent_id = target_agent
+        .or_else(|| bindings.get(channel).map(|s| s.as_str()))
+        .or_else(|| bindings.get(workspace_id).map(|s| s.as_str()))
+        .unwrap_or("");
+
+    // Classify the sender's origin only when the gate could deny. A
+    // registered identity or a configured owner is internal with no API
+    // call; a failed lookup fails closed.
+    let is_external = if !access_gate.external_check_needed(agent_id)
+        || identity_id.is_some()
+        || sentinel_config.owner_slack_ids.iter().any(|id| id == user)
+    {
+        false
+    } else {
+        match workspace_concrete_surfaces.get(workspace_id) {
+            Some(surface) => surface.is_external_sender(user).await.unwrap_or_else(|e| {
+                warn!(
+                    user = %user,
+                    channel = %channel,
+                    error = %e,
+                    "External-sender check failed — denying (fail closed)"
+                );
+                true
+            }),
+            None => {
+                warn!(
+                    user = %user,
+                    workspace = %workspace_id,
+                    "No Slack surface for external-sender check — denying (fail closed)"
+                );
+                true
+            }
+        }
+    };
+
+    let slack_surface_id = format!("slack:{user}");
+    let surface_ids = [slack_surface_id.as_str()];
+    let decision = access_gate.check(crate::access_gate::AccessRequest {
+        agent_id,
+        identity_id,
+        surface_ids: &surface_ids,
+        is_external,
+    });
+    let workforce_common::settings::AccessDecision::Deny { message, reason } = decision else {
+        return true;
+    };
+    info!(
+        user = %user,
+        agent = %agent_id,
+        channel = %channel,
+        reason = %reason,
+        "Access denied by agent access policy"
+    );
+    if let (Some(message), Some(surface)) = (message, surface) {
+        let _ = surface
+            .send_message(&channels::OutboundMessage {
+                thread_id: sender.reply_thread.clone(),
+                ..channels::OutboundMessage::text(channel, message)
+            })
+            .await;
+    }
+    false
+}
+
+/// Logs the secrets `captured` from a message of `user`'s, and tells them in
+/// `thread` they were, apart from the caller.
+fn confirm_captures(
+    captured: &[workforce_common::secret_marker::CapturedSecret],
+    session_key: &str,
+    user: &str,
+    surface: Option<&Arc<dyn ChannelSurface>>,
+    concrete: Option<&Arc<SlackSurface>>,
+    channel: &str,
+    thread: Option<String>,
+) {
+    if captured.is_empty() {
+        return;
+    }
+    audit_ingress_captures(session_key, channel, user, captured);
+    let Some(surface) = surface.cloned() else {
+        return;
+    };
+    let captured = captured.to_vec();
+    let channel = channel.to_string();
+    // The link to the original message needs the Slack team id, which
+    // `auth.test` gave the surface; `workspace_id` is the hub's own key.
+    let team = concrete.and_then(|s| s.home_team_id().map(str::to_string));
+    tokio::spawn(async move {
+        crate::secret_nudge::post_capture_confirmation(
+            surface.as_ref(),
+            &channel,
+            thread.as_deref(),
+            &captured,
+            team.as_deref(),
+        )
+        .await;
+    });
+}
+
 /// Spawn the Slack action dispatch loop.
 ///
 /// Routes incoming [`SlackAction`] events to the correct agent service,
 /// handles message processing, file downloads, reactions, and response delivery.
 ///
-/// Returns a `JoinHandle` that can be aborted to stop the loop.
+/// What people do in DM threads goes through a loop of its own first
+/// (`threads`), so a boss's conversation had in one never waits
+/// behind another's turn.
+///
+/// Returns its tasks' `JoinHandle`s: once `finish` is cancelled they end
+/// when they have dealt with every action sent by then, and can be aborted
+/// to stop at once.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_slack_dispatch_loop(
-    mut action_rx: mpsc::Receiver<SlackAction>,
+    action_rx: mpsc::Receiver<SlackAction>,
     action_tx: mpsc::Sender<SlackAction>,
     registry: Arc<AgentRegistry>,
     bindings: HashMap<String, String>,
@@ -2232,7 +2562,8 @@ pub fn spawn_slack_dispatch_loop(
     claude_chat: Option<Arc<crate::claude_code_chat::ClaudeChatService>>,
     slack_claim_store: Option<Arc<dyn SlackMessageClaimer>>,
     channel_overrides: HashMap<String, SlackChannelOverride>,
-) -> JoinHandle<()> {
+    finish: tokio_util::sync::CancellationToken,
+) -> Vec<JoinHandle<()>> {
     // Every Slack-linked identity's Slack email, renewed or cleared daily.
     if let Some(store) = &identity_store {
         crate::slack_email::spawn_daily_sweep(
@@ -2241,7 +2572,32 @@ pub fn spawn_slack_dispatch_loop(
             drain_token.clone(),
         );
     }
-    tokio::spawn(async move {
+    let (rest_tx, mut rest_rx) = mpsc::channel(ACTIONS_WAITING);
+    #[cfg(feature = "postgres")]
+    let (threads_tx, threads_loop) = {
+        let (tx, rx) = mpsc::channel(ACTIONS_WAITING);
+        let threads = threads::Threads {
+            registry: Arc::clone(&registry),
+            bindings: bindings.clone(),
+            dm_routing: dm_routing.clone(),
+            surfaces: surfaces.clone(),
+            workspace_surfaces: workspace_surfaces.clone(),
+            workspace_concrete_surfaces: workspace_concrete_surfaces.clone(),
+            channel_pairing: channel_pairing.clone(),
+            access_gate: Arc::clone(&access_gate),
+            sentinel_config: sentinel_config.clone(),
+            identity_store: identity_store.clone(),
+            claude_chat: claude_chat.is_some(),
+        };
+        (
+            Some(tx),
+            Some(tokio::spawn(threads.run(rx, rest_tx.clone()))),
+        )
+    };
+    #[cfg(not(feature = "postgres"))]
+    let (threads_tx, threads_loop) = (None, None);
+    let router = tokio::spawn(route_actions(action_rx, threads_tx, rest_tx, finish));
+    let dispatch = tokio::spawn(async move {
         // Auto-discovery: create skeleton user profiles on first interaction
         let user_discovery = Arc::new(crate::user_discovery::UserDiscovery::new());
 
@@ -2263,7 +2619,7 @@ pub fn spawn_slack_dispatch_loop(
             crate::slack_held::HOLD_FOR,
         );
 
-        while let Some(action) = action_rx.recv().await {
+        while let Some(action) = rest_rx.recv().await {
             // ── Routed-agent gate: a message routed to an agent that is not
             // live waits while it (re)starts, else its sender is told — never
             // answered by the default agent in that agent's place. ──
@@ -2287,7 +2643,20 @@ pub fn spawn_slack_dispatch_loop(
                     &dm_routing,
                 )
                 .filter(|agent| registry.get(agent).is_none());
-                if let Some(agent) = absent.filter(|_| !drain_token.is_cancelled()) {
+                let absent = match absent {
+                    Some(agent) if !drain_token.is_cancelled() => Some(agent),
+                    // Words to a boss are never dropped untold.
+                    #[cfg(feature = "postgres")]
+                    Some(agent) => {
+                        let to_a_boss = match threads::thread_of(&action) {
+                            Some(at) => threads::is_a_boss_s(&registry, at).await,
+                            None => false,
+                        };
+                        to_a_boss.then_some(agent)
+                    }
+                    _ => None,
+                };
+                if let Some(agent) = absent {
                     // In a channel several agents share, another agent may
                     // answer: only a message naming this one hears back.
                     let tells_sender = channel_coordinator.addressed_to(channel, raw_text, &agent);
@@ -2310,6 +2679,38 @@ pub fn spawn_slack_dispatch_loop(
                     };
                     held.hold(&agent, action, reply);
                     continue;
+                }
+            }
+            // A change of a message to a boss whose agent isn't live waits
+            // for it with its messages.
+            #[cfg(feature = "postgres")]
+            if let SlackAction::MessageChanged { .. } | SlackAction::MessageDeleted { .. } = &action
+            {
+                if let Some(at) = threads::thread_of(&action) {
+                    let absent = resolve_agent_for_slack(
+                        true,
+                        at.user,
+                        at.channel,
+                        at.workspace,
+                        &bindings,
+                        &dm_routing,
+                    )
+                    .filter(|agent| registry.get(agent).is_none());
+                    if let Some(agent) = absent {
+                        if threads::is_a_boss_s(&registry, at).await {
+                            let reply = crate::slack_held::Reply {
+                                surface: workspace_surfaces
+                                    .get(at.workspace)
+                                    .or_else(|| surfaces.first())
+                                    .cloned(),
+                                channel: at.channel.to_string(),
+                                thread: Some(at.thread.to_string()),
+                                claim: None,
+                            };
+                            held.hold(&agent, action, reply);
+                            continue;
+                        }
+                    }
                 }
             }
             match action {
@@ -2374,40 +2775,16 @@ pub fn spawn_slack_dispatch_loop(
                     }
 
                     // ── Pairing gate ──
-                    if let Some(ref pairing) = channel_pairing {
-                        match pairing.check_sender("slack", &channel, &user, &user) {
-                            Ok(SenderCheckResult::Allowed) => {} // proceed
-                            Ok(SenderCheckResult::Blocked) => {
-                                info!(user = %user, channel = %channel, "Blocked sender (pairing policy)");
-                                continue;
-                            }
-                            Ok(SenderCheckResult::PairingRequired { message, .. }) => {
-                                // Send pairing message back to the user
-                                if let Some(surface) = surfaces.first() {
-                                    let _ = surface
-                                        .send_message(
-                                            &workforce_common::channels::OutboundMessage {
-                                                channel: channel.clone(),
-                                                text: message,
-                                                thread_id: thread_ts
-                                                    .clone()
-                                                    .or_else(|| message_ts.clone()),
-                                                username: None,
-                                                icon_url: None,
-
-                                                blocks: None,
-                                                outside: false,
-                                            },
-                                        )
-                                        .await;
-                                }
-                                continue;
-                            }
-                            Err(e) => {
-                                warn!(error = %e, "Pairing check failed");
-                                continue;
-                            }
-                        }
+                    if !pairing_allows(
+                        channel_pairing.as_ref(),
+                        surfaces.first(),
+                        &channel,
+                        &user,
+                        thread_ts.clone().or_else(|| message_ts.clone()),
+                    )
+                    .await
+                    {
+                        continue;
                     }
 
                     // ── Identity resolution (DW-470) ──
@@ -2466,98 +2843,25 @@ pub fn spawn_slack_dispatch_loop(
                     };
 
                     // ── External-sender + agent access control gate (DW-149) ──
+                    let sender = Sender {
+                        workspace_id: &workspace_id,
+                        channel: &channel,
+                        user: &user,
+                        identity_id: identity_id.as_deref(),
+                        is_dm,
+                        reply_thread: thread_ts.clone().or_else(|| message_ts.clone()),
+                    };
+                    if !access_allows(
+                        &access_gate,
+                        &sentinel_config,
+                        (&bindings, &dm_routing),
+                        &workspace_concrete_surfaces,
+                        surfaces.first(),
+                        &sender,
+                    )
+                    .await
                     {
-                        let target_agent = if is_dm {
-                            dm_routing
-                                .user_routes
-                                .get(&user)
-                                .or(dm_routing.default_agent.as_ref())
-                                .map(|s| s.as_str())
-                        } else {
-                            None
-                        };
-                        let resolved = target_agent
-                            .or_else(|| bindings.get(&channel).map(|s| s.as_str()))
-                            .or_else(|| bindings.get(&workspace_id).map(|s| s.as_str()));
-                        let agent_id = resolved.unwrap_or("");
-
-                        // Classify the sender's origin only when the gate could
-                        // deny. A registered identity or a configured owner is
-                        // internal with no API call; a failed lookup fails closed.
-                        let is_external = if access_gate.external_check_needed(agent_id) {
-                            if identity_id.is_some()
-                                || sentinel_config.owner_slack_ids.iter().any(|id| id == &user)
-                            {
-                                false
-                            } else {
-                                match workspace_concrete_surfaces.get(&workspace_id).cloned() {
-                                    Some(surface) => surface
-                                        .is_external_sender(&user)
-                                        .await
-                                        .unwrap_or_else(|e| {
-                                            warn!(
-                                                user = %user,
-                                                channel = %channel,
-                                                error = %e,
-                                                "External-sender check failed — denying (fail closed)"
-                                            );
-                                            true
-                                        }),
-                                    None => {
-                                        warn!(
-                                            user = %user,
-                                            workspace = %workspace_id,
-                                            "No Slack surface for external-sender check — denying (fail closed)"
-                                        );
-                                        true
-                                    }
-                                }
-                            }
-                        } else {
-                            false
-                        };
-
-                        let slack_surface_id = format!("slack:{user}");
-                        let surface_ids = [slack_surface_id.as_str()];
-                        let decision = access_gate.check(crate::access_gate::AccessRequest {
-                            agent_id,
-                            identity_id: identity_id.as_deref(),
-                            surface_ids: &surface_ids,
-                            is_external,
-                        });
-                        if let workforce_common::settings::AccessDecision::Deny {
-                            message,
-                            reason,
-                        } = decision
-                        {
-                            info!(
-                                user = %user,
-                                agent = %agent_id,
-                                channel = %channel,
-                                reason = %reason,
-                                "Access denied by agent access policy"
-                            );
-                            if let Some(msg) = message {
-                                if let Some(surface) = surfaces.first() {
-                                    let _ = surface
-                                        .send_message(
-                                            &workforce_common::channels::OutboundMessage {
-                                                channel: channel.clone(),
-                                                text: msg,
-                                                thread_id: thread_ts
-                                                    .clone()
-                                                    .or_else(|| message_ts.clone()),
-                                                username: None,
-                                                icon_url: None,
-                                                blocks: None,
-                                                outside: false,
-                                            },
-                                        )
-                                        .await;
-                                }
-                            }
-                            continue;
-                        }
+                        continue;
                     }
 
                     // `cmd: cc` / `cmd: cc-rebase` (and a bare `/cc` that reached
@@ -2631,30 +2935,15 @@ pub fn spawn_slack_dispatch_loop(
                             user: effective_user.clone(),
                         },
                     );
-                    if !captured_secrets.is_empty() {
-                        audit_ingress_captures(&session_key, &channel, &user, &captured_secrets);
-                        if let Some(surface) = surfaces.first().cloned() {
-                            let captures = captured_secrets.clone();
-                            let ch = channel.clone();
-                            let thread = thread_ts.clone().or_else(|| message_ts.clone());
-                            // The link to the original message needs the
-                            // Slack team id, which `auth.test` gave the
-                            // surface; `workspace_id` is the hub's own key.
-                            let team = workspace_concrete_surfaces
-                                .get(&workspace_id)
-                                .and_then(|s| s.home_team_id().map(str::to_string));
-                            tokio::spawn(async move {
-                                crate::secret_nudge::post_capture_confirmation(
-                                    surface.as_ref(),
-                                    &ch,
-                                    thread.as_deref(),
-                                    &captures,
-                                    team.as_deref(),
-                                )
-                                .await;
-                            });
-                        }
-                    }
+                    confirm_captures(
+                        &captured_secrets,
+                        &session_key,
+                        &user,
+                        surfaces.first(),
+                        workspace_concrete_surfaces.get(&workspace_id),
+                        &channel,
+                        thread_ts.clone().or_else(|| message_ts.clone()),
+                    );
 
                     // `/secret` and `cmd: endpoint cred` typed as a message
                     // (rather than the slash command) are executed out of band
@@ -2738,44 +3027,6 @@ pub fn spawn_slack_dispatch_loop(
                             .await;
                         }
                         continue;
-                    }
-
-                    // The person's words in a thread of their DM that a boss
-                    // has its conversation in are that conversation's, never
-                    // a turn of their own.
-                    #[cfg(feature = "postgres")]
-                    if let (true, Some(thread), Some(ts), Some(svc)) = (
-                        is_dm,
-                        thread_ts.as_deref(),
-                        message_ts.as_deref(),
-                        command_service(),
-                    ) {
-                        let heard = crate::boss::slack::Heard {
-                            workspace: &workspace_id,
-                            channel: &channel,
-                            thread,
-                            ts,
-                            user: &user,
-                            change: crate::boss::slack::Change::Wrote {
-                                text: &content,
-                                files: &SlackAttached {
-                                    surface: downloads_from(
-                                        &workspace_concrete_surfaces,
-                                        &concrete_surfaces,
-                                        &workspace_id,
-                                    ),
-                                    files: &files,
-                                    agent: svc.agent_id.as_str(),
-                                    user: &effective_user,
-                                },
-                            },
-                        };
-                        let surface = workspace_surfaces
-                            .get(&workspace_id)
-                            .or_else(|| surfaces.first());
-                        if heard_in_thread(&svc, surface, heard).await {
-                            continue;
-                        }
                     }
 
                     // Claude-chat route: sessions marked `mode = claude-chat` are handled by
@@ -5079,101 +5330,9 @@ pub fn spawn_slack_dispatch_loop(
                         "reaction removed"
                     );
                 }
-                SlackAction::MessageChanged {
-                    workspace_id,
-                    channel,
-                    user,
-                    old_text,
-                    new_text,
-                    message_ts,
-                    thread_ts,
-                    edit_ts,
-                } => {
-                    info!(
-                        target: "slack.edit",
-                        workspace = %workspace_id,
-                        channel = %channel,
-                        user = %user,
-                        message_ts = %message_ts,
-                        thread_ts = ?thread_ts,
-                        edit_ts = ?edit_ts,
-                        old_len = old_text.len(),
-                        new_len = new_text.len(),
-                        "message changed"
-                    );
-                    #[cfg(feature = "postgres")]
-                    if let Some(thread) = thread_ts.as_deref().filter(|t| *t != message_ts) {
-                        match edit_ts.as_deref() {
-                            Some(at) => {
-                                let text = workforce_common::redact::redact_secrets(&new_text);
-                                let heard = crate::boss::slack::Heard {
-                                    workspace: &workspace_id,
-                                    channel: &channel,
-                                    thread,
-                                    ts: &message_ts,
-                                    user: &user,
-                                    change: crate::boss::slack::Change::Edited { text: &text, at },
-                                };
-                                let surface = workspace_surfaces
-                                    .get(&workspace_id)
-                                    .or_else(|| surfaces.first());
-                                changed_in_thread(
-                                    &registry,
-                                    identity_store.as_ref(),
-                                    (&bindings, &dm_routing),
-                                    surface,
-                                    heard,
-                                )
-                                .await;
-                            }
-                            None => {
-                                warn!(%channel, %message_ts, "a Slack edit came with no ts of its own, so no boss is told of it")
-                            }
-                        }
-                    }
-                }
-                SlackAction::MessageDeleted {
-                    workspace_id,
-                    channel,
-                    deleted_ts,
-                    user,
-                    thread_ts,
-                } => {
-                    info!(
-                        target: "slack.edit",
-                        workspace = %workspace_id,
-                        channel = %channel,
-                        deleted_ts = %deleted_ts,
-                        user = ?user,
-                        thread_ts = ?thread_ts,
-                        "message deleted"
-                    );
-                    #[cfg(feature = "postgres")]
-                    if let (Some(thread), Some(user)) = (
-                        thread_ts.as_deref().filter(|t| *t != deleted_ts),
-                        user.as_deref(),
-                    ) {
-                        let heard = crate::boss::slack::Heard {
-                            workspace: &workspace_id,
-                            channel: &channel,
-                            thread,
-                            ts: &deleted_ts,
-                            user,
-                            change: crate::boss::slack::Change::Deleted,
-                        };
-                        let surface = workspace_surfaces
-                            .get(&workspace_id)
-                            .or_else(|| surfaces.first());
-                        changed_in_thread(
-                            &registry,
-                            identity_store.as_ref(),
-                            (&bindings, &dm_routing),
-                            surface,
-                            heard,
-                        )
-                        .await;
-                    }
-                }
+                // Told to the boss whose thread it was in by the threads' loop,
+                // and logged as it came in.
+                SlackAction::MessageChanged { .. } | SlackAction::MessageDeleted { .. } => {}
                 SlackAction::MemberJoinedChannel {
                     workspace_id,
                     user,
@@ -5851,7 +6010,8 @@ pub fn spawn_slack_dispatch_loop(
                 SlackAction::Ignore => {}
             }
         }
-    })
+    });
+    [router, dispatch].into_iter().chain(threads_loop).collect()
 }
 
 // ── Permission prompt button handler ──────────────────────────────────────
@@ -5927,112 +6087,6 @@ async fn handle_routed_permission_button(
     true
 }
 
-/// Gives `heard`, what the person did in a Slack DM thread, to the boss
-/// conversation of `service`'s that the thread is had in, when it is one,
-/// saying in the thread what wasn't kept: whether it was one.
-#[cfg(feature = "postgres")]
-async fn heard_in_thread(
-    service: &Arc<crate::serve::AgentService>,
-    surface: Option<&Arc<dyn ChannelSurface>>,
-    heard: crate::boss::slack::Heard<'_>,
-) -> bool {
-    let (channel, thread) = (heard.channel, heard.thread);
-    match crate::boss::slack::heard(service, heard).await {
-        None => false,
-        Some(Ok(())) => true,
-        Some(Err(why)) => {
-            if let Some(surface) = surface.cloned() {
-                let reply = channels::OutboundMessage {
-                    thread_id: Some(thread.to_string()),
-                    ..channels::OutboundMessage::text(channel, why)
-                };
-                tokio::spawn(async move {
-                    if let Err(e) = surface.send_message(&reply).await {
-                        warn!(error = %e, "what a boss's Slack thread didn't keep wasn't said there");
-                    }
-                });
-            }
-            true
-        }
-    }
-}
-
-/// The files attached to a Slack message, downloaded as a turn of the
-/// agent's takes them in, by the person `user`.
-#[cfg(feature = "postgres")]
-struct SlackAttached<'a> {
-    surface: Option<&'a Arc<SlackSurface>>,
-    files: &'a [SlackFile],
-    agent: &'a str,
-    user: &'a str,
-}
-
-#[cfg(feature = "postgres")]
-impl crate::boss::slack::Attached for SlackAttached<'_> {
-    fn is_empty(&self) -> bool {
-        self.files.is_empty()
-    }
-
-    fn fetch(&self) -> futures::future::BoxFuture<'static, crate::boss::slack::Fetched> {
-        let Some(surface) = self.surface.map(Arc::clone) else {
-            warn!(
-                files = self.files.len(),
-                "no Slack workspace to fetch a boss thread's files from"
-            );
-            let missed = self
-                .files
-                .iter()
-                .map(|f| unfetched(&f.name, "no Slack workspace could fetch it"))
-                .collect();
-            return Box::pin(std::future::ready(crate::boss::slack::Fetched {
-                files: Vec::new(),
-                missed,
-            }));
-        };
-        let most = workforce_desk::attachments::MAX_PER_MESSAGE;
-        let (files, over) = self.files.split_at(self.files.len().min(most));
-        let over: Vec<String> = over
-            .iter()
-            .map(|f| unfetched(&f.name, &format!("a message carries at most {most} files")))
-            .collect();
-        let (files, agent, user) = (
-            files.to_vec(),
-            self.agent.to_string(),
-            self.user.to_string(),
-        );
-        Box::pin(async move {
-            let within = tokio::time::timeout(
-                BOSS_FILES_WITHIN,
-                download_all(&surface, &files, &agent, &user),
-            );
-            let Ok(fetched) = within.await else {
-                let missed = files
-                    .iter()
-                    .map(|f| unfetched(&f.name, "fetching it took too long"))
-                    .chain(over)
-                    .collect();
-                return crate::boss::slack::Fetched {
-                    files: Vec::new(),
-                    missed,
-                };
-            };
-            files.iter().zip(fetched).fold(
-                crate::boss::slack::Fetched {
-                    files: Vec::new(),
-                    missed: over,
-                },
-                |mut got, (file, a)| {
-                    match skipped_in_place_of(file, &a) {
-                        Some(note) => got.missed.push(note.to_string()),
-                        None => got.files.push(a),
-                    }
-                    got
-                },
-            )
-        })
-    }
-}
-
 /// The surface a message's files in workspace `workspace` download through:
 /// its own, else the first there is.
 fn downloads_from<'a>(
@@ -6042,11 +6096,6 @@ fn downloads_from<'a>(
 ) -> Option<&'a Arc<SlackSurface>> {
     by_workspace.get(workspace).or_else(|| all.first())
 }
-
-/// The longest the files of a message in a boss's Slack thread are given to
-/// download: what the person does next there waits behind them.
-#[cfg(feature = "postgres")]
-const BOSS_FILES_WITHIN: Duration = Duration::from_secs(5 * 60);
 
 /// `files` of a Slack message by the person `user`, downloaded for
 /// `agent`'s turn to read, in order: large audio and video staged by
@@ -6063,51 +6112,6 @@ async fn download_all(
             .map(|f| surface.download_file_staged(f, agent, Some(user))),
     )
     .await
-}
-
-/// What a boss is told of the person's file `name` that wasn't fetched,
-/// and `why`.
-#[cfg(feature = "postgres")]
-fn unfetched(name: &str, why: &str) -> String {
-    format!("The person attached {name:?} in Slack, but {why}: you have not seen it, so ask them to send it again.")
-}
-
-/// The reason `got` gives in place of `file`, when downloading it gave a
-/// note instead: never a file of the person's that is named as a note is.
-#[cfg(feature = "postgres")]
-fn skipped_in_place_of<'a>(
-    file: &SlackFile,
-    got: &'a workforce_common::session::SessionAttachment,
-) -> Option<&'a str> {
-    (got.filename != file.name)
-        .then(|| workforce_skills::adapters::slack::surface::skipped_note(got))
-        .flatten()
-}
-
-/// [`heard_in_thread`] for an edit or delete in a Slack DM thread, by the
-/// agent that DM is routed to, unless its author is suspended.
-#[cfg(feature = "postgres")]
-async fn changed_in_thread(
-    registry: &AgentRegistry,
-    identity_store: Option<&Arc<dyn workforce_identity::store::IdentityStore>>,
-    (bindings, dm_routing): (&HashMap<String, String>, &DmRoutingConfig),
-    surface: Option<&Arc<dyn ChannelSurface>>,
-    heard: crate::boss::slack::Heard<'_>,
-) {
-    if crate::standing::suspended_on(identity_store, "slack", heard.user).is_some() {
-        return;
-    }
-    let agent = resolve_agent_for_slack(
-        true,
-        heard.user,
-        heard.channel,
-        heard.workspace,
-        bindings,
-        dm_routing,
-    );
-    if let Some(service) = registry.resolve(agent.as_deref()) {
-        heard_in_thread(&service, surface, heard).await;
-    }
 }
 
 /// Replaces the message a button was pressed on with `text`.
@@ -14093,89 +14097,5 @@ mod workflow_steering_tests {
 
             assert_eq!(press.told().await, [RESTARTING]);
         }
-    }
-}
-
-#[cfg(all(test, feature = "postgres"))]
-mod boss_files_tests {
-    use super::*;
-    use crate::boss::slack::Attached;
-    use workforce_common::session::SessionAttachment;
-
-    fn file(name: &str) -> SlackFile {
-        SlackFile {
-            id: "F1".into(),
-            name: name.into(),
-            mimetype: "image/png".into(),
-            size: 10,
-            // No URL: the surface answers with a note, never a download.
-            url_private_download: None,
-        }
-    }
-
-    /// With no Slack workspace to fetch them from, a boss is told of each
-    /// file it didn't get, by name.
-    #[tokio::test]
-    async fn files_with_no_workspace_to_fetch_them_are_each_missed() {
-        let files = [file("shot.png"), file("notes.pdf")];
-        let attached = SlackAttached {
-            surface: None,
-            files: &files,
-            agent: "agent",
-            user: "U1",
-        };
-        let fetched = attached.fetch().await;
-        assert!(fetched.files.is_empty());
-        assert_eq!(fetched.missed.len(), 2, "{:?}", fetched.missed);
-        assert!(
-            fetched.missed[0].contains(r#""shot.png""#),
-            "{:?}",
-            fetched.missed
-        );
-        assert!(
-            fetched.missed[1].contains(r#""notes.pdf""#),
-            "{:?}",
-            fetched.missed
-        );
-    }
-
-    /// A file Slack wouldn't give is missed, with the surface's reason.
-    #[tokio::test]
-    async fn a_file_slack_wont_give_is_missed_with_its_reason() {
-        let surface = Arc::new(SlackSurface::new("xoxb-test"));
-        let files = [file("shot.png")];
-        let attached = SlackAttached {
-            surface: Some(&surface),
-            files: &files,
-            agent: "agent",
-            user: "U1",
-        };
-        let fetched = attached.fetch().await;
-        assert!(fetched.files.is_empty());
-        assert_eq!(fetched.missed.len(), 1);
-        assert!(
-            fetched.missed[0].contains("shot.png"),
-            "{:?}",
-            fetched.missed
-        );
-    }
-
-    /// Only the surface's note stands in for a file: one of the person's
-    /// that happens to share its name is theirs.
-    #[test]
-    fn a_note_is_told_from_a_file_of_the_note_s_name() {
-        let note = SessionAttachment::from_bytes(
-            "attachment-skipped.txt",
-            "text/plain",
-            b"too big to fetch",
-        );
-        assert_eq!(
-            skipped_in_place_of(&file("shot.png"), &note),
-            Some("too big to fetch")
-        );
-        assert_eq!(
-            skipped_in_place_of(&file("attachment-skipped.txt"), &note),
-            None
-        );
     }
 }

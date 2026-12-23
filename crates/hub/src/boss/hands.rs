@@ -339,11 +339,12 @@ impl Hands for HubHands {
     }
 
     async fn look(&self) {
-        if let Some(notices) = self
-            .crew
-            .upgrade()
-            .and_then(|crew| crew.conversation_notices().cloned())
-        {
+        let Some(crew) = self.crew.upgrade() else {
+            return;
+        };
+        super::slack::sweep(&crew, &self.bosses, super::slack::SWEPT_AFTER).await;
+        if let Some(notices) = crew.conversation_notices().cloned() {
+            drop(crew);
             notices.sweep().await;
         }
     }

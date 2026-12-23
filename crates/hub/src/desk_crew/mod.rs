@@ -510,6 +510,18 @@ pub(crate) fn for_service(service: &AgentService) -> Option<Arc<CrewHub>> {
     })
 }
 
+/// The crew of the hub whose agents are `registry`'s, if the desk is on
+/// for it.
+pub(crate) fn for_registry(
+    registry: &crate::agent_registry::AgentRegistry,
+) -> Option<Arc<CrewHub>> {
+    CREWS
+        .lock()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|c| std::ptr::eq(Arc::as_ptr(&c.state.registry), registry))
+}
+
 /// The crew of the hub `service`'s agent is on, and the agent as that hub
 /// serves it now: found by its id and workspace, so a service swapped since
 /// (a reload) or held from before is still found.
@@ -1298,6 +1310,12 @@ impl CrewHub {
                 false
             }
         }
+    }
+
+    /// Cancelled once this hub is stopping: it takes on nothing it might
+    /// not finish.
+    pub(crate) fn stopping(&self) -> &CancellationToken {
+        &self.state.drain_token
     }
 
     /// Where this hub keeps the conversations of its bosses that run as
