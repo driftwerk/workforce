@@ -21,11 +21,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::warn;
 use workforce_common::settings::{McpAuthConfig, McpServerConfig};
-use workforce_mcp_store::InstalledVia;
 
 use super::callback::ManagerLookup;
 use super::manager::InstallReport;
 use super::presets;
+use super::private_hosts::Installer;
 use crate::gateway::{require_admin_auth, resolve_caller_context, GatewayState};
 
 #[derive(Clone)]
@@ -265,6 +265,7 @@ async fn install_server(
                 workspace: None,
                 env: None,
                 default: false,
+                private_hosts: None,
             };
             (id, cfg, None)
         }
@@ -292,11 +293,11 @@ async fn install_server(
                     p.endpoint_var.map(|v| v.vault_path),
                     state.public_url.as_deref(),
                     None,
-                    InstalledVia::Api,
+                    Installer::Api,
                 )
                 .await
         }
-        None => manager.install(&server_id, config, InstalledVia::Api).await,
+        None => manager.install(&server_id, config, Installer::Api).await,
     };
     match install {
         Ok(report) => {

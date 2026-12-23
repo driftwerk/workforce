@@ -468,6 +468,22 @@ fn step_guard(
     ))
 }
 
+/// Why a step whose turn ended under `guard` failed, when the guard refused
+/// a call of it that nobody could be asked about. Nothing the model wrote or
+/// did after counts against it: it read outside content, and the engine
+/// can't tell that another call did the refused one's work.
+fn guard_refusal(guard: &workforce_agent::security::monitor::ContentScope) -> Option<String> {
+    guard.refusals().map(|refusals| {
+        format!(
+            "The outside-content guard refused a call, and nobody could be asked to approve it. \
+             {refusals}. To fix it, the workflow's owner can make the call from a `workflow` or \
+             `tool` step, which runs no agent, or, if the agent is set to ask first, let it act \
+             on its own (`asks` under `[sentinel]`). What else the step did still stands: check \
+             it before running the step again."
+        )
+    })
+}
+
 /// The variable a run keeps what outside content an earlier step of it read
 /// under: every later step, and a run it starts, is guarded against it.
 const READ_OUTSIDE_KEY: &str = "__read_outside";
@@ -5697,6 +5713,44 @@ impl WorkflowRuntime {
                         u64::from(usage.cache_creation_input_tokens),
                         u64::from(usage.cache_read_input_tokens),
                     );
+                    if let Some(reason) = run_result.guard.as_deref().and_then(guard_refusal) {
+                        failed = true;
+                        if self.stopped_during_step(instance_id, &exec.step_id)? {
+                            break 'phase_loop;
+                        }
+                        error!(instance_id = %instance_id, step = %exec.step_id, phase = %call.name, %reason, "Step failed: the content guard refused a call of it");
+                        // The step run again, or skipped, still read it.
+                        if let Some(read) = &step_read_outside {
+                            keep_read_outside(&mut instance, read);
+                        }
+                        instance.record_failed_attempt(
+                            &exec.step_id,
+                            &format!("{reason}\n\nThe step wrote:\n{}", run_result.response),
+                            started_at,
+                            total_rounds,
+                            step_cost_usd,
+                            provenance.clone(),
+                        );
+                        add_step_reaction(
+                            self.get_surface_for_agent(Some(step_agent_id.as_str()), fallback)
+                                .await,
+                            channel_id.as_deref(),
+                            step_msg_id.as_deref(),
+                            channels::indicator::ERROR,
+                        )
+                        .await;
+                        self.fail_run(
+                            &mut instance,
+                            &reason,
+                            &Self::stopped_card(step_name, &reason),
+                            channel_id.as_deref(),
+                            thread_id.as_deref(),
+                            Some(step_agent_id.as_str()),
+                            fallback,
+                        )
+                        .await?;
+                        break 'phase_loop;
+                    }
                     response = run_result.response;
 
                     if i + 1 < total_phases {
@@ -6861,6 +6915,31 @@ impl WorkflowRuntime {
             .await;
             return Ok(());
         }
+        self.fail_run(
+            instance,
+            reason,
+            card,
+            channel_id,
+            thread_id,
+            agent_id,
+            fallback_agent_id,
+        )
+        .await
+    }
+
+    /// Fail the run for `reason`, whatever `reason` says: it is neither left
+    /// for a restarted hub nor parked, as [`Self::halt`] may. For a reason
+    /// that quotes what a model asked for.
+    async fn fail_run(
+        &self,
+        instance: &mut WorkflowInstance,
+        reason: &str,
+        card: &str,
+        channel_id: Option<&str>,
+        thread_id: Option<&str>,
+        agent_id: Option<&str>,
+        fallback_agent_id: Option<&str>,
+    ) -> Result<()> {
         WorkflowExecutor::fail(instance, reason);
         self.save_instance(instance)?;
         self.announce_failure(
@@ -14838,6 +14917,9 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod decision_tests;
+
+#[cfg(test)]
+mod guard_refusal_tests;
 
 #[cfg(test)]
 mod steering_tests {

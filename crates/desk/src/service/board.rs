@@ -926,7 +926,7 @@ impl Desk {
     /// Writes `t` moved as `mv` says, held back with `held_back`: the
     /// ticket as written, with whoever it was taken off. None when it
     /// changed since it was read, and nothing was written.
-    async fn move_written(
+    pub(super) async fn move_written(
         &self,
         mut t: Ticket,
         mv: &Move,
@@ -954,7 +954,7 @@ impl Desk {
 
     /// `t`, moved from `from`, said; the session it was taken off (`off`)
     /// is told it is no longer theirs.
-    async fn ticket_moved_off(
+    pub(super) async fn ticket_moved_off(
         &self,
         t: Ticket,
         from: TicketState,

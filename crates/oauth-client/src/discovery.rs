@@ -25,23 +25,24 @@ struct ProtectedResourceMetadata {
     authorization_servers: Vec<String>,
 }
 
-/// Discover authorization-server metadata for an MCP `resource_url` (the
-/// MCP endpoint, e.g. `https://mb.example.com/api/mcp`).
-///
-/// Cascade per the MCP auth spec:
-/// 1. `{origin}/.well-known/oauth-protected-resource` (RFC 9728) — its
-///    first `authorization_servers` entry is the issuer.
-/// 2. Otherwise the resource origin is the issuer.
-/// 3. `{issuer}/.well-known/oauth-authorization-server` (RFC 8414).
-pub async fn discover(
-    http: &reqwest::Client,
-    resource_url: &str,
-) -> Result<AuthServerMetadata, OAuthError> {
+/// The issuer that signs people in to an MCP `resource_url` (the MCP endpoint,
+/// e.g. `https://mb.example.com/api/mcp`): the first `authorization_servers`
+/// entry of its `{origin}/.well-known/oauth-protected-resource` (RFC 9728),
+/// else the resource's own origin.
+pub async fn issuer_of(http: &reqwest::Client, resource_url: &str) -> Result<String, OAuthError> {
     let origin = origin_of(resource_url)?;
-    let issuer = protected_resource_issuer(http, &origin)
+    Ok(protected_resource_issuer(http, &origin)
         .await
-        .unwrap_or(origin);
-    fetch_json(http, &well_known(&issuer, "oauth-authorization-server")?).await
+        .unwrap_or(origin))
+}
+
+/// An `issuer`'s metadata, from its
+/// `.well-known/oauth-authorization-server` (RFC 8414).
+pub async fn server_metadata(
+    http: &reqwest::Client,
+    issuer: &str,
+) -> Result<AuthServerMetadata, OAuthError> {
+    fetch_json(http, &well_known(issuer, "oauth-authorization-server")?).await
 }
 
 /// Best-effort RFC 9728 lookup; any failure (absent doc, empty list)
@@ -87,6 +88,13 @@ mod tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn discover(
+        http: &reqwest::Client,
+        resource_url: &str,
+    ) -> Result<AuthServerMetadata, OAuthError> {
+        server_metadata(http, &issuer_of(http, resource_url).await?).await
+    }
 
     fn as_meta(auth: &str, token: &str, registration: Option<&str>) -> serde_json::Value {
         let mut v = serde_json::json!({

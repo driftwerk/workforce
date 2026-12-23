@@ -16,12 +16,16 @@ use workforce_common::settings::ProgramsConfig;
 use workforce_policy::engine::PolicyEngine;
 use workforce_sift::{Host, Limits, Outcome};
 
-use crate::runner::{from_llm_name, resolve_llm_tool_call, to_llm_name, ToolInvocation};
+use crate::runner::{
+    approval_route, from_llm_name, resolve_llm_tool_call, to_llm_name, ApprovalDecision,
+    ApprovalRouter, ToolInvocation,
+};
 use crate::security::external_content::wrap_own_content;
 use crate::tools::access::ToolAccessSnapshot;
 use crate::tools::arguments::ArgumentValidation;
 use crate::tools::dispatch::{
-    execute_gated, gate_tool_call_unattended, GateOutcome, ToolExecution, ToolGates,
+    execute_gated, gate_tool_call_unattended, tell_guard_refused, GateOutcome, ToolExecution,
+    ToolGates,
 };
 use crate::tools::loading::{ToolPlan, CALL_TOOL, LOAD_TOOL};
 use crate::tools::registry::ToolRegistry;
@@ -192,6 +196,31 @@ pub(crate) struct ProgramContext {
     /// `program` + `edits` re-runs. They live only in the history, so they
     /// go when it is compacted or the session ends.
     pub earlier: Vec<String>,
+    /// Who the turn's own calls are routed to when they need approval.
+    pub router: Option<Arc<dyn ApprovalRouter>>,
+    /// Whether somebody could answer a prompt of the turn.
+    pub attended: bool,
+}
+
+impl ProgramContext {
+    /// Whether the turn could get a person's approval for a call of `tool`
+    /// made directly: on its own prompt, or routed to one, which a call only
+    /// the person in Desk may answer never is.
+    fn approvable(&self, tool: &str, args: &Value) -> bool {
+        let routed = || {
+            matches!(
+                approval_route(
+                    self.router.as_deref(),
+                    self.gates.agent_id.as_str(),
+                    tool,
+                    args,
+                    None,
+                ),
+                ApprovalDecision::Routed(_)
+            )
+        };
+        self.attended || (!workforce_core::computer::person_only(tool) && routed())
+    }
 }
 
 /// A program's id: `p_` and a stable hash of its source, so the same text
@@ -425,6 +454,9 @@ impl GatedHost {
                 crate::tools::computer::Outcome::Unattended,
                 Some(reason),
             );
+            if !self.ctx.approvable(&name, &args) {
+                tell_guard_refused(&gates, &self.ctx.tools, &name, &args);
+            }
         }
         let execution = match outcome {
             GateOutcome::Execute { exec_input, .. } => {

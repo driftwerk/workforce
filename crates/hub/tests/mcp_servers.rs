@@ -64,6 +64,7 @@ fn config_for(server_uri: &str) -> WorkforceConfig {
             env: None,
             default: false,
             external: false,
+            private_hosts: None,
         },
     );
     config.mcp.servers = servers;

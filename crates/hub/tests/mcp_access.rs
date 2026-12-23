@@ -14,9 +14,9 @@ use workforce_agent::tools::access::{ToolAccess, ToolAccessSnapshot};
 use workforce_agent::tools::registry::ToolRegistry;
 use workforce_common::settings::{McpAuthBinding, McpAuthConfig, McpServerConfig};
 use workforce_hub::hosts::McpHost;
-use workforce_hub::mcp_servers::{McpServerManager, McpToolAccess, ShadowSettings};
+use workforce_hub::mcp_servers::{Installer, McpServerManager, McpToolAccess, ShadowSettings};
 use workforce_hub::vault::Vault;
-use workforce_mcp_store::{InstalledVia, McpServerStore};
+use workforce_mcp_store::McpServerStore;
 use workforce_oauth_client::{InMemorySignInStateStore, OAuthStates, STATE_TTL};
 
 fn json_response(id: u64, result: Value) -> ResponseTemplate {
@@ -150,6 +150,7 @@ fn pat_cfg(uri: &str, fallback: bool) -> McpServerConfig {
         env: None,
         default: false,
         external: false,
+        private_hosts: None,
     }
 }
 
@@ -175,6 +176,7 @@ fn oauth_cfg(uri: &str, fallback: bool) -> McpServerConfig {
         env: None,
         default: false,
         external: false,
+        private_hosts: None,
     }
 }
 
@@ -214,7 +216,7 @@ async fn pat_with_token_hides_builtins() {
     f.vault.set("skills/linear/api_key", "lin_pat").unwrap();
 
     f.manager
-        .install("linear", pat_cfg(&upstream.uri(), false), InstalledVia::Api)
+        .install("linear", pat_cfg(&upstream.uri(), false), Installer::Api)
         .await
         .unwrap();
 
@@ -232,7 +234,7 @@ async fn pat_missing_with_fallback_hides_mcp() {
     add_builtin_linear_tools(&f.tools);
     f.vault.set("skills/linear/api_key", "lin_pat").unwrap();
     f.manager
-        .install("linear", pat_cfg(&upstream.uri(), true), InstalledVia::Api)
+        .install("linear", pat_cfg(&upstream.uri(), true), Installer::Api)
         .await
         .unwrap();
     f.vault.delete("skills/linear/api_key").unwrap();
@@ -275,7 +277,7 @@ async fn install_oauth_user_bound(
     workforce_agent::runner::CURRENT_USER_ID
         .scope(uid, async move {
             manager
-                .install("linear", cfg, InstalledVia::Agent)
+                .install("linear", cfg, Installer::Agent { for_admin: true })
                 .await
                 .expect("OAuth install should succeed under CURRENT_USER_ID")
         })
