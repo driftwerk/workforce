@@ -18,7 +18,10 @@ Ask the agent to schedule something, or call the tool directly. A job carries:
 - **Timing:** `in_time` for a relative delay such as `2h`, `at` for an absolute ISO
   8601 time, or `every_secs` or `cron` for a recurring cadence, with an optional
   `timezone` (default UTC).
-- **Instruction:** the `message` the agent receives when the job fires.
+- **Instruction:** the `message` the agent receives when the job fires. Write it as a
+  request, not a command: `cmd:` commands run only when a person types them in Slack,
+  Desk, the web chat or the CLI. A job whose message is one fails, and its history says
+  which command it was.
 - **Delivery:** a Slack `channel_id` and optional `thread_id` for the result. Set
   `agent_owns_delivery` when the instruction tells the agent to post the result
   itself, so the scheduler does not post a duplicate.

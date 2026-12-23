@@ -1724,10 +1724,12 @@ pub struct AgentService {
     /// `None` when `[approvals] enabled = false`.
     pub pending_approval_store:
         Arc<parking_lot::RwLock<Option<Arc<dyn crate::hub_core::approvals::PendingApprovalStore>>>>,
-    /// Hub knowledge maintenance runner, late-bound from `cli::main`. Lets the
-    /// GitHub push webhook trigger a canonical re-index pass; `None` outside
-    /// the hub-serve path.
+    /// Hub knowledge maintenance runner, late-bound from `cli::main`; `None`
+    /// outside the hub-serve path.
     pub maintenance_runner: crate::hub_core::slot::Slot,
+    /// When the hub-wide knowledge pass is due, late-bound with the runner.
+    /// Lets the GitHub push webhook request a pass.
+    pub maintenance_schedule: crate::hub_core::slot::Slot,
     /// Per-user tool-visibility filter (MCP shadow / built-in fallback).
     /// Late-bound from `cli::main` after the [`crate::mcp_servers::McpServerManager`]
     /// is constructed. `None` keeps the runner on a permissive default.

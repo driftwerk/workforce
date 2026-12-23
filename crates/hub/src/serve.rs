@@ -4,6 +4,8 @@
 pub use workforce_hub_core::serve::*;
 
 pub mod background;
+#[cfg(test)]
+mod command_tests;
 pub(crate) mod compose;
 #[cfg(test)]
 mod composed_tests;

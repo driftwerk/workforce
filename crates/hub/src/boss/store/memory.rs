@@ -839,39 +839,47 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn regive(&self, conversation: Uuid, from: &str, to: &str) -> Result<u64> {
-        Ok(count(
-            self.rows
-                .lock()
-                .notices(conversation)
-                .filter(|n| {
-                    n.state == NoticeState::Done
-                        && n.notice.kind == NoticeKind::Person
-                        && n.given_turn.as_deref().is_some_and(|given| {
-                            crate::boss::newer_word::given_to_turn(given, from)
-                        })
-                })
-                .map(|n| {
-                    n.state = NoticeState::Given;
-                    n.given_turn = Some(to.into());
-                    n.done_at = None;
-                })
-                .count(),
-        ))
+        let mut words = 0;
+        for n in self.rows.lock().notices(conversation).filter(|n| {
+            n.state == NoticeState::Done
+                && n.given_turn
+                    .as_deref()
+                    .is_some_and(|given| crate::boss::newer_word::given_to_turn(given, from))
+        }) {
+            n.given_turn = Some(to.into());
+            if n.notice.kind == NoticeKind::Person {
+                n.state = NoticeState::Given;
+                n.done_at = None;
+                words += 1;
+            }
+        }
+        Ok(words)
     }
 
     async fn release(&self, conversation: Uuid, turn: Option<&str>) -> Result<u64> {
+        let mut rows = self.rows.lock();
+        let held: HashSet<String> = rows
+            .notices(conversation)
+            .filter(|n| {
+                n.state == NoticeState::Given
+                    && turn.is_none_or(|turn| n.given_turn.as_deref() == Some(turn))
+            })
+            .filter_map(|n| n.given_turn.clone())
+            .collect();
         Ok(count(
-            self.rows
-                .lock()
-                .notices(conversation)
+            rows.notices(conversation)
                 .filter(|n| {
-                    n.state == NoticeState::Given
-                        && turn.is_none_or(|turn| n.given_turn.as_deref() == Some(turn))
+                    n.given_turn.as_ref().is_some_and(|given| {
+                        held.contains(given)
+                            && (n.state == NoticeState::Given
+                                || given.ends_with(crate::boss::newer_word::ANSWERING))
+                    })
                 })
                 .map(|n| {
                     n.state = NoticeState::Pending;
                     n.given_turn = None;
                     n.given_at = None;
+                    n.done_at = None;
                 })
                 .count(),
         ))
@@ -894,13 +902,33 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn heard(&self, conversation: Uuid, turn: &str) -> Result<bool> {
-        Ok(self.rows.lock().inbox.values().any(|n| {
-            n.notice.conversation == conversation
-                && n.notice.kind == NoticeKind::Person
-                && n.given_turn
+        let rows = self.rows.lock();
+        let all = || {
+            rows.inbox
+                .values()
+                .filter(|n| n.notice.conversation == conversation)
+        };
+        let alone = |words: &Notice| {
+            let since = |at: Option<DateTime<Utc>>| at.is_some_and(|at| at >= words.recorded_at);
+            words.gives <= 1
+                || !all().any(|n| {
+                    n.notice.kind != NoticeKind::Person
+                        && ((n.state == NoticeState::Pending && n.gives > 0)
+                            || (n.gives > 1 && since(n.given_at))
+                            || (n.gives > 0 && n.given_at.is_none() && since(n.done_at)))
+                })
+        };
+        let mut given = all()
+            .filter(|n| {
+                n.given_turn
                     .as_deref()
-                    .is_some_and(|given| super::super::newer_word::given_to_turn(given, turn))
-        }))
+                    .is_some_and(|given| crate::boss::newer_word::given_to_turn(given, turn))
+            })
+            .peekable();
+        Ok(
+            given.peek().is_some()
+                && given.all(|n| n.notice.kind == NoticeKind::Person && alone(n)),
+        )
     }
 
     async fn person_words(&self, conversation: Uuid, since: DateTime<Utc>) -> Result<Vec<Notice>> {

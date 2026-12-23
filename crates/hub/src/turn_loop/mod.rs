@@ -3673,9 +3673,15 @@ pub(crate) async fn process_turn(
             crate::hub_core::standing::refusal(&person),
         )));
     }
+    let reading = crate::commands::reading_of(user, false);
+    if reading == crate::commands::Reading::Refused {
+        if let Some(why) = crate::commands::not_run(message, channel, user) {
+            return Ok(TurnOutcome::Skipped(Skip::Denied(why)));
+        }
+    }
     let with_files = attachments.as_ref().is_some_and(|files| !files.is_empty());
     let command = crate::commands::command_of(message, with_files)
-        .filter(|_| crate::commands::runs_commands(false));
+        .filter(|_| reading == crate::commands::Reading::Run);
     if let Some(cmd) = command {
         // As the person, so a command's own model call (`/compact`'s
         // summary) runs on their route and is billed to them.
@@ -5046,7 +5052,13 @@ pub(crate) async fn process_message_with_progress(
     // tokenize at the surface (gateway, chat_worker, voice,
     // workflow_runtime self-dispatch). Slash commands run on raw
     // text and may legitimately consume cleartext.
-    let commands = crate::commands::runs_commands(desk.is_some_and(|d| d.turn.is_hand_off()));
+    let reading = crate::commands::reading_of(user, desk.is_some_and(|d| d.turn.is_hand_off()));
+    if reading == crate::commands::Reading::Refused {
+        if let Some(why) = crate::commands::not_run(message, channel, user) {
+            return Err(eyre::Report::msg(why));
+        }
+    }
+    let commands = reading == crate::commands::Reading::Run;
     let tokenized;
     let message: &str = if commands && crate::commands::runs_raw(message) {
         message

@@ -1089,6 +1089,50 @@ mod tests {
     }
 
     #[test]
+    fn build_xlsx_stores_formula_like_text_as_exact_text() {
+        use calamine::{Data, Reader, Xlsx};
+
+        let texts = ["=1+1", "+44 7700 900123", "-2+3", "@SUM(1)", "\t=1+1"];
+        let table = Table {
+            columns: vec![
+                Column::new("text", "=HEADER()", ColFormat::General),
+                Column::new("amount", "-amount", ColFormat::Currency),
+            ],
+            rows: texts
+                .iter()
+                .map(|t| vec![Cell::Text(t.to_string()), Cell::Number(-12.5)])
+                .collect(),
+        };
+        let bold = RowStyle {
+            bold: true,
+            ..RowStyle::default()
+        };
+        let sheets = [
+            Sheet::new("plain", table.clone()),
+            Sheet::styled("styled", table, vec![bold; texts.len()]),
+        ];
+        let bytes = build_xlsx(&sheets).unwrap();
+        let mut workbook = Xlsx::new(std::io::Cursor::new(bytes)).unwrap();
+        for sheet in ["plain", "styled"] {
+            assert!(
+                workbook.worksheet_formula(sheet).unwrap().is_empty(),
+                "{sheet}"
+            );
+            let range = workbook.worksheet_range(sheet).unwrap();
+            let text_at = |row, col| match range.get_value((row, col)) {
+                Some(Data::String(s)) => s.clone(),
+                other => panic!("expected text in {sheet}, got {other:?}"),
+            };
+            assert_eq!(text_at(0, 0), "=HEADER()");
+            assert_eq!(text_at(0, 1), "-amount");
+            for (row, text) in (1u32..).zip(texts) {
+                assert_eq!(text_at(row, 0), text);
+                assert_eq!(range.get_value((row, 1)), Some(&Data::Float(-12.5)));
+            }
+        }
+    }
+
+    #[test]
     fn sheet_new_is_unstyled_and_round_trips() {
         let sheet = Sheet::new("x", sample());
         assert!(sheet.styles.is_empty());
