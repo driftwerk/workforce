@@ -2,7 +2,8 @@
 //! serves itself (what runs now, what waits on the person, their plans'
 //! usage and the pipelines they may read) and a widget for each. Their data
 //! is read live as whoever reads it, never kept or refreshed, so each person
-//! sees only their own and every replica reads the same.
+//! sees only their own and every replica reads the same. Together they make
+//! the Overview, the dashboard a person starts with.
 
 use std::sync::Arc;
 
@@ -13,8 +14,12 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::channels::desk::DeskSignal;
 
+use super::dashboard::{Area, Follow, Placement, Plan, Rect, DESK_THEME, HERE};
 use super::frame::{self, Column, ColumnType, Frame};
-use super::{Draft, Due, Entry, Filter, Kind, LibraryStore, Refused, Settled, Snapshot, Version};
+use super::{
+    Clash, Dashboard, Draft, Due, Entry, Filter, Kind, LibraryStore, Placed, Refused, Settled,
+    Snapshot, Version,
+};
 use crate::identity_lifecycle::OwnedRows;
 
 /// Who the built-in items say made them.
@@ -434,5 +439,65 @@ impl LibraryStore for Builtins {
 
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {
         self.0.prune(before).await
+    }
+
+    async fn dashboards(&self, owner: &str) -> Result<Vec<Dashboard>> {
+        self.0.dashboards(owner).await
+    }
+
+    async fn dashboard(&self, owner: &str, id: Uuid) -> Result<Option<Dashboard>> {
+        self.0.dashboard(owner, id).await
+    }
+
+    async fn save_dashboard(
+        &self,
+        owner: &str,
+        at_revision: Option<(Uuid, i32)>,
+        plan: &Plan,
+        at: DateTime<Utc>,
+    ) -> Result<Result<Dashboard, Clash>> {
+        self.0.save_dashboard(owner, at_revision, plan, at).await
+    }
+
+    async fn delete_dashboard(&self, owner: &str, id: Uuid) -> Result<bool> {
+        self.0.delete_dashboard(owner, id).await
+    }
+
+    async fn placing(&self, items: &[Uuid]) -> Result<Vec<Placed>> {
+        self.0.placing(items).await
+    }
+}
+
+/// The name of the dashboard a person starts with.
+pub const OVERVIEW: &str = "Overview";
+
+/// The Overview: what runs now beside what waits on the person, over their
+/// plans and their pipelines, each the built-in widget on this hub.
+pub fn overview() -> Plan {
+    let shown = [
+        (Stream::Sessions, Rect::new(0, 0, 8, 7)),
+        (Stream::Needs, Rect::new(8, 0, 4, 7)),
+        (Stream::Plans, Rect::new(0, 7, 6, 5)),
+        (Stream::Pipelines, Rect::new(6, 7, 6, 5)),
+    ];
+    Plan {
+        name: OVERVIEW.into(),
+        areas: shown
+            .iter()
+            .map(|(stream, rect)| Area {
+                id: stream.key().into(),
+                rect: Some(*rect),
+            })
+            .collect(),
+        placements: shown
+            .iter()
+            .map(|(stream, _)| Placement {
+                area: stream.key().into(),
+                hub: HERE.into(),
+                item: stream.widget(),
+                follow: Follow::Published,
+            })
+            .collect(),
+        theme: DESK_THEME.into(),
     }
 }

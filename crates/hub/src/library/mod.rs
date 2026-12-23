@@ -4,6 +4,8 @@
 //! and every Desk watching it is told when it changes.
 
 pub mod builtin;
+pub mod dashboard;
+pub mod dashboard_tools;
 pub mod feed;
 pub mod frame;
 pub mod memory;
@@ -32,6 +34,7 @@ use uuid::Uuid;
 use workforce_common::channels::desk::DeskSignal;
 use workforce_common::settings::WorkforceConfig;
 
+pub use dashboard::{Clash, Dashboard, Plan};
 pub use frame::Frame;
 pub use memory::MemoryLibrary;
 
@@ -183,6 +186,15 @@ impl Snapshot {
     }
 }
 
+/// A dashboard of `owner`'s on this hub placing `item`, one of this hub's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed {
+    pub item: Uuid,
+    pub dashboard: Uuid,
+    pub owner: String,
+    pub name: String,
+}
+
 /// A feed taken to be refreshed: its entry and the spec of the version due.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Due {
@@ -240,8 +252,9 @@ pub trait LibraryStore: crate::identity_lifecycle::OwnedRows {
     async fn watch(&self, feeds: &[Uuid], person: &str, until: DateTime<Utc>) -> Result<()>;
     /// Who watches `feed` at `at`.
     async fn watchers(&self, feed: Uuid, at: DateTime<Utc>) -> Result<Vec<String>>;
-    /// Takes up to `limit` watched feeds due at `at`, each kept from every
-    /// other taker for `lease`.
+    /// Takes up to `limit` feeds due at `at` that someone watches, or that
+    /// refresh on a schedule and a dashboard on this hub shows (with what
+    /// they read through), each kept from every other taker for `lease`.
     async fn take_due(&self, at: DateTime<Utc>, lease: TimeDelta, limit: usize)
         -> Result<Vec<Due>>;
     /// Keeps how the refresh of `feed`'s `version` ended, and lets it go;
@@ -250,6 +263,23 @@ pub trait LibraryStore: crate::identity_lifecycle::OwnedRows {
     async fn settle(&self, feed: Uuid, version: i32, settled: &Settled) -> Result<bool>;
     /// Deletes watches that ended before `before`; how many.
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
+    /// The owner's dashboards, by name.
+    async fn dashboards(&self, owner: &str) -> Result<Vec<Dashboard>>;
+    async fn dashboard(&self, owner: &str, id: Uuid) -> Result<Option<Dashboard>>;
+    /// Keeps `plan` at `at`: as a new dashboard of the owner's when `at_revision`
+    /// is none, else as their dashboard `id` when it is still at `revision`.
+    /// One saver at a time per owner, on every replica.
+    async fn save_dashboard(
+        &self,
+        owner: &str,
+        at_revision: Option<(Uuid, i32)>,
+        plan: &Plan,
+        at: DateTime<Utc>,
+    ) -> Result<Result<Dashboard, Clash>>;
+    /// Removes the owner's dashboard `id`; whether it was there.
+    async fn delete_dashboard(&self, owner: &str, id: Uuid) -> Result<bool>;
+    /// Every dashboard placing any of `items`, which are this hub's.
+    async fn placing(&self, items: &[Uuid]) -> Result<Vec<Placed>>;
 }
 
 /// The name `name` takes when its owner already has it: "name (2)" and on.
