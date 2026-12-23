@@ -119,6 +119,15 @@ impl Mail {
             .map(|d| d.with_timezone(&Utc))
     }
 
+    /// The address it was sent from.
+    fn address(&self) -> &str {
+        let sender = self.sender.trim();
+        sender
+            .rsplit_once('<')
+            .map_or(sender, |(_, a)| a.trim_end_matches('>'))
+            .trim()
+    }
+
     /// The person's own words of who sent it: their name, else address.
     fn who(&self) -> &str {
         let sender = self.sender.trim();
@@ -155,28 +164,27 @@ fn keyed(key: &str) -> Option<Keyed> {
     })
 }
 
-/// Whether `text` holds `needle`, case aside.
-fn holds(text: &str, needle: &str) -> bool {
-    text.to_lowercase().contains(&needle.trim().to_lowercase())
+/// Whether `mail` is from one of `people`, named by their address or
+/// their name, case aside.
+fn from_one_of(mail: &Mail, people: &[String]) -> bool {
+    people
+        .iter()
+        .map(|p| p.trim())
+        .any(|p| p.eq_ignore_ascii_case(mail.address()) || p.eq_ignore_ascii_case(mail.who()))
 }
 
 /// Whether `mail` is plainly not for the person: from them, a list's or a
 /// machine's, answered already, a calendar's, or from nobody they named.
 fn passed_over(mail: &Mail, mine: &HashSet<String>, people: &[String]) -> bool {
-    let sender = mail.sender.to_lowercase();
-    let local = sender
-        .rsplit_once('<')
-        .map_or(sender.as_str(), |(_, a)| a)
-        .split('@')
-        .next()
-        .unwrap_or_default();
+    let address = mail.address().to_lowercase();
+    let local = address.split('@').next().unwrap_or_default();
     let subject = mail.subject.trim().to_lowercase();
     mail.bulk
         || mail.answered
-        || mine.iter().any(|m| sender.contains(m.as_str()))
+        || mine.contains(&address)
         || MACHINES.iter().any(|m| local.contains(m))
         || CALENDAR_SUBJECTS.iter().any(|c| subject.starts_with(c))
-        || (!people.is_empty() && !people.iter().any(|p| holds(&mail.sender, p)))
+        || (!people.is_empty() && !from_one_of(mail, people))
 }
 
 /// What the reading is given of `mail`.
@@ -656,6 +664,7 @@ mod tests {
         let t = tools(vec![
             mail(60, "Ann <ann@client.example>", "Can you sign?"),
             mail(61, "Bo <bo@client.example>", "Can you sign too?"),
+            mail(62, "Joanne <joanne@client.example>", "Can you sign three?"),
         ]);
         let reads = FakeReads::yes_to(&["sign"]);
         let mut setting = default_setting(NeedsFrom::Email);
@@ -663,6 +672,14 @@ mod tests {
         let ann = look(&t, &reads, &setting, &Value::Null, &[]).await.unwrap();
         assert_eq!(ann.found.len(), 1);
         assert_eq!(ann.found[0].source, "Email from Ann");
+        setting.scope.people = vec![" ann ".into()];
+        let named = look(&t, &reads, &setting, &Value::Null, &[]).await.unwrap();
+        let keys: Vec<&str> = named.found.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["email:work:7:60"],
+            "a name is the whole name, not a part"
+        );
 
         setting.scope.accounts = vec!["me@home.example".into()];
         let before = t.called("email.inbox").len();

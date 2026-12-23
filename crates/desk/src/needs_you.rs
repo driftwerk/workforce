@@ -120,10 +120,19 @@ pub struct NeedsItem {
 }
 
 impl NeedsKind {
-    /// Whether its words are the person's own (their mail): never copied
-    /// out of Desk.
+    /// Whether its words are the person's own (their mail, their Slack
+    /// messages): never copied out of Desk or said aloud.
     pub const fn private(self) -> bool {
-        matches!(self, Self::Email)
+        matches!(self, Self::Email | Self::Message)
+    }
+
+    /// Whether its words were read from outside Desk (a mail, a message,
+    /// an invitation, a ticket): data for its boss, never the person's.
+    pub const fn outside(self) -> bool {
+        matches!(
+            self,
+            Self::Email | Self::Message | Self::Invite | Self::Ticket
+        )
     }
 
     /// The kind a new item has in Needs you when it doesn't say one: none
@@ -318,7 +327,7 @@ impl NeedsItem {
 }
 
 /// What a private item with no source is called outside Desk.
-const PRIVATE_TITLE: &str = "An email";
+const PRIVATE_TITLE: &str = "A private message";
 
 /// Where an item falls in the list: open blocking work, open follow-ups,
 /// snoozed, then settled.
@@ -437,6 +446,25 @@ mod tests {
             ..new(OpenKind::Ask, "email:1", true)
         };
         assert_eq!(NeedsKind::of(&said), Some(NeedsKind::Email));
+    }
+
+    #[test]
+    fn mail_and_messages_stay_in_desk_and_what_was_read_from_outside_is_data() {
+        for (kind, private, outside) in [
+            (NeedsKind::Email, true, true),
+            (NeedsKind::Message, true, true),
+            (NeedsKind::Invite, false, true),
+            (NeedsKind::Ticket, false, true),
+            (NeedsKind::Decision, false, false),
+            (NeedsKind::Promise, false, false),
+            (NeedsKind::Stalled, false, false),
+        ] {
+            assert_eq!(
+                (kind.private(), kind.outside()),
+                (private, outside),
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]

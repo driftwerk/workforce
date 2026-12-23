@@ -453,11 +453,7 @@ mod tests {
                 let sqlite = SqlitePendingApprovalStore::open(tmp.path()).unwrap();
 
                 // A still-pending row: resolved_at must stay NULL.
-                let source = RunSource {
-                    kind: RunKind::Job,
-                    id: "j1".into(),
-                    name: "Nightly books".into(),
-                };
+                let source = RunSource::new(RunKind::Job, "j1", "Nightly books");
                 sqlite
                     .insert_core(
                         &PendingApprovalCore {
