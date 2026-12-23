@@ -993,6 +993,15 @@ impl CrewHub {
                 return Gate::Refuse;
             }
         }
+        // The person's ask to close one is theirs, whoever runs it and
+        // whoever drives it: only its level holds it, as at home.
+        if let Action::Close { asked: true, .. } = action {
+            return match o.level {
+                Level::Watch => Gate::Refuse,
+                Level::Suggest => Gate::Suggest("you suggest; the person decides".into()),
+                Level::Act | Level::Full => Gate::Run,
+            };
+        }
         // The person's own boss on their own machine (`home/<agent>`), at
         // Act fully, is unbound there as at home ([`Self::gate`]), but for
         // taking on again what was let go.

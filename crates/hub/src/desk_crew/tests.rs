@@ -2530,6 +2530,7 @@ mod uplink_notices;
 
 mod relay;
 mod relayed_decide;
+mod machine_close;
 mod relayed_plans;
 mod relayed_work;
 mod shared_budget;

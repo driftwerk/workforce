@@ -657,3 +657,50 @@ async fn a_ticket_whose_session_runs_on_a_machine_is_no_orphan() {
     })
     .await;
 }
+
+/// The person asks to close VEL-9 on devbox, then to clean up: each goes to
+/// devbox by the relay, carrying their ask, and devbox's answer is said;
+/// the cleanup asks devbox to close every session the boss has there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_the_person_asked_for_of_a_devbox_session_goes_there_and_so_does_a_cleanup() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, devbox) = acme_on_devbox(dir.path(), pool, store, "act", "").await;
+        let reason = "The person asked to clean up devbox.";
+
+        let closed = b
+            .call(
+                "crew.control",
+                json!({"action": "close", "session_id": devbox.named(), "person_asked": true,
+                       "reason": reason}),
+            )
+            .await;
+        assert!(closed.is_ok(), "{closed:?}");
+        let [one] = devbox
+            .sent(crate::desk_crew::closing::TOOL)
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            (one.machine.as_str(), one.group.as_str()),
+            ("devbox", "acme")
+        );
+        assert_eq!(one.input["session_id"], json!(devbox.vel9.to_string()));
+        assert_eq!(one.input["person_asked"], true);
+
+        let cleaned = b
+            .call(
+                "crew.control",
+                json!({"action": "close", "person_asked": true, "reason": reason}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleaned["machines"][0]["machine"], "devbox", "{cleaned}");
+        assert!(cleaned["machines"][0].get("done").is_some(), "{cleaned}");
+        let sent = devbox.sent(crate::desk_crew::closing::TOOL);
+        let cleanup = sent.last().unwrap();
+        assert_eq!(cleanup.group, "acme");
+        assert_eq!(cleanup.input.get("session_id"), None);
+        assert_eq!(cleanup.input["person_asked"], true);
+    })
+    .await;
+}

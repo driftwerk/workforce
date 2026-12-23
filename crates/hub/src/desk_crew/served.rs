@@ -70,8 +70,9 @@ pub const SERVED_ACT: [&str; 10] = [
     "crew.release",
 ];
 /// The acting tools served only to the home's own boss, on its relay: it
-/// is the person's own Desk that holds the session's grant.
-pub const SERVED_RELAYED: [&str; 1] = ["crew.take_on"];
+/// is the person's own Desk that holds the session's grant, and only the
+/// person's own Desk carries their ask to close a session here.
+pub const SERVED_RELAYED: [&str; 2] = ["crew.take_on", super::closing::TOOL];
 /// The switch a grant and a relayed ceiling turn on for `take_on = "all"`.
 pub const TAKE_ON_ALL: &str = "take_on_all";
 
@@ -1227,6 +1228,9 @@ impl CrewHub {
             .map(str::trim)
             .filter(|r| !r.is_empty())
             .ok_or("Give the reason: the person reads it in Activity.")?;
+        if super::conversing::cleans_up(tool, input) {
+            return Box::pin(self.served_cleanup(input, g, o, boss, link, outside)).await;
+        }
         let mut kept = input.clone();
         if let Some(o) = kept.as_object_mut() {
             o.remove("ticket_id");
@@ -1293,13 +1297,18 @@ impl CrewHub {
         if let Some(why) = self.left_alone(&action) {
             return Err(why);
         }
+        // The person's ask to close one is theirs, whoever runs it: it is
+        // neither taken for the boss first nor left to them.
+        let asked_close = matches!(action, Action::Close { asked: true, .. });
         // A session of a plan the person approved is its boss's: taken for
         // it first, as Desk would as its grant settles.
         let named = match &action {
             Action::TakeOn { session } => Some(*session),
             other => Self::session_of(other),
         };
-        if let Some(s) = named.filter(|s| o.level != Level::Watch && !self.runs(*s, boss)) {
+        if let Some(s) =
+            named.filter(|s| o.level != Level::Watch && !asked_close && !self.runs(*s, boss))
+        {
             self.desk
                 .plan_take(s, true)
                 .await
@@ -1350,7 +1359,7 @@ impl CrewHub {
         }
         // A boss on another hub acts only on the sessions it runs; on any
         // other, what it would do is the person's.
-        if let Some(s) = Self::session_of(&action) {
+        if let Some(s) = Self::session_of(&action).filter(|_| !asked_close) {
             if !self.runs(s, boss) {
                 if o.level == Level::Watch {
                     return Err("You only watch: tell the person what you would do instead.".into());
@@ -1392,6 +1401,69 @@ impl CrewHub {
                 Ok((ServedStatus::Ok, json!({ "done": done })))
             }
         }
+    }
+
+    /// A cleanup the person asked the home's boss for with no names: every
+    /// session of `g` it still has here ([`CrewHub::cleanup_of`]), each
+    /// closed at once as its own close is, and what it leaves open, with
+    /// why.
+    async fn served_cleanup(
+        self: &Arc<Self>,
+        input: &Value,
+        g: &Grant,
+        o: &Oversight,
+        boss: &str,
+        link: Option<&str>,
+        outside: Option<String>,
+    ) -> Result<(ServedStatus, Value), String> {
+        let named = input["session_ids"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty());
+        if named || !input["person_asked"].as_bool().unwrap_or(false) {
+            return Err("Name the session to close (session_id), or set person_asked and name none when the person asked you to clean up.".into());
+        }
+        let cleanup = self.cleanup_of(boss);
+        let closes = cleanup
+            .close
+            .into_iter()
+            .filter(|id| self.in_grant(g, *id))
+            .map(|id| {
+                let mut one = input.clone();
+                one["session_id"] = json!(id.to_string());
+                let outside = outside.clone();
+                async move {
+                    let closed = super::apart(|| {
+                        self.served_act(super::closing::TOOL, &one, g, o, boss, link, outside)
+                    })
+                    .await;
+                    (id, closed)
+                }
+            });
+        let (done, not_done) = futures::future::join_all(closes).await.into_iter().fold(
+            (Vec::new(), Vec::new()),
+            |(mut done, mut not_done), (id, closed)| {
+                match closed {
+                    Ok((ServedStatus::Ok, said)) => done.push(said["done"].clone()),
+                    Ok((_, said)) => {
+                        not_done.push(json!({ "session_id": id.to_string(), "why": said }))
+                    }
+                    Err(why) => not_done.push(json!({ "session_id": id.to_string(), "why": why })),
+                }
+                (done, not_done)
+            },
+        );
+        let left_open: Vec<Value> = cleanup
+            .left
+            .into_iter()
+            .filter(|(id, _)| self.in_grant(g, *id))
+            .map(|(id, why)| {
+                json!({ "session_id": id.to_string(), "name": self.session_name(id), "why": why })
+            })
+            .collect();
+        Ok((
+            ServedStatus::Ok,
+            json!({ "done": done, "not_done": not_done, "left_open": left_open }),
+        ))
     }
 
     /// What a call left to the person, `why`, comes to: a card put before

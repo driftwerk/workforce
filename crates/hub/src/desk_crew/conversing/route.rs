@@ -547,7 +547,7 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
             picked(&CONTROL, "what to do"),
             (
                 "session_ids",
-                json!({ "type": "array", "items": { "type": "string" }, "description": "close: several sessions at once. With neither this nor session_id, and person_asked, every session you run whose turn is over" }),
+                json!({ "type": "array", "items": { "type": "string" }, "description": "close: several sessions at once. With neither this nor session_id, and person_asked, every session you run whose turn is over, here and on the person's machines" }),
             ),
         ],
         "crew.ask_person" => vec![(

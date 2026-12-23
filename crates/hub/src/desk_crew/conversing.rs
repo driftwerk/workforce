@@ -39,7 +39,9 @@ use crate::boss::store::{BossStore, Conversation, SetBy};
 use crate::boss::tools::allowed::{allowed, Acting, Allowed, Control, Recipient, Ticket};
 use crate::boss::{newer_word, person, slack};
 
-pub(crate) use route::{all_in_its_words, in_its_words, plainly, route, schema, Call, PLANNED};
+pub(crate) use route::{
+    all_in_its_words, cleans_up, in_its_words, plainly, route, schema, Call, PLANNED,
+};
 
 /// A boss's call read into what it would do, and what the level table
 /// weighs it by.
@@ -75,6 +77,18 @@ pub(crate) enum Doing {
     /// new board, a Desk plan or a change of one of its tickets, a folder
     /// or a check on one of the person's machines.
     Tool { tool: &'static str, input: Value },
+}
+
+/// `input` without the person's preferences it cites: they are this hub's,
+/// and a machine never weighs one it doesn't keep.
+fn unpreferred(input: &Value) -> Value {
+    let mut sent = input.clone();
+    if let Some(o) = sent.as_object_mut() {
+        for f in super::preferences::ACT_FIELDS {
+            o.remove(f);
+        }
+    }
+    sent
 }
 
 /// What a done call came to.
@@ -295,8 +309,11 @@ impl CrewHub {
                 answer: input["reply_to"].as_str().is_some(),
                 urgent: input["urgent"].as_bool().unwrap_or(false),
             },
-            // Whose it is there is the machine's to judge, under its grant.
-            "crew.stop" | "crew.release" => Acting::Control(Control::End { charge: true }),
+            // Whose it is there is the machine's to judge, under its grant,
+            // and the person's ask to close one is carried to it.
+            "crew.stop" | "crew.release" | super::closing::TOOL => {
+                Acting::Control(Control::End { charge: true })
+            }
             "crew.interrupt" => Acting::Control(Control::Interrupt),
             "crew.resume" | "crew.restart" => Acting::Control(Control::Restart),
             "crew.approve" | "crew.deny" => Acting::Decide {
@@ -312,13 +329,8 @@ impl CrewHub {
         };
         let grant = CrewTool::named(self, tool, b.service.agent_id.as_str(), &b.oversight.scope)
             .grant_for(self, b, machine, id)?;
-        let mut sent = input.clone();
+        let mut sent = unpreferred(input);
         sent["session_id"] = json!(id.to_string());
-        if let Some(o) = sent.as_object_mut() {
-            for f in super::preferences::ACT_FIELDS {
-                o.remove(f);
-            }
-        }
         Ok(Some(Weighed {
             acting,
             about: vec![format!(
@@ -460,7 +472,7 @@ impl CrewHub {
         tool: &'static str,
         input: &Value,
     ) -> Result<Value, String> {
-        if route::cleans_up(tool, input) {
+        if cleans_up(tool, input) {
             return self.clean_up(store, c, since, b, input).await;
         }
         let level = self.conversing_level(b);
@@ -476,6 +488,23 @@ impl CrewHub {
                 return Err(why);
             }
         };
+        self.act_weighed(store, c, since, b, tool, input, w).await
+    }
+
+    /// [`Self::act_conversing`] of `tool`'s call with `input`, once
+    /// weighed into `w`.
+    #[allow(clippy::too_many_arguments)]
+    async fn act_weighed(
+        self: &Arc<Self>,
+        store: &dyn BossStore,
+        c: &Conversation,
+        since: chrono::DateTime<chrono::Utc>,
+        b: &Bound,
+        tool: &'static str,
+        input: &Value,
+        w: Weighed,
+    ) -> Result<Value, String> {
+        let level = self.conversing_level(b);
         if let Some(why) = self.start_refused(c, tool, input).await {
             let refused = Refused::new(Refusal::PastLimit, why);
             self.record_refused(b, &w, &refused).await;
@@ -536,10 +565,11 @@ impl CrewHub {
     }
 
     /// Closes several sessions at once for the boss `b`: those `input`
-    /// names in `session_ids`, or, when the person asked and none are
-    /// named, every one it still has ([`CrewHub::cleanup_of`]). Each is
-    /// closed as one close is; the answer says what became of each, and
-    /// which it left open and why.
+    /// names in `session_ids`, here or on the person's machines, or, when
+    /// the person asked and none are named, every one it still has, here
+    /// ([`CrewHub::cleanup_of`]) and on each machine it runs sessions on,
+    /// whose Desk closes its own. Each is closed as one close is; the
+    /// answer says what became of each, and which it left open and why.
     async fn clean_up(
         self: &Arc<Self>,
         store: &dyn BossStore,
@@ -558,12 +588,17 @@ impl CrewHub {
             .map(str::to_string)
             .collect();
         let person_asked = input["person_asked"].as_bool().unwrap_or(false);
-        let (close, left) = match (named.is_empty(), person_asked) {
-            (false, _) => (named, Vec::new()),
+        let agent = b.service.agent_id.as_str();
+        let (close, left, machines) = match (named.is_empty(), person_asked) {
+            (false, _) => (named, Vec::new(), Vec::new()),
             (true, true) => {
-                let cleanup = self.cleanup_of(b.service.agent_id.as_str());
+                let cleanup = self.cleanup_of(agent);
                 let close = cleanup.close.iter().map(Uuid::to_string).collect();
-                (close, cleanup.left)
+                (
+                    close,
+                    cleanup.left,
+                    self.machine_grants_of(agent, &b.oversight),
+                )
             }
             (true, false) => {
                 return Err("Say which session to close (session_id, or session_ids for several), or set person_asked when the person asked you to clean up.".into())
@@ -573,7 +608,7 @@ impl CrewHub {
             .iter()
             .map(|(id, why)| json!({ "session_id": id.to_string(), "name": self.session_name(*id), "why": why }))
             .collect();
-        if close.is_empty() && left_open.is_empty() {
+        if close.is_empty() && left_open.is_empty() && machines.is_empty() {
             return Ok(json!("Nothing to close: you have no session open."));
         }
         let mut done = Vec::new();
@@ -591,7 +626,42 @@ impl CrewHub {
                 Err(why) => not_done.push(json!({ "session_id": id, "why": why })),
             }
         }
-        Ok(json!({ "done": done, "not_done": not_done, "left_open": left_open }))
+        let sent = {
+            let mut sent = unpreferred(input);
+            if let Some(o) = sent.as_object_mut() {
+                o.remove("session_ids");
+            }
+            sent
+        };
+        let on_machines = machines.into_iter().map(|(machine, grant)| {
+            let doing = Doing::Machine {
+                tool: super::closing::TOOL,
+                machine: machine.clone(),
+                grant,
+                input: sent.clone(),
+            };
+            async move {
+                let w = Weighed {
+                    acting: Acting::Control(Control::End { charge: true }),
+                    about: Vec::new(),
+                    rules: None,
+                    doing,
+                };
+                let tool = super::closing::TOOL;
+                Box::pin(self.act_weighed(store, c, since, b, tool, input, w))
+                    .await
+                    .map_or_else(
+                        |why| json!({ "machine": machine, "not_done": why }),
+                        |done| json!({ "machine": machine, "done": done }),
+                    )
+            }
+        });
+        let on_machines = futures::future::join_all(on_machines).await;
+        let mut said = json!({ "done": done, "not_done": not_done, "left_open": left_open });
+        if !on_machines.is_empty() {
+            said["machines"] = Value::Array(on_machines);
+        }
+        Ok(said)
     }
 
     /// Why `tool` with `input` may not run for `c`'s boss now: it starts a
