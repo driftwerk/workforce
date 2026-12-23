@@ -17,27 +17,30 @@ use workforce_identity::types::{Identity, IdentityRole, IdentityStatus};
 
 use crate::support::{send, token_for, GatewayParts, GATEWAY_TOKEN};
 
-/// A team with one ordinary member and one person asking to join.
+/// A team with one ordinary member and two people asking to join.
 struct Fixture {
     state: Arc<GatewayState>,
     store: Arc<SqliteIdentityStore>,
     creator: Identity,
     member: Identity,
     applicant: Identity,
+    rejected: Identity,
     team: Team,
 }
 
 impl Fixture {
     fn new() -> Self {
         let store = Arc::new(SqliteIdentityStore::in_memory().unwrap());
-        let [creator, member, applicant] = ["Creator", "Member", "Applicant"].map(|name| {
-            let person = Identity::new(name, IdentityRole::Member);
-            store.create(&person).unwrap();
-            person
-        });
+        let [creator, member, applicant, rejected] = ["Creator", "Member", "Applicant", "Rejected"]
+            .map(|name| {
+                let person = Identity::new(name, IdentityRole::Member);
+                store.create(&person).unwrap();
+                person
+            });
         let mut team = Team::new("Ops", creator.id);
         team.add_member(member.id);
         team.request_join(applicant.id);
+        team.request_join(rejected.id);
         store.create_team(&team).unwrap();
         let state = GatewayParts {
             teams: Some(store.clone()),
@@ -54,6 +57,7 @@ impl Fixture {
             creator,
             member,
             applicant,
+            rejected,
             team,
         }
     }
@@ -67,7 +71,7 @@ impl Fixture {
     /// Every change to the team, each allowed after the ones before it.
     fn changes(&self, newcomer: Uuid) -> Vec<(&'static str, String, Option<Value>)> {
         let team = format!("/api/identity/teams/{}", self.team.id);
-        let request = format!("{team}/join-requests/{}", self.applicant.id);
+        let request = |person: &Identity| format!("{team}/join-requests/{}", person.id);
         vec![
             ("PUT", team.clone(), Some(json!({ "name": "Renamed" }))),
             (
@@ -76,9 +80,13 @@ impl Fixture {
                 Some(json!({ "identity_id": newcomer.to_string() })),
             ),
             ("DELETE", format!("{team}/members/{}", self.member.id), None),
-            ("POST", format!("{request}/reject"), None),
-            ("POST", format!("{request}/approve"), None),
-            ("DELETE", team, None),
+            ("POST", format!("{}/reject", request(&self.rejected)), None),
+            (
+                "POST",
+                format!("{}/approve", request(&self.applicant)),
+                None,
+            ),
+            ("DELETE", team.clone(), None),
         ]
     }
 
@@ -112,7 +120,7 @@ impl Fixture {
         let kept = self.store.get_team(self.team.id).unwrap().unwrap();
         assert_eq!(kept.name, "Ops");
         assert_eq!(kept.members, self.team.members);
-        assert_eq!(kept.join_requests.len(), 1);
+        assert_eq!(kept.join_requests.len(), 2);
     }
 
     async fn assert_managed_with(&self, token: &str) {
@@ -201,6 +209,22 @@ async fn a_manager_who_asked_to_join_may_approve_themselves() {
     );
     let team = fx.store.get_team(team.id).unwrap().unwrap();
     assert!(team.has_member(manager.id));
+}
+
+#[tokio::test]
+async fn only_a_pending_request_is_approved() {
+    let fx = Fixture::new();
+    let stranger = fx.person("Stranger", IdentityRole::Member);
+    let path = format!(
+        "/api/identity/teams/{}/join-requests/{}/approve",
+        fx.team.id, stranger.id
+    );
+    assert_eq!(
+        fx.call(&token_for(&fx.creator), "POST", &path, None).await,
+        StatusCode::NOT_FOUND
+    );
+    let team = fx.store.get_team(fx.team.id).unwrap().unwrap();
+    assert!(!team.has_member(stranger.id));
 }
 
 #[tokio::test]

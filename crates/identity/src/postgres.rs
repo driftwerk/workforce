@@ -449,10 +449,11 @@ impl TeamStore for PostgresIdentityStore {
             let members = serde_json::to_value(&team.members)?;
             let join_requests = serde_json::to_value(&team.join_requests)?;
             conn.execute(
-                "UPDATE teams SET name = $1, members = $2, join_requests = $3, updated_at = $4
-                 WHERE id = $5",
+                "UPDATE teams SET name = $1, creator_id = $2, members = $3, join_requests = $4,
+                 updated_at = $5 WHERE id = $6",
                 &[
                     &team.name,
+                    &team.creator_id,
                     &members,
                     &join_requests,
                     &team.updated_at,
@@ -1160,11 +1161,11 @@ mod tests {
 
             let mut t1_updated = team_store.get_team(t1.id).unwrap().unwrap();
             t1_updated.name = "Team1 Renamed".into();
+            t1_updated.creator_id = bob;
             team_store.update_team(&t1_updated).unwrap();
-            assert_eq!(
-                team_store.get_team(t1.id).unwrap().unwrap().name,
-                "Team1 Renamed"
-            );
+            let kept = team_store.get_team(t1.id).unwrap().unwrap();
+            assert_eq!(kept.name, "Team1 Renamed");
+            assert_eq!(kept.creator_id, bob);
 
             team_store.delete_team(t3.id).unwrap();
             assert_eq!(team_store.list_teams().unwrap().len(), 2);

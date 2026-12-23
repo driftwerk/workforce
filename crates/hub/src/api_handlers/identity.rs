@@ -225,13 +225,28 @@ fn require_team_store(
     })
 }
 
-/// Whether `claims` may act for a team `creator` made: a manager or an admin
-/// for anyone's, and `creator` for their own while in good standing.
-fn manages_team_of(state: &GatewayState, claims: &crate::jwt::Claims, creator: uuid::Uuid) -> bool {
-    let creator = creator.to_string();
-    claims.role.can_manage_teams()
-        || (claims.identity_id.as_deref() == Some(creator.as_str())
-            && crate::standing::suspended(state.identity_store.as_ref(), &creator).is_none())
+/// Allow acting for a team `creator` made: to a manager or an admin for
+/// anyone's, and to `creator` for their own. Anyone else is told `refusal`.
+fn require_team_rights(
+    state: &GatewayState,
+    claims: &crate::jwt::Claims,
+    creator: uuid::Uuid,
+    refusal: &str,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let caller = claims.identity_id.as_deref();
+    let suspended =
+        caller.and_then(|id| crate::standing::suspended(state.identity_store.as_ref(), id));
+    if suspended.is_some() {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "You are suspended, so you can't change teams",
+        ));
+    }
+    if claims.role.can_manage_teams() || caller == Some(creator.to_string().as_str()) {
+        Ok(())
+    } else {
+        Err(err(StatusCode::FORBIDDEN, refusal))
+    }
 }
 
 /// Team `id`, for a caller who may manage it, and the store that keeps it.
@@ -248,12 +263,12 @@ fn require_managed_team<'a>(
         .get_team(team_id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Team not found"))?;
-    if !manages_team_of(state, &claims, team.creator_id) {
-        return Err(err(
-            StatusCode::FORBIDDEN,
-            "Only the team's creator, a manager or an admin can change this team",
-        ));
-    }
+    require_team_rights(
+        state,
+        &claims,
+        team.creator_id,
+        "Only the team's creator, a manager or an admin can change this team",
+    )?;
     Ok((store, team))
 }
 
@@ -708,12 +723,12 @@ pub async fn create_team(
     let store = require_team_store(&state)?;
     let creator_id = uuid::Uuid::parse_str(&req.creator_id)
         .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid creator_id"))?;
-    if !manages_team_of(&state, &claims, creator_id) {
-        return Err(err(
-            StatusCode::FORBIDDEN,
-            "You can only create a team as yourself",
-        ));
-    }
+    require_team_rights(
+        &state,
+        &claims,
+        creator_id,
+        "You can only create a team as yourself",
+    )?;
 
     let team = Team::new(req.name, creator_id);
     store
@@ -863,6 +878,9 @@ pub async fn approve_join_request(
     let applicant = uuid::Uuid::parse_str(&applicant_id)
         .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid applicant ID"))?;
 
+    if !team.reject_join(applicant) {
+        return Err(err(StatusCode::NOT_FOUND, "No pending request"));
+    }
     team.add_member(applicant);
 
     store
