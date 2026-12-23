@@ -89,6 +89,8 @@ cmd: secret datadog_api_key abc123…
 
 Type the literal `cmd:` prefix. It works on every surface — the web chat, the CLI, and (unlike the `/secret` slash command) inside Slack threads, where Slack intercepts a leading `/` and the slash command never reaches the agent.
 
+Commands run only when a person types them in Slack, Desk, the web chat or the CLI. A scheduled job, workflow phase, playbook step or `agent.chat` message that is a command is refused, and the refusal names the command but never its value. Heartbeats, monitors and other workflow steps pass their text to the agent as instructions, so never write a secret's value in one.
+
 Named secrets are referenced as `[[secret:datadog_api_key]]` and are scoped to the conversation channel.
 
 ## Managing secrets with the CLI

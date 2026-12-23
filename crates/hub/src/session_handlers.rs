@@ -557,10 +557,12 @@ pub async fn retry_session_message(
     }
 
     // Re-process the original message content against the now-truncated session.
-    // A retry of a person's message, as it was: a chat turn.
-    match crate::serve::chat_turn(service.process_message(
+    // A retry of a person's message, as it was: a chat turn. A command that
+    // ran was never kept, so one kept here was words to the agent, and is
+    // again.
+    match crate::commands::as_words(crate::serve::chat_turn(service.process_message(
         &channel, &owner, &content, None, None, None, None, None, None, None, None, None, None,
-    ))
+    )))
     .await
     {
         Ok(response) => Json(serde_json::json!({

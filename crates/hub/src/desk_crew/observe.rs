@@ -405,7 +405,7 @@ impl Watch {
                     service,
                     origin.channel,
                     origin.user,
-                    &workforce_common::financial::mask(origin.message),
+                    &workforce_common::financial::mask(&crate::commands::loggable(origin.message)),
                     session_id,
                     room_of(origin),
                 )
@@ -981,6 +981,14 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn the_floor_names_a_command_and_not_what_it_carries() {
+        let recorded = Arc::new(Recorded::default());
+        let log: Arc<dyn TurnLog> = recorded.clone();
+        let _watch = watched(&log, "cmd: secret bank_key hunter2");
+        assert_eq!(floor_said(&recorded).first().unwrap(), "cmd: secret");
     }
 
     #[tokio::test]
