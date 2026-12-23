@@ -1107,18 +1107,56 @@ mod tests {
         for _ in 0..3 {
             assert!(pairing.poll(ip("203.0.113.9")).await.is_err());
         }
+        assert!(!store.is_adrift(), "one key failing leaves the rest shared");
+    }
+
+    /// A shared store that answers a read late and refuses everything else.
+    struct LateReads;
+
+    #[async_trait]
+    impl buckets::SharedBuckets for LateReads {
+        async fn read(&self, _: &BucketId) -> eyre::Result<(Option<Bucket>, Moment)> {
+            tokio::time::sleep(buckets::SHARED_TIMEOUT / 2).await;
+            Ok((None, at(100)))
+        }
+        async fn update(&self, _: &BucketId, _: &buckets::Decide<'_>) -> eyre::Result<Verdict> {
+            Err(eyre::eyre!("connection refused"))
+        }
+        async fn forget(&self, _: &BucketId) -> eyre::Result<()> {
+            Err(eyre::eyre!("connection refused"))
+        }
+        async fn sweep(&self) -> eyre::Result<()> {
+            Ok(())
+        }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_shared_store_that_hangs_is_waited_for_once_then_left_alone_a_while() {
+    async fn an_answer_asked_for_before_the_store_was_lost_does_not_find_it() {
+        let store = LimitStore::shared(Arc::new(LateReads), b"secret");
+        let id = store.id("test", "key");
+        let lose = async {
+            for _ in 0..buckets::FAILURES {
+                store.forget(&id).await;
+            }
+            assert!(store.is_adrift());
+        };
+        tokio::join!(store.read(&id), lose);
+        assert!(store.is_adrift());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shared_store_that_keeps_hanging_is_left_alone_a_while() {
         let hanging = Arc::new(Unreachable { hangs: true });
         let store = Arc::new(LimitStore::shared(hanging, b"secret"));
         let pairing = PairingLimits::new(&store, pairing_config());
         let started = tokio::time::Instant::now();
-        for person in ["alice", "bob", "carol"] {
+        for person in ["alice", "bob", "carol", "dave", "erin"] {
             assert!(pairing.approve(person).await.is_ok());
         }
-        assert_eq!(started.elapsed(), buckets::SHARED_TIMEOUT);
+        assert_eq!(
+            started.elapsed(),
+            buckets::SHARED_TIMEOUT * buckets::FAILURES
+        );
         assert!(store.is_adrift());
     }
 

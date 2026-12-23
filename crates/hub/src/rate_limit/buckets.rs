@@ -3,25 +3,29 @@
 //!
 //! With `[postgres]` on, every hub instance shares one row per key, so a
 //! limit is one budget however many instances answer. Without it there is one
-//! instance, and its memory holds them. An instance the database doesn't
-//! answer in [`SHARED_TIMEOUT`] limits on its own memory for [`RETRY_AFTER`]
-//! before asking again.
+//! instance, and its memory holds them. A request the database doesn't answer
+//! in [`SHARED_TIMEOUT`] is limited on the instance's memory, and after
+//! [`FAILURES`] in a row they all are for [`RETRY_AFTER`].
 
 use std::future::Future;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
 use eyre::{eyre, Result};
-use tracing::{info, warn};
+use tokio::sync::Mutex;
+use tracing::{debug, info, warn};
 
-/// How long a limit waits for the shared store before using this instance's
-/// memory.
+/// How long a limit waits for the shared store, and before that for its turn
+/// at a key, before using this instance's memory.
 pub const SHARED_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// How long after the shared store failed it is asked again.
+/// How many failures in a row mean the shared store is lost, not slow once.
+pub const FAILURES: u32 = 3;
+
+/// How long a lost shared store is left alone.
 pub const RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// How long a sweep of the shared store may take, off any request.
@@ -138,8 +142,13 @@ pub struct LimitStore {
     local: LocalBuckets,
     digest_key: [u8; 32],
     timeout: Duration,
-    /// When, on the local clock, the shared store may be asked again after
-    /// failing; zero while it answers.
+    /// Whose turn it is to change each shared bucket, so a flood on one key
+    /// takes one connection and leaves the rest to everyone else.
+    turns: DashMap<BucketId, Arc<Mutex<()>>>,
+    /// The shared store's failures since it last answered.
+    failures: AtomicU32,
+    /// When, on the local clock, the lost shared store may be asked again;
+    /// zero while it isn't lost.
     adrift_until: AtomicI64,
 }
 
@@ -164,6 +173,8 @@ impl LimitStore {
             local: LocalBuckets::new(),
             digest_key,
             timeout: SHARED_TIMEOUT,
+            turns: DashMap::new(),
+            failures: AtomicU32::new(0),
             adrift_until: AtomicI64::new(0),
         }
     }
@@ -200,9 +211,16 @@ impl LimitStore {
     }
 
     pub async fn update(&self, id: &BucketId, decide: &Decide<'_>) -> Verdict {
-        self.ask(|shared| shared.update(id, decide))
+        self.update_shared(id, decide)
             .await
             .unwrap_or_else(|| self.local.update(id, decide))
+    }
+
+    async fn update_shared(&self, id: &BucketId, decide: &Decide<'_>) -> Option<Verdict> {
+        self.shared.as_ref()?;
+        let turn = Arc::clone(&self.turns.entry(id.clone()).or_default());
+        let _mine = tokio::time::timeout(self.timeout, turn.lock()).await.ok()?;
+        self.ask(|shared| shared.update(id, decide)).await
     }
 
     /// Refuses `id` here for `wait` more without asking the shared store, for
@@ -234,24 +252,39 @@ impl LimitStore {
     }
 
     /// The shared store's answer; `None` without one, when it fails or takes
-    /// too long, and for [`RETRY_AFTER`] after it did. Losing it and finding
-    /// it again are each logged once.
+    /// too long, and while it is lost. Losing it and finding it again are each
+    /// logged once.
     async fn ask<'a, T, F>(&'a self, ask: impl FnOnce(&'a dyn SharedBuckets) -> F) -> Option<T>
     where
         F: Future<Output = Result<T>>,
     {
         let shared = self.shared.as_deref()?;
-        if self.local.now().0 < self.adrift_until.load(Ordering::Relaxed) {
+        let adrift_until = self.adrift_until.load(Ordering::Relaxed);
+        if self.local.now().0 < adrift_until {
             return None;
         }
         match within(self.timeout, ask(shared)).await {
             Ok(answer) => {
-                if self.adrift_until.swap(0, Ordering::Relaxed) != 0 {
+                self.failures.store(0, Ordering::Relaxed);
+                // An answer asked for before the store was lost doesn't find it.
+                let found = adrift_until != 0
+                    && self
+                        .adrift_until
+                        .compare_exchange(adrift_until, 0, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok();
+                if found {
                     info!("Sign-in and pairing limits are shared with the other instances again");
                 }
                 Some(answer)
             }
             Err(e) => {
+                if self.failures.fetch_add(1, Ordering::Relaxed) + 1 < FAILURES {
+                    debug!(
+                        error = %format!("{e:#}"),
+                        "A sign-in or pairing limit used this instance's memory"
+                    );
+                    return None;
+                }
                 let retry = self.local.now().after(RETRY_AFTER);
                 if self.adrift_until.swap(retry.0, Ordering::Relaxed) == 0 {
                     warn!(
@@ -276,6 +309,7 @@ async fn within<T>(limit: Duration, answer: impl Future<Output = Result<T>>) -> 
 impl super::Sweep for LimitStore {
     async fn sweep(&self) {
         self.local.sweep();
+        self.turns.retain(|_id, turn| Arc::strong_count(turn) > 1);
         if let Some(shared) = &self.shared {
             if let Err(e) = within(SWEEP_TIMEOUT, shared.sweep()).await {
                 warn!(error = %format!("{e:#}"), "Spent sign-in and pairing limits weren't swept");
@@ -293,6 +327,7 @@ impl LimitStore {
     pub(super) fn is_adrift(&self) -> bool {
         self.adrift_until.load(Ordering::Relaxed) != 0
     }
+
     pub(super) fn local_len(&self) -> usize {
         self.local.entries.len()
     }

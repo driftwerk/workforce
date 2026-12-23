@@ -162,18 +162,78 @@ impl SharedBuckets for PostgresBuckets {
         Ok(())
     }
 
+    /// A batch at a time, passing over rows a request holds, so neither waits
+    /// for the other.
     async fn sweep(&self) -> Result<()> {
-        let mut client = self.pool.get().await?;
-        let tx = client.transaction().await?;
-        tx.batch_execute("SET LOCAL statement_timeout TO '20s'")
-            .await?;
-        tx.execute(
-            "DELETE FROM buckets \
-             WHERE expires_at <= (extract(epoch FROM clock_timestamp()) * 1000000)::bigint",
-            &[],
-        )
-        .await?;
-        tx.commit().await?;
+        const BATCH: u64 = 500;
+        let client = self.pool.get().await?;
+        let sweep = format!(
+            "WITH spent AS MATERIALIZED ( \
+                 SELECT kind, key FROM buckets \
+                 WHERE expires_at <= (extract(epoch FROM clock_timestamp()) * 1000000)::bigint \
+                 LIMIT {BATCH} FOR UPDATE SKIP LOCKED) \
+             DELETE FROM buckets b USING spent WHERE b.kind = spent.kind AND b.key = spent.key"
+        );
+        while client.execute(&sweep, &[]).await? == BATCH {}
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    use workforce_postgres::test_support::with_test_pool;
+
+    use super::*;
+
+    /// One more strike, spent as soon as it is made.
+    fn strike(bucket: Bucket, now: Moment) -> Decision {
+        let struck = Bucket {
+            strikes: bucket.strikes + 1,
+            ..bucket
+        };
+        Decision {
+            keep: Some((struck, now)),
+            verdict: Ok(()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_gives_up_on_a_held_row_and_a_sweep_passes_it_over() {
+        let requests = &OnceLock::new();
+        let build = |config: &PostgresConfig| {
+            let _ = requests.set(PostgresBuckets::build_request_pool(config)?);
+            PostgresBuckets::build_pool(config)
+        };
+        with_test_pool(build, |pool| async move {
+            PostgresBuckets::with_pool(pool.clone()).await.unwrap();
+            let buckets = PostgresBuckets {
+                pool: requests.get().unwrap().clone(),
+            };
+            let [held, free] = [1, 2].map(|n| BucketId {
+                kind: "test",
+                key: [n; 32],
+            });
+            buckets.update(&held, &strike).await.unwrap();
+
+            let mut other = pool.get().await.unwrap();
+            let tx = other.transaction().await.unwrap();
+            tx.execute("SELECT 1 FROM buckets FOR UPDATE", &[])
+                .await
+                .unwrap();
+            let asked = Instant::now();
+            assert!(buckets.update(&held, &strike).await.is_err());
+            assert!(asked.elapsed() >= Duration::from_millis(300));
+            buckets.sweep().await.unwrap();
+            buckets.update(&free, &strike).await.unwrap();
+            tx.rollback().await.unwrap();
+
+            buckets.update(&held, &strike).await.unwrap();
+            let (bucket, _) = buckets.read(&held).await.unwrap();
+            assert_eq!(bucket.unwrap().strikes, 2);
+        })
+        .await;
     }
 }
