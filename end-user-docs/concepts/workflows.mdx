@@ -551,11 +551,17 @@ A workflow instance moves through specific states:
 1. **`running`**: Actively executing a step.
 2. **`paused`**: Stopped at a step configured with a `pause` condition, waiting for human `resume` or `reject`.
 3. **`completed`**: Finished all steps successfully.
-4. **`failed`**: A step encountered an unrecoverable error.
+4. **`failed`**: A step encountered an unrecoverable error, or the outside-content guard refused one of its calls (see below).
 5. **`exited`**: A step ended with an `exit` directive.
 6. **`cancelled`**: Was manually aborted.
 
 Orphaned `running` instances (those without an active execution loop) are automatically recovered when the service starts up or during periodic maintenance. You can filter for instances in any of these states using the `instances` action.
+
+### Calls refused after outside content
+
+Once a step on the built-in agent engine has read outside content (an email, a ticket, a web page), some calls need a person's approval first, because that content could be what is asking for them. When the call can be sent to someone, they are asked. When there is nobody to ask, the call is refused and **the step fails**, whatever the agent writes afterwards: the run ends `failed`, and its status, step history and failure message name the refused call and why.
+
+It fails even when the agent then found another way, because the engine cannot tell that the other call did the same work. Anything the step did before or after the refusal still stands, so check it before you retry the step. To avoid the refusal, make the call from a step of its own that runs no agent, such as a `workflow` or `tool` step, or give it someone who can approve it. If the agent is set to ask first (`asks = "risky"` under `[sentinel]`), letting it act on its own (`asks = "dangerous"`) also stops most of these refusals. A tool that always needs a person's approval is refused in a `tool` step too.
 
 ## Worktree Isolation
 

@@ -6,8 +6,116 @@ use serde_json::json;
 use super::*;
 use crate::boss::store::ItemKind;
 
+/// The hub's log, from info up, in this test's output, which is shown when
+/// it fails: a turn that failed, was tried again or was put off is said
+/// only there. For the whole process, as the hub's tasks run on any thread.
+fn logged() {
+    let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_test_writer()
+        .try_init();
+}
+
+/// [`eventually`], over the same wait, a failure saying `state` too: how
+/// things stood then.
+async fn eventually_or(
+    what: &str,
+    mut check: impl AsyncFnMut() -> Option<()>,
+    state: impl AsyncFnOnce() -> String,
+) {
+    for _ in 0..400 {
+        if check().await.is_some() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{what} never happened{}", state().await);
+}
+
+/// [`Kept::inbox`], or why it couldn't be read.
+async fn inbox_read(kept: &Kept, conversation: Uuid) -> eyre::Result<Vec<Row>> {
+    let rows = kept
+        .rows
+        .get()
+        .await?
+        .query(
+            "SELECT kind, state, gives FROM inbox WHERE conversation = $1 ORDER BY seq",
+            &[&conversation],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|r| Row {
+            kind: r.get(0),
+            state: r.get(1),
+            gives: r.get(2),
+        })
+        .collect())
+}
+
+impl Hub {
+    /// How `c` stands, for a failure to say: its DM's rows; the end of each
+    /// of the last requests its model was sent and which carried `marker`,
+    /// where a refused call or one whose answer was dropped shows; its
+    /// notices; and its turns, pause and last failure.
+    async fn standing(&self, c: Uuid, kept: &Kept, marker: &str) -> String {
+        const REQUESTS: usize = 8;
+        const WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+        let clip = |text: String| text.chars().take(2000).collect::<String>();
+        let found = self.overseer.sessions.find(DESK_CHANNEL, PERSON);
+        let unread = found.as_ref().err().map(|e| format!("{e:#}"));
+        let dm: Vec<String> = found
+            .ok()
+            .flatten()
+            .into_iter()
+            .flat_map(|dm| dm.messages)
+            .map(|m| {
+                let turn = m.desk.and_then(|d| d.turn);
+                clip(format!(
+                    "{} {} turn {turn:?}: {}",
+                    m.timestamp, m.id, m.content
+                ))
+            })
+            .collect();
+        let sent = self.sent().await;
+        let carried: Vec<usize> = (0..sent.len())
+            .filter(|&n| sent[n].contains(marker))
+            .collect();
+        let ends: Vec<String> = sent
+            .iter()
+            .enumerate()
+            .skip(sent.len().saturating_sub(REQUESTS))
+            .map(|(n, body)| {
+                let body: Value = serde_json::from_str(body).unwrap_or_default();
+                let messages: Vec<&Value> = body["messages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|m| m["role"] != "system")
+                    .collect();
+                let end: Vec<String> = messages[messages.len().saturating_sub(2)..]
+                    .iter()
+                    .map(|m| clip(m.to_string()))
+                    .collect();
+                format!("{n}, stream {}: {}", body["stream"], end.join("\n   "))
+            })
+            .collect();
+        // Within a time, so a Postgres that doesn't answer is said too.
+        let notices = tokio::time::timeout(WITHIN, inbox_read(kept, c)).await;
+        let conversation = tokio::time::timeout(WITHIN, kept.store.conversation(c)).await;
+        let pools = workforce_postgres::PoolBudget::now(0).shares;
+        format!(
+            "\nDM, unread for {unread:?}: {dm:#?}\nrequests carrying {marker:?}: {carried:?} of {}, the last:\n{}\nnotices: {notices:?}\nconversation: {conversation:?}\npools: {pools:?}",
+            sent.len(),
+            ends.join("\n")
+        )
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn three_chained_tickets_are_driven_to_done_and_nothing_is_given_twice() {
+    logged();
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
@@ -78,7 +186,12 @@ async fn three_chained_tickets_are_driven_to_done_and_nothing_is_given_twice() {
             let (a, b) = tokio::join!(one.pass(), two.pass());
             assert_eq!(a.unwrap() + b.unwrap(), 1, "one poller looked at it");
             item_in(store, c.id, &task.title, ItemState::Done).await;
-            eventually("the person told", async || (hub.posted(&said) == 1).then_some(())).await;
+            eventually_or(
+                &format!("the person told of ticket {ticket}"),
+                async || (hub.posted(&said) == 1).then_some(()),
+                async || hub.standing(c.id, &kept, told).await,
+            )
+            .await;
         }
 
         let goal = item_in(store, c.id, "Ship A, B and C", ItemState::Done).await;

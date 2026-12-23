@@ -75,7 +75,7 @@ pub(crate) async fn answer(
         return Ok(json!(said_in(now.asks_in)));
     };
     if !theirs {
-        return Err("Only the person changes where an agent's asks open, in their own message to you: suggest it to them instead.".into());
+        return Err("Only the person changes where an agent's asks open, in a message of their own. If they just asked, ask them to say it again; else suggest it to them.".into());
     }
     let person = person.ok_or("There is no person to change it for.")?;
     let by = By {

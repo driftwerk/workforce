@@ -153,6 +153,7 @@ impl Preset {
             default: false,
             // A vendor's server returns what other people wrote.
             external: true,
+            private_hosts: None,
         }
     }
 
@@ -560,7 +561,7 @@ pub const ALL: &[Preset] = &[
         // Granola's hosted MCP server (AI meeting notes: search, transcripts,
         // folders, action items). Auth host differs from the MCP host
         // (mcp-auth.granola.ai), reached via the RFC 9728 protected-resource
-        // cascade in `oauth_client::discovery::discover` — no special handling.
+        // cascade in `oauth_client::discovery::issuer_of` — no special handling.
         endpoint: "https://mcp.granola.ai/mcp",
         transport: "streamable-http",
         // Fully dynamic: the AS advertises RFC 8414 discovery + RFC 7591

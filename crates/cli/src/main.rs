@@ -3489,6 +3489,7 @@ async fn spawn_and_wire_agent(
     workforce_hub::desk_themes::register(&service);
     workforce_hub::desk_voice::register(&service);
     workforce_hub::library::tools::register(&service);
+    workforce_hub::library::dashboard_tools::register(&service);
     workforce_hub::calendars::tools::register(&service);
     workforce_hub::agent_registry::AgentRegistry::wire_coding_session_tools_for(
         &service,
@@ -3521,6 +3522,7 @@ async fn spawn_and_wire_agent(
         Arc::clone(&manager),
         Arc::clone(&service.tools),
         config.hub.public_url.clone(),
+        workforce_hub::authz::make_admin_policy(Arc::clone(&service.identity_store)),
     );
     let access = Arc::new(workforce_hub::mcp_servers::McpToolAccess::new(
         manager.registry(),
@@ -4668,6 +4670,7 @@ rules:
                     Arc::clone(&manager),
                     Arc::clone(&service.tools),
                     wf_config.hub.public_url.clone(),
+                    workforce_hub::authz::make_admin_policy(Arc::clone(&service.identity_store)),
                 );
                 let access = Arc::new(workforce_hub::mcp_servers::McpToolAccess::new(
                     manager.registry(),
@@ -5848,6 +5851,7 @@ rules:
                     workforce_hub::desk_themes::register(&agent_svc);
                     workforce_hub::desk_voice::register(&agent_svc);
                     workforce_hub::library::tools::register(&agent_svc);
+                    workforce_hub::library::dashboard_tools::register(&agent_svc);
                     workforce_hub::calendars::tools::register(&agent_svc);
                 }
 

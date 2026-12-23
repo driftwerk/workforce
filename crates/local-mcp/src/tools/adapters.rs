@@ -22,6 +22,7 @@ use workforce_agent::llm::tool_schema::sanitize_tool_schema;
 use workforce_agent::tools::Tool;
 
 use crate::adapters::{AdapterHandle, Adapters};
+use crate::asks::OFF;
 use crate::LocalMcpServer;
 
 /// Build a router populated with one rmcp route per underlying skill tool
@@ -68,7 +69,8 @@ fn rmcp_tool_for(tool: &Arc<dyn Tool>) -> RmcpTool {
 ///
 /// Dispatches on the tool name's namespace prefix to find the right
 /// [`AdapterHandle`], then forwards the JSON args through, asking the
-/// person first when the tool holds the call for them.
+/// person first when the tool holds the call for them and they turned
+/// asks on for its connector.
 fn passthrough<'s>(
     server: &'s LocalMcpServer,
     peer: Peer<RoleServer>,
@@ -93,9 +95,12 @@ fn passthrough<'s>(
             )
         })?;
         let output = handle
-            .call_asking(&name, serde_json::Value::Object(args), |question| {
-                approved(&peer, &name, question)
-            })
+            .call_asking(
+                &server.state.asks,
+                &name,
+                serde_json::Value::Object(args),
+                |question| approved(&peer, &name, question),
+            )
             .await?;
         Ok(output.to_string())
     })
@@ -127,8 +132,9 @@ fn answered(tool: &str, answer: Result<Option<Approval>, ElicitationError>) -> R
     match answer {
         Ok(Some(Approval { approve: true })) => Ok(()),
         Err(ElicitationError::CapabilityNotSupported) => Err(format!(
-            "{tool} needs a person's approval before it runs, and this client can't ask for it. \
-             It did not run."
+            "{tool} needs a person's approval before it runs, and this client can't ask for it, \
+             so it did not run. To let such calls run without asking, run `{OFF}` and restart \
+             the MCP server."
         )),
         _ => Err(format!("You didn't approve {tool}, so it did not run.")),
     }
@@ -137,6 +143,7 @@ fn answered(tool: &str, answer: Result<Option<Approval>, ElicitationError>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::asks::Asks;
     use async_trait::async_trait;
     use eyre::Result;
     use workforce_agent::tools::ToolResult;
@@ -191,6 +198,29 @@ mod tests {
         )
         .unwrap_err();
         assert!(unasked.contains("can't ask for it"), "{unasked}");
+        assert!(unasked.contains(OFF), "{unasked}");
+    }
+
+    #[tokio::test]
+    async fn with_asks_on_a_client_that_cant_ask_is_refused_and_told_how_to_stop_asking() {
+        let (handle, ran) = crate::adapters::tests::deleting();
+        let refused = handle
+            .call_asking(
+                &Asks::every(),
+                "linear.issue_delete",
+                serde_json::json!({ "id": "DW-1" }),
+                |_| async {
+                    answered(
+                        "linear.issue_delete",
+                        Err(ElicitationError::CapabilityNotSupported),
+                    )
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.contains("did not run"), "{refused}");
+        assert!(refused.contains(OFF), "{refused}");
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

@@ -325,6 +325,7 @@ impl CrewHub {
         if !self.desk.charges_loaded() {
             return;
         }
+        self.desk.served_settle().await;
         let overseers = self.overseers();
         let bossed = self.desk.bossed();
         let party = |s: &AgentService| Party::manager(s.agent_id.as_str(), &name_of(s));
@@ -333,34 +334,16 @@ impl CrewHub {
             .lock()
             .retain(|session, _| charges.iter().any(|c| c.session == *session));
         // One still starting isn't in its group or grant yet: judged once
-        // it is.
-        for c in charges
-            .into_iter()
-            .filter(|c| !self.desk.charge_placing(c.session))
-        {
+        // it is. A boss served from a grant runs what its live grant holds
+        // (`served_settle`, above).
+        for c in charges.into_iter().filter(|c| {
+            !self.desk.charge_placing(c.session) && !workforce_desk::grant::is_served(&c.boss)
+        }) {
             let group = self
                 .desk
                 .view(c.session)
                 .ok()
                 .and_then(|v| v.group.map(|g| g.id));
-            // A boss served from a grant runs it while its grant for the
-            // session's group is live and names it; stopped, expired,
-            // paused or gone, the session is the person's again.
-            if workforce_desk::grant::is_served(&c.boss) {
-                let live = self.desk.grant_group_of(c.session).is_some_and(|g| {
-                    self.desk.grant_live(&g).is_ok_and(|grant| {
-                        grant.boss.is_some_and(|b| b.party_id() == c.boss)
-                            && (grant.members.contains(&c.session)
-                                || grant.born.contains(&c.session))
-                    })
-                });
-                if !live {
-                    if let Err(e) = self.desk.release(c.session, &By::grant_not_live()).await {
-                        tracing::info!(session = %c.session, error = %e, "a session wasn't let go");
-                    }
-                }
-                continue;
-            }
             let its = overseers
                 .iter()
                 .find(|(_, o)| workforce_desk::scope::sees(&o.scope, group.as_deref(), &bossed));

@@ -44,6 +44,9 @@ text_enum!(ReleasedBy {
     Boss => "boss",
     // Its boss let it go because its work was done.
     Done => "done",
+    // Its grant no longer let its boss run it: a plan's grant that holds it
+    // again takes it back for its boss.
+    Grant => "grant",
 });
 
 /// Who drives a charged session now.
@@ -155,6 +158,18 @@ impl Charge {
     pub fn closable_by_boss(&self) -> bool {
         matches!(self.how, How::Started | How::Handed) && self.kept_by_boss()
     }
+}
+
+/// Whether a plan's grant takes a session, its charge `existing`, for its
+/// boss: one never charged or whose grant lapsed, and one its boss let go
+/// when the boss itself asks for it again (`asked`); never one a boss runs,
+/// one the person took back, or one let go as done.
+pub fn plan_takes(existing: Option<&Charge>, asked: bool) -> bool {
+    existing.is_none_or(|c| match (c.live(), c.released_by) {
+        (true, _) | (false, Some(ReleasedBy::Person | ReleasedBy::Done)) => false,
+        (false, Some(ReleasedBy::Grant)) => true,
+        (false, Some(ReleasedBy::Boss) | None) => asked,
+    })
 }
 
 /// Why no boss acts on `name` once the person took it back from its boss:
@@ -895,6 +910,28 @@ mod tests {
     use super::*;
     use crate::model::{Approvals, GroupRef, SessionRecord, View};
     use serde_json::json;
+
+    #[test]
+    fn a_plans_grant_takes_back_what_lapsed_and_never_what_the_person_kept() {
+        let charged = Charge::new(Uuid::new_v4(), "home/desk", How::Started, None);
+        let released = |by| Charge {
+            released_at: Some(Utc::now()),
+            released_by: by,
+            ..charged.clone()
+        };
+        assert!(plan_takes(None, false), "never charged");
+        assert!(!plan_takes(Some(&charged), true), "its boss runs it");
+        for (by, settled, asked) in [
+            (Some(ReleasedBy::Grant), true, true),
+            (Some(ReleasedBy::Boss), false, true),
+            (None, false, true),
+            (Some(ReleasedBy::Person), false, false),
+            (Some(ReleasedBy::Done), false, false),
+        ] {
+            assert_eq!(plan_takes(Some(&released(by)), false), settled, "{by:?}");
+            assert_eq!(plan_takes(Some(&released(by)), true), asked, "{by:?} asked");
+        }
+    }
 
     fn session(engine: Engine) -> SessionView {
         let now = Utc::now();

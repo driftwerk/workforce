@@ -14,6 +14,8 @@ use workforce_agent::tools::{Reach, Tool, ToolResult};
 use workforce_core::types::AgentId;
 use workforce_wasm_runtime::SkillManifest;
 
+use super::dashboard::{self, Area, Follow, Placement, Rect, Side, HERE};
+use super::dashboard_tools::DashboardTool;
 use super::feed::{self, FeedSpec, Ran, Refresh};
 use super::frame::{self, ColumnType, Frame, Select};
 use super::ops::{self, Ask};
@@ -2149,6 +2151,765 @@ async fn a_click_on_a_draft_or_a_changed_version_waits_in_needs_you() {
     assert_eq!(published["done"], json!(1));
 }
 
+fn a_widget_over(owner: &str, name: &str, feeds: &[Uuid]) -> Draft {
+    let parts: Vec<Value> = feeds
+        .iter()
+        .map(|feed| json!({ "feed": feed, "view": { "kind": "text", "text": "n" } }))
+        .collect();
+    Draft {
+        kind: Kind::Widget,
+        ..draft(owner, name, json!({ "parts": parts }))
+    }
+}
+
+fn quarters(name: &str) -> Plan {
+    dashboard::blank(name, dashboard::preset("quarters").unwrap())
+}
+
+fn here(area: &str, item: Uuid) -> Placement {
+    Placement {
+        area: area.into(),
+        hub: HERE.into(),
+        item,
+        follow: Follow::Published,
+    }
+}
+
+fn area_ids(plan: &Plan) -> Vec<String> {
+    plan.areas.iter().map(|a| a.id.clone()).collect()
+}
+
+/// What every backend does alike with dashboards.
+async fn dashboard_contract(store: &dyn LibraryStore) {
+    let lease = TimeDelta::minutes(2);
+    let feed = saved(store, &draft(ANN, "Counts", spec("fake.read")), 0).await;
+    let ticks = saved(
+        store,
+        &draft(
+            ANN,
+            "Ticks",
+            json!({ "source": { "tool": "fake.read" }, "refresh": { "mode": "live", "every_secs": 15 } }),
+        ),
+        0,
+    )
+    .await;
+    let base = saved(store, &draft(ANN, "Base", spec("fake.read")), 0).await;
+    let shaped = saved(
+        store,
+        &draft(
+            ANN,
+            "Shaped",
+            json!({ "source": { "tool": "fake.read", "inputs": { "base": base.id } },
+                    "refresh": { "mode": "live", "every_secs": 15 } }),
+        ),
+        0,
+    )
+    .await;
+    let chart = saved(
+        store,
+        &a_widget_over(ANN, "Chart", &[feed.id, ticks.id, shaped.id]),
+        0,
+    )
+    .await;
+    let private = saved(store, &draft(BOB, "Private", spec("fake.read")), 0).await;
+    let theirs = saved(store, &a_widget_over(BOB, "Their chart", &[private.id]), 0).await;
+    assert!(store.take_due(at(1), lease, 8).await.unwrap().is_empty());
+
+    let plan = quarters("Money");
+    let ids = area_ids(&plan);
+    let plan = plan
+        .placing(here(&ids[0], chart.id))
+        .placing(here(&ids[1], theirs.id));
+    let made = store
+        .save_dashboard(ANN, None, &plan, at(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((made.revision, made.placements.len()), (1, 2));
+    let mut due: Vec<Uuid> = store
+        .take_due(at(2), lease, 8)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| d.entry.id)
+        .collect();
+    due.sort();
+    let mut scheduled = vec![feed.id, base.id];
+    scheduled.sort();
+    assert_eq!(
+        due, scheduled,
+        "a scheduled feed a dashboard shows is refreshed, and what it reads through; a live one \
+         and another person's unshared one are not"
+    );
+
+    assert_eq!(
+        store
+            .save_dashboard(ANN, None, &quarters("money"), at(2))
+            .await
+            .unwrap(),
+        Err(Clash::NameTaken("money".into()))
+    );
+    let bobs = store
+        .save_dashboard(BOB, None, &quarters("Alpha"), at(2))
+        .await
+        .unwrap()
+        .unwrap();
+    let renamed = Plan {
+        name: "Money and work".into(),
+        ..made.plan()
+    };
+    let second = store
+        .save_dashboard(ANN, Some((made.id, 1)), &renamed, at(3))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            second.revision,
+            second.name.as_str(),
+            second.created_at,
+            second.updated_at
+        ),
+        (2, "Money and work", at(1), at(3))
+    );
+    match store
+        .save_dashboard(ANN, Some((made.id, 1)), &made.plan(), at(4))
+        .await
+        .unwrap()
+    {
+        Err(Clash::Stale(now)) => assert_eq!(*now, second),
+        other => panic!("a stale save is refused with the dashboard as it is: {other:?}"),
+    }
+    assert_eq!(
+        store
+            .save_dashboard(BOB, Some((made.id, 2)), &made.plan(), at(4))
+            .await
+            .unwrap(),
+        Err(Clash::Missing)
+    );
+    assert_eq!(
+        store.dashboard(ANN, made.id).await.unwrap(),
+        Some(second.clone())
+    );
+    assert!(store.dashboard(BOB, made.id).await.unwrap().is_none());
+
+    let elsewhere = Uuid::new_v4();
+    let pinned = second.plan().placing(Placement {
+        area: ids[2].clone(),
+        hub: "team-hub".into(),
+        item: elsewhere,
+        follow: Follow::Version(3),
+    });
+    let third = store
+        .save_dashboard(ANN, Some((made.id, 2)), &pinned, at(5))
+        .await
+        .unwrap()
+        .unwrap();
+    let kept = third
+        .placements
+        .iter()
+        .find(|p| p.item == elsewhere)
+        .unwrap();
+    assert_eq!(
+        (kept.hub.as_str(), kept.follow),
+        ("team-hub", Follow::Version(3))
+    );
+    assert_eq!(third.areas, made.areas);
+    assert_eq!(
+        store.placing(&[chart.id, elsewhere]).await.unwrap(),
+        vec![Placed {
+            item: chart.id,
+            dashboard: made.id,
+            owner: ANN.into(),
+            name: "Money and work".into(),
+        }]
+    );
+
+    let alpha = store
+        .save_dashboard(ANN, None, &quarters("Alpha"), at(6))
+        .await
+        .unwrap()
+        .unwrap();
+    let names = |owner: &'static str| async move {
+        store
+            .dashboards(owner)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(ANN).await, ["Alpha", "Money and work"]);
+    let before = store.held(ANN).await.unwrap();
+    store.reassign(BOB, ANN).await.unwrap();
+    assert_eq!(names(ANN).await, ["Alpha", "Alpha (2)", "Money and work"]);
+    assert!(names(BOB).await.is_empty());
+    assert!(store.held(ANN).await.unwrap() > before);
+    assert_eq!(
+        store.dashboard(ANN, bobs.id).await.unwrap().unwrap().owner,
+        ANN
+    );
+
+    assert!(store.delete_dashboard(ANN, alpha.id).await.unwrap());
+    assert!(!store.delete_dashboard(ANN, alpha.id).await.unwrap());
+    store.forget(ANN).await.unwrap();
+    assert!(names(ANN).await.is_empty());
+    assert_eq!(store.held(ANN).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn the_memory_library_keeps_the_dashboard_contract() {
+    dashboard_contract(&MemoryLibrary::default()).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn the_postgres_library_keeps_the_dashboard_contract() {
+    workforce_postgres::test_support::with_test_pool(
+        super::postgres::PostgresLibrary::build_pool,
+        |pool| async move {
+            dashboard_contract(
+                &super::postgres::PostgresLibrary::with_pool(pool)
+                    .await
+                    .unwrap(),
+            )
+            .await;
+        },
+    )
+    .await;
+}
+
+#[test]
+fn every_dashboard_layout_covers_its_grid() {
+    for preset in &dashboard::PRESETS {
+        assert!(
+            dashboard::tiles(&dashboard::blank("x", preset).areas),
+            "{}",
+            preset.id
+        );
+    }
+}
+
+#[test]
+fn a_dashboard_is_checked_before_it_is_kept() {
+    let plan = quarters("  Money  ");
+    let ids = area_ids(&plan);
+    let item = Uuid::new_v4();
+    let with_parked = Plan {
+        areas: plan
+            .areas
+            .iter()
+            .cloned()
+            .chain([
+                Area {
+                    id: "kept".into(),
+                    rect: None,
+                },
+                Area {
+                    id: "gone".into(),
+                    rect: None,
+                },
+            ])
+            .collect(),
+        ..plan.clone()
+    }
+    .placing(here("kept", item));
+    let kept = with_parked.checked().unwrap();
+    assert_eq!(kept.name, "Money");
+    assert!(kept.areas.iter().any(|a| a.id == "kept"));
+    assert!(!kept.areas.iter().any(|a| a.id == "gone"));
+
+    let moved = |i: usize, rect: Rect| Plan {
+        areas: plan
+            .areas
+            .iter()
+            .enumerate()
+            .map(|(n, a)| match n == i {
+                true => Area {
+                    id: a.id.clone(),
+                    rect: Some(rect),
+                },
+                false => a.clone(),
+            })
+            .collect(),
+        ..plan.clone()
+    };
+    let refused = |p: Plan| p.checked().unwrap_err();
+    assert!(refused(Plan {
+        areas: plan.areas[..3].to_vec(),
+        ..plan.clone()
+    })
+    .contains("no gaps"));
+    assert!(refused(moved(0, Rect::new(0, 0, 7, 6))).contains("no overlaps"));
+    assert!(refused(moved(0, Rect::new(6, 6, 7, 6))).contains("exactly"));
+    assert!(refused(Plan {
+        areas: plan
+            .areas
+            .iter()
+            .map(|a| Area {
+                id: ids[0].clone(),
+                rect: a.rect,
+            })
+            .collect(),
+        ..plan.clone()
+    })
+    .contains("same id"));
+    assert!(refused(plan.clone().placing(here("nowhere", item))).contains("no area \"nowhere\""));
+    assert!(refused(Plan {
+        placements: vec![here(&ids[0], item), here(&ids[0], Uuid::new_v4())],
+        ..plan.clone()
+    })
+    .contains("same one"));
+    assert!(refused(plan.clone().placing(Placement {
+        hub: "Not A Hub".into(),
+        ..here(&ids[0], item)
+    }))
+    .contains("can't name a hub"));
+    assert!(refused(Plan {
+        theme: "Night mode!".into(),
+        ..plan.clone()
+    })
+    .contains("A theme is"));
+    assert!(refused(Plan {
+        name: " ".into(),
+        ..plan.clone()
+    })
+    .contains("name"));
+}
+
+#[test]
+fn a_new_layout_keeps_what_the_areas_show_and_parks_what_does_not_fit() {
+    let plan = quarters("x");
+    let ids = area_ids(&plan);
+    let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
+    let plan = plan.placing(here(&ids[1], one)).placing(here(&ids[3], two));
+    let halves = plan
+        .clone()
+        .laid_out_as(dashboard::preset("halves").unwrap());
+    assert_eq!(
+        halves.areas,
+        vec![
+            Area {
+                id: ids[1].clone(),
+                rect: Some(Rect::new(0, 0, 6, 12)),
+            },
+            Area {
+                id: ids[3].clone(),
+                rect: Some(Rect::new(6, 0, 6, 12)),
+            },
+        ]
+    );
+    let single = halves.laid_out_as(dashboard::preset("one").unwrap());
+    assert_eq!(
+        single.areas,
+        vec![
+            Area {
+                id: ids[1].clone(),
+                rect: Some(Rect::new(0, 0, 12, 12)),
+            },
+            Area {
+                id: ids[3].clone(),
+                rect: None,
+            },
+        ]
+    );
+    assert_eq!(single.placements.len(), 2);
+    let back = single
+        .clone()
+        .checked()
+        .unwrap()
+        .laid_out_as(dashboard::preset("strip").unwrap());
+    assert_eq!(back.areas.len(), 4);
+    assert_eq!(back.areas[1].id, ids[3]);
+    assert!(back.areas.iter().all(|a| a.rect.is_some()));
+    assert!(back.checked().is_ok());
+}
+
+#[test]
+fn an_item_goes_in_the_first_empty_area_else_beside_the_largest() {
+    let plan = quarters("x");
+    let ids = area_ids(&plan);
+    let (same, first) = plan.free_area().unwrap();
+    assert_eq!((same.areas.len(), first), (4, ids[0].clone()));
+    let full = ids
+        .iter()
+        .fold(plan.clone(), |p, id| p.placing(here(id, Uuid::new_v4())));
+    let (split, new) = full.free_area().unwrap();
+    assert_eq!(split.areas.len(), 5);
+    let rect = |p: &Plan, id: &str| p.areas.iter().find(|a| a.id == id).unwrap().rect;
+    assert_eq!(rect(&split, &ids[0]), Some(Rect::new(0, 0, 3, 6)));
+    assert_eq!(rect(&split, &new), Some(Rect::new(3, 0, 3, 6)));
+    assert!(split.clone().checked().is_ok());
+
+    let (below, low) = plan.split(&ids[0], Side::Top).unwrap();
+    assert_eq!(rect(&below, &low), Some(Rect::new(0, 0, 6, 3)));
+    assert_eq!(rect(&below, &ids[0]), Some(Rect::new(0, 3, 6, 3)));
+    const THIN: dashboard::Preset = dashboard::Preset {
+        id: "thin",
+        name: "Thin",
+        rects: &[Rect::new(0, 0, 1, 12), Rect::new(1, 0, 11, 12)],
+    };
+    let thin = dashboard::blank("thin", &THIN);
+    assert!(thin.split(&thin.areas[0].id, Side::Left).is_none());
+    assert!(plan.split("nowhere", Side::Left).is_none());
+}
+
+#[test]
+fn a_placement_follows_the_published_version_or_one_version() {
+    let item = Uuid::new_v4();
+    let read = |follow: Value| {
+        serde_json::from_value::<Placement>(
+            json!({ "area": "a", "hub": "local", "item": item, "follow": follow }),
+        )
+    };
+    assert_eq!(read(json!(3)).unwrap().follow, Follow::Version(3));
+    assert_eq!(read(json!("4")).unwrap().follow, Follow::Version(4));
+    assert_eq!(read(json!("published")).unwrap().follow, Follow::Published);
+    assert!(read(json!(0)).is_err());
+    assert!(read(json!("latest")).is_err());
+    let defaulted: Placement =
+        serde_json::from_value(json!({ "area": "a", "hub": "local", "item": item })).unwrap();
+    assert_eq!(defaulted.follow, Follow::Published);
+    assert_eq!(json!(Follow::Version(3)), json!("3"));
+    assert_eq!(json!(Follow::Published), json!("published"));
+}
+
+async fn dash(fx: &Fixture, person: &str, name: &str, input: Value) -> ToolResult {
+    let tool = DashboardTool::all(Some(Arc::clone(&fx.parts.store)))
+        .into_iter()
+        .find(|t| t.name() == name)
+        .unwrap();
+    CURRENT_USER_ID
+        .scope(person.into(), tool.execute(input))
+        .await
+        .unwrap()
+}
+
+fn said(result: &ToolResult) -> String {
+    result.output["said"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[tokio::test]
+async fn an_agent_lays_out_a_dashboard_and_places_widgets_on_it() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let base = saved(store, &draft(ANN, "Base", counted()), 0).await;
+    let chart = saved(store, &a_widget_over(ANN, "Chart", &[base.id]), 0).await;
+    let stat = saved(store, &a_widget_over(ANN, "Stat", &[base.id]), 0).await;
+
+    let a_feed = dash(&fx, ANN, "dashboard.place", json!({ "item": base.id })).await;
+    assert!(a_feed.error.unwrap().contains("is a feed"));
+    let no_version = dash(
+        &fx,
+        ANN,
+        "dashboard.place",
+        json!({ "item": chart.id, "version": 0 }),
+    )
+    .await;
+    assert!(no_version.error.unwrap().contains("no version 0"));
+    let off_nothing = dash(&fx, ANN, "dashboard.remove", json!({ "item": chart.id })).await;
+    assert!(off_nothing.error.unwrap().contains("no dashboards yet"));
+    let in_no_area = dash(
+        &fx,
+        ANN,
+        "dashboard.place",
+        json!({ "item": chart.id, "area": "a-1" }),
+    )
+    .await;
+    assert!(in_no_area.error.unwrap().contains("no dashboards yet"));
+    assert!(store.dashboards(ANN).await.unwrap().is_empty());
+
+    let first = dash(&fx, ANN, "dashboard.place", json!({ "item": chart.id })).await;
+    assert!(first.success, "{:?}", first.error);
+    assert_eq!(
+        said(&first),
+        "\"Chart\" is on the dashboard \"My dashboard\"."
+    );
+    let id = first.output["dashboard"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let corner = first.output["dashboard"]["shows"][0]["area"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(first.output["dashboard"]["shows"][0]["name"], "Chart");
+    let again = dash(&fx, ANN, "dashboard.place", json!({ "item": chart.id })).await;
+    assert_eq!(
+        said(&again),
+        "\"Chart\" is on the dashboard \"My dashboard\" already."
+    );
+    assert_eq!(
+        again.output["dashboard"]["revision"],
+        first.output["dashboard"]["revision"]
+    );
+
+    let second = dash(
+        &fx,
+        ANN,
+        "dashboard.place",
+        json!({ "item": stat.id, "dashboard": id }),
+    )
+    .await;
+    let shows = second.output["dashboard"]["shows"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(shows.len(), 2);
+    assert_ne!(shows[0]["area"], shows[1]["area"]);
+
+    let beside = dash(
+        &fx,
+        ANN,
+        "dashboard.place",
+        json!({ "item": stat.id, "area": corner, "side": "right" }),
+    )
+    .await;
+    assert!(beside.success, "{:?}", beside.error);
+    assert_eq!(
+        beside.output["dashboard"]["areas"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+    assert_eq!(
+        beside.output["dashboard"]["shows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "an item is shown once on a dashboard"
+    );
+
+    let narrowed = dash(
+        &fx,
+        ANN,
+        "dashboard.save",
+        json!({ "id": id, "layout": "one", "theme": "harbour" }),
+    )
+    .await;
+    assert!(said(&narrowed).contains("1 of what it showed didn't fit"));
+    assert_eq!(narrowed.output["dashboard"]["theme"], "harbour");
+    let unknown = dash(
+        &fx,
+        ANN,
+        "dashboard.save",
+        json!({ "id": id, "layout": "grid" }),
+    )
+    .await;
+    assert!(unknown.error.unwrap().contains("one, halves"));
+
+    let off = dash(
+        &fx,
+        ANN,
+        "dashboard.remove",
+        json!({ "dashboard": id, "item": chart.id }),
+    )
+    .await;
+    assert!(off.success, "{:?}", off.error);
+    assert!(off.output["dashboard"]["shows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s["item"] != json!(chart.id)));
+
+    let not_theirs = dash(
+        &fx,
+        BOB,
+        "dashboard.remove",
+        json!({ "dashboard": id, "item": stat.id }),
+    )
+    .await;
+    assert_eq!(not_theirs.error.unwrap(), dashboard::MISSING);
+    let unshared = dash(&fx, BOB, "dashboard.place", json!({ "item": stat.id })).await;
+    assert!(unshared.error.unwrap().contains("no such item"));
+    let listed = dash(&fx, BOB, "dashboard.list", json!({})).await;
+    assert_eq!(listed.output["dashboards"], json!([]));
+
+    let badly = dash(
+        &fx,
+        ANN,
+        "dashboard.save",
+        json!({ "name": "Second", "theme": "Not A Theme" }),
+    )
+    .await;
+    assert!(badly.error.unwrap().contains("A theme is"));
+    assert_eq!(store.dashboards(ANN).await.unwrap().len(), 1);
+    let another = dash(
+        &fx,
+        ANN,
+        "dashboard.save",
+        json!({ "name": "Second", "theme": "harbour" }),
+    )
+    .await;
+    assert!(another.success, "{:?}", another.error);
+    assert_eq!(another.output["dashboard"]["theme"], "harbour");
+    assert_eq!(another.output["dashboard"]["revision"], 1);
+    let which = dash(&fx, ANN, "dashboard.place", json!({ "item": chart.id })).await;
+    assert!(which.error.unwrap().contains("several dashboards"));
+    let listed = dash(&fx, ANN, "dashboard.list", json!({})).await;
+    assert_eq!(listed.output["dashboards"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_dashboard_saved_over_a_newer_one_gets_the_newer_one_back() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let made = ops::new_dashboard(store, ANN, "Money", dashboard::preset("halves").unwrap())
+        .await
+        .unwrap();
+    let renamed = ops::save_dashboard(
+        store,
+        ANN,
+        Some((made.id, made.revision)),
+        Plan {
+            name: "Money and work".into(),
+            ..made.plan()
+        },
+    )
+    .await
+    .unwrap();
+    let ops::Kept::Saved(now) = renamed else {
+        panic!("a save at the current revision is kept")
+    };
+    let stale = ops::save_dashboard(store, ANN, Some((made.id, made.revision)), made.plan())
+        .await
+        .unwrap();
+    assert_eq!(stale, ops::Kept::Stale(now.clone()));
+    assert_eq!(stale.json()["said"], dashboard::STALE);
+    assert_eq!(stale.json()["stale"], true);
+    let changed = ops::change_dashboard(store, ANN, made.id, |plan| {
+        Ok(Plan {
+            theme: "night".into(),
+            ..plan
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            changed.revision,
+            changed.name.as_str(),
+            changed.theme.as_str()
+        ),
+        (now.revision + 1, "Money and work", "night")
+    );
+    assert!(matches!(
+        ops::save_dashboard(store, BOB, Some((made.id, 3)), made.plan()).await,
+        Err(ops::Refusal::Missing(_))
+    ));
+    let bad = ops::save_dashboard(
+        store,
+        ANN,
+        Some((made.id, changed.revision)),
+        made.plan().placing(here(&made.areas[0].id, Uuid::new_v4())),
+    )
+    .await;
+    assert!(matches!(bad, Err(ops::Refusal::Missing(_))));
+}
+
+#[tokio::test]
+async fn a_shown_item_says_where_and_is_deleted_only_when_asked_anyway() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let base = saved(store, &draft(ANN, "Base", counted()), 0).await;
+    let chart = saved(store, &a_widget_over(ANN, "Chart", &[base.id]), 0).await;
+    let placed = dash(&fx, ANN, "dashboard.place", json!({ "item": chart.id })).await;
+    let board = placed.output["dashboard"]["id"].clone();
+
+    let items = ops::list(store, ANN, &Filter::default()).await.unwrap();
+    let used = items
+        .iter()
+        .find(|i| i.entry.id == chart.id)
+        .unwrap()
+        .json(false)["used_by"]
+        .clone();
+    assert_eq!(
+        used,
+        json!([{ "id": board, "kind": "dashboard", "name": "My dashboard" }])
+    );
+
+    let theirs = fx
+        .call(BOB, "library.delete", json!({ "id": chart.id }))
+        .await;
+    let why = theirs.error.unwrap();
+    assert!(why.contains("no such item of yours"), "{why}");
+    let refused = fx
+        .call(ANN, "library.delete", json!({ "id": chart.id }))
+        .await;
+    let why = refused.error.unwrap();
+    assert!(why.contains("your dashboards \"My dashboard\""), "{why}");
+    assert!(store.entry(chart.id).await.unwrap().is_some());
+    let forced = fx
+        .call(
+            ANN,
+            "library.delete",
+            json!({ "id": chart.id, "force": true }),
+        )
+        .await;
+    assert!(forced.success, "{:?}", forced.error);
+    assert!(store.entry(chart.id).await.unwrap().is_none());
+    assert_eq!(store.dashboards(ANN).await.unwrap()[0].placements.len(), 1);
+}
+
+#[tokio::test]
+async fn a_version_is_placed_by_its_owner_and_the_live_one_by_others() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let base = saved(store, &draft(ANN, "Base", counted()), 0).await;
+    let widget = Draft {
+        shared: true,
+        ..a_widget_over(ANN, "Chart", &[base.id])
+    };
+    let first = saved(store, &widget, 0).await;
+    saved(
+        store,
+        &Draft {
+            id: Some(first.id),
+            ..widget.clone()
+        },
+        1,
+    )
+    .await;
+    store.publish(ANN, first.id, Some(1), at(2)).await.unwrap();
+    let pinned = |v: i32| Placement {
+        follow: Follow::Version(v),
+        ..here("a", first.id)
+    };
+    assert!(ops::placeable(store, ANN, &pinned(2)).await.is_ok());
+    assert!(
+        String::from(ops::placeable(store, ANN, &pinned(3)).await.unwrap_err())
+            .contains("no version 3")
+    );
+    assert!(ops::placeable(store, BOB, &pinned(1)).await.is_ok());
+    assert!(
+        String::from(ops::placeable(store, BOB, &pinned(2)).await.unwrap_err())
+            .contains("its published version, 1")
+    );
+    let shown = ops::view(store, BOB, first.id, Some(1)).await.unwrap();
+    assert_eq!(shown["shown"]["version"], 1);
+}
+
+#[test]
+fn the_dashboard_tools_change_nothing_on_this_computer() {
+    for tool in DashboardTool::all(None) {
+        assert_eq!(
+            tool.effect(&json!({})),
+            workforce_core::computer::Effect::None
+        );
+        assert_eq!(
+            tool.reach(&json!({})) == Some(Reach::Reads),
+            tool.name() == "dashboard.list",
+            "{}",
+            tool.name()
+        );
+    }
+}
+
 /// A published widget of Ann's over a feed of hers, both shared when
 /// `shared`.
 async fn a_shown_widget(fx: &Fixture, shared: bool) -> (Uuid, Entry) {
@@ -2353,6 +3114,18 @@ async fn a_copy_links_its_feeds_to_their_hub_which_this_hub_never_fetches() {
         .watch(&[linked.entry.id], ANN, Utc::now() + TimeDelta::minutes(2))
         .await
         .unwrap();
+    let board = ops::new_dashboard(store, ANN, "Team", dashboard::preset("one").unwrap())
+        .await
+        .unwrap();
+    let area = board.areas[0].id.clone();
+    ops::save_dashboard(
+        store,
+        ANN,
+        Some((board.id, board.revision)),
+        board.plan().placing(here(&area, copied.id)),
+    )
+    .await
+    .unwrap();
     let fetched = watched(store, ANN, "Fetched", counted()).await;
     let due: Vec<Uuid> = store
         .take_due(Utc::now(), TimeDelta::minutes(2), 8)

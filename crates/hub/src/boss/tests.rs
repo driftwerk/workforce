@@ -114,6 +114,23 @@ impl Kept {
             .collect()
     }
 
+    /// The turn each of `conversation`'s notices was given to, oldest first.
+    async fn given(&self, conversation: Uuid) -> Vec<Option<String>> {
+        self.rows
+            .get()
+            .await
+            .unwrap()
+            .query(
+                "SELECT given_turn FROM inbox WHERE conversation = $1 ORDER BY seq",
+                &[&conversation],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
+    }
+
     /// The texts of `conversation`'s notices of `kind`, oldest first.
     async fn texts(&self, conversation: Uuid, kind: &str) -> Vec<String> {
         self.rows

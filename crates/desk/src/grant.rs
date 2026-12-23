@@ -366,8 +366,9 @@ pub enum Change {
     Revised,
 }
 
-/// A write as taken: the grant as it now stands, and the born sessions it
-/// takes from other grants (the home listed them in this group).
+/// A write as taken: the grant as it now stands, and the sessions it takes
+/// from other grants (the home listed them in this group): born there, or
+/// held by another plan's grant of the same boss.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Accepted {
     pub grant: Grant,
@@ -552,6 +553,8 @@ pub struct Floor {
 /// go up; the same one again renews it. A session is in one grant at most:
 /// one another grant lists is refused, one only born there moves here. A
 /// stop holds until `resume`, and nothing here clears the engine's pause.
+/// A plan's grant takes the sessions of another plan's grant with the same
+/// boss: the plan re-proposed for them hands them over, never let go.
 pub fn accept(
     old: Option<&Grant>,
     floor: Option<&Floor>,
@@ -570,15 +573,28 @@ pub fn accept(
     let members: BTreeSet<Uuid> = put.members.iter().copied().collect();
     let mut taken = Vec::new();
     for other in others.iter().filter(|o| o.group != group) {
-        if let Some(s) = other.members.iter().find(|s| members.contains(s)) {
+        let handed = boss.is_some()
+            && other.boss == boss
+            && plan_of(group).is_some()
+            && plan_of(&other.group).is_some();
+        if let Some(s) = other
+            .members
+            .iter()
+            .find(|s| !handed && members.contains(s))
+        {
             return Err(Refusal::Conflict(format!(
                 "session {s} is in {}'s grant: take it out of that one first",
                 other.name
             )));
         }
-        for s in other.born.iter().filter(|s| members.contains(s)) {
-            taken.push((other.group.clone(), *s));
-        }
+        taken.extend(
+            other
+                .members
+                .iter()
+                .chain(&other.born)
+                .filter(|s| members.contains(s))
+                .map(|s| (other.group.clone(), *s)),
+        );
     }
     let Some(old) = old else {
         // A grant deleted before (or stopped before it was granted) is no

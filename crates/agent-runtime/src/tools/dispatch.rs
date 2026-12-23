@@ -964,6 +964,15 @@ pub fn guard_hold(
     Some((Arc::clone(guard), held))
 }
 
+/// A call the content guard held was refused where nobody could be asked:
+/// the guard keeps it ([`ContentGuard::refused`]), as a refusing scope does,
+/// for the turn's owner to be told and a workflow's step to fail on.
+pub fn tell_guard_refused(gates: &ToolGates, tools: &ToolRegistry, tool_name: &str, input: &Value) {
+    if let Some((guard, held)) = guard_hold(gates, tools, tool_name, input) {
+        guard.refused(&held.signal);
+    }
+}
+
 /// The longest stretch of what a held write would say that its prompt shows.
 const PREVIEW_CHARS: usize = 200;
 

@@ -37,7 +37,7 @@ use workforce_agent::tools::computer::{
 };
 use workforce_agent::tools::dispatch::{
     execute_approved, execute_decided, gate_tool_call_decided, gate_tool_call_unattended,
-    prepare_allowed, GateOutcome, ToolExecution, ToolGates,
+    prepare_allowed, tell_guard_refused, GateOutcome, ToolExecution, ToolGates,
 };
 use workforce_agent::tools::image_gen::ImageSink;
 use workforce_agent::tools::image_view::ImageViewSink;
@@ -652,6 +652,7 @@ impl GatedExecutor {
                 Outcome::Unattended,
                 Some(reason),
             );
+            tell_guard_refused(&site.gates, tools, name, input);
             tracing::info!(agent = %site.audit.agent_id, tool = %name, "a call needing a person's say was refused: nobody can be asked in this round");
             let reason = format!("{name} needs a person's say on this computer, and nobody can be asked here: {reason}");
             return Gated::Settled(Held::refused(reason.clone(), reason));
@@ -728,6 +729,7 @@ impl GatedExecutor {
             ))
         };
         let unreachable = || {
+            tell_guard_refused(&self.site.gates, tools, name, input);
             tracing::info!(agent = %agent_id, tool = %name, "a call needing approval was refused: none of its approvers can be reached");
             Gated::Settled(Held {
                 exec: ToolExecution::blocked(
@@ -740,6 +742,7 @@ impl GatedExecutor {
         match self.resume() {
             RouteResume::Nowhere => match approval_route(router, agent_id, name, input, trust) {
                 ApprovalDecision::Routed(route) => {
+                    tell_guard_refused(&self.site.gates, tools, name, input);
                     tracing::info!(agent = %agent_id, tool = %name, "a call needing approval was refused: nothing here resumes it once approved");
                     let refusal = unresumable(&route.approver_user_ids, agent_id);
                     Gated::Settled(Held::refused(refusal.clone(), refusal))
@@ -994,7 +997,10 @@ impl GatedExecutor {
         // person, so it can say so: its guard's reason when that held it.
         let refused = |refusal: Refusal, reason: String| {
             let told = match refusal {
-                Refusal::Unattended => format!("{} Why: {reason}", refusal.tool_result()),
+                Refusal::Unattended => {
+                    tell_guard_refused(&site.gates, tools, name, input);
+                    format!("{} Why: {reason}", refusal.tool_result())
+                }
                 _ => refusal.tool_result().to_string(),
             };
             Held::refused(told, reason)

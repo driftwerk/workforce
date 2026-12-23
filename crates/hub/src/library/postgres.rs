@@ -11,10 +11,11 @@ use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
 
+use super::dashboard::{Area, Follow, Placement, HERE};
 use super::frame::fingerprint;
 use super::{
-    free_name, ActionLog, Call, Draft, Due, Entry, Filter, Frame, Kind, LibraryStore, Refused,
-    Settled, Snapshot, Status, Version,
+    free_name, ActionLog, Call, Clash, Dashboard, Draft, Due, Entry, Filter, Frame, Kind,
+    LibraryStore, Placed, Plan, Refused, Settled, Snapshot, Status, Version,
 };
 use crate::identity_lifecycle::OwnedRows;
 
@@ -59,6 +60,11 @@ fn action(row: &tokio_postgres::Row) -> Result<ActionLog> {
     })
 }
 
+const DASHBOARD: &str =
+    "d.id, d.owner, d.name, d.layout, d.theme, d.revision, d.created_at, d.updated_at";
+
+const UUID_TEXT: &str = "'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'";
+
 pub struct PostgresLibrary {
     pool: PostgresPool,
 }
@@ -96,6 +102,60 @@ fn snapshot(row: &tokio_postgres::Row) -> Result<Snapshot> {
         fetched_at: row.get("fetched_at"),
         next_at: row.get("next_at"),
     })
+}
+
+fn placement(row: &tokio_postgres::Row) -> Result<(Uuid, Placement)> {
+    let follow: String = row.get("follow");
+    Ok((
+        row.get("dashboard"),
+        Placement {
+            area: row.get("area"),
+            hub: row.get("hub"),
+            item: row.get("item"),
+            follow: Follow::parse(&follow)
+                .ok_or_else(|| eyre::eyre!("a placement follows {follow:?}"))?,
+        },
+    ))
+}
+
+/// The dashboards of `rows`, each with its placements.
+async fn dashboards_of<C: tokio_postgres::GenericClient + Sync>(
+    client: &C,
+    rows: &[tokio_postgres::Row],
+) -> Result<Vec<Dashboard>> {
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.get("id")).collect();
+    let placed: Vec<(Uuid, Placement)> = client
+        .query(
+            "SELECT dashboard, area, hub, item, follow FROM placements \
+             WHERE dashboard = ANY($1) ORDER BY dashboard, area",
+            &[&ids],
+        )
+        .await?
+        .iter()
+        .map(placement)
+        .collect::<Result<_>>()?;
+    rows.iter()
+        .map(|row| {
+            let id: Uuid = row.get("id");
+            let layout: serde_json::Value = row.get("layout");
+            Ok(Dashboard {
+                id,
+                owner: row.get("owner"),
+                name: row.get("name"),
+                areas: serde_json::from_value::<Vec<Area>>(layout)
+                    .context("reading a dashboard's layout")?,
+                placements: placed
+                    .iter()
+                    .filter(|(on, _)| *on == id)
+                    .map(|(_, p)| p.clone())
+                    .collect(),
+                theme: row.get("theme"),
+                revision: row.get("revision"),
+                created_at: row.get("created_at"),
+                updated_at: row.get("updated_at"),
+            })
+        })
+        .collect()
 }
 
 /// One saver at a time per owner, on every replica: `owners` are locked in
@@ -446,17 +506,41 @@ impl LibraryStore for PostgresLibrary {
     ) -> Result<Vec<Due>> {
         let until = at + lease;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let depth = i32::try_from(super::feed::MAX_DEPTH).unwrap_or(i32::MAX);
         self.pool
             .get()
             .await?
             .query(
                 &format!(
-                    "WITH due AS ( \
+                    "WITH RECURSIVE placed (feed, depth) AS ( \
+                       SELECT DISTINCT (part->>'feed')::uuid, 0 FROM placements p \
+                       JOIN dashboards d ON d.id = p.dashboard \
+                       JOIN entries e ON e.id = p.item AND e.deleted_at IS NULL \
+                         AND e.kind <> 'feed' AND (e.owner = d.owner OR e.shared) \
+                       JOIN versions v ON v.entry = e.id AND v.version = CASE p.follow \
+                         WHEN 'published' THEN COALESCE(e.published, e.head) ELSE p.follow::int END \
+                       CROSS JOIN LATERAL jsonb_array_elements(CASE jsonb_typeof(v.spec->'parts') \
+                         WHEN 'array' THEN v.spec->'parts' ELSE '[]'::jsonb END) part \
+                       WHERE p.hub = $4 AND part->>'feed' ~ {UUID_TEXT} \
+                       UNION \
+                       SELECT (input.value #>> '{{}}')::uuid, placed.depth + 1 FROM placed \
+                       JOIN entries e ON e.id = placed.feed AND e.deleted_at IS NULL \
+                       JOIN versions v ON v.entry = e.id AND v.version = COALESCE(e.published, e.head) \
+                       CROSS JOIN LATERAL jsonb_each(CASE jsonb_typeof(v.spec->'source'->'inputs') \
+                         WHEN 'object' THEN v.spec->'source'->'inputs' ELSE '{{}}'::jsonb END) input \
+                       WHERE placed.depth < $5 AND input.value #>> '{{}}' ~ {UUID_TEXT}), \
+                     scheduled AS ( \
+                       SELECT DISTINCT placed.feed FROM placed \
+                       JOIN entries e ON e.id = placed.feed AND e.deleted_at IS NULL \
+                       JOIN versions v ON v.entry = e.id AND v.version = COALESCE(e.published, e.head) \
+                       WHERE COALESCE(v.spec->'refresh'->>'mode', 'every') = 'every'), \
+                     due AS ( \
                        UPDATE feed_snapshots s SET lease_until = $2 \
                        FROM (SELECT feed FROM feed_snapshots \
                              WHERE next_at <= $1 AND (lease_until IS NULL OR lease_until <= $1) \
-                               AND EXISTS (SELECT 1 FROM feed_watches w \
-                                           WHERE w.feed = feed_snapshots.feed AND w.until > $1) \
+                               AND (EXISTS (SELECT 1 FROM feed_watches w \
+                                            WHERE w.feed = feed_snapshots.feed AND w.until > $1) \
+                                    OR feed IN (SELECT feed FROM scheduled)) \
                                AND NOT EXISTS (SELECT 1 FROM entries le \
                                                JOIN versions lv ON lv.entry = le.id \
                                                 AND lv.version = COALESCE(le.published, le.head) \
@@ -468,7 +552,7 @@ impl LibraryStore for PostgresLibrary {
                      JOIN entries e ON e.id = due.feed AND e.deleted_at IS NULL \
                      JOIN versions v ON v.entry = e.id AND v.version = COALESCE(e.published, e.head)"
                 ),
-                &[&at, &until, &limit],
+                &[&at, &until, &limit, &HERE, &depth],
             )
             .await?
             .iter()
@@ -615,6 +699,152 @@ impl LibraryStore for PostgresLibrary {
             .await?;
         Ok(watches + clicks)
     }
+
+    async fn dashboards(&self, owner: &str) -> Result<Vec<Dashboard>> {
+        let conn = self.pool.get().await?;
+        let rows = conn
+            .query(
+                &format!(
+                    "SELECT {DASHBOARD} FROM dashboards d WHERE d.owner = $1 \
+                     ORDER BY lower(d.name), d.id"
+                ),
+                &[&owner],
+            )
+            .await?;
+        dashboards_of(&**conn, &rows).await
+    }
+
+    async fn dashboard(&self, owner: &str, id: Uuid) -> Result<Option<Dashboard>> {
+        let conn = self.pool.get().await?;
+        let rows = conn
+            .query(
+                &format!("SELECT {DASHBOARD} FROM dashboards d WHERE d.id = $1 AND d.owner = $2"),
+                &[&id, &owner],
+            )
+            .await?;
+        Ok(dashboards_of(&**conn, &rows).await?.into_iter().next())
+    }
+
+    async fn save_dashboard(
+        &self,
+        owner: &str,
+        at_revision: Option<(Uuid, i32)>,
+        plan: &Plan,
+        at: DateTime<Utc>,
+    ) -> Result<Result<Dashboard, Clash>> {
+        let mut conn = self.pool.get().await?;
+        let tx = conn.transaction().await?;
+        saver(&tx, &[owner]).await?;
+        let layout = serde_json::to_value(&plan.areas)?;
+        let row = match at_revision {
+            None => {
+                tx.query_opt(
+                    &format!(
+                        "INSERT INTO dashboards AS d (id, owner, name, layout, theme, revision, \
+                           created_at, updated_at) \
+                         SELECT $1::uuid, $2::text, $3::text, $4::jsonb, $5::text, 1, $6::timestamptz, $6::timestamptz \
+                         WHERE NOT EXISTS (SELECT 1 FROM dashboards \
+                                           WHERE owner = $2 AND lower(name) = lower($3)) \
+                         RETURNING {DASHBOARD}"
+                    ),
+                    &[&Uuid::new_v4(), &owner, &plan.name, &layout, &plan.theme, &at],
+                )
+                .await?
+            }
+            Some((id, revision)) => {
+                let Some(now) = tx
+                    .query_opt(
+                        "SELECT revision FROM dashboards WHERE id = $1 AND owner = $2 FOR UPDATE",
+                        &[&id, &owner],
+                    )
+                    .await?
+                else {
+                    return Ok(Err(Clash::Missing));
+                };
+                if now.get::<_, i32>("revision") != revision {
+                    let rows = tx
+                        .query(
+                            &format!("SELECT {DASHBOARD} FROM dashboards d WHERE d.id = $1"),
+                            &[&id],
+                        )
+                        .await?;
+                    let current = dashboards_of(&*tx, &rows)
+                        .await?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| eyre::eyre!("a dashboard went while it was locked"))?;
+                    return Ok(Err(Clash::Stale(Box::new(current))));
+                }
+                tx.query_opt(
+                    &format!(
+                        "UPDATE dashboards AS d SET name = $3, layout = $4, theme = $5, \
+                           revision = d.revision + 1, updated_at = $6 \
+                         WHERE d.id = $1 AND d.owner = $2 AND NOT EXISTS ( \
+                           SELECT 1 FROM dashboards o WHERE o.owner = $2 AND o.id <> $1 \
+                             AND lower(o.name) = lower($3)) \
+                         RETURNING {DASHBOARD}"
+                    ),
+                    &[&id, &owner, &plan.name, &layout, &plan.theme, &at],
+                )
+                .await?
+            }
+        };
+        let Some(row) = row else {
+            return Ok(Err(Clash::NameTaken(plan.name.clone())));
+        };
+        let id: Uuid = row.get("id");
+        tx.execute("DELETE FROM placements WHERE dashboard = $1", &[&id])
+            .await?;
+        for p in &plan.placements {
+            tx.execute(
+                "INSERT INTO placements (dashboard, area, hub, item, follow) VALUES ($1, $2, $3, $4, $5)",
+                &[&id, &p.area, &p.hub, &p.item, &p.follow.to_string()],
+            )
+            .await?;
+        }
+        let saved = dashboards_of(&*tx, std::slice::from_ref(&row))
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| eyre::eyre!("a dashboard just saved wasn't there"))?;
+        tx.commit().await?;
+        Ok(Ok(saved))
+    }
+
+    async fn delete_dashboard(&self, owner: &str, id: Uuid) -> Result<bool> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .execute(
+                "DELETE FROM dashboards WHERE id = $1 AND owner = $2",
+                &[&id, &owner],
+            )
+            .await?
+            > 0)
+    }
+
+    async fn placing(&self, items: &[Uuid]) -> Result<Vec<Placed>> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .query(
+                "SELECT p.item, d.id, d.owner, d.name FROM placements p \
+                 JOIN dashboards d ON d.id = p.dashboard \
+                 WHERE p.hub = $1 AND p.item = ANY($2) ORDER BY lower(d.name), d.id",
+                &[&HERE, &items],
+            )
+            .await?
+            .iter()
+            .map(|row| Placed {
+                item: row.get("item"),
+                dashboard: row.get("id"),
+                owner: row.get("owner"),
+                name: row.get("name"),
+            })
+            .collect())
+    }
 }
 
 #[async_trait]
@@ -628,7 +858,8 @@ impl OwnedRows for PostgresLibrary {
                 "SELECT person, count(*)::bigint AS held FROM ( \
                    SELECT owner AS person FROM entries \
                    UNION ALL SELECT person FROM feed_watches \
-                   UNION ALL SELECT owner FROM action_log) rows \
+                   UNION ALL SELECT owner FROM action_log \
+                   UNION ALL SELECT owner FROM dashboards) rows \
                  GROUP BY person ORDER BY person",
                 &[],
             )
@@ -649,7 +880,8 @@ impl OwnedRows for PostgresLibrary {
             .query_one(
                 "SELECT (SELECT count(*) FROM entries WHERE owner = $1) \
                       + (SELECT count(*) FROM feed_watches WHERE person = $1) \
-                      + (SELECT count(*) FROM action_log WHERE owner = $1) AS held",
+                      + (SELECT count(*) FROM action_log WHERE owner = $1)
+                      + (SELECT count(*) FROM dashboards WHERE owner = $1) AS held",
                 &[&owner],
             )
             .await?
@@ -706,6 +938,27 @@ impl OwnedRows for PostgresLibrary {
             &[&from, &into],
         )
         .await?;
+        let boards = tx
+            .query(
+                "SELECT id, name FROM dashboards WHERE owner = $1 ORDER BY created_at, id",
+                &[&from],
+            )
+            .await?;
+        for row in &boards {
+            let id: Uuid = row.get("id");
+            let name: String = row.get("name");
+            let names: Vec<String> = tx
+                .query("SELECT name FROM dashboards WHERE owner = $1", &[&into])
+                .await?
+                .iter()
+                .map(|r| r.get("name"))
+                .collect();
+            tx.execute(
+                "UPDATE dashboards SET owner = $2, name = $3 WHERE id = $1",
+                &[&id, &into, &free_name(&name, &names)],
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -718,6 +971,8 @@ impl OwnedRows for PostgresLibrary {
         tx.execute("DELETE FROM feed_watches WHERE person = $1", &[&owner])
             .await?;
         tx.execute("DELETE FROM action_log WHERE owner = $1", &[&owner])
+            .await?;
+        tx.execute("DELETE FROM dashboards WHERE owner = $1", &[&owner])
             .await?;
         tx.commit().await?;
         Ok(())
