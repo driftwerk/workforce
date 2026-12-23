@@ -11533,9 +11533,9 @@ mod tests {
         }
 
         /// On a thread with the stack Rust gives one by default, which this
-        /// test once overflowed in a debug build. CI gives every hub test
-        /// more (`RUST_MIN_STACK`), so nothing else there would notice a
-        /// run's futures outgrowing it.
+        /// test once overflowed in a debug build. The CI job that runs it
+        /// gives its tests more (`RUST_MIN_STACK`), so no other test there
+        /// would notice a run's futures outgrowing it.
         #[test]
         fn a_rejected_step_is_corrected_with_the_verdicts_and_then_passes() {
             const DEFAULT_STACK: usize = 2 * 1024 * 1024;
