@@ -191,7 +191,7 @@ impl CrewHub {
         why: &str,
     ) -> Value {
         let (shown, on_card) = self.card_told(self.post_card(service, c, s).await);
-        let mut said = said(&s.id, &s.text, why, Some(&shown));
+        let mut said = said(&s.id, &s.text, why, Some(shown.as_str()));
         said[CARD_SHOWN] = json!(on_card);
         said
     }
