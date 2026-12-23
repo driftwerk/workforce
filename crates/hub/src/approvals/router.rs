@@ -1034,7 +1034,7 @@ mod tests {
                 assert_eq!(route.ttl, Duration::from_secs(600));
                 route.approver_user_ids
             }
-            other => panic!("routed durably: {other:?}"),
+            _ => panic!("routed durably"),
         };
         let system = || "system".to_string();
         assert_eq!(
