@@ -1,6 +1,7 @@
 //! Desk's routes for the person's calendars on this hub: the calendars and
 //! views they keep, the Google calendars they could add, what their
-//! calendars show together, free time, and the events of Desk calendars.
+//! calendars show together, free time, the events of Desk calendars, and
+//! the changes they make on the screen to any calendar, with Undo.
 
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ use serde_json::json;
 use uuid::Uuid;
 use workforce_desk::conversations::ConversationError;
 
+use super::acts::{self, Act};
 use super::free::Wanted;
 use super::ops::{self, Adding, Edit, Fields, Parts, Refusal, Removal, Scope, Teammates};
 use super::when::{hub_zone, instant, Window, Zone};
@@ -55,6 +57,9 @@ pub(super) fn with(gateway: Arc<GatewayState>, parts: Option<Parts>) -> Router {
             "/api/desk/calendars/{id}/events/{event}/restore",
             post(restore_occurrence),
         )
+        .route("/api/desk/calendars/act", post(act))
+        .route("/api/desk/calendars/acts/{id}", get(act_state))
+        .route("/api/desk/calendars/acts/{id}/undo", post(undo))
         .with_state(Routes { gateway, parts })
 }
 
@@ -437,6 +442,57 @@ async fn restore_occurrence(
         .await
         .map_err(refused)?;
         Ok::<_, ConversationError>(Json(json!({ "occurrence": back })))
+    }
+    .await
+    .into_response()
+}
+
+async fn act(
+    State(routes): State<Routes>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(body): Json<Act>,
+) -> Response {
+    async {
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
+        let answer = acts::act(&c.parts, &c.person, &c.agent, body)
+            .await
+            .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(answer))
+    }
+    .await
+    .into_response()
+}
+
+async fn act_state(
+    State(routes): State<Routes>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    async {
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
+        let shown = acts::state(c.parts.store.as_ref(), &c.person, id)
+            .await
+            .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(json!({ "act": shown })))
+    }
+    .await
+    .into_response()
+}
+
+async fn undo(
+    State(routes): State<Routes>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    async {
+        let c = caller(&routes, &headers, q.token.as_deref()).await?;
+        let answer = acts::undo(&c.parts, &c.person, &c.agent, id)
+            .await
+            .map_err(refused)?;
+        Ok::<_, ConversationError>(Json(answer))
     }
     .await
     .into_response()

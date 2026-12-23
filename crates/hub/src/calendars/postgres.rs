@@ -12,6 +12,7 @@ use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
 
+use super::acts::{Acted, Ended, State};
 use super::recur::Event;
 use super::when::{When, Zone};
 use super::{
@@ -42,6 +43,8 @@ const EVENT: &str = "e.id, e.calendar, e.series, e.occurrence, e.title, e.notes,
      e.starts_at, e.ends_at, e.start_date, e.end_date, e.zone, e.busy, e.rrule, e.skipped, e.revision";
 
 const SNAPSHOT: &str = "calendar, events, error, failures, etag, modified, fetched_at, next_at";
+
+const ACT: &str = "u.id, u.call, u.state, u.inverse, u.said, u.created_at, u.done_at";
 
 pub struct PostgresCalendars {
     pool: PostgresPool,
@@ -99,6 +102,23 @@ fn kept(row: &tokio_postgres::Row) -> Result<Kept> {
         rrule: row.get("rrule"),
         skipped: row.get("skipped"),
         revision: row.get("revision"),
+    })
+}
+
+fn acted(row: &tokio_postgres::Row) -> Result<Acted> {
+    let state: String = row.get("state");
+    let inverse: Option<serde_json::Value> = row.get("inverse");
+    Ok(Acted {
+        id: row.get("id"),
+        act: serde_json::from_value(row.get("call")).context("reading a change")?,
+        state: State::parse(&state).ok_or_else(|| eyre::eyre!("unknown change state {state:?}"))?,
+        inverse: inverse
+            .map(serde_json::from_value)
+            .transpose()
+            .context("reading what takes a change back")?,
+        said: row.get("said"),
+        at: row.get("created_at"),
+        done_at: row.get("done_at"),
     })
 }
 
@@ -289,6 +309,19 @@ async fn write(
             {
                 0 => Err(Refused::Missing),
                 _ => Ok(None),
+            }
+        }
+        Write::Check { id, revision } => {
+            match tx
+                .query_opt(
+                    "SELECT revision FROM events WHERE id = $1 AND calendar = $2 FOR UPDATE",
+                    &[id, &calendar],
+                )
+                .await?
+            {
+                None => Err(Refused::Missing),
+                Some(row) if row.get::<_, i32>("revision") != *revision => Err(Refused::Changed),
+                Some(_) => Ok(None),
             }
         }
         Write::Skip { series, key } => {
@@ -738,6 +771,117 @@ impl CalendarStore for PostgresCalendars {
             }
         };
         Ok(row.is_some_and(|row| row.get("changed")))
+    }
+
+    async fn keep_act(&self, owner: &str, acted: &Acted) -> Result<bool> {
+        let inverse = acted
+            .inverse
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()?;
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .execute(
+                "INSERT INTO undo (id, calendar, call, state, inverse, said, created_at, done_at) \
+                 SELECT $1, c.id, $3, $4, $5, $6, $7, $8 FROM calendars c \
+                 WHERE c.id = $2 AND c.owner = $9",
+                &[
+                    &acted.id,
+                    &acted.calendar(),
+                    &serde_json::to_value(&acted.act)?,
+                    &acted.state.as_str(),
+                    &inverse,
+                    &acted.said,
+                    &acted.at,
+                    &acted.done_at,
+                    &owner,
+                ],
+            )
+            .await?
+            == 1)
+    }
+
+    async fn act(&self, owner: &str, id: Uuid) -> Result<Option<Acted>> {
+        self.pool
+            .get()
+            .await?
+            .query_opt(
+                &format!(
+                    "SELECT {ACT} FROM undo u JOIN calendars c ON c.id = u.calendar \
+                     WHERE u.id = $1 AND c.owner = $2"
+                ),
+                &[&id, &owner],
+            )
+            .await?
+            .as_ref()
+            .map(acted)
+            .transpose()
+    }
+
+    async fn end_act(&self, id: Uuid, ended: &Ended, at: DateTime<Utc>) -> Result<bool> {
+        let inverse = ended.inverse().map(serde_json::to_value).transpose()?;
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE undo SET state = $2, inverse = $3, said = $4, done_at = $5 \
+                 WHERE id = $1 AND state = 'asking'",
+                &[&id, &ended.state().as_str(), &inverse, &ended.said(), &at],
+            )
+            .await?
+            == 1)
+    }
+
+    async fn take_undo(
+        &self,
+        owner: &str,
+        id: Uuid,
+        since: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> Result<Option<Acted>> {
+        self.pool
+            .get()
+            .await?
+            .query_opt(
+                &format!(
+                    "UPDATE undo u SET state = 'undone', undone_at = $4 FROM calendars c \
+                     WHERE u.id = $1 AND c.id = u.calendar AND c.owner = $2 \
+                       AND u.state = 'done' AND u.inverse IS NOT NULL AND u.done_at >= $3 \
+                     RETURNING {ACT}"
+                ),
+                &[&id, &owner, &since, &at],
+            )
+            .await?
+            .as_ref()
+            .map(acted)
+            .transpose()
+    }
+
+    async fn tidy_acts(
+        &self,
+        stale: DateTime<Utc>,
+        said: &str,
+        before: DateTime<Utc>,
+    ) -> Result<Vec<String>> {
+        let conn = self.pool.get().await?;
+        let owners: Vec<String> = conn
+            .query(
+                "WITH lapsed AS (UPDATE undo SET state = 'failed', said = $2 \
+                                 WHERE state = 'asking' AND created_at < $1 RETURNING calendar) \
+                 SELECT DISTINCT c.owner FROM lapsed JOIN calendars c ON c.id = lapsed.calendar \
+                 ORDER BY c.owner",
+                &[&stale, &said],
+            )
+            .await?
+            .iter()
+            .map(|row| row.get("owner"))
+            .collect();
+        conn.execute("DELETE FROM undo WHERE created_at < $1", &[&before])
+            .await?;
+        Ok(owners)
     }
 }
 

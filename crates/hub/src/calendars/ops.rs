@@ -68,11 +68,11 @@ impl From<Refused> for Refusal {
     }
 }
 
-fn broken(e: &eyre::Report) -> Refusal {
+pub(super) fn broken(e: &eyre::Report) -> Refusal {
     Refusal::Broken(sources::unread(e))
 }
 
-type Done<T> = Result<T, Refusal>;
+pub(super) type Done<T> = Result<T, Refusal>;
 
 fn named(name: &str) -> Done<String> {
     let name = name.trim();
@@ -609,14 +609,20 @@ fn teammates_busy(answer: &Value) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
 }
 
 /// What an event is given, each left out to keep it as it is.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Fields {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub when: Option<When>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub busy: Option<bool>,
     /// A repeat rule; an empty one stops it repeating.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rrule: Option<String>,
 }
 
@@ -733,12 +739,8 @@ fn occurrence_of(
     ))
 }
 
-pub async fn create_event(
-    store: &dyn CalendarStore,
-    owner: &str,
-    calendar: Uuid,
-    fields: &Fields,
-) -> Done<Occurrence> {
+/// A new event of `calendar` with `fields`, checked.
+pub(super) fn new_event(calendar: Uuid, fields: &Fields) -> Done<Kept> {
     let when = fields
         .when
         .ok_or_else(|| Refusal::Invalid("Say when the event is.".into()))?;
@@ -760,7 +762,16 @@ pub async fn create_event(
         title: Some(fields.title.clone().unwrap_or_default()),
         ..fields.clone()
     };
-    let new = given(blank, &fields)?;
+    given(blank, &fields)
+}
+
+pub async fn create_event(
+    store: &dyn CalendarStore,
+    owner: &str,
+    calendar: Uuid,
+    fields: &Fields,
+) -> Done<Occurrence> {
+    let new = new_event(calendar, fields)?;
     let kept = store
         .apply(owner, calendar, &[Write::Insert(new)], Utc::now())
         .await
@@ -930,14 +941,30 @@ async fn series_at(
 
 /// A change to an event: what it's given, for which of its occurrences,
 /// made only while it is still at `revision` when one is given.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Edit {
     #[serde(flatten)]
     pub fields: Fields,
     #[serde(default)]
     pub scope: Scope,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub occurrence: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<i32>,
+}
+
+/// The series `id` of the owner's Desk calendar `calendar` as it is, and
+/// the writes that make `edit` of it.
+pub(super) async fn editing(
+    store: &dyn CalendarStore,
+    owner: &str,
+    calendar: Uuid,
+    id: Uuid,
+    edit: &Edit,
+) -> Done<(Vec<Kept>, Vec<Write>)> {
+    let series = series_at(store, owner, calendar, id, edit.revision).await?;
+    let writes = edits(&series, &edit.fields, edit.scope, edit.occurrence)?;
+    Ok((series, writes))
 }
 
 pub async fn edit_event(
@@ -948,8 +975,7 @@ pub async fn edit_event(
     edit: &Edit,
 ) -> Done<Occurrence> {
     let (scope, key) = (edit.scope, edit.occurrence);
-    let series = series_at(store, owner, calendar, id, edit.revision).await?;
-    let writes = edits(&series, &edit.fields, scope, key)?;
+    let (_, writes) = editing(store, owner, calendar, id, edit).await?;
     let kept = store
         .apply(owner, calendar, &writes, Utc::now())
         .await
@@ -1013,20 +1039,25 @@ pub async fn restore_occurrence(
 
 /// Which occurrences of an event a removal is for, made only while it is
 /// still at `revision` when one is given.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Removal {
+    #[serde(default)]
     pub scope: Scope,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub occurrence: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<i32>,
 }
 
-pub async fn delete_event(
+/// The series `id` of the owner's Desk calendar `calendar` as it is, and
+/// the writes that make `removal` of it.
+pub(super) async fn removing(
     store: &dyn CalendarStore,
     owner: &str,
     calendar: Uuid,
     id: Uuid,
     removal: Removal,
-) -> Done<()> {
+) -> Done<(Vec<Kept>, Vec<Write>)> {
     let series = series_at(store, owner, calendar, id, removal.revision).await?;
     let master = series
         .iter()
@@ -1053,6 +1084,17 @@ pub async fn delete_event(
         }
         _ => vec![Write::Delete(id)],
     };
+    Ok((series, writes))
+}
+
+pub async fn delete_event(
+    store: &dyn CalendarStore,
+    owner: &str,
+    calendar: Uuid,
+    id: Uuid,
+    removal: Removal,
+) -> Done<()> {
+    let (_, writes) = removing(store, owner, calendar, id, removal).await?;
     store
         .apply(owner, calendar, &writes, Utc::now())
         .await

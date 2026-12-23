@@ -8,12 +8,16 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{json, Value};
+use workforce_agent::runner::{PendingApprovalCore, CURRENT_USER_ID};
 use workforce_agent::tools::Reach;
 
+use super::acts::{self, Asked};
 use super::recur::{self, Attendee, Changed, Event, Occurrence, Rule};
 use super::when::{When, Window, Zone};
 use super::{Calendar, CalendarStore, Kept, Source};
 use crate::agent_registry::AgentRegistry;
+use crate::approvals::card;
+use crate::approvals::place::Place;
 use crate::monitor::{GovernedInvoker, ToolCall};
 
 /// Who the reads are recorded as, and what their tools are told they
@@ -35,8 +39,8 @@ pub trait Tools: Send + Sync {
         tool: &str,
         args: Value,
     ) -> Result<Value, String>;
-    /// Runs `tool` with `args` as the turn's person in `agent`: only from
-    /// a call the person already let go ahead.
+    /// Runs `tool` with `args` as `owner` in `agent`: only from a call the
+    /// person already let go ahead.
     async fn write(
         &self,
         agent: &str,
@@ -44,6 +48,9 @@ pub trait Tools: Send + Sync {
         tool: &str,
         args: Value,
     ) -> Result<Value, String>;
+    /// Asks `owner` on the approval card for the go-ahead `asked` needs:
+    /// the card's batch, as Desk shows it.
+    async fn ask(&self, owner: &str, asked: &Asked) -> Result<Value, String>;
 }
 
 /// This hub's agents.
@@ -88,7 +95,8 @@ impl Tools for HubTools {
             .tools()
             .get(tool)
             .ok_or_else(|| format!("{tool} isn't loaded."))?;
-        let done = tokio::time::timeout(READ_FOR, found.execute(args))
+        let run = CURRENT_USER_ID.scope(owner.to_string(), found.execute(args));
+        let done = tokio::time::timeout(READ_FOR, run)
             .await
             .map_err(|_| format!("{tool} didn't answer in time."))?
             .map_err(|e| format!("{e:#}"))?;
@@ -96,6 +104,50 @@ impl Tools for HubTools {
             true => Ok(done.output),
             false => Err(done.error.unwrap_or_else(|| format!("{tool} failed."))),
         }
+    }
+
+    async fn ask(&self, owner: &str, asked: &Asked) -> Result<Value, String> {
+        let unasked = || "Desk couldn't ask you for the go-ahead just now; try again.".to_string();
+        let service = self.0.get(&asked.agent).ok_or_else(|| gone(&asked.agent))?;
+        let store = service
+            .pending_approval_store
+            .read()
+            .clone()
+            .ok_or_else(unasked)?;
+        let request = asked.request.to_string();
+        let core = PendingApprovalCore {
+            request_id: request.clone(),
+            agent_id: asked.agent.clone(),
+            session_key: format!("{}:{request}", acts::ORIGIN),
+            channel_id: String::new(),
+            requester_user_id: owner.to_string(),
+            tool_name: asked.tool.clone(),
+            tool_input: asked.input.clone(),
+            reason: asked.reason.clone(),
+            allow_self_approval: true,
+            approver_user_ids: vec![owner.to_string()],
+            ttl: acts::ASK_FOR.to_std().unwrap_or(Duration::from_secs(3600)),
+            chat: false,
+            origin: Some(acts::ORIGIN.to_string()),
+            content_scope: None,
+            source: None,
+        };
+        let kept = |e: eyre::Report| {
+            tracing::warn!(target: "calendars", error = %format!("{e:#}"), "a change couldn't be asked");
+            unasked()
+        };
+        store
+            .insert_core(&core, None, None, Utc::now() + acts::ASK_FOR)
+            .map_err(kept)?;
+        let row = store.get(&request).map_err(kept)?.ok_or_else(unasked)?;
+        card::ask(&service, &store, &row, Some(owner), Place::Floor).await;
+        let row = store.get(&request).map_err(kept)?.ok_or_else(unasked)?;
+        let batch = row.batch.ok_or_else(unasked)?;
+        Ok(json!({
+            "id": batch,
+            "since": row.created_at,
+            "card": card::message_id(&batch, row.created_at),
+        }))
     }
 }
 
@@ -278,12 +330,37 @@ pub async fn read(
     }
 }
 
+/// The event `id` of the Google calendar `calendar`, as Google has it now.
+pub async fn google_event(
+    tools: &dyn Tools,
+    calendar: &Calendar,
+    id: &str,
+) -> Result<Value, String> {
+    let Source::Google {
+        account,
+        calendar: remote,
+    } = &calendar.source
+    else {
+        return Err(format!("\"{}\" isn't a Google calendar.", calendar.name));
+    };
+    tools
+        .read(
+            &calendar.agent,
+            &calendar.owner,
+            "google.calendar.event_get",
+            json!({ "workspace": account, "calendar_id": remote, "event_id": id }),
+        )
+        .await
+        .map_err(|e| format!("Google said: {e}"))
+}
+
 pub fn unread(e: &eyre::Report) -> String {
     tracing::warn!(target: "calendars", error = %format!("{e:#}"), "calendars couldn't be read");
     "Your calendars couldn't be read just now; try again in a moment.".into()
 }
 
-fn google_when(item: &Value) -> Option<When> {
+/// The time of a Google event as Google gives it.
+pub fn google_when(item: &Value) -> Option<When> {
     let (start, end) = (item.get("start")?, item.get("end")?);
     let date = |v: &Value| {
         v.get("date")

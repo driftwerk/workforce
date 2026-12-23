@@ -1,6 +1,7 @@
 //! Fetching calendar links on every replica: each pass takes the links
 //! that are due, one taker per link, reads them, keeps what they gave, and
-//! tells their owners when that changed.
+//! tells their owners when that changed. Each hour it also tidies the
+//! changes made on the screen.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +20,7 @@ pub const DEFAULT_EVERY_SECS: i32 = 3600;
 pub const EVERY: [i32; 3] = [900, 3600, 86_400];
 const MAX_BACKOFF: TimeDelta = TimeDelta::days(1);
 const PASS: Duration = Duration::from_secs(30);
+const TIDY_EVERY: Duration = Duration::from_secs(3600);
 const LEASE: TimeDelta = TimeDelta::minutes(2);
 const BATCH: usize = 8;
 
@@ -38,6 +40,7 @@ pub fn start(store: Arc<dyn CalendarStore>, agents: Arc<AgentRegistry>, cancel: 
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(PASS);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut tidied: Option<std::time::Instant> = None;
         loop {
             tokio::select! {
                 () = cancel.cancelled() => return,
@@ -45,6 +48,10 @@ pub fn start(store: Arc<dyn CalendarStore>, agents: Arc<AgentRegistry>, cancel: 
             }
             if let Err(e) = pass(store.as_ref(), fetch.as_ref()).await {
                 tracing::warn!(target: "calendars", error = %format!("{e:#}"), "calendar links couldn't be fetched");
+            }
+            if tidied.is_none_or(|at| at.elapsed() >= TIDY_EVERY) {
+                super::acts::tidy(store.as_ref(), Utc::now()).await;
+                tidied = Some(std::time::Instant::now());
             }
         }
     });

@@ -8,6 +8,7 @@ use chrono::{DateTime, Duration, TimeDelta, Utc};
 use eyre::Result;
 use uuid::Uuid;
 
+use super::acts::{Acted, Ended, State};
 use super::when::When;
 use super::{
     Calendar, CalendarStore, Change, Due, Kept, NewCalendar, OwnedRows, Refused, SavedView,
@@ -26,6 +27,7 @@ struct Held {
     events: Vec<Kept>,
     views: Vec<SavedView>,
     links: HashMap<Uuid, Fetching>,
+    acts: Vec<Acted>,
 }
 
 impl Held {
@@ -55,6 +57,7 @@ impl Held {
         self.events
             .retain(|e| !series.contains(&e.id) && !e.series.is_some_and(|s| series.contains(&s)));
         self.links.retain(|id, _| !ids.contains(id));
+        self.acts.retain(|a| !ids.contains(&a.calendar()));
         self.calendars.retain(|c| !ids.contains(&c.id));
         for view in &mut self.views {
             view.calendars.retain(|c| !ids.contains(c));
@@ -274,6 +277,13 @@ impl CalendarStore for MemoryCalendars {
                     }
                     events.retain(|e| e.id != *id && e.series != Some(*id));
                 }
+                Write::Check { id, revision } => {
+                    match events.iter().find(|e| e.id == *id && ours(e)) {
+                        None => return Ok(Err(Refused::Missing)),
+                        Some(e) if e.revision != *revision => return Ok(Err(Refused::Changed)),
+                        Some(_) => {}
+                    }
+                }
                 Write::Skip { series, key } => {
                     let Some(was) = events.iter_mut().find(|e| e.id == *series && ours(e)) else {
                         return Ok(Err(Refused::Missing));
@@ -443,6 +453,99 @@ impl CalendarStore for MemoryCalendars {
                 changed
             }
         })
+    }
+
+    async fn keep_act(&self, owner: &str, acted: &Acted) -> Result<bool> {
+        let mut held = self.held();
+        let mine = held.mine(owner, acted.calendar()).is_some();
+        if mine {
+            held.acts.retain(|a| a.id != acted.id);
+            held.acts.push(acted.clone());
+        }
+        Ok(mine)
+    }
+
+    async fn act(&self, owner: &str, id: Uuid) -> Result<Option<Acted>> {
+        let held = self.held();
+        Ok(held
+            .acts
+            .iter()
+            .find(|a| a.id == id && held.mine(owner, a.calendar()).is_some())
+            .cloned())
+    }
+
+    async fn end_act(&self, id: Uuid, ended: &Ended, at: DateTime<Utc>) -> Result<bool> {
+        let mut held = self.held();
+        Ok(held
+            .acts
+            .iter_mut()
+            .find(|a| a.id == id && a.state == State::Asking)
+            .map(|a| {
+                a.state = ended.state();
+                a.inverse = ended.inverse().cloned();
+                a.said = ended.said().map(str::to_string);
+                a.done_at = Some(at);
+            })
+            .is_some())
+    }
+
+    async fn take_undo(
+        &self,
+        owner: &str,
+        id: Uuid,
+        since: DateTime<Utc>,
+        _at: DateTime<Utc>,
+    ) -> Result<Option<Acted>> {
+        let mut held = self.held();
+        let mine: Vec<Uuid> = held
+            .calendars
+            .iter()
+            .filter(|c| c.owner == owner)
+            .map(|c| c.id)
+            .collect();
+        Ok(held
+            .acts
+            .iter_mut()
+            .find(|a| {
+                a.id == id
+                    && mine.contains(&a.calendar())
+                    && a.state == State::Done
+                    && a.inverse.is_some()
+                    && a.done_at.is_some_and(|d| d >= since)
+            })
+            .map(|a| {
+                a.state = State::Undone;
+                a.clone()
+            }))
+    }
+
+    async fn tidy_acts(
+        &self,
+        stale: DateTime<Utc>,
+        said: &str,
+        before: DateTime<Utc>,
+    ) -> Result<Vec<String>> {
+        let mut held = self.held();
+        let lapsed: Vec<Uuid> = held
+            .acts
+            .iter_mut()
+            .filter(|a| a.state == State::Asking && a.at < stale)
+            .map(|a| {
+                a.state = State::Failed;
+                a.said = Some(said.to_string());
+                a.calendar()
+            })
+            .collect();
+        held.acts.retain(|a| a.at >= before);
+        let mut owners: Vec<String> = held
+            .calendars
+            .iter()
+            .filter(|c| lapsed.contains(&c.id))
+            .map(|c| c.owner.clone())
+            .collect();
+        owners.sort();
+        owners.dedup();
+        Ok(owners)
     }
 }
 

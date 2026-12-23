@@ -106,6 +106,12 @@ async fn resume_turn(
 ) {
     // A linked engine's ask: nothing here asked it, so nothing resumes.
     decided.retain(|(row, _)| row.tool_name != crate::boss_links::asks::TOOL);
+    // A change the person asked on Desk's calendars is made, or ended, by
+    // the calendars; no turn asked it.
+    let (acts, decided): (Vec<_>, Vec<_>) = decided
+        .into_iter()
+        .partition(|(row, _)| crate::calendars::acts::of(row).is_some());
+    crate::calendars::acts::decided(acts).await;
     let Some(row) = decided.first().map(|(row, _)| row.clone()) else {
         return;
     };
