@@ -107,6 +107,9 @@ fn moved(calendar: Uuid, id: Uuid, scope: Scope, occurrence: DateTime<Utc>, to: 
     }
 }
 
+/// A change to a series of a calendar, made from their ids.
+type Change = fn(Uuid, Uuid) -> Act;
+
 fn act_id(answer: &Answer) -> Uuid {
     match answer {
         Answer::Done { act, .. } | Answer::Asking { act, .. } => *act,
@@ -115,7 +118,7 @@ fn act_id(answer: &Answer) -> Uuid {
 
 #[tokio::test]
 async fn each_change_to_a_repeating_desk_event_is_taken_back_whole() {
-    let changes: [(&str, fn(Uuid, Uuid) -> Act); 6] = [
+    let changes: [(&str, Change); 6] = [
         ("all, retimed", |c, id| {
             moved(
                 c,
