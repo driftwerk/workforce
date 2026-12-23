@@ -567,7 +567,7 @@ impl Node {
                 .map(|a| {
                     (
                         String::from_utf8_lossy(a.key.local_name().as_ref()).into_owned(),
-                        a.unescape_value()
+                        a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
                             .map(|v| v.into_owned())
                             .unwrap_or_default(),
                     )

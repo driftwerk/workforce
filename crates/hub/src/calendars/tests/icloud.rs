@@ -627,6 +627,7 @@ async fn items_contract(store: &dyn CalendarStore) {
     };
     let settled = |items: Option<Vec<Item>>| Settled::Fetched {
         events: Vec::new(),
+        note: None,
         etag: Some("t1".into()),
         modified: Some("c1".into()),
         items,

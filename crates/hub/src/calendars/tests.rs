@@ -961,7 +961,7 @@ fn parts_at(tools: FakeTools, dav: Dav) -> (Parts, Arc<FakeTools>) {
         Parts {
             store: Arc::new(MemoryCalendars::default()),
             tools: Arc::clone(&tools) as Arc<dyn Tools>,
-            mac: Arc::new(mac::Link::default()),
+            mac: Arc::new(super::mac::Link::default()),
             icloud: Arc::new(Icloud {
                 dav,
                 keys: Arc::new(HeldKeys::default()),

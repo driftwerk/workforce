@@ -438,7 +438,7 @@ async fn agents_change_mac_calendars_through_desk_once_the_person_lets_them() {
         ),
         (&json!("remove"), &json!("future"), None)
     );
-    assert!(parts.store.synced(&[home.id]).await.unwrap().len() == 1);
+    assert_eq!(parts.store.synced(&[home.id]).await.unwrap().len(), 1);
     carrying.abort();
 }
 

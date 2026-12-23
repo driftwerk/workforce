@@ -534,14 +534,16 @@ async fn forget_icloud(
 }
 
 /// The calendars' parts, for Desk.app's own routes.
-fn native_parts(routes: &Routes) -> Result<Parts, Response> {
-    routes.parts.clone().or_else(Parts::of_hub).ok_or_else(|| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "this hub keeps no calendars" })),
-        )
-            .into_response()
-    })
+fn native_parts(routes: &Routes) -> Option<Parts> {
+    routes.parts.clone().or_else(Parts::of_hub)
+}
+
+fn no_calendars() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "error": "this hub keeps no calendars" })),
+    )
+        .into_response()
 }
 
 /// Desk.app takes the asks waiting for the Mac's calendars.
@@ -556,8 +558,8 @@ async fn take(
         return refused;
     }
     match native_parts(&routes) {
-        Ok(parts) => Json(json!({ "calls": parts.mac.take().await })).into_response(),
-        Err(unavailable) => unavailable,
+        Some(parts) => Json(json!({ "calls": parts.mac.take().await })).into_response(),
+        None => no_calendars(),
     }
 }
 
@@ -574,9 +576,8 @@ async fn answer(
     {
         return refused;
     }
-    let parts = match native_parts(&routes) {
-        Ok(parts) => parts,
-        Err(unavailable) => return unavailable,
+    let Some(parts) = native_parts(&routes) else {
+        return no_calendars();
     };
     let Ok(answer) = serde_json::from_slice::<Answer>(&body) else {
         return (
@@ -607,10 +608,10 @@ async fn mac_changed(
         return refused;
     }
     match native_parts(&routes) {
-        Ok(parts) => {
+        Some(parts) => {
             mac::resend(&parts);
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(unavailable) => unavailable,
+        None => no_calendars(),
     }
 }
