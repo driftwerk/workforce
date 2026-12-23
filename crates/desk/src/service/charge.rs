@@ -121,8 +121,9 @@ pub struct ChargeView {
     pub hold_minutes: i64,
     pub since: DateTime<Utc>,
     pub released_at: Option<DateTime<Utc>>,
-    /// Who let it go, once it was: `person` (they took it back) or `boss`;
-    /// none while it runs, and for one let go before Desk kept who.
+    /// Who let it go, once it was: `person` (they took it back), `boss`,
+    /// `done` or `grant`; none while it runs, and for one let go before
+    /// Desk kept who.
     pub released_by: Option<charge::ReleasedBy>,
 }
 
@@ -2393,6 +2394,13 @@ impl Desk {
     /// ends it.
     pub async fn release_done(&self, id: Uuid, by: &By) -> Result<ChargeView, DeskError> {
         self.release_as(id, by, charge::ReleasedBy::Done).await
+    }
+
+    /// [`Self::release`] by Desk, as `id`'s grant no longer lets its served
+    /// boss run it.
+    pub async fn release_lapsed(&self, id: Uuid) -> Result<ChargeView, DeskError> {
+        self.release_as(id, &By::grant_not_live(), charge::ReleasedBy::Grant)
+            .await
     }
 
     async fn release_as(

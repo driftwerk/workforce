@@ -781,26 +781,84 @@ impl Desk {
     /// Lets go, at once, of every session a boss served from a grant runs
     /// whose grant no longer lets it: stopped, paused, expired, deleted, or
     /// no longer naming the session or the boss. Its turn is ended and what
-    /// the boss queued for it withdrawn ([`Desk::release`]). The hub's
-    /// crew does the same on its tick, for expiry.
+    /// the boss queued for it withdrawn ([`Desk::release_lapsed`]). Then
+    /// each session a live plan's grant holds is its boss's again
+    /// ([`Self::plan_take`]). One still being placed is judged once it is.
+    /// Desk runs this as grants change, and the hub's crew on its tick.
     pub async fn served_settle(&self) {
-        let charges: Vec<(Uuid, String)> = self
+        let lapsed: Vec<Uuid> = self
             .charges()
             .into_iter()
-            .filter(|c| grant::is_served(&c.boss))
-            .map(|c| (c.session, c.boss))
+            .filter(|c| grant::is_served(&c.boss) && !self.charge_placing(c.session))
+            .filter(|c| {
+                !self.grant_group_of(c.session).is_some_and(|g| {
+                    self.grant_live(&g)
+                        .is_ok_and(|x| x.boss.is_some_and(|b| b.party_id() == c.boss))
+                })
+            })
+            .map(|c| c.session)
             .collect();
-        for (id, boss) in charges {
-            let live = self.grant_group_of(id).is_some_and(|g| {
-                self.grant_live(&g)
-                    .is_ok_and(|x| x.boss.is_some_and(|b| b.party_id() == boss))
-            });
-            if !live {
-                if let Err(e) = self.release(id, &crate::crew::By::grant_not_live()).await {
-                    tracing::info!(%id, error = %e, "a session wasn't let go by its served boss");
+        for id in lapsed {
+            if let Err(e) = self.release_lapsed(id).await {
+                tracing::info!(%id, error = %e, "a session wasn't let go by its served boss");
+            }
+        }
+        let held: Vec<Uuid> = self
+            .grants_bossed()
+            .into_iter()
+            .filter(|(g, not_live)| not_live.is_none() && grant::plan_of(&g.group).is_some())
+            .flat_map(|(g, _)| g.members.into_iter().chain(g.born))
+            .filter(|id| !self.charge_placing(*id))
+            .filter(|id| {
+                self.view(*id)
+                    .is_ok_and(|v| v.state != crate::model::SessionState::Closed)
+            })
+            .collect();
+        for id in held {
+            match self.plan_take(id, false).await {
+                Ok(true) => tracing::info!(%id, "a plan's session was its boss's again"),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::info!(%id, error = %e, "a plan's session wasn't its boss's again")
                 }
             }
         }
+    }
+
+    /// Puts `id` in the charge of the boss of the live plan's grant that
+    /// holds it, as the person's approval of the plan hands it over, where
+    /// [`crate::charge::plan_takes`] says so (`asked`: its boss asks for
+    /// it). Only a plan's grant naming a boss from this computer's home,
+    /// at more than Watch, and only as any session is taken on. False when
+    /// none takes it.
+    pub async fn plan_take(&self, id: Uuid, asked: bool) -> Result<bool, DeskError> {
+        let Some(group) = self
+            .grant_group_of(id)
+            .filter(|g| grant::plan_of(g).is_some())
+        else {
+            return Ok(false);
+        };
+        if !crate::charge::plan_takes(self.charge_of(id).as_ref(), asked) {
+            return Ok(false);
+        }
+        let Ok((g, party)) = self.grant_boss(&group) else {
+            return Ok(false);
+        };
+        if !matches!(g.boss, Some(grant::BossRef::Local { .. })) {
+            return Ok(false);
+        }
+        let by = crate::crew::By::desk(
+            "The person approved its plan, which hands its tickets' sessions to its boss.",
+        );
+        self.take_on(
+            id,
+            &party,
+            crate::charge::How::Handed,
+            &grant::scope_of_group(&group),
+            &by,
+        )
+        .await
+        .map(|_| true)
     }
 
     /// Lets the bosses here go on: only Desk on the Mac asks it. Written

@@ -1278,6 +1278,26 @@ impl CrewHub {
         if let Some(why) = self.left_alone(&action) {
             return Err(why);
         }
+        // A session of a plan the person approved is its boss's: taken for
+        // it first, as Desk would as its grant settles.
+        let named = match &action {
+            Action::TakeOn { session } => Some(*session),
+            other => Self::session_of(other),
+        };
+        if let Some(s) = named.filter(|s| o.level != Level::Watch && !self.runs(*s, boss)) {
+            self.desk
+                .plan_take(s, true)
+                .await
+                .map_err(super::actions::board_plain)?;
+        }
+        if let Action::TakeOn { session } = &action {
+            if self.runs(*session, boss) {
+                return Ok((
+                    ServedStatus::Ok,
+                    json!({ "done": format!("You run {}.", self.session_name(*session)) }),
+                ));
+            }
+        }
         // A session it may never start here isn't the person's to start
         // for it either.
         let launch = match &action {
