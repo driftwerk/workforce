@@ -15708,7 +15708,9 @@ async fn schedule_history(
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(crate::api::run_history_answer(
-        scheduler.job_run_history(&id).await,
+        scheduler
+            .job_run_history(&job.runs_shown(caller.is_admin))
+            .await,
     ))
 }
 

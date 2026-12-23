@@ -8562,9 +8562,12 @@ impl crate::pipeline::HubReads for WorkflowRuntime {
                         crate::hub_core::schedules::JobPayload::WorkflowStart { .. }
                     )
                 });
-                let ids: Vec<String> = jobs.iter().map(|job| job.id.clone()).collect();
+                let asked: Vec<_> = jobs
+                    .iter()
+                    .filter_map(|job| facts::runs_told(job, caller))
+                    .collect();
                 let latest = scheduler
-                    .recent_outcomes(&ids, facts::LAST_RUNS)
+                    .recent_outcomes(&asked, facts::LAST_RUNS)
                     .await
                     .inspect_err(|e| {
                         warn!(error = %format!("{e:#}"), "Reading the schedules' latest runs failed");
@@ -8574,6 +8577,7 @@ impl crate::pipeline::HubReads for WorkflowRuntime {
                     .map(|job| {
                         let last = latest
                             .as_ref()
+                            .filter(|_| asked.iter().any(|asked| asked.job_id == job.id))
                             .map(|latest| latest.get(&job.id).copied().unwrap_or_default());
                         (job, last)
                     })

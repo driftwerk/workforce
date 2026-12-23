@@ -22,7 +22,7 @@ use eyre::{bail, Context, Result};
 use tracing::warn;
 use workforce_common::settings::WorkforceConfig;
 
-use crate::scheduler::{JobRunRecord, ScheduledJob};
+use crate::scheduler::{JobRunRecord, RunsOf, ScheduledJob};
 
 /// The latest runs kept: of all an agent's jobs in the file backend's
 /// memory, of each job in Postgres; and the most [`JobStore::runs`] answers.
@@ -53,6 +53,15 @@ pub enum JobChange<'a> {
     /// a job a peer switched off since, nor its release switch on one a
     /// person paused since.
     FieldsWhile(&'a ScheduledJob, &'a [&'static str], &'static str),
+    /// Someone goes by the identity `to` now, and by none of `names`: the
+    /// named fields of the jobs that named them, and the owner of every run
+    /// that was theirs, all or nothing. A run still going when it happens is
+    /// kept under the name it started with.
+    Merged {
+        jobs: &'a [(ScheduledJob, Vec<&'static str>)],
+        names: &'a [String],
+        to: &'a str,
+    },
     Removed(&'a [String]),
     /// A bulk rewrite (load-time caps backfill): every job in the list is
     /// upserted; nothing is deleted.
@@ -69,10 +78,10 @@ pub trait JobStore: Send + Sync {
     /// Keep `run`, dropping the oldest past [`RUNS_KEPT`]. A shared store
     /// keeps nothing for a job it no longer holds.
     async fn record_run(&self, run: &JobRunRecord) -> Result<()>;
-    /// The latest [`RUNS_KEPT`] runs of `job`, or of every job, oldest first.
-    async fn runs(&self, job: Option<&str>) -> Result<Vec<JobRunRecord>>;
-    /// The latest `n` runs of each of `jobs`, oldest first.
-    async fn latest_runs(&self, jobs: &[String], n: usize) -> Result<Vec<JobRunRecord>>;
+    /// The latest [`RUNS_KEPT`] runs of every job, oldest first.
+    async fn runs(&self) -> Result<Vec<JobRunRecord>>;
+    /// The latest `n` of the runs each of `asked` names, oldest first.
+    async fn latest_runs(&self, asked: &[RunsOf], n: usize) -> Result<Vec<JobRunRecord>>;
     /// Drop every run of `jobs`, which are being forgotten: a run's output is
     /// its person's.
     async fn forget_runs(&self, jobs: &[String]);
@@ -157,7 +166,10 @@ impl JobStore for FileJobStore {
         serde_json::from_str(&content).with_context(|| format!("parsing {}", self.path.display()))
     }
 
-    async fn persist(&self, all: &[ScheduledJob], _change: JobChange<'_>) -> Result<()> {
+    async fn persist(&self, all: &[ScheduledJob], change: JobChange<'_>) -> Result<()> {
+        if let JobChange::Merged { names, to, .. } = change {
+            rename_owner(self.runs.lock().await.iter_mut(), names, to);
+        }
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
@@ -184,19 +196,12 @@ impl JobStore for FileJobStore {
         Ok(())
     }
 
-    async fn runs(&self, job: Option<&str>) -> Result<Vec<JobRunRecord>> {
-        Ok(self
-            .runs
-            .lock()
-            .await
-            .iter()
-            .filter(|run| job.is_none_or(|job| run.job_id == job))
-            .cloned()
-            .collect())
+    async fn runs(&self) -> Result<Vec<JobRunRecord>> {
+        Ok(self.runs.lock().await.iter().cloned().collect())
     }
 
-    async fn latest_runs(&self, jobs: &[String], n: usize) -> Result<Vec<JobRunRecord>> {
-        Ok(latest_of_each(self.runs.lock().await.iter(), jobs, n))
+    async fn latest_runs(&self, asked: &[RunsOf], n: usize) -> Result<Vec<JobRunRecord>> {
+        Ok(latest_of_each(self.runs.lock().await.iter(), asked, n))
     }
 
     async fn forget_runs(&self, jobs: &[String]) {
@@ -206,16 +211,33 @@ impl JobStore for FileJobStore {
     }
 }
 
-/// The latest `n` of `runs`, given oldest first, of each of `jobs`.
+/// Make the runs that anyone in `names` owned `to`'s.
+pub(crate) fn rename_owner<'a>(
+    runs: impl Iterator<Item = &'a mut JobRunRecord>,
+    names: &[String],
+    to: &str,
+) {
+    for run in runs {
+        if run
+            .owner
+            .as_ref()
+            .is_some_and(|owner| names.contains(owner))
+        {
+            run.owner = Some(to.to_string());
+        }
+    }
+}
+
+/// The latest `n` of `runs`, given oldest first, that each of `asked` names.
 pub(crate) fn latest_of_each<'a>(
     runs: impl DoubleEndedIterator<Item = &'a JobRunRecord>,
-    jobs: &[String],
+    asked: &[RunsOf],
     n: usize,
 ) -> Vec<JobRunRecord> {
     let mut taken: HashMap<&str, usize> = HashMap::new();
     let mut latest: Vec<JobRunRecord> = runs
         .rev()
-        .filter(|run| jobs.contains(&run.job_id))
+        .filter(|run| asked.iter().any(|asked| asked.admits(run)))
         .filter(|run| {
             let of_its_job = taken.entry(run.job_id.as_str()).or_default();
             *of_its_job += 1;
@@ -302,6 +324,7 @@ async fn build_postgres_job_store(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hub_core::schedules::MadeUnder;
     use crate::scheduler::{JobPayload, Schedule};
 
     fn job(id: &str, name: &str) -> ScheduledJob {
@@ -379,6 +402,7 @@ mod tests {
             output: output.into(),
             delivered: true,
             note: None,
+            owner: None,
         }
     }
 
@@ -399,9 +423,8 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(store.runs(None).await.unwrap().len(), RUNS_KEPT);
-        assert!(store.runs(Some("quiet")).await.unwrap().is_empty());
-        let jobs = ["busy".to_string(), "quiet".to_string()];
+        assert_eq!(store.runs().await.unwrap().len(), RUNS_KEPT);
+        let jobs = ["busy", "quiet"].map(RunsOf::every);
         assert_eq!(
             outputs(store.latest_runs(&jobs, 2).await.unwrap()),
             ["98", "99"]
@@ -410,18 +433,31 @@ mod tests {
         let logged = std::fs::read_to_string(run_log_path(&jobs_file_path(tmp.path()))).unwrap();
         assert_eq!(logged.lines().count(), RUNS_KEPT + 1);
         let restarted = FileJobStore::new(jobs_file_path(tmp.path()));
-        assert!(restarted.runs(None).await.unwrap().is_empty());
+        assert!(restarted.runs().await.unwrap().is_empty());
     }
 
     #[test]
     fn the_latest_of_each_job_are_its_own_and_oldest_first() {
         let runs = [run("a", "1"), run("b", "2"), run("a", "3"), run("a", "4")];
-        let asked = ["a".to_string(), "b".to_string(), "none".to_string()];
+        let asked = ["a", "b", "none"].map(RunsOf::every);
         assert_eq!(
             outputs(latest_of_each(runs.iter(), &asked, 2)),
             ["2", "3", "4"]
         );
         assert_eq!(outputs(latest_of_each(runs.iter(), &asked[1..], 2)), ["2"]);
+
+        let under = |owner: Option<&str>| RunsOf {
+            job_id: "a".into(),
+            made_under: MadeUnder::Owner(owner.map(str::to_string)),
+        };
+        let mut runs = runs;
+        runs[0].owner = Some("ann".into());
+        runs[2].owner = Some("bob".into());
+        let read = |owner| outputs(latest_of_each(runs.iter(), &[under(owner)], 1));
+        assert_eq!(read(Some("ann")), ["1"], "later ones never crowd it out");
+        assert_eq!(read(Some("bob")), ["3"]);
+        assert_eq!(read(None), ["4"]);
+        assert!(read(Some("cat")).is_empty());
     }
 
     #[tokio::test]

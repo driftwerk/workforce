@@ -185,7 +185,7 @@ impl PipelineOp {
                 agent's workflows on its pipeline, else those its `sources` name — with its version, content \
                 hash, tools and schedules, each schedule with how its latest runs went (`last_12`: \
                 considered, started, skipped at the concurrency cap, failed; null when the run history \
-                can't be read).",
+                can't be read or the schedule isn't yours to see).",
         }
     }
 }

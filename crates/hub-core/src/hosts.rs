@@ -37,7 +37,7 @@ use crate::hub_core::monitors::{MonitorSummary, Probe};
 use crate::hub_core::pipelines::HubReads;
 use crate::hub_core::playbooks::{PlaybookOutcome, PlaybookResolution, PlaybookSummary};
 use crate::hub_core::schedules::{
-    EditRefused, JobEdit, JobPayload, JobRunRecord, Outcomes, Schedule, ScheduledJob,
+    EditRefused, JobEdit, JobPayload, JobRunRecord, Outcomes, RunsOf, Schedule, ScheduledJob,
 };
 use crate::hub_core::workflows::{
     AutomatedRunBlock, ConsolidationTemplateSummary, DecisionAsk, DecisionForm, DecisionMade,
@@ -486,9 +486,13 @@ pub trait SchedulerHost: Send + Sync {
     async fn remove_job(&self, job_id: &str) -> bool;
     async fn remove_workflow_start_jobs(&self) -> usize;
     async fn run_job_now(&self, job_id: &str) -> Option<JobRunRecord>;
-    /// How the latest `n` runs of each of the jobs `ids` went, by job; a job
+    /// How the latest `n` runs of each job in `asked` went, by job; a job
     /// with none is left out.
-    async fn recent_outcomes(&self, ids: &[String], n: usize) -> Result<HashMap<String, Outcomes>>;
+    async fn recent_outcomes(
+        &self,
+        asked: &[RunsOf],
+        n: usize,
+    ) -> Result<HashMap<String, Outcomes>>;
     async fn current_jobs(&self) -> Vec<ScheduledJob>;
     async fn forget_jobs(&self, ids: &[String]) -> usize;
     async fn release_jobs(&self, names: &[String]) -> Vec<String>;
@@ -538,11 +542,11 @@ pub trait SchedulerHost: Send + Sync {
     async fn update_job_run_as(&self, job_id: &str, identity_id: Option<String>) -> bool;
     async fn update_job_identity(&self, job_id: &str, identity_id: Option<String>) -> bool;
     async fn update_job_bill_to(&self, job_id: &str, identity_id: Option<String>) -> bool;
-    /// The latest `n` runs of each of the jobs `ids`, oldest first.
-    async fn latest_runs(&self, ids: &[String], n: usize) -> Result<Vec<JobRunRecord>>;
-    /// The latest runs of `job_id`, oldest first: on a shared job store,
-    /// whichever instance ran them.
-    async fn job_run_history(&self, job_id: &str) -> Result<Vec<JobRunRecord>>;
+    /// The latest `n` of the runs each of `asked` names, oldest first.
+    async fn latest_runs(&self, asked: &[RunsOf], n: usize) -> Result<Vec<JobRunRecord>>;
+    /// The latest of the runs `asked` names, oldest first: on a shared job
+    /// store, whichever instance ran them.
+    async fn job_run_history(&self, asked: &RunsOf) -> Result<Vec<JobRunRecord>>;
     /// Stop the tick loop for good.
     fn retire(&self);
     /// The tick loop, until `cancel`.

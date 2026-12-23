@@ -210,6 +210,20 @@ impl ScheduledJob {
             .filter(|s| !s.is_empty())
     }
 
+    /// The runs of this job that someone who may see it is shown: every one
+    /// for an administrator, and for anyone else those made while it had the
+    /// owner it has now. What it did for an earlier owner is not theirs.
+    pub fn runs_shown(&self, is_admin: bool) -> RunsOf {
+        RunsOf {
+            job_id: self.id.clone(),
+            made_under: if is_admin {
+                MadeUnder::Anyone
+            } else {
+                MadeUnder::Owner(self.owner().map(str::to_string))
+            },
+        }
+    }
+
     /// Identity the agent turn executes *as* — credential, memory, and
     /// channel-membership scoping key on it. Prefers an explicit `run_as`
     /// override, else the creator; `None` for system jobs, which run unscoped.
@@ -740,6 +754,44 @@ pub struct JobRunRecord {
     /// What the run did other than the job as stored asks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Who owned the job when the run started: its output is theirs. `None`
+    /// for a job nobody owns, and for a run kept before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+/// The runs of one job a reader may see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunsOf {
+    pub job_id: String,
+    pub made_under: MadeUnder,
+}
+
+/// Whose job it was when the runs read were made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MadeUnder {
+    Anyone,
+    /// This owner, or nobody recorded.
+    Owner(Option<String>),
+}
+
+impl RunsOf {
+    /// Every run of the job: an administrator's view, and the hub's own.
+    pub fn every(job_id: impl Into<String>) -> Self {
+        Self {
+            job_id: job_id.into(),
+            made_under: MadeUnder::Anyone,
+        }
+    }
+
+    /// Whether `run` is one of them.
+    pub fn admits(&self, run: &JobRunRecord) -> bool {
+        self.job_id == run.job_id
+            && match &self.made_under {
+                MadeUnder::Anyone => true,
+                MadeUnder::Owner(owner) => *owner == run.owner,
+            }
+    }
 }
 
 /// How a job's latest runs went.

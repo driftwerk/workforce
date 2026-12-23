@@ -18,7 +18,8 @@ use workforce_postgres::{
 };
 
 use super::{JobChange, JobStore, RUNS_KEPT};
-use crate::scheduler::{JobRunRecord, ScheduledJob};
+use crate::hub_core::schedules::MadeUnder;
+use crate::scheduler::{JobRunRecord, RunsOf, ScheduledJob};
 
 // Own directory, NOT a subdir of `migrations/`: the approvals store embeds
 // that whole tree, and refinery's embed is recursive — a shared parent put
@@ -186,8 +187,8 @@ impl PostgresJobStore {
 }
 
 /// The columns [`run_of`] reads.
-const RUN: &str =
-    "job_id, job_name, started_at, finished_at, duration_ms, success, output, delivered, note";
+const RUN: &str = "job_id, job_name, started_at, finished_at, duration_ms, success, output, \
+                   delivered, note, owner";
 
 fn run_of(row: &tokio_postgres::Row) -> Result<JobRunRecord> {
     Ok(JobRunRecord {
@@ -200,6 +201,7 @@ fn run_of(row: &tokio_postgres::Row) -> Result<JobRunRecord> {
         output: row.try_get("output")?,
         delivered: row.try_get("delivered")?,
         note: row.try_get("note")?,
+        owner: row.try_get("owner")?,
     })
 }
 
@@ -237,6 +239,19 @@ impl JobStore for PostgresJobStore {
             JobChange::FieldsWhile(job, fields, flag) => {
                 self.update_fields(&conn, job, fields, Some(flag)).await
             }
+            JobChange::Merged { jobs, names, to } => {
+                let tx = conn.transaction().await?;
+                for (job, fields) in jobs {
+                    self.update_fields(&tx, job, fields, None).await?;
+                }
+                tx.execute(
+                    "UPDATE job_runs SET owner = $3 WHERE agent_id = $1 AND owner = ANY($2)",
+                    &[&self.agent_id, &names, &to],
+                )
+                .await?;
+                tx.commit().await?;
+                Ok(())
+            }
             JobChange::Removed(ids) => {
                 conn.execute(
                     "DELETE FROM jobs WHERE agent_id = $1 AND id = ANY($2)",
@@ -271,9 +286,9 @@ impl JobStore for PostgresJobStore {
         let kept = tx
             .execute(
                 "INSERT INTO job_runs (agent_id, job_id, job_name, started_at, finished_at,
-                     duration_ms, success, output, delivered, note)
+                     duration_ms, success, output, delivered, note, owner)
                  SELECT agent_id, id, $3::text, $4::timestamptz, $5::timestamptz,
-                     $6::bigint, $7::boolean, $8::text, $9::boolean, $10::text
+                     $6::bigint, $7::boolean, $8::text, $9::boolean, $10::text, $11::text
                  FROM jobs WHERE agent_id = $1 AND id = $2
                  FOR KEY SHARE",
                 &[
@@ -287,6 +302,7 @@ impl JobStore for PostgresJobStore {
                     &output,
                     &run.delivered,
                     &run.note,
+                    &run.owner,
                 ],
             )
             .await?;
@@ -304,47 +320,43 @@ impl JobStore for PostgresJobStore {
         tx.commit().await.context("keeping a job's run")
     }
 
-    async fn runs(&self, job: Option<&str>) -> Result<Vec<JobRunRecord>> {
-        let conn = self.pool.get().await?;
-        let most = RUNS_KEPT as i64;
-        let rows = match job {
-            Some(job) => {
-                conn.query(
-                    &format!(
-                        "SELECT {RUN} FROM job_runs WHERE agent_id = $1 AND job_id = $2
-                         ORDER BY id DESC LIMIT $3"
-                    ),
-                    &[&self.agent_id, &job, &most],
-                )
-                .await?
-            }
-            None => {
-                conn.query(
-                    &format!(
-                        "SELECT {RUN} FROM job_runs WHERE agent_id = $1
-                         ORDER BY id DESC LIMIT $2"
-                    ),
-                    &[&self.agent_id, &most],
-                )
-                .await?
-            }
-        };
-        rows.iter().rev().map(run_of).collect()
-    }
-
-    async fn latest_runs(&self, jobs: &[String], n: usize) -> Result<Vec<JobRunRecord>> {
+    async fn runs(&self) -> Result<Vec<JobRunRecord>> {
         let conn = self.pool.get().await?;
         let rows = conn
             .query(
                 &format!(
-                    "SELECT {RUN} FROM unnest($2::text[]) AS asked (job)
+                    "SELECT {RUN} FROM job_runs WHERE agent_id = $1
+                     ORDER BY id DESC LIMIT $2"
+                ),
+                &[&self.agent_id, &(RUNS_KEPT as i64)],
+            )
+            .await?;
+        rows.iter().rev().map(run_of).collect()
+    }
+
+    async fn latest_runs(&self, asked: &[RunsOf], n: usize) -> Result<Vec<JobRunRecord>> {
+        let jobs: Vec<&str> = asked.iter().map(|asked| asked.job_id.as_str()).collect();
+        let (anyones, owners): (Vec<bool>, Vec<Option<&str>>) = asked
+            .iter()
+            .map(|asked| match &asked.made_under {
+                MadeUnder::Anyone => (true, None),
+                MadeUnder::Owner(owner) => (false, owner.as_deref()),
+            })
+            .unzip();
+        let conn = self.pool.get().await?;
+        let rows = conn
+            .query(
+                &format!(
+                    "SELECT {RUN} FROM unnest($2::text[], $3::boolean[], $4::text[])
+                         AS asked (job, anyones, made_under)
                      CROSS JOIN LATERAL (
                          SELECT id, {RUN} FROM job_runs
                          WHERE agent_id = $1 AND job_id = asked.job
-                         ORDER BY id DESC LIMIT $3) AS latest
+                             AND (asked.anyones OR owner IS NOT DISTINCT FROM asked.made_under)
+                         ORDER BY id DESC LIMIT $5) AS latest
                      ORDER BY latest.id"
                 ),
-                &[&self.agent_id, &jobs, &i64::try_from(n)?],
+                &[&self.agent_id, &jobs, &anyones, &owners, &i64::try_from(n)?],
             )
             .await?;
         rows.iter().map(run_of).collect()
