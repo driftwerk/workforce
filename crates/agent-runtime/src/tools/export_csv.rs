@@ -4,11 +4,11 @@
 //! `artifact_id`, and are streamed straight to disk through the shared
 //! [`crate::artifacts::stream`] kernel — no workbook is built in memory and the
 //! output is capped — so it stays memory-safe on high-volume data where
-//! `export_xlsx` would buffer the whole workbook. Raw JSON values are written
+//! `export_xlsx` would buffer the whole workbook. JSON numbers are written
 //! as-is (integers stay integers), unlike the spreadsheet path which coerces
-//! every number to a float cell. Use it for large downloads; reach for
-//! `export_xlsx` when you need a styled or multi-sheet workbook or a `layout`
-//! reshape.
+//! every number to a float cell; text a spreadsheet could run as a formula gets
+//! a leading `'`. Use it for large downloads; reach for `export_xlsx` when you
+//! need a styled or multi-sheet workbook or a `layout` reshape.
 
 use std::collections::HashSet;
 use std::time::Instant;
@@ -23,6 +23,7 @@ use super::{Tool, ToolResult};
 use crate::artifacts::store::global_store;
 use crate::artifacts::stream::{
     download_filename, download_marker, export_csv, Flow, RowProducer, RowSink, StreamCaps,
+    FORMULA_TEXT_NOTE,
 };
 use crate::runner::CURRENT_AGENT_ID;
 
@@ -143,7 +144,7 @@ impl Tool for ExportCsvTool {
                     "Exported {} row(s) to a CSV file, delivered to this conversation as a \
                      downloadable attachment — it happens outside your context, so you will NOT \
                      see the file. Tell the user it is ready; do not try to read or re-upload \
-                     it.{cap_note}",
+                     it. {FORMULA_TEXT_NOTE}{cap_note}",
                     export.rows
                 ),
             }),
@@ -277,6 +278,21 @@ mod tests {
             read_csv(&store, &export.artifact_id),
             "status,id\nUnfilled,1\n",
             "schema order beats alphabetical; id stays an integer"
+        );
+    }
+
+    #[tokio::test]
+    async fn text_and_headers_cannot_run_as_formulas() {
+        let dir = TempDir::new().unwrap();
+        let store = FsArtifactStore::new(dir.path().to_path_buf()).unwrap();
+        let export = run(
+            &store,
+            json!({ "data": [{ "@note": "=1+1", "n": -3, "phone": "+44 7700 900123" }] }),
+        )
+        .await;
+        assert_eq!(
+            read_csv(&store, &export.artifact_id),
+            "'@note,n,phone\n'=1+1,-3,+44 7700 900123\n"
         );
     }
 

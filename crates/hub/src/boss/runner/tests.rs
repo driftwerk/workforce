@@ -1444,6 +1444,41 @@ pub(super) async fn a_turn_that_left_the_person_unanswered_is_given_one_more_to_
     );
 }
 
+/// The turn that answers for one that left the person unanswered is theirs
+/// only where that one was.
+pub(super) async fn a_turn_answering_for_another_is_the_persons_as_that_one_was(
+    store: Arc<dyn BossStore>,
+) {
+    for alone in [true, false] {
+        let fleet = Fleet::default();
+        let fake = Fake::new(&fleet, true, [Turn::Unsaid, Turn::Kept]);
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        person(store.as_ref(), &c, UNSAID, "Categorise the todo tickets.").await;
+        fake.hold();
+        let task = begun(&r, &fake, &c).await;
+        if !alone {
+            notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+            r.woken(c.id).await.unwrap();
+            assert_eq!(fake.followed.lock().len(), 1, "taken by the running turn");
+        }
+        let theirs = async || {
+            let now = store.conversation(c.id).await.unwrap().unwrap();
+            let theirs = store.heard(c.id, &now.latest_turn()).await.unwrap();
+            (now.turns, theirs)
+        };
+        assert_eq!(theirs().await, (1, alone));
+
+        let answering = fake.began.notified();
+        fake.gate.notify_waiters();
+        answering.await;
+        assert_eq!(theirs().await, (2, alone));
+        fake.open();
+        task.await.unwrap();
+        assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+    }
+}
+
 pub(super) async fn a_person_left_unanswered_twice_is_told_plainly_it_didn_t_finish(
     store: Arc<dyn BossStore>,
 ) {
@@ -1524,6 +1559,7 @@ pub(super) async fn an_answer_the_person_stopped_or_the_hub_cut_says_nothing_mor
 
 contract!(
     a_turn_that_replied_to_the_person_is_given_no_more,
+    a_turn_answering_for_another_is_the_persons_as_that_one_was,
     a_turn_that_left_the_person_unanswered_is_given_one_more_to_answer_them,
     a_person_left_unanswered_twice_is_told_plainly_it_didn_t_finish,
     an_answer_the_person_stopped_or_the_hub_cut_says_nothing_more,

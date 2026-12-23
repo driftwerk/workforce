@@ -7,6 +7,8 @@
 //! connection rather than returning a dirty one to the pool. `mysql_async`'s
 //! [`MyValue`] enum decodes directly; text/decimal bytes route through the
 //! shared [`text_to_json`] so numeric typing matches the Postgres backend.
+//! The server takes the caller's SQL as exactly one statement
+//! ([`one_statement`]), and its rows still arrive as text.
 
 use std::time::Duration;
 
@@ -15,7 +17,7 @@ use base64::Engine as _;
 use eyre::{eyre, Result};
 use futures::StreamExt;
 use mysql_async::prelude::Queryable;
-use mysql_async::{Opts, OptsBuilder, Pool, Row, SslOpts, Value as MyValue};
+use mysql_async::{Conn, Opts, OptsBuilder, Pool, Row, SslOpts, Value as MyValue};
 use serde_json::{json, Value};
 
 use super::{text_to_json, Backend, Engine, ExecOutcome, Flow, RowSink};
@@ -23,6 +25,8 @@ use super::{text_to_json, Backend, Engine, ExecOutcome, Flow, RowSink};
 const MY_SYSTEM_SCHEMAS: &[&str] = &["information_schema", "performance_schema", "mysql", "sys"];
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CLEANUP_SLACK: Duration = Duration::from_secs(5);
+/// The server's `ER_UNSUPPORTED_PS`.
+const UNSUPPORTED_PS: u16 = 1295;
 
 pub struct MyBackend {
     pool: Pool,
@@ -52,12 +56,28 @@ impl MyBackend {
         })
     }
 
-    async fn conn(&self) -> Result<mysql_async::Conn> {
+    async fn conn(&self) -> Result<Conn> {
         match tokio::time::timeout(CONNECT_TIMEOUT, self.pool.get_conn()).await {
             Ok(Ok(c)) => Ok(c),
             Ok(Err(e)) => Err(eyre!("failed to acquire a MySQL connection: {e}")),
             Err(_) => Err(eyre!("timed out connecting to the database")),
         }
+    }
+}
+
+/// Has the server take `sql` as exactly one statement, and returns what runs
+/// it. A few statements can't be prepared (`EXPLAIN FOR CONNECTION`): the
+/// server says so only once it has parsed the whole of one, so it is safe to
+/// send as it stands.
+async fn one_statement<'a>(conn: &mut Conn, sql: &'a str) -> mysql_async::Result<&'a str> {
+    conn.exec_drop("SET @wf_statement = ?", (sql,)).await?;
+    match conn
+        .query_drop("PREPARE wf_statement FROM @wf_statement")
+        .await
+    {
+        Ok(()) => Ok("EXECUTE wf_statement"),
+        Err(mysql_async::Error::Server(e)) if e.code == UNSUPPORTED_PS => Ok(sql),
+        Err(e) => Err(e),
     }
 }
 
@@ -151,7 +171,8 @@ impl Backend for MyBackend {
         .ok();
 
         let read = async {
-            let mut result = conn.query_iter(sql).await?;
+            let run = one_statement(&mut conn, sql).await?;
+            let mut result = conn.query_iter(run).await?;
             let columns: Vec<String> = result
                 .columns()
                 .map(|cols| cols.iter().map(|c| c.name_str().to_string()).collect())
@@ -267,5 +288,72 @@ mod tests {
     fn binary_bytes_become_base64() {
         let v = value_to_json(&MyValue::Bytes(vec![0xff, 0xfe, 0x00]));
         assert!(matches!(v, Value::String(_)));
+    }
+
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    /// A backend on the server at `WORKFORCE_TEST_MYSQL_URL`. Without one a
+    /// test is skipped, but never in CI, which starts one.
+    fn test_backend() -> Option<MyBackend> {
+        match std::env::var("WORKFORCE_TEST_MYSQL_URL") {
+            Ok(url) => Some(MyBackend::new(&url, false, false, true).unwrap()),
+            Err(_) if std::env::var_os("CI").is_some() => {
+                panic!("WORKFORCE_TEST_MYSQL_URL is unset: the MySQL tests would skip")
+            }
+            Err(_) => {
+                eprintln!("skipped: WORKFORCE_TEST_MYSQL_URL is unset");
+                None
+            }
+        }
+    }
+
+    /// The server takes the caller's SQL as one statement, so nothing after a
+    /// first one runs.
+    #[tokio::test]
+    async fn a_read_is_exactly_one_statement() {
+        let Some(db) = test_backend() else { return };
+        let two = "SELECT 1; SELECT 2";
+        assert!(db.query(two, 10, LIMIT).await.is_err(), "query");
+        let mut sink = super::super::CollectSink::new(10);
+        assert!(db.export(two, LIMIT, &mut sink).await.is_err(), "export");
+        assert!(db.explain(two, LIMIT).await.is_err(), "explain");
+
+        let unprepared = "SHOW WARNINGS; SELECT 2";
+        assert!(db.query(unprepared, 10, LIMIT).await.is_err(), "unprepared");
+
+        let one = db.query("SELECT 'a;b' AS v; -- done", 10, LIMIT).await;
+        assert_eq!(one.unwrap().rows, [["a;b"]]);
+    }
+
+    /// A prepared read's rows still arrive as text, so values read as the
+    /// server prints them.
+    #[tokio::test]
+    async fn a_read_keeps_the_servers_text() {
+        let Some(db) = test_backend() else { return };
+        let sql = "SELECT CAST(1.1 AS FLOAT) AS f, CAST('2026-01-02' AS DATETIME) AS dt, \
+                   100.10 AS n, 7 AS i, 'é?' AS s, NULL AS z";
+        let read = db.query(sql, 10, LIMIT).await.unwrap();
+        assert_eq!(read.columns, ["f", "dt", "n", "i", "s", "z"]);
+        assert_eq!(
+            read.rows,
+            [[
+                json!(1.1),
+                json!("2026-01-02 00:00:00"),
+                json!("100.10"),
+                json!(7),
+                json!("é?"),
+                Value::Null,
+            ]]
+        );
+        // The last can't be prepared.
+        for sql in [
+            "SHOW DATABASES",
+            "EXPLAIN SELECT 1",
+            "TABLE mysql.db",
+            "SHOW WARNINGS",
+        ] {
+            db.query(sql, 10, LIMIT).await.expect(sql);
+        }
+        db.explain("SELECT 1", LIMIT).await.expect("explain");
     }
 }

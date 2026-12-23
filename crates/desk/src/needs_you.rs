@@ -7,6 +7,7 @@ use chrono_tz::Tz;
 use serde::Serialize;
 use uuid::Uuid;
 
+pub mod approvals;
 mod collect;
 mod nudge;
 mod roundup;
@@ -117,6 +118,12 @@ pub struct NeedsItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>,
     pub channel: String,
+    /// The card of grouped asks it is decided on, for an approval's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<approvals::CardRef>,
+    /// The plan revision it is decided on, for a plan's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<approvals::PlanRef>,
 }
 
 impl NeedsKind {
@@ -248,6 +255,9 @@ pub fn sessions_own(item: &OpenItem) -> bool {
 /// Whether how `item` was settled, as `state`, can be taken back: not
 /// what settled by itself, nor what already reached its session.
 fn undoable(item: &OpenItem, state: NeedsState) -> bool {
+    if approvals::decided_only(&item.dedupe_key) {
+        return false;
+    }
     match state {
         NeedsState::Dismissed => item.line_message.is_none(),
         NeedsState::Done => !item
@@ -292,6 +302,11 @@ pub fn needs_item(item: &OpenItem, full: bool, now: DateTime<Utc>) -> Option<Nee
     let kind = item.needs?;
     let state = state_of(item, now);
     let title = item.headline();
+    let (approval, plan) = match approvals::Decided::of(&item.dedupe_key) {
+        Some(approvals::Decided::Card(card)) => (Some(card), None),
+        Some(approvals::Decided::Plan(plan)) => (None, Some(plan)),
+        None => (None, None),
+    };
     Some(NeedsItem {
         id: item.id,
         boss: item.boss.clone(),
@@ -312,6 +327,8 @@ pub fn needs_item(item: &OpenItem, full: bool, now: DateTime<Utc>) -> Option<Nee
         anchor: item.anchor.clone(),
         channel: channel_of(&title),
         title,
+        approval,
+        plan,
     })
 }
 

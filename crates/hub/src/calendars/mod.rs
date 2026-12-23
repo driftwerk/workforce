@@ -3,6 +3,7 @@
 //! calendars and what links last gave are kept here, shared by every
 //! replica; Google is read when asked. Everything is its owner's alone.
 
+pub mod acts;
 pub mod caldav;
 pub mod combined;
 pub mod free;
@@ -36,6 +37,7 @@ use workforce_common::settings::WorkforceConfig;
 
 use crate::identity_lifecycle::OwnedRows;
 
+use acts::{Acted, Ended};
 pub use memory::MemoryCalendars;
 use recur::Event;
 use when::When;
@@ -189,7 +191,7 @@ pub struct SavedView {
 
 /// One event of a Desk calendar as kept: a series, or one occurrence of a
 /// series changed on its own (`series`, `occurrence`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Kept {
     pub id: Uuid,
     pub calendar: Uuid,
@@ -207,7 +209,8 @@ pub struct Kept {
 
 /// One change to a Desk calendar's events; a list of them is kept whole or
 /// not at all.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Write {
     Insert(Kept),
     /// Keeps `Kept` in place of the event with its id, when that is still
@@ -217,6 +220,12 @@ pub enum Write {
     Skip {
         series: Uuid,
         key: DateTime<Utc>,
+    },
+    /// Changes nothing, and lets the rest be made only while the event
+    /// `id` is still at `revision`.
+    Check {
+        id: Uuid,
+        revision: i32,
     },
 }
 
@@ -416,6 +425,35 @@ pub trait CalendarStore: OwnedRows {
     async fn mirrored_at(&self, calendar: Uuid, key: &str) -> Result<Option<Mirrored>>;
     /// When each of `calendars` was last sent from the Mac.
     async fn synced(&self, calendars: &[Uuid]) -> Result<Vec<Synced>>;
+    /// Keeps a change the owner made on the screen, on their calendar
+    /// `acted.calendar`; whether that calendar is theirs.
+    async fn keep_act(&self, owner: &str, acted: &Acted) -> Result<bool>;
+    /// The owner's change `id`.
+    async fn act(&self, owner: &str, id: Uuid) -> Result<Option<Acted>>;
+    /// Keeps how the change `id`, still waiting for the person, ended;
+    /// whether it was still waiting.
+    async fn end_act(&self, id: Uuid, ended: &Ended, at: DateTime<Utc>) -> Result<bool>;
+    /// Takes the owner's change `id`, done at or after `since` and not yet
+    /// taken back, to take back: first-wins, so it is taken back once.
+    async fn take_undo(
+        &self,
+        owner: &str,
+        id: Uuid,
+        since: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> Result<Option<Acted>>;
+    /// Gives the change `id` back to be taken back, when taking it back
+    /// failed for a reason that may pass.
+    async fn untake_undo(&self, id: Uuid) -> Result<()>;
+    /// Ends as failed, saying `said`, every change still waiting that was
+    /// asked before `stale`, and forgets every change made before
+    /// `before`: the owners of those ended.
+    async fn tidy_acts(
+        &self,
+        stale: DateTime<Utc>,
+        said: &str,
+        before: DateTime<Utc>,
+    ) -> Result<Vec<String>>;
 }
 
 /// Tells every Desk of `owner` their calendars changed.

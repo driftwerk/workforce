@@ -56,6 +56,7 @@ use workforce_skills::adapters::sendgrid::{SendGridSkill, SendGridSkillConfig};
 use workforce_skills::adapters::xero::config::XeroEntityConfig;
 use workforce_skills::adapters::xero::{XeroSkill, XeroSkillConfig};
 
+use crate::asks::Asks;
 use crate::paths;
 use crate::secret_store::LocalSecretStore;
 
@@ -104,9 +105,10 @@ impl AdapterHandle {
     }
 
     /// [`Self::call`], once `ask` has the person's yes to a call its tool
-    /// holds for them ([`Self::held`]).
+    /// holds for them ([`Self::held`]) where `asks` covers it.
     pub async fn call_asking<F, Fut>(
         &self,
+        asks: &Asks,
         name: &str,
         input: Value,
         ask: F,
@@ -115,7 +117,7 @@ impl AdapterHandle {
         F: FnOnce(String) -> Fut,
         Fut: std::future::Future<Output = Result<(), String>>,
     {
-        if let Some(question) = self.held(name, &input) {
+        if let Some(question) = asks.covers(name).then(|| self.held(name, &input)).flatten() {
             ask(question).await?;
         }
         self.call(name, input).await
@@ -630,7 +632,7 @@ fn build(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::collections::BTreeMap;
@@ -703,7 +705,7 @@ mod tests {
         }
     }
 
-    fn deleting() -> (AdapterHandle, Arc<std::sync::atomic::AtomicUsize>) {
+    pub(crate) fn deleting() -> (AdapterHandle, Arc<std::sync::atomic::AtomicUsize>) {
         let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(Deleting(Arc::clone(&ran))),
@@ -738,25 +740,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_held_call_runs_only_once_the_person_says_yes() {
+    async fn a_held_call_runs_only_once_the_person_says_yes_when_asks_are_on() {
         let (h, ran) = deleting();
         let input = serde_json::json!({ "id": "DW-1" });
         let refused = h
-            .call_asking("linear.issue_delete", input.clone(), |_| async {
-                Err("You didn't approve linear.issue_delete, so it did not run.".to_string())
-            })
+            .call_asking(
+                &Asks::every(),
+                "linear.issue_delete",
+                input.clone(),
+                |_| async {
+                    Err("You didn't approve linear.issue_delete, so it did not run.".to_string())
+                },
+            )
             .await
             .unwrap_err();
         assert!(refused.contains("did not run"), "{refused}");
         assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
         let out = h
-            .call_asking("linear.issue_delete", input, |_| async { Ok(()) })
+            .call_asking(
+                &Asks::only(["linear"]),
+                "linear.issue_delete",
+                input,
+                |_| async { Ok(()) },
+            )
             .await
             .unwrap();
         assert_eq!(out, serde_json::json!({ "deleted": true }));
         assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1);
         let read = h
-            .call_asking("linear.issue_get", Value::Null, |_| async {
+            .call_asking(&Asks::every(), "linear.issue_get", Value::Null, |_| async {
                 panic!("a call no tool holds is never asked about")
             })
             .await
@@ -764,25 +776,43 @@ mod tests {
         assert_eq!(read, serde_json::json!({ "ok": true }));
     }
 
+    #[tokio::test]
+    async fn a_held_call_runs_unasked_where_asks_dont_cover_it() {
+        let (h, ran) = deleting();
+        for asks in [Asks::default(), Asks::only(["jira"])] {
+            let out = h
+                .call_asking(
+                    &asks,
+                    "linear.issue_delete",
+                    serde_json::json!({ "id": "DW-1" }),
+                    |_| async { panic!("nothing is asked unless asks cover the call") },
+                )
+                .await
+                .unwrap();
+            assert_eq!(out, serde_json::json!({ "deleted": true }));
+        }
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     // ── Stub SecretStore for config-builder tests ──
     //
     // Hermetic: holds a BTreeMap, implements only the trait methods we use
     // (`get`; set/delete/list are not exercised by build_*_config paths).
 
-    struct MapStore {
+    pub(crate) struct MapStore {
         // Mutex so SecretStore's `Send + Sync` bound is satisfied — these
         // tests are single-threaded, the lock never contends.
         data: Mutex<BTreeMap<String, String>>,
     }
 
     impl MapStore {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 data: Mutex::new(BTreeMap::new()),
             }
         }
 
-        fn with(entries: &[(&str, &str)]) -> Self {
+        pub(crate) fn with(entries: &[(&str, &str)]) -> Self {
             let store = Self::new();
             for (k, v) in entries {
                 store.insert(k, v);
