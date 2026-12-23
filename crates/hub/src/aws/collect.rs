@@ -1322,6 +1322,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn collected_text_cannot_run_as_a_formula_and_negatives_stay_numbers() {
+        let store = install_store();
+        let backend = Arc::new(MockBackend::new(&[(
+            "d1/main.csv",
+            Ok("@id,note,amount,phone\n1,=1+1,-12.50,+44 7700 900123\n"),
+        )]));
+        let tool = AwsS3CollectTool::new(backend, allowlist(&["b"]), 1_000_000);
+        let res = run(
+            &tool,
+            json!({ "bucket": "b", "keys": ["d1/main.csv"], "path_columns": ["file_date"] }),
+        )
+        .await;
+        assert!(res.success, "{:?}", res.error);
+        let marker = &res.output[GENERATED_IMAGES_KEY][0];
+        assert_eq!(
+            staged_csv(store.as_ref(), marker),
+            "file_path,file_date,'@id,note,amount,phone\n\
+             d1/main.csv,d1,1,'=1+1,-12.50,+44 7700 900123\n"
+        );
+    }
+
+    #[tokio::test]
     async fn collect_mixes_csv_and_xlsx_files() {
         let store = install_store();
         let backend = Arc::new(

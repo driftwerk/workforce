@@ -12669,6 +12669,7 @@ dependencies = [
  "tracing",
  "uuid",
  "workforce-build-support",
+ "workforce-core",
  "workforce-policy",
  "workforce-postgres",
 ]

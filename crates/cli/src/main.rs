@@ -12756,8 +12756,10 @@ struct RoleImportSkip {
 /// Parse the operator-edited role-scope CSV. Expected columns
 /// (header row required): `name,role,team_id,tool_pattern,action,
 /// priority`. The `name` and `role` columns are read for context only.
+/// Cells `migrate` defused come back as they were.
 fn parse_role_import_csv(path: &Path) -> Result<RoleImportPlan> {
     use uuid::Uuid;
+    use workforce_core::formula_text;
     use workforce_permissions::types::{
         PermissionOrigin, PermissionRule, PermissionScope, PermissionState,
     };
@@ -12771,8 +12773,8 @@ fn parse_role_import_csv(path: &Path) -> Result<RoleImportPlan> {
         let row = row.map_err(|e| eyre::eyre!("row {}: {e}", row_idx + 2))?;
         if row.team_id.trim().is_empty() {
             skipped.push(RoleImportSkip {
-                name: row.name,
-                tool_pattern: row.tool_pattern,
+                name: formula_text::restore(&row.name).to_string(),
+                tool_pattern: formula_text::restore(&row.tool_pattern).to_string(),
             });
             continue;
         }
@@ -12799,7 +12801,7 @@ fn parse_role_import_csv(path: &Path) -> Result<RoleImportPlan> {
         importable.push(PermissionRule::new(
             PermissionScope::Team,
             row.team_id.trim(),
-            row.tool_pattern.trim(),
+            formula_text::restore(row.tool_pattern.trim()),
             state,
             PermissionOrigin::Admin,
         ));
@@ -13874,6 +13876,35 @@ mod tests {
         assert!(plan.importable.is_empty());
         assert_eq!(plan.skipped.len(), 1);
         assert_eq!(plan.skipped[0].name, "needs-mapping");
+    }
+
+    #[test]
+    fn parse_role_import_csv_restores_the_cells_migrate_defused() {
+        let policy = workforce_policy::rules::PolicyConfig::from_yaml(
+            r#"
+rules:
+  - name: '=1+1'
+    scope: { role: developer }
+    tool: '@files.*'
+    action: deny
+"#,
+        )
+        .unwrap();
+        let written = workforce_permissions::migration::translate_rules(&policy.rules, None);
+        let team = uuid::Uuid::new_v4();
+        let with_team = |team: &str| {
+            let row = &written.role_csv[1];
+            format!("{},team_id\n{row},{team}\n", written.role_csv[0])
+        };
+
+        let f = write_csv(&with_team(&team.to_string()));
+        let plan = parse_role_import_csv(f.path()).unwrap();
+        assert_eq!(plan.importable[0].tool_pattern, "@files.*");
+
+        let f = write_csv(&with_team(""));
+        let plan = parse_role_import_csv(f.path()).unwrap();
+        assert_eq!(plan.skipped[0].name, "=1+1");
+        assert_eq!(plan.skipped[0].tool_pattern, "@files.*");
     }
 
     #[test]

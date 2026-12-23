@@ -9,6 +9,7 @@ use std::path::Path;
 use async_trait::async_trait;
 use eyre::{eyre, Result};
 use serde_json::{json, Value};
+use workforce_core::formula_text;
 
 use super::store::ATTACHMENT_TTL;
 use super::types::{ArtifactDescriptor, ArtifactId, ContentType};
@@ -86,7 +87,7 @@ impl CsvSink {
 fn cell_to_field(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
-        Value::String(s) => s.clone(),
+        Value::String(s) => formula_text::defuse(s).into_owned(),
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
         other => other.to_string(),
@@ -95,7 +96,8 @@ fn cell_to_field(value: &Value) -> String {
 
 impl RowSink for CsvSink {
     fn columns(&mut self, names: &[String]) -> Result<()> {
-        self.writer.write_record(names)?;
+        self.writer
+            .write_record(names.iter().map(|n| formula_text::defuse(n).into_owned()))?;
         Ok(())
     }
 
@@ -293,6 +295,39 @@ mod tests {
         assert_eq!(
             read_csv(&store, "agent-a", &export),
             "name,n\nann,1\nbo,2\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn text_and_headers_cannot_run_as_formulas_and_numbers_stay_numbers() {
+        let (store, _g) = store();
+        let producer = VecProducer {
+            columns: vec!["=1+1".into(), "amount".into(), "phone".into()],
+            rows: vec![
+                vec![
+                    json!("=HYPERLINK(\"https://example.com\",\"open\")"),
+                    json!(-5),
+                    json!("+44 7700 900123"),
+                ],
+                vec![json!("@SUM(1)"), json!(-12.5), json!("+1-555-0100")],
+                vec![json!("\tx"), json!("-12.50"), json!("+447700900123")],
+            ],
+        };
+        let export = export_csv(
+            store.as_ref(),
+            "agent-a",
+            "test.export",
+            StreamCaps::default(),
+            &producer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_csv(&store, "agent-a", &export),
+            "'=1+1,amount,phone\n\
+             \"'=HYPERLINK(\"\"https://example.com\"\",\"\"open\"\")\",-5,+44 7700 900123\n\
+             '@SUM(1),-12.5,'+1-555-0100\n\
+             '\tx,-12.50,+447700900123\n"
         );
     }
 

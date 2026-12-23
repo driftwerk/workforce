@@ -2117,6 +2117,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn csv_export_text_cannot_run_as_a_formula() {
+        use workforce_agent::artifacts::FsArtifactStore;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api.xro/2.0/Invoices"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "Invoices": [{
+                "Type": "ACCREC",
+                "Reference": "+44 7700 900123",
+                "Contact": { "Name": "=1+1" },
+                "Total": -10.5
+            }] })),
+            )
+            .mount(&server)
+            .await;
+        mount_user(&server, "alice").await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = FsArtifactStore::new(dir.path().to_path_buf()).unwrap();
+
+        let export = csv_export(store.as_ref(), &server, 100_000).await;
+        let ArtifactBody::Bytes(bytes) = store.read("agent-a", &export.artifact_id).unwrap() else {
+            panic!("expected csv bytes");
+        };
+        let csv = String::from_utf8(bytes).unwrap();
+        let row = csv.lines().nth(1).unwrap();
+        assert!(row.contains(",+44 7700 900123,'=1+1,"), "{row}");
+        assert!(row.contains(",-10.5,"), "{row}");
+    }
+
+    #[tokio::test]
     async fn csv_export_stops_at_max_records() {
         use workforce_agent::artifacts::FsArtifactStore;
         let server = MockServer::start().await;

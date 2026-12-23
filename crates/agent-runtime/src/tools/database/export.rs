@@ -97,7 +97,67 @@ fn csv_filename(instance: &str, requested: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::backend::{Engine, ExecOutcome};
     use super::*;
+    use crate::artifacts::{ArtifactBody, ArtifactId, FsArtifactStore};
+
+    struct OneRow;
+
+    #[async_trait]
+    impl Backend for OneRow {
+        fn engine(&self) -> Engine {
+            Engine::Postgres
+        }
+        fn allow_writes(&self) -> bool {
+            false
+        }
+        async fn ping(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn export(
+            &self,
+            _: &str,
+            _: Duration,
+            sink: &mut (dyn RowSink + Send),
+        ) -> Result<usize> {
+            sink.columns(&["=1+1".into(), "n".into(), "phone".into()])?;
+            sink.push(vec![json!("@SUM(1)"), json!(-5), json!("+44 7700 900123")])?;
+            Ok(1)
+        }
+        async fn execute(&self, _: &str, _: Duration) -> Result<ExecOutcome> {
+            Ok(ExecOutcome::default())
+        }
+        fn system_schemas(&self) -> &'static [&'static str] {
+            &[]
+        }
+    }
+
+    #[tokio::test]
+    async fn exported_text_and_headers_cannot_run_as_formulas() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsArtifactStore::new(dir.path().to_path_buf()).unwrap();
+        let timeout = Duration::from_secs(1);
+        let output = run(
+            &OneRow,
+            "SELECT 1",
+            timeout,
+            "db",
+            "",
+            "agent-a",
+            store.as_ref(),
+        )
+        .await
+        .unwrap();
+        let marker = &output[GENERATED_IMAGES_KEY][0];
+        let id = ArtifactId::parse(marker["artifact_id"].as_str().unwrap()).unwrap();
+        let ArtifactBody::Bytes(bytes) = store.read("agent-a", &id).unwrap() else {
+            panic!("expected bytes");
+        };
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "'=1+1,n,phone\n'@SUM(1),-5,+44 7700 900123\n"
+        );
+    }
 
     #[test]
     fn filename_is_sanitized_and_suffixed() {

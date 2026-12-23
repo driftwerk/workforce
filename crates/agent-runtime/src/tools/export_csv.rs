@@ -4,9 +4,10 @@
 //! `artifact_id`, and are streamed straight to disk through the shared
 //! [`crate::artifacts::stream`] kernel — no workbook is built in memory and the
 //! output is capped — so it stays memory-safe on high-volume data where
-//! `export_xlsx` would buffer the whole workbook. Raw JSON values are written
+//! `export_xlsx` would buffer the whole workbook. JSON numbers are written
 //! as-is (integers stay integers), unlike the spreadsheet path which coerces
-//! every number to a float cell. Use it for large downloads; reach for
+//! every number to a float cell; text a spreadsheet could run as a formula gets
+//! a leading `'`. Use it for large downloads; reach for
 //! `export_xlsx` when you need a styled or multi-sheet workbook or a `layout`
 //! reshape.
 
@@ -35,7 +36,8 @@ const DESCRIPTION: &str = "Stream tabular data to a .csv file and deliver it to 
     columns — or, for data another tool already produced, an `artifact_id` of a JSON rows array. \
     Rows are written straight to disk without buffering, so prefer this over export_xlsx for large \
     downloads; use export_xlsx when you need a styled or multi-sheet workbook or a `layout` reshape \
-    (export_csv writes raw rows). The file is delivered out-of-band: you will NOT see it and the \
+    (export_csv writes raw rows). Text that a spreadsheet could run as a formula, such as `=1+1`, \
+    gets a leading apostrophe; use export_xlsx when that text must stay exact. The file is delivered out-of-band: you will NOT see it and the \
     rows do not re-enter your context, so don't try to read, re-upload, or verify it — just tell \
     the user it's ready.";
 
@@ -277,6 +279,21 @@ mod tests {
             read_csv(&store, &export.artifact_id),
             "status,id\nUnfilled,1\n",
             "schema order beats alphabetical; id stays an integer"
+        );
+    }
+
+    #[tokio::test]
+    async fn text_and_headers_cannot_run_as_formulas() {
+        let dir = TempDir::new().unwrap();
+        let store = FsArtifactStore::new(dir.path().to_path_buf()).unwrap();
+        let export = run(
+            &store,
+            json!({ "data": [{ "@note": "=1+1", "n": -3, "phone": "+44 7700 900123" }] }),
+        )
+        .await;
+        assert_eq!(
+            read_csv(&store, &export.artifact_id),
+            "'@note,n,phone\n'=1+1,-3,+44 7700 900123\n"
         );
     }
 

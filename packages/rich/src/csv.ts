@@ -3,9 +3,21 @@
 
 import type { Cell } from "./spec";
 
+// The rule of `crates/core/src/formula_text.rs`: text a spreadsheet could run
+// as a formula gets a leading `'`; signed numbers and phone numbers don't.
+const LINE_CONTROL = /^[\t\r\n]/;
+const FORMULA = /^[\s\p{Cc}\u200b\ufeff]*[=+\-@＝＋－＠]/u;
+const SIGNED_NUMBER =
+  /^[\s\p{Cc}\u200b\ufeff]*[+-](?:[\d \u00a0\u202f.,()%$£€¥]*|\.*\d[\d.]*[eE][+-]?\d+)$/u;
+
+function defuse(text: string): string {
+  const mayRun = LINE_CONTROL.test(text) || (FORMULA.test(text) && !SIGNED_NUMBER.test(text));
+  return mayRun ? `'${text}` : text;
+}
+
 function field(cell: Cell): string {
   if (cell === null) return "";
-  const s = String(cell);
+  const s = typeof cell === "string" ? defuse(cell) : String(cell);
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
