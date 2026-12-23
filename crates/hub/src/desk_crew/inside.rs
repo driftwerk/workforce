@@ -402,9 +402,14 @@ impl CrewHub {
     /// What Desk sees inside the session `id` (here, or `machine/id` on a
     /// machine) from what it has already read, and the stall that shows
     /// under `o`'s thresholds: nothing is read for it. None when nothing is
-    /// known of it.
+    /// known of it. One waiting on its CLI's own dialog, which only the
+    /// person answers, is never a stall: nothing anyone moves.
     pub(super) fn seen_inside(&self, id: &str, o: &Oversight) -> Option<(Glance, Option<Stall>)> {
         let (g, state, now) = match id.parse::<uuid::Uuid>() {
+            Ok(id) if self.desk.waits_on_dialog(id) => {
+                let v = self.desk.view(id).ok()?;
+                return Some((self.desk.glance(&v), None));
+            }
             Ok(id) => {
                 let v = self.desk.view(id).ok()?;
                 (self.desk.glance(&v), v.state, chrono::Utc::now())
@@ -433,6 +438,9 @@ impl CrewHub {
     /// as GitHub last said of its folder as last read (within
     /// [`WORKSPACE_KEPT`]). Nothing is read for it.
     pub(super) fn stall_kept(&self, v: &SessionView, o: &Oversight) -> Option<(Glance, Stall)> {
+        if self.desk.waits_on_dialog(v.id) {
+            return None;
+        }
         self.stall_of(&v.id.to_string(), o)
             .filter(|(g, s)| !only_looks(g, s))
             .or_else(|| self.red_kept(v, o))

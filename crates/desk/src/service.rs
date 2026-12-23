@@ -2343,7 +2343,7 @@ impl Desk {
         // sessions): this start is a restart of the hub, not of the
         // computer, and what it lost goes on by itself.
         let restarted = running.as_ref().is_some_and(|r| !r.is_empty());
-        desk.adopt_held(held).await;
+        let taken = desk.adopt_held(held).await;
         // Devin sessions that ended while the hub was away: what Devin saved
         // is written back, and their files (their hook tokens) go. Not when
         // the holder couldn't say what it still runs: a session it does
@@ -2357,6 +2357,7 @@ impl Desk {
         desk.handoffs_recover().await;
         desk.deps_recover().await;
         desk.carry_asks(kept_asks, open_waits);
+        desk.watch_taken_dialogs(taken);
         // Steered again into the turns still running, once each is heard.
         desk.rush_load().await;
 
@@ -2596,18 +2597,20 @@ impl Desk {
     }
 
     /// Takes back the sessions whose processes the holder kept while the
-    /// hub was away, as they were: same processes, same hook tokens.
-    async fn adopt_held(&self, mut held: HeldSet) {
+    /// hub was away, as they were: same processes, same hook tokens. Its
+    /// Claude Code sessions' screens, for [`Self::watch_taken_dialogs`].
+    async fn adopt_held(&self, mut held: HeldSet) -> Vec<(Uuid, Weak<Pty>)> {
         let holder = self.0.holder.lock().clone();
         let terminals = std::mem::take(&mut held.terminals).into_iter().collect();
         self.adopt_terminals(holder.as_ref(), terminals).await;
         tokio::spawn(self.clone().follow_cwds());
         tokio::spawn(self.clone().follow_codex_terminals());
         let Some(holder) = holder else {
-            return;
+            return Vec::new();
         };
         let history = crate::pty::history_rows(self.0.opts.scrollback_bytes);
         let since = Self::held_since(&held.sessions).await;
+        let mut taken = Vec::new();
         for (id, h) in std::mem::take(&mut held.sessions) {
             let known = self.0.state.lock().records.get(&id).cloned();
             let Some(record) = known else {
@@ -2655,7 +2658,9 @@ impl Desk {
             }
             let pty = Arc::new(pty);
             let exited = Arc::downgrade(&pty);
-            let looked_at = (record.engine == Engine::Claude).then(|| Arc::downgrade(&pty));
+            if record.engine == Engine::Claude {
+                taken.push((id, Arc::downgrade(&pty)));
+            }
             st.live.insert(
                 id,
                 Live {
@@ -2708,9 +2713,6 @@ impl Desk {
                 self.devin_launched(id, started_at);
             }
             tokio::spawn(self.clone().on_exit(id, record.engine, exited, exit));
-            if let Some(screen) = looked_at {
-                tokio::spawn(Desk::watch_dialogs(Arc::downgrade(&self.0), id, screen));
-            }
             // Its process is the holder's, so it is Desk's: a record that
             // says another terminal's (as a stopping hub could leave it) is
             // put right.
@@ -2773,6 +2775,7 @@ impl Desk {
                 }
             }
         }
+        taken
     }
 
     fn view_of(state: &State, r: &SessionRecord) -> SessionView {
@@ -5692,26 +5695,17 @@ impl Desk {
     /// see ([`crate::dialog`]). The Enter after a prompt would answer the
     /// dialog's highlighted choice instead, so nothing is typed into one.
     fn attach_outside_dialog(&self, id: Uuid) -> Result<Arc<Pty>, DeskError> {
-        let (pty, starting) = {
-            let st = self.0.state.lock();
-            let live = st
-                .live
-                .get(&id)
-                .ok_or_else(|| DeskError::Conflict("session is not running".into()))?;
-            dialogs::keys_refused(live)?;
-            let record = st.records.get(&id);
-            let blocked = record.map(|r| r.state) == Some(SessionState::Blocked);
-            if blocked || live.pending.is_some() {
-                return Err(DeskError::Conflict(WAITING_ON_DIALOG.into()));
-            }
-            let starting = record
-                .is_some_and(|r| r.engine == Engine::Claude && r.state == SessionState::Starting);
-            (Arc::clone(&live.pty), starting)
-        };
-        if starting && crate::dialog::shown(&pty.visible()).is_some() {
-            return Err(DeskError::Conflict(dialogs::DIALOG_REFUSED.into()));
+        self.keys_reach(id)?;
+        let st = self.0.state.lock();
+        let live = st
+            .live
+            .get(&id)
+            .ok_or_else(|| DeskError::Conflict("session is not running".into()))?;
+        let blocked = st.records.get(&id).map(|r| r.state) == Some(SessionState::Blocked);
+        if blocked || live.pending.is_some() {
+            return Err(DeskError::Conflict(WAITING_ON_DIALOG.into()));
         }
-        Ok(pty)
+        Ok(Arc::clone(&live.pty))
     }
 
     /// Ends the turn a running session is working on, as Esc in its terminal

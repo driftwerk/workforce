@@ -11,7 +11,7 @@ use workforce_postgres::test_support::with_test_pool;
 
 use super::tests::{eventually, fake_cli, new_session, options, post};
 use super::*;
-use crate::open_item::dialog_key;
+use crate::open_item::{dialog_key, ClosedBy};
 use crate::store::{build_pool, DeskStore};
 
 const BOSS: &str = "sarah";
@@ -59,19 +59,7 @@ impl Home {
     }
 
     async fn desk(&self, pool: workforce_postgres::PostgresPool, cli: PathBuf) -> Desk {
-        DeskStore::migrate(&pool).await.unwrap();
-        let mut o = options(&self.home);
-        o.programs.insert(Engine::Claude, cli);
-        o.env
-            .insert("HOME".into(), self.home.to_string_lossy().into_owned());
-        let d = Desk::start(
-            DeskStore::from_pool(pool),
-            o,
-            Default::default(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        let d = self.bossless(pool, cli).await;
         d.set_bosses(vec![crate::service::Boss {
             agent: BOSS.into(),
             name: "Sarah".into(),
@@ -80,6 +68,22 @@ impl Home {
             takes_questions: true,
         }]);
         d
+    }
+
+    async fn bossless(&self, pool: workforce_postgres::PostgresPool, cli: PathBuf) -> Desk {
+        DeskStore::migrate(&pool).await.unwrap();
+        let mut o = options(&self.home);
+        o.programs.insert(Engine::Claude, cli);
+        o.env
+            .insert("HOME".into(), self.home.to_string_lossy().into_owned());
+        Desk::start(
+            DeskStore::from_pool(pool),
+            o,
+            Default::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
     }
 
     fn cli(&self) -> PathBuf {
@@ -106,8 +110,12 @@ async fn waiting(d: &Desk, id: Uuid) -> SessionView {
 }
 
 async fn items(d: &Desk, id: Uuid) -> Vec<crate::open_item::OpenItem> {
+    items_of(d, BOSS, id).await
+}
+
+async fn items_of(d: &Desk, boss: &str, id: Uuid) -> Vec<crate::open_item::OpenItem> {
     d.0.store
-        .items_not_closed(Some(BOSS))
+        .items_not_closed(Some(boss))
         .await
         .unwrap()
         .into_iter()
@@ -162,6 +170,7 @@ async fn a_session_held_at_trusting_its_folder_waits_on_the_person_until_they_an
         assert!(d
             .clear_dialog(s.id, p.id, By::manager(BOSS, "Sarah", "Stuck?"))
             .is_err());
+        assert!(d.line_draft(s.id, "1").is_err());
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(home.typed(), "", "no key was sent");
         assert_eq!(d.view(s.id).unwrap().state, SessionState::Blocked);
@@ -195,6 +204,39 @@ async fn a_session_held_at_trusting_its_folder_waits_on_the_person_until_they_an
 }
 
 #[tokio::test]
+async fn its_item_is_in_the_persons_list_while_it_shows_whoever_settles_it_and_with_no_boss() {
+    with_test_pool(build_pool, |pool| async move {
+        let home = Home::new();
+        let d = home.bossless(pool, home.cli()).await;
+        let s = new_session(&d, &home.repo).await;
+        waiting(&d, s.id).await;
+        let mine = crate::rooms::DESK;
+        let item = eventually("its item opens", async || {
+            items_of(&d, mine, s.id).await.pop()
+        })
+        .await;
+        assert!(crate::needs_you::blocks(&item));
+
+        d.0.store
+            .item_close(item.id, ClosedBy::Person, "Done.")
+            .await
+            .unwrap();
+        let again = eventually("it opens again", async || {
+            items_of(&d, mine, s.id).await.pop()
+        })
+        .await;
+        assert_ne!(again.id, item.id);
+
+        std::fs::write(home.home.join("answered"), "").unwrap();
+        eventually("its item settles", async || {
+            items_of(&d, mine, s.id).await.is_empty().then_some(())
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn started_under_its_dialog_it_is_idle_once_the_dialog_is_gone() {
     with_test_pool(build_pool, |pool| async move {
         let home = Home::new();
@@ -216,6 +258,31 @@ async fn started_under_its_dialog_it_is_idle_once_the_dialog_is_gone() {
         })
         .await;
         assert_eq!(back.state, SessionState::Idle);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn taken_back_at_its_dialog_it_is_starting_again_once_the_dialog_is_gone() {
+    with_test_pool(build_pool, |pool| async move {
+        let home = Home::new();
+        let d = home.desk(pool, home.cli()).await;
+        let s = new_session(&d, &home.repo).await;
+        waiting(&d, s.id).await;
+        // As Desk takes it back from its holder: what it waits on kept, and
+        // blocked, but not the state before it.
+        d.change(s.id, |_, l| {
+            if let Some(l) = l {
+                l.after_dialog = None;
+            }
+        });
+
+        std::fs::write(home.home.join("answered"), "").unwrap();
+        let back = eventually("it goes back", async || {
+            d.view(s.id).ok().filter(|v| v.pending.is_none())
+        })
+        .await;
+        assert_eq!(back.state, SessionState::Starting);
     })
     .await;
 }

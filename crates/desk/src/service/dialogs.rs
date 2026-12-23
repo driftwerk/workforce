@@ -19,7 +19,7 @@ use super::{Desk, DeskError, Inner, Live};
 use crate::crew::{By, PartyKind};
 use crate::dialog::{self, Dialog};
 use crate::first_run;
-use crate::model::{PendingApproval, SessionState, SessionView, DIALOG_TOOL, TRUST_TOOL};
+use crate::model::{Engine, PendingApproval, SessionState, SessionView, DIALOG_TOOL, TRUST_TOOL};
 use crate::open_item::{dialog_key, ClosedBy, NewItem, OpenKind, SETTLED_WHY};
 use crate::pty::Pty;
 
@@ -29,6 +29,14 @@ const DIALOG_LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 
 /// How long after its launch, or its last dialog, a session showing none is
 /// looked at for one.
 const DIALOG_WATCH: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 120 });
+
+/// How many looks in a row must miss a dialog for it to be gone: one may
+/// fall between a redraw's erasing and its rows.
+const GONE_AFTER: u8 = 2;
+
+/// How many looks apart a dialog still showing is put in the person's
+/// list again: settled there while it shows, it opens again.
+const ITEM_AGAIN: u32 = 20;
 
 /// Why nothing but the person answers, clears, nudges or restarts a session
 /// while its CLI's own dialog shows.
@@ -105,11 +113,15 @@ pub(super) async fn untrusted(cwd: &Path, env: &BTreeMap<String, String>) -> boo
 impl Desk {
     /// Looks at session `id`'s screen, `pty`, for its CLI's own dialogs,
     /// from its launch until its first turn begins, or until a while has
-    /// passed showing none; to the end of any that shows. Holds Desk
-    /// weakly, so Desk ends as it would without it.
+    /// passed showing none; to the end of any that shows. Held at one as
+    /// Desk took it back (what it waits on kept), it is from the first
+    /// look. Holds Desk weakly, so Desk ends as it would without it.
     pub(super) async fn watch_dialogs(desk: Weak<Inner>, id: Uuid, pty: Weak<Pty>) {
         let mut until = tokio::time::Instant::now() + DIALOG_WATCH;
+        let mut held = desk.upgrade().is_some_and(|d| Desk(d).waits_on_dialog(id));
         let mut showing: Option<Dialog> = None;
+        let mut missed = 0;
+        let mut looks = 0;
         loop {
             tokio::time::sleep(DIALOG_LOOK).await;
             let Some(desk) = desk.upgrade().map(Desk) else {
@@ -117,27 +129,48 @@ impl Desk {
             };
             let now = {
                 let Some(pty) = pty.upgrade() else {
-                    return desk.dialog_ended(id, showing.is_some()).await;
+                    return desk.dialog_ended(id, held).await;
                 };
                 match desk.watch_of(id, &pty) {
-                    Watch::Ended => return desk.dialog_ended(id, showing.is_some()).await,
-                    Watch::Begun if showing.is_none() => return,
+                    Watch::Ended => return desk.dialog_ended(id, held).await,
+                    Watch::Begun if !held => return,
                     Watch::Begun | Watch::On => dialog::shown(&pty.visible()),
                 }
             };
-            match (showing.take(), now) {
-                (None, None) if tokio::time::Instant::now() >= until => return,
-                (None, None) => {}
-                (Some(_), None) => {
-                    desk.dialog_gone(id).await;
-                    until = tokio::time::Instant::now() + DIALOG_WATCH;
-                }
-                (was, Some(d)) => {
-                    if was.as_ref() != Some(&d) {
+            match now {
+                Some(d) => {
+                    looks += 1;
+                    if !held || showing.as_ref() != Some(&d) {
                         desk.dialog_shown(id, &d).await;
+                    } else if looks % ITEM_AGAIN == 0 {
+                        desk.dialog_again(id, &d).await;
                     }
-                    showing = Some(d);
+                    (held, showing, missed) = (true, Some(d), 0);
                 }
+                None if held => {
+                    missed += 1;
+                    if missed >= GONE_AFTER {
+                        desk.dialog_gone(id).await;
+                        (held, showing, missed) = (false, None, 0);
+                        until = tokio::time::Instant::now() + DIALOG_WATCH;
+                    }
+                }
+                None if tokio::time::Instant::now() >= until => return,
+                None => {}
+            }
+        }
+    }
+
+    /// Watches the dialogs of the Claude Code sessions Desk took back from
+    /// its holder, `taken`, once what each waited on is shown again: those
+    /// still starting, and those held at one.
+    pub(super) fn watch_taken_dialogs(&self, taken: Vec<(Uuid, Weak<Pty>)>) {
+        for (id, pty) in taken {
+            let starting = self
+                .record(id)
+                .is_ok_and(|r| r.state == SessionState::Starting);
+            if starting || self.waits_on_dialog(id) {
+                tokio::spawn(Desk::watch_dialogs(Arc::downgrade(&self.0), id, pty));
             }
         }
     }
@@ -174,19 +207,33 @@ impl Desk {
             let Some(l) = l.filter(|l| free(l.pending.as_ref())) else {
                 return;
             };
-            l.after_dialog.get_or_insert(r.state);
+            // Blocked already only when taken back at its dialog: it was
+            // starting.
+            l.after_dialog.get_or_insert(match r.state {
+                SessionState::Blocked => SessionState::Starting,
+                state => state,
+            });
             l.pending = Some(waiting_on(dialog, &r.cwd, Utc::now()));
             r.state = SessionState::Blocked;
             r.asked = None;
         });
     }
 
+    /// `id` still waits on `dialog`: its item stays in the person's list,
+    /// whoever settled it.
+    async fn dialog_again(&self, id: Uuid, dialog: &Dialog) {
+        if let Some(view) = self.view(id).ok().filter(|_| self.waits_on_dialog(id)) {
+            self.dialog_item(&view, dialog).await;
+        }
+    }
+
     /// Puts `view`'s wait on `dialog` in the person's Needs you list, with
-    /// the boss over it.
+    /// the boss over it, or Desk's own where none is: it is theirs alone.
+    /// Again while it shows, it is opened again if it was settled.
     async fn dialog_item(&self, view: &SessionView, dialog: &Dialog) {
-        let Some(boss) = self.boss_of_session(view.id) else {
-            return;
-        };
+        let boss = self
+            .boss_of_session(view.id)
+            .unwrap_or_else(|| crate::rooms::DESK.into());
         let said = dialog.said(view.label(), &view.cwd);
         let mut item = NewItem::ask(&boss, OpenKind::Todo, Some(view.id), &said);
         item.dedupe_key = dialog_key(view.id);
@@ -199,23 +246,24 @@ impl Desk {
         }
     }
 
-    /// `id`'s CLI no longer shows its dialog: the person answered it. It
-    /// goes back to the state it was in, and its item settles.
+    /// `id`'s CLI no longer shows its dialog: the person answered it. Its
+    /// item settles before it goes back to the state it was in, so what the
+    /// change wakes finds it gone.
     async fn dialog_gone(&self, id: Uuid) {
+        self.dialog_settled(id, ClosedBy::Person, SETTLED_WHY).await;
         self.change(id, |r, l| {
             let Some(l) = l else {
                 return;
             };
-            if l.pending.as_ref().is_some_and(PendingApproval::cli_dialog) {
-                l.pending = None;
+            let after = l.after_dialog.take();
+            if !l.pending.as_ref().is_some_and(PendingApproval::cli_dialog) {
+                return;
             }
-            if let Some(after) = l.after_dialog.take() {
-                if r.state == SessionState::Blocked && l.pending.is_none() {
-                    r.state = after;
-                }
+            l.pending = None;
+            if r.state == SessionState::Blocked {
+                r.state = after.unwrap_or(SessionState::Starting);
             }
         });
-        self.dialog_settled(id, ClosedBy::Person, SETTLED_WHY).await;
     }
 
     /// `id`'s process ended, or another took its place: an item of a dialog
@@ -234,6 +282,34 @@ impl Desk {
             .await
         {
             tracing::warn!(session = %id, error = %e, "couldn't settle a session's dialog in the person's Needs you list");
+        }
+    }
+
+    /// Whether Claude Code, as Desk starts it, doesn't trust `folder` yet:
+    /// what New session says before a session starts there. Read only.
+    pub async fn claude_untrusted(&self, folder: &Path) -> bool {
+        let env = self.with_added(&self.0.state.lock().session_env.clone());
+        untrusted(folder, &env).await
+    }
+
+    /// Refused while `id`'s CLI shows its own dialog, even one not seen yet
+    /// as it starts: no key Desk sends reaches one, whoever asks.
+    pub(super) fn keys_reach(&self, id: Uuid) -> Result<(), DeskError> {
+        let (pty, starting) = {
+            let st = self.0.state.lock();
+            let Some(live) = st.live.get(&id) else {
+                return Ok(());
+            };
+            keys_refused(live)?;
+            let starting = st
+                .records
+                .get(&id)
+                .is_some_and(|r| r.engine == Engine::Claude && r.state == SessionState::Starting);
+            (Arc::clone(&live.pty), starting)
+        };
+        match starting && dialog::shown(&pty.visible()).is_some() {
+            true => Err(DeskError::Conflict(DIALOG_REFUSED.into())),
+            false => Ok(()),
         }
     }
 
