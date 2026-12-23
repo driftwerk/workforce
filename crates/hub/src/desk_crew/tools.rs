@@ -19,6 +19,7 @@ use workforce_desk::charge::Wheel;
 use workforce_desk::crew::{self, Item, ItemState, Turn};
 use workforce_desk::scope::Seen;
 
+use crate::boss::deliver::CARD_SHOWN;
 use crate::serve::AgentService;
 
 use super::actions::{Action, Gate, Target};
@@ -834,11 +835,19 @@ impl CrewTool {
                 // Its decision says which setting left it to the person.
                 crew.record_drafted(&action, &by, &s.text, &why, oversight.level)
                     .await;
-                Ok(json!({
-                    "suggested": s.text,
-                    "suggestion_id": s.id,
-                    "note": format!("Not done: {why}. The person sees it as a suggestion beside your message and can do it or dismiss it; mention it briefly, as the reason says."),
-                }))
+                Ok(match crew.card_in_chat(b.service.agent_id.as_str(), &s).await {
+                    None => json!({
+                        "suggested": s.text,
+                        "suggestion_id": s.id,
+                        "note": format!("Not done: {why}. The person sees it as a suggestion beside your message and can do it or dismiss it; mention it briefly, as the reason says."),
+                    }),
+                    Some((shown, on_card)) => json!({
+                        "suggested": s.text,
+                        "suggestion_id": s.id,
+                        "note": format!("Not done: {why}. {shown}"),
+                        CARD_SHOWN: on_card,
+                    }),
+                })
             }
         }
     }

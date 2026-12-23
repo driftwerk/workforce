@@ -2032,6 +2032,7 @@ impl CrewHub {
             if let Some(said) = said {
                 out["note"] = json!(said);
             }
+            out[CARD_SHOWN] = json!(self.plan_in_chat(b, &now.summary.plan));
             return Ok(out);
         }
         // The change first, by the keys the boss read: the move after it
@@ -2218,6 +2219,7 @@ impl CrewHub {
             "change": change,
             "applied": applied,
             "note": note,
+            CARD_SHOWN: self.plan_in_chat(b, &now.summary.plan),
         });
         if let (Some(out), Value::Object(said)) = (out.as_object_mut(), goal_said) {
             out.extend(said);

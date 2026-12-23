@@ -374,11 +374,7 @@ impl CrewHub {
         let Some(owner) = self.person(Some(&service)) else {
             return false;
         };
-        service
-            .sessions
-            .find(DESK_CHANNEL, &owner)
-            .ok()
-            .flatten()
+        super::conversing::cards::conversation_of(service.sessions.as_ref(), DESK_CHANNEL, &owner)
             .is_some_and(|dm| {
                 dm.messages
                     .iter()

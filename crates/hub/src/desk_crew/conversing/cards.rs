@@ -15,7 +15,7 @@ use uuid::Uuid;
 use workforce_common::channels::desk::{DeskCard, DeskPlace, DeskTarget};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Oversight, Runtime};
-use workforce_common::session::SessionStore;
+use workforce_common::session::{Session, SessionStore};
 use workforce_desk::boss_outbox::Owed;
 use workforce_desk::crew::{Suggestion, SuggestionState};
 use workforce_desk::open_item::OpenState;
@@ -125,15 +125,25 @@ pub(crate) fn dm_target() -> DeskTarget {
     DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false)
 }
 
-/// Whether `person`'s conversation on `channel` in `sessions` has the row
-/// `row`.
-pub(crate) fn has_row(sessions: &dyn SessionStore, channel: &str, person: &str, row: Uuid) -> bool {
-    let row = row.to_string();
+/// `person`'s conversation on `channel` in `sessions`, with its messages:
+/// a store's head of it may carry none.
+pub(crate) fn conversation_of(
+    sessions: &dyn SessionStore,
+    channel: &str,
+    person: &str,
+) -> Option<Session> {
     sessions
         .find(channel, person)
         .ok()
         .flatten()
         .and_then(|head| sessions.get(&head.id).ok().flatten())
+}
+
+/// Whether `person`'s conversation on `channel` in `sessions` has the row
+/// `row`.
+pub(crate) fn has_row(sessions: &dyn SessionStore, channel: &str, person: &str, row: Uuid) -> bool {
+    let row = row.to_string();
+    conversation_of(sessions, channel, person)
         .is_some_and(|c| c.messages.iter().any(|m| m.id == row))
 }
 
@@ -189,6 +199,21 @@ impl CrewHub {
         }
         said[CARD_SHOWN] = json!(on_card);
         said
+    }
+
+    /// What the boss `agent` is told of its card `s`, made by Desk as its
+    /// call was left to the person, and whether it is in their chat: none
+    /// for a boss that doesn't run as one conversation, whose suggestions
+    /// go beside its next message.
+    pub(crate) async fn card_in_chat(&self, agent: &str, s: &Suggestion) -> Option<(String, bool)> {
+        let (service, c) = self.conversing_boss(agent).await.ok().flatten()?;
+        let row = card_row(c.id, &s.id);
+        let shown = has_row(service.sessions.as_ref(), DESK_CHANNEL, &c.key.person, row);
+        Some(card_said(
+            shown.then_some(Delivered::Now),
+            ANSWERED_WITH,
+            self.desk.timezone(),
+        ))
     }
 
     /// Puts `s` in the DM of `c`'s person with `service` as their update
