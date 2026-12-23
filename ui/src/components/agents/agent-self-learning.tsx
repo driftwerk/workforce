@@ -36,7 +36,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { EmptyState } from "@/components/empty-state";
-import { useIdentities } from "@/hooks/use-identities";
+import { usePeople } from "@/hooks/use-identities";
 import {
   useAgentNode,
   useAgentNodes,
@@ -187,15 +187,15 @@ export function AgentSelfLearning({ agentId }: AgentSelfLearningProps) {
 
 function PlansSection({ agentId }: { agentId: string }) {
   const { data, isLoading, error } = useAgentPlans(agentId);
-  const { data: identitiesData } = useIdentities();
+  const { data: people } = usePeople();
   const deleteMutation = useDeletePlan(agentId);
   const runMutation = useRunPlan(agentId);
   const plans: Plan[] = useMemo(() => data?.plans ?? [], [data?.plans]);
   const identityName = useMemo(() => {
     const map = new Map<string, string>();
-    for (const i of identitiesData?.identities ?? []) map.set(i.id, i.display_name);
+    for (const i of people ?? []) map.set(i.id, i.display_name);
     return map;
-  }, [identitiesData?.identities]);
+  }, [people]);
   const [dialogPlan, setDialogPlan] = useState<Plan | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Plan | null>(null);
@@ -424,11 +424,8 @@ interface PlanDialogProps {
 
 function PlanDialog({ agentId, open, onOpenChange, plan }: PlanDialogProps) {
   const editing = plan !== null;
-  const { data: identitiesData, isLoading: identitiesLoading } = useIdentities();
-  const identities = useMemo(
-    () => identitiesData?.identities ?? [],
-    [identitiesData?.identities],
-  );
+  const { data: people, isLoading: identitiesLoading } = usePeople();
+  const identities = useMemo(() => people ?? [], [people]);
 
   const [name, setName] = useState("");
   const [body, setBody] = useState("");

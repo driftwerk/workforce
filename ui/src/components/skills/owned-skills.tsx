@@ -23,7 +23,7 @@ import {
   useSetSkillVisibility,
   useUninstallOwnedSkill,
 } from "@/hooks/use-owned-skills";
-import { useIdentities } from "@/hooks/use-identities";
+import { usePeople } from "@/hooks/use-identities";
 import type { OwnedSkillKind, OwnedSkillKinds } from "@/lib/api/owned-skills";
 import { apiErrorMessage } from "@/lib/api-error";
 import { visibilityChoices, visibilityLabel } from "@/lib/access";
@@ -100,7 +100,7 @@ function OwnedSkillRow<K extends OwnedSkillKind>({
   skill: OwnedSkillKinds[K];
 }) {
   const { summary, warning } = KIND_VIEWS[kind];
-  const identities = useIdentities();
+  const people = usePeople();
   const setVisibility = useSetSkillVisibility(kind);
   const uninstall = useUninstallOwnedSkill(kind);
   const refresh = useRefreshOwnedSkills(kind);
@@ -112,7 +112,7 @@ function OwnedSkillRow<K extends OwnedSkillKind>({
   const published = skill.visibility === "everyone";
   const VisibilityIcon = visibilityIcon(skill.visibility);
   const owner = skill.owner
-    ? identities.data?.identities.find((u) => u.id === skill.owner)
+    ? people.data?.find((u) => u.id === skill.owner)
     : undefined;
   const caution = warning?.(skill);
   const busy = setVisibility.isPending || uninstall.isPending;

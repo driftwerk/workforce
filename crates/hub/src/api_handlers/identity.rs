@@ -264,7 +264,7 @@ pub async fn list_identities(
     Query(query): Query<IdentityListQuery>,
     State(state): State<Arc<GatewayState>>,
 ) -> ApiResult<serde_json::Value> {
-    require_auth(&state, &headers)?;
+    require_roles_assign(&state, &headers).await?;
     let store = require_store(&state)?;
     let filter = identity_filter_from_query(&query);
     let identities = store
@@ -298,15 +298,63 @@ pub async fn list_identities(
     })))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct DirectoryQuery {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+/// `GET /api/identity/directory`: everyone's id and display name, for any
+/// signed-in person to pick from. It takes no search, since the store's also
+/// matches emails and would confirm one to whoever guesses it.
+pub async fn list_directory(
+    headers: axum::http::HeaderMap,
+    Query(query): Query<DirectoryQuery>,
+    State(state): State<Arc<GatewayState>>,
+) -> ApiResult<serde_json::Value> {
+    require_auth(&state, &headers)?;
+    let store = require_store(&state)?;
+    let filter = identity_filter_from_query(&IdentityListQuery {
+        limit: query.limit,
+        offset: query.offset,
+        search: None,
+    });
+    let people: Vec<serde_json::Value> = store
+        .list(&filter)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+        .iter()
+        .map(|person| {
+            serde_json::json!({
+                "id": person.id.to_string(),
+                "display_name": person.display_name,
+            })
+        })
+        .collect();
+    let total = store
+        .count_filtered(&filter)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+
+    Ok(Json(serde_json::json!({
+        "people": people,
+        "total": total,
+        "limit": filter.limit,
+        "offset": filter.offset,
+    })))
+}
+
+/// `GET /api/identities/{id}`: one identity in full, to the person themselves,
+/// a manager or admin, or whoever may assign roles.
 pub async fn get_identity(
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
 ) -> ApiResult<serde_json::Value> {
-    require_auth(&state, &headers)?;
-    let store = require_store(&state)?;
     let uuid = uuid::Uuid::parse_str(&id)
         .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid identity ID"))?;
+    if require_self_or_admin(&state, &headers, &uuid.to_string()).is_err() {
+        require_roles_assign(&state, &headers).await?;
+    }
+    let store = require_store(&state)?;
 
     let identity = store
         .get_by_id(uuid)
@@ -816,25 +864,23 @@ pub async fn remove_team_member(
     Ok(Json(serde_json::json!({ "status": "member_removed" })))
 }
 
+/// `POST /api/identity/teams/{id}/join-requests`: the caller asks to join.
 pub async fn request_join_team(
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
-    Json(req): Json<MemberRequest>,
 ) -> ApiResult<serde_json::Value> {
-    require_auth(&state, &headers)?;
+    let (applicant, _) = require_person(&state, &headers)?;
     let store = require_team_store(&state)?;
     let team_id =
         uuid::Uuid::parse_str(&id).map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid team ID"))?;
-    let identity_id = uuid::Uuid::parse_str(&req.identity_id)
-        .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid identity_id"))?;
 
     let mut team = store
         .get_team(team_id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Team not found"))?;
 
-    if !team.request_join(identity_id) {
+    if !team.request_join(applicant) {
         return Err(err(
             StatusCode::CONFLICT,
             "Already a member or request pending",

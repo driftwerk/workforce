@@ -7,7 +7,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { PageSkeleton } from "@/components/loading-skeleton";
 import { useIdentityTeam, useTeamMutation } from "@/hooks/use-teams";
-import { useIdentities } from "@/hooks/use-identities";
+import { usePeople } from "@/hooks/use-identities";
 import { useAgents } from "@/hooks/use-agents";
 import { CreateAgentDialog } from "@/components/agents/create-agent-dialog";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -39,29 +39,29 @@ function IdentityTeamDetail({
   onBack: () => void;
 }) {
   const mutations = useTeamMutation();
-  const { data: identitiesData } = useIdentities();
+  const { data: people } = usePeople();
   const [addSearch, setAddSearch] = useState("");
   const [showAddMember, setShowAddMember] = useState(false);
 
   const identityMap = useMemo(() => {
     const map: Record<string, string> = {};
-    for (const id of identitiesData?.identities ?? []) {
+    for (const id of people ?? []) {
       map[id.id] = id.display_name;
     }
     return map;
-  }, [identitiesData]);
+  }, [people]);
 
   const resolveName = (uuid: string) => identityMap[uuid] ?? uuid.slice(0, 8) + "...";
 
   const availableUsers = useMemo(() => {
     const memberSet = new Set(team.members);
-    return (identitiesData?.identities ?? [])
+    return (people ?? [])
       .filter((u) => !memberSet.has(u.id))
       .filter((u) =>
         !addSearch || u.display_name.toLowerCase().includes(addSearch.toLowerCase()) ||
         u.email?.toLowerCase().includes(addSearch.toLowerCase())
       );
-  }, [identitiesData, team.members, addSearch]);
+  }, [people, team.members, addSearch]);
 
   return (
     <div className="p-6 space-y-6">
@@ -119,7 +119,7 @@ function IdentityTeamDetail({
           {showAddMember && (
             <div className="rounded-md border p-3 space-y-2 bg-muted/30">
               <Input
-                placeholder="Search users by name or email..."
+                placeholder="Search people..."
                 value={addSearch}
                 onChange={(e) => setAddSearch(e.target.value)}
                 aria-label="Search users to add"

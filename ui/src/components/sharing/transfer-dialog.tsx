@@ -9,7 +9,8 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Combobox } from "@/components/permissions/combobox";
-import { useIdentities } from "@/hooks/use-identities";
+import { usePeople } from "@/hooks/use-identities";
+import { personOptions } from "@/lib/people";
 import { useAuthStore } from "@/stores/auth-store";
 import { useTransferOwner } from "@/hooks/use-shares";
 import { apiErrorMessage } from "@/lib/api-error";
@@ -64,7 +65,7 @@ export function TransferDialog({
   open,
   onOpenChange,
 }: TransferDialogProps) {
-  const identities = useIdentities();
+  const people = usePeople();
   const transfer = useTransferOwner(kind);
   // An administrator reaching past an owner keeps nothing themselves: the
   // grant is the outgoing owner's, so the wording has to name whose it is.
@@ -87,20 +88,18 @@ export function TransferDialog({
 
   const options = useMemo(
     () =>
-      (identities.data?.identities ?? [])
-        .filter((u) => u.id !== owner && u.status === "active")
-        .map((u) => ({
-          value: u.id,
-          label: u.display_name || u.email || u.id,
-          sub: u.email ?? undefined,
-        })),
-    [identities.data, owner],
+      personOptions(
+        (people.data ?? []).filter(
+          (u) => u.id !== owner && (u.status ?? "active") === "active",
+        ),
+      ),
+    [people.data, owner],
   );
 
   const chosen = options.find((o) => o.value === recipient);
   const recipientLabel = chosen?.label;
   // Two members can share a display name, so the line that asks for the
-  // confirmation names the address as well where there is one.
+  // confirmation names what tells them apart as well.
   const recipientNamed = chosen?.sub
     ? `${chosen.label} (${chosen.sub})`
     : recipientLabel;
@@ -160,9 +159,9 @@ export function TransferDialog({
               }}
               placeholder="Choose a member…"
               searchPlaceholder="Search people…"
-              emptyLabel="No other active members."
-              isLoading={identities.isLoading}
-              isError={identities.isError}
+              emptyLabel="No other members."
+              isLoading={people.isLoading}
+              isError={people.isError}
             />
             <label className="flex items-start gap-2 text-sm">
               <input

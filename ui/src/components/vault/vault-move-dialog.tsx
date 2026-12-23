@@ -15,7 +15,7 @@ import {
   type VaultEntryView,
   type VaultTier,
 } from "@/lib/api/vault";
-import { useIdentities } from "@/hooks/use-identities";
+import { usePeople } from "@/hooks/use-identities";
 import { useAuthStore } from "@/stores/auth-store";
 import { ApiError } from "@/lib/api-client";
 import { apiErrorMessage } from "@/lib/api-error";
@@ -56,7 +56,7 @@ export function VaultMoveDialog({
   const [userId, setUserId] = useState("");
   const [error, setError] = useState<{ message: string; conflict: boolean } | null>(null);
 
-  const { data: identitiesData } = useIdentities();
+  const { data: people } = usePeople();
   const currentUser = useAuthStore((s) => s.identity);
 
   const open = !!entry;
@@ -82,7 +82,7 @@ export function VaultMoveDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, entry?.path, entry?.tier]);
 
-  const identities = identitiesData?.identities ?? [];
+  const identities = people ?? [];
   const sortedIdentities = useMemo(() => {
     const list = [...identities];
     list.sort((a, b) => {

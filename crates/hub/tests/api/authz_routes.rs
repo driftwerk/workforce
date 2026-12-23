@@ -32,6 +32,7 @@ use workforce_hub::gateway::{router, GatewayState};
 use workforce_hub::store::Scope;
 use workforce_identity::sqlite::SqliteIdentityStore;
 use workforce_identity::store::IdentityStore;
+use workforce_identity::team::{Team, TeamStore};
 use workforce_identity::types::{Identity, IdentityRole, IdentityStatus};
 
 use crate::support::{token_for, GatewayParts, GATEWAY_TOKEN};
@@ -392,6 +393,134 @@ async fn roles_assign_identity_create_route_enforced() {
         Some(serde_json::json!({"display_name": "New User"})),
     )
     .await;
+}
+
+// ── Identity reads: the full roster, one identity, the directory ───────────
+
+#[tokio::test]
+async fn roles_assign_identity_list_route_enforced() {
+    assert_admin_route("GET", "/api/identities", None).await;
+}
+
+#[tokio::test]
+async fn an_identity_is_read_by_its_person_a_manager_or_an_admin_alone() {
+    let (state, fx) = state_with_fixtures();
+    let read = |reader: Option<String>, subject: &Identity| {
+        let path = format!("/api/identities/{}", subject.id);
+        let state = state.clone();
+        async move { get_json(state, &path, reader.as_deref()).await }
+    };
+
+    let (s, body) = read(Some(fx.token(&fx.member)), &fx.admin).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.get("email").is_none() && body.get("role").is_none());
+    let (s, body) = read(Some(fx.token(&fx.suspended_admin)), &fx.member).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    let (s, _) = read(None, &fx.member).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    for reader in [&fx.member, &fx.manager, &fx.admin] {
+        let (s, body) = read(Some(fx.token(reader)), &fx.member).await;
+        assert_eq!(s, StatusCode::OK, "{}: {body}", reader.display_name);
+        assert_eq!(body["id"], fx.member.id.to_string());
+    }
+    let (s, _) = read(Some(GATEWAY_TOKEN.to_string()), &fx.member).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_directory_tells_a_member_ids_and_names_and_nothing_else() {
+    let (state, fx) = state_with_fixtures();
+    let hidden = Identity::new("Hidden", IdentityRole::Member).with_email("hidden@example.com");
+    state
+        .identity_store
+        .as_ref()
+        .unwrap()
+        .create(&hidden)
+        .unwrap();
+    let member = fx.token(&fx.member);
+
+    let (s, body) = get_json(state.clone(), "/api/identity/directory", Some(&member)).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 5);
+    let people = body["people"].as_array().unwrap();
+    assert_eq!(people.len(), 5);
+    assert!(people.contains(&serde_json::json!({
+        "id": hidden.id.to_string(),
+        "display_name": "Hidden",
+    })));
+    for person in people {
+        let mut fields: Vec<_> = person.as_object().unwrap().keys().collect();
+        fields.sort();
+        assert_eq!(fields, ["display_name", "id"]);
+    }
+
+    let (_, searched) = get_json(
+        state.clone(),
+        "/api/identity/directory?search=hidden@example.com",
+        Some(&member),
+    )
+    .await;
+    assert_eq!(searched["total"], 5, "an email can't be looked up");
+    let (_, page) = get_json(
+        state.clone(),
+        "/api/identity/directory?limit=2&offset=4",
+        Some(&member),
+    )
+    .await;
+    assert_eq!(page["people"].as_array().unwrap().len(), 1);
+
+    let (s, _) = get_json(state, "/api/identity/directory", None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+// ── Team join requests are the caller's own ────────────────────────────────
+
+#[tokio::test]
+async fn a_request_to_join_a_team_is_filed_for_the_caller_whoever_the_body_names() {
+    let store = Arc::new(SqliteIdentityStore::in_memory().unwrap());
+    let alice = Identity::new("Alice", IdentityRole::Member);
+    let bob = Identity::new("Bob", IdentityRole::Member);
+    store.create(&alice).unwrap();
+    store.create(&bob).unwrap();
+    let team = Team::new("Ops".to_string(), alice.id);
+    store.create_team(&team).unwrap();
+    let state = GatewayParts {
+        teams: Some(store.clone()),
+        ..GatewayParts::new(
+            workforce_hub::agent_registry::AgentRegistry::from_parts(
+                HashMap::new(),
+                "default".to_string(),
+            ),
+            store.clone(),
+            shared_skills_dir(),
+        )
+    }
+    .state();
+    let path = format!("/api/identity/teams/{}/join-requests", team.id);
+    let outsider = Identity::new("Outsider", IdentityRole::Member);
+    let ask = |token: String| {
+        let (state, path) = (state.clone(), path.clone());
+        let body = serde_json::json!({ "identity_id": outsider.id.to_string() });
+        async move { status(state, "POST", &path, Some(&token), Some(body)).await }
+    };
+
+    assert_eq!(ask(token_for(&bob)).await, StatusCode::OK);
+    assert_eq!(
+        ask(GATEWAY_TOKEN.to_string()).await,
+        StatusCode::FORBIDDEN,
+        "the hub's own token is no one to join as"
+    );
+    let applicants: Vec<_> = store
+        .get_team(team.id)
+        .unwrap()
+        .unwrap()
+        .join_requests
+        .iter()
+        .map(|request| request.identity_id)
+        .collect();
+    assert_eq!(applicants, [bob.id]);
+    assert_eq!(ask(token_for(&bob)).await, StatusCode::CONFLICT);
 }
 
 // ── Over-gating guard: member-facing routes are NOT newly blocked ──────────

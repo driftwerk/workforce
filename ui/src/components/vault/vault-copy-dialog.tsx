@@ -15,7 +15,7 @@ import {
   type VaultCopyStatus,
   type VaultEntryView,
 } from "@/lib/api/vault";
-import { useIdentities } from "@/hooks/use-identities";
+import { usePeople } from "@/hooks/use-identities";
 import { useAuthStore } from "@/stores/auth-store";
 
 interface VaultCopyDialogProps {
@@ -47,7 +47,7 @@ export function VaultCopyDialog({
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [overwrite, setOverwrite] = useState(false);
 
-  const { data: identitiesData } = useIdentities();
+  const { data: people } = usePeople();
   const currentUser = useAuthStore((s) => s.identity);
 
   const open = !!entry;
@@ -59,7 +59,7 @@ export function VaultCopyDialog({
     setOverwrite(false);
   }, [open, entry?.path, entry?.tier]);
 
-  const identities = identitiesData?.identities ?? [];
+  const identities = people ?? [];
   const candidates = useMemo(
     () =>
       identities

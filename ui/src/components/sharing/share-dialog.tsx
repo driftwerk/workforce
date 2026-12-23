@@ -9,7 +9,8 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { MultiCombobox } from "@/components/permissions/combobox";
-import { useIdentities } from "@/hooks/use-identities";
+import { usePeople } from "@/hooks/use-identities";
+import { personOptions } from "@/lib/people";
 import { useIdentityTeams } from "@/hooks/use-teams";
 import { useDefShares, useSetDefShares } from "@/hooks/use-shares";
 import type {
@@ -58,7 +59,7 @@ export function ShareDialog({
   open,
   onOpenChange,
 }: ShareDialogProps) {
-  const identities = useIdentities();
+  const people = usePeople();
   const teams = useIdentityTeams();
   const sharesQuery = useDefShares(kind, open ? id : undefined, owner);
   const current = sharesQuery.data;
@@ -93,20 +94,16 @@ export function ShareDialog({
   }, [open, current]);
 
   const options = useMemo(() => {
-    const users = (identities.data?.identities ?? [])
-      .filter((u) => u.id !== owner)
-      .map((u) => ({
-        value: principalKey("user", u.id),
-        label: u.display_name || u.email || u.id,
-        sub: u.email ?? undefined,
-      }));
+    const users = personOptions(people.data ?? [])
+      .filter((u) => u.value !== owner)
+      .map((u) => ({ ...u, value: principalKey("user", u.value) }));
     const teamOptions = (teams.data?.teams ?? []).map((t) => ({
       value: principalKey("team", t.id),
       label: `${t.name} (team)`,
       sub: `${t.member_count} member${t.member_count === 1 ? "" : "s"}`,
     }));
     return [...users, ...teamOptions];
-  }, [identities.data, teams.data, owner]);
+  }, [people.data, teams.data, owner]);
 
   const labelFor = (key: string) =>
     options.find((o) => o.value === key)?.label ?? key;
@@ -149,8 +146,8 @@ export function ShareDialog({
                 onChange={setValues}
                 placeholder="Add people or teams…"
                 searchPlaceholder="Search people and teams…"
-                isLoading={identities.isLoading || teams.isLoading}
-                isError={identities.isError || teams.isError}
+                isLoading={people.isLoading || teams.isLoading}
+                isError={people.isError || teams.isError}
               />
               {values.length > 0 && (
                 <ul className="space-y-1">

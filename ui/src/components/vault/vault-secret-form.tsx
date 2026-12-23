@@ -18,7 +18,7 @@ import {
   type VaultEntryView,
 } from "@/hooks/use-vault";
 import { useAgents, useAgentVaultSet, useAgentVaultMove } from "@/hooks/use-agents";
-import { useIdentities } from "@/hooks/use-identities";
+import { usePeople } from "@/hooks/use-identities";
 import { useSetMySecret } from "@/hooks/use-my-settings";
 import { useAuthStore } from "@/stores/auth-store";
 import { apiErrorMessage } from "@/lib/api-error";
@@ -77,7 +77,7 @@ export function VaultSecretForm({
 
   const { data: catalogData } = useVaultCatalog();
   const catalog = useMemo(() => catalogData?.entries ?? [], [catalogData]);
-  const { data: identitiesData } = useIdentities();
+  const { data: people } = usePeople();
   const { data: agentsData } = useAgents();
   const memberAgents = useMemo(() => agentsData?.agents ?? [], [agentsData]);
   const currentUser = useAuthStore((s) => s.identity);
@@ -182,7 +182,7 @@ export function VaultSecretForm({
     );
   }, [catalog, isMember]);
 
-  const identities = identitiesData?.identities ?? [];
+  const identities = people ?? [];
   const sortedIdentities = useMemo(() => {
     const list = [...identities];
     list.sort((a, b) => {
