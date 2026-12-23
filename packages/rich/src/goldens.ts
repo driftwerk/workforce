@@ -390,6 +390,16 @@ export const WIDGET_GOLDEN_CASES: { name: string; input: unknown }[] = [
     },
   },
   {
+    name: "labels-trimmed-as-javascript-trims",
+    input: {
+      title: "\u{FEFF}",
+      parts: [
+        { feed: FEED, title: "\u{85}", view: { kind: "stat", value: "n", unit: "\u{FEFF}£\u{FEFF}" } },
+        { feed: FEED, view: { kind: "custom", html: "\u{85}" } },
+      ],
+    },
+  },
+  {
     name: "feed-id-lowercased",
     input: { parts: [{ feed: FEED.toUpperCase(), view: { kind: "text", text: "summary" } }] },
   },
@@ -445,6 +455,7 @@ export const WIDGET_GOLDEN_CASES: { name: string; input: unknown }[] = [
   { name: "error-flow-no-to", input: { parts: [{ feed: FEED, view: { kind: "flow", from: "a" } }] } },
   { name: "error-stages-no-state", input: { parts: [{ feed: FEED, view: { kind: "stages", name: "a" } }] } },
   { name: "error-custom-no-html", input: { parts: [{ feed: FEED, view: { kind: "custom", html: "  " } }] } },
+  { name: "error-custom-only-a-bom", input: { parts: [{ feed: FEED, view: { kind: "custom", html: "\u{FEFF} " } }] } },
   {
     name: "error-custom-too-long",
     input: { parts: [{ feed: FEED, view: { kind: "custom", html: "x".repeat(65537) } }] },

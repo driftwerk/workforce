@@ -200,6 +200,14 @@ export function RichHostProvider({ host, children }: { host: RichHost; children:
 
 export const useHost = (): HostHandle => useContext(HostContext);
 
+/** `children` drawn in the host around them, but with remote images as
+ *  links whatever it says: for text from outside, such as a feed's. */
+export function RemoteImagesAsLinks({ children }: { children: ReactNode }) {
+  const host = useHost();
+  const handle = useMemo((): HostHandle => ({ ...host, remoteImages: "link" }), [host]);
+  return <HostContext.Provider value={handle}>{children}</HostContext.Provider>;
+}
+
 /** Hand a blob to the browser as a download. */
 export function anchorDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);

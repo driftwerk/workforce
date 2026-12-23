@@ -751,6 +751,7 @@ impl Governed {
                 computer_gate: None,
                 arguments: ArgumentValidation::Off,
                 content_guard: None,
+                board_sync: false,
             }),
             Arc::new(ToolAccessSnapshot::default),
             None,
@@ -1637,6 +1638,57 @@ async fn the_list_says_what_each_item_is_wired_to_and_what_uses_it() {
     assert_eq!(chart["wired"][0]["name"], Value::Null);
     assert!(chart.get("spec").is_none());
     assert!(after.iter().any(|i| i.entry.id == shaped.id));
+}
+
+#[tokio::test]
+async fn a_widget_s_feeds_are_checked_again_as_it_is_published() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let base = saved(
+        store,
+        &Draft {
+            shared: true,
+            ..draft(ANN, "Base", counted())
+        },
+        0,
+    )
+    .await;
+    ops::publish(store, ANN, base.id, None, false)
+        .await
+        .unwrap();
+    let made = fx
+        .call(ANN, "library.save_widget", json!({ "name": "Chart", "shared": true, "parts": [{ "feed": base.id, "view": { "kind": "bars", "label": "day", "value": "n" } }] }))
+        .await;
+    assert!(made.success, "{:?}", made.error);
+    let id = Uuid::parse_str(made.output["item"]["id"].as_str().unwrap()).unwrap();
+
+    let mine = |items: &[ops::Listed]| {
+        items
+            .iter()
+            .find(|i| i.entry.id == base.id)
+            .map(|i| i.json(false)["mine"].clone())
+    };
+    let anns = ops::list(store, ANN, &Filter::default()).await.unwrap();
+    assert_eq!(mine(&anns), Some(json!(true)));
+    let bobs = ops::list(store, BOB, &Filter::default()).await.unwrap();
+    assert_eq!(mine(&bobs), Some(json!(false)));
+
+    saved(
+        store,
+        &Draft {
+            id: Some(base.id),
+            ..draft(ANN, "Base", counted())
+        },
+        1,
+    )
+    .await;
+    let unshared = ops::publish(store, ANN, id, None, false).await.unwrap_err();
+    assert!(String::from(unshared).contains("isn't shared"));
+
+    store.delete(ANN, base.id, at(2)).await.unwrap();
+    let gone = ops::publish(store, ANN, id, None, false).await.unwrap_err();
+    assert!(String::from(gone).contains("isn't one of yours"));
+    assert!(ops::publish(store, ANN, id, None, true).await.is_ok());
 }
 
 #[test]

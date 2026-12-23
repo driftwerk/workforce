@@ -1,12 +1,14 @@
 // A Library widget's parts, each its feed's frame drawn by its view in the
-// host's theme. Stats, bars, chips and text are drawn here; charts, tables and
-// diagrams by the rich blocks' own renderers, loaded as they are needed, and
-// custom code in its sandbox. An app's table parts can have their rows picked
-// or acted on. The widget's header is the host's to draw.
+// host's theme. Stats, bars, chips and text are drawn here, a remote image in
+// a feed's text only ever as a link; charts, tables and diagrams by the rich
+// blocks' own renderers, loaded as they are needed, and custom code in its
+// sandbox. An app's table parts can have their rows picked or acted on. The
+// widget's header is the host's to draw.
 
 import { lazy, Suspense, useMemo, type ReactNode } from "react";
 
 import type { RichFeatures } from "./fence";
+import { RemoteImagesAsLinks } from "./host";
 import { retryImport } from "./lazyRetry";
 import { RichMarkdown } from "./RichMarkdown";
 import { MAX_ROWS } from "./spec";
@@ -107,7 +109,9 @@ function Drawn({ shown, around }: { shown: Shown; around: Around }) {
     case "text":
       return (
         <div className="wf-widget-text">
-          <RichMarkdown text={shown.text} features={NO_BLOCKS} />
+          <RemoteImagesAsLinks>
+            <RichMarkdown text={shown.text} features={NO_BLOCKS} />
+          </RemoteImagesAsLinks>
         </div>
       );
     case "chart":
