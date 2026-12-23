@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use super::NeedsKind;
-use crate::crew::one_line;
+use crate::crew::{clip, one_line};
 use crate::open_item::{AskLayout, ClosedBy, NewItem, OpenKind, OUTSIDE_WHY, QUESTION_CHARS};
 
 /// The most characters of what a found thing says that its item keeps.
@@ -39,7 +39,8 @@ pub struct Found {
 impl Found {
     /// The item it opens for `boss`.
     pub fn item(&self, boss: &str) -> NewItem {
-        let mut new = NewItem::ask(boss, OpenKind::Ask, None, &one_line(&self.what, WHAT_CHARS));
+        let what = self.what.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut new = NewItem::ask(boss, OpenKind::Ask, None, &clip(&what, WHAT_CHARS));
         new.dedupe_key = self.key.clone();
         new.needs = Some(self.kind);
         new.source = Some(self.source.clone());
