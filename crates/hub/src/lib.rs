@@ -261,6 +261,7 @@ pub mod pricing_fetch;
 pub mod pricing_tools;
 pub use hub_core::profile;
 pub mod projects;
+pub(crate) mod quick_reply;
 pub mod rate_limit;
 pub mod reaction_tool;
 pub(crate) mod recent;

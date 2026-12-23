@@ -222,9 +222,15 @@ async fn attempt(service: &Arc<AgentService>, next: &NextTurn) -> eyre::Result<S
             )),
         )
         .await?;
-    let conducted = crate::live_turns::conduct(&mut live, service, progress, |mut rx| async move {
-        while rx.recv().await.is_some() {}
-    })
+    let quick =
+        crate::quick_reply::QuickTo::at(Arc::clone(service), &next.user, next.desk.target.clone());
+    let conducted = crate::live_turns::conduct(
+        &mut live,
+        service,
+        progress,
+        |mut rx| async move { while rx.recv().await.is_some() {} },
+        Some(quick),
+    )
     .await;
     match conducted.ending {
         Ending::Finished(result) => Ok(result?.response),

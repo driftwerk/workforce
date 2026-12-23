@@ -3752,6 +3752,13 @@ async fn handle_ws(
                                         let service = Arc::clone(&service);
                                         let (desk, stamp) = (desk.clone(), stamp.clone());
                                         let ran = content.clone();
+                                        let quick = desk.as_ref().map(|desk| {
+                                            crate::quick_reply::QuickTo::at(
+                                                Arc::clone(&service),
+                                                session_owner,
+                                                desk.target.clone(),
+                                            )
+                                        });
                                         tokio::spawn(async move {
                                             let forward = {
                                                 let (tx, sid) = (tx.clone(), sid.clone());
@@ -3769,7 +3776,7 @@ async fn handle_ws(
                                                 }
                                             };
                                             let conducted = crate::live_turns::conduct(
-                                                &mut live, &service, progress, forward,
+                                                &mut live, &service, progress, forward, quick,
                                             )
                                             .await;
                                             let end = desk.as_ref().map(|desk| {
