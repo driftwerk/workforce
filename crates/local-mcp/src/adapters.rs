@@ -33,7 +33,6 @@ use std::sync::Arc;
 use eyre::Result;
 use serde_json::Value;
 use tracing::{info, warn};
-use workforce_agent::tools::view::ApprovalView;
 use workforce_agent::tools::Tool;
 use workforce_common::secret::Secret;
 use workforce_common::settings::SecretStore;
@@ -82,43 +81,6 @@ impl AdapterHandle {
     /// one as a first-class MCP tool at startup.
     pub fn tools(&self) -> impl Iterator<Item = &Arc<dyn Tool>> {
         self.tools.values()
-    }
-
-    /// What a person is asked before `name`'s call with `input` runs, when
-    /// its tool holds the call for them: the call in words, then why.
-    pub fn held(&self, name: &str, input: &Value) -> Option<String> {
-        let tool = self.tools.get(name)?;
-        let reason = tool.approval_requirement_for(input)?;
-        let view = tool.approval_view(input).unwrap_or_else(|| {
-            ApprovalView::from_schema(name, tool.description(), &tool.input_schema(), input)
-        });
-        let action = view.action.sentence(1);
-        let mut letters = action.chars();
-        let asked = letters.next().map_or_else(String::new, |first| {
-            first.to_uppercase().chain(letters).collect()
-        });
-        Some(match view.summary().as_str() {
-            "" => format!("{asked}?\n\n{reason}"),
-            summary => format!("{asked}?\n{summary}\n\n{reason}"),
-        })
-    }
-
-    /// [`Self::call`], once `ask` has the person's yes to a call its tool
-    /// holds for them ([`Self::held`]).
-    pub async fn call_asking<F, Fut>(
-        &self,
-        name: &str,
-        input: Value,
-        ask: F,
-    ) -> Result<Value, String>
-    where
-        F: FnOnce(String) -> Fut,
-        Fut: std::future::Future<Output = Result<(), String>>,
-    {
-        if let Some(question) = self.held(name, &input) {
-            ask(question).await?;
-        }
-        self.call(name, input).await
     }
 
     /// Forward `input` to the named underlying tool and return its JSON
@@ -676,92 +638,6 @@ mod tests {
         let h = AdapterHandle::from_tools(Vec::new());
         let err = h.call("nope", Value::Null).await.unwrap_err();
         assert!(err.contains("not available"));
-    }
-
-    struct Deleting(Arc<std::sync::atomic::AtomicUsize>);
-
-    #[async_trait]
-    impl Tool for Deleting {
-        fn name(&self) -> &str {
-            "linear.issue_delete"
-        }
-        fn description(&self) -> &str {
-            "Delete an issue"
-        }
-        fn input_schema(&self) -> Value {
-            serde_json::json!({ "type": "object", "properties": { "id": { "type": "string" } } })
-        }
-        fn approval_requirement_for(&self, input: &Value) -> Option<String> {
-            (input["id"] != "draft").then(|| "Deleting an issue can't be undone.".to_string())
-        }
-        async fn execute(&self, _input: Value) -> Result<ToolResult> {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(ToolResult::success(
-                serde_json::json!({ "deleted": true }),
-                0,
-            ))
-        }
-    }
-
-    fn deleting() -> (AdapterHandle, Arc<std::sync::atomic::AtomicUsize>) {
-        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let tools: Vec<Arc<dyn Tool>> = vec![
-            Arc::new(Deleting(Arc::clone(&ran))),
-            Arc::new(StubTool {
-                name: "linear.issue_get",
-                output: serde_json::json!({ "ok": true }),
-            }),
-        ];
-        (AdapterHandle::from_tools(tools), ran)
-    }
-
-    #[test]
-    fn a_call_its_tool_holds_is_asked_about_in_words_with_why() {
-        let (h, _) = deleting();
-        let question = h
-            .held("linear.issue_delete", &serde_json::json!({ "id": "DW-1" }))
-            .unwrap();
-        assert!(
-            question.starts_with("Delete an issue in Linear?"),
-            "{question}"
-        );
-        assert!(question.contains("DW-1"), "{question}");
-        assert!(
-            question.ends_with("Deleting an issue can't be undone."),
-            "{question}"
-        );
-        assert!(h
-            .held("linear.issue_delete", &serde_json::json!({ "id": "draft" }))
-            .is_none());
-        assert!(h.held("linear.issue_get", &Value::Null).is_none());
-        assert!(h.held("nope", &Value::Null).is_none());
-    }
-
-    #[tokio::test]
-    async fn a_held_call_runs_only_once_the_person_says_yes() {
-        let (h, ran) = deleting();
-        let input = serde_json::json!({ "id": "DW-1" });
-        let refused = h
-            .call_asking("linear.issue_delete", input.clone(), |_| async {
-                Err("You didn't approve linear.issue_delete, so it did not run.".to_string())
-            })
-            .await
-            .unwrap_err();
-        assert!(refused.contains("did not run"), "{refused}");
-        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let out = h
-            .call_asking("linear.issue_delete", input, |_| async { Ok(()) })
-            .await
-            .unwrap();
-        assert_eq!(out, serde_json::json!({ "deleted": true }));
-        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let read = h
-            .call_asking("linear.issue_get", Value::Null, |_| async {
-                panic!("a call no tool holds is never asked about")
-            })
-            .await
-            .unwrap();
-        assert_eq!(read, serde_json::json!({ "ok": true }));
     }
 
     // ── Stub SecretStore for config-builder tests ──

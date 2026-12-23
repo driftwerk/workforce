@@ -20,11 +20,6 @@ use crate::gateway::GatewayState;
 
 use super::errors::ApiError;
 
-/// What a rule added here reaches, said with every answer that adds one.
-pub const RUNTIME_RULE_REACH: &str = "This rule holds on this hub process's default agent only, \
-     until it restarts. For a rule every replica and agent keeps, put it in a policy file and \
-     point the hub's `hub.policy_path` at it.";
-
 // ── Query / Body types ────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
@@ -118,7 +113,6 @@ pub async fn policy_create_rule(
     Ok(Json(serde_json::json!({
         "added": name,
         "total_rules": service.policy.rule_count(),
-        "reach": RUNTIME_RULE_REACH,
     })))
 }
 
@@ -157,9 +151,7 @@ pub async fn policy_update_rule(
     service.policy.add_rules(vec![rule]);
 
     info!(rule = %name, "Policy rule updated via API");
-    Ok(Json(
-        serde_json::json!({ "updated": name, "reach": RUNTIME_RULE_REACH }),
-    ))
+    Ok(Json(serde_json::json!({ "updated": name })))
 }
 
 /// DELETE /api/policy/rules/{name} — Remove a mutable policy rule.
@@ -348,7 +340,6 @@ pub async fn policy_approve_proposal(
     Ok(Json(serde_json::json!({
         "approved": id,
         "permission_rule_id": materialised,
-        "reach": RUNTIME_RULE_REACH,
     })))
 }
 
