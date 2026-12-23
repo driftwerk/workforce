@@ -66,7 +66,8 @@ pub(crate) use wire::query_tools;
 pub(crate) use wire::services;
 pub use wire::{
     bind_evaluator, code_vector_breaker, code_vector_status, create_service, maintenance_runner,
-    rebind_tools, register_tools, set_maintenance_runner, start_background, VectorUpkeep,
+    maintenance_schedule, rebind_tools, register_tools, set_maintenance_runner,
+    set_maintenance_schedule, start_background, VectorUpkeep,
 };
 pub use workforce_knowledge_service::{
     code_graph_path, knowledge_dirs, FillPace, FillRun, KnowledgeService, RepoVectors,

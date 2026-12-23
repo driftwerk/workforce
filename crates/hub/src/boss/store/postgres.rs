@@ -1054,20 +1054,29 @@ impl BossStore for PostgresBossStore {
     }
 
     async fn regive(&self, conversation: Uuid, from: &str, to: &str) -> Result<u64> {
-        self.changed(
-            "UPDATE inbox SET state = 'given', given_turn = $3, done_at = NULL \
-             WHERE conversation = $1 AND state = 'done' AND kind = 'person' \
-             AND (given_turn = $2 OR starts_with(given_turn, $2 || ':'))",
-            &[&conversation, &from, &to],
-        )
-        .await
+        let words: Vec<bool> = self
+            .many(
+                "UPDATE inbox SET given_turn = $3, \
+                 state = CASE kind WHEN 'person' THEN 'given' ELSE state END, \
+                 done_at = CASE kind WHEN 'person' THEN NULL ELSE done_at END \
+                 WHERE conversation = $1 AND state = 'done' \
+                 AND (given_turn = $2 OR starts_with(given_turn, $2 || ':')) \
+                 RETURNING kind = 'person'",
+                &[&conversation, &from, &to],
+                |row| Ok(row.try_get(0)?),
+            )
+            .await?;
+        Ok(u64::try_from(words.into_iter().filter(|w| *w).count())?)
     }
 
     async fn release(&self, conversation: Uuid, turn: Option<&str>) -> Result<u64> {
         self.changed(
-            "UPDATE inbox SET state = 'pending', given_turn = NULL, given_at = NULL \
-             WHERE conversation = $1 AND state = 'given' AND ($2::text IS NULL OR given_turn = $2)",
-            &[&conversation, &turn],
+            "UPDATE inbox SET state = 'pending', given_turn = NULL, given_at = NULL, \
+             done_at = NULL \
+             WHERE conversation = $1 AND (state = 'given' OR right(given_turn, length($3::text)) = $3::text) \
+             AND given_turn IN (SELECT given_turn FROM inbox \
+             WHERE conversation = $1 AND state = 'given' AND ($2::text IS NULL OR given_turn = $2))",
+            &[&conversation, &turn, &crate::boss::newer_word::ANSWERING],
         )
         .await
     }
@@ -1099,8 +1108,13 @@ impl BossStore for PostgresBossStore {
             .get()
             .await?
             .query_one(
-                "SELECT EXISTS (SELECT 1 FROM inbox WHERE conversation = $1 \
-                 AND kind = 'person' AND (given_turn = $2 OR starts_with(given_turn, $2 || ':')))",
+                "SELECT COALESCE(bool_and(w.kind = 'person' AND (w.gives <= 1 OR NOT EXISTS \
+                 (SELECT 1 FROM inbox n WHERE n.conversation = $1 AND n.kind <> 'person' \
+                 AND ((n.state = 'pending' AND n.gives > 0) \
+                 OR (n.gives > 1 AND n.given_at >= w.recorded_at) \
+                 OR (n.gives > 0 AND n.given_at IS NULL AND n.done_at >= w.recorded_at))))), false) \
+                 FROM inbox w WHERE w.conversation = $1 \
+                 AND (w.given_turn = $2 OR starts_with(w.given_turn, $2 || ':'))",
                 &[&conversation, &turn],
             )
             .await?

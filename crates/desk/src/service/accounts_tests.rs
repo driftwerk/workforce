@@ -87,8 +87,9 @@ fn claude(dir: &Path) -> PathBuf {
                again=$(sh -c 'cat <&3' 2>/dev/null)\n\
                env > '{d}/envtmp-'$$\n\
                echo \"TOKEN_ON_FD=$t\" >> '{d}/envtmp-'$$; echo \"CHILD_READ=$again\" >> '{d}/envtmp-'$$\n\
-               mv '{d}/envtmp-'$$ '{d}/env-'$$\n\
-               echo \"$@\" > '{d}/args-'$$; [ -n \"$IGNORE_HUP\" ] && trap '' HUP; exec sleep 60 ;;\n\
+               echo \"$@\" > '{d}/argstmp-'$$; mv '{d}/argstmp-'$$ '{d}/args-'$$\n\
+               [ -n \"$IGNORE_HUP\" ] && trap '' HUP\n\
+               mv '{d}/envtmp-'$$ '{d}/env-'$$; exec sleep 60 ;;\n\
              esac\n"
         ),
     )
@@ -141,7 +142,8 @@ fn session(dir: &Path, account: Option<Option<Uuid>>) -> NewSession {
 }
 
 /// What the stand-in CLI wrote of session `id`'s latest start: its
-/// environment and its arguments.
+/// environment and its arguments, which are there whole before its
+/// environment is.
 async fn started(dir: &Path, id: Uuid, after: usize) -> (BTreeMap<String, String>, String) {
     let hook = format!("/hook/{id}/");
     for _ in 0..400 {
@@ -162,14 +164,7 @@ async fn started(dir: &Path, id: Uuid, after: usize) -> (BTreeMap<String, String
                     .to_string_lossy()
                     .replace("env-", "args-"),
             );
-            let mut args = String::new();
-            for _ in 0..40 {
-                if let Ok(a) = std::fs::read_to_string(&args_path) {
-                    args = a;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
+            let args = std::fs::read_to_string(&args_path).unwrap();
             let env = env
                 .lines()
                 .filter_map(|l| l.split_once('='))

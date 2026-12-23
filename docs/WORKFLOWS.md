@@ -448,7 +448,7 @@ Deliveries are verified before any work starts. For these sources the operator h
 
 - A delivery whose signature matches none of the held secrets, for a source the operator holds a secret for, is refused with `401` and logged at warn with the source and the client address (the `X-Forwarded-For` client when the connection comes from a trusted proxy).
 - A verified delivery is acknowledged with `200` and starts only the workflows whose trigger secret signed it.
-- A GitHub `push` re-indexes the knowledge base only when its delivery verified under a secret the operator holds. With none held, pushes are acknowledged, re-index nothing, and log a warning naming the vault key to set.
+- A GitHub `push` requests a re-index of the knowledge base (one pass per burst of pushes) only when its delivery verified under a secret the operator holds. With none held, pushes are acknowledged, re-index nothing, and log a warning naming the vault key to set.
 - Sources without a signing scheme, and deliveries that verify under no held secret, are acknowledged with `200` and start nothing.
 
 At most 64 verified deliveries are dispatched at once; past that the hub answers `503`. Linear and HubSpot retry a `503`; GitHub does not, so redeliver a refused GitHub delivery from the hook's Recent Deliveries. Linear retries a `401` too and may disable a hook that keeps failing, so set the hook's signing secret in the hub before pointing a Linear hook at it.
