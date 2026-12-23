@@ -386,9 +386,10 @@ impl TeamStore for SqliteIdentityStore {
         let members = serde_json::to_string(&team.members)?;
         let join_requests = serde_json::to_string(&team.join_requests)?;
         conn.execute(
-            "UPDATE teams SET name = ?1, members = ?2, join_requests = ?3, updated_at = ?4 WHERE id = ?5",
+            "UPDATE teams SET name = ?1, creator_id = ?2, members = ?3, join_requests = ?4, updated_at = ?5 WHERE id = ?6",
             params![
                 team.name,
+                team.creator_id.to_string(),
                 members,
                 join_requests,
                 team.updated_at.to_rfc3339(),
@@ -1154,6 +1155,17 @@ mod tests {
         let retrieved = store.get_team(team.id).unwrap().unwrap();
         assert!(retrieved.join_requests.is_empty());
         assert!(retrieved.has_member(applicant));
+    }
+
+    #[test]
+    fn team_update_keeps_a_new_creator() {
+        let store = make_store();
+        let mut team = Team::new("Ops", Uuid::new_v4());
+        store.create_team(&team).unwrap();
+        team.creator_id = Uuid::new_v4();
+        store.update_team(&team).unwrap();
+        let retrieved = store.get_team(team.id).unwrap().unwrap();
+        assert_eq!(retrieved.creator_id, team.creator_id);
     }
 
     #[test]

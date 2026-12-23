@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use eyre::Result;
 use tracing::{debug, info, warn};
-use workforce_core::policy::{PolicyContext, PolicyRequest};
 use workforce_core::types::AgentId;
 pub use workforce_core::types::StreamDiscardReason;
 use workforce_policy::engine::PolicyEngine;
@@ -2292,7 +2291,7 @@ pub(crate) fn with_loaded(message: LlmMessage, loads: &HashMap<String, Loaded>) 
 
 /// Who asks and in which session, when the current scope can route an
 /// approval at all: a call with neither is always self-serve.
-fn routing_scope() -> Option<(String, String)> {
+pub fn routing_scope() -> Option<(String, String)> {
     Some((
         task_local_value(&CURRENT_USER_ID, false)?,
         task_local_value(&CURRENT_SESSION_KEY, false)?,
@@ -4169,17 +4168,14 @@ impl AgentRunner {
     /// Whether policy, as it stands now, denies `tool_name` with `input`: the
     /// check for a call decided earlier and run only now.
     fn denied_now(&self, tool_name: &str, input: &serde_json::Value) -> bool {
-        let request = PolicyRequest {
-            agent_id: self.config.agent_id.clone(),
-            tool_name: tool_name.to_string(),
-            parameters: input.clone(),
-            context: PolicyContext {
-                node_id: None,
-                team_id: self.config.team_id.clone(),
-                task_id: None,
-                role: self.config.role.clone(),
-            },
-        };
+        let request = crate::tools::dispatch::policy_request(
+            self.config.agent_id.clone(),
+            self.config.team_id.clone(),
+            self.config.role.clone(),
+            &self.tools,
+            tool_name,
+            input,
+        );
         apply_cascade_gate(
             &ToolGates::from(&self.config),
             self.policy.evaluate(&request),

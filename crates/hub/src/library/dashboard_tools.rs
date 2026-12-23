@@ -420,7 +420,7 @@ impl Tool for DashboardTool {
                 "dashboard": dashboard,
                 "area": area,
                 "side": { "type": "string", "enum": ["left", "right", "top", "bottom"], "description": "Split `area`, giving this side to the item" },
-                "version": { "type": "integer", "description": "Always show this version, not the published one" }
+                "version": { "type": "integer", "minimum": 1, "description": "Always show this version, not the published one" }
             }, "required": ["item"] }),
             Op::Remove => json!({ "type": "object", "properties": {
                 "dashboard": dashboard,

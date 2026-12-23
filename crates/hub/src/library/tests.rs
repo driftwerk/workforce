@@ -338,6 +338,20 @@ async fn contract(store: &dyn LibraryStore) {
             .is_empty(),
         "a draft saved while its published version is fetched keeps that fetch's lease"
     );
+    let link = feed::Link {
+        hub: "team-example-com".into(),
+        feed: Uuid::new_v4(),
+    };
+    let linked = saved(store, &draft(ANN, "Linked", feed::linked_spec(&link)), 15).await;
+    store.watch(&[linked.id], ANN, at(40)).await.unwrap();
+    assert!(
+        store
+            .take_due(at(16), TimeDelta::minutes(2), 8)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a linked feed is read by Desk on its own hub, never fetched here"
+    );
     store.forget(ANN).await.unwrap();
     assert_eq!(store.held(ANN).await.unwrap(), 0);
 }
@@ -659,6 +673,7 @@ impl Governed {
                 computer_gate: None,
                 arguments: ArgumentValidation::Off,
                 content_guard: None,
+                board_sync: false,
             }),
             Arc::new(ToolAccessSnapshot::default),
             None,
@@ -1097,7 +1112,7 @@ async fn the_tools_need_a_person_and_change_nothing_on_this_computer() {
         );
         let reads = matches!(
             tool.name(),
-            "library.list" | "library.get" | "library.preview_feed"
+            "library.list" | "library.get" | "library.preview_feed" | "library.show"
         );
         assert_eq!(
             tool.reach(&json!({})) == Some(Reach::Reads),
@@ -2354,4 +2369,318 @@ fn the_dashboard_tools_change_nothing_on_this_computer() {
             tool.name()
         );
     }
+}
+
+/// A published widget of Ann's over a feed of hers, both shared when
+/// `shared`.
+async fn a_shown_widget(fx: &Fixture, shared: bool) -> (Uuid, Entry) {
+    let store = fx.store.as_ref();
+    let feed = saved(
+        store,
+        &Draft {
+            shared,
+            ..draft(ANN, "Daily count", counted())
+        },
+        0,
+    )
+    .await;
+    let widget = saved(
+        store,
+        &Draft {
+            kind: Kind::Widget,
+            shared,
+            ..draft(ANN, "Daily [chart]", a_widget(feed.id, "day"))
+        },
+        1,
+    )
+    .await;
+    let widget = store
+        .publish(ANN, widget.id, Some(1), at(2))
+        .await
+        .unwrap()
+        .unwrap();
+    (feed.id, widget)
+}
+
+#[tokio::test]
+async fn an_item_is_shown_by_a_line_desk_draws_and_elsewhere_by_its_name() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let (feed, widget) = a_shown_widget(&fx, false).await;
+    let newer = saved(
+        store,
+        &Draft {
+            id: Some(widget.id),
+            kind: Kind::Widget,
+            ..draft(ANN, "Daily [chart]", a_widget(feed, "n"))
+        },
+        3,
+    )
+    .await;
+    assert_eq!(newer.head, 2);
+
+    let shown = inline::show(store, ANN, widget.id, None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        shown["line"],
+        json!(format!(
+            "::widget[Daily \\[chart\\]]{{id={} v=2}}",
+            widget.id
+        ))
+    );
+    let pinned = inline::show(store, ANN, widget.id, Some(1), true)
+        .await
+        .unwrap();
+    assert!(pinned["line"].as_str().unwrap().ends_with(" v=1}"));
+    assert!(matches!(
+        inline::show(store, ANN, widget.id, Some(3), true).await,
+        Err(ops::Refusal::Invalid(said)) if said.contains("no version 3")
+    ));
+    assert!(matches!(
+        inline::show(store, ANN, feed, None, true).await,
+        Err(ops::Refusal::Invalid(said)) if said.contains("a feed, which a widget shows")
+    ));
+    assert!(matches!(
+        inline::show(store, BOB, widget.id, None, true).await,
+        Err(ops::Refusal::Missing(_))
+    ));
+
+    let outside = fx
+        .call(ANN, "library.show", json!({ "id": widget.id }))
+        .await;
+    assert!(outside.success, "{:?}", outside.error);
+    assert_eq!(
+        outside.output["line"],
+        json!(format!(
+            "Daily [chart] (in the Library in Desk: desk://library/{})",
+            widget.id
+        ))
+    );
+    assert!(outside.output["said"]
+        .as_str()
+        .unwrap()
+        .contains("isn't in Desk"));
+}
+
+#[test]
+fn a_directive_s_label_stays_on_one_line_with_its_brackets_escaped() {
+    let entry = Entry {
+        id: Uuid::nil(),
+        owner: ANN.into(),
+        kind: Kind::App,
+        name: "Bank \\ lines\n[sorted]".into(),
+        description: String::new(),
+        shared: false,
+        agent: "atlas".into(),
+        head: 4,
+        published: None,
+        created_at: at(0),
+        updated_at: at(0),
+    };
+    assert_eq!(
+        inline::line(&entry, 4, true),
+        format!(
+            "::app[Bank \\\\ lines \\[sorted\\]]{{id={} v=4}}",
+            Uuid::nil()
+        )
+    );
+}
+
+#[tokio::test]
+async fn others_are_shown_what_is_published_and_its_owner_the_version_asked() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let (feed, widget) = a_shown_widget(&fx, true).await;
+    saved(
+        store,
+        &Draft {
+            id: Some(widget.id),
+            kind: Kind::Widget,
+            shared: true,
+            ..draft(ANN, "Daily [chart]", a_widget(feed, "n"))
+        },
+        3,
+    )
+    .await;
+
+    let theirs = ops::view(store, BOB, widget.id, Some(2)).await.unwrap();
+    assert_eq!(theirs["entry"]["mine"], false);
+    assert_eq!(theirs["shown"]["version"], 1);
+    assert_eq!(theirs["shown"]["spec"]["parts"][0]["view"]["x"], "day");
+    let shown = inline::show(store, BOB, widget.id, Some(2), true)
+        .await
+        .unwrap();
+    assert!(shown["line"].as_str().unwrap().ends_with(" v=1}"));
+
+    let own = ops::view(store, ANN, widget.id, Some(2)).await.unwrap();
+    assert_eq!(own["entry"]["mine"], true);
+    assert_eq!(own["shown"]["version"], 2);
+    assert_eq!(own["shown"]["spec"]["parts"][0]["view"]["x"], "n");
+    assert!(ops::view(store, ANN, widget.id, None).await.unwrap()["shown"].is_null());
+}
+
+fn a_copy(hub: &str, feed: Uuid) -> inline::CopyAsk {
+    inline::CopyAsk {
+        hub: hub.into(),
+        name: "Release pipeline".into(),
+        description: "Each stage of the release".into(),
+        spec: json!({
+            "title": "Hub release",
+            "parts": [
+                { "feed": feed, "view": { "kind": "stages", "name": "stage", "state": "state" } },
+                { "feed": feed, "view": { "kind": "text", "text": "stage" } }
+            ],
+            "actions": [{ "name": "retry", "tool": "github.rerun" }]
+        }),
+        feeds: vec![inline::CopiedFeed {
+            id: feed,
+            name: "Release stages".into(),
+        }],
+    }
+}
+
+#[tokio::test]
+async fn a_copy_links_its_feeds_to_their_hub_which_this_hub_never_fetches() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let theirs = Uuid::new_v4();
+
+    let copied = inline::copy(store, ANN, a_copy("team-example-com", theirs))
+        .await
+        .unwrap();
+    assert_eq!(
+        (copied.kind, copied.status()),
+        (Kind::Widget, Status::Draft)
+    );
+    assert!(!copied.shared);
+    let items = ops::list(store, ANN, &Filter::default()).await.unwrap();
+    let linked = items.iter().find(|i| i.entry.kind == Kind::Feed).unwrap();
+    assert_eq!(linked.entry.name, "Release stages");
+    assert_eq!(linked.entry.status(), Status::Published);
+    assert_eq!(
+        linked.json(true)["wired"],
+        json!([{ "kind": "linked", "hub": "team-example-com", "feed": theirs }])
+    );
+    let widget = items.iter().find(|i| i.entry.id == copied.id).unwrap();
+    assert_eq!(widget.spec["parts"][0]["feed"], json!(linked.entry.id));
+    assert_eq!(widget.spec["parts"][1]["feed"], json!(linked.entry.id));
+    assert!(widget.spec.get("actions").is_none());
+    assert_eq!(
+        widget.wired[0]["linked"],
+        json!({ "hub": "team-example-com", "feed": theirs })
+    );
+
+    store
+        .watch(&[linked.entry.id], ANN, Utc::now() + TimeDelta::minutes(2))
+        .await
+        .unwrap();
+    let board = ops::new_dashboard(store, ANN, "Team", dashboard::preset("one").unwrap())
+        .await
+        .unwrap();
+    let area = board.areas[0].id.clone();
+    ops::save_dashboard(
+        store,
+        ANN,
+        Some((board.id, board.revision)),
+        board.plan().placing(here(&area, copied.id)),
+    )
+    .await
+    .unwrap();
+    let fetched = watched(store, ANN, "Fetched", counted()).await;
+    let due: Vec<Uuid> = store
+        .take_due(Utc::now(), TimeDelta::minutes(2), 8)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| d.entry.id)
+        .collect();
+    assert_eq!(due, vec![fetched.id]);
+
+    let again = inline::copy(store, ANN, a_copy("team-example-com", theirs))
+        .await
+        .unwrap();
+    assert_eq!(again.name, "Release pipeline (2)");
+    let feeds = store
+        .list(
+            ANN,
+            &Filter {
+                kind: Some(Kind::Feed),
+                ..Filter::default()
+            },
+            200,
+        )
+        .await
+        .unwrap();
+    assert_eq!(feeds.len(), 2);
+    assert!(ops::publish(store, ANN, linked.entry.id, None, false)
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn a_copy_is_of_a_widget_from_another_hub_and_names_each_feed() {
+    let store = MemoryLibrary::default();
+    let feed = Uuid::new_v4();
+    for (hub, said) in [
+        ("local", "on this hub already"),
+        ("Team Hub", "can't name a hub"),
+    ] {
+        assert!(matches!(
+            inline::copy(&store, ANN, a_copy(hub, feed)).await,
+            Err(ops::Refusal::Invalid(s)) if s.contains(said)
+        ));
+    }
+    let not_a_widget = inline::CopyAsk {
+        spec: json!({ "parts": [] }),
+        ..a_copy("team-example-com", feed)
+    };
+    assert!(matches!(
+        inline::copy(&store, ANN, not_a_widget).await,
+        Err(ops::Refusal::Invalid(s)) if s.contains("isn't a widget")
+    ));
+    assert!(store
+        .list(ANN, &Filter::default(), 200)
+        .await
+        .unwrap()
+        .is_empty());
+    let unnamed = inline::CopyAsk {
+        feeds: vec![inline::CopiedFeed {
+            id: feed,
+            name: "  ".into(),
+        }],
+        ..a_copy("team-example-com", feed)
+    };
+    inline::copy(&store, ANN, unnamed).await.unwrap();
+    let feeds = Filter {
+        kind: Some(Kind::Feed),
+        ..Filter::default()
+    };
+    let listed = store.list(ANN, &feeds, 200).await.unwrap();
+    assert_eq!(listed[0].name, "A feed from team-example-com");
+}
+
+#[tokio::test]
+async fn a_linked_feed_is_made_only_by_a_copy_and_is_never_an_input() {
+    let fx = fixture();
+    let store = fx.store.as_ref();
+    let linked = feed::linked_spec(&feed::Link {
+        hub: "team-example-com".into(),
+        feed: Uuid::new_v4(),
+    });
+    let mut asked = linked.clone();
+    asked["name"] = json!("Sneaky");
+    let refused = fx.call(ANN, "library.define_feed", asked).await;
+    assert!(refused.error.unwrap().contains("made by copying a widget"));
+
+    let kept = saved(store, &draft(ANN, "Linked", linked), 0).await;
+    let on = json!({ "source": { "tool": "fake.read", "inputs": { "x": kept.id } } });
+    let tools = fx.parts.runner.tools("atlas").unwrap();
+    let parsed = feed::parse(&on).unwrap();
+    assert!(
+        feed::checked(store, &tools, &|_: &str| None, ANN, None, &parsed)
+            .await
+            .unwrap_err()
+            .contains("can't be an input")
+    );
 }

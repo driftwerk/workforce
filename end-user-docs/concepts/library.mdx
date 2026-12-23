@@ -109,6 +109,24 @@ under **Dashboards**.
 An item shown on a dashboard can't be deleted from the Library unless you
 ask for it anyway; the dashboard then says it was removed.
 
+## In a conversation
+
+Any agent can show one of your widgets or apps right in its reply, live:
+the boss Desk, your other agents, and agents on the other hubs you talk to
+through Desk. Desk draws it with its data from the hub the conversation is
+on, as you, so it shows only what that hub lets you see there, and a remote
+agent can show only its own hub's items. When that hub can't be reached, the
+card keeps what it last showed, greyed, and says when it's from; it catches
+up by itself once the hub is back.
+
+From the card you can open it in the Library, add it to a dashboard, or
+**copy it to your Library**. A copy is a draft of your own, and each feed it shows becomes a
+**linked feed**: Desk reads its data from the hub it came from, as you, and
+your own hub never fetches it, so no hub ever reads another hub's data.
+
+Outside Desk, as in Slack, the agent says the item's name and where to find
+it in the Library instead.
+
 ## Drafts and versions
 
 Every save keeps a new version. An item is a **draft** until it's published.
@@ -130,6 +148,7 @@ the item is published again.
 | `dashboard.save` | Makes a dashboard, or renames one, lays it out anew or sets its theme. |
 | `dashboard.place` | Shows a widget or app in an area, a new area or the first free one. |
 | `dashboard.remove` | Takes an item off a dashboard. |
+| `library.show` | Gives the line that shows a widget or an app in the conversation. |
 
 Every call belongs to the person whose conversation it's in. Agents can see
 only that person's items and dashboards, and the items shared with everyone

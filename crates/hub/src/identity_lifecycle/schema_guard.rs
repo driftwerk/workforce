@@ -127,6 +127,12 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     ),
     (
         "common",
+        "knowledge_pass_slot",
+        "claimed_by",
+        NotPersonal(INSTANCE),
+    ),
+    (
+        "common",
         "workflow_defs",
         "owner_identity_id",
         By(C::Definitions),
