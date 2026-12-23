@@ -107,16 +107,16 @@ pub async fn show(
 
 /// One feed of a copied widget, as the hub it's on names it.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CopiedFeed {
     pub id: Uuid,
     pub name: String,
-    #[serde(default)]
-    pub description: String,
 }
 
 /// A widget, or an app's widget, that Desk was shown on hub `hub`, to be
 /// kept in the person's own Library.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CopyAsk {
     pub hub: String,
     pub name: String,
@@ -176,7 +176,7 @@ async fn linked_feed(
     store: &dyn LibraryStore,
     owner: &str,
     link: Link,
-    named: Option<&CopiedFeed>,
+    named: Option<&str>,
     feeds: &mut Vec<(Entry, Value)>,
 ) -> Result<Uuid, Refusal> {
     if let Some((had, _)) = feeds
@@ -185,9 +185,9 @@ async fn linked_feed(
     {
         return Ok(had.id);
     }
-    let name = named.map_or_else(
+    let name = named.map(str::trim).filter(|n| !n.is_empty()).map_or_else(
         || format!("A feed from {}", link.hub),
-        |f| f.name.trim().chars().take(ops::MAX_NAME).collect(),
+        |n| n.chars().take(ops::MAX_NAME).collect(),
     );
     let spec = feed::linked_spec(&link);
     let draft = Draft {
@@ -195,9 +195,7 @@ async fn linked_feed(
         owner: owner.to_string(),
         kind: Kind::Feed,
         name: free_name(&name, &names(feeds)),
-        description: named
-            .map(|f| f.description.chars().take(ops::MAX_DESCRIPTION).collect())
-            .unwrap_or_default(),
+        description: String::new(),
         shared: false,
         agent: COPIED_BY.into(),
         spec: spec.clone(),
@@ -229,7 +227,11 @@ pub async fn copy(store: &dyn LibraryStore, owner: &str, copy: CopyAsk) -> Resul
             hub: copy.hub.clone(),
             feed: theirs,
         };
-        let named = copy.feeds.iter().find(|f| f.id == theirs);
+        let named = copy
+            .feeds
+            .iter()
+            .find(|f| f.id == theirs)
+            .map(|f| f.name.as_str());
         let ours = linked_feed(store, owner, link, named, &mut feeds).await?;
         linked.insert(theirs, ours);
     }

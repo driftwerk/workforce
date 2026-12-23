@@ -159,9 +159,9 @@ const DELETE: &str = "Remove an item from the person's Library, by its id. Its d
 
 const SHOW: &str = "Show one of the person's widgets or apps right here in the conversation, \
 live: this gives the line to put in your reply, on a line of its own and exactly as it is, and \
-Desk draws the item there with its data, which the person can add to a dashboard or copy into \
-their own Library. Pass the item's `id`, and `version` to show one other than its latest. Where \
-the conversation isn't in Desk, the line is the item's name and where to find it.";
+Desk draws the item there with its data, which the person can copy into their own Library. \
+Pass the item's `id`, and `version` to show one other than its latest. Where the conversation \
+isn't in Desk, the line is the item's name and where to find it.";
 
 fn kind_schema() -> Value {
     json!({ "type": "string", "enum": ["feed", "widget", "app"] })
@@ -576,7 +576,7 @@ impl Tool for LibraryTool {
             Op::SaveWidget => widget_schema(),
             Op::Show => json!({ "type": "object", "properties": {
                 "id": id,
-                "version": { "type": "integer", "description": "The version to show; its latest when left out" }
+                "version": { "type": "integer", "minimum": 1, "description": "The version to show; its latest when left out" }
             }, "required": ["id"] }),
             Op::Publish => json!({ "type": "object", "properties": {
                 "id": id,

@@ -1724,7 +1724,6 @@ fn a_copy(hub: &str, feed: Uuid) -> inline::CopyAsk {
         feeds: vec![inline::CopiedFeed {
             id: feed,
             name: "Release stages".into(),
-            description: "From CI".into(),
         }],
     }
 }
@@ -1796,7 +1795,7 @@ async fn a_copy_links_its_feeds_to_their_hub_which_this_hub_never_fetches() {
 }
 
 #[tokio::test]
-async fn a_copy_is_from_another_hub_and_of_a_widget() {
+async fn a_copy_is_of_a_widget_from_another_hub_and_names_each_feed() {
     let store = MemoryLibrary::default();
     let feed = Uuid::new_v4();
     for (hub, said) in [
@@ -1821,6 +1820,20 @@ async fn a_copy_is_from_another_hub_and_of_a_widget() {
         .await
         .unwrap()
         .is_empty());
+    let unnamed = inline::CopyAsk {
+        feeds: vec![inline::CopiedFeed {
+            id: feed,
+            name: "  ".into(),
+        }],
+        ..a_copy("team-example-com", feed)
+    };
+    inline::copy(&store, ANN, unnamed).await.unwrap();
+    let feeds = Filter {
+        kind: Some(Kind::Feed),
+        ..Filter::default()
+    };
+    let listed = store.list(ANN, &feeds, 200).await.unwrap();
+    assert_eq!(listed[0].name, "A feed from team-example-com");
 }
 
 #[tokio::test]
