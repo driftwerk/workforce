@@ -205,31 +205,32 @@ pub struct PolicyConfig {
 }
 
 impl PolicyConfig {
-    /// Load policy rules from a YAML file, refusing a connector-write
-    /// pattern that names no connector this hub knows.
+    /// Load policy rules from a YAML file.
     pub fn from_yaml(yaml: &str) -> eyre::Result<Self> {
-        let config: Self = serde_yaml::from_str(yaml)
-            .map_err(|e| eyre::eyre!("Failed to parse policy YAML: {}", e))?;
-        let unknown = config
-            .rules
-            .iter()
-            .chain(&config.defaults)
-            .find_map(|rule| {
-                unknown_connector(rule).map(|connector| {
-                    format!(
-                        "The policy rule “{}” asks about writes to “{connector}”, which isn't a \
-                     connector this hub knows. The connectors are: {}.",
-                        rule.name,
-                        workforce_core::connector::connectors()
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
+        serde_yaml::from_str(yaml).map_err(|e| eyre::eyre!("Failed to parse policy YAML: {}", e))
+    }
+
+    /// This config without the rules it can't hold ([`refusal`]), and why
+    /// each was left out: the rest of the file still holds.
+    pub fn sifted(self) -> (Self, Vec<String>) {
+        let mut refused = Vec::new();
+        let mut keep = |rules: Vec<PolicyRule>| {
+            rules
+                .into_iter()
+                .filter(|rule| match refusal(rule) {
+                    Some(why) => {
+                        refused.push(why);
+                        false
+                    }
+                    None => true,
                 })
-            });
-        match unknown {
-            Some(why) => Err(eyre::eyre!(why)),
-            None => Ok(config),
-        }
+                .collect()
+        };
+        let sifted = Self {
+            rules: keep(self.rules),
+            defaults: keep(self.defaults),
+        };
+        (sifted, refused)
     }
 
     /// Load policy rules from a YAML file path.
@@ -285,18 +286,26 @@ pub fn connector_writes(pattern: &str) -> Option<Option<&str>> {
 /// Whether a call of `tool`, which `said` whether it writes when it said,
 /// writes to `connector` (any connector when `None`).
 pub fn writes_to(connector: Option<&str>, tool: &str, said: Option<bool>) -> bool {
-    connector.is_none_or(|name| {
-        tool.split_once('.')
-            .is_some_and(|(prefix, _)| prefix == name)
-    }) && workforce_core::connector::writes(tool, said)
+    connector.is_none_or(|name| workforce_core::connector::prefix(tool) == name)
+        && workforce_core::connector::writes(tool, said)
 }
 
-/// The connector `rule` asks about writes to, when this hub knows none by
-/// that name.
-fn unknown_connector(rule: &PolicyRule) -> Option<&str> {
+/// Why `rule` can't hold, when it asks about writes to a connector this hub
+/// doesn't know: a typo would otherwise quietly never match.
+pub fn refusal(rule: &PolicyRule) -> Option<String> {
     connector_writes(&rule.tool)
         .flatten()
         .filter(|name| !workforce_core::connector::is_connector(name))
+        .map(|connector| {
+            format!(
+                "The policy rule “{}” asks about writes to “{connector}”, which isn't a connector \
+                 this hub knows, so it was left out. The connectors are: {}.",
+                rule.name,
+                workforce_core::connector::connectors()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
 }
 
 /// Best-effort classifier for destructive tool calls (delete / remove /
@@ -418,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn a_policy_file_reads_its_defaults_and_refuses_an_unknown_connector() {
+    fn a_policy_file_reads_its_defaults_and_leaves_out_only_a_rule_naming_an_unknown_connector() {
         let read = PolicyConfig::from_yaml(
             "rules: []\ndefaults:\n  - { name: books, scope: global, tool: \"@connector_write:freeagent\", action: ask }\n",
         )
@@ -429,15 +438,23 @@ mod tests {
             .defaults
             .is_empty());
         for tool in ["@connector_write:freagent", "@connector_write:browser"] {
-            let refused = PolicyConfig::from_yaml(&format!(
-                "rules:\n  - {{ name: typo, scope: global, tool: \"{tool}\", action: ask }}\n"
+            let (sifted, refused) = PolicyConfig::from_yaml(&format!(
+                "rules:\n  - {{ name: typo, scope: global, tool: \"{tool}\", action: deny }}\n  - {{ name: kept, scope: global, tool: \"*\", action: allow }}\ndefaults:\n  - {{ name: books, scope: global, tool: \"@connector_write:freeagent\", action: ask }}\n  - {{ name: typo-default, scope: global, tool: \"{tool}\", action: ask }}\n"
             ))
-            .unwrap_err()
-            .to_string();
+            .unwrap()
+            .sifted();
+            let names =
+                |rules: &[PolicyRule]| rules.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+            assert_eq!(names(&sifted.rules), ["kept"]);
+            assert_eq!(names(&sifted.defaults), ["books"]);
+            let [rule, default] = refused.as_slice() else {
+                panic!("both typos are refused: {refused:?}");
+            };
             assert!(
-                refused.contains("“typo”") && refused.contains("freeagent"),
-                "{refused}"
+                rule.contains("“typo”") && rule.contains("freeagent"),
+                "{rule}"
             );
+            assert!(default.contains("“typo-default”"), "{default}");
         }
     }
 

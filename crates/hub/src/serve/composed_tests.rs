@@ -6089,6 +6089,71 @@ fn every_adapters_default_policy_names_an_action_the_policy_engine_knows() {
     }
 }
 
+struct InvoiceCreate;
+
+#[async_trait::async_trait]
+impl workforce_agent::tools::Tool for InvoiceCreate {
+    fn name(&self) -> &str {
+        "freeagent.invoice_create"
+    }
+    fn description(&self) -> &str {
+        "Create an invoice"
+    }
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+    fn effect(&self, _input: &serde_json::Value) -> workforce_agent::tools::CallEffect {
+        workforce_agent::tools::CallEffect::Connector {
+            connector: "freeagent".into(),
+            write: true,
+        }
+    }
+    async fn execute(
+        &self,
+        input: serde_json::Value,
+    ) -> Result<workforce_agent::tools::ToolResult> {
+        Ok(workforce_agent::tools::ToolResult::success(input, 1))
+    }
+}
+
+/// Through the dispatch gate an agent's own call faces, a hub on its
+/// default config runs a connector write whether a person sits in on the
+/// turn or not; the same hub with the ask turned on asks.
+#[tokio::test]
+async fn a_default_hubs_gate_runs_a_connector_write_whoever_is_in_the_turn() {
+    use workforce_agent::tools::dispatch::{gate_tool_call, GateOutcome, ToolGates};
+    let gated = |service: &Arc<AgentService>, on_its_own: bool| {
+        service.tools.register(Arc::new(InvoiceCreate));
+        let gates = ToolGates {
+            on_its_own,
+            ..service.tool_gates(None)
+        };
+        gate_tool_call(
+            &gates,
+            &service.policy,
+            &service.tools,
+            "freeagent.invoice_create",
+            &serde_json::json!({}),
+        )
+    };
+    let off = tempfile::tempdir().unwrap();
+    let default = plain_service(off.path()).await;
+    let on = tempfile::tempdir().unwrap();
+    let asking = service_asking_before_writes(on.path()).await;
+    for on_its_own in [false, true] {
+        let outcome = gated(&default, on_its_own);
+        assert!(
+            matches!(outcome, GateOutcome::Execute { .. }),
+            "on its own {on_its_own}: {outcome:?}"
+        );
+        let outcome = gated(&asking, on_its_own);
+        assert!(
+            matches!(outcome, GateOutcome::RequireApproval { .. }),
+            "on its own {on_its_own}: {outcome:?}"
+        );
+    }
+}
+
 /// A message starting the thread on itself: kept in the DM under its own id
 /// as the thread's parent, answered in the thread, and shown once.
 #[tokio::test]

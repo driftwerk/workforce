@@ -70,7 +70,7 @@ const COMPUTER: &[&str] = &[
 
 /// The namespace `tool` (`filesystem.read`) is in, if the verdict decides it.
 pub fn namespace(tool: &str) -> Option<Namespace> {
-    let prefix = tool.split_once('.').map_or(tool, |(p, _)| p);
+    let prefix = workforce_core::connector::prefix(tool);
     match (
         COMPUTER.contains(&prefix),
         ADAPTERS.contains(&prefix) || prefix == "connections",

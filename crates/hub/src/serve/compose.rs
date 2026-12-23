@@ -4925,7 +4925,9 @@ pub(super) fn skill_holds(
                     .default_policies
                     .iter()
                     .filter(move |policy| {
-                        connector.is_none_or(|name| policy.tool.split('.').next() == Some(name))
+                        connector.is_none_or(|name| {
+                            workforce_core::connector::prefix(&policy.tool) == name
+                        })
                     })
                     .filter_map(move |policy| {
                         let action = skill_action(&policy.action)?;

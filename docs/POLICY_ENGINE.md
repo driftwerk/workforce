@@ -63,7 +63,7 @@ Tool names follow a `category.action` convention. Patterns support:
 | `filesystem.*` | Any tool starting with `filesystem.` (read, write, edit, list) |
 | `@destructive` | Any tool whose name deletes, removes or destroys |
 | `@connector_write` | Any call that writes to a connected service (Linear, Jira, FreeAgent, HubSpot, GitHub, Slack, email, …): what the call's tool says it does, else what its name reads as. Browsing, reads and the agent's own setup never match |
-| `@connector_write:freeagent` | The same, narrowed to one connector, named as its tools begin (`freeagent`, `email`, `linear`, …). A name the hub doesn't know stops the policy file loading, saying which names it knows |
+| `@connector_write:freeagent` | The same, narrowed to one connector, named as its tools begin (`freeagent`, `email`, `linear`, …). A rule naming a connector the hub doesn't know is left out, said in the hub's log and on its Policy page with the names it knows, and the rest of the file holds |
 | `*` | All tools |
 
 ## Asking Before Connector Writes (off by default)

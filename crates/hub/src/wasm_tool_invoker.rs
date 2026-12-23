@@ -189,7 +189,7 @@ fn urls_in(value: &Value, out: &mut Vec<String>) {
 fn cannot_prompt(tool: &str, reason: &str) -> String {
     format!(
         "Policy requires approval for {tool} ({reason}), which a skill cannot prompt for here. \
-         An admin can allow it in the hub's policy file."
+         An admin can let it go ahead."
     )
 }
 
@@ -444,6 +444,7 @@ impl HubSkillToolInvoker {
                     actor = %actor, tool = %tool, reason = %reason,
                     "skill tool invocation denied: policy requires approval and nothing here can ask"
                 );
+                #[cfg(feature = "postgres")]
                 if workforce_agent::runner::routing_scope().is_none() {
                     self.tell_of_refusal(ctx, tool, reason);
                 }
@@ -455,6 +456,7 @@ impl HubSkillToolInvoker {
     /// Give the person a needs-you item for a call refused with nothing to
     /// resume it (a workflow's tool step), where the hub runs Desk; a
     /// server hub's signal is the step's failure card and the audit line.
+    #[cfg(feature = "postgres")]
     fn tell_of_refusal(&self, ctx: &SkillCallContext, tool: &str, reason: &str) {
         let Some(service) = self
             .approvals
@@ -471,15 +473,12 @@ impl HubSkillToolInvoker {
             "The skill “{}” called {tool} from work that can't wait for your answer, such as a \
              workflow's tool step, and this hub asks before that ({reason}), so it was refused. \
              Run it from the agent's chat or an agent step, where it can ask you, or have an \
-             admin let it go ahead in the hub's policy file.",
+             admin let it go ahead.",
             ctx.skill_name
         );
-        #[cfg(feature = "postgres")]
         self.handle.spawn(async move {
             crate::desk_crew::skill_call_refused(&service, &key, headline, text).await;
         });
-        #[cfg(not(feature = "postgres"))]
-        let _ = (service, key, headline, text);
     }
 
     /// Hand a routed ask to delivery, which tells its approvers where they
@@ -846,7 +845,10 @@ mod tests {
             refused.contains("which a skill cannot prompt for"),
             "{refused}"
         );
-        assert!(refused.contains("policy file"), "{refused}");
+        assert!(
+            refused.contains("An admin can let it go ahead"),
+            "{refused}"
+        );
         assert!(pending
             .pending_for(&owner, chrono::Utc::now())
             .unwrap()

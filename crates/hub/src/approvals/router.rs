@@ -286,13 +286,14 @@ pub(crate) fn person(id: &str) -> Option<String> {
     Uuid::from_str(id).is_ok().then(|| id.to_string())
 }
 
-/// The one person `decision` asks: `requester`'s own prompt, or a routed
-/// approval's only approver (the owner a system job's ask goes to).
+/// The one person `decision` asks about their own call: `requester`'s own
+/// prompt, or a routed approval's only approver when the call is theirs or
+/// a system job's (the owner it goes to), never another person's.
 fn asked_alone(decision: &ApprovalDecision, requester: &str) -> Option<String> {
     match decision {
         ApprovalDecision::SelfServe => person(requester),
         ApprovalDecision::Routed(route) => match route.approver_user_ids.as_slice() {
-            [only] => person(only),
+            [only] if person(requester).is_none_or(|requester| requester == *only) => person(only),
             _ => None,
         },
         ApprovalDecision::DenyUnreachable | ApprovalDecision::Trusted => None,
@@ -1117,6 +1118,31 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(route().await, ApprovalDecision::Trusted));
+    }
+
+    /// One approver's trust stands in for their own call or a system job's,
+    /// never for another person's call a rule routes to them alone.
+    #[test]
+    fn a_routed_ask_is_the_approvers_own_only_for_their_call_or_a_jobs() {
+        let (approver, member) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+        let to_approver = ApprovalDecision::Routed(ApprovalRoute {
+            approver_user_ids: vec![approver.clone()],
+            allow_self_approval: true,
+            ttl: Duration::from_secs(60),
+        });
+        assert_eq!(asked_alone(&to_approver, &member), None);
+        assert_eq!(
+            asked_alone(&to_approver, "scheduler").as_ref(),
+            Some(&approver)
+        );
+        assert_eq!(
+            asked_alone(&to_approver, &approver).as_ref(),
+            Some(&approver)
+        );
+        assert_eq!(
+            asked_alone(&ApprovalDecision::SelfServe, &member).as_ref(),
+            Some(&member)
+        );
     }
 
     /// The runner's own routing, from a turn acting on its own, writes the

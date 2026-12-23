@@ -46,7 +46,7 @@
   - anything else is `None`.
 - **`writes_to(connector, tool, said)`** is `connector::writes(tool, said)`, narrowed to tools whose prefix is `connector` when one is named.
 - **One reader.** `tool_matches` (and so the cascade and approval routing) and the engine's per-call `matches` both read the class through these two helpers. The engine passes the call's own `writes` hint.
-- **Unknown connectors stop the load.** `PolicyConfig::from_yaml` refuses a rule, in `rules` or `defaults`, whose narrowed connector isn't a connector the hub knows (`workforce_core::connector::is_connector`: an adapter that doesn't browse). The message names the rule and lists the known connectors. A typo must never quietly turn the ask off.
+- **A rule naming an unknown connector is left out, and the rest hold.** `PolicyConfig::sifted` drops a rule, in `rules` or `defaults`, whose narrowed connector isn't a connector the hub knows (`workforce_core::connector::is_connector`: an adapter that doesn't browse), with a message that names the rule and lists the known connectors. `PolicyEngine::new` logs each at error level and keeps them (`refused()`); `GET /api/policy/rules` returns them and the hub UI's Policy page shows them. Such a rule could never match a call, so leaving it out changes no decision, and the hub never fails to boot over it. The runtime rules API refuses one with a 400.
 - `cascade::pattern_specificity` ranks `@connector_write:<name>` with `prefix.*`, and the bare class with `*` and `@destructive`.
 
 ### 2. Engine
@@ -92,7 +92,7 @@
 - **No policy file:** the built-in allow-all has no defaults, so nothing asks. This is DW prod today.
 - **A policy file without `defaults:`:** nothing asks.
 - **`defaults` with an `allow` action:** it can't loosen anything (most restrictive wins), and it adds no skill holds.
-- **A narrowed connector that's mistyped, or names a browser:** the file doesn't load, and the error says why.
+- **A narrowed connector that's mistyped, or names a browser:** that rule alone is left out, logged and shown on the Policy page with the names the hub knows; the rest of the file holds.
 - **An agent-scoped `*` allow:** it names no tool, so the defaults still apply. The per-agent lift is `@connector_write allow` scoped to the agent.
 - **A deny catch-all:** it stays a deny.
 - **Multiple replicas:** the defaults come from the shared file at boot. There's no state and no migration.
@@ -112,7 +112,7 @@
   - #747's fallback tests (naming rules win, a deny stays, no match stays denied, most restrictive, the `writes` hint, board sync);
   - the narrowed pattern;
   - `defaults:` parses;
-  - an unknown or browsing connector is refused by name.
+  - a rule naming an unknown or browsing connector is left out by name, and the rest hold.
 - **permissions:** narrowed pattern specificity.
 - **hub `composed_tests`:**
   - **key regression:** with the default config, on hubs with and without Desk, every connector write and every skill-held tool is allowed and the engine has no defaults;

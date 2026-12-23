@@ -2,7 +2,7 @@ use parking_lot::RwLock;
 use std::time::Instant;
 
 use eyre::Result;
-use tracing::info;
+use tracing::{error, info};
 use workforce_core::policy::{PolicyDecision, PolicyRequest, PolicyResponse};
 
 use crate::rules::{
@@ -35,14 +35,21 @@ pub struct PolicyEngine {
     /// Mutable rules added at runtime (e.g., approved policy proposals).
     mutable_rules: RwLock<Vec<PolicyRule>>,
     defaults: Vec<PolicyRule>,
+    /// Why each rule its config gave that it can't hold was left out.
+    refused: Vec<String>,
 }
 
 impl PolicyEngine {
     /// Create a new policy engine from a configuration.
     ///
     /// All rules from config are marked constitutional (immutable); its
-    /// defaults are the engine's ([`Self::with_defaults`]).
+    /// defaults are the engine's ([`Self::with_defaults`]). A rule it can't
+    /// hold is left out and said ([`Self::refused`]), and the rest hold.
     pub fn new(config: PolicyConfig) -> Self {
+        let (config, refused) = config.sifted();
+        refused
+            .iter()
+            .for_each(|why| error!(target: "sentinel.audit", "{why}"));
         let mut rules = config.rules;
         for r in &mut rules {
             r.constitutional = true;
@@ -52,6 +59,7 @@ impl PolicyEngine {
             constitutional_rules: rules,
             mutable_rules: RwLock::new(vec![]),
             defaults: config.defaults,
+            refused,
         }
     }
 
@@ -112,6 +120,11 @@ impl PolicyEngine {
     /// The hub's defaults ([`Self::with_defaults`]).
     pub fn defaults(&self) -> &[PolicyRule] {
         &self.defaults
+    }
+
+    /// Why each rule of the config this engine was made from was left out.
+    pub fn refused(&self) -> &[String] {
+        &self.refused
     }
 
     /// Evaluate a policy request and return a decision.
@@ -901,6 +914,30 @@ rules:
                 "{agent} {tool}"
             );
         }
+    }
+
+    #[test]
+    fn a_rule_naming_an_unknown_connector_is_left_out_and_the_rest_hold() {
+        let engine = PolicyEngine::from_yaml(&format!(
+            "{ALLOW_ALL}defaults:\n  - {{ name: books, scope: global, tool: \"@connector_write:freeagent\", action: ask }}\n  - {{ name: typo, scope: global, tool: \"@connector_write:linaer\", action: ask }}\n"
+        ))
+        .unwrap();
+        let [why] = engine.refused() else {
+            panic!("the typo alone is refused: {:?}", engine.refused());
+        };
+        assert!(why.contains("“typo”") && why.contains("linaer"), "{why}");
+        assert_eq!(engine.defaults().len(), 1);
+        assert!(asks_by_default(
+            &engine.evaluate(&make_request("dev", "freeagent.invoice_create"))
+        ));
+        assert!(engine
+            .evaluate(&make_request("dev", "linear.issue_create"))
+            .decision
+            .is_allowed());
+        assert!(PolicyEngine::from_yaml(ALLOW_ALL)
+            .unwrap()
+            .refused()
+            .is_empty());
     }
 
     #[test]

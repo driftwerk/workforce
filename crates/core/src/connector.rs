@@ -57,6 +57,12 @@ pub fn connectors() -> impl Iterator<Item = &'static str> {
     ADAPTERS.iter().copied().filter(|name| is_connector(name))
 }
 
+/// The namespace `tool` (`linear.issue_create`) is in: the part before its
+/// first dot, or the whole name when it has none.
+pub fn prefix(tool: &str) -> &str {
+    tool.split_once('.').map_or(tool, |(prefix, _)| prefix)
+}
+
 /// Whether `tool` acts on a connected service: an adapter's tool other
 /// than a browser's or one that sets the agent up ([`OWN`]).
 pub fn reaches_a_service(tool: &str) -> bool {
