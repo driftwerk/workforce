@@ -3049,3 +3049,38 @@ async fn a_plan_the_plan_limit_pauses_says_until_when_and_carries_only_its_own_a
     })
     .await;
 }
+
+#[test]
+fn a_start_waiting_for_its_plans_grant_says_so_plainly_and_what_else_the_machine_said() {
+    let held = crate::grant::NOT_HELD_YET;
+    let arriving = super::waits_for_grant(
+        "VEL-15",
+        "Fix the flaky test",
+        "devbox",
+        &format!("{held}."),
+    );
+    assert_eq!(
+        arriving,
+        "“Fix the flaky test” (VEL-15) waits for devbox to receive its plan's permission from Desk on this computer, which usually takes under a minute; it starts by itself then."
+    );
+    let stopped = super::waits_for_grant(
+        "VEL-15",
+        "Fix the flaky test",
+        "devbox",
+        &format!("{held}: it was stopped on the machine."),
+    );
+    assert!(
+        stopped.ends_with("it starts by itself then. devbox says: it was stopped on the machine."),
+        "{stopped}"
+    );
+    let other = super::waits_for_grant(
+        "VEL-15",
+        "Fix the flaky test",
+        "devbox",
+        "Not held yet: soon.",
+    );
+    assert_eq!(
+        other, arriving,
+        "only what Desk's own refusal adds is said on"
+    );
+}
