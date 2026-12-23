@@ -666,7 +666,7 @@ impl LibraryStore for PostgresLibrary {
                             &[&id],
                         )
                         .await?;
-                    let current = dashboards_of(&tx, &rows)
+                    let current = dashboards_of(&*tx, &rows)
                         .await?
                         .into_iter()
                         .next()
@@ -700,7 +700,7 @@ impl LibraryStore for PostgresLibrary {
             )
             .await?;
         }
-        let saved = dashboards_of(&tx, std::slice::from_ref(&row))
+        let saved = dashboards_of(&*tx, std::slice::from_ref(&row))
             .await?
             .into_iter()
             .next()

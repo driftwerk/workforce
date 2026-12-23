@@ -479,10 +479,11 @@ impl Plan {
 
     /// `placement` in its area, taking the place of what was there.
     pub fn placing(self, placement: Placement) -> Self {
+        let area = placement.area.clone();
         let placements = self
             .placements
             .into_iter()
-            .filter(|p| p.area != placement.area)
+            .filter(|p| p.area != area)
             .chain(std::iter::once(placement))
             .collect();
         Self { placements, ..self }
