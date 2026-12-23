@@ -1785,8 +1785,8 @@ fn workspace_variable(prefix: &str) -> (&'static str, &'static str) {
 }
 
 /// What a Slack sign-in on Desk keeps: each workspace's person's token and
-/// who they are there, per user, by connection; each workspace's bot token
-/// hub-wide, by its team; and the person's own Slack app. The adapter's
+/// who they are there, per user, by connection; and the person's own Slack
+/// app. The adapter's
 /// pasted `slack.<workspace>.*` tokens are its manifest's.
 fn slack_sign_in_entries() -> Vec<CatalogEntry> {
     let variable = |name: &str, label: &str| CatalogVariable {
@@ -1832,7 +1832,7 @@ fn slack_sign_in_entries() -> Vec<CatalogEntry> {
             format!("skills/slack/workspaces/{{workspace}}/{key}"),
             description,
             vec![variable("workspace", "Connection")],
-            CredScope::Either,
+            CredScope::PerUser,
             false,
         )
     });
@@ -1850,16 +1850,7 @@ fn slack_sign_in_entries() -> Vec<CatalogEntry> {
             true,
         )
     });
-    per_workspace
-        .chain(app)
-        .chain([entry(
-            "skills/slack/teams/{team}/bot_token".to_string(),
-            "The workspace's bot token from signing in (xoxb-...)",
-            vec![variable("team", "Team ID")],
-            CredScope::Shared,
-            false,
-        )])
-        .collect()
+    per_workspace.chain(app).collect()
 }
 
 /// Non-skill credential families that follow a known path convention but are

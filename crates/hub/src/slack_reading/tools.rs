@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use workforce_agent::tools::{Tool, ToolResult};
+use workforce_agent::tools::{SurfaceEffect, Tool, ToolResult};
 
 use super::{installed, Conversation, Page, Reader, Search, MOST};
 use crate::desk_connections::slack::Workspace;
@@ -261,6 +261,10 @@ impl Tool for SlackTool {
         Some(Duration::from_secs(90))
     }
 
+    fn surface_effect(&self, _input: &Value) -> Option<SurfaceEffect> {
+        Some(SurfaceEffect::Reads)
+    }
+
     fn reads_outside_content(&self) -> bool {
         true
     }
@@ -311,8 +315,17 @@ mod tests {
     }
 
     #[test]
-    fn every_read_is_named_a_read() {
+    fn every_read_is_named_a_read_and_only_reads_slack() {
         for name in NAMES {
+            let tool = SlackTool {
+                name,
+                agent: "allan".into(),
+            };
+            assert_eq!(
+                tool.surface_effect(&json!({"channel": "C1"})),
+                Some(SurfaceEffect::Reads),
+                "{name}"
+            );
             assert!(workforce_core::connector::is_read(name), "{name}");
             assert!(!workforce_core::connector::writes(name, None), "{name}");
         }

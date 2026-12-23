@@ -617,19 +617,14 @@ const CLOUDFLARE_TOKENS: &str = "https://dash.cloudflare.com/profile/api-tokens"
 /// through Desk's forwarding page, asking for what reading needs, with
 /// tokens that don't expire.
 fn slack_new_app() -> String {
-    let scopes = |s: &str| s.split(',').map(str::to_string).collect::<Vec<_>>();
     let manifest = json!({
         "display_information": {
             "name": "Desk",
             "description": "Desk on your computer: your agents read your Slack as you, as you allow.",
         },
-        "features": { "bot_user": { "display_name": "Desk", "always_online": false } },
         "oauth_config": {
             "redirect_urls": [super::app::SLACK_FORWARD],
-            "scopes": {
-                "bot": super::app::SLACK_BOT.iter().flat_map(|s| scopes(s)).collect::<Vec<_>>(),
-                "user": scopes(super::app::SLACK_USER),
-            },
+            "scopes": { "user": super::app::SLACK_USER.split(',').collect::<Vec<_>>() },
         },
         "settings": {
             "org_deploy_enabled": false,

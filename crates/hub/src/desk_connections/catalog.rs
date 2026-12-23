@@ -8,8 +8,7 @@
 //! The flat paths (`skills/jira/api_token`) are where a connection was kept
 //! before; Connections moves one it finds to the instance `default`, which
 //! is the name the adapters already give flat mode. A Slack connection is
-//! one workspace the person signed in to: their own token, at their tier,
-//! and the workspace's bot token beside it hub-wide ([`SLACK_BOT`]).
+//! one workspace the person signed in to: their own token, at their tier.
 
 use serde::Serialize;
 use workforce_common::settings::VaultSource;
@@ -330,15 +329,6 @@ const SLACK_HELD: &[&str] = &[
     "skills/slack/workspaces/default/url",
     "skills/slack/workspaces/default/client_id",
 ];
-
-/// Where a Slack workspace's bot token is kept, hub-wide, by its team id:
-/// one per workspace, whoever of the hub's people signed in to it.
-pub const SLACK_BOT: &str = "skills/slack/teams/{team}/bot_token";
-
-/// [`SLACK_BOT`] of team `team`.
-pub fn slack_bot_at(team: &str) -> String {
-    SLACK_BOT.replace("{team}", team)
-}
 const DATADOG_HELD: &[&str] = &[
     "skills/datadog/api_key",
     "skills/datadog/app_key",
@@ -805,10 +795,6 @@ mod tests {
         assert_eq!(
             slack.primary_at("acme"),
             "skills/slack/workspaces/acme/user_token"
-        );
-        assert_eq!(
-            slack_bot_at("T0123ABCD"),
-            "skills/slack/teams/T0123ABCD/bot_token"
         );
     }
 

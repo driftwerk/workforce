@@ -70,13 +70,15 @@ pub struct Said {
     pub thread_ts: Option<String>,
     #[serde(skip_serializing_if = "is_zero")]
     pub replies: i32,
-    pub permalink: String,
+    /// Where Slack shows it; none when withheld.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permalink: Option<String>,
     /// The line that shows it to the person as a card in the reply.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub card: Option<String>,
     /// The person's own message where agents may not read: only that they
-    /// wrote there, when, and in which thread, never what or the channel's
-    /// name.
+    /// wrote there, when, and in which thread, never what, the channel's
+    /// name or its link.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub withheld: bool,
 }
@@ -434,7 +436,7 @@ impl Reader {
                     },
                     thread_ts: raw.thread_ts,
                     replies: raw.replies,
-                    permalink: link,
+                    permalink: (!withheld).then_some(link),
                     withheld,
                 };
                 (said, quote)

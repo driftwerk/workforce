@@ -149,9 +149,15 @@ async fn a_search_gives_only_what_agents_may_read_fenced_with_cards() {
         assert_eq!(dm.user_name, "Sam R");
         assert!(dm.text.contains("the release is @Sam R's call"), "{}", dm.text);
         assert_ne!(dm.text, "the release is @Sam R's call", "fenced as outside content");
-        assert_eq!(dm.permalink, "https://acme.slack.com/archives/D0SAM/p1700000001000100");
+        assert_eq!(
+            dm.permalink.as_deref(),
+            Some("https://acme.slack.com/archives/D0SAM/p1700000001000100")
+        );
         let own = &page.messages[3];
-        assert!(own.text.is_empty() && own.card.is_none(), "only that they wrote there");
+        assert!(
+            own.text.is_empty() && own.card.is_none() && own.permalink.is_none() && own.channel_name.is_none(),
+            "only that they wrote there"
+        );
 
         let card = page.messages[1].card.clone().unwrap();
         assert!(card.starts_with("::slack[Sam R in #ops]{id="), "{card}");
@@ -248,8 +254,8 @@ async fn a_conversation_is_read_only_where_agents_may_read_it() {
             .await
             .unwrap();
         assert_eq!(
-            thread.messages[1].permalink,
-            "https://acme.slack.com/archives/C0OPS/p1700000011000100?thread_ts=1700000010.000100&cid=C0OPS"
+            thread.messages[1].permalink.as_deref(),
+            Some("https://acme.slack.com/archives/C0OPS/p1700000011000100?thread_ts=1700000010.000100&cid=C0OPS")
         );
 
         let why = reader

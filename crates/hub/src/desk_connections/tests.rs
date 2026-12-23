@@ -307,11 +307,18 @@ async fn slack_access(Form(form): Form<BTreeMap<String, String>>) -> Json<Value>
     Json(match form.get("code").map(String::as_str) {
         Some("used") => json!({ "ok": false, "error": "invalid_code" }),
         Some("org") => json!({
-            "ok": true, "is_enterprise_install": true, "access_token": "xoxb-org",
+            "ok": true, "is_enterprise_install": true,
             "authed_user": { "id": "U0SARAH", "access_token": "xoxp-org", "scope": app::SLACK_USER },
         }),
+        Some("rotating") => json!({
+            "ok": true, "is_enterprise_install": false,
+            "authed_user": {
+                "id": "U0SARAH", "access_token": "xoxe.xoxp-rotating", "scope": app::SLACK_USER,
+                "refresh_token": "xoxe-1", "expires_in": 43200,
+            },
+        }),
         Some(code) => json!({
-            "ok": true, "is_enterprise_install": false, "access_token": format!("xoxb-{code}"),
+            "ok": true, "is_enterprise_install": false,
             "team": { "id": format!("T0{}", code.to_uppercase()), "name": code },
             "authed_user": { "id": "U0SARAH", "access_token": format!("xoxp-{code}"), "scope": app::SLACK_USER },
         }),
@@ -4999,7 +5006,7 @@ mod apps {
     }
 
     #[tokio::test]
-    async fn slack_sign_in_keeps_the_persons_token_and_the_workspaces_bot_by_its_team() {
+    async fn slack_sign_in_keeps_only_the_persons_own_token_in_each_workspace() {
         let h = hub().await;
         h.c.keep_app(SARAH, "slack", SLACK_ID, SLACK_SECRET)
             .await
@@ -5011,6 +5018,10 @@ mod apps {
                 let url = started.url.clone().unwrap();
                 assert!(url.contains("slack%2Fforward%2F1"), "{url}");
                 assert!(url.contains("user_scope=im%3Ahistory%2Cim%3Aread"), "{url}");
+                assert!(
+                    !url.contains("chat%3Awrite"),
+                    "reading asks for nothing that writes: {url}"
+                );
                 assert!(
                     !url.contains("code_challenge"),
                     "Slack takes no PKCE: {url}"
@@ -5029,12 +5040,9 @@ mod apps {
         assert_eq!(at("user_id").as_deref(), Some("U0SARAH"));
         assert_eq!(at("url").as_deref(), Some("https://acme.slack.com/"));
         assert_eq!(at("label").as_deref(), Some("Acme"));
-        assert_eq!(
-            h.global
-                .get("skills/slack/teams/T0ACME/bot_token")
-                .as_deref(),
-            Some("xoxb-acme"),
-            "the workspace's bot is hub-wide, by its team"
+        assert!(
+            h.global.list(None).iter().all(|p| !p.contains("bot_token")),
+            "no bot token is asked for or kept"
         );
         slack("harbor").await.unwrap();
         let teams: Vec<String> =
@@ -5052,6 +5060,34 @@ mod apps {
         );
         let refused = slack("used").await.unwrap_err();
         assert!(refused.contains("Sign in again"), "{refused}");
+        let refused = slack("rotating").await.unwrap_err();
+        assert!(refused.contains("token rotation"), "{refused}");
+
+        h.global
+            .apply(
+                &[
+                    VaultOp::Set {
+                        path: "skills/slack/workspaces/shared/user_token",
+                        value: "xoxp-someone",
+                    },
+                    VaultOp::Set {
+                        path: "skills/slack/workspaces/shared/team_id",
+                        value: "T0SHARED",
+                    },
+                    VaultOp::Set {
+                        path: "skills/slack/workspaces/shared/user_id",
+                        value: "U0SOMEONE",
+                    },
+                ],
+                VaultActor::User(SARAH),
+            )
+            .unwrap();
+        assert!(
+            h.c.slack_workspaces(SARAH, None)
+                .iter()
+                .all(|w| w.team != "T0SHARED"),
+            "a token kept where everyone's would be is never read as the person"
+        );
 
         let list = h.c.list(SARAH).await;
         let acme = connector(&list, "slack")
@@ -5076,18 +5112,12 @@ mod apps {
         assert_eq!(lapsed.status, Status::NeedsReconnect);
 
         h.c.disconnect(SARAH, "slack", &acme).await.unwrap();
-        assert_eq!(
-            h.global.get("skills/slack/teams/T0ACME/bot_token"),
-            None,
-            "nobody is signed in to it any more"
-        );
-        assert_eq!(
-            h.global
-                .get("skills/slack/teams/T0HARBOR/bot_token")
-                .as_deref(),
-            Some("xoxb-harbor")
-        );
-        assert_eq!(h.c.slack_workspaces(SARAH, None).len(), 1);
+        let left: Vec<String> =
+            h.c.slack_workspaces(SARAH, None)
+                .into_iter()
+                .map(|w| w.team)
+                .collect();
+        assert_eq!(left, ["T0HARBOR"]);
     }
 
     #[tokio::test]

@@ -52,8 +52,8 @@ pub struct App {
     /// The loopback host the redirect names: FreeAgent's is registered
     /// with the app as `localhost`.
     host: &'static str,
-    /// What it asks for, as the service's page takes it: Slack's bot scopes
-    /// are one comma-joined word, its user scopes in [`App::extra`].
+    /// What it asks for: Slack asks for none of its app's own, only the
+    /// person's, in [`App::extra`].
     scopes: &'static [&'static str],
     pkce: bool,
     auth: ClientAuth,
@@ -89,9 +89,6 @@ const SLACK_USER_SCOPES: &[(&str, &str)] = &[
     ("people's names", "users:read"),
 ];
 
-/// What a Slack sign-in asks of the workspace's bot, comma-joined as
-/// Slack's page takes it: what its sending takes.
-pub const SLACK_BOT: &[&str] = &["chat:write,im:write,users:read"];
 /// What a Slack sign-in asks to read as the person, comma-joined.
 pub const SLACK_USER: &str = "im:history,im:read,mpim:history,mpim:read,channels:history,channels:read,groups:history,groups:read,search:read,users:read";
 
@@ -133,7 +130,7 @@ pub const APPS: [App; 3] = [
         kind: Kind::Slack,
         callback: crate::slack_sign_in::CALLBACK,
         host: "127.0.0.1",
-        scopes: SLACK_BOT,
+        scopes: &[],
         pkce: false,
         auth: ClientAuth::RequestBody,
         extra: &[("user_scope", SLACK_USER)],
@@ -190,13 +187,11 @@ pub struct Pending {
 }
 
 /// What a sign-in's code was exchanged for: what is kept of its tokens,
-/// what they may do, whose they are, and a workspace's bot token where
-/// the service gives one (Slack's), by where it is kept hub-wide.
+/// what they may do, and whose they are.
 struct Grant {
     tokens: Vec<(&'static str, String)>,
     scopes: String,
     account: Account,
-    bot: Option<(String, String)>,
 }
 
 /// Who signed in.
@@ -215,30 +210,17 @@ enum NotAccount {
     Other(String),
 }
 
-impl Account {
-    /// The Slack workspace it is in.
-    fn team(&self) -> Option<&str> {
-        self.subs
-            .iter()
-            .find(|(sub, _)| *sub == "team_id")
-            .map(|(_, v)| v.as_str())
-    }
-}
-
 /// What Slack's `oauth.v2.access` gave: the person's token as kept, what
-/// it may do, the token whose owner is asked, and the workspace's bot
-/// token.
+/// it may do, and the token whose owner is asked.
 struct SlackGiven {
     tokens: Vec<(&'static str, String)>,
     scopes: String,
     access: String,
-    bot: Option<String>,
 }
 
 /// Exchanges sign-in `p`'s `code` at Slack (`oauth.v2.access`, on the
-/// redirect it started with): the person's user token and the
-/// workspace's bot token, both lasting (Desk's app turns rotation off). Or
-/// what the person reads of why not.
+/// redirect it started with) for the person's user token, which lasts
+/// until it is revoked; or what the person reads of why not.
 async fn slack_exchange(s: &Services, p: &Pending, code: &str) -> Result<SlackGiven, String> {
     let answer = s
         .http
@@ -280,15 +262,17 @@ async fn slack_exchange(s: &Services, p: &Pending, code: &str) -> Result<SlackGi
         .filter(|t| !t.is_empty())
         .ok_or("Slack sent no token to read as you.")?
         .to_string();
+    if user["refresh_token"].is_string() || user["expires_in"].is_number() {
+        return Err(
+            "Your Slack app turns token rotation on, so its sign-in would stop working within a day. Ask your agent to turn rotation off on the app's OAuth & Permissions page, then sign in again."
+                .into(),
+        );
+    }
     let scopes = user["scope"].as_str().unwrap_or_default().to_string();
     Ok(SlackGiven {
         tokens: vec![("user_token", access.clone()), ("scopes", scopes.clone())],
         scopes,
         access,
-        bot: v["access_token"]
-            .as_str()
-            .filter(|t| !t.is_empty())
-            .map(str::to_string),
     })
 }
 
@@ -557,10 +541,10 @@ impl App {
             let secrets = BTreeMap::from([("secret".to_string(), p.creds.secret.clone())]);
             error!(connector = c.id, error = %scrub(said, &secrets), "a sign-in failed at the exchange");
         };
-        let (tokens, scopes, access, bot) = match self.kind {
+        let (tokens, scopes, access) = match self.kind {
             Kind::Slack => {
                 let given = slack_exchange(s, p, code).await?;
-                (given.tokens, given.scopes, given.access, given.bot)
+                (given.tokens, given.scopes, given.access)
             }
             Kind::Google | Kind::FreeAgent => {
                 let tokens = self
@@ -587,7 +571,6 @@ impl App {
                     ],
                     tokens.scopes,
                     tokens.access_token,
-                    None,
                 )
             }
         };
@@ -595,15 +578,10 @@ impl App {
             .account(s, &access)
             .await
             .map_err(|said| format!("{}.", said.said()))?;
-        let bot = match (bot, account.team()) {
-            (Some(bot), Some(team)) => Some((catalog::slack_bot_at(team), bot)),
-            _ => None,
-        };
         Ok(Grant {
             tokens,
             scopes,
             account,
-            bot,
         })
     }
 
@@ -957,7 +935,6 @@ impl Connections {
             tokens,
             scopes,
             account,
-            bot,
         } = match app.grant(&self.services, &p, code).await {
             Ok(grant) => grant,
             Err(said) => return self.sign_in_failed(&p.flow, said).await,
@@ -1067,21 +1044,6 @@ impl Connections {
             return self
                 .sign_in_failed(&p.flow, "Desk couldn't keep the sign-in.".into())
                 .await;
-        }
-        if let Some((path, token)) = &bot {
-            let kept = self
-                .vault_at(VaultSource::Global, &Level::All)
-                .and_then(|v| {
-                    v.apply(
-                        &[VaultOp::Set { path, value: token }],
-                        VaultActor::User(&f.person),
-                    )
-                    .map(drop)
-                    .map_err(Refusal::Internal)
-                });
-            if let Err(e) = kept {
-                warn!(connector = c.id, error = ?e, "a workspace's bot token couldn't be kept after a sign-in");
-            }
         }
         // A sign-in through this address worked: the app has it.
         if app.kind == Kind::FreeAgent {

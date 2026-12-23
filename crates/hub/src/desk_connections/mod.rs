@@ -29,8 +29,8 @@
 //!
 //! "All my agents" is the vault's `GlobalPerUser` tier and "just this agent"
 //! its `AgentPerUser` one. A Slack connection is a workspace the person
-//! signed in to ([`slack`]): their token at their tier, and the workspace's
-//! bot token hub-wide, by its team. A key a person saved before Connections, at the bare tier, still counts.
+//! signed in to ([`slack`]), with their token at their own tier. A key a
+//! person saved before Connections, at the bare tier, still counts.
 //! Requests are the person's own, through their paired device, and only the
 //! person whose hub this is may make them.
 
