@@ -104,7 +104,7 @@ Without OIDC (or as well as it), the email Slack gives for a person's linked Sla
 
 ## Outbound Proxies
 
-`http.request`, `web.fetch`, `web.search`, one-click unsubscribe and calendar links always connect directly. They ignore `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and the system proxy, because a proxy looks names up itself and could be led to a private address. The hub needs direct outbound access for them, and they can't reach private addresses.
+`http.request`, `web.fetch`, `web.search`, one-click unsubscribe, calendar links and WASM skills' web requests always connect directly. They ignore `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and the system proxy, because a proxy looks names up itself and could be led to a private address. The hub needs direct outbound access for them, and they can't reach private addresses.
 
 ## Health & Readiness Endpoints
 
@@ -962,6 +962,25 @@ role = "lead"
 model = "claude-sonnet-4-20250514"
 capabilities = ["design", "code-review"]
 ```
+
+### `[mcp.servers.<id>]` — Private Addresses
+
+An MCP server reaches public addresses only, its sign-in and redirects included, unless it was installed on a private one (private, loopback, link-local or cloud metadata). Only a System Admin, an API token with the admin scope, or this file can install a server there; anyone else is told to ask an admin. The server may then reach the private hosts it was installed on, and no other private host.
+
+The hub settles those hosts from the server's address and sign-in addresses, and keeps them as `private_hosts`. A name that doesn't resolve when an admin installs it counts as one of them. List any others here when a server signs in or redirects somewhere else private:
+
+```toml
+[mcp.servers.wiki]
+endpoint = "https://wiki.internal.example/mcp"
+private_hosts = ["auth.internal.example"]
+auth = { kind = "pat", vault_path = "skills/wiki/token" }
+```
+
+Write an IPv6 address in brackets. For a server installed from this file, a changed list applies at the next start; to clear it, leave an empty list (`private_hosts = []`) rather than removing the line.
+
+Servers installed before this rule are settled at the next start: those on private addresses keep them, and one whose name can't be resolved stays as it was until a start can resolve it. If a server's name later moves from a public address to a private one, an admin has to install it again.
+
+MCP servers connect directly and ignore `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and the system proxy. If your hub reaches the internet through a proxy, give it direct outbound access to its MCP servers and their sign-in hosts.
 
 ---
 

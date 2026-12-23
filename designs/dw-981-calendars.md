@@ -51,10 +51,10 @@ A **calendar** is a row the person keeps on their **own local hub** (the hub Des
 | `desk` | Postgres, `calendars.events` | the store | straight away | 1 |
 | `google { account, calendar }` | Google; nothing cached | `google.calendar.events` through the feed runner's `GovernedInvoker`, as the owner | ask first | 1 (reads, agent writes), 4 (UI writes) |
 | `ics { url, every_secs }` | Postgres, `calendars.ics_snapshots` (parsed) | the snapshot, refreshed on a schedule under a lease | never: read-only | 1 |
-| `mac { calendar }` | Postgres mirror, `calendars.mirrored` | the mirror; kept by Desk.app over its native link | ask first, relayed to Desk.app | 2 |
-| `caldav { account, href }` | the CalDAV server; nothing cached | CalDAV `REPORT calendar-query`, read-through | ask first | 3 |
+| `mac { source, calendar }` | Postgres mirror, `calendars.mirrored` | the mirror; kept by Desk.app over its native link | ask first, relayed to Desk.app | 2 |
+| `caldav { account, calendar }` | Postgres, `calendars.ics_snapshots` (parsed) and `calendars.caldav_items` | the snapshot, refreshed every 15 minutes under the ics lease | ask first, `PUT`/`DELETE` over the version read | 3 |
 
-Why Google and CalDAV are read through and not cached: they are fast, a cache would be one more copy of personal data to keep correct, and read-through holds on any number of replicas with no state. ics needs a cache (a link is fetched on a schedule, not per view). Mac needs a mirror because only Desk.app can read EventKit (see phase 2), and agents must see Mac calendars while Desk's window is closed.
+Why Google is read through and not cached: it is fast, a cache would be one more copy of personal data to keep correct, and read-through holds on any number of replicas with no state. ics needs a cache (a link is fetched on a schedule, not per view). Mac needs a mirror because only Desk.app can read EventKit (see phase 2), and agents must see Mac calendars while Desk's window is closed. CalDAV is cached like ics (see phase 3): iCloud is slow to answer a whole-calendar `REPORT`, sync tokens only help when the last state is kept, and the ics lease already makes one replica at a time read each calendar.
 
 Calendar **colour** is a slot, not a hex. Slot *n* renders as Desk's `--series{n}` token, so every theme colours calendars its own way. A calendar imported from Google takes the slot nearest Google's own colour on first add; the person can change it.
 
@@ -127,7 +127,7 @@ Calendar contents are personal, the same as mail.
 - `calendar.events`, `calendar.free_time` (it returns event titles of the person's own) and the Google reads they make declare `reads_outside_content`, so a turn that reads them is guarded against invitations that try to steer it, as with mail.
 - The Library refuses `shared: true` for a feed whose tool is `calendar.*` or `google.calendar.*`, beside the refusal it already makes for `email.` (one predicate, `library::tools::reads_the_persons_own`).
 - Calendars are not added to `connector_binding::PERSONAL`: that would switch on bank masking everywhere. Their privacy comes from being owner-only.
-- iCloud's app-specific password (phase 3) is kept in the person's vault tier through Connections, never in Postgres.
+- iCloud's app-specific passwords (phase 3) are kept in the person's own tier of the hub's vault, one for each Apple ID (`users/{person}/calendars/icloud/{apple_id}`), never in Postgres and never given to an agent: the agent vault tools refuse `calendars/icloud/` on every tier (`AgentReadDenial::CalendarLogin`).
 
 ### Asking before writes
 
@@ -138,13 +138,13 @@ Calendar contents are personal, the same as mail.
 
 ### Calendar refs
 
-Tools name a calendar by its `ref`, `<kind>:<id>` (`desk:…`, `google:…`, `ics:…`), as `calendar.list` gives it. `Tool::approval_requirement_for` is sync and reads only the call's input, so the ref's kind decides whether a write waits: a `desk:` ref saves at once, any other ref (or a bare id) waits for the person. The tool then checks the claimed kind against the stored calendar and refuses a mismatch, so a `desk:` ref on a Google calendar can never skip the card.
+Tools name a calendar by its `ref`, `<kind>:<id>` (`desk:…`, `google:…`, `ics:…`, `mac:…`, `caldav:…`), as `calendar.list` gives it. `Tool::approval_requirement_for` is sync and reads only the call's input, so the ref's kind decides whether a write waits: a `desk:` ref saves at once, any other ref (or a bare id) waits for the person. The tool then checks the claimed kind against the stored calendar and refuses a mismatch, so a `desk:` ref on a Google calendar can never skip the card.
 
 Google accounts are listed with the existing `google.workspaces` read (no new Google tool), and each account's calendars with `google.calendar.calendars`; `accessRole` owner or writer makes a calendar writable, and its colour maps to the nearest of the eight slots by hue.
 
 ### Agent-first setup
 
-- `calendar.connect` adds a Google calendar of a connected account, an ics link, a new Desk calendar, or (phase 2) a Mac calendar, all without the person typing an id.
+- `calendar.connect` adds a Google calendar of a connected account, an ics link, a new Desk calendar, (phase 2) a Mac calendar, or (phase 3) an iCloud calendar of a connected Apple ID (`account` picks one when there are several), all without the person typing an id. The agent never handles the iCloud password: with none in the vault, `{icloud}` answers with the steps to add it in Desk.
 - When the Google account isn't connected yet, it answers with the next step in words: "Your personal Google account isn't connected. I can start its sign-in with `connection.setup`; you'll pick the account in your browser." The agent then runs the existing connection setup; nothing new is needed for sign-in.
 - The AddCalendar sheet's "Or ask Desk" box sends the text to the boss chat with a calendars hint, and the reply's changes show live by the `calendars_changed` signal.
 
@@ -231,8 +231,9 @@ CREATE UNIQUE INDEX views_name ON views (owner, lower(name));
 
 - Only `calendars.owner` and `views.owner` name people; both are claimed by a new `Calendars` identity category in `schema_guard`.
 - The Library's and the calendars' stores share one `identity_lifecycle::OwnedRows` supertrait (`people`, `held`, `reassign`, `forget`), and one `records::ByOwner` holding serves both categories, so the merge and delete code isn't copied.
-- **Phase 2:** `V002__mirrored.sql` adds `mirrored (calendar, uid, occurrence_key, event jsonb, starts_at, ends_at, PRIMARY KEY (calendar, occurrence_key))` and `mirror_state (calendar, synced_from, synced_to, synced_at)`.
-- **Phase 4:** `V003__undo.sql` adds `undo (id, owner, call jsonb, inverse jsonb, done_at, undone_at)`.
+- **Phase 2:** `V002__mirrored.sql` adds `mirrored (calendar, key, uid, occurrence, event jsonb, starts_at, ends_at, PRIMARY KEY (calendar, key))` and `mirror_state (calendar, synced_from, synced_to, synced_at, fingerprint)`. A send replaces a calendar's rows in one transaction; the fingerprint says whether what it shows changed, so only a real change signals.
+- **Phase 3:** `V003__caldav.sql` adds `caldav_items (calendar, href, etag, uid, unknown, PRIMARY KEY (calendar, href))`: each resource's version, for deltas and `If-Match`, and the time zones it names that the hub doesn't know, so the calendar says them as a link does even when only some resources are read again. An iCloud calendar's events, sync token (`etag`) and `getctag` (`modified`) live in its `ics_snapshots` row, so `take_due`/`settle` serve both.
+- **Phase 4:** `V004__undo.sql` adds `undo (id, owner, call jsonb, inverse jsonb, done_at, undone_at)`.
 - **Identity merge and delete:** `reassign(from, into)` moves calendars and views (renaming a clashing view "Name (2)"); `forget(owner)` deletes them (events and snapshots cascade); suspend changes no rows, and reads as a suspended person stop because the runner asks `held` first.
 - **Pruning:** ics snapshots of deleted calendars cascade; phase 4's undo rows older than a day are pruned hourly on every replica (by age, so twice is harmless).
 
@@ -274,10 +275,15 @@ Merged in `desk_routes`, authenticated by `HubConversations::person`, on the per
 | Route | Does |
 |---|---|
 | `GET /api/desk/calendars` | `{ calendars, views, sources: { mac, caldav } }` |
-| `POST /api/desk/calendars` | Body `{desk:{name,colour}}`, `{google:{account,calendar,name?,colour?}}` or `{ics:{url,name,every_secs}}`. `{ calendar }` |
+| `POST /api/desk/calendars` | Body `{desk:{name,colour}}`, `{google:{account,calendar,name?,colour?}}`, `{ics:{url,name,every_secs}}`, `{mac:{calendar,name?,colour?}}` or `{caldav:{calendar,name?,colour?}}`. `{ calendar }` |
 | `PATCH /api/desk/calendars/{id}` | `{name?, colour?, shown?}` → `{ calendar }` |
 | `DELETE /api/desk/calendars/{id}` | Removes it (a Desk calendar's events with it). |
 | `GET /api/desk/calendars/google` | `{ accounts: [{ account, problem?, calendars: [{ id, name, colour, writable, primary, added? }] }] }`: each Google connection the boss agent can use, and its calendars. |
+| `GET /api/desk/calendars/mac` | Phase 2: `{ access, calendars: [{ id, name, source, kind, colour, writable, added? }] }`, asked of Desk.app; refused on a hub that isn't Desk's on a Mac. |
+| `GET/POST/DELETE /api/desk/calendars/icloud` | Phase 3: `{ accounts: [{ account, problem?, calendars: [{ id, name, colour, writable, added? }] }] }`. `POST {apple_id, password}` checks them with iCloud and keeps them beside any other Apple ID; a refusal is a 400 in words. `DELETE ?account=` forgets that Apple ID. |
+| `GET /api/desk/calendars/mac/relay` | Phase 2, Desk.app's native side with the hub's own token: up to 25 s for `{ calls: [{ id, leftMs, op, … }] }`. |
+| `POST /api/desk/calendars/mac/relay/{id}` | `{ok: …}` or `{error: "words"}` → 204, or 410 when nothing waits. Up to 16 MiB. |
+| `POST /api/desk/calendars/mac/changed` | Desk.app saw `EKEventStoreChangedNotification`: every Mac calendar is sent again. 204. |
 | `GET /api/desk/calendars/events?from&to&zone&view?` | `{ occurrences, problems: [{calendar, said}], cut }` |
 | `POST /api/desk/calendars/free` | `{ from, to, zone, minutes, day_start?, day_end?, weekends?, view? }` → `{ slots }` |
 | `POST /api/desk/calendars/{id}/events` | Create on a Desk calendar. `{ occurrence }` |
@@ -302,7 +308,10 @@ crates/hub/src/calendars/
   sources.rs    reading each source: desk, google (through the Runner), ics snapshot
   combined.rs   the combined read and dedup
   free.rs       free time
-  refresh.rs    the ics refresh loop on every replica
+  refresh.rs    the ics and CalDAV refresh loop on every replica
+  mac.rs        the Mac's calendars through Desk.app: the asks, the mirror, writes
+  caldav.rs     CalDAV as iCloud speaks it: discovery, reports, sync, versioned writes
+  icloud.rs     iCloud calendars: the login in the vault, refresh into the snapshot, writes
   ops.rs        what tools and routes both do
   tools.rs      calendar.* tools
   routes.rs     /api/desk/calendars…
@@ -331,20 +340,22 @@ The Google reads use `library::refresh::Runner`'s production `HubRunner` path, g
 - **EventKit lives in Desk.app's own process** (the Tauri app), through `objc2-event-kit`. Desk.app is the foreground app the person sees, so the one prompt ("Desk would like to access your calendars") comes from Desk, once, when the person picks "Calendars on this Mac".
   - Info.plist gains `NSCalendarsFullAccessUsageDescription` (macOS 14+) and `NSCalendarsUsageDescription` (macOS 13, Desk's minimum): "Desk shows your calendars beside your other ones, and adds events when you say so."
   - `entitlements/Desk.entitlements` gains `com.apple.security.personal-information.calendars`, the hardened runtime's calendar resource access (Desk already carries `com.apple.security.device.audio-input` the same way). It is signed onto Desk.app only, not the helpers.
-  - It asks with `requestFullAccessToEventsWithCompletion:` on macOS 14+ and `requestAccessToEntityType:completion:` on 13, and reads `authorizationStatusForEntityType:` first so it never asks twice. Denied says "Calendar access is off for Desk. Turn it on in System Settings › Privacy & Security › Calendars," with a button opening that pane (`privacy::Pane::Calendars`).
-- **The native link.** Desk.app opens `GET /ws/desk/calendar` on the local hub with its device token, as Desk Helper does for the Chrome bridge (`desk_chrome`). Over it Desk.app sends the calendar list and events for the windows the hub asks for, and `changed` on `EKEventStoreChangedNotification`; the hub sends `sync {from, to}` and, for writes, `save` / `remove` calls with ids.
-- **The mirror.** The hub keeps Mac events in `calendars.mirrored` for a rolling window (30 days back, 400 days ahead), resyncing on connect, on `changed`, and daily. Reads (UI, agents, feeds) come from the mirror, so agents see Mac calendars while Desk's window is closed; each Mac calendar says when it was last synced if that is more than an hour ago.
-- **Writes** are relayed to Desk.app while the link is up, after the same ask-first; with no link they're refused in words ("Open Desk on your Mac to change Apple calendars.").
-- **Dedup.** A Mac calendar that is the same Google calendar the person also connected directly shows each event once (by iCalendar UID and start).
-- **Replicas.** The Mac source exists only on the hub Desk runs locally, which is one process by construction; the mirror is in Postgres, so nothing is lost on restart.
+  - It asks with `requestFullAccessToEventsWithCompletion:` on macOS 14+ and `requestAccessToEntityType:completion:` on 13, and reads `authorizationStatusForEntityType:` first so it never asks twice. Denied says "Calendar access is off for Desk. Turn it on in System Settings › Privacy & Security › Calendars," with a button opening that pane (`privacy::Pane::Calendars`); macOS 14's "Add Events Only" (write-only) says to choose Full Access there. Each read checks access again after it, so access revoked mid-read is said, never kept as an empty calendar.
+- **The native link** is the one the crew relay already uses, not a new socket: Desk.app's native side long-polls `GET /api/desk/calendars/mac/relay` on the local hub through `Broker::relay_local` (the hub's own token), runs each ask against EventKit on its own thread, and posts the answer to `…/relay/{id}`. The asks are `calendars`, `events {calendar, from, to}`, `save {calendar, event?, occurrence?, starts?, span, title?, when?, notes?, location?}` and `remove {calendar, event, occurrence?, starts?, span}` (`span` is EventKit's this / future; `starts` is where the mirror last saw an occurrence that was moved off its date, so Desk.app looks for it there as well as a day either side of its date). On `EKEventStoreChangedNotification` it posts `…/changed`, and the hub sends every Mac calendar again (one resend at a time; changes during one make one more after it). The asks wait in `desk_pickup::Pickup`, the same in-process queue the crew relay uses.
+- **The mirror.** The hub keeps Mac events in `calendars.mirrored` for a rolling window (30 days back, 400 days ahead), sent on add, on `changed`, after each write, and at least daily while Desk is there (a 15-minute check). Reads (UI, agents, feeds) come from the mirror, so agents see Mac calendars while Desk's window is closed; each Mac calendar says when it was last sent if that is more than an hour ago, or that it hasn't been sent yet.
+- **Writes** are relayed to Desk.app while the link is up, after the same ask-first; with no link they're refused in words ("Open Desk on your Mac to change its calendars."). Moving every occurrence of a repeating Mac event is left to Calendar on the Mac (EventKit only moves this one or this and the future ones); new repeating events and invitations are left to Calendar and Google, in words.
+- **Dedup.** An event a Mac calendar shares with a calendar read directly (Google, iCloud, a link), by iCalendar UID and start, shows once, from the direct one, which says "Also on this Mac" (`Occurrence.also`). The direct source is preferred because it is current without Desk and writes go straight to it.
+- **Replicas.** The Mac source exists only on the hub Desk runs on a Mac (macOS with `[desk]` started), which is one process by construction, so the in-memory pickup holds. Elsewhere `sources.mac` is false, Desk.app's relay routes answer 404, and every ask (offer, add, write, resend) is refused before anything is queued. The mirror is in Postgres, so nothing is lost on a restart.
 - Tests: the link protocol against a fake EventKit; Desk's TS for the permission states; no test triggers a real prompt.
 
 ## Phase 3: iCloud by CalDAV
 
-- A Connections connector `icloud_calendar` with fields Apple ID email and app-specific password, kept at the person's vault tier; Test does a `PROPFIND` for the principal.
-- Discovery: `current-user-principal` → `calendar-home-set` → the calendars (`displayname`, `calendar-color`, `supported-calendar-component-set` with `VEVENT`).
-- Reads: `REPORT calendar-query` with a `time-range`, parsed by `ics.rs`, expanded by `recur.rs`. Writes: `PUT` with `If-Match` (ETag) and `DELETE`, after the same ask-first; a 412 says "It changed in iCloud meanwhile; here it is now."
-- The AddCalendar "iCloud without a Mac" pane, and `calendar.connect { icloud }`.
+- **The login.** Desk's iCloud pane takes the Apple ID and an app-specific password (with the steps to make one at account.apple.com), `POST /api/desk/calendars/icloud` checks them with a principal `PROPFIND`, and only then keeps them in the person's own vault tier. A person may connect several Apple IDs; each calendar reads with its own, and each can be disconnected alone. A refusal says "Apple didn't accept that Apple ID and app-specific password…". It is not a Connections connector: those are agents' tools, and no agent gets this password.
+- **Discovery:** `current-user-principal` → `calendar-home-set` → the calendars (`displayname`, `calendar-color`, `supported-calendar-component-set` with `VEVENT`, write privilege), each address resolved against the URL that answered. Credentials go only over https to `*.icloud.com`; redirects are followed by hand and checked each hop.
+- **Reads** are cached like ics, in the snapshot, fetched every 15 minutes by whichever replica takes the lease. With a sync token, `sync-collection` gives the changed and removed resources and a multiget reads only the changed ones; a stale token (`valid-sync-token`) reads the whole window again. Without one, a same `getctag` reads nothing, and a new one lists the window's etags and reads only those that differ. The first read is `REPORT calendar-query` with a time range (90 days back, 400 ahead). Each resource's events are parsed by `ics.rs` and expanded by `recur.rs`.
+- **Writes** go through the same ask-first. The resource is read again by its href and must still be the version kept; the change is made by `ops::edits` / `ops::removals` (the Desk rules for this / following / all) and written back onto the resource's own components, keeping their time zone and the rest of the iCalendar; then `PUT` with `If-Match`, or `DELETE`, and a new series split off is `PUT` with `If-None-Match: *`. A 412 says "It changed in iCloud since it was last read, so nothing was changed…". After a write the calendar is due at once.
+- **Replicas.** Nothing is held in memory: the login is in the vault, the state in Postgres, and the ics lease gives each calendar to one replica at a time.
+- The AddCalendar "iCloud by password" pane, and `calendar.connect { icloud }` once the password is in the vault.
 
 ## Phase 4: moving and editing with ask-first and Undo
 
@@ -398,9 +409,9 @@ The Google reads use `library::refresh::Runner`'s production `HubRunner` path, g
 
 **Phase 1, Desk:** `layout.ts` (lanes, month cells, agenda grouping, the now line, zones and all-day), the store (reads on signal, per-range keeping), the sidebar section, the view's modes and show/hide, the popover, quick-create with Undo, the AddCalendar sheet's Google, link and new panes, and Find a free time drawing slots.
 
-**Phase 2:** the native link's protocol with a fake store; mirror resync on `changed`; reads from the mirror while the link is down; writes refused without a link; dedup with Google; Desk's permission states (not asked, granted, denied with the System Settings button).
+**Phase 2:** the mirror's store contract (memory and Postgres); the native link's protocol with a fake Desk taking the asks; reads from the mirror while the link is down, and the stale and never-sent words; writes refused without a link, and the spans they relay; dedup with Google; denied and restricted access in words; Desk's fake EventKit layer and its permission states (not asked, granted, denied with the System Settings button).
 
-**Phase 3:** CalDAV discovery, report parsing, ETag writes and the 412 path, against a fake server.
+**Phase 3:** against a fake CalDAV server: discovery, a wrong password in words, the first read, the sync-token delta, a stale token, the ctag and etag path, `If-Match` writes, a skip, a create, and the 412 path; the resources' store contract (memory and Postgres).
 
 **Phase 4:** drag and resize maths; act as a click-go-ahead; the `BatchCard` when it asks; Undo within and after the window; "this / following / all".
 
@@ -410,6 +421,6 @@ The Google reads use `library::refresh::Runner`'s production `HubRunner` path, g
 
 1. **Calendars, combined (hub + Desk).** Hub: the `calendars` module, V001, the Desk/Google (multi-account)/ics sources, recurrence, ics refresh, the combined read, free time, the `calendar.*` tools, the routes, the signal and feature, identity lifecycle, the Google `ViewSpec`s, the Library share refusal and the docs page. Desk: the sidebar section, the Calendars view (day, week, month, agenda, mini month, now line, show/hide, colours, saved views), the popover, quick-create on Desk calendars with Undo, Find a free time, and the AddCalendar sheet for Google, links and new Desk calendars.
 2. **Every calendar on the Mac.** EventKit in Desk.app, the native link, the mirror (V002), dedup, the This Mac pane.
-3. **iCloud by CalDAV.** The connector, the source, the iCloud pane.
-4. **Editing and moving with ask-first and Undo** (V003), recurring edit choices, quick-create on every writable calendar.
+3. **iCloud by CalDAV.** The login, the source (V003), the iCloud pane.
+4. **Editing and moving with ask-first and Undo** (V004), recurring edit choices, quick-create on every writable calendar.
 5. **Inline chat free time, the agenda feed and widget** (after DW-980 phase 2 lands).
