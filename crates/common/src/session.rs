@@ -11555,7 +11555,7 @@ mod tests {
         );
         assert_eq!(
             session.boards().into_keys().collect::<Vec<_>>(),
-            [newest.id.clone()],
+            std::slice::from_ref(&newest.id),
             "only the newest is still marked"
         );
         assert_eq!(session.cut_superseded_boards(), 0, "cut once");
