@@ -951,6 +951,9 @@ const RESTARTS: &str = "restarts";
 
 /// Session metadata key holding [`Session::desk_origin`].
 const DESK_ORIGIN_KEY: &str = "desk_origin";
+/// Session metadata key holding the ids of the rows that carry the
+/// person's own words ([`Session::hold_person_words`]).
+const PERSON_WORDS_KEY: &str = "person_words";
 
 /// Session metadata a Desk room's conversation is stamped with once the room
 /// is gone: `{"at", "name", "copied": [message ids]}`.
@@ -1567,6 +1570,28 @@ impl Session {
         self.metadata
             .get(DESK_ORIGIN_KEY)
             .and_then(|origin| serde_json::from_value(origin.clone()).ok())
+    }
+
+    /// The ids of the rows that carry the person's own words.
+    pub fn person_words(&self) -> HashSet<String> {
+        self.metadata
+            .get(PERSON_WORDS_KEY)
+            .and_then(|ids| serde_json::from_value(ids.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// Marks the row `id` as carrying the person's own words, which no cut
+    /// to fit a prompt ([`Self::fit_within`]) ever shortens. Marks of rows
+    /// the session no longer holds are dropped.
+    pub fn hold_person_words(&mut self, id: &str) {
+        let held: BTreeSet<String> = self
+            .person_words()
+            .into_iter()
+            .chain([id.to_string()])
+            .filter(|held| self.messages.iter().any(|m| &m.id == held))
+            .collect();
+        self.metadata_object_mut()
+            .insert(PERSON_WORDS_KEY.to_string(), serde_json::json!(held));
     }
 
     /// Record `target` as where the latest Desk turn was asked.
@@ -2385,8 +2410,9 @@ impl Session {
     /// estimate however few messages hold its bulk; how many it cut.
     /// Everything but a cut message's content and tokens stays as it was.
     /// The newest replayed person's message is never cut: it is the turn's
-    /// own input (in a boss's conversation, the round that carries the
-    /// person's words), which the model is given whole. Nothing
+    /// own input, which the model is given whole. Nor is any row that
+    /// carries the person's own words ([`Self::hold_person_words`]), however
+    /// old: in a boss's conversation, a round they spoke in. Nothing
     /// is cut when it and the reserved context alone fill `limit`: no cut
     /// could make room.
     pub fn fit_within(&mut self, limit: u32, reserved: ReservedContext) -> usize {
@@ -2394,10 +2420,12 @@ impl Session {
             .messages
             .iter()
             .rposition(|m| m.is_replayed() && m.role == MessageRole::User);
+        let words = self.person_words();
         let cuttable = |at: usize, m: &SessionMessage| {
             m.is_replayed()
                 && matches!(m.role, MessageRole::User | MessageRole::Assistant)
                 && Some(at) != latest
+                && !words.contains(&m.id)
         };
         let sizes: Vec<u32> = self
             .messages
@@ -11441,6 +11469,25 @@ mod tests {
             "it alone past the limit leaves nothing a cut could make room for"
         );
         assert_eq!(session.messages, fitted.messages);
+    }
+
+    #[test]
+    fn a_row_holding_the_persons_words_is_never_cut_however_old() {
+        let mut session = Session::new("desk", "u", "boss");
+        let spoken = session.add_user_message(&"w".repeat(120_000), None);
+        session.add_assistant_message("on it", 1);
+        let notices = session.add_user_message(&"t".repeat(120_000), None);
+        session.add_assistant_message("noted", 1);
+        session.add_user_message("and now?", None);
+        session.hold_person_words(&spoken);
+        session.hold_person_words("gone");
+        assert_eq!(session.person_words(), HashSet::from([spoken.clone()]));
+        let words = session.messages[0].clone();
+
+        assert_eq!(session.fit_within(40_000, ReservedContext::default()), 1);
+        assert_eq!(session.messages[0], words, "the person's words, whole");
+        let cut = session.messages.iter().find(|m| m.id == notices).unwrap();
+        assert!(cut.content.contains(CUT_NOTE), "the notices' round is cut");
     }
 
     #[test]
