@@ -184,7 +184,7 @@ A session a hub ran one of its agents' turns as (named after its `at-dm-…` fol
   - `desk://session/<id>` opens that session, or says it isn't on this computer.
   - `desk://agent/<id>` opens the agent on this computer's hub; `desk://agent/<hub>/<id>` opens it on that hub.
   - `linkFrom(hubId, url)` keeps `http(s)` links and makes `desk://agent/<id>` into `desk://agent/<hubId>/<id>`. Other `desk:` links name this computer's things, so from another hub they become none.
-- **`library/WidgetCard.tsx` and `AppView.tsx`** pass `open={openLink}` to `WfWidget`.
+- **`library/WidgetCard.tsx` and `AppView.tsx`** pass `open={openLink}` to `WfWidget`. A widget none of whose feeds has data, each saying why (refused, removed or out of reach), shows only those lines, so the Activity log read on a hub that isn't the person's Desk says so calmly instead of waiting for ever.
 - **`hub.ref`** moves to this hub branch's head.
 
 Add widget lists the hub's widgets, built-ins included, so both appear there without further change. Agents get both through `library.list`, `library.get` and `dashboard.*`, as they do the other built-ins. The library tools' description and `end-user-docs/concepts/library.mdx` describe the two views and the two feeds' columns.
@@ -227,4 +227,4 @@ Add widget lists the hub's widgets, built-ins included, so both appear there wit
 **Desk:**
 - `builtins.test.ts`: a timeline's lanes from two hubs stay apart, and another hub's links are rewritten.
 - `links.test.ts`: session and agent links are parsed and `linkFrom` works.
-- `WidgetCard` opens a widget's link.
+- `WidgetCard` opens a widget's link from another hub as this computer opens it, and shows a refusal alone.
