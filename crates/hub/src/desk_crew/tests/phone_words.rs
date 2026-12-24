@@ -15,6 +15,7 @@ use super::decides_at_once::{asked, behavior};
 use super::plans::person_says;
 use super::*;
 use crate::approvals::resume::APPROVAL_DIRECTIVE;
+use crate::boss::closing::BossTurn;
 use crate::boss::store::{NewNotice, NoticeKind};
 use crate::desk_crew::deliver::{sent_on_mark, theirs_mark, Phoned};
 use crate::desk_crew::phone_words::{phone_asked, picked_up};
@@ -49,6 +50,12 @@ fn withheld(crew: &CrewHub, session: &str, tool: &str, input: Value) -> bool {
     })
 }
 
+/// Whether `b` may start a session in its turn.
+fn may_start(b: &Boss) -> bool {
+    let start = json!({ "folder": "/x", "goal": "g", "reason": "r" });
+    !withheld(&b.crew, &b.conversation.to_string(), "crew.start", start)
+}
+
 fn notice(conversation: Uuid, dedupe: &str) -> NewNotice {
     NewNotice {
         conversation,
@@ -66,7 +73,7 @@ async fn a_conversations_turn_runs_nothing_on_a_phones_words_until_the_phone_may
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let level = conversing("act", "start_sessions = true, approve = true");
-        let b = Boss::new(dir.path(), pool, store, &level).await;
+        let b = Boss::stopped(dir.path(), pool, store, &level).await;
         let (person, phone) = phone_of(&b.crew, &b.d, false).await;
         let turn = b.conversation.to_string();
         let start = || json!({ "folder": "/x", "goal": "g", "reason": "r" });
@@ -127,6 +134,39 @@ async fn a_conversations_turn_runs_nothing_on_a_phones_words_until_the_phone_may
 
         b.store.settle(b.conversation, "t:1").await.unwrap();
         assert!(starts(&turn), "its next turn doesn't hold them");
+    })
+    .await;
+}
+
+/// Words from the computer beside a limited phone's in one turn don't free it:
+/// by what the turn was given here, and by what the store says it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_on_the_computers_words_and_a_limited_phones_is_held_to_the_phone() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let level = conversing("act", "start_sessions = true");
+        let b = Boss::stopped(dir.path(), pool, store, &level).await;
+        let (person, phone) = phone_of(&b.crew, &b.d, false).await;
+        let mut seqs = Vec::new();
+        for (from, dedupe) in [(None, "theirs"), (Some(phone), "phone")] {
+            let said = notice(b.conversation, dedupe);
+            let kept = speaking(from, b.store.record(&said)).await;
+            seqs.push(kept.unwrap().unwrap());
+        }
+        let both = b.store.pending(b.conversation, 10).await.unwrap();
+        let from: Vec<_> = both.iter().map(|n| n.phone).collect();
+        assert_eq!(from, [None, Some(phone)]);
+
+        b.store.give(b.conversation, &seqs, "t:1").await.unwrap();
+        assert!(!may_start(&b), "as the store says");
+        let turn = BossTurn::new("t:1".into(), &both);
+        let _running = b.crew.running_turn(b.conversation, &turn);
+        assert!(!may_start(&b), "as the turn running here was given");
+        b.d.store()
+            .phone_change(&person, phone, None, Some(true))
+            .await
+            .unwrap();
+        assert!(may_start(&b));
     })
     .await;
 }
@@ -479,14 +519,9 @@ async fn an_answer_given_by_phone_in_needs_you_starts_nothing_until_that_phone_m
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let level = conversing("full", "start_sessions = true, nudge = true");
-        let b = Boss::new(dir.path(), pool, store, &level).await;
+        let b = Boss::stopped(dir.path(), pool, store, &level).await;
         b.open_dm();
         let (person, phone) = phone_of(&b.crew, &b.d, false).await;
-        let turn = b.conversation.to_string();
-        let starts = || {
-            let start = json!({ "folder": "/x", "goal": "g", "reason": "r" });
-            !withheld(&b.crew, &turn, "crew.start", start)
-        };
         let ask = async |text: &str| {
             let input = json!({ "text": text, "kind": "ask" });
             let said = b.call("crew.ask_person", input).await.unwrap();
@@ -502,7 +537,7 @@ async fn an_answer_given_by_phone_in_needs_you_starts_nothing_until_that_phone_m
         let asked = ask("Start on the billing fix?").await;
         b.crew.answer_item(asked, "Yes, start it").await.unwrap();
         assert_eq!(given("t:1").await, [None]);
-        assert!(starts(), "answered at the computer");
+        assert!(may_start(&b), "answered at the computer");
         b.store.settle(b.conversation, "t:1").await.unwrap();
 
         let dropped = ask("Rename the staging bucket?").await;
@@ -510,7 +545,7 @@ async fn an_answer_given_by_phone_in_needs_you_starts_nothing_until_that_phone_m
             .await
             .unwrap();
         assert_eq!(given("t:2").await, [None]);
-        assert!(starts(), "Desk's own words of it");
+        assert!(may_start(&b), "Desk's own words of it");
         b.store.settle(b.conversation, "t:2").await.unwrap();
 
         let asked = ask("Start on the docs?").await;
@@ -518,12 +553,12 @@ async fn an_answer_given_by_phone_in_needs_you_starts_nothing_until_that_phone_m
             .await
             .unwrap();
         assert_eq!(given("t:3").await, [Some(phone)]);
-        assert!(!starts());
+        assert!(!may_start(&b));
         b.d.store()
             .phone_change(&person, phone, None, Some(true))
             .await
             .unwrap();
-        assert!(starts());
+        assert!(may_start(&b));
     })
     .await;
 }
@@ -535,7 +570,7 @@ async fn a_limited_phones_newer_words_wait_for_their_own_turn() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let level = conversing("act", "nudge = true");
-        let b = Boss::new(dir.path(), pool, store, &level).await;
+        let b = Boss::stopped(dir.path(), pool, store, &level).await;
         let (person, phone) = phone_of(&b.crew, &b.d, false).await;
         let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
         let since = b.store.now().await.unwrap();
