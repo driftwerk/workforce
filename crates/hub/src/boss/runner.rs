@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use workforce_common::oversight::{Cadence, CHANNELS_PARALLEL};
+use workforce_common::session::BOARD_HEAD;
 use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::SessionLink;
@@ -629,6 +630,7 @@ impl Runner {
             c,
             |about| async move { self.hands.still_needs(c, &about).await },
             store.now().await?,
+            self.hands.timezone(),
         )
         .await?;
         let promised = promised(
@@ -657,10 +659,17 @@ impl Runner {
             ],
             &given,
         );
+        let boarded = changed
+            .iter()
+            .find(|block| block.starts_with(BOARD_HEAD))
+            .map(String::len);
         let regiven = owed_whole.into_iter().chain(changed).collect::<Vec<_>>();
         let regiven = (!regiven.is_empty()).then(|| regiven.join("\n\n"));
         let input = round(regiven.as_deref(), &batch, self.hands.timezone());
         let turn = BossTurn::new(turn, &batch);
+        if let Some(len) = boarded {
+            turn.carries_board(len);
+        }
         let begun = Utc::now();
         let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
         timed(c, &batch, begun, &ended, turn.first_words());

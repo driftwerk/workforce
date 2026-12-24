@@ -218,7 +218,8 @@ async fn a_thread_is_a_conversation_of_its_own_in_its_session() {
             bosses.store.as_ref(),
             &thread,
             |_| async { true },
-            Utc::now()
+            Utc::now(),
+            chrono_tz::UTC
         )
         .await
         .unwrap(),

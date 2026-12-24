@@ -1268,7 +1268,7 @@ impl BossStore for MemoryBossStore {
         let heard: HashSet<Uuid> = rows
             .inbox
             .values()
-            .filter(|n| n.notice.conversation == conversation)
+            .filter(|n| n.notice.conversation == conversation && n.recorded_at > since)
             .filter_map(|n| n.notice.digest)
             .collect();
         let newest = rows

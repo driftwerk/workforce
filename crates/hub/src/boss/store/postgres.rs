@@ -1458,7 +1458,7 @@ impl BossStore for PostgresBossStore {
         self.many(
             "SELECT DISTINCT ON (d.session) d.* FROM turn_digests d \
              JOIN inbox i ON i.digest = d.id \
-             WHERE i.conversation = $1 AND d.ended_at > $2 \
+             WHERE i.conversation = $1 AND i.recorded_at > $2 AND d.ended_at > $2 \
              ORDER BY d.session, d.ended_at DESC",
             &[&conversation, &since],
             digest_of,

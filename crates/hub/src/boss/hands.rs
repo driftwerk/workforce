@@ -189,6 +189,21 @@ where
     }
 }
 
+/// The most of the context main, the person's front conversation, keeps
+/// before it compacts, however wide its window: what it replays each time
+/// the person speaks stays small, so its answer starts in seconds.
+pub(crate) const FRONT_BUDGET: u32 = 60_000;
+
+/// The share of a `window`-token context `c` compacts past: `percent` of
+/// it, and for main no more than [`FRONT_BUDGET`].
+fn share_of(c: &Conversation, percent: u32, window: u32) -> f32 {
+    let share = percent as f32 / 100.0;
+    match c.child {
+        Some(_) => share,
+        None => share.min(FRONT_BUDGET as f32 / window.max(1) as f32),
+    }
+}
+
 /// Compacts `c`, its session `found` with the service it is of, once it
 /// has grown past `percent` of its model's window, or a CLI transcript of
 /// it has, which then starts afresh from the summary; under a claim of its
@@ -211,9 +226,9 @@ async fn compacted(
     percent: u32,
 ) -> Result<()> {
     let (service, session) = found?;
-    let share = percent as f32 / 100.0;
     let model = service.resolve_model(&session, None, None);
     let config = service.compaction_config_for(&model).await;
+    let share = share_of(c, percent, config.max_context_tokens);
     let config = CompactionConfig {
         compaction_threshold: config.compaction_threshold.min(share),
         ..config
@@ -998,6 +1013,22 @@ mod tests {
     use crate::boss::closing::tests::said_in;
     use crate::boss::store::MemoryBossStore;
     use crate::boss::BossStore;
+
+    #[tokio::test]
+    async fn main_compacts_within_its_front_budget_whatever_its_window_and_children_as_set() {
+        let store = MemoryBossStore::default();
+        let main = store
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
+            .await
+            .unwrap();
+        let child = store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+            .await
+            .unwrap();
+        assert_eq!(share_of(&main, 80, 1_000_000), 0.06);
+        assert_eq!(share_of(&main, 20, 200_000), 0.2, "set lower already");
+        assert_eq!(share_of(&child, 80, 1_000_000), 0.8);
+    }
 
     #[tokio::test]
     async fn a_familys_children_turn_in_its_slots_while_main_always_turns() {

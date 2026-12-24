@@ -80,6 +80,10 @@ async fn asked(
             .unwrap_or_else(|| c.clone()),
         None => c.clone(),
     };
+    let tz = crew
+        .as_ref()
+        .and_then(Weak::upgrade)
+        .map_or(chrono_tz::UTC, |crew| crew.desk().timezone());
     let needs = |about: String| {
         let crew = crew.as_ref().and_then(Weak::upgrade);
         async move {
@@ -101,7 +105,7 @@ async fn asked(
         .collect();
     let cards = named(&rows, words);
     Ok([
-        board::render(&rows, now),
+        board::render(&rows, now, tz),
         Some(said(&exchanges, EXCHANGES_CHARS)),
         (!cards.is_empty()).then(|| {
             format!(

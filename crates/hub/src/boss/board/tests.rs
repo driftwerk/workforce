@@ -3,8 +3,11 @@ use std::sync::Arc;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::{InMemorySessionStore, SessionStore};
 
+use chrono::TimeZone;
+use workforce_agent::security::external_content::fenced_in;
+
 use super::*;
-use crate::boss::store::{Facts, MemoryBossStore, NewDigest, NewNotice, NoticeKind};
+use crate::boss::store::{Facts, MemoryBossStore, NewDigest, NewNotice, NoticeKind, PauseWhy};
 use crate::boss::{channels, BossKey, Bosses};
 
 fn row(name: &str, state: Stands, since: DateTime<Utc>) -> BoardRow {
@@ -19,9 +22,14 @@ fn row(name: &str, state: Stands, since: DateTime<Utc>) -> BoardRow {
     }
 }
 
+/// Christmas Eve 2026, a Thursday, at three in the afternoon.
+fn eve() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 24, 15, 0, 0).unwrap()
+}
+
 #[test]
 fn the_most_pressing_comes_first_then_the_most_recent_each_with_its_handle() {
-    let now = Utc::now();
+    let now = eve();
     let rows = [
         row("idle", Stands::Idle, now - Duration::minutes(1)),
         row("old-fail", Stands::Failing, now - Duration::hours(3)),
@@ -33,31 +41,42 @@ fn the_most_pressing_comes_first_then_the_most_recent_each_with_its_handle() {
             ..row("asks", Stands::Working, now)
         },
     ];
-    let board = render(&rows, now).unwrap();
-    let lines: Vec<&str> = board.lines().collect();
-    assert!(lines[0].starts_with(BOARD_HEAD), "{board}");
-    assert_eq!(
-        &lines[1..],
-        [
-            "- needs [h-needs] · needs you · needs news · 2d ago",
-            "- new-fail [h-new-fail] · failing · new-fail news · 5m ago",
-            "- old-fail [h-old-fail] · failing · old-fail news · 3h ago",
-            "- asks [h-asks] · working · 2 asks · asks news · just now",
-            "- idle [h-idle] · idle · idle news · 1m ago",
-            "- done [h-done] · done · done news · just now",
-        ]
+    let board = render(&rows, now, Tz::UTC).unwrap();
+    assert!(board.starts_with(BOARD_HEAD), "{board}");
+    let lines = [
+        "- needs [h-needs] · needs you · needs news · Tue 15:00",
+        "- new-fail [h-new-fail] · failing · new-fail news · 14:55",
+        "- old-fail [h-old-fail] · failing · old-fail news · 12:00",
+        "- asks [h-asks] · working · 2 asks · asks news · 15:00",
+        "- idle [h-idle] · idle · idle news · 14:59",
+        "- done [h-done] · done · done news · 15:00",
+    ];
+    assert!(
+        fenced_in(&board, &lines.join("\n")),
+        "in order, fenced as the sessions' words: {board}"
     );
-    assert_eq!(render(&[], now), None);
+    assert_eq!(
+        render(&rows, now + Duration::minutes(7), Tz::UTC),
+        Some(board),
+        "the same while nothing changes"
+    );
+    assert!(render(&rows, now, Tz::Asia__Tokyo)
+        .unwrap()
+        .contains("- idle [h-idle] · idle · idle news · Thu 23:59"));
+    assert_eq!(render(&[], now, Tz::UTC), None);
 }
 
 #[test]
 fn a_board_holds_to_its_rows_and_characters_and_counts_the_rest() {
-    let now = Utc::now();
+    let now = eve();
     let many: Vec<BoardRow> = (0..60)
         .map(|n| row(&format!("w{n}"), Stands::Idle, now))
         .collect();
-    let board = render(&many, now).unwrap();
-    assert_eq!(board.lines().count(), 1 + BOARD_ROWS + 1);
+    let board = render(&many, now, Tz::UTC).unwrap();
+    assert_eq!(
+        board.lines().filter(|l| l.starts_with("- w")).count(),
+        BOARD_ROWS
+    );
     assert!(board.ends_with("20 more: crew.work list"), "{board}");
 
     let wide: Vec<BoardRow> = (0..30)
@@ -66,8 +85,12 @@ fn a_board_holds_to_its_rows_and_characters_and_counts_the_rest() {
             ..row(&format!("{n}{}", "n".repeat(200)), Stands::Idle, now)
         })
         .collect();
-    let board = render(&wide, now).unwrap();
-    assert!(board.chars().count() <= BOARD_CHARS + 40, "{}", board.len());
+    let board = render(&wide, now, Tz::UTC).unwrap();
+    assert!(
+        board.chars().count() <= BOARD_CHARS + 400,
+        "{}",
+        board.len()
+    );
     assert!(board.contains("more: crew.work list"));
     assert!(
         board
@@ -91,6 +114,12 @@ fn kept(session: Uuid, label: &str, outcome: Outcome, reply: &str) -> NewDigest 
             ..Facts::default()
         },
     }
+}
+
+async fn rows_of(store: &dyn BossStore, main: &Conversation) -> Vec<BoardRow> {
+    rows(store, main, |_| async { true }, Utc::now())
+        .await
+        .unwrap()
 }
 
 async fn heard(store: &dyn BossStore, c: Uuid, d: &NewDigest) {
@@ -166,9 +195,7 @@ async fn the_board_shows_each_channel_each_session_watch_heard_and_work_main_hol
     )
     .await;
 
-    let rows = rows(store, &main, |_| async { true }, Utc::now())
-        .await
-        .unwrap();
+    let rows = rows_of(store, &main).await;
     let found = |handle: &str| rows.iter().find(|r| r.handle == handle).cloned();
     let ch = found(&channel.id.to_string()).expect("the channel");
     assert_eq!(ch.name, "#Billing export");
@@ -184,11 +211,35 @@ async fn the_board_shows_each_channel_each_session_watch_heard_and_work_main_hol
     assert_eq!(item.headline.as_deref(), Some("Renewed."));
     assert_eq!(rows.len(), 3, "{rows:?}");
 
+    store
+        .pause(watch.id, PauseWhy::Runaway, None)
+        .await
+        .unwrap();
+    let rows = rows_of(store, &main).await;
+    let paused = rows
+        .iter()
+        .find(|r| r.handle == watch.id.to_string())
+        .expect("a paused Watch shows");
+    assert_eq!(paused.state, Stands::Blocked);
+    assert_eq!(paused.headline.as_deref(), Some("paused (runaway)"));
+    store.resume(watch.id, &[PauseWhy::Runaway]).await.unwrap();
+    store
+        .pause(watch.id, PauseWhy::Channels, None)
+        .await
+        .unwrap();
+    assert!(
+        rows_of(store, &main)
+            .await
+            .iter()
+            .all(|r| r.handle != watch.id.to_string()),
+        "paused with channels off, its sessions are main's"
+    );
+
     let thread = channels::thread(&bosses, &sessions, &main, Uuid::new_v4(), "row-1")
         .await
         .unwrap();
     assert_eq!(
-        of(store, &thread, |_| async { true }, Utc::now())
+        of(store, &thread, |_| async { true }, Utc::now(), Tz::UTC)
             .await
             .unwrap(),
         None,

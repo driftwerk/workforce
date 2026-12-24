@@ -722,7 +722,7 @@ pub(super) async fn named(store: &dyn BossStore, c: &Conversation) -> Result<Str
 }
 
 /// How a boss names its family's Watch.
-const WATCH_NAME: &str = "Watch";
+pub(crate) const WATCH_NAME: &str = "Watch";
 
 /// Which of its boss's turns a turn of `c` is, as what it sends names it:
 /// main, a work channel by its work's title, or a thread of the DM.

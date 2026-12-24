@@ -563,7 +563,7 @@ pub(crate) fn keep_heard(
             trust_level,
         );
         if let Some(external_id) = follow_up.external_id.as_deref() {
-            crate::boss::closing::hold_words(session, &row, Some(external_id));
+            crate::boss::closing::mark_round(session, &row, Some(external_id));
         }
         if let Some(said) = session.messages.last_mut() {
             said.timestamp = follow_up.at;

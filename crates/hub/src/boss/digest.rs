@@ -29,6 +29,8 @@ mod digester;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use digester::Carding;
 pub(crate) use digester::{wake, Digester, HubCarding};
 
 /// How long a round waits for a card on its way before it shows the facts.

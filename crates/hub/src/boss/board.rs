@@ -6,17 +6,21 @@
 use std::future::Future;
 
 use chrono::{DateTime, Duration, Utc};
+use chrono_tz::Tz;
 use eyre::Result;
+use futures::future::try_join_all;
 use uuid::Uuid;
 use workforce_common::session::BOARD_HEAD;
 
 use super::channels::Event;
-use super::channels::{named, open_asks};
+use super::channels::{named, open_asks, WATCH_NAME};
 use super::digest::{escalation, headline_of, Heed};
 use super::store::{
-    BossStore, ChannelState, Child, Conversation, Holder, ItemState, Outcome, TurnDigest, WorkItem,
+    BossStore, ChannelState, Child, Conversation, Holder, ItemState, Outcome, PauseWhy, TurnDigest,
+    WorkItem,
 };
 use super::work::{self, clip};
+use crate::desk_crew::reported;
 
 /// The most lines a board shows, and the most of their characters.
 pub(crate) const BOARD_ROWS: usize = 40;
@@ -25,6 +29,8 @@ pub(crate) const BOARD_CHARS: usize = 6_000;
 const HEADLINE_SHOWN: usize = 100;
 /// Said once main's family holds nothing a board shows.
 pub(crate) const BOARD_GONE: &str = "[The situation now] Nothing is open.";
+/// What a board's lines are fenced as: each headline is a session's words.
+const BOARD_FROM: &str = "the sessions' last turns";
 
 /// How long work closed, and a session's last turn, stay on the board.
 fn shown_for() -> Duration {
@@ -87,9 +93,10 @@ pub(crate) struct BoardRow {
 }
 
 /// The board of `rows` at `now`, the most pressing first, then the most
-/// recent; held to [`BOARD_ROWS`] lines and [`BOARD_CHARS`] characters, the
-/// rest counted. `None` when there are none.
-pub(crate) fn render(rows: &[BoardRow], now: DateTime<Utc>) -> Option<String> {
+/// recent, times read in `tz`; held to [`BOARD_ROWS`] lines and
+/// [`BOARD_CHARS`] characters, the rest counted, its lines fenced as the
+/// sessions' words. `None` when there are none.
+pub(crate) fn render(rows: &[BoardRow], now: DateTime<Utc>, tz: Tz) -> Option<String> {
     if rows.is_empty() {
         return None;
     }
@@ -98,27 +105,30 @@ pub(crate) fn render(rows: &[BoardRow], now: DateTime<Utc>) -> Option<String> {
     let head = format!(
         "{BOARD_HEAD}: your work and sessions, the most pressing first, each named to tools by what is in brackets]"
     );
-    let lines: Vec<String> = sorted.iter().map(|r| line(r, now)).collect();
-    let shown: Vec<&String> = lines
+    let lines: Vec<String> = sorted.iter().map(|r| line(r, now, tz)).collect();
+    let shown: Vec<&str> = lines
         .iter()
         .scan(head.chars().count(), |chars, l| {
             *chars += l.chars().count() + 1;
-            (*chars <= BOARD_CHARS).then_some(l)
+            (*chars <= BOARD_CHARS).then_some(l.as_str())
         })
         .take(BOARD_ROWS)
         .collect();
     let more = lines.len() - shown.len();
-    let rest = (more > 0).then(|| format!("{more} more: crew.work list"));
     Some(
-        std::iter::once(head)
-            .chain(shown.into_iter().cloned())
-            .chain(rest)
-            .collect::<Vec<_>>()
-            .join("\n"),
+        [
+            Some(head),
+            Some(reported(&shown.join("\n"), BOARD_FROM)),
+            (more > 0).then(|| format!("{more} more: crew.work list")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n"),
     )
 }
 
-fn line(r: &BoardRow, now: DateTime<Utc>) -> String {
+fn line(r: &BoardRow, now: DateTime<Utc>, tz: Tz) -> String {
     let asks = match r.asks {
         0 => String::new(),
         1 => " · 1 ask".into(),
@@ -134,26 +144,28 @@ fn line(r: &BoardRow, now: DateTime<Utc>) -> String {
         r.name,
         r.handle,
         r.state.as_str(),
-        age(now - r.since)
+        clock(r.since, now, tz)
     )
 }
 
-fn age(ago: Duration) -> String {
-    match (ago.num_minutes(), ago.num_hours(), ago.num_days()) {
-        (m, ..) if m < 1 => "just now".into(),
-        (m, h, _) if h < 1 => format!("{m}m ago"),
-        (_, h, d) if d < 1 => format!("{h}h ago"),
-        (.., d) => format!("{d}d ago"),
+/// When `at` was, in `tz`: its time today as of `now`, else its day too. A
+/// clock time, unlike an age, keeps a line the same while nothing changes.
+fn clock(at: DateTime<Utc>, now: DateTime<Utc>, tz: Tz) -> String {
+    let (at, now) = (at.with_timezone(&tz), now.with_timezone(&tz));
+    match at.date_naive() == now.date_naive() {
+        true => at.format("%H:%M").to_string(),
+        false => at.format("%a %H:%M").to_string(),
     }
 }
 
-/// The board of `c`'s family at `now`, when `c` is a main conversation,
-/// its asks of the person open while `needs` says so.
+/// The board of `c`'s family at `now`, times read in `tz`, when `c` is a
+/// main conversation, its asks of the person open while `needs` says so.
 pub(crate) async fn of<F, Fut>(
     store: &dyn BossStore,
     c: &Conversation,
     needs: F,
     now: DateTime<Utc>,
+    tz: Tz,
 ) -> Result<Option<String>>
 where
     F: Fn(String) -> Fut,
@@ -162,7 +174,7 @@ where
     if c.child.is_some() {
         return Ok(None);
     }
-    Ok(render(&rows(store, c, needs, now).await?, now))
+    Ok(render(&rows(store, c, needs, now).await?, now, tz))
 }
 
 /// The lines of `main`'s family at `now`: each channel open or closed
@@ -181,30 +193,33 @@ where
     let lately = now - shown_for();
     let children = store.children(main.id, false).await?;
     let items = store.items(main.id, false).await?;
-    let mut rows = Vec::new();
-    for c in &children {
-        let Some(child) = c.child.as_ref() else {
-            continue;
-        };
+    let channels = children.iter().filter_map(|c| {
+        let child = c.child.as_ref()?;
         let recent = child.state == ChannelState::Open
             || (child.state == ChannelState::Done && child.done_at.is_some_and(|at| at > lately));
-        match (child.item, child.watch) {
-            (Some(item), _) if recent => {
-                let work = items.iter().find(|i| i.id == item);
-                rows.push(channel(store, c, child, work, &needs).await?);
-            }
-            (None, true) => rows.extend(watched(store, main, c, lately).await?),
-            _ => {}
-        }
-    }
-    for item in items
+        let item = child.item.filter(|_| recent)?;
+        let work = items.iter().find(|i| i.id == item);
+        Some(channel(store, c, child, work, &needs))
+    });
+    let watched = children
+        .iter()
+        .filter(|c| c.child.as_ref().is_some_and(|k| k.watch))
+        .map(|watch| watched(store, main, watch, lately));
+    let own = items
         .iter()
         .filter(|i| i.parent.is_none() && i.held_by.is_none())
         .filter(|i| i.state.is_open() || i.done_at.is_some_and(|at| at > lately))
-    {
-        rows.push(own(store, item).await?);
-    }
-    Ok(rows)
+        .map(|item| own(store, item));
+    let (channels, watched, own) = futures::try_join!(
+        try_join_all(channels),
+        try_join_all(watched),
+        try_join_all(own)
+    )?;
+    Ok(channels
+        .into_iter()
+        .chain(watched.into_iter().flatten())
+        .chain(own)
+        .collect())
 }
 
 /// The newest of the last turns of `sessions`.
@@ -275,32 +290,48 @@ where
 }
 
 /// The lines of the sessions `watch`, `main`'s Watch, heard of since
-/// `lately` that no channel of its family holds.
+/// `lately` that no channel of its family holds, beside its own while it is
+/// paused for anything but channels off.
 async fn watched(
     store: &dyn BossStore,
     main: &Conversation,
     watch: &Conversation,
     lately: DateTime<Utc>,
 ) -> Result<Vec<BoardRow>> {
-    let mut rows = Vec::new();
-    for d in store.heard_digests(watch.id, lately).await? {
-        let held = store
-            .charged_to(&d.turn.session.to_string())
-            .await?
-            .is_some_and(|c| c.root == main.id && c.conversation != main.id);
-        if !held {
-            rows.push(BoardRow {
-                name: d.turn.facts.label.clone(),
-                handle: d.turn.session.to_string(),
-                state: Stands::of(&d),
-                headline: Some(headline_of(&d).to_string()),
-                since: d.turn.ended_at,
-                asks: 0,
-                turn: Some(d),
-            });
-        }
-    }
-    Ok(rows)
+    let paused = watch
+        .pause
+        .as_ref()
+        .filter(|p| p.why != PauseWhy::Channels)
+        .map(|p| BoardRow {
+            name: WATCH_NAME.into(),
+            handle: watch.id.to_string(),
+            state: Stands::Blocked,
+            headline: Some(format!("paused ({})", p.why.as_str())),
+            since: p.at,
+            asks: 0,
+            turn: None,
+        });
+    let heard = store.heard_digests(watch.id, lately).await?;
+    let keys: Vec<String> = heard.iter().map(|d| d.turn.session.to_string()).collect();
+    let charges = try_join_all(keys.iter().map(|k| store.charged_to(k))).await?;
+    let sessions = heard
+        .into_iter()
+        .zip(charges)
+        .filter(|(_, charge)| {
+            !charge
+                .as_ref()
+                .is_some_and(|c| c.root == main.id && c.conversation != main.id)
+        })
+        .map(|(d, _)| BoardRow {
+            name: d.turn.facts.label.clone(),
+            handle: d.turn.session.to_string(),
+            state: Stands::of(&d),
+            headline: Some(headline_of(&d).to_string()),
+            since: d.turn.ended_at,
+            asks: 0,
+            turn: Some(d),
+        });
+    Ok(paused.into_iter().chain(sessions).collect())
 }
 
 /// The line of `item`, work main acts on itself.

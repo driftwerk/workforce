@@ -1042,8 +1042,8 @@ pub trait BossStore: Send + Sync {
     async fn digests_of(&self, session: Uuid, limit: usize) -> Result<Vec<TurnDigest>>;
     /// The newest turn digest of each of `sessions` that has one.
     async fn latest_digests(&self, sessions: &[Uuid]) -> Result<Vec<TurnDigest>>;
-    /// The newest turn digest of each session `conversation` heard of a
-    /// turn of that ended after `since`.
+    /// The newest turn digest of each session `conversation` heard of, in
+    /// a notice recorded after `since`, a turn of that ended after it.
     async fn heard_digests(
         &self,
         conversation: Uuid,

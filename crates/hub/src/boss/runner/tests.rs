@@ -1692,3 +1692,117 @@ fn a_context_kept_before_blocks_were_owes_them_all() {
     assert_eq!(kept.context, Some(mark));
     assert_eq!(kept.given.get("channels").map(String::as_str), Some("d"));
 }
+
+/// A light model that cards every turn alike.
+struct Steady;
+
+#[async_trait]
+impl crate::boss::digest::Carding for Steady {
+    async fn card(&self, _: &BossKey, _: &str) -> Option<crate::boss::store::Digest> {
+        Some(crate::boss::store::Digest {
+            headline: "It moved on.".into(),
+            ..crate::boss::store::Digest::default()
+        })
+    }
+}
+
+/// With thirty sessions busy, a hundred turn ends of 20,000 characters
+/// each reach Watch, and main, asked by the person every tenth, replays
+/// its board and what needs it alone: within its front budget all told.
+#[tokio::test]
+async fn main_stays_within_its_front_budget_through_a_hundred_turn_ends_of_thirty_sessions() {
+    use crate::boss::store::{Facts, NewDigest, Outcome};
+    let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, []);
+    let r = runner(&store, &fake);
+    let main = conversation(store.as_ref()).await;
+    let watch = store
+        .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+        .await
+        .unwrap();
+    let digester = crate::boss::digest::Digester::new(
+        Bosses {
+            store: Arc::clone(&store),
+            bus: Arc::new(LocalBus::default()),
+        },
+        Arc::new(Steady),
+        CancellationToken::new(),
+    );
+    let sessions: Vec<Uuid> = (0..30).map(|_| Uuid::new_v4()).collect();
+    let started = Utc::now();
+    for n in 0..100_i64 {
+        let session = sessions[usize::try_from(n).unwrap() % sessions.len()];
+        let ended = started + chrono::Duration::milliseconds(n);
+        let reply = format!("Turn {n} is done.\n{}", "x".repeat(20_000));
+        let d = NewDigest {
+            id: NewDigest::id_of(session, ended),
+            session,
+            ended_at: ended,
+            outcome: match n % 25 {
+                0 => Outcome::Failed,
+                _ => Outcome::Finished,
+            },
+            facts: Facts {
+                label: format!("Session {}", n % 30),
+                headline: format!("Turn {n} is done."),
+                ..Facts::default()
+            },
+            reply,
+        };
+        store.record_digest(&d).await.unwrap();
+        let routed = crate::boss::channels::routed(
+            store.as_ref(),
+            NewNotice {
+                conversation: main.id,
+                kind: NoticeKind::TurnEnd,
+                source: "desk".into(),
+                about: Some(format!("session:{session}")),
+                dedupe: format!("turn_end:{}", d.id),
+                text: crate::boss::digest::stub("It ended.", &d),
+                at: ended,
+                digest: Some(d.id),
+            },
+        )
+        .await;
+        assert_eq!(routed.conversation, watch.id);
+        store.record(&routed).await.unwrap();
+        if n % 10 == 9 {
+            while digester.pass().await.unwrap() > 0 {}
+            person(
+                store.as_ref(),
+                &main,
+                &format!("dm:m{n}"),
+                "how is it going?",
+            )
+            .await;
+            r.woken(main.id).await.unwrap();
+        }
+    }
+
+    let inputs = fake.inputs();
+    assert_eq!(inputs.len(), 10, "a round each time the person spoke");
+    let replayed: u32 = inputs
+        .iter()
+        .map(|i| workforce_common::session::estimate_tokens(i))
+        .sum();
+    assert!(
+        replayed < crate::boss::hands::FRONT_BUDGET,
+        "main replayed {replayed} tokens"
+    );
+    assert!(
+        inputs.iter().all(|i| !i.contains("xxxxxxxxxx")),
+        "no session's reply reaches main"
+    );
+    assert!(
+        inputs[0].contains(workforce_common::session::BOARD_HEAD),
+        "{}",
+        inputs[0]
+    );
+    let failed = inputs
+        .iter()
+        .filter(|i| i.contains(" failed (crew.read"))
+        .count();
+    assert!(failed >= 4, "each failed turn is told: {failed}");
+    assert_eq!(store.pending(watch.id, 200).await.unwrap().len(), 100);
+}
