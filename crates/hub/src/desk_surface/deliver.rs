@@ -69,6 +69,8 @@ pub(crate) struct Delivery {
     /// The talk with an agent on another hub it stands for
     /// ([`DeskMark::talk`]).
     pub talk: Option<Uuid>,
+    /// The Slack draft it stands for ([`DeskMark::draft`]).
+    pub draft: Option<Uuid>,
 }
 
 /// How a boss's word was weighed by the person's update settings.
@@ -107,6 +109,7 @@ impl Delivery {
             notification: None,
             batch: None,
             talk: None,
+            draft: None,
         }
     }
 
@@ -115,6 +118,15 @@ impl Delivery {
     pub(crate) fn talk(kind: DeliveryKind, text: impl Into<String>, talk: Uuid) -> Self {
         Self {
             talk: Some(talk),
+            ..Self::text(kind, text)
+        }
+    }
+
+    /// `text`, a line about the Slack draft `draft`, which Desk shows live.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn draft(kind: DeliveryKind, text: impl Into<String>, draft: Uuid) -> Self {
+        Self {
+            draft: Some(draft),
             ..Self::text(kind, text)
         }
     }
@@ -291,6 +303,7 @@ pub(crate) async fn deliver_as<'a>(
             notification: delivery.notification,
             batch: delivery.batch,
             talk: delivery.talk,
+            draft: delivery.draft,
             ..target.place.mark()
         }),
     };

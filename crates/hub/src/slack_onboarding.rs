@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
 use tracing::{info, warn};
+use workforce_common::channels::ChannelSurface;
 use workforce_common::secret_lock::RefreshLock;
 use workforce_common::settings::VaultActor;
 use workforce_skills::adapters::slack::transport::SlackTransport;
@@ -379,6 +380,58 @@ impl SlackControl {
             agent_id: agent_id.to_string(),
             workspaces,
         })
+    }
+
+    /// The connected workspaces of `agent_id`'s own bot, each with who the
+    /// bot is there.
+    pub async fn bots(&self, agent_id: &str) -> Vec<(String, BotIdentity)> {
+        let manager = self.manager.lock().await;
+        let Ok(config) = current_config(&manager) else {
+            return Vec::new();
+        };
+        let identities = manager.bot_identities();
+        bound_workspaces(&config, agent_id)
+            .into_iter()
+            .filter_map(|workspace| {
+                identities
+                    .get(&workspace)
+                    .cloned()
+                    .map(|identity| (workspace, identity))
+            })
+            .collect()
+    }
+
+    /// Posts `message` with `agent_id`'s own bot in `workspace`: the
+    /// message's `ts`. Never with another agent's bot.
+    pub async fn bot_post(
+        &self,
+        agent_id: &str,
+        workspace: &str,
+        message: &workforce_common::channels::OutboundMessage,
+    ) -> Result<String, SlackRefusal> {
+        let surface = {
+            let manager = self.manager.lock().await;
+            let config = current_config(&manager)?;
+            if !bound_workspaces(&config, agent_id)
+                .iter()
+                .any(|w| w == workspace)
+            {
+                return Err(SlackRefusal::Invalid(format!(
+                    "{agent_id} has no Slack bot in {workspace}"
+                )));
+            }
+            manager.workspace_surfaces().get(workspace).cloned()
+        }
+        .ok_or_else(|| {
+            SlackRefusal::Invalid(format!(
+                "{agent_id}'s Slack bot in {workspace} isn't connected"
+            ))
+        })?;
+        surface
+            .send_message(message)
+            .await
+            .map(|sent| sent.message_id)
+            .map_err(SlackRefusal::Failed)
     }
 
     /// Reload Slack whenever another replica announces a change, for as long

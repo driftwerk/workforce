@@ -1,5 +1,6 @@
 //! Slack's Web API, reached as the person with their own token: one call
-//! of a method, and what came of it. Tests use a fake in its place.
+//! of a method, a read or a post, and what came of it. Tests use a fake in
+//! its place.
 
 use std::time::Duration;
 
@@ -63,6 +64,10 @@ pub trait SlackApi: Send + Sync {
         method: &str,
         query: &[(&str, String)],
     ) -> Result<Value, Failed>;
+
+    /// Method `method` with the JSON `body`, as the owner of `token`: a
+    /// write, whose text is too long for a query.
+    async fn post(&self, token: &str, method: &str, body: &Value) -> Result<Value, Failed>;
 }
 
 /// Slack itself, over HTTP.
@@ -97,26 +102,44 @@ impl SlackApi for HttpSlack {
         method: &str,
         query: &[(&str, String)],
     ) -> Result<Value, Failed> {
-        let answer = self
-            .http
-            .get(format!("{}/{method}", self.base))
-            .bearer_auth(token)
-            .query(query)
-            .send()
-            .await
-            .map_err(|_| Failed::Unreachable)?;
-        if answer.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let wait = workforce_skills::adapters::utils::retry_after_secs(answer.headers())
-                .map_or(DEFAULT_WAIT, Duration::from_secs);
-            return Err(Failed::Limited(wait));
-        }
-        let v: Value = answer.json().await.map_err(|_| Failed::Unreachable)?;
-        match (v["ok"].as_bool(), v["error"].as_str()) {
-            (Some(true), _) => Ok(v),
-            (_, Some("ratelimited")) => Err(Failed::Limited(DEFAULT_WAIT)),
-            (_, Some(error)) => Err(Failed::Said(error.to_string())),
-            _ => Err(Failed::Unreachable),
-        }
+        answered(
+            self.http
+                .get(format!("{}/{method}", self.base))
+                .bearer_auth(token)
+                .query(query)
+                .send()
+                .await,
+        )
+        .await
+    }
+
+    async fn post(&self, token: &str, method: &str, body: &Value) -> Result<Value, Failed> {
+        answered(
+            self.http
+                .post(format!("{}/{method}", self.base))
+                .bearer_auth(token)
+                .json(body)
+                .send()
+                .await,
+        )
+        .await
+    }
+}
+
+/// What Slack's answer `sent` says: its body when `ok`, else why not.
+async fn answered(sent: reqwest::Result<reqwest::Response>) -> Result<Value, Failed> {
+    let answer = sent.map_err(|_| Failed::Unreachable)?;
+    if answer.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let wait = workforce_skills::adapters::utils::retry_after_secs(answer.headers())
+            .map_or(DEFAULT_WAIT, Duration::from_secs);
+        return Err(Failed::Limited(wait));
+    }
+    let v: Value = answer.json().await.map_err(|_| Failed::Unreachable)?;
+    match (v["ok"].as_bool(), v["error"].as_str()) {
+        (Some(true), _) => Ok(v),
+        (_, Some("ratelimited")) => Err(Failed::Limited(DEFAULT_WAIT)),
+        (_, Some(error)) => Err(Failed::Said(error.to_string())),
+        _ => Err(Failed::Unreachable),
     }
 }
 
@@ -156,6 +179,40 @@ mod tests {
         assert_eq!(
             slack.call("xoxp-1", "conversations.history", &[]).await,
             Err(Failed::Said("not_in_channel".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_post_sends_its_body_as_json_as_the_token() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat.postMessage"))
+            .and(header("authorization", "Bearer xoxp-1"))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"channel": "C1", "text": "hi"}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "ts": "1.2"})),
+            )
+            .mount(&server)
+            .await;
+        let slack = HttpSlack::new(server.uri());
+        let v = slack
+            .post(
+                "xoxp-1",
+                "chat.postMessage",
+                &serde_json::json!({"channel": "C1", "text": "hi"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(v["ts"], "1.2");
+        assert_eq!(
+            slack
+                .post("xoxp-1", "conversations.open", &serde_json::json!({}))
+                .await,
+            Err(Failed::Unreachable),
+            "an unmatched call reads as no answer"
         );
     }
 

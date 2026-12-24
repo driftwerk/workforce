@@ -12,7 +12,8 @@
 //! `{"type": "channels_changed", "agent_id", "channel"}` when a boss's
 //! work channel or thread begins a turn the person didn't start there,
 //! `{"type": "talks_changed"}` when one of their talks between agents
-//! changed, and `{"type": "pong"}` for each `{"type": "ping"}`.
+//! changed, `{"type": "drafts_changed"}` when one of their Slack drafts or
+//! sending rules changed, and `{"type": "pong"}` for each `{"type": "ping"}`.
 
 use std::sync::Arc;
 
@@ -50,6 +51,7 @@ enum LinkFrame<'a> {
     CalendarsChanged,
     PipelinesChanged,
     TalksChanged,
+    DraftsChanged,
     Pong,
 }
 
@@ -69,7 +71,8 @@ impl<'a> LinkFrame<'a> {
             | Self::LibraryChanged
             | Self::CalendarsChanged
             | Self::PipelinesChanged
-            | Self::TalksChanged => false,
+            | Self::TalksChanged
+            | Self::DraftsChanged => false,
         }
     }
 
@@ -91,6 +94,7 @@ impl<'a> LinkFrame<'a> {
             DeskSignal::Calendars => Self::CalendarsChanged,
             DeskSignal::Pipelines => Self::PipelinesChanged,
             DeskSignal::Talks => Self::TalksChanged,
+            DeskSignal::Drafts => Self::DraftsChanged,
         }
     }
 }
@@ -421,15 +425,20 @@ mod tests {
     }
 
     #[test]
-    fn a_link_hears_only_its_own_persons_talks() {
-        let theirs = BroadcastMessage::desk_signal(DeskSignal::Talks, Some("person-1"));
-        let hubs = BroadcastMessage::desk_signal(DeskSignal::Talks, None);
-        assert_eq!(
-            heard(&theirs, &listener("person-1", false)),
-            Some(serde_json::json!({ "type": "talks_changed" }))
-        );
-        assert_eq!(heard(&theirs, &listener("person-2", true)), None);
-        assert_eq!(heard(&hubs, &listener("person-1", true)), None);
+    fn a_link_hears_only_its_own_persons_talks_and_drafts() {
+        for (signal, frame) in [
+            (DeskSignal::Talks, "talks_changed"),
+            (DeskSignal::Drafts, "drafts_changed"),
+        ] {
+            let theirs = BroadcastMessage::desk_signal(signal, Some("person-1"));
+            let hubs = BroadcastMessage::desk_signal(signal, None);
+            assert_eq!(
+                heard(&theirs, &listener("person-1", false)),
+                Some(serde_json::json!({ "type": frame }))
+            );
+            assert_eq!(heard(&theirs, &listener("person-2", true)), None);
+            assert_eq!(heard(&hubs, &listener("person-1", true)), None);
+        }
     }
 
     #[test]

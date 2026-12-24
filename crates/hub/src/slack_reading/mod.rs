@@ -3,11 +3,17 @@
 //! workspace ([`rules`]) is all a read gives. Slack's text comes back
 //! fenced as outside content, and each message read is kept
 //! ([`store::Quote`]) for Desk to draw as a card in the conversation. A
-//! method Slack limited in a workspace waits on every replica.
+//! method Slack limited in a workspace waits on every replica. Posting for
+//! the person goes through drafts they send ([`sending`], [`post`]).
 
 pub mod api;
+pub mod bots;
+mod draft_tool;
+mod drafts;
+mod post;
 mod routes;
 pub mod rules;
+pub mod sending;
 pub mod store;
 mod tools;
 
@@ -31,8 +37,15 @@ use api::{Failed, HttpSlack, SlackApi, DEFAULT_WAIT};
 use rules::{is_channel_id, readable, Place, Read, Reading};
 use store::{PgSlackRules, Quote};
 
+pub use post::{after, Asked};
 pub use routes::routes;
-pub use tools::register;
+
+/// Gives `service`'s agent the reads of its person's Slack, and drafting
+/// posts for them.
+pub fn register(service: &crate::serve::AgentService) {
+    tools::register(service);
+    draft_tool::register(service);
+}
 
 /// How long a person's name, as Slack gave it, is used before it is asked
 /// again.
@@ -278,6 +291,32 @@ impl Reader {
         method: &str,
         query: &[(&str, String)],
     ) -> Result<Value, Failed> {
+        self.rested(
+            ws,
+            method,
+            self.api.call(ws.token.expose_secret(), method, query),
+        )
+        .await
+    }
+
+    /// [`Reader::call`] for a write, with `body`.
+    async fn post(&self, ws: &Workspace, method: &str, body: &Value) -> Result<Value, Failed> {
+        self.rested(
+            ws,
+            method,
+            self.api.post(ws.token.expose_secret(), method, body),
+        )
+        .await
+    }
+
+    /// `called`, Slack's `method` in `ws`, unless Slack asked Desk to wait
+    /// with it there; a wait it asks for now is kept for every replica.
+    async fn rested(
+        &self,
+        ws: &Workspace,
+        method: &str,
+        called: impl std::future::Future<Output = Result<Value, Failed>>,
+    ) -> Result<Value, Failed> {
         let now = Utc::now();
         match self.store.resting(&ws.team, method, now).await {
             Ok(Some(until)) => {
@@ -288,7 +327,7 @@ impl Reader {
             Ok(None) => {}
             Err(e) => warn!(error = %format!("{e:#}"), "Slack's waits couldn't be read"),
         }
-        let called = self.api.call(ws.token.expose_secret(), method, query).await;
+        let called = called.await;
         if let Err(Failed::Limited(wait)) = &called {
             let until = now
                 + chrono::Duration::from_std((*wait).min(MOST_WAIT))
@@ -717,6 +756,7 @@ pub(crate) fn workspace(team: &str, name: &str, user: &str) -> Workspace {
         user_id: user.into(),
         url: Some(format!("https://{}.slack.com/", name.to_lowercase())),
         token: workforce_common::secret::Secret::new(format!("xoxp-{team}")),
+        sends: true,
     }
 }
 

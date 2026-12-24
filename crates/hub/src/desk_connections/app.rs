@@ -74,7 +74,7 @@ const GOOGLE_SCOPES: &[(&str, &str)] = &[
     ("Gmail", "https://mail.google.com/"),
 ];
 
-/// What a Slack sign-in asks to read as the person, by the names they know:
+/// What a Slack sign-in asks for as the person, by the names they know:
 /// [`SLACK_USER`], each by name.
 const SLACK_USER_SCOPES: &[(&str, &str)] = &[
     ("direct messages", "im:history"),
@@ -87,10 +87,23 @@ const SLACK_USER_SCOPES: &[(&str, &str)] = &[
     ("private channels", "groups:read"),
     ("search", "search:read"),
     ("people's names", "users:read"),
+    ("sending messages", "chat:write"),
+    ("starting direct messages", "im:write"),
 ];
 
-/// What a Slack sign-in asks to read as the person, comma-joined.
-pub const SLACK_USER: &str = "im:history,im:read,mpim:history,mpim:read,channels:history,channels:read,groups:history,groups:read,search:read,users:read";
+/// What a Slack sign-in asks for as the person, comma-joined.
+pub const SLACK_USER: &str = "im:history,im:read,mpim:history,mpim:read,channels:history,channels:read,groups:history,groups:read,search:read,users:read,chat:write,im:write";
+
+/// What a Slack sign-in needs for Desk to post as the person.
+pub const SLACK_SENDING: [&str; 2] = ["chat:write", "im:write"];
+
+/// Whether a Slack sign-in that granted `scopes` lets Desk post as the
+/// person.
+pub fn sends(scopes: &str) -> bool {
+    SLACK_SENDING
+        .iter()
+        .all(|wanted| scopes.split([' ', ',']).any(|g| g == *wanted))
+}
 
 /// Where Desk's Slack app sends a sign-in: the forwarding page, which
 /// passes `code` and `state` on to the loopback port after it.
@@ -1294,11 +1307,21 @@ mod tests {
     fn slacks_user_scopes_are_each_named() {
         let named: Vec<&str> = SLACK_USER_SCOPES.iter().map(|(_, scope)| *scope).collect();
         assert_eq!(named.join(","), SLACK_USER);
+        assert!(sends(SLACK_USER));
+        assert!(sends("chat:write im:write"));
+        assert!(!sends("im:history,chat:write"));
+        assert!(!sends(""));
         let slack = of("slack").unwrap();
         assert!(slack.missing(SLACK_USER).is_empty());
         assert_eq!(
             slack.missing("im:history,im:read,search:read,users:read"),
-            ["group messages", "public channels", "private channels"]
+            [
+                "group messages",
+                "public channels",
+                "private channels",
+                "sending messages",
+                "starting direct messages"
+            ]
         );
         assert!(slack.shaped("1234567890.9876543210", &"a1".repeat(16)));
         assert!(!slack.shaped("1234567890", &"a1".repeat(16)));

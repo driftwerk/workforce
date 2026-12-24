@@ -24,6 +24,9 @@ pub struct Workspace {
     /// Its address (`https://acme.slack.com/`).
     pub url: Option<String>,
     pub token: Secret<String>,
+    /// Its sign-in lets Desk post as the person
+    /// ([`super::app::SLACK_SENDING`]).
+    pub sends: bool,
 }
 
 fn slack() -> &'static Connector {
@@ -87,6 +90,7 @@ impl Connections {
             user_id,
             url: get("url"),
             token: Secret::new(get("user_token")?),
+            sends: super::app::sends(&get("scopes").unwrap_or_default()),
             team,
         })
     }
