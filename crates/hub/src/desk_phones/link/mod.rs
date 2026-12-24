@@ -97,7 +97,7 @@ pub(crate) fn start(phones: Arc<DeskPhones>, config: &DeskPhonesConfig, cancel: 
     let Some(relay) = &config.relay else {
         return;
     };
-    match relay.parse() {
+    match relay.parse::<RelayAddress>() {
         Ok(relay) => {
             let link = Link {
                 phones,
