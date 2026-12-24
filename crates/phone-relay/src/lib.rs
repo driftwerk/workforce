@@ -323,7 +323,7 @@ async fn copy_socket(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    match relay.arriving.enter(Client::at(peer.ip().to_canonical())) {
+    match relay.arriving.enter(Client::at(peer.ip())) {
         Some(arrival) => relay.upgrade(upgrade, |relay, socket| {
             copies::serve(relay, socket, arrival)
         }),

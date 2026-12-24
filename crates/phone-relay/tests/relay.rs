@@ -12,6 +12,7 @@ use futures::{SinkExt, StreamExt};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::Serialize;
 use socket2::SockRef;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -41,6 +42,8 @@ use workforce_postgres::{PostgresConfig, PostgresPool};
 const SOON: Duration = Duration::from_secs(20);
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+const COPY_PATH: &str = "/v1/copy";
 
 /// More than may wait between a phone and its computer, on the relay and at
 /// the end that stopped reading. The system alone would hold several times it.
@@ -415,6 +418,23 @@ async fn a_computer_that_moves_to_another_copy_takes_its_room_along() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_computer_that_leaves_gives_up_its_room() {
+    with_database(|config, pool| async move {
+        let copy = Running::usual(&config).await;
+        drop(Computer::connect(&copy, &Key::generate()).await);
+        let client = pool.get().await.unwrap();
+        let held = "SELECT FROM relay_rooms WHERE lease_until > now()";
+        soon("the room to be given up", async {
+            while !client.query(held, &[]).await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_replaced_connection_can_change_nothing() {
     with_database(|config, _| async move {
         let (here, there) = (Running::usual(&config).await, Running::usual(&config).await);
@@ -532,7 +552,7 @@ async fn only_the_key_of_a_room_holds_it_and_only_for_this_relay() {
         assert_eq!(why_closed(&mut elsewhere).await, Reason::Refused);
 
         let (mut socket, _) = connect_async(copy.url(COMPUTER_PATH)).await.unwrap();
-        next(&mut socket).await.unwrap();
+        let earlier = next(&mut socket).await.unwrap();
         let forged = FromComputer::Prove {
             key: RelayKey(key.public()),
             signature: RelaySignature([1; 64]),
@@ -541,7 +561,8 @@ async fn only_the_key_of_a_room_holds_it_and_only_for_this_relay() {
         assert_eq!(why_closed(&mut socket).await, Reason::Refused);
 
         let (mut socket, _) = connect_async(copy.url(COMPUTER_PATH)).await.unwrap();
-        next(&mut socket).await.unwrap();
+        let challenge = next(&mut socket).await.unwrap();
+        assert_ne!(challenge, earlier, "a signature is of use once");
         let who = Who::Phone(Uuid::new_v4());
         say(&mut socket, &FromComputer::Remove { who }).await;
         assert_eq!(why_closed(&mut socket).await, Reason::Broke);
@@ -608,6 +629,29 @@ async fn a_computers_phones_are_limited_on_all_copies_together() {
         let (_second, _) = second.come_back(&there, &mut computer).await;
         for copy in [&here, &there] {
             assert_eq!(refused_with(copy, &third.opening()).await, Reason::Full);
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computer_has_so_many_phones_and_codes() {
+    with_database(|config, _| async move {
+        let limits = Limits {
+            phone_passes: 1,
+            offer_passes: 1,
+            ..Limits::default()
+        };
+        let copy = Running::start(&config, limits, Timing::default()).await;
+        let mut computer = Computer::connect(&copy, &Key::generate()).await;
+        let phone = || FromComputer::Register {
+            phone: Uuid::new_v4(),
+            pass: PassHash::of_phone(&Secret::generate()),
+        };
+        let code = || offering(Uuid::new_v4(), &Secret::generate(), 60);
+        for (first, another) in [(phone(), phone()), (code(), code())] {
+            assert_eq!(computer.ask(first).await, Ok(()));
+            assert_eq!(computer.ask(another).await, Err(Reason::Full));
         }
     })
     .await;
@@ -783,6 +827,37 @@ async fn a_refused_computer_keeps_its_place_until_its_socket_is_closed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_refused_phone_keeps_its_place_only_until_its_socket_is_closed() {
+    with_database(|config, _| async move {
+        let limits = Limits {
+            sockets_per_address: 1,
+            ..Limits::default()
+        };
+        let timing = Timing {
+            linger: Duration::from_secs(2),
+            ..Timing::default()
+        };
+        let linger = timing.linger;
+        let copy = Running::start(&config, limits, timing).await;
+        let nobody = Paired {
+            room: Key::generate().room(),
+            phone: Uuid::new_v4(),
+            pass: Secret::generate(),
+        };
+        let started = Instant::now();
+        let _refused = nobody.come(&copy).await;
+        soon("its place", async {
+            while connect_async(copy.url(PHONE_PATH)).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(started.elapsed() >= linger, "it was still open");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn strangers_cant_take_the_sockets_of_computers_that_have_phones() {
     with_database(|config, _| async move {
         // On a copy of its own, so that none of these sockets is still open
@@ -807,8 +882,10 @@ async fn strangers_cant_take_the_sockets_of_computers_that_have_phones() {
             let refused = Computer::try_connect(&copy, refused).await;
             assert_eq!(refused.unwrap_err(), Reason::Unavailable);
         }
-        strangers[0].pair().await;
+        let unseen = strangers[0].pair().await;
         let mut computer = Computer::connect(&copy, &key).await;
+        let refused = refused_with(&copy, &unseen.opening()).await;
+        assert_eq!(refused, Reason::Unavailable);
         let (mut phone, connection) = paired.come_back(&copy, &mut computer).await;
         talk(&mut computer, connection, &mut phone).await;
     })
@@ -833,6 +910,29 @@ async fn a_computer_that_asks_without_end_is_slowed() {
         }
         let took = started.elapsed();
         assert!(took > Duration::from_millis(2500), "3 s of it in {took:?}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computer_that_asks_too_much_at_once_is_read_no_further() {
+    with_database(|config, _| async move {
+        let limits = Limits {
+            asks_at_once: 1,
+            ..Limits::default()
+        };
+        let copy = Running::start(&config, limits, Timing::default()).await;
+        let mut computer = Computer::connect(&copy, &Key::generate()).await;
+        let paired = computer.pair().await;
+        let (mut phone, connection) = paired.come_back(&copy, &mut computer).await;
+        for _ in 0..40 {
+            let who = Who::Phone(Uuid::new_v4());
+            say(&mut computer.socket, &FromComputer::Remove { who }).await;
+        }
+        computer.send(connection, b"after forty more").await;
+        computer.told().await.unwrap();
+        let heard = timeout(Duration::from_secs(1), next(&mut phone)).await;
+        assert!(heard.is_err(), "{heard:?}");
     })
     .await;
 }
@@ -1059,14 +1159,7 @@ async fn a_copys_proof_is_of_no_use_again_or_at_another_copy() {
         visit(&there, &mut computer, &paired).await;
         let to = honest.copies;
         let (elsewhere, _overheard) = between(async move { to }).await;
-        let client = pool.get().await.unwrap();
-        client
-            .execute(
-                "UPDATE relay_rooms SET copy = $1 WHERE room = $2",
-                &[&elsewhere.to_string(), &computer.room.0.as_slice()],
-            )
-            .await
-            .unwrap();
+        say_it_is_at(&pool, computer.room, elsewhere).await;
         assert_eq!(
             refused_with(&there, &paired.opening()).await,
             Reason::Unavailable,
@@ -1099,6 +1192,83 @@ async fn heard_until(
         tokio::join!(back, tokio::io::copy(&mut from_dialer, &mut to_copy))
     });
     at
+}
+
+/// Has the copies look for the computer of `room` at `address`.
+async fn say_it_is_at(pool: &PostgresPool, room: RoomId, address: SocketAddr) {
+    let client = pool.get().await.unwrap();
+    client
+        .execute(
+            "UPDATE relay_rooms SET copy = $1 WHERE room = $2",
+            &[&address.to_string(), &room.0.as_slice()],
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_waits_only_so_long_for_a_copy_that_says_nothing() {
+    with_database(|config, pool| async move {
+        let timing = Timing {
+            answer_within: Duration::from_secs(3),
+            ..Timing::default()
+        };
+        let here = Running::usual(&config).await;
+        let there = Running::start(&config, Limits::default(), timing).await;
+        let mut computer = Computer::connect(&here, &Key::generate()).await;
+        let paired = computer.pair().await;
+        for upgrades in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = listener.local_addr().unwrap();
+            let silent = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let _socket = match upgrades {
+                    true => Ok(tokio_tungstenite::accept_async(socket).await.unwrap()),
+                    false => Err(socket),
+                };
+                std::future::pending::<()>().await;
+            });
+            say_it_is_at(&pool, computer.room, at).await;
+            let reason = refused_with(&there, &paired.opening()).await;
+            assert_eq!(reason, Reason::Away, "upgrades: {upgrades}");
+            silent.abort();
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_too_large_from_another_copy_goes_no_further() {
+    with_database(|config, pool| async move {
+        let (here, there) = (Running::usual(&config).await, Running::usual(&config).await);
+        let mut computer = Computer::connect(&here, &Key::generate()).await;
+        let paired = computer.pair().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        say_it_is_at(&pool, computer.room, listener.local_addr().unwrap()).await;
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut copy = tokio_tungstenite::accept_async(socket).await.unwrap();
+            copy.send(binary(&[0; 32])).await.unwrap();
+            copy.next().await.unwrap().unwrap();
+            let _ = copy.send(binary(&[0; 4 * MAX_MESSAGE])).await;
+            std::future::pending::<()>().await;
+        });
+        let mut phone = paired.come(&there).await;
+        assert_eq!(next(&mut phone).await, Err(Reason::Away));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_are_answered_only_where_they_listen() {
+    with_database(|config, _| async move {
+        let copy = Running::usual(&config).await;
+        let Err(Error::Http(answer)) = connect_async(copy.url(COPY_PATH)).await else {
+            panic!("a copy was let in from outside");
+        };
+        assert_eq!(answer.status(), 404);
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1206,7 +1376,7 @@ async fn an_address_has_a_share_of_the_copy_port_until_its_sockets_are_closed() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_address_that_keeps_trying_is_turned_away() {
-    with_database(|config, _| async move {
+    with_database(|config, pool| async move {
         let limits = Limits {
             attempts_per_address: 3,
             ..Limits::default()
@@ -1227,6 +1397,16 @@ async fn an_address_that_keeps_trying_is_turned_away() {
             }
         }
         assert!(refused >= 6, "{refused}: what it says of itself is ignored");
+        let client = pool.get().await.unwrap();
+        let written = client
+            .query_one("SELECT max(attempts) FROM relay_attempts", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            written.get::<_, i32>(0),
+            4,
+            "the rest cost Postgres nothing"
+        );
         assert_eq!(copy.health().await, 200);
     })
     .await;
@@ -1251,6 +1431,11 @@ async fn whoever_breaks_the_protocol_or_goes_quiet_is_closed() {
         }
 
         let (mut phone, connection) = paired.come_back(&copy, &mut computer).await;
+        // Closed before all of it was read, so this end may not hear why.
+        let _ = phone.send(binary(&[0; 4 * MAX_MESSAGE])).await;
+        assert_eq!(computer.closed(connection).await, Reason::Lost);
+
+        let (mut phone, connection) = paired.come_back(&copy, &mut computer).await;
         let both_listen = async { tokio::join!(next(&mut phone), next(&mut computer.socket)) };
         let heard = timeout(Duration::from_secs(5), both_listen).await;
         assert!(heard.is_err(), "answering pings is enough: {heard:?}");
@@ -1259,6 +1444,23 @@ async fn whoever_breaks_the_protocol_or_goes_quiet_is_closed() {
             Reason::Quiet,
             "unread pings aren't answered"
         );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_never_says_who_it_is_is_closed() {
+    with_database(|config, _| async move {
+        let timing = Timing {
+            answer_within: Duration::from_millis(200),
+            ..Timing::default()
+        };
+        let copy = Running::start(&config, Limits::default(), timing).await;
+        let to_a_copy = format!("ws://{}{COPY_PATH}", copy.copies);
+        for url in [copy.url(COMPUTER_PATH), copy.url(PHONE_PATH), to_a_copy] {
+            let (mut socket, _) = connect_async(&url).await.unwrap();
+            assert_eq!(why_closed(&mut socket).await, Reason::Quiet, "{url}");
+        }
     })
     .await;
 }
@@ -1374,6 +1576,86 @@ async fn a_phone_that_stops_reading_holds_up_nobody_else() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_computer_is_held_to_the_speed_of_all_its_phones() {
+    with_database(|config, _| async move {
+        let limits = Limits {
+            bytes_per_second: 8 * 1024,
+            ..Limits::default()
+        };
+        let copy = Running::start(&config, limits, Timing::default()).await;
+        let mut computer = Computer::connect(&copy, &Key::generate()).await;
+        let started = Instant::now();
+        for _ in 0..16 {
+            computer.send(ConnectionNo(7), &[1; MAX_MESSAGE]).await;
+        }
+        computer.pair().await;
+        let took = started.elapsed();
+        assert!(took > Duration::from_secs(2), "3.5 s of it in {took:?}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_that_stops_reading_is_closed() {
+    with_database(|config, _| async move {
+        let timing = Timing {
+            write_within: Duration::from_millis(500),
+            ..Timing::default()
+        };
+        let here = Running::start(&config, Limits::default(), timing.clone()).await;
+        let there = Running::start(&config, Limits::default(), timing).await;
+        let mut computer = Computer::connect(&here, &Key::generate()).await;
+        let paired = computer.pair().await;
+        for copy in [&here, &there] {
+            let (_unread, connection) = paired.come_back(copy, &mut computer).await;
+            let mut may_send = CONNECTION_WINDOW;
+            let reason = loop {
+                for _ in 0..std::mem::take(&mut may_send) {
+                    computer.send(connection, &[1; MAX_MESSAGE]).await;
+                }
+                match computer.told().await.unwrap() {
+                    ToComputer::Sent { messages, .. } => may_send += messages as usize,
+                    ToComputer::Closed { reason, .. } => break reason,
+                    other => panic!("{other:?}"),
+                }
+            };
+            assert_eq!(reason, Reason::TooSlow);
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waits_for_a_closed_phone_is_sent_for_a_moment_only() {
+    with_database(|config, _| async move {
+        let limits = Limits {
+            bytes_per_second: 8 * 1024,
+            ..Limits::default()
+        };
+        let timing = Timing {
+            write_within: Duration::from_millis(500),
+            ..Timing::default()
+        };
+        let copy = Running::start(&config, limits, timing).await;
+        let mut computer = Computer::connect(&copy, &Key::generate()).await;
+        let paired = computer.pair().await;
+        let (_phone, connection) = paired.come_back(&copy, &mut computer).await;
+        // Half a minute of it at the phone's speed.
+        for _ in 0..CONNECTION_WINDOW {
+            computer.send(connection, &[1; MAX_MESSAGE]).await;
+        }
+        let close = FromComputer::Close {
+            connection,
+            reason: Reason::Ended,
+        };
+        say(&mut computer.socket, &close).await;
+        let closed = soon("the phone to be let go", computer.closed(connection)).await;
+        assert_eq!(closed, Reason::Ended);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn little_is_held_for_a_computer_that_stops_reading() {
     with_database(|config, _| async move {
         let limits = Limits {
@@ -1483,6 +1765,29 @@ async fn a_copy_that_stops_sends_everyone_to_another() {
         assert_eq!(refused_with(&there, &near.opening()).await, Reason::Away);
         let mut computer = Computer::connect(&there, &key).await;
         visit(&there, &mut computer, &near).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_stops_whatever_is_still_open() {
+    with_database(|config, _| async move {
+        let timing = Timing {
+            stop_within: Duration::from_millis(200),
+            ..Timing::default()
+        };
+        let mut copy = Running::start(&config, Limits::default(), timing).await;
+        let mut unfinished = TcpStream::connect(copy.public).await.unwrap();
+        unfinished
+            .write_all(b"GET /health HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        // The copy has taken it once it has answered one that came later.
+        assert_eq!(copy.health().await, 200);
+        copy.stop.cancel();
+        soon("the copy to stop", copy.stopped.take().unwrap())
+            .await
+            .unwrap();
     })
     .await;
 }
