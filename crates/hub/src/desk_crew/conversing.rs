@@ -173,15 +173,8 @@ impl CrewHub {
         input: &Value,
     ) -> Result<Weighed, String> {
         let agent = b.service.agent_id.as_str();
-        if let Some(weighed) = self.weigh_machine(b, tool, input)? {
-            let acting = match tool == super::closing::TOOL {
-                true => {
-                    let asked = input["person_asked"].as_bool().unwrap_or(false);
-                    self.close_acting(asked, c).await
-                }
-                false => weighed.acting,
-            };
-            return Ok(Weighed { acting, ..weighed });
+        if let Some(weighed) = self.weigh_machine(b, tool, input, c).await? {
+            return Ok(weighed);
         }
         // A ticket of an open plan changes through its plan.
         if tool == super::tickets::EDIT {
@@ -284,13 +277,16 @@ impl CrewHub {
     }
 
     /// A call naming a session on one of the person's machines
-    /// (`<machine>/<id>`), with the grant it goes under there; none when it
-    /// names none.
-    fn weigh_machine(
+    /// (`<machine>/<id>`), in the boss's turn of `c`, with the grant it goes
+    /// under there; none when it names none. The person's own close of one
+    /// no grant there holds for the main overseer goes under
+    /// [`super::relay::PERSONS_CLOSE`].
+    async fn weigh_machine(
         self: &Arc<Self>,
         b: &Bound,
         tool: &'static str,
         input: &Value,
+        c: &Conversation,
     ) -> Result<Option<Weighed>, String> {
         let Some((machine, id)) = input["session_id"]
             .as_str()
@@ -306,8 +302,10 @@ impl CrewHub {
             },
             // Whose it is there is the machine's to judge, under its grant,
             // and the person's ask to close one is carried to it.
-            "crew.stop" | "crew.release" | super::closing::TOOL => {
-                Acting::Control(Control::End { charge: true })
+            "crew.stop" | "crew.release" => Acting::Control(Control::End { charge: true }),
+            super::closing::TOOL => {
+                self.close_acting(input["person_asked"].as_bool().unwrap_or(false), c)
+                    .await
             }
             "crew.interrupt" => Acting::Control(Control::Interrupt),
             "crew.resume" | "crew.restart" => Acting::Control(Control::Restart),
@@ -323,7 +321,13 @@ impl CrewHub {
             }
         };
         let grant = CrewTool::named(self, tool, b.service.agent_id.as_str(), &b.oversight.scope)
-            .grant_for(self, b, machine, id)?;
+            .grant_for(self, b, machine, id)
+            .or_else(|why| match (&acting, &b.oversight.scope) {
+                (Acting::PersonsClose, Scope::Ungrouped) => {
+                    Ok(super::relay::PERSONS_CLOSE.to_string())
+                }
+                _ => Err(why),
+            })?;
         let mut sent = super::preferences::unpreferred(input);
         sent["session_id"] = json!(id.to_string());
         Ok(Some(Weighed {
