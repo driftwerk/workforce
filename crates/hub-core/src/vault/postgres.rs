@@ -1635,19 +1635,16 @@ mod tests {
         .await;
     }
 
-    /// Nothing here can tell such a row from none: whoever inserts has to know
-    /// otherwise whether something was there.
+    /// A vault that is open can't tell such a row from none: whoever inserts
+    /// has to know otherwise whether something was there.
     #[tokio::test(flavor = "multi_thread")]
     async fn what_was_stored_under_a_replaced_keyring_looks_like_nothing() {
         with_test_pool(build_pool, |pool| async move {
             let path = "desk/links/phones";
-            let before = open(&connect(&pool).await, "global").await;
-            before.set(path, "kept").unwrap();
+            let vault = open(&connect(&pool).await, "global").await;
+            vault.set(path, "kept").unwrap();
             sql(&pool, "DELETE FROM vault_keyring").await;
-            let replaced = PgStore::connect(pool.clone(), "another".into(), settings())
-                .await
-                .unwrap();
-            let vault = open(&replaced, "global").await;
+            let _makes_another = connect(&pool).await;
             assert_eq!(vault.stored(path).unwrap(), None);
             assert_eq!(
                 count(&pool, "SELECT count(*) FROM vault_entries").await,
