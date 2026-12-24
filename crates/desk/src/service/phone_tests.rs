@@ -949,3 +949,53 @@ async fn a_phone_allows_only_what_desk_judges_safe_and_may_deny_anything() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_phone_reads_its_sessions_with_their_secrets_hidden() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk_showing(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        let id = paired_phone(d.store(), PERSON, false).await.id;
+        let app = routes(&d, &connected(&d, id).await);
+        let url = served(app.clone()).await;
+        let mut events = open(&format!("{url}/api/desk/events")).await;
+        next_text(&mut events, "snapshot").await;
+        let asked = tokio::spawn({
+            let (d, id) = (d.clone(), s.id);
+            let input = json!({ "command": "deploy --password hunter2 --key SECRET-abc123" });
+            let body = json!({ "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                "tool_input": input });
+            async move { post(&d, id, body).await }
+        });
+        let told = loop {
+            let told = next_text(&mut events, "session").await;
+            if !told["session"]["pending"].is_null() {
+                break told["session"].clone();
+            }
+        };
+        let (status, listed) = send(&app, "GET", "/api/desk/sessions", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let mut again = open(&format!("{url}/api/desk/events")).await;
+        let snapshot = next_text(&mut again, "snapshot").await;
+        for read in [&told, &listed[0], &snapshot["sessions"][0]] {
+            assert_eq!(read["id"], json!(s.id));
+            let detail = read["pending"]["detail"].as_str().unwrap();
+            assert!(
+                detail.starts_with("deploy --password [hidden] --key "),
+                "{detail}"
+            );
+            let all = read.to_string();
+            assert!(!all.contains("hunter2") && !all.contains("abc123"), "{all}");
+        }
+        let pending = d.listed().remove(0).view.pending.unwrap();
+        assert!(
+            pending.detail.contains("hunter2"),
+            "Desk's own page is told it as it is"
+        );
+        d.decide(s.id, pending.id, crate::model::Decision::Deny, None)
+            .unwrap();
+        asked.await.unwrap();
+    })
+    .await;
+}

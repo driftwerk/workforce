@@ -6,7 +6,9 @@ mod secrets;
 
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -170,6 +172,28 @@ pub(crate) fn has_no_secret(redactor: Option<&dyn Redactor>, text: &str) -> bool
 fn without_secrets(redactor: &dyn Redactor, text: &str, hidden: &mut u32) -> String {
     let cleaned = cleaned(redactor, text, hidden, None);
     secrets::hidden_in(&cleaned, hidden)
+}
+
+/// A long word that a text was cut in. It may be the start of a secret, which
+/// nothing knows it for; the few letters of a shorter one give nothing away.
+static CUT_IN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[^\s…]{12,}…").expect("a valid pattern"));
+
+/// Every text in `said` with its secrets hidden, by name alone without a
+/// `redactor`, and without a long word it was cut in.
+pub fn hide_in(said: &mut Value, redactor: Option<&dyn Redactor>) {
+    match said {
+        Value::String(text) => {
+            let shown = match redactor {
+                Some(redactor) => without_secrets(redactor, text, &mut 0),
+                None => secrets::hidden_in(text, &mut 0),
+            };
+            *text = CUT_IN.replace_all(&shown, "…").into_owned();
+        }
+        Value::Array(items) => items.iter_mut().for_each(|i| hide_in(i, redactor)),
+        Value::Object(map) => map.values_mut().for_each(|i| hide_in(i, redactor)),
+        _ => {}
+    }
 }
 
 struct Showing<'a> {
@@ -538,6 +562,33 @@ mod tests {
             let all = shown(&asks(tool, input.clone()));
             assert_eq!((all.whole, all.hidden == 0), (whole, whole), "{input}");
         }
+    }
+
+    #[test]
+    fn a_secret_is_hidden_in_every_text_and_a_long_word_cut_short_is_left_out() {
+        let said = json!({
+            "id": Uuid::nil(),
+            "live": true,
+            "currentTool": "Bash(deploy --password hunter2)",
+            "pending": {
+                "detail": "curl -H 'x: SECRET-abc123' example.com",
+                "options": ["Use postgres://app:hunter2@db", "npm test…"],
+            },
+            "goal": "Log in with averylongtokencut… (1 of 2)",
+        });
+        let mut hidden = said.clone();
+        hide_in(&mut hidden, Some(&Plain));
+        assert_eq!(hidden["id"], said["id"]);
+        assert_eq!(hidden["live"], said["live"]);
+        assert_eq!(hidden["currentTool"], "Bash(deploy --password [hidden]");
+        assert_eq!(hidden["goal"], "Log in with … (1 of 2)");
+        let options = json!(["Use postgres://app:[hidden]@db", "npm test…"]);
+        assert_eq!(hidden["pending"]["options"], options);
+        assert!(!hidden.to_string().contains("abc123"));
+
+        let mut by_name = said;
+        hide_in(&mut by_name, None);
+        assert!(!by_name.to_string().contains("hunter2"));
     }
 
     #[test]

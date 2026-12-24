@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::crew::By;
 use crate::model::Engine as CliEngine;
-use crate::model::{Decision, NewSession, SessionPatch};
+use crate::model::{Decision, DeskEvent, NewSession, SessionPatch};
 use crate::phone::{gone, Needs, Phone, PhoneRefused};
 use crate::providers::{self, AccountError, Accounts, Catalog, ConnectBody, Entry};
 use crate::pty::Frame;
@@ -276,7 +276,19 @@ type Q = Query<TokenQuery>;
 
 async fn list(State(s): S, h: HeaderMap, Query(q): Q) -> Response {
     guarded!(s, h, q);
-    Json(s.desk.listed()).into_response()
+    sessions(&s, s.desk.listed()).await.into_response()
+}
+
+/// `listed`, some of Desk's sessions, as whoever asks reads them: a phone
+/// with the secrets in them hidden.
+async fn sessions(
+    s: &ApiState,
+    listed: impl Serialize + Send + 'static,
+) -> Result<Response, DeskError> {
+    Ok(match s.auth.phone() {
+        Some(_) => Json(s.desk.told_to_phone(listed).await?).into_response(),
+        None => Json(listed).into_response(),
+    })
 }
 
 /// Which spend a route asks for: a period (`day`, `week`, `month`,
@@ -1081,7 +1093,10 @@ async fn closing(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid>) -
 
 async fn closed(State(s): S, h: HeaderMap, Query(q): Q) -> Response {
     guarded!(s, h, q);
-    s.desk.closed_sessions().await.map(Json).into_response()
+    match s.desk.closed_sessions().await {
+        Ok(closed) => sessions(&s, closed).await.into_response(),
+        Err(e) => e.into_response(),
+    }
 }
 
 async fn hidden(State(s): S, h: HeaderMap, Query(q): Q) -> Response {
@@ -1291,18 +1306,32 @@ async fn events(State(s): S, h: HeaderMap, Query(q): Q, ws: WebSocketUpgrade) ->
     })
 }
 
+/// `e` as it is sent: to a phone, only what it may read, with the secrets in
+/// its sessions hidden.
+async fn told(desk: &Desk, to_phone: bool, e: DeskEvent) -> Option<Message> {
+    let e = match to_phone {
+        true => e.for_phone()?,
+        false => e,
+    };
+    let of_sessions = matches!(e, DeskEvent::Snapshot { .. } | DeskEvent::Session { .. });
+    let text = match to_phone && of_sessions {
+        true => desk
+            .told_to_phone(e)
+            .await
+            .inspect_err(|e| tracing::warn!(error = %e, "a phone wasn't told of a session"))
+            .ok()?
+            .to_string(),
+        false => serde_json::to_string(&e).unwrap_or_else(|_| "{}".into()),
+    };
+    Some(Message::text(text))
+}
+
 /// Takes nothing but its close from the client.
 async fn stream_events(socket: WebSocket, desk: Desk, phone: Option<Phone>) {
     let (mut tx, mut rx) = socket.split();
     let (snapshot, mut changes) = desk.subscribe();
-    let send = |e: crate::model::DeskEvent| {
-        match phone {
-            Some(_) => e.for_phone(),
-            None => Some(e),
-        }
-        .map(|e| Message::text(serde_json::to_string(&e).unwrap_or_else(|_| "{}".into())))
-    };
-    if let Some(m) = send(snapshot) {
+    let to_phone = phone.is_some();
+    if let Some(m) = told(&desk, to_phone, snapshot).await {
         if tx.send(m).await.is_err() {
             return;
         }
@@ -1314,14 +1343,14 @@ async fn stream_events(socket: WebSocket, desk: Desk, phone: Option<Phone>) {
                 return;
             }
             change = changes.recv() => match change {
-                Ok(e) => if let Some(m) = send(e) {
+                Ok(e) => if let Some(m) = told(&desk, to_phone, e).await {
                     if tx.send(m).await.is_err() { return }
                 },
                 // Fell behind: start again from a fresh snapshot.
                 Err(RecvError::Lagged(_)) => {
                     let (snapshot, fresh) = desk.subscribe();
                     changes = fresh;
-                    if let Some(m) = send(snapshot) {
+                    if let Some(m) = told(&desk, to_phone, snapshot).await {
                         if tx.send(m).await.is_err() { return }
                     }
                 }

@@ -1983,6 +1983,26 @@ impl Desk {
         self.0.state.lock().live.get(&id).is_some_and(|l| l.moved)
     }
 
+    /// What finds the secrets in what sessions say, when the hub has it.
+    pub fn redactor(&self) -> Option<&dyn crate::memory::Redactor> {
+        self.0.ledger.redactor.as_deref()
+    }
+
+    /// `said`, which is of its sessions, as a phone reads it: with the
+    /// secrets in it hidden, off the async threads.
+    pub(crate) async fn told_to_phone(
+        &self,
+        said: impl serde::Serialize + Send + 'static,
+    ) -> Result<serde_json::Value, DeskError> {
+        let desk = self.clone();
+        let told = tokio::task::spawn_blocking(move || {
+            let mut said = serde_json::to_value(said)?;
+            crate::shown_request::hide_in(&mut said, desk.redactor());
+            eyre::Ok(said)
+        });
+        Ok(told.await.map_err(eyre::Report::from)??)
+    }
+
     /// `pending`, a request of the session `view`, as a phone is shown it.
     pub(crate) fn shown_request(
         &self,
@@ -1990,8 +2010,7 @@ impl Desk {
         pending: &crate::model::PendingApproval,
     ) -> ShownRequest {
         let cwd = charge::runs_in(view.engine, pending, view, self.moved(view.id));
-        let redactor = self.0.ledger.redactor.as_deref();
-        ShownRequest::of(pending, view.engine, cwd.as_deref(), redactor)
+        ShownRequest::of(pending, view.engine, cwd.as_deref(), self.redactor())
     }
 
     /// Session `id`'s request `approval`, whose one line is `ask`, as a
@@ -2012,7 +2031,7 @@ impl Desk {
 
     fn on_phone(&self, id: Uuid, approval: Uuid, ask: String) -> Option<ShownOnPhone> {
         let pending = self.pending_of(id, approval)?;
-        let redactor = self.0.ledger.redactor.as_deref();
+        let redactor = self.redactor();
         let shown = self.shown_request(&self.view(id).ok()?, &pending);
         // A line cut through a secret has none that is found: it is shown
         // only when all it was cut from was looked through.

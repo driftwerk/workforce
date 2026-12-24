@@ -14,7 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeskPlace, DeskSpeaker, DeskTurnContext};
@@ -27,8 +27,10 @@ use workforce_desk::engine::{Engine, SignIns};
 use workforce_desk::floor::{
     self, Answer, DecideRef, Need, NeedKind, Place, Scope, Subject, Turn, Who,
 };
+use workforce_desk::memory::Redactor;
 use workforce_desk::model::Decision;
 use workforce_desk::phone::{Phone, PhoneRefused};
+use workforce_desk::shown_request::hide_in;
 use workforce_desk::{Desk, DeskError};
 use workforce_identity::store::IdentityStore;
 
@@ -893,15 +895,37 @@ async fn floor_view(State(r): S, headers: HeaderMap, Query(q): Query<FloorQuery>
             .gists
             .summary(&caller.scope(), happening, now)
             .await;
-        if r.phone.is_some() {
-            let desk = (sources.desk)();
-            view.needs = foretold(&r.state.registry, desk.as_ref(), view.needs).await;
+        if r.phone.is_none() {
+            return Ok(Json(view).into_response());
         }
-        eyre::Ok(view)
+        let desk = (sources.desk)();
+        view.needs = foretold(&r.state.registry, desk.as_ref(), view.needs).await;
+        let told = tokio::task::spawn_blocking(move || {
+            let mut view = serde_json::to_value(view)?;
+            hide_in_sessions(&mut view, desk.as_ref().and_then(Desk::redactor));
+            eyre::Ok(Json(view).into_response())
+        });
+        told.await?
     };
-    match read.await {
-        Ok(view) => Json(view).into_response(),
-        Err(e) => failed(e),
+    let read: eyre::Result<Response> = read.await;
+    read.unwrap_or_else(failed)
+}
+
+/// Hides the secrets in what the sessions of a floor's `view` say; what an
+/// agent asks stays as its own approvals show it.
+fn hide_in_sessions(view: &mut Value, redactor: Option<&dyn Redactor>) {
+    for list in ["needs", "wentAhead", "working", "done"] {
+        let items = view.get_mut(list).and_then(Value::as_array_mut);
+        for item in items.into_iter().flatten() {
+            if item["who"]["kind"] != "session" {
+                continue;
+            }
+            for said in ["ask", "why", "options", "chose", "what", "gist"] {
+                if let Some(said) = item.get_mut(said) {
+                    hide_in(said, redactor);
+                }
+            }
+        }
     }
 }
 
@@ -2270,5 +2294,30 @@ mod tests {
         };
         let ask = config_need("allan", "Allan".into(), &removed, since).ask;
         assert!(ask.contains("removed"), "{ask}");
+    }
+
+    #[test]
+    fn a_phones_floor_hides_the_secrets_sessions_say_and_leaves_agents_asks() {
+        let said = "deploy --password hunter2";
+        let of = |kind: &str| {
+            json!({
+                "id": said, "who": { "kind": kind, "name": said }, "ask": said, "why": said,
+                "options": [said], "what": said, "gist": { "now": said },
+            })
+        };
+        let floor = json!({ "needs": [of("session"), of("agent")], "working": [of("session")] });
+        let mut told = floor.clone();
+        hide_in_sessions(&mut told, None);
+        let hidden = "deploy --password [hidden]";
+        for of_session in [&told["needs"][0], &told["working"][0]] {
+            for text in ["ask", "why", "what"] {
+                assert_eq!(of_session[text], hidden);
+            }
+            assert_eq!(of_session["options"], json!([hidden]));
+            assert_eq!(of_session["gist"]["now"], hidden);
+            assert_eq!(of_session["id"], said, "what it is told apart by");
+        }
+        assert_eq!(told["needs"][1], floor["needs"][1]);
+        assert!(told.get("done").is_none());
     }
 }
