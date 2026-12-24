@@ -1115,6 +1115,7 @@ impl<'a> Drop for PassStateGuard<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log_testing::Lines;
     use crate::projects::test_remote::{Fault, Remote};
 
     #[test]
@@ -1486,7 +1487,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_repo_pulled_at_the_end_is_indexed_without_waiting_for_a_slower_one() {
+        let tmp = TempDir::new().unwrap();
+        let once = Fault::Status {
+            times: 1,
+            status: 500,
+        };
+        behind_remote(&tmp, "gadgets", Fault::FailsThenHangs).await;
+        behind_remote(&tmp, "widgets", once).await;
+        let mut runner = runner_that_tries(&tmp, 1);
+        runner.pull_concurrency = 2;
+        // Far longer than this test waits: `gadgets` is still being pulled.
+        runner.patience.fetch = std::time::Duration::from_secs(120);
+        let runner = Arc::new(runner);
+        let passing = Arc::clone(&runner);
+        let pass = tokio::spawn(async move { passing.run_pass(IndexMode::Incremental).await });
+
+        let widgets_done = async {
+            loop {
+                let state = runner.snapshot_state().await;
+                let done = state.iter().flat_map(|s| &s.targets).any(|t| {
+                    let RepoSource::Github { repo, .. } = &t.source;
+                    repo == "widgets" && matches!(t.state, TargetState::Done)
+                });
+                if done {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), widgets_done)
+            .await
+            .expect("widgets is indexed while gadgets is pulled");
+        assert!(!pass.is_finished());
+        pass.abort();
+    }
+
+    #[tokio::test]
     async fn a_repo_whose_pull_fails_is_pulled_again_and_indexed_in_the_same_pass() {
+        let (lines, _guard, _others) = Lines::capture();
         let tmp = TempDir::new().unwrap();
         let once = Fault::Status {
             times: 1,
@@ -1500,6 +1539,13 @@ mod tests {
             reports[0].outcome
         );
         assert_eq!(remote.fetches(), 2);
+        // The log tells the try at the end of the pass from the first.
+        let log = lines.text();
+        let failed = |at_end| {
+            log.lines()
+                .any(|line| line.contains("git step") && line.contains(at_end))
+        };
+        assert!(failed("at_end=false") && failed("at_end=true"), "{log}");
     }
 
     #[tokio::test]

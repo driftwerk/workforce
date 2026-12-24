@@ -89,14 +89,18 @@ pub(super) async fn run_git_remote(
     if tokio::time::timeout(GRACE, &mut output).await.is_err() {
         group.signal(libc::SIGKILL);
         let _ = tokio::time::timeout(GRACE, &mut output).await;
-        // A killed reset leaves its lock, which would fail every later pull.
-        // The lock is its own: it ran until now, not refused for another's.
-        if let (Some(cwd), "reset") = (cwd, args[0]) {
-            let _ = std::fs::remove_file(cwd.join(".git/index.lock"));
-        }
+        remove_killed_resets_lock(cwd, args[0]);
     }
     group.0 = None;
     Err(eyre!(why))
+}
+
+/// A killed `reset` leaves its lock, which would fail every later pull. The
+/// lock is its own: it ran until now, so was not refused for another's.
+fn remove_killed_resets_lock(cwd: Option<&Path>, command: &str) {
+    if let (Some(cwd), "reset") = (cwd, command) {
+        let _ = std::fs::remove_file(cwd.join(".git/index.lock"));
+    }
 }
 
 /// Git's process group: `git` and the helper that holds the connection, which
@@ -156,5 +160,24 @@ impl Connection {
             }
         }
         self.pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The function alone: the kill that leads here needs a `git` that
+    // SIGTERM does not end, which a test cannot arrange.
+    #[test]
+    fn only_a_killed_reset_has_its_lock_removed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lock = tmp.path().join(".git/index.lock");
+        std::fs::create_dir(tmp.path().join(".git")).unwrap();
+        std::fs::write(&lock, "").unwrap();
+        remove_killed_resets_lock(Some(tmp.path()), "fetch");
+        assert!(lock.exists());
+        remove_killed_resets_lock(Some(tmp.path()), "reset");
+        assert!(!lock.exists());
     }
 }

@@ -25,6 +25,8 @@ pub(crate) enum Fault {
     /// A real `git upload-pack` answers, and is this long in preparing its
     /// pack, sending only its keepalives, five seconds apart.
     SlowPack(Duration),
+    /// The first fetch is answered 500, and no later one at all.
+    FailsThenHangs,
 }
 
 #[derive(Clone)]
@@ -95,6 +97,12 @@ impl Remote {
                     return (StatusCode::from_u16(status).unwrap(), said).into_response();
                 }
             }
+        }
+        if matches!(remote.fault, Fault::FailsThenHangs) && path == "info/refs" {
+            if remote.fetches() == 1 {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            std::future::pending::<()>().await;
         }
         if let Fault::SlowPack(busy) = remote.fault {
             let path = path.to_owned();
