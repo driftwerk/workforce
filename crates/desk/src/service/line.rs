@@ -15,6 +15,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use uuid::Uuid;
+use workforce_common::financial::masked_text;
 use workforce_common::oversight::Level;
 
 use super::{Desk, DeskError};
@@ -1033,12 +1034,19 @@ impl Desk {
         });
     }
 
-    /// Keeps whose words `m` holds before it goes into `id` as `text`, with
-    /// what Desk says before them; a marked one's are kept with it. The
-    /// person's go in though that fails: they are told as theirs unkept.
-    async fn line_give(&self, id: Uuid, m: &LineMessage, text: &str) -> eyre::Result<()> {
+    /// Takes `m` as `how` to go into its session as `text`, keeping whose
+    /// words it holds and what Desk says before them; a marked one's are
+    /// kept with it. The person's go in though that fails: they are told as
+    /// theirs unkept.
+    async fn line_take_as(
+        &self,
+        m: &LineMessage,
+        text: &str,
+        how: Delivery,
+    ) -> eyre::Result<Option<LineMessage>> {
+        let store = &self.0.store;
         if line::marked(m) {
-            return Ok(());
+            return store.line_take(m.id, how).await;
         }
         let giver = m.words.unwrap_or(Giver::Person);
         let own = line::typable(&m.text);
@@ -1046,17 +1054,12 @@ impl Desk {
             Some(before) => Given::around(before, &own, "", giver),
             None => Given::new(text, giver),
         };
-        match self
-            .0
-            .store
-            .put_given(id, &Given { id: m.id, ..given })
-            .await
-        {
+        match store.line_take_given(m.id, how, &given).await {
             Err(e) if giver == Giver::Person => {
-                tracing::warn!(session = %id, error = format!("{e:#}"), "couldn't keep who gave a prompt");
-                Ok(())
+                tracing::warn!(message = %m.id, error = format!("{e:#}"), "couldn't keep who gave a prompt");
+                store.line_take(m.id, how).await
             }
-            kept => kept,
+            taken => taken,
         }
     }
 
@@ -1428,15 +1431,15 @@ impl Desk {
         let Some(id) = m.to_session() else {
             return Ok(());
         };
-        if how == Steering::Queue {
-            return Ok(());
-        }
-        let text = m.text.clone();
-        self.line_give(id, m, &text).await?;
+        let text = match how {
+            Steering::Queue => return Ok(()),
+            Steering::PasteNow => m.text.clone(),
+            Steering::TurnSteer => masked_text(&m.text),
+        };
         // Said before it is sent: a refusal can come back at once, and must
         // find it said to put it back in the queue. Taken, it can't go in
         // at its turn's end too.
-        let Some(taken) = self.0.store.line_take(m.id, Delivery::Delivered).await? else {
+        let Some(taken) = self.line_take_as(m, &text, Delivery::Delivered).await? else {
             return Ok(());
         };
         *m = taken;
@@ -1454,7 +1457,7 @@ impl Desk {
                     .live
                     .get(&id)
                     .and_then(|l| l._codex.as_ref())
-                    .is_some_and(|c| c.line_steers.send((m.id, m.text.clone())).is_ok());
+                    .is_some_and(|c| c.line_steers.send((m.id, text)).is_ok());
                 if !steered {
                     self.line_steer_refused(id, m.id).await;
                 }
@@ -2432,8 +2435,7 @@ impl Desk {
                 continue;
             }
             let text = self.rendered(m).await;
-            self.line_give(caller, m, &text).await?;
-            let Some(taken) = self.0.store.line_take(m.id, Delivery::Handed).await? else {
+            let Some(taken) = self.line_take_as(m, &text, Delivery::Handed).await? else {
                 continue;
             };
             after_take(caller);
@@ -2860,8 +2862,7 @@ impl Desk {
                 false => Delivery::Delivered,
             };
             let text = self.rendered(&m).await;
-            self.line_give(id, &m, &text).await?;
-            let Some(taken) = self.0.store.line_take(m.id, how).await? else {
+            let Some(taken) = self.line_take_as(&m, &text, how).await? else {
                 continue;
             };
             after_take(id);

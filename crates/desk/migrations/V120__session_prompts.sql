@@ -18,6 +18,5 @@ CREATE INDEX session_prompts_session ON session_prompts (session, at);
 -- aren't the person's.
 ALTER TABLE line_messages ADD COLUMN words TEXT;
 -- Whether who gave its prompts was kept from its start: not for a session
--- from before this.
+-- from before this, or one an older hub started.
 ALTER TABLE sessions ADD COLUMN prompts_kept BOOLEAN NOT NULL DEFAULT FALSE;
-ALTER TABLE sessions ALTER COLUMN prompts_kept SET DEFAULT TRUE;

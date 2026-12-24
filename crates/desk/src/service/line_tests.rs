@@ -839,6 +839,32 @@ async fn a_refusal_puts_back_only_the_message_it_names() {
     .await;
 }
 
+#[tokio::test]
+async fn words_taken_back_as_they_were_sent_arent_kept_as_gone_in() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        for how in [Steering::PasteNow, Steering::TurnSteer] {
+            let mut m = LineMessage {
+                words: Some(Giver::Agent),
+                ..LineMessage::new(
+                    Party::you(),
+                    Party::session(&s),
+                    LineKind::Tell,
+                    "skip the slow tests".into(),
+                    0,
+                )
+            };
+            d.0.store.put_line(&m).await.unwrap();
+            d.line_edit(m.id, None).await.unwrap();
+            d.line_steer(&mut m, how).await.unwrap();
+            assert!(given(&d, s.id).await.is_empty());
+        }
+    })
+    .await;
+}
+
 /// The prompts Desk keeps as gone into `id`, and whose each is.
 async fn given(d: &Desk, id: Uuid) -> Vec<(Uuid, Giver)> {
     let givers = d.0.store.givers(id).await.unwrap();

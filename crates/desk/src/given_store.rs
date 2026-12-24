@@ -12,18 +12,13 @@ use crate::given::{Given, Giver, Givers, Started};
 use crate::store::DeskStore;
 
 impl DeskStore {
-    /// Keeps that `given` goes into `session`; one going in again, from when
-    /// it first did.
     pub async fn put_given(&self, session: Uuid, given: &Given) -> Result<()> {
         let client = self.pool().get().await?;
         client
             .execute(
                 "INSERT INTO session_prompts \
                  (id, session, at, digest, giver, lead, tail) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7) \
-                 ON CONFLICT (id) DO UPDATE SET session = EXCLUDED.session, \
-                 digest = EXCLUDED.digest, giver = EXCLUDED.giver, \
-                 lead = EXCLUDED.lead, tail = EXCLUDED.tail, heard_at = NULL",
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
                 &[
                     &given.id,
                     &session,

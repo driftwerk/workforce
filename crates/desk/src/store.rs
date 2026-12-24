@@ -405,9 +405,9 @@ async fn put_on(client: &(impl GenericClient + Sync), r: &SessionRecord) -> Resu
             "INSERT INTO sessions (id, engine, name, goal, cwd, branch, origin, state, \
              approvals, cli_session_id, transcript, last_prompt, last_reply, external_pid, \
              restore_offer, created_at, updated_at, terminal_id, display_name, asked, \
-             state_at, view, engine_version, approve_for_me, account, folder_chosen, fast, model) \
+             state_at, view, engine_version, approve_for_me, account, folder_chosen, fast, model, prompts_kept) \
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20, \
-             $17, $21, $22, $23, $24, $25, $26, $27) \
+             $17, $21, $22, $23, $24, $25, $26, $27, TRUE) \
              ON CONFLICT (id) DO UPDATE SET engine = $2, name = $3, goal = $4, cwd = $5, \
              branch = $6, origin = $7, state = $8, approvals = $9, cli_session_id = $10, \
              transcript = $11, last_prompt = $12, last_reply = $13, external_pid = $14, \

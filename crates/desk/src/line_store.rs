@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::boss_notice::{Addressed, Listening, Noticed};
 use crate::crew::Party;
-use crate::given::Giver;
+use crate::given::{Given, Giver};
 use crate::line::{Asked, Delivery, LineKind, LineMessage, Urgency};
 use crate::open_item_store::{ALONE, REOPEN};
 use crate::store::{record_notices, DeskStore};
@@ -32,6 +32,17 @@ const MAY_GO: &str = "(line_messages.via IS NULL OR EXISTS (\
 /// the overseer (as [`crate::service`]'s `needs_you` reads a row).
 const WAITS_ON_YOU: &str =
     "(asked = 'escalated' OR (asked = 'open' AND recipient ->> 'kind' = 'you'))";
+
+/// Takes the waiting row `$1` as `$2`.
+fn take() -> String {
+    format!(
+        "UPDATE line_messages SET delivery = $2, \
+         handed_at = CASE WHEN $2 = 'handed' THEN now() ELSE handed_at END, \
+         delivered_at = CASE WHEN $2 = 'delivered' THEN now() ELSE delivered_at END, \
+         updated_at = now() \
+         WHERE id = $1 AND delivery IN ('queued', 'held') AND {MAY_GO} RETURNING {COLUMNS}"
+    )
+}
 
 fn message(row: &Row) -> Result<LineMessage> {
     let party = |c: &str| -> Result<Party> { Ok(serde_json::from_value(row.try_get(c)?)?) };
@@ -480,17 +491,46 @@ impl DeskStore {
     /// a phone's that may not send it now.
     pub async fn line_take(&self, id: Uuid, to: Delivery) -> Result<Option<LineMessage>> {
         let client = self.pool().get().await?;
-        let delivered = (to == Delivery::Delivered).then(Utc::now);
+        client
+            .query_opt(&take(), &[&id, &to.as_str()])
+            .await?
+            .as_ref()
+            .map(message)
+            .transpose()
+    }
+
+    /// [`Self::line_take`], keeping with it that `given` goes into its
+    /// session: from when it first did, for one going in again.
+    pub async fn line_take_given(
+        &self,
+        id: Uuid,
+        to: Delivery,
+        given: &Given,
+    ) -> Result<Option<LineMessage>> {
+        let client = self.pool().get().await?;
         client
             .query_opt(
                 &format!(
-                    "UPDATE line_messages SET delivery = $2, \
-                     handed_at = CASE WHEN $2 = 'handed' THEN now() ELSE handed_at END, \
-                     delivered_at = COALESCE($3, delivered_at), updated_at = now() \
-                     WHERE id = $1 AND delivery IN ('queued', 'held') AND {MAY_GO} \
-                     RETURNING {COLUMNS}"
+                    "WITH taken AS ({}), \
+                     kept AS (INSERT INTO session_prompts \
+                     (id, session, at, digest, giver, lead, tail) \
+                     SELECT id, (recipient ->> 'id')::uuid, $3::timestamptz, $4::bytea, \
+                     $5::text, $6::int, $7::int FROM taken \
+                     ON CONFLICT (id) DO UPDATE SET session = EXCLUDED.session, \
+                     digest = EXCLUDED.digest, giver = EXCLUDED.giver, \
+                     lead = EXCLUDED.lead, tail = EXCLUDED.tail, heard_at = NULL) \
+                     SELECT * FROM taken",
+                    take()
                 ),
-                &[&id, &to.as_str(), &delivered],
+                &[
+                    &id,
+                    &to.as_str(),
+                    &given.at,
+                    &given.digest,
+                    &given.giver.as_str(),
+                    &given.lead,
+                    &given.tail,
+                ],
             )
             .await?
             .as_ref()
@@ -1024,8 +1064,8 @@ impl DeskStore {
     }
 
     /// The person changes (`Some`) or removes (`None`) a row of theirs that
-    /// hasn't gone out: changed words are from the phone `via`, or none. The
-    /// row as it now is, or `None` once it was handed or delivered.
+    /// hasn't gone out: changed words are theirs, from the phone `via` or
+    /// none. The row as it now is, or `None` once it was handed or delivered.
     pub async fn line_edit(
         &self,
         id: Uuid,
@@ -1051,7 +1091,7 @@ impl DeskStore {
         let Some(row) = tx
             .query_opt(
                 &format!(
-                    "UPDATE line_messages SET text = $2, via = $3, updated_at = now() \
+                    "UPDATE line_messages SET text = $2, via = $3, words = NULL, updated_at = now() \
                      WHERE id = $1 AND sender ->> 'kind' = 'you' \
                      AND delivery IN ('queued', 'held') RETURNING {COLUMNS}"
                 ),
@@ -1318,13 +1358,16 @@ mod tests {
         with_test_pool(crate::store::build_pool, |pool| async move {
             let s = DeskStore::with_pool(pool).await.unwrap();
             let session = session_party(Uuid::new_v4());
-            let mine = LineMessage::new(
-                Party::you(),
-                session.clone(),
-                LineKind::Tell,
-                "run the tests".into(),
-                0,
-            );
+            let mine = LineMessage {
+                words: Some(Giver::Agent),
+                ..LineMessage::new(
+                    Party::you(),
+                    session.clone(),
+                    LineKind::Tell,
+                    "run the tests".into(),
+                    0,
+                )
+            };
             s.put_line(&mine).await.unwrap();
             let theirs = LineMessage::new(
                 session.clone(),
@@ -1334,13 +1377,14 @@ mod tests {
                 1,
             );
             s.put_line(&theirs).await.unwrap();
+            let edited = s
+                .line_edit(mine.id, Some("run the e2e tests"), None)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(
-                s.line_edit(mine.id, Some("run the e2e tests"), None)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .text,
-                "run the e2e tests"
+                (edited.text.as_str(), edited.words),
+                ("run the e2e tests", None)
             );
             assert!(s
                 .line_edit(theirs.id, Some("x"), None)
