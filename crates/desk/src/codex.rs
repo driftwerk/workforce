@@ -4062,7 +4062,8 @@ pub(crate) mod tests {
         assert_eq!(
             ask.whole.as_ref().unwrap().input,
             json!({"permissions": {"network": {"enabled": true},
-                "fileSystem": {"write": ["/repo", "/shared"]}}, "cwd": "/repo"})
+                "fileSystem": {"write": ["/repo", "/shared"]}}, "cwd": "/repo",
+                LEFT_OUT: ["later"]})
         );
         let reply = |id: i64, decision| Reply {
             request: json!(id),

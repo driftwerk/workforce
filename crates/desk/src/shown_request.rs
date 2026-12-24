@@ -712,9 +712,9 @@ mod tests {
             read,
             [
                 ("command", "npm test\nrm -rf build"),
+                ("devin.input.shell_id", "\"1\""),
                 ("devin.input.workdir", "/repo"),
                 ("devin.tool", "exec"),
-                ("shell_id", "1"),
             ]
         );
     }

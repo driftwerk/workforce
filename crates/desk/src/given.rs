@@ -122,7 +122,7 @@ impl Given {
         let end = all.len().saturating_sub(count(self.tail));
         let place = |word: &str| word.as_ptr() as usize - prompt.as_ptr() as usize;
         match all.get(count(self.lead)..end) {
-            Some([only]) => *only,
+            Some([only]) => only,
             Some([first, .., last]) => &prompt[place(first)..place(last) + last.len()],
             _ => prompt,
         }
