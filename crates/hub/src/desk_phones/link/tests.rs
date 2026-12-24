@@ -27,7 +27,7 @@ use workforce_postgres::{PostgresConfig, PostgresPool};
 
 use super::testing::{greeted, next_event, soon, OnLink, Way};
 use super::*;
-use crate::desk_phones::tests::{hub, Hub};
+use crate::desk_phones::tests::{hub, Hub, COMPUTER};
 
 mod pairing;
 
@@ -149,6 +149,7 @@ impl World {
             accounts: Arc::clone(&ours.accounts),
             crew: Arc::clone(&ours.crew),
             floor: ours.floor.clone(),
+            computer: ours.computer.clone(),
         })
     }
 
@@ -879,13 +880,46 @@ async fn a_hub_dials_only_a_relay_that_is_set_and_only_once_a_phone_is_paired() 
 
         let dialed = world.front.came.load(Ordering::SeqCst);
         for relay in [None, Some(format!("http://{}", world.front.at))] {
-            if let Some(relay) = relay_of(&DeskPhonesConfig { relay }) {
+            if let Some(relay) = relay_of(&relays(relay)) {
                 let phones = Arc::clone(&world.hub.phones);
                 start(phones, relay, CancellationToken::new());
             }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(world.front.came.load(Ordering::SeqCst), dialed);
+    })
+    .await;
+}
+
+/// The settings of a hub whose relay is `relay`.
+fn relays(relay: Option<String>) -> DeskPhonesConfig {
+    DeskPhonesConfig {
+        relay,
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_is_told_which_computer_it_reached_and_whether_it_may_run_things() {
+    with_test_database(|config| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let world = world(&config, dir.path()).await;
+        let _run = world.run();
+        let phone = world.pair(false).await;
+        let store = world.hub.other.store();
+        for may in [false, true] {
+            let changed = store.phone_change(&world.hub.person, phone.id, None, Some(may));
+            changed.await.unwrap().unwrap();
+            let (_, _, welcome) = phone.dial(world.relays[0].public).await.unwrap();
+            let Welcome::Ready {
+                computer, may_run, ..
+            } = welcome
+            else {
+                panic!("{welcome:?}");
+            };
+            assert_eq!((computer.as_deref(), may_run), (Some(COMPUTER), may));
+        }
+        assert!(!holds(&phone.tape.lock(), COMPUTER));
     })
     .await;
 }

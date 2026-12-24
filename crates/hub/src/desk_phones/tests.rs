@@ -18,7 +18,7 @@ use workforce_agent::runner::{InjectedMessage, CURRENT_SESSION_ID};
 use workforce_common::channels::desk::DeskSignal;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::MessageRole;
-use workforce_common::settings::{AccessMode, AgentAccessConfig};
+use workforce_common::settings::{AccessMode, AgentAccessConfig, WorkforceConfig};
 use workforce_desk::floor::DecideRef;
 use workforce_desk::phone_store::{testing, NewPhone};
 use workforce_desk::store::build_pool;
@@ -49,6 +49,9 @@ pub(super) struct Hub {
     /// Scout's model.
     _llm: wiremock::MockServer,
 }
+
+/// What the hub's computer is called.
+pub(super) const COMPUTER: &str = "Studio Mac";
 
 /// A hub running Desk with one agent, Scout, held by one person.
 pub(super) async fn hub(pool: PostgresPool, dir: &std::path::Path) -> Hub {
@@ -88,6 +91,8 @@ async fn hub_overseen(pool: PostgresPool, dir: &std::path::Path, oversight: &str
     std::fs::create_dir_all(&elsewhere).unwrap();
     let other = desk(pool.clone(), &elsewhere).await;
     let desk = desk(pool, dir).await;
+    let mut config = WorkforceConfig::default();
+    config.desk.phones.computer = Some(COMPUTER.into());
     let crew = crate::desk_crew::CrewHub::start(
         Arc::clone(&state),
         desk.clone(),
@@ -96,11 +101,7 @@ async fn hub_overseen(pool: PostgresPool, dir: &std::path::Path, oversight: &str
     );
     Hub {
         phones: Arc::new(crate::desk_driver::served_with(
-            &state,
-            &Default::default(),
-            desk,
-            crew,
-            None,
+            &state, &config, desk, crew, None,
         )),
         person: person.id.to_string(),
         other,
@@ -166,6 +167,25 @@ async fn a_phones_body_is_small_and_comes_in_time() {
     let late = received(Body::from_stream(never)).await.unwrap_err();
     assert_eq!(late.status(), StatusCode::REQUEST_TIMEOUT);
     assert!(begun.elapsed() >= BODY_WITHIN);
+}
+
+#[test]
+fn a_computer_is_called_what_its_settings_say_and_else_what_its_system_does() {
+    let called = |computer: Option<&str>| {
+        computer_name(&DeskPhonesConfig {
+            computer: computer.map(str::to_string),
+            ..Default::default()
+        })
+    };
+    assert_eq!(
+        called(Some(" \u{202e}Studio\nMac ")).as_deref(),
+        Some("StudioMac")
+    );
+    let long = "é".repeat(100);
+    assert_eq!(called(Some(&long)), Some("é".repeat(64)));
+    let system = called(None);
+    assert!(system.is_some());
+    assert_eq!(called(Some("\u{200b} ")), system);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -183,6 +183,8 @@ impl Pairing {
             "id": offer.id,
             "expiresAt": offer.expires_at,
             "code": {
+                // Only a label: nothing trusts it.
+                "computer": self.phones.computer,
                 "relay": relay,
                 "room": room,
                 "key": keys.link.public(),

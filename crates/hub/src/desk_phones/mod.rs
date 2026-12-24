@@ -15,12 +15,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use uuid::Uuid;
+use workforce_common::settings::DeskPhonesConfig;
 use workforce_desk::crew::Crew;
 use workforce_desk::phone::{speaking, HoldsHub, Phone, PhoneRefused};
 use workforce_desk::providers::Accounts;
 use workforce_desk::realtime::Realtime;
 use workforce_desk::speech::Speech;
 use workforce_desk::{Authorize, Desk};
+use workforce_phone_link::shown_name;
 
 use crate::desk_floor::Sources;
 use crate::gateway::{resolve_caller_context, AuthFailure, CallerContext, GatewayState};
@@ -54,6 +56,17 @@ pub struct DeskPhones {
     pub(crate) accounts: Arc<dyn Accounts>,
     pub(crate) crew: Arc<dyn Crew>,
     pub(crate) floor: Option<Sources>,
+    /// What this computer is called, as its phones show it.
+    pub(crate) computer: Option<String>,
+}
+
+/// What this computer is called: what its settings say, else what its system
+/// calls it, as Desk does.
+pub(crate) fn computer_name(config: &DeskPhonesConfig) -> Option<String> {
+    let system = [whoami::devicename, whoami::hostname];
+    let system = system.into_iter().filter_map(|name| name().ok());
+    let mut names = config.computer.clone().into_iter().chain(system);
+    names.find_map(|name| shown_name(&name).ok())
 }
 
 /// Whether a person holds this hub, as a phone of theirs goes by it.

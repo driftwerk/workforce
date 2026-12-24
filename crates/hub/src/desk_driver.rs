@@ -1462,6 +1462,7 @@ pub(crate) fn served_with(
         }),
         crew,
         floor,
+        computer: crate::desk_phones::computer_name(&config.desk.phones),
     }
 }
 

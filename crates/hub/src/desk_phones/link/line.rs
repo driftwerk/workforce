@@ -12,7 +12,7 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::time::{interval, timeout, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
-use workforce_desk::phone::{Phone, PhoneRefused};
+use workforce_desk::phone::{Allowed, Phone, PhoneRefused};
 use workforce_desk::phone_store::{Claimed, Known, OfferState, Waiting};
 use workforce_phone_link::envelope::{ConnectionNo, Reason, CONNECTION_WINDOW};
 use workforce_phone_link::{
@@ -229,9 +229,10 @@ async fn come_back(shared: &Arc<Shared>, id: Uuid, line: &mut Line) -> Result<In
         line.turn_away(&mut link, &update).await?;
         return Err(Reason::Ended);
     }
-    let person = phone.standing().await.map_err(refused)?.person;
+    let Allowed { person, may_run } = phone.standing().await.map_err(refused)?;
+    let welcome = ready(shared, may_run, None);
     let _place = shared.place(person, id).ok_or(Reason::Full)?;
-    link.welcome(&ready(None)).map_err(broke)?;
+    link.welcome(&welcome).map_err(broke)?;
     line.welcomed.store(true, Ordering::Relaxed);
     tracing::info!(phone = %id, "a phone connected");
     let Err(reason) = carry(shared, &phone, line, &mut link).await;
@@ -281,11 +282,11 @@ async fn pair(shared: &Arc<Shared>, id: Uuid, line: &mut Line) -> Result<Infalli
     line.meanwhile(&mut link, registered(shared, phone))
         .await??;
     let connected = shared.phones.connect(phone).await.map_err(refused)?;
-    let person = connected.standing().await.map_err(refused)?.person;
+    let Allowed { person, may_run } = connected.standing().await.map_err(refused)?;
     if !in_time(store.phone_given(phone)).await.map_err(unread)? {
         return Err(Reason::Refused);
     }
-    let welcome = ready(Some(Paired { phone, pass }));
+    let welcome = ready(shared, may_run, Some(Paired { phone, pass }));
     let Some(_place) = shared.place(person, phone) else {
         line.turn_away(&mut link, &welcome).await?;
         return Err(Reason::Full);
@@ -337,10 +338,12 @@ async fn registered(shared: &Shared, phone: Uuid) -> Result<(), Reason> {
     }
 }
 
-fn ready(paired: Option<Paired>) -> Welcome {
+fn ready(shared: &Shared, may_run: bool, paired: Option<Paired>) -> Welcome {
     Welcome::Ready {
         protocol: PROTOCOL,
         features: Vec::new(),
+        computer: shared.phones.computer.clone(),
+        may_run,
         paired,
     }
 }

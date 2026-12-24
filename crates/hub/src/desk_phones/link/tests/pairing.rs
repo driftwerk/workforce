@@ -115,6 +115,7 @@ struct Scanned {
 async fn scan(offer: &Value, relay: &Running) -> Result<Scanned, Reason> {
     let code = &offer["code"];
     assert_eq!(code["relay"], ADDRESS);
+    assert_eq!(code["computer"], COMPUTER);
     let (room, computer): (RoomId, PublicKey) = (read(&code["room"]), read(&code["key"]));
     let (id, secret): (Uuid, Secret) = (read(&code["offer"]), read(&code["secret"]));
     let keys = LinkKeys::generate().unwrap();

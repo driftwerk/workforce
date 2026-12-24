@@ -13,7 +13,7 @@ use eyre::{eyre, Context, Result};
 use serde::Serialize;
 use tokio_postgres::{Row, Transaction};
 use uuid::Uuid;
-use workforce_phone_link::{phone_name, ApprovalKey, OfferKey, PublicKey, Secret};
+use workforce_phone_link::{shown_name, ApprovalKey, OfferKey, PublicKey, Secret};
 
 use crate::store::DeskStore;
 
@@ -248,7 +248,7 @@ const UNSETTLED: &str = "num_nonnulls(paired_at, declined_at, ended_at) = 0";
 /// pairs it last has it: an earlier pairing of it ends, another person's too,
 /// and is never told it was removed, as the phone is paired.
 async fn keep_phone(tx: &Transaction<'_>, person: &str, new: &NewPhone) -> Result<Phone> {
-    let name = phone_name(&new.name)?;
+    let name = shown_name(&new.name)?;
     // Of two pairings of one key at once, the second ends the first.
     tx.execute(
         "SELECT pg_advisory_xact_lock(hashtext('desk_phones:' || encode($1, 'hex')))",
@@ -408,7 +408,7 @@ impl DeskStore {
         id: Uuid,
         phone: &Waiting,
     ) -> Result<Claimed> {
-        let name = phone_name(&phone.name)?;
+        let name = shown_name(&phone.name)?;
         let client = self.pool().get().await?;
         let taken = client
             .query_opt(
@@ -764,7 +764,7 @@ impl DeskStore {
         name: Option<&str>,
         may_run: Option<bool>,
     ) -> Result<Option<Phone>> {
-        let name = name.map(phone_name).transpose()?;
+        let name = name.map(shown_name).transpose()?;
         let client = self.pool().get().await?;
         let changed = client
             .query_opt(

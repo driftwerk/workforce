@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
-use workforce_phone_link::phone_name;
+use workforce_phone_link::shown_name;
 
 use crate::api::{holder_guard, Authorize, TokenQuery};
 use crate::phone_store::Phone;
@@ -118,7 +118,7 @@ async fn change(
     Json(change): Json<Change>,
 ) -> Response {
     let person = holder!(s, h, q);
-    if let Some(Err(e)) = change.name.as_deref().map(phone_name) {
+    if let Some(Err(e)) = change.name.as_deref().map(shown_name) {
         return DeskError::Invalid(e.to_string()).into_response();
     }
     if change.name.is_none() && change.may_run.is_none() {
