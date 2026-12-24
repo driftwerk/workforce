@@ -5831,7 +5831,8 @@ pub struct CallerContext {
     /// `scopes` field or the paired device's `approved_devices.scopes`
     /// column. Admins ignore this (their `is_admin` flag bypasses the
     /// gate); for everyone else, an empty vec denies all scope-gated
-    /// routes — pair the device with the narrowest set it needs.
+    /// routes — pair the device with the narrowest set it needs, which is
+    /// never the `admin` scope ([`Self::has_scope`]).
     pub scopes: Vec<String>,
     /// Set when a credential was presented but did not authenticate. `None`
     /// for both successful auth and credential-less anonymous callers.
@@ -5876,8 +5877,13 @@ impl CallerContext {
 
     /// True if the caller may exercise a route that requires `required`.
     /// Admins bypass the gate; everyone else must carry the scope explicitly
-    /// (or the wildcard `*`). Mirrors `can_see_owner`'s admin-bypass shape.
+    /// (or the wildcard `*`). A paired device never holds
+    /// [`crate::jwt::SCOPE_ADMIN`], whatever its token carries: it manages
+    /// only itself, as [`gateway_principal`] scores it.
     pub(crate) fn has_scope(&self, required: &str) -> bool {
+        if self.device_id.is_some() && required == crate::jwt::SCOPE_ADMIN {
+            return false;
+        }
         self.is_admin || crate::jwt::has_scope(&self.scopes, required)
     }
 }
@@ -9085,10 +9091,10 @@ pub(crate) async fn require_scope(
 /// * A paired-device token (`device_id` set) → always a non-admin Member,
 ///   regardless of the role of the identity it is linked to. This preserves the
 ///   gateway's standing invariant that paired devices never inherit admin
-///   authority (see [`CallerContext::is_admin`]) and matches the pre-migration
-///   behaviour, where these routes rejected device tokens (`check_owner_auth`
-///   does not resolve devices; `require_scope` gated on the device's own
-///   scopes). Admin actions go through a JWT or the static token, never a device.
+///   authority (see [`CallerContext::is_admin`]) and matches the other gates:
+///   `check_owner_auth` does not resolve devices, and
+///   [`CallerContext::has_scope`] never grants one the `admin` scope. Admin
+///   actions go through a JWT or the static token, never a device.
 /// * A JWT caller carrying an `identity_id` → a **live** `get_by_id` lookup so
 ///   role *and* status are current — a suspended admin scores as a non-admin
 ///   Member even with a structurally-valid JWT, closing the suspended-admin-on-
@@ -17490,9 +17496,10 @@ mod session_visibility_tests {
 #[cfg(test)]
 mod caller_scope_tests {
     //! Scope enforcement on `CallerContext::has_scope`. The predicate gates
-    //! every REST handler via `require_scope`; the tests pin the four
-    //! decision paths: admin bypass, wildcard, explicit match, and the new
-    //! empty-deny semantic (security finding 4.1.3).
+    //! every REST handler via `require_scope`; the tests pin the five
+    //! decision paths: admin bypass, wildcard, explicit match, no `admin`
+    //! scope for a device, and the empty-deny semantic (security finding
+    //! 4.1.3).
     use super::*;
 
     fn device(scopes: &[&str]) -> CallerContext {
@@ -17520,8 +17527,22 @@ mod caller_scope_tests {
     fn wildcard_scope_matches_every_required() {
         let c = device(&[crate::jwt::SCOPE_WILDCARD]);
         assert!(c.has_scope(crate::jwt::SCOPE_CHAT));
-        assert!(c.has_scope(crate::jwt::SCOPE_ADMIN));
         assert!(c.has_scope(crate::jwt::SCOPE_SESSIONS));
+        assert!(c.has_scope(crate::jwt::SCOPE_PAIR));
+    }
+
+    #[test]
+    fn a_device_never_holds_the_admin_scope() {
+        for scope in [crate::jwt::SCOPE_WILDCARD, crate::jwt::SCOPE_ADMIN] {
+            let device = device(&[scope]);
+            assert!(!device.has_scope(crate::jwt::SCOPE_ADMIN), "{scope}");
+            let person = CallerContext {
+                identity_id: Some("user-1".into()),
+                device_id: None,
+                ..device
+            };
+            assert!(person.has_scope(crate::jwt::SCOPE_ADMIN), "{scope}");
+        }
     }
 
     #[test]
