@@ -22,7 +22,8 @@ use crate::phone_store::Phone;
 use crate::service::{Desk, DeskError};
 
 const ONLY_YOU: &str = "Only the person whose Desk this is, at their computer, changes its phones.";
-const ONLY_DESK: &str = "Only Desk itself, on your computer, adds a phone or lets one run things.";
+const ONLY_DESK: &str =
+    "Only Desk itself, on your computer, adds a phone, lets one run things or changes the relay.";
 
 struct PhoneApi {
     desk: Desk,

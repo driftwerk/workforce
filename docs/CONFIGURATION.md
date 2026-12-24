@@ -185,7 +185,7 @@ computer = "Studio Mac"
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `relay` | Option\<String\> | None | The `https` address of the relay the hub and its phones meet at. It passes on their encrypted messages and can't read them. It is the default: Desk's Settings can name another relay or turn phones off, which counts from then on without a restart. With none named in either place no phone reaches this hub, and nothing is dialed. A phone keeps the address it was paired with: after a change, pair it again. |
+| `relay` | Option\<String\> | None | The `https` address of the relay the hub and its phones meet at. It passes on their encrypted messages and can't read them. It is the default: Desk's Settings can name another relay or turn phones off, which counts from then on without a restart. With none named in either place no phone reaches this hub, and nothing is dialed. A phone keeps the address it was paired with: after a change, pair it again. A wait the earlier relay asked for, at most half an hour, still counts after a change here; making a code in Settings ends it. |
 | `computer` | Option\<String\> | the system's name | What phones call this computer. Set it where the hub runs in a container or in WSL, whose own name says nothing. |
 
 A field this section doesn't have stops the hub from starting. Both are read

@@ -19,8 +19,8 @@ use uuid::Uuid;
 use workforce_desk::api::TokenQuery;
 use workforce_desk::phone_api::{at_desk, holder};
 use workforce_desk::phone_store::{
-    Allow, LinkState, NoRoom, OfferNow, OfferState, RelayChoice, ANOTHER_CODE, RELAY_CHANGED,
-    STARTED_AGAIN,
+    Allow, LinkState, NoRoom, OfferNow, OfferState, RelayChoice, RelayUnread, ANOTHER_CODE,
+    RELAY_CHANGED, STARTED_AGAIN,
 };
 use workforce_desk::{Authorize, DeskStore};
 use workforce_phone_link::envelope::{Reason, RelayAddress};
@@ -164,6 +164,13 @@ const UNAVAILABLE: Refused = Refused {
     said: "Desk couldn't read or keep what it needs for this. Try again.",
     retry_in: None,
 };
+const RELAY_UNREAD: Refused = Refused {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    code: "relay_unread",
+    said: "Which relay was chosen for this computer can't be read, so no phone can reach it. \
+           Choose one again in Settings.",
+    retry_in: None,
+};
 const NO_OFFER: Refused = Refused {
     status: StatusCode::NOT_FOUND,
     code: "no_offer",
@@ -247,7 +254,10 @@ fn not_ready(link: LinkState) -> Refused {
 impl From<eyre::Report> for Refused {
     fn from(why: eyre::Report) -> Self {
         tracing::warn!(error = %format!("{why:#}"), "pairing a phone failed");
-        UNAVAILABLE
+        match why.is::<RelayUnread>() {
+            true => RELAY_UNREAD,
+            false => UNAVAILABLE,
+        }
     }
 }
 

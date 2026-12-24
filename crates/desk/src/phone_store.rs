@@ -220,6 +220,11 @@ pub enum RelayChoice {
     },
 }
 
+/// What is kept as the person's [`RelayChoice`] isn't one.
+#[derive(Debug, thiserror::Error)]
+#[error("reading which relay was chosen")]
+pub struct RelayUnread(#[source] serde_json::Error);
+
 impl RelayChoice {
     /// The relay this comes to, where the hub's own settings name `default`.
     pub fn relay<'a>(&'a self, default: Option<&'a RelayAddress>) -> Option<&'a RelayAddress> {
@@ -358,11 +363,10 @@ fn offer_now(r: &Row) -> Result<OfferNow> {
     } else if let Some(reason) = said("refused")? {
         OfferState::Refused { reason }
     } else if is("ended")? {
-        match is("allowed")? {
+        let reason = said("why_ended")?.unwrap_or_default();
+        match is("allowed")? && reason != RELAY_CHANGED {
             true => OfferState::Lost,
-            false => OfferState::Ended {
-                reason: said("why_ended")?.unwrap_or_default(),
-            },
+            false => OfferState::Ended { reason },
         }
     } else if is("pairing")? {
         OfferState::Allowed { name: name()? }
@@ -930,14 +934,13 @@ impl DeskStore {
         Ok(())
     }
 
-    /// Which relay the person chose. An error for a choice that can't be read,
-    /// never the default: they may have turned it off.
+    /// Which relay the person chose. [`RelayUnread`] for a choice that can't be
+    /// read, never the default: they may have turned it off.
     pub async fn phone_relay(&self) -> Result<RelayChoice> {
-        let chosen = self.setting(RELAY).await?;
-        chosen.map_or_else(
-            || Ok(RelayChoice::default()),
-            |chosen| serde_json::from_value(chosen).context("reading which relay was chosen"),
-        )
+        match self.setting(RELAY).await? {
+            Some(chosen) => Ok(serde_json::from_value(chosen).map_err(RelayUnread)?),
+            None => Ok(RelayChoice::default()),
+        }
     }
 
     /// Keeps `choice`, on a hub whose own settings name `default`. When it
@@ -2181,10 +2184,9 @@ mod tests {
 
             choose(&own(&home)).await;
             assert!(!holds().await);
-            assert_eq!(state(&store, open).await, ended(RELAY_CHANGED));
-            assert_eq!(state(&store, waits).await, ended(RELAY_CHANGED));
-            assert_eq!(state(&store, granted).await, OfferState::Lost);
-            assert_eq!(state(&store, half).await, OfferState::Lost);
+            for offer in [open, waits, granted, half] {
+                assert_eq!(state(&store, offer).await, ended(RELAY_CHANGED));
+            }
             assert!(store.phones(OTHER).await.unwrap().is_empty());
             assert_eq!(store.phones(PERSON).await.unwrap(), [phone]);
             assert_eq!(in_all().await, 1);
@@ -2201,7 +2203,7 @@ mod tests {
                 .put_setting(RELAY, &json!({ "choice": "own", "relay": "http://a" }))
                 .await
                 .unwrap();
-            assert!(store.phone_relay().await.is_err());
+            assert!(store.phone_relay().await.unwrap_err().is::<RelayUnread>());
             connected(&store).await;
             choose(&RelayChoice::Default).await;
             assert!(!holds().await, "nobody knows which relay that was");

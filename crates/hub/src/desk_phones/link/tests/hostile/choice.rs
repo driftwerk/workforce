@@ -165,11 +165,26 @@ async fn a_relay_that_isnt_chosen_is_never_dialed_nor_one_when_the_choice_cant_b
         let _copy = world.following(world.hub.other.clone(), configured(), &relay);
         assert!(relay.is_left_alone_for(Duration::from_secs(2)).await);
         assert_eq!(world.dialed(), 0);
-        let (status, said) = ask(&settings, "GET", RELAY, Value::Null).await;
-        assert_eq!(
-            (status, &said["code"]),
-            (StatusCode::SERVICE_UNAVAILABLE, &json!("unavailable"))
-        );
+        let unread = async |code: &str| {
+            for (method, path) in [("GET", RELAY), ("POST", OFFERS)] {
+                let (status, said) = ask(&settings, method, path, json!({})).await;
+                assert_eq!(
+                    (status, &said["code"]),
+                    (StatusCode::SERVICE_UNAVAILABLE, &json!(code)),
+                    "{method} {path}"
+                );
+            }
+        };
+        unread("relay_unread").await;
+        let pool = build_pool(&config).unwrap();
+        let client = pool.get().await.unwrap();
+        let renamed = async |from: &str, to: &str| {
+            let rename = format!("ALTER TABLE {from} RENAME TO {to}");
+            client.execute(&rename, &[]).await.unwrap();
+        };
+        renamed("settings", "settings_away").await;
+        unread("unavailable").await;
+        renamed("settings_away", "settings").await;
 
         late.cancel();
         let (status, _) = choose(&settings, json!({ "choice": "default" })).await;
