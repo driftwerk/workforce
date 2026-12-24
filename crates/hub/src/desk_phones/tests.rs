@@ -14,9 +14,11 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
+use workforce_agent::runner::{InjectedMessage, CURRENT_SESSION_ID};
 use workforce_common::channels::desk::DeskSignal;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::MessageRole;
+use workforce_common::settings::{AccessMode, AgentAccessConfig};
 use workforce_desk::floor::DecideRef;
 use workforce_desk::phone_store::NewPhone;
 use workforce_desk::store::build_pool;
@@ -29,11 +31,12 @@ use super::*;
 use crate::agent_registry::AgentRegistry;
 use crate::approvals::store::{PendingApprovalStore, SqlitePendingApprovalStore};
 use crate::approvals::trust::testing::{Books, EXPLAIN};
-use crate::boss::store::{MemoryBossStore, NoticeKind};
+use crate::boss::store::{MemoryBossStore, NoticeKind, PauseWhy};
 use crate::boss::{BossKey, Bosses};
 use crate::broadcast::BroadcastMessage;
 use crate::desk_crew::deliver::theirs_mark;
-use crate::desk_crew::tests::{agent, desk, hub_with, write_config};
+use crate::desk_crew::phone_said::Said;
+use crate::desk_crew::tests::{agent, desk, hold_session, hub_with, write_config};
 use crate::desk_floor::Choice;
 
 struct Hub {
@@ -320,6 +323,291 @@ async fn a_conversing_boss_is_given_a_phones_words_as_that_phones() {
             .collect();
         let said = "How is the release going?".to_string();
         assert_eq!(theirs, [(MessageRole::User, said, Some(mark))]);
+    })
+    .await;
+}
+
+/// Words from a phone that may not run things never undo the person's Stop,
+/// nor any other pause: they are kept, and the phone is told what holds the
+/// boss. From one that may, they lift it, as from the computer. Neither
+/// phone resumes a boss any other way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_that_may_not_run_things_never_lifts_a_boss_s_pause() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let on = "[oversight]\nenabled = true\nruntime = \"conversation\"\n";
+        let hub = hub_overseen(pool, dir.path(), on).await;
+        let state = &hub.phones.state;
+        let scout = state.registry.get("scout").unwrap();
+        let dm = scout
+            .sessions
+            .get_or_create(DESK_CHANNEL, &hub.person, "scout")
+            .unwrap();
+        let conversation: Uuid = dm.id.parse().unwrap();
+        let store = Arc::clone(&state.boss.as_ref().unwrap().store);
+        store
+            .ensure(conversation, &BossKey::main("scout", &hub.person))
+            .await
+            .unwrap();
+        let phone = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let says = async |text: &str| {
+            let body = json!({ "id": Uuid::new_v4(), "text": text });
+            let (status, said) = ask(&app, "POST", SAY, body).await;
+            assert_eq!((status, &said["kept"]), (StatusCode::OK, &json!(true)));
+            said["paused"].as_str().map(str::to_string)
+        };
+        let paused = async || {
+            let c = store.conversation(conversation).await.unwrap().unwrap();
+            c.pause.map(|p| p.why)
+        };
+
+        for (why, told) in [
+            (
+                PauseWhy::Stop,
+                "You stopped it. Resume it in Desk on your computer.",
+            ),
+            (PauseWhy::Failing, "failing to run"),
+            (PauseWhy::Limit, "paused at your plan limit"),
+            (PauseWhy::Runaway, "far more turns than usual"),
+        ] {
+            store.pause(conversation, why, None).await.unwrap();
+            let said = says("go on").await.expect("told why it waits");
+            assert!(said.contains(told), "{said}");
+            assert_eq!(paused().await, Some(why));
+            store.resume(conversation, &[why]).await.unwrap();
+        }
+        assert_eq!(says("go on").await, None, "nothing holds it");
+
+        store
+            .pause(conversation, PauseWhy::Stop, None)
+            .await
+            .unwrap();
+        let phones = hub.other.store();
+        phones
+            .phone_change(&hub.person, phone, None, Some(true))
+            .await
+            .unwrap();
+        let path = "/api/desk/boss/scout/resume";
+        let (status, refused) = ask(&app, "POST", path, json!({})).await;
+        assert_eq!(
+            (status, &refused["code"]),
+            (StatusCode::FORBIDDEN, &json!("phone_not_allowed"))
+        );
+        assert_eq!(paused().await, Some(PauseWhy::Stop));
+        assert_eq!(says("go on").await, None);
+        assert_eq!(paused().await, None);
+    })
+    .await;
+}
+
+/// Any phone stops the turn its person's boss runs, and none that isn't
+/// theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn any_phone_stops_its_persons_boss() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), "[oversight]\nenabled = true\n").await;
+        let phone = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let stop = async |boss: &str| {
+            let path = format!("/api/desk/dm/{boss}/stop");
+            ask(&app, "POST", &path, json!({})).await
+        };
+        let none = (StatusCode::OK, json!({ "stopped": false }));
+        assert_eq!(stop("scout").await, none);
+        assert_eq!(stop("ghost").await.0, StatusCode::NOT_FOUND);
+
+        let scout = hub.phones.state.registry.get("scout").unwrap();
+        let running = async |person: &str| {
+            let dm = scout
+                .sessions
+                .get_or_create(DESK_CHANNEL, person, "scout")
+                .unwrap();
+            let (turn, inbox) = hold_session(&scout, &dm.id).await;
+            let cancelled = turn.cancel_token();
+            let ended = tokio::spawn({
+                let cancelled = cancelled.clone();
+                async move {
+                    let _held = (turn, inbox);
+                    cancelled.cancelled().await;
+                }
+            });
+            (cancelled, ended)
+        };
+        let (anothers, _held) = running("another-person").await;
+        assert_eq!(stop("scout").await, none);
+        assert!(!anothers.is_cancelled());
+
+        let (_, ended) = running(&hub.person).await;
+        assert_eq!(
+            stop("scout").await,
+            (StatusCode::OK, json!({ "stopped": true }))
+        );
+        ended.await.unwrap();
+        assert_eq!(stop("scout").await, none);
+    })
+    .await;
+}
+
+/// What a phone says to a busy boss: from one that may run things it is
+/// read in the turn running, once however often it is sent, and holds that
+/// turn once the phone no longer may; unread by the time that turn ends, it
+/// has a turn of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_that_may_run_things_is_heard_in_the_running_turn() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), "[oversight]\nenabled = true\n").await;
+        let phone = hub.paired(true).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let scout = hub.phones.state.registry.get("scout").unwrap();
+        let crew = crate::desk_crew::for_state(&hub.phones.state).unwrap();
+        let dm = scout
+            .sessions
+            .get_or_create(DESK_CHANNEL, &hub.person, "scout")
+            .unwrap()
+            .id;
+        let withheld = || {
+            CURRENT_SESSION_ID.sync_scope(dm.clone(), || {
+                crew.phone_withholds("scout", "crew.start_session", &json!({}))
+                    .is_some()
+            })
+        };
+        let (turn, mut inbox) = hold_session(&scout, &dm).await;
+
+        let id = Uuid::new_v4();
+        let body = json!({ "id": id, "text": "Don't merge that." });
+        let sends = || {
+            let (app, body) = (app.clone(), body.clone());
+            tokio::spawn(async move { ask(&app, "POST", SAY, body).await })
+        };
+        let first = sends();
+        let given = tokio::time::timeout(Duration::from_secs(10), inbox.rx.recv()).await;
+        let mark = theirs_mark(Some(phone), &id.to_string());
+        assert!(
+            matches!(
+                given.unwrap(),
+                Some(InjectedMessage::UserMessage { text, external_id, .. })
+                    if text == "Don't merge that." && external_id.as_ref() == Some(&mark)
+            ),
+            "in the turn that runs, as that phone's"
+        );
+        let again = sends();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(inbox.rx.try_recv().is_err(), "once");
+        assert!(!withheld());
+        let phones = hub.other.store();
+        let runs = async |may: bool| {
+            let change = phones.phone_change(&hub.person, phone, None, Some(may));
+            change.await.unwrap();
+        };
+        runs(false).await;
+        assert!(withheld());
+
+        drop((turn, inbox));
+        for sent in [first, again] {
+            let kept = (StatusCode::OK, json!({ "kept": true }));
+            assert_eq!(sent.await.unwrap(), kept);
+        }
+        let theirs = hub
+            .dm()
+            .into_iter()
+            .filter(|(.., said_as)| said_as.as_ref() == Some(&mark));
+        assert_eq!(theirs.count(), 1);
+    })
+    .await;
+}
+
+/// What a phone that may not run things says to a busy boss waits its turn,
+/// in the order it was said, and only so much of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limited_phones_messages_wait_in_order_and_only_so_many() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), "[oversight]\nenabled = true\n").await;
+        let phone = hub.paired(false).await;
+        let scout = hub.phones.state.registry.get("scout").unwrap();
+        let crew = crate::desk_crew::for_state(&hub.phones.state).unwrap();
+        let dm = scout
+            .sessions
+            .get_or_create(DESK_CHANNEL, &hub.person, "scout")
+            .unwrap();
+        let (turn, mut inbox) = hold_session(&scout, &dm.id).await;
+        let says = |id: Uuid, text: String| {
+            crew.phone_said(Arc::clone(&scout), hub.person.clone(), phone, id, text)
+        };
+        let ids: Vec<Uuid> = std::iter::repeat_with(Uuid::new_v4).take(20).collect();
+        let mut waiting = Vec::new();
+        for (n, id) in ids.iter().enumerate() {
+            waiting.push(says(*id, format!("message {n}")).expect("room for it"));
+            // Each asks for its turn before the next is said.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(says(ids[0], "message 0".into()).is_some(), "on its way");
+        assert!(says(Uuid::new_v4(), "one more".into()).is_none());
+        assert!(inbox.rx.try_recv().is_err());
+
+        drop((turn, inbox));
+        for at in &mut waiting {
+            let settled = at.wait_for(|at| *at != Said::Waiting);
+            let settled = tokio::time::timeout(Duration::from_secs(60), settled).await;
+            assert_eq!(*settled.expect("in time").unwrap(), Said::Kept);
+        }
+        let said: Vec<String> = hub
+            .dm()
+            .into_iter()
+            .filter(|(role, ..)| *role == MessageRole::User)
+            .map(|(_, said, _)| said)
+            .collect();
+        let expected: Vec<String> = (0..20).map(|n| format!("message {n}")).collect();
+        assert_eq!(said, expected);
+    })
+    .await;
+}
+
+/// A boss its person's access policy keeps them from is no more theirs to
+/// talk with from a phone than from their computer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_is_held_to_who_may_talk_with_an_agent() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), "[oversight]\nenabled = true\n").await;
+        let phone = hub.paired(true).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let others = AgentAccessConfig {
+            mode: AccessMode::Allowlist,
+            allow: vec!["someone-else".into()],
+            ..Default::default()
+        };
+        hub.phones.state.access_gate.upsert("scout".into(), others);
+        let body = json!({ "id": Uuid::new_v4(), "text": "hello" });
+        let (status, said) = ask(&app, "POST", SAY, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{said}");
+        assert!(hub.dm().is_empty());
+    })
+    .await;
+}
+
+/// The voice whose token a phone would keep once removed is refused; the
+/// one spoken to through the hub isn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_is_given_no_voice_token_of_its_own() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let phone = hub.paired(true).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let asks = async |engine: &str| {
+            let body = json!({ "engine": engine });
+            let (_, said) = ask(&app, "POST", "/api/desk/voice/session", body).await;
+            said["code"].as_str().map(str::to_string)
+        };
+        assert_eq!(
+            asks("gemini-live").await.as_deref(),
+            Some("phone_not_allowed")
+        );
+        assert_eq!(asks("gpt-live").await, None, "let in");
     })
     .await;
 }

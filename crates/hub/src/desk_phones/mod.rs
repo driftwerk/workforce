@@ -104,6 +104,7 @@ impl DeskPhones {
                 Router::new()
                     .route("/api/agents", get(crate::gateway::list_phone_agents))
                     .route("/api/desk/dm/{agent}/say", post(say::say))
+                    .route("/api/desk/dm/{agent}/stop", post(say::stop))
                     .route("/ws/desk", get(crate::desk_surface::link::phone_handler))
                     .with_state((Arc::clone(&self.state), phone.clone())),
             );

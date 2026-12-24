@@ -5333,11 +5333,7 @@ async fn chat_handler(
     if let Some(refusal) =
         rest_chat_refusal(&state, agent_id, &service, &caller, &req.message).await
     {
-        let (status, said) = match refusal {
-            RestChatRefusal::Denied(said) => (StatusCode::FORBIDDEN, said),
-            RestChatRefusal::OutOfScope(said) => (StatusCode::UNPROCESSABLE_ENTITY, said),
-        };
-        return Err((status, Json(serde_json::json!({ "error": said }))).into_response());
+        return Err(refusal.into_response());
     }
     let channel = req.channel.as_deref().unwrap_or("rest");
     // A Desk group's boss conversation is talked in only once its link
@@ -5469,17 +5465,27 @@ fn rest_chat_trust(state: &GatewayState, caller: &CallerContext) -> TrustLevel {
 
 /// Why a REST chat message is turned away before it reaches the agent, and
 /// what its sender is told.
-enum RestChatRefusal {
+pub(crate) enum RestChatRefusal {
     /// The agent's access policy does not admit the sender.
     Denied(String),
     /// The agent's scope filter turned this message away.
     OutOfScope(String),
 }
 
+impl IntoResponse for RestChatRefusal {
+    fn into_response(self) -> axum::response::Response {
+        let (status, said) = match self {
+            Self::Denied(said) => (StatusCode::FORBIDDEN, said),
+            Self::OutOfScope(said) => (StatusCode::UNPROCESSABLE_ENTITY, said),
+        };
+        (status, Json(serde_json::json!({ "error": said }))).into_response()
+    }
+}
+
 /// Why `caller` may not put `message` to the agent `agent_id` over REST, if
 /// they may not: the agent's access policy and its scope filter, as the
 /// WebSocket path applies them.
-async fn rest_chat_refusal(
+pub(crate) async fn rest_chat_refusal(
     state: &GatewayState,
     agent_id: &str,
     service: &Arc<crate::serve::AgentService>,

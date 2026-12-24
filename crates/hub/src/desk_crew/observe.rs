@@ -112,7 +112,7 @@ impl CrewHub {
         }
         if overseer && channel == DESK_CHANNEL {
             let sid = session_id?.to_string();
-            if !message.starts_with(CHECK_IN) {
+            if !message.starts_with(CHECK_IN) && self.speaker_runs() {
                 self.person_spoke();
             }
             // The reply is running before anything waiting on the person

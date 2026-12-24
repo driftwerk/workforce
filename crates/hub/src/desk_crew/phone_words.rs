@@ -6,9 +6,9 @@
 //! nothing.
 //!
 //! A turn's phones are known by what it was given, for a boss that runs as
-//! one conversation, and by its session for one that runs in turns of its
-//! own: kept in memory while the turn runs, so a call of a turn no phone
-//! spoke in reads nothing.
+//! one conversation, and for one that runs in turns of its own by the
+//! message it began on and those it took in since: kept in memory where the
+//! turn runs, so a call of a turn no phone spoke in reads nothing.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use workforce_agent::runner::CURRENT_SESSION_ID;
 use workforce_common::oversight::Runtime;
 use workforce_common::session::{MessageRole, Session};
 use workforce_desk::model::Decision;
-use workforce_desk::phone::{self, PhoneRefused};
+use workforce_desk::phone::{self, speaker, PhoneRefused};
 
 use super::conversing::{route, Call};
 use super::deliver::{phone_of, Phoned};
@@ -118,21 +118,25 @@ fn crew_doing(tool: &str, input: &Value) -> Doing {
 }
 
 /// The phone whose words the turn of `session` running at `at` answered, by
-/// the message that began it; a pass that carries a request on answers what
-/// the request did.
+/// the message that began it; a pass of the hub's that carries a request on
+/// answers what the request did.
 pub(crate) fn phone_asked(session: &Session, at: DateTime<Utc>) -> Option<Uuid> {
     session
         .messages
         .iter()
         .rev()
         .filter(|m| m.role == MessageRole::User && m.timestamp <= at)
-        .find(|m| !continues(&m.content))
-        .and_then(|m| phone_of(m.external_id.as_deref()?))
+        .find_map(|m| {
+            let phone = m.external_id.as_deref().and_then(phone_of);
+            (phone.is_some() || !continues(&m.content)).then_some(phone)
+        })
+        .flatten()
 }
 
 /// Holds the turn of `session` on `message`, its message kept there, to the
 /// phone whose words it goes on with, for as long as what this gives lives:
 /// a turn picked up again after a restart, or once an approval was decided.
+/// None for a turn held to a phone already.
 pub(crate) fn picked_up(
     service: &AgentService,
     session: &Session,
@@ -143,7 +147,7 @@ pub(crate) fn picked_up(
     }
     let phone = phone_asked(session, Utc::now())?;
     let (crew, _) = super::for_agent(service)?;
-    Some(Phoned::mark(&crew.phone_turns, &session.id, phone))
+    Phoned::mark_unknown(&crew.phone_turns, &session.id, phone)
 }
 
 /// The turns of bosses that run as one conversation, by its session, while
@@ -193,6 +197,12 @@ impl CrewHub {
         block_on(async { Ok(self.limited(phones.clone()).await) }).unwrap_or(phones)
     }
 
+    /// Whether whoever speaks may run things now: the person at their
+    /// computer, or a phone of theirs that may.
+    pub(super) fn speaker_runs(&self) -> bool {
+        self.limited_now(speaker().into_iter().collect()).is_empty()
+    }
+
     /// The person's words bearing on an action on `about` that the turn of
     /// `c` running hadn't seen when its call began ([`newer_word::unseen`]),
     /// given to it now. A phone's that may not run things wait for a turn of
@@ -234,7 +244,8 @@ impl CrewHub {
     /// scope, when that turn holds words from a phone that may not have it
     /// done. None for every other call.
     pub(crate) fn phone_withholds(&self, agent: &str, tool: &str, input: &Value) -> Option<String> {
-        let oversight = self.oversight_of(&self.service(agent)?);
+        let service = self.service(agent)?;
+        let oversight = self.oversight_of(&service);
         if !oversight.enabled {
             return None;
         }
@@ -250,6 +261,8 @@ impl CrewHub {
                 .get(&session)
                 .map(|(phone, _)| *phone),
         );
+        let joined = service.live_turns.follow_ups(&session);
+        phones.extend(joined.iter().filter_map(|mark| phone_of(mark)));
         let running = self.boss_turns.lock().get(&session).cloned();
         match (running, oversight.runtime) {
             (Some(turn), _) => phones.extend(turn.phones()),

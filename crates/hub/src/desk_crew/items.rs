@@ -48,6 +48,7 @@ use super::actions::{Action, Handout, Target, STATUS_QUESTION};
 use super::answers::{does, goes_to_boss, Does};
 use super::conversing::Untold;
 use super::decisions::Done;
+use super::deliver::{phone_of, theirs_mark};
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::phone::{speaker, speaking};
 use workforce_desk::update_cadence::Saying;
@@ -58,6 +59,7 @@ use super::tools::Bound;
 use super::waiting;
 use super::CrewHub;
 use crate::boss::deliver::{card_said, unsent_answer, Delivered, CARD_SHOWN};
+use crate::hub_core::live_turns::TurnBusy;
 
 pub const ASK: &str = "crew.ask_person";
 pub const CLOSE: &str = "crew.close_item";
@@ -1770,11 +1772,28 @@ impl CrewHub {
                     return Ok(false);
                 }
                 let held = || reached(service, owner, closed, answer).unwrap_or(false);
-                // A phone's words get a turn of their own: the turn is what
-                // holds a boss to what they may have done.
-                let phone = speaker().is_some();
-                if held() || (!phone && me.offered(service, owner, closed, message).await) || held()
-                {
+                if held() {
+                    return Ok(true);
+                }
+                // The words of a phone that may not run things get a turn of
+                // their own: the turn is what holds a boss to what they may
+                // have done.
+                let phone = speaker();
+                let steers = match phone {
+                    Some(phone) => me.phone_runs(phone).await == Ok(true),
+                    None => true,
+                };
+                let id = answer_id(closed).to_string();
+                let id = phone.map_or_else(|| id.clone(), |p| theirs_mark(Some(p), &id));
+                if steers && me.offered(service, owner, &id, message).await {
+                    // Left unread by that turn, a phone's words are said
+                    // again here, never by a turn that isn't held to them.
+                    return match phone {
+                        Some(_) => Err(TurnBusy.into()),
+                        None => Ok(true),
+                    };
+                }
+                if held() {
                     return Ok(true);
                 }
                 let (asked, kept) = tokio::sync::oneshot::channel();
@@ -1807,14 +1826,14 @@ impl CrewHub {
         }
     }
 
-    /// Offers `message`, the person's answer to `closed`, to the turn running
-    /// in `service`'s DM with `owner`, as a follow-up they type there is,
-    /// under the answer's own id: whether it took it in.
-    async fn offered(
+    /// Offers `message`, the person's own, to the turn running in
+    /// `service`'s DM with `owner`, as a follow-up they type there is, under
+    /// `id`: whether it took it in.
+    pub(super) async fn offered(
         &self,
         service: &crate::serve::AgentService,
         owner: &str,
-        closed: &OpenItem,
+        id: &str,
         message: &str,
     ) -> bool {
         let Some(dm) = service.sessions.find(DESK_CHANNEL, owner).ok().flatten() else {
@@ -1825,7 +1844,7 @@ impl CrewHub {
             user: owner.to_string(),
             place: Some(DeskPlace::Dm { thread: None }),
             queue: false,
-            id: Some(answer_id(closed).to_string()),
+            id: Some(id.to_string()),
         };
         let taken = crate::gateway::steer(service.nats().as_ref(), service, &dm.id, follow_up)
             .await
@@ -2709,13 +2728,16 @@ fn reached(
     answer: &str,
 ) -> eyre::Result<bool> {
     let (id, said) = (answer_id(item).to_string(), answer_message(item, answer));
+    let under = |mark: &str| {
+        mark == id || phone_of(mark).is_some_and(|p| mark == theirs_mark(Some(p), &id))
+    };
     Ok(service
         .sessions
         .find(DESK_CHANNEL, owner)?
         .is_some_and(|dm| {
             dm.messages.iter().any(|m| {
                 m.role == workforce_common::session::MessageRole::User
-                    && (m.external_id.as_deref() == Some(id.as_str())
+                    && (m.external_id.as_deref().is_some_and(under)
                         || (item.closed_at.is_none_or(|at| m.timestamp >= at)
                             && m.content.contains(&said)))
             })

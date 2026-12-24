@@ -1,0 +1,274 @@
+//! What the person says from a phone to a boss whose DM runs in turns of
+//! its own. A phone that may run things says it into the turn running, as
+//! the person's computer does; one that may not waits for a turn of its own,
+//! which is what holds the boss to what that phone may have done. The
+//! messages waiting on a DM each get their turn in the order they came, and
+//! one sent again while it waits is the same message.
+//!
+//! What waits is kept in this process alone: its sender is told it isn't
+//! kept yet, and sends it again until it is.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use eyre::Result;
+use tokio::sync::{watch, Mutex};
+use uuid::Uuid;
+use workforce_common::channels::DESK_CHANNEL;
+use workforce_common::session::SessionStore;
+use workforce_desk::phone::speaking;
+use workforce_desk::Speaker;
+
+use super::deliver::{theirs_mark, told_when_asked};
+use super::CrewHub;
+use crate::hub_core::live_turns::TurnBusy;
+use crate::live_turns::Unfreed;
+use crate::serve::AgentService;
+use crate::shutdown::Settling;
+
+/// The most messages one DM has waiting.
+const WAITING_MAX: usize = 20;
+/// How many sessions before a DM's own a message sent again is looked for
+/// in: it was sent moments ago, or while the phone was offline.
+const EARLIER_SESSIONS: usize = 5;
+
+/// Where a message from a phone is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Said {
+    Waiting,
+    /// In the DM.
+    Kept,
+    /// It couldn't be said.
+    Lost,
+}
+
+/// The messages phones sent each DM (an agent's, with its person) that
+/// aren't answered yet.
+pub(super) type PhoneLines = parking_lot::Mutex<HashMap<(String, String), Line>>;
+
+/// One DM's.
+#[derive(Default)]
+pub(super) struct Line {
+    /// Held by the one whose turn is next or runs: fair, so the rest go in
+    /// the order they came.
+    turn: Arc<Mutex<()>>,
+    /// Each by the mark it is kept under.
+    said: HashMap<String, watch::Receiver<Said>>,
+}
+
+/// One message's place in its DM's line, given up when this is dropped.
+struct Place {
+    crew: Arc<CrewHub>,
+    dm: (String, String),
+    mark: String,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut lines = self.crew.phone_lines.lock();
+        if let Some(line) = lines.get_mut(&self.dm) {
+            line.said.remove(&self.mark);
+            if line.said.is_empty() {
+                lines.remove(&self.dm);
+            }
+        }
+    }
+}
+
+/// Whether the DM `head`, or a session it went on from lately, holds the
+/// message kept under `mark`.
+fn holds(sessions: &dyn SessionStore, head: &str, mark: &str) -> Result<bool> {
+    let mut next = sessions.get(head)?;
+    for _ in 0..=EARLIER_SESSIONS {
+        let Some(session) = next else {
+            return Ok(false);
+        };
+        let here = session
+            .messages
+            .iter()
+            .any(|m| m.external_id.as_deref() == Some(mark));
+        if here || sessions.archived_as(&session.id, mark)? {
+            return Ok(true);
+        }
+        next = match session.prev_session_id() {
+            Some(earlier) => sessions.get(earlier)?,
+            None => None,
+        };
+    }
+    Ok(false)
+}
+
+/// A message from a phone on its way to a boss.
+struct Message<'a> {
+    service: &'a Arc<AgentService>,
+    owner: &'a str,
+    phone: Uuid,
+    id: &'a str,
+    mark: &'a str,
+    text: &'a str,
+}
+
+impl Message<'_> {
+    fn held(&self) -> Result<bool> {
+        let sessions = self.service.sessions.as_ref();
+        let dm =
+            sessions.get_or_create(DESK_CHANNEL, self.owner, self.service.agent_id.as_str())?;
+        holds(sessions, &dm.id, self.mark)
+    }
+}
+
+impl CrewHub {
+    /// Has the boss of `service` answer `text`, which `owner` sent it from
+    /// `phone` as message `id`: where it is, as that changes. One already on
+    /// its way is that one. None when too many wait on its DM.
+    pub(crate) fn phone_said(
+        &self,
+        service: Arc<AgentService>,
+        owner: String,
+        phone: Uuid,
+        id: Uuid,
+        text: String,
+    ) -> Option<watch::Receiver<Said>> {
+        let id = id.to_string();
+        let mark = theirs_mark(Some(phone), &id);
+        let dm = (service.agent_id.as_str().to_string(), owner.clone());
+        let (at, seen) = watch::channel(Said::Waiting);
+        let turn = {
+            let mut lines = self.phone_lines.lock();
+            let line = lines.entry(dm.clone()).or_default();
+            if let Some(on_its_way) = line.said.get(&mark) {
+                return Some(on_its_way.clone());
+            }
+            if line.said.len() >= WAITING_MAX {
+                return None;
+            }
+            line.said.insert(mark.clone(), seen.clone());
+            Arc::clone(&line.turn)
+        };
+        let crew = self.me();
+        let place = Place {
+            crew: Arc::clone(&crew),
+            dm,
+            mark: mark.clone(),
+        };
+        let settling = Settling::begin();
+        tokio::spawn(speaking(Some(phone), async move {
+            let _held = (settling, place);
+            let message = Message {
+                service: &service,
+                owner: &owner,
+                phone,
+                id: &id,
+                mark: &mark,
+                text: &text,
+            };
+            if let Err(e) = crew.phone_answered(&message, &turn, &at).await {
+                tracing::warn!(agent_id = %service.agent_id, error = %format!("{e:#}"), "a phone's message to a boss wasn't answered");
+            }
+            at.send_if_modified(|at| {
+                let lost = *at == Said::Waiting;
+                if lost {
+                    *at = Said::Lost;
+                }
+                lost
+            });
+        }));
+        Some(seen)
+    }
+
+    /// Has `message` answered: in the turn running when its phone may run
+    /// things, else, or when that turn never read it, in one of its own once
+    /// it is its `turn` and the DM is free. One the DM holds isn't said
+    /// again, nor any of a phone removed meanwhile.
+    async fn phone_answered(
+        &self,
+        message: &Message<'_>,
+        turn: &Mutex<()>,
+        at: &watch::Sender<Said>,
+    ) -> Result<()> {
+        if message.held()? {
+            at.send_replace(Said::Kept);
+            return Ok(());
+        }
+        let mut taken = self.phone_steers(message).await?;
+        let _turn = tokio::select! {
+            () = self.state.drain_token.cancelled() => return Err(Unfreed::Stopped.into()),
+            turn = turn.lock() => turn,
+        };
+        self.run_dm_turn_queued(message.service, message.owner, move || {
+            // In the turn that runs: nothing to do before it ends.
+            let waits = std::mem::take(&mut taken);
+            async move {
+                if waits {
+                    return Err(TurnBusy.into());
+                }
+                if message.held()? {
+                    at.send_replace(Said::Kept);
+                    return Ok(());
+                }
+                if self.phone_steers(message).await? {
+                    return Err(TurnBusy.into());
+                }
+                let (asked, heard) = tokio::sync::oneshot::channel();
+                let turn = told_when_asked(
+                    asked,
+                    self.run_dm_turn_as(
+                        message.service,
+                        message.owner,
+                        message.text,
+                        message.id.to_string(),
+                    ),
+                );
+                let told = async {
+                    if heard.await.is_ok() {
+                        at.send_replace(Said::Kept);
+                    }
+                };
+                tokio::join!(turn, told).0.map(drop)
+            }
+        })
+        .await
+    }
+
+    /// Offers `message` to the turn running in its DM, when its phone may
+    /// run things: whether that turn has it. An error when the phone may do
+    /// nothing now.
+    async fn phone_steers(&self, message: &Message<'_>) -> Result<bool> {
+        let runs = self
+            .phone_runs(message.phone)
+            .await
+            .map_err(|why| eyre::eyre!("{}", why.said()))?;
+        Ok(runs
+            && self
+                .offered(message.service, message.owner, message.mark, message.text)
+                .await)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use workforce_common::session::{JsonlSessionStore, SessionMessage};
+
+    use super::*;
+
+    /// A message sent again is found once its session went on without it,
+    /// or into another.
+    #[test]
+    fn a_message_is_held_in_the_archive_and_in_the_sessions_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = JsonlSessionStore::new(dir.path()).unwrap();
+        let first = sessions.get_or_create(DESK_CHANNEL, "sam", "desk").unwrap();
+        let held = |head: &str| holds(&sessions, head, "m1").unwrap();
+        assert!(!held(&first.id));
+        let said = SessionMessage::user("Don't merge that.", Some("m1"), None, None);
+        sessions.append_to_archive(&first.id, &said).unwrap();
+        assert!(held(&first.id), "though its live messages lost it");
+
+        let mut next = sessions.get_or_create("cli", "sam", "desk").unwrap();
+        assert!(!held(&next.id));
+        next.set_prev_session_id(&first.id);
+        sessions.save(&next).unwrap();
+        assert!(held(&next.id));
+        assert!(!holds(&sessions, &next.id, "m2").unwrap());
+    }
+}

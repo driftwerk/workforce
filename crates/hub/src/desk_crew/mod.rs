@@ -85,6 +85,7 @@ mod notifications;
 mod observe;
 mod orchestrator;
 mod own_settings;
+pub(crate) mod phone_said;
 pub(crate) mod phone_words;
 mod picture;
 mod plan;
@@ -325,6 +326,8 @@ pub struct CrewHub {
     relayed_turns: Mutex<std::collections::HashSet<String>>,
     /// The turns running on words from the person's phone.
     phone_turns: Arc<deliver::PhoneTurns>,
+    /// What the person said from a phone that waits on each boss's DM.
+    phone_lines: phone_said::PhoneLines,
     /// The turns running of bosses that run as one conversation.
     boss_turns: Arc<phone_words::BossTurns>,
     /// What each boss last told each session on its line, in plain form,
@@ -1101,6 +1104,7 @@ impl CrewHub {
             person_turns: Mutex::default(),
             relayed_turns: Mutex::default(),
             phone_turns: Arc::default(),
+            phone_lines: Mutex::default(),
             boss_turns: Arc::default(),
             told_lines: Mutex::default(),
             turn_bases: Mutex::default(),

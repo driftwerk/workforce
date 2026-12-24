@@ -10,6 +10,7 @@
 //! place the person always allows from their own turns. Its prompt is not
 //! the person's own words, so it is read at paired trust.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -116,56 +117,17 @@ impl CrewHub {
             .await
     }
 
-    /// Has the boss of `service` answer `text`, which the person sent it
-    /// from the phone speaking as message `id`, in a turn of its own once
-    /// its DM is free: the turn is what holds the boss to what that phone
-    /// may have done. Tells `kept` once the DM holds it. One it holds
-    /// already isn't said again, nor any of a phone removed meanwhile.
-    pub(crate) async fn person_said(
+    /// [`Self::run_dm_turn`] on `text`, a message of the person's own that
+    /// has the id `id`: kept under it.
+    pub(super) async fn run_dm_turn_as(
         &self,
         service: &Arc<AgentService>,
         owner: &str,
-        id: Uuid,
         text: &str,
-        kept: &tokio::sync::Notify,
-    ) -> Result<()> {
-        let (me, id) = (self, id.to_string());
-        let (id, mark) = (id.as_str(), theirs_mark(speaker(), &id));
-        let mark = mark.as_str();
-        let held = move || -> Result<bool> {
-            let dm = service.sessions.find(DESK_CHANNEL, owner)?;
-            Ok(dm.is_some_and(|dm| {
-                dm.messages
-                    .iter()
-                    .any(|m| m.external_id.as_deref() == Some(mark))
-            }))
-        };
-        // Held already: said so at once, though its turn may still run.
-        if held()? {
-            kept.notify_one();
-            return Ok(());
-        }
-        self.run_dm_turn_queued(service, owner, move || async move {
-            if held()? {
-                kept.notify_one();
-                return Ok(());
-            }
-            if let Some(phone) = speaker() {
-                me.phone_runs(phone)
-                    .await
-                    .map_err(|why| eyre::eyre!("{}", why.said()))?;
-            }
-            let (asked, heard) = tokio::sync::oneshot::channel();
-            let turn = me.run_dm_turn(service, owner, text, 0, None, Some(Speaker::you()));
-            let turn = told_when_asked(asked, SAID_AS.scope(id.to_string(), turn));
-            let told = async {
-                if heard.await.is_ok() {
-                    kept.notify_one();
-                }
-            };
-            tokio::join!(turn, told).0.map(drop)
-        })
-        .await
+        id: String,
+    ) -> Result<(String, String)> {
+        let turn = self.run_dm_turn(service, owner, text, 0, None, Some(Speaker::you()));
+        SAID_AS.scope(id, turn).await
     }
 
     /// Runs `turn` in `service`'s DM with `owner`, and again each time
@@ -305,7 +267,7 @@ impl CrewHub {
             Ok(begun) => begun,
             Err(busy) => return Err(busy.into()),
         };
-        let _phoned = speaker().map(|phone| Phoned::mark(&self.phone_turns, &sid, phone));
+        let phoned = speaker().map(|phone| Phoned::mark(&self.phone_turns, &sid, phone));
         if hop > 0 {
             self.hops.lock().insert(sid.clone(), hop);
         }
@@ -461,6 +423,8 @@ impl CrewHub {
         {
             let _ = tx.send(message);
         }
+        // Before the session is free for a turn on another's words.
+        drop(phoned);
         drop(live);
         Ok(Ran {
             session_id,
@@ -574,7 +538,7 @@ impl Drop for Theirs<'_> {
     }
 }
 
-/// The turns running on words from a phone: by session, the phone and the
+/// The turns begun on words from a phone: by session, the phone and the
 /// turn.
 pub(super) type PhoneTurns = parking_lot::Mutex<HashMap<String, (Uuid, Uuid)>>;
 
@@ -587,6 +551,17 @@ impl Phoned {
         let turn = Uuid::new_v4();
         turns.lock().insert(sid.to_string(), (phone, turn));
         Self(Arc::clone(turns), turn)
+    }
+
+    /// [`Self::mark`], but for a turn known already as one on a phone's
+    /// words: it stays that phone's.
+    pub(super) fn mark_unknown(turns: &Arc<PhoneTurns>, sid: &str, phone: Uuid) -> Option<Self> {
+        let turn = Uuid::new_v4();
+        match turns.lock().entry(sid.to_string()) {
+            Entry::Occupied(_) => return None,
+            Entry::Vacant(free) => free.insert((phone, turn)),
+        };
+        Some(Self(Arc::clone(turns), turn))
     }
 }
 

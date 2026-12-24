@@ -3695,6 +3695,16 @@ pub trait SessionStore: Send + Sync {
         message_id: &str,
     ) -> eyre::Result<Option<TranscriptEntry>>;
 
+    /// Whether session `session_id`'s archive holds a message under its
+    /// client's id `external_id`.
+    fn archived_as(&self, session_id: &str, external_id: &str) -> eyre::Result<bool> {
+        let archived = self.read_archive_page(session_id, None, usize::MAX)?;
+        Ok(archived
+            .messages
+            .iter()
+            .any(|m| m.external_id.as_deref() == Some(external_id)))
+    }
+
     /// Read a page of a *thread's* transcript, walking `prev_session_id` seams
     /// so a chain of rolled-over sessions reads as one continuous conversation.
     /// `start_session_id` is any chain member (typically the active head);

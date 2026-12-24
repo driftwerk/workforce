@@ -186,25 +186,41 @@ struct Kept {
 }
 
 impl HeardLog {
-    /// Notes `message` if it is something a person said: an approval answer
-    /// is no message, and the hub's own injections (a job's result) are no
-    /// one's.
-    fn note(&self, message: &InjectedMessage) {
-        if let InjectedMessage::UserMessage {
-            text,
-            user,
-            external_id,
-        } = message
-        {
-            if user != "system" {
-                self.heard.lock().push(Heard {
-                    text: text.clone(),
-                    user: user.clone(),
-                    external_id: external_id.clone(),
-                    at: chrono::Utc::now(),
-                });
-            }
+    /// Hands `message` to the turn with `send`, noted if it is something a
+    /// person said: an approval answer is no message, and the hub's own
+    /// injections (a job's result) are no one's. Noted by the time the turn
+    /// can act on it; one the turn holds already, by its id, isn't handed to
+    /// it again. Whether the turn has it.
+    fn taking(&self, message: InjectedMessage, send: impl FnOnce(InjectedMessage) -> bool) -> bool {
+        let noted = match &message {
+            InjectedMessage::UserMessage {
+                text,
+                user,
+                external_id,
+            } if user != "system" => Some(Heard {
+                text: text.clone(),
+                user: user.clone(),
+                external_id: external_id.clone(),
+                at: chrono::Utc::now(),
+            }),
+            _ => None,
+        };
+        let mut heard = self.heard.lock();
+        let held = noted.as_ref().is_some_and(|new| {
+            new.external_id.is_some() && heard.iter().any(|h| h.external_id == new.external_id)
+        });
+        if held {
+            return true;
         }
+        let sent = send(message);
+        heard.extend(noted.filter(|_| sent));
+        sent
+    }
+
+    /// The clients' ids of what has arrived so far.
+    fn ids(&self) -> Vec<String> {
+        let heard = self.heard.lock();
+        heard.iter().filter_map(|h| h.external_id.clone()).collect()
     }
 
     /// What has arrived so far, taken out of the log.
@@ -369,14 +385,12 @@ impl Entry {
             self.stop().await;
             return Applied::NotLive;
         }
-        let heard = self.heard.clone();
-        let noted = message.clone();
-        match self.inject.try_send(message) {
-            Ok(()) => {
-                heard.note(&noted);
-                Applied::Injected
-            }
-            Err(_) => Applied::NotLive,
+        match self
+            .heard
+            .taking(message, |message| self.inject.try_send(message).is_ok())
+        {
+            true => Applied::Injected,
+            false => Applied::NotLive,
         }
     }
 
@@ -476,6 +490,16 @@ impl LiveTurns {
     /// Whether a turn is live for `session_id` on this instance.
     pub fn running(&self, session_id: &str) -> bool {
         self.turns.lock().contains_key(session_id)
+    }
+
+    /// The clients' ids of the follow-ups the turn live for `session_id` on
+    /// this instance took in.
+    pub fn follow_ups(&self, session_id: &str) -> Vec<String> {
+        let turns = self.turns.lock();
+        turns
+            .get(session_id)
+            .map(|entry| entry.heard.ids())
+            .unwrap_or_default()
     }
 
     /// Once the turn live now for `session_id` on this instance ends: at
@@ -944,6 +968,32 @@ mod tests {
         );
         assert!(taken[0].at >= before && taken[0].at <= chrono::Utc::now());
         assert!(heard.take().is_empty(), "taken once");
+    }
+
+    /// One sent again under its id is the message the turn has, which it is
+    /// known to have before it can act on it; one with no id is always new.
+    #[tokio::test]
+    async fn a_follow_up_sent_again_under_its_id_reaches_the_turn_once() {
+        let turns = LiveTurns::new("allan");
+        let (turn, mut inbox) = begin(&turns, "s1").await;
+        let named = |id: Option<&str>| {
+            Control::from(TurnControl::FollowUp {
+                text: "don't merge that".into(),
+                user: "u1".into(),
+                place: None,
+                queue: false,
+                id: id.map(str::to_string),
+            })
+        };
+        assert!(turns.follow_ups("s1").is_empty());
+        for id in [Some("c-1"), Some("c-1"), None, None, Some("c-2")] {
+            assert_eq!(turns.apply("s1", named(id)).await, Applied::Injected);
+        }
+        assert_eq!(turns.follow_ups("s1"), ["c-1", "c-2"]);
+        let given = std::iter::from_fn(|| inbox.rx.try_recv().ok()).count();
+        assert_eq!(given, 4);
+        drop(turn);
+        assert!(turns.follow_ups("s1").is_empty(), "gone with the turn");
     }
 
     /// The session's turn is held until what a turn left of its follow-ups
