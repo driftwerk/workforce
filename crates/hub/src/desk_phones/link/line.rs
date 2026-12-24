@@ -51,7 +51,7 @@ pub(super) enum FromRelay {
 
 /// Where what the relay says of one connection is left for it.
 pub(super) struct Inbox {
-    to: mpsc::Sender<FromRelay>,
+    pub to: mpsc::Sender<FromRelay>,
     welcomed: Arc<AtomicBool>,
 }
 
