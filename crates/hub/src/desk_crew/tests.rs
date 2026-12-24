@@ -2530,6 +2530,7 @@ mod unbound;
 mod uplink_client;
 mod uplink_notices;
 
+mod machine_close;
 mod relay;
 mod relayed_decide;
 mod relayed_plans;

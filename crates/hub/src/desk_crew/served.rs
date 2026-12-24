@@ -70,8 +70,9 @@ pub const SERVED_ACT: [&str; 10] = [
     "crew.release",
 ];
 /// The acting tools served only to the home's own boss, on its relay: it
-/// is the person's own Desk that holds the session's grant.
-pub const SERVED_RELAYED: [&str; 1] = ["crew.take_on"];
+/// is the person's own Desk that holds the session's grant, and only the
+/// person's own Desk carries their ask to close a session here.
+pub const SERVED_RELAYED: [&str; 2] = ["crew.take_on", super::closing::TOOL];
 /// The switch a grant and a relayed ceiling turn on for `take_on = "all"`.
 pub const TAKE_ON_ALL: &str = "take_on_all";
 
@@ -1218,6 +1219,24 @@ impl CrewHub {
         link: Option<&str>,
         outside: Option<String>,
     ) -> Result<(ServedStatus, Value), String> {
+        match super::conversing::cleans_up(tool, input) {
+            true => Box::pin(self.served_cleanup(input, g, o, boss, link, outside)).await,
+            false => Box::pin(self.served_one(tool, input, g, o, boss, link, outside)).await,
+        }
+    }
+
+    /// [`Self::served_act`] of a call that names what it acts on.
+    #[allow(clippy::too_many_arguments)]
+    async fn served_one(
+        self: &Arc<Self>,
+        tool: &'static str,
+        input: &Value,
+        g: &Grant,
+        o: &Oversight,
+        boss: &str,
+        link: Option<&str>,
+        outside: Option<String>,
+    ) -> Result<(ServedStatus, Value), String> {
         let mut order = super::assignments::Order::of(input);
         // A call the home relayed is kept as an assignment at the home; one
         // of a boss served from its own hub, here.
@@ -1293,13 +1312,18 @@ impl CrewHub {
         if let Some(why) = self.left_alone(&action) {
             return Err(why);
         }
+        // The person's ask to close one is theirs, whoever runs it: it is
+        // neither taken for the boss first nor left to them.
+        let asked_close = matches!(action, Action::Close { asked: true, .. });
         // A session of a plan the person approved is its boss's: taken for
         // it first, as Desk would as its grant settles.
         let named = match &action {
             Action::TakeOn { session } => Some(*session),
             other => Self::session_of(other),
         };
-        if let Some(s) = named.filter(|s| o.level != Level::Watch && !self.runs(*s, boss)) {
+        if let Some(s) =
+            named.filter(|s| o.level != Level::Watch && !asked_close && !self.runs(*s, boss))
+        {
             self.desk
                 .plan_take(s, true)
                 .await
@@ -1350,7 +1374,7 @@ impl CrewHub {
         }
         // A boss on another hub acts only on the sessions it runs; on any
         // other, what it would do is the person's.
-        if let Some(s) = Self::session_of(&action) {
+        if let Some(s) = Self::session_of(&action).filter(|_| !asked_close) {
             if !self.runs(s, boss) {
                 if o.level == Level::Watch {
                     return Err("You only watch: tell the person what you would do instead.".into());
@@ -1392,6 +1416,70 @@ impl CrewHub {
                 Ok((ServedStatus::Ok, json!({ "done": done })))
             }
         }
+    }
+
+    /// A cleanup the person asked the home's boss for with no names: every
+    /// session of `g` it still has here ([`CrewHub::cleanup_of`]), each
+    /// closed at once as its own close is, and what it leaves open, with
+    /// why; `closing` names those it closed or will once their tool call
+    /// ends, for the home to look at again ([`CrewHub::follow_machine_close`]).
+    async fn served_cleanup(
+        self: &Arc<Self>,
+        input: &Value,
+        g: &Grant,
+        o: &Oversight,
+        boss: &str,
+        link: Option<&str>,
+        outside: Option<String>,
+    ) -> Result<(ServedStatus, Value), String> {
+        let named = input["session_ids"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty());
+        if named || !input["person_asked"].as_bool().unwrap_or(false) {
+            return Err("Name the session to close (session_id), or set person_asked and name none when the person asked you to clean up.".into());
+        }
+        let cleanup = self.cleanup_of(boss);
+        let closes = cleanup
+            .close
+            .into_iter()
+            .filter(|id| self.in_grant(g, *id))
+            .map(|id| {
+                let mut one = input.clone();
+                one["session_id"] = json!(id.to_string());
+                let outside = outside.clone();
+                async move {
+                    let closed = super::apart(|| {
+                        self.served_one(super::closing::TOOL, &one, g, o, boss, link, outside)
+                    })
+                    .await;
+                    (id, closed)
+                }
+            });
+        let closes: Vec<(String, Result<Value, Value>)> = futures::future::join_all(closes)
+            .await
+            .into_iter()
+            .map(|(id, closed)| {
+                let closed = match closed {
+                    Ok((ServedStatus::Ok, said)) => Ok(said["done"].clone()),
+                    Ok((_, said)) => Err(said),
+                    Err(why) => Err(Value::from(why)),
+                };
+                (id.to_string(), closed)
+            })
+            .collect();
+        let closing = json!(closes
+            .iter()
+            .filter(|(_, closed)| closed.is_ok())
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>());
+        let left: Vec<(Uuid, &'static str)> = cleanup
+            .left
+            .into_iter()
+            .filter(|(id, _)| self.in_grant(g, *id))
+            .collect();
+        let mut said = self.cleared(closes, &left);
+        said["closing"] = closing;
+        Ok((ServedStatus::Ok, said))
     }
 
     /// What a call left to the person, `why`, comes to: a card put before

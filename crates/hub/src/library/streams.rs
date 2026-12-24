@@ -1,5 +1,6 @@
-//! The built-in feeds' data, read from the hub's own floor, plans and
-//! pipelines as the person on Desk reads them there, and shaped as frames.
+//! The built-in feeds' data, read from the hub's own floor, plans,
+//! pipelines and calendars as the person on Desk reads them there, and
+//! shaped as frames.
 
 use std::sync::Arc;
 
@@ -11,6 +12,8 @@ use workforce_desk::floor::{Need, NeedKind, Work};
 
 use super::builtin::{Stream, Streams};
 use super::{free_name, Frame};
+use crate::calendars::ops::{self as calendars, Agenda, Parts};
+use crate::calendars::when::When;
 use crate::desk_floor::{PersonFloor, UsageView};
 use crate::gateway::{CallerContext, GatewayState};
 use crate::hub_core::pipelines::Scope;
@@ -60,6 +63,14 @@ impl Streams for HubStreams {
             Stream::Pipelines => pipeline_api::readable_by(&self.state, self.caller.clone())
                 .await
                 .map(|found| pipelines(&found, |agent| agent_name(&self.state, agent))),
+            Stream::Agenda => {
+                let parts = Parts::of_hub().ok_or("This hub keeps no calendars.")?;
+                let person = crate::desk_conversations::desk_person(&self.state, &self.caller)
+                    .map_err(|e| e.to_string())?;
+                calendars::agenda(&parts, &person, now)
+                    .await
+                    .map(|read| agenda(&read))
+            }
         }
     }
 }
@@ -226,6 +237,33 @@ fn pipelines(found: &[Readable], named: impl Fn(&str) -> String) -> Frame {
     }))
 }
 
+/// What the person's shown calendars hold, in time order: a timed event's
+/// instants, an all-day one's dates at midnight UTC, so they never shift
+/// with the zone they're drawn in.
+fn agenda(read: &Agenda) -> Frame {
+    Stream::Agenda.frame(read.read.occurrences.iter().map(|o| {
+        let calendar = read.calendars.iter().find(|c| c.id == o.calendar);
+        let (start, end, all_day) = match &o.when {
+            When::Timed { start, end, .. } => (stamp(*start), stamp(*end), false),
+            When::AllDay { date, until } => {
+                (json!(date.to_string()), json!(until.to_string()), true)
+            }
+        };
+        vec![
+            start,
+            end,
+            json!(all_day),
+            json!(o.title),
+            calendar.map_or(Value::Null, |c| json!(c.name)),
+            calendar.map_or(Value::Null, |c| json!(c.colour)),
+            match o.location.is_empty() {
+                true => Value::Null,
+                false => json!(o.location),
+            },
+        ]
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -309,6 +347,121 @@ mod tests {
                 json!("2026-12-23T09:01:00Z"),
             ]]
         );
+    }
+
+    #[test]
+    fn the_agenda_gives_each_event_its_calendar_and_whole_days_as_dates() {
+        use crate::calendars::combined::Combined;
+        use crate::calendars::recur::Occurrence;
+        use crate::calendars::{Calendar, Source};
+        use chrono::NaiveDate;
+        use uuid::Uuid;
+
+        let calendar = Calendar {
+            id: Uuid::new_v4(),
+            owner: "person-1".into(),
+            source: Source::Desk,
+            name: "Personal".into(),
+            colour: 3,
+            shown: true,
+            writable: true,
+            agent: "desk".into(),
+            position: 0,
+            created_at: at(0),
+            updated_at: at(0),
+        };
+        let event = |title: &str, when: When, calendar: Uuid, location: &str| Occurrence {
+            key: title.into(),
+            calendar,
+            id: title.into(),
+            occurrence: None,
+            series: None,
+            title: title.into(),
+            when,
+            location: location.into(),
+            notes: String::new(),
+            busy: true,
+            recurring: false,
+            attendees: Vec::new(),
+            link: None,
+            editable: true,
+            revision: Some(1),
+            uid: None,
+            also: None,
+        };
+        let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        let read = Agenda {
+            calendars: vec![calendar.clone()],
+            read: Combined {
+                occurrences: vec![
+                    event(
+                        "Christmas Eve",
+                        When::AllDay {
+                            date: day(24),
+                            until: day(25),
+                        },
+                        calendar.id,
+                        "",
+                    ),
+                    event(
+                        "Dentist",
+                        When::Timed {
+                            start: at(30),
+                            end: at(50),
+                            zone: None,
+                        },
+                        calendar.id,
+                        "High Street",
+                    ),
+                    event(
+                        "Elsewhere",
+                        When::Timed {
+                            start: at(55),
+                            end: at(59),
+                            zone: None,
+                        },
+                        Uuid::new_v4(),
+                        "",
+                    ),
+                ],
+                problems: Vec::new(),
+                cut: false,
+            },
+        };
+        let frame = agenda(&read);
+        assert_eq!(
+            frame.rows,
+            [
+                vec![
+                    json!("2026-12-24T00:00:00Z"),
+                    json!("2026-12-25T00:00:00Z"),
+                    json!(true),
+                    json!("Christmas Eve"),
+                    json!("Personal"),
+                    json!(3),
+                    Value::Null,
+                ],
+                vec![
+                    json!("2026-12-23T09:30:00Z"),
+                    json!("2026-12-23T09:50:00Z"),
+                    json!(false),
+                    json!("Dentist"),
+                    json!("Personal"),
+                    json!(3),
+                    json!("High Street"),
+                ],
+                vec![
+                    json!("2026-12-23T09:55:00Z"),
+                    json!("2026-12-23T09:59:00Z"),
+                    json!(false),
+                    json!("Elsewhere"),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ],
+            ]
+        );
+        assert_eq!(frame.nulled, 0);
     }
 
     #[test]

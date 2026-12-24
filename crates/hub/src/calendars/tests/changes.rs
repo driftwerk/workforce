@@ -210,6 +210,8 @@ async fn a_new_desk_event_is_taken_back_once_and_not_after_it_changed() {
             when: Some(timed(at(18 * 60), 60)),
             ..Fields::default()
         },
+        invite: Vec::new(),
+        hold: false,
     };
     let made = act_id(&acts::act(&parts, ANN, "atlas", create()).await.unwrap());
     assert_eq!(everything(store, desk.id).await.len(), 1);
@@ -463,6 +465,8 @@ async fn a_google_change_waits_for_the_card_and_is_made_by_the_go_ahead() {
             when: Some(timed(utc(2026, 12, 23, 10, 0), 30)),
             ..Fields::default()
         },
+        invite: Vec::new(),
+        hold: false,
     };
     let made = act_id(&acts::act(&parts, ANN, "atlas", create).await.unwrap());
     acts::decide(
@@ -709,6 +713,8 @@ fn acted(calendar: Uuid, state: State, at_minute: i64) -> Acted {
                 when: Some(timed(at(18 * 60), 60)),
                 ..Fields::default()
             },
+            invite: Vec::new(),
+            hold: false,
         },
         state,
         inverse: (state == State::Done).then(|| Inverse::Desk(vec![Write::Delete(Uuid::new_v4())])),

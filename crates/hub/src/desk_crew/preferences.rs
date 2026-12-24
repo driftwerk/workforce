@@ -118,6 +118,18 @@ fn capitalised(word: &str) -> String {
 /// before the action is read or kept as a suggestion.
 pub const ACT_FIELDS: [&str; 3] = ["preference", "match", "over"];
 
+/// `input` without the person's preferences it cites ([`ACT_FIELDS`]):
+/// they are this hub's, and a machine never weighs one it doesn't keep.
+pub(crate) fn unpreferred(input: &Value) -> Value {
+    let mut sent = input.clone();
+    if let Some(o) = sent.as_object_mut() {
+        for f in ACT_FIELDS {
+            o.remove(f);
+        }
+    }
+    sent
+}
+
 /// What an action said it applies, checked.
 #[derive(Debug, Clone)]
 pub(crate) struct Applied {

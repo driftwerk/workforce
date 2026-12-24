@@ -2034,7 +2034,12 @@ async fn desk_reads_and_changes_its_own_persons_calendars_alone() {
     .await;
     let (state, [(alice, alice_token), (_, bob_token)]) =
         crate::desk_attachments::tests::gateway(&scout);
-    let (parts, _) = parts(FakeTools::default());
+    let (parts, _) = parts(FakeTools::with([(
+        "google.calendar.freebusy",
+        Ok(json!({ "calendars": { "sam@example.com": { "busy": [
+            { "start": "2026-12-22T09:00:00Z", "end": "2026-12-22T09:30:00Z" }
+        ] } } })),
+    )]));
     let parts = Parts {
         mac: Arc::new(super::mac::Link::of(|| false)),
         ..parts
@@ -2141,6 +2146,46 @@ async fn desk_reads_and_changes_its_own_persons_calendars_alone() {
         free["slots"][0],
         json!({ "start": "2026-12-22T09:00:00Z", "end": "2026-12-22T10:00:00Z" })
     );
+    assert_eq!(
+        (&free["day_start"], &free["day_end"], &free["teammates"]),
+        (&json!("09:00"), &json!("17:00"), &json!([]))
+    );
+    assert_eq!(
+        free["busy"],
+        json!([{ "start": "2026-12-22T10:00:00Z", "end": "2026-12-22T11:00:00Z", "title": "Dentist", "calendar": home }])
+    );
+    let (status, with_sam) = send(
+        &alice_token,
+        "POST",
+        "/api/desk/calendars/free".into(),
+        Some(json!({
+            "from": "2026-12-22", "to": "2026-12-23", "zone": "Europe/London", "minutes": 30,
+            "day_start": "08:30", "people": ["Sam@example.com"], "calendars": [home]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{with_sam}");
+    assert_eq!(
+        (&with_sam["day_start"], &with_sam["teammates"]),
+        (
+            &json!("08:30"),
+            &json!([{ "email": "sam@example.com", "busy": [
+                { "start": "2026-12-22T09:00:00Z", "end": "2026-12-22T09:30:00Z" }
+            ] }])
+        )
+    );
+    assert_eq!(
+        with_sam["slots"][0],
+        json!({ "start": "2026-12-22T08:30:00Z", "end": "2026-12-22T09:00:00Z" })
+    );
+    let (status, _) = send(
+        &alice_token,
+        "POST",
+        "/api/desk/calendars/free".into(),
+        Some(json!({ "from": "2026-12-22", "to": "2026-12-23", "people": ["sam"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     let (status, moved) = send(
         &alice_token,
@@ -2256,6 +2301,8 @@ async fn desk_reads_and_changes_its_own_persons_calendars_alone() {
     }
 }
 
+mod agenda;
+mod card;
 mod changes;
 mod icloud;
 mod mac;

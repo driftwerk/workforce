@@ -1004,7 +1004,7 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
 
 /// The person's words, keyed `dedupe`, recorded for `c`, given to its
 /// latest turn and on its work list as an ask.
-async fn heard(
+pub(super) async fn heard(
     store: &Arc<dyn BossStore>,
     c: &crate::boss::store::Conversation,
     dedupe: &str,
