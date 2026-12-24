@@ -141,6 +141,7 @@ mod tests {
         let ask = grant::Ask {
             skill: "pr-board".into(),
             contract: "c1".into(),
+            build: None,
             description: "Only reads your calendar".into(),
             tools: vec![],
             hosts: vec![],
