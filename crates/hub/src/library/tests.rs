@@ -3588,7 +3588,7 @@ fn parked(plan: &Plan) -> Vec<(&str, Uuid)> {
 #[test]
 fn an_overview_never_changed_is_laid_out_as_the_new_edition() {
     let first = builtin::overview_of(1);
-    assert_eq!(first.checked().unwrap(), builtin::overview_of(1));
+    assert_eq!(builtin::overview_of(1).checked().unwrap(), first);
     let mut theirs = a_dashboard(Plan {
         theme: "dusk".into(),
         ..first
