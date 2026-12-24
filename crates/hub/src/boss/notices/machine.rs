@@ -149,6 +149,7 @@ pub(crate) fn taken(machine: &str, t: &Taken, now: DateTime<Utc>) -> Vec<Heard> 
                 dedupe,
                 text,
                 at: now,
+                digest: None,
             },
         ))
     });
@@ -170,6 +171,7 @@ pub(crate) fn taken(machine: &str, t: &Taken, now: DateTime<Utc>) -> Vec<Heard> 
                     true,
                 ),
                 at: u.at,
+                digest: None,
             },
         ))
     });
@@ -196,6 +198,7 @@ pub(crate) fn taken(machine: &str, t: &Taken, now: DateTime<Utc>) -> Vec<Heard> 
                     since.format("%H:%M"),
                 ),
                 at: since,
+                digest: None,
             },
         ))
     });
@@ -242,6 +245,7 @@ fn event(machine: &str, e: &Frame, r: &Run, now: DateTime<Utc>) -> Draft {
         dedupe: format!("{tag}:{}:{}", on(machine, r.id), e.id),
         text: lines.join("\n"),
         at: now,
+        digest: None,
     }
 }
 
@@ -265,6 +269,7 @@ pub(crate) fn asking(machine: &str, a: &Asking) -> Heard {
                 a.approval,
             ),
             at: a.since,
+            digest: None,
         },
     )
 }

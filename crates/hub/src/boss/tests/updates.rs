@@ -584,6 +584,7 @@ async fn a_roundup_left_late_is_posted_plainly_once_even_paused_with_every_sessi
                 dedupe: "shards".into(),
                 text: "Rebuilt the shard map.\nAll green.".into(),
                 at: Utc::now(),
+                digest: None,
             })
             .await
             .unwrap();
@@ -721,6 +722,7 @@ async fn left_late(kept: &Kept, c: &Conversation) -> String {
         dedupe: "roundup:late".into(),
         text: "[Roundup due]".into(),
         at: due_at,
+        digest: None,
     };
     store
         .open_roundup(c.id, "late", due_at, Some(&notice))

@@ -191,6 +191,9 @@ pub(crate) struct Runner {
     /// Where the next sweep reads on from of the conversations owed the
     /// line that their boss follows their update settings.
     following: Mutex<Option<Uuid>>,
+    /// The same, of those owed the line that their sessions' turns reach
+    /// them as cards.
+    carding: Mutex<Option<Uuid>>,
     /// Its hub stopping: no turn begins once it is.
     cancel: CancellationToken,
 }
@@ -227,6 +230,7 @@ impl Runner {
             settling: Mutex::default(),
             pruned: Mutex::default(),
             following: Mutex::default(),
+            carding: Mutex::default(),
             cancel,
         })
     }
@@ -316,6 +320,20 @@ impl Runner {
         let followed = super::updates::tell_following(store, self.hands.as_ref(), after).await?;
         *self.following.lock() = followed.next;
         for id in followed.told {
+            self.wake(id);
+        }
+        let after = *self.carding.lock();
+        let carded = super::updates::tell_owed(
+            store,
+            self.hands.as_ref(),
+            super::digest::CARDS,
+            after,
+            super::digest::cards_said,
+        )
+        .await?;
+        *self.carding.lock() = carded.next;
+        for id in carded.told {
+            store.set_reseed(id, true).await?;
             self.wake(id);
         }
         super::channels::archive(store).await?;
@@ -462,25 +480,33 @@ impl Runner {
     /// When a fresh round of `c` is owed on `pending`, oldest first: at once,
     /// unless every one of them only settles and a round would not be full,
     /// when the oldest has waited [`Hands::settle`], as the store's clock
-    /// reads, so a burst of them is one round on any replica.
+    /// reads, so a burst of them is one round on any replica; and not before
+    /// the cards on their way of the turns it tells of have come, or waited
+    /// long enough ([`super::digest::awaiting`]).
     async fn due(&self, c: &Conversation, pending: &[Notice]) -> Result<Owed> {
         let Some(oldest) = pending.first() else {
             return Ok(Owed::Nothing);
         };
+        let store = self.bosses.store.as_ref();
         let settle = self.hands.settle(c);
         let settles = !settle.is_zero()
             && pending.len() < ROUND_NOTICES
             && pending.iter().all(|n| super::notices::settles(&n.notice));
-        if !settles {
-            return Ok(Owed::Now);
-        }
-        let waited = (self.bosses.store.now().await? - oldest.recorded_at)
-            .to_std()
-            .unwrap_or_default();
-        Ok(match settle.checked_sub(waited) {
-            Some(left) if !left.is_zero() => Owed::In(left),
-            _ => Owed::Now,
-        })
+        let settled = match settles {
+            false => None,
+            true => {
+                let waited = (store.now().await? - oldest.recorded_at)
+                    .to_std()
+                    .unwrap_or_default();
+                settle.checked_sub(waited).filter(|left| !left.is_zero())
+            }
+        };
+        let carded = super::digest::awaiting(store, pending).await?;
+        Ok(settled
+            .into_iter()
+            .chain(carded)
+            .min()
+            .map_or(Owed::Now, Owed::In))
     }
 
     /// Takes `id`'s claim and runs its turns while notices are owed;
@@ -911,24 +937,23 @@ impl Runner {
 
     /// Gives as many of `pending` as one round holds to `give`, the
     /// person's words among them on the work list as asks first; those it
-    /// gave, oldest first.
+    /// gave, oldest first, each turn they tell of shown by its card.
     async fn give(&self, c: &Conversation, pending: &[Notice], give: &str) -> Result<Vec<Notice>> {
         let id = c.id;
+        let store = self.bosses.store.as_ref();
         let batch = &pending[..next_batch(pending)];
-        work::asks::track(self.bosses.store.as_ref(), c, batch).await?;
+        work::asks::track(store, c, batch).await?;
         let seqs: Vec<i64> = batch.iter().map(|n| n.seq).collect();
-        let given: HashSet<i64> = self
-            .bosses
-            .store
-            .give(id, &seqs, give)
-            .await?
-            .into_iter()
-            .collect();
-        Ok(pending
-            .iter()
-            .filter(|n| given.contains(&n.seq))
-            .cloned()
-            .collect())
+        let given: HashSet<i64> = store.give(id, &seqs, give).await?.into_iter().collect();
+        super::digest::carded(
+            store,
+            pending
+                .iter()
+                .filter(|n| given.contains(&n.seq))
+                .cloned()
+                .collect(),
+        )
+        .await
     }
 
     /// Shows `batch`, given to `c`'s `give`, in its DM before the boss has

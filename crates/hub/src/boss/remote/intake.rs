@@ -165,6 +165,7 @@ pub fn notice(
             &format!("{engine}, an engine of {}", live.link.group_name),
         ),
         at: sent.at,
+        digest: None,
     }
 }
 

@@ -539,6 +539,7 @@ async fn asked(store: &dyn BossStore, c: &Conversation, id: &str, words: &str) -
             dedupe: format!("dm:{id}"),
             text: words.into(),
             at: Utc::now().trunc_subsecs(6),
+            digest: None,
         })
         .await
         .unwrap()
@@ -766,6 +767,7 @@ pub(super) async fn an_ask_is_closed_only_when_the_boss_says_it_is_done(store: A
                 dedupe: format!("dm:{id}"),
                 text: words.into(),
                 at: Utc::now().trunc_subsecs(6),
+                digest: None,
             })
             .await
             .unwrap()

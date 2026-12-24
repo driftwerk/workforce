@@ -73,6 +73,12 @@ fn each_tool_picks_the_crew_call_its_word_names() {
 fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
     let reads = [
         ("crew.read", json!({ "session_id": "s" }), "crew.history"),
+        ("crew.read", json!({ "digest_id": "d" }), digests::NAME),
+        (
+            "crew.read",
+            json!({ "session_id": "s", "turns": 3 }),
+            digests::NAME,
+        ),
         (
             "crew.read",
             json!({ "session_id": "s", "facet": "git" }),
@@ -273,6 +279,9 @@ fn each_tool_takes_its_crew_calls_fields_and_the_word_that_picks_one() {
     let read = schema("crew.read", engines);
     assert!(read["properties"].get("facet").is_some());
     assert!(read["properties"].get("message_id").is_some());
+    for f in ["digest_id", "offset", "turns"] {
+        assert!(read["properties"].get(f).is_some(), "read: {f}");
+    }
     let ask = schema("crew.ask_person", engines);
     for f in ["text", "options", "question", "session_id"] {
         assert!(ask["properties"].get(f).is_some(), "ask_person: {f}");

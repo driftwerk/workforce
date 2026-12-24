@@ -22,7 +22,7 @@ use workforce_desk::sees::{self, Part};
 
 use super::{
     about_session, charge_draft, line_draft, session_about, session_drafts, ticket, Draft,
-    LineStanding, Standing,
+    LineStanding, Standing, Telling,
 };
 use crate::boss::store::NoticeKind;
 use crate::desk_crew::served::request_line;
@@ -113,6 +113,7 @@ pub(crate) fn person_elsewhere(
             dedupe,
             text,
             at: Utc::now(),
+            digest: None,
         },
     )
 }
@@ -134,6 +135,7 @@ async fn drafts(crew: &CrewHub, noticed: Noticed<'_>, l: &Linked) -> Vec<Draft> 
                 &change,
                 &standing(crew, &change, l).await,
                 crew.desk().timezone(),
+                Telling::Quoted,
             )
         }
         Noticed::Line(m) => {
@@ -278,6 +280,7 @@ pub(crate) fn request(link: Uuid, g: &Grant, view: &SessionView, p: &PendingAppr
             dedupe: format!("request:{}", p.id),
             text: request_line(g, view, p),
             at: p.since,
+            digest: None,
         },
     )
 }

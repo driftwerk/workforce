@@ -495,6 +495,7 @@ fn notice(w: &Watch, outcome: &str, said: Option<&Value>, at: DateTime<Utc>) -> 
         dedupe: format!("watch_end:{}", w.id),
         text,
         at,
+        digest: None,
     }
 }
 

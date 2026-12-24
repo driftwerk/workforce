@@ -344,6 +344,7 @@ async fn notice(store: &dyn BossStore, c: &Conversation, text: &str) -> i64 {
             dedupe: text.into(),
             text: text.into(),
             at: Utc::now(),
+            digest: None,
         })
         .await
         .unwrap()
@@ -1043,6 +1044,7 @@ async fn person(store: &dyn BossStore, c: &Conversation, dedupe: &str, words: &s
             dedupe: dedupe.into(),
             text: words.into(),
             at: Utc::now(),
+            digest: None,
         })
         .await
         .unwrap()
@@ -1293,6 +1295,7 @@ pub(super) async fn what_needs_the_boss_or_the_person_never_waits_to_settle(
             dedupe: "asked:1".into(),
             text: "Session 1 asks which branch to use.".into(),
             at: Utc::now(),
+            digest: None,
         })
         .await
         .unwrap();
@@ -1616,6 +1619,7 @@ fn only_turn_ends_and_stops_settle() {
         dedupe: dedupe.into(),
         text: String::new(),
         at: Utc::now(),
+        digest: None,
     };
     let settles = |kind, dedupe| crate::boss::notices::settles(&of(kind, dedupe));
     assert!(settles(NoticeKind::TurnEnd, "turn_end:s:1"));

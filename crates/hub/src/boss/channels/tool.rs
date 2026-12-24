@@ -20,7 +20,7 @@ use workforce_desk::open_item_store::Opened;
 use super::{
     about, listed, named, open, room, said, tell_main, Event, FULL, KEEP, MOVE, OFF, UNSHOWN,
 };
-use crate::boss::store::{BossStore, ChannelState, Conversation, NewNotice, NoticeKind};
+use crate::boss::store::{BossStore, ChannelState, Child, Conversation, NewNotice, NoticeKind};
 use crate::boss::{work, BossKey, Bosses};
 use crate::conversation_seed::SeedScope;
 use crate::desk_crew::CrewHub;
@@ -241,6 +241,7 @@ async fn told(r: &Reached<'_>, input: &Value) -> Result<String, String> {
         dedupe: format!("main:{}:{}", r.c.latest_turn(), said_once(&channel, text)),
         text: format!("Main: {text}"),
         at: store.now().await.map_err(unread)?,
+        digest: None,
     };
     if store.record(&notice).await.map_err(unkept)?.is_some() {
         r.bosses.bus.kick(channel.id).await;
@@ -251,7 +252,7 @@ async fn told(r: &Reached<'_>, input: &Value) -> Result<String, String> {
 /// A channel's words for main; a thread, the person's own place, tells it
 /// nothing.
 async fn tell_main_of(r: &Reached<'_>, input: &Value) -> Result<String, String> {
-    if r.c.child.as_ref().is_some_and(|c| c.item.is_none()) {
+    if r.c.child.as_ref().is_some_and(Child::is_thread) {
         return Err("Not told: a thread of your DM is the person's own place and tells main nothing; answer the person here.".into());
     }
     let text = words(input)?;
@@ -285,6 +286,11 @@ async fn closed(r: &Reached<'_>, input: &Value) -> Result<String, String> {
     let name = named(store, &channel).await.map_err(unread)?;
     if is_closed(&channel) {
         return Ok(format!("{name} is closed already."));
+    }
+    if channel.child.as_ref().is_some_and(|c| c.watch) {
+        return Err(format!(
+            "Not closed: {name} stands while channels are on, hearing of the sessions no channel holds."
+        ));
     }
     let items = store.items(r.main.id, false).await.map_err(unread)?;
     let own = channel.child.as_ref().and_then(|c| c.item);

@@ -643,6 +643,7 @@ async fn notice_of(
         dedupe: RoundupSlot::dedupe(&due.slot),
         text: brief(due, &g.held, &activity, &g.aside, *settings.1, &link),
         at: now,
+        digest: None,
     }))
 }
 

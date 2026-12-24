@@ -277,6 +277,7 @@ impl Hub {
                 dedupe: text.into(),
                 text: text.into(),
                 at: Utc::now(),
+                digest: None,
             })
             .await
             .unwrap()

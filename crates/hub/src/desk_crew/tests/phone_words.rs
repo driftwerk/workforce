@@ -55,6 +55,7 @@ fn notice(conversation: Uuid, dedupe: &str) -> NewNotice {
         dedupe: dedupe.into(),
         text: "They answered: yes, go on".into(),
         at: chrono::Utc::now(),
+        digest: None,
     }
 }
 

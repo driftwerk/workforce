@@ -13,10 +13,11 @@ use workforce_postgres::{
 };
 
 use super::{
-    owned_by, BossStore, ChannelState, Charge, Child, Conversation, Held, HeldKind, Holder,
-    ItemKind, ItemState, Keeping, LineWaits, NewNotice, NewSlackLine, Notice, NoticeKind,
-    NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot, RoundupState, SetBy, SlackDone,
-    SlackLine, SlackThread, Tally, Transcript, UpdateSettings, Watch, WatchKind, WorkItem,
+    owned_by, BossStore, ChannelState, Charge, Child, Conversation, Digest, DigestState, Held,
+    HeldKind, Holder, ItemKind, ItemState, Keeping, LineWaits, NewDigest, NewNotice, NewSlackLine,
+    Notice, NoticeKind, NoticeState, Opened, Outcome, Pause, PauseWhy, Pausing, RoundupSlot,
+    RoundupState, SetBy, SlackDone, SlackLine, SlackThread, Tally, Transcript, TurnDigest,
+    UpdateSettings, Watch, WatchKind, WorkItem, DIGEST_ATTEMPTS,
 };
 use crate::boss::channels::MAX_OPEN;
 use crate::boss::BossKey;
@@ -44,6 +45,9 @@ const SEARCH_PATH: &str = "SET search_path TO boss, public";
 const PRUNE_BATCH: i64 = 5_000;
 
 const OPEN_ITEM: &str = "state NOT IN ('done', 'dropped')";
+
+/// What a conversation's `role` says of its family's Watch.
+const WATCH_ROLE: &str = "watch";
 
 const BY_KEY: &str = "SELECT * FROM conversations WHERE agent = $1 AND person = $2 AND scope = $3";
 
@@ -193,8 +197,9 @@ pub async fn record_in(
 ) -> Result<Option<i64>> {
     Ok(client
         .query_opt(
-            "INSERT INTO boss.inbox (conversation, kind, source, about, dedupe, text, at, phone) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+            "INSERT INTO boss.inbox (conversation, kind, source, about, dedupe, text, at, phone, \
+                 digest) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
              ON CONFLICT (conversation, dedupe) DO NOTHING RETURNING seq",
             &[
                 &notice.conversation,
@@ -205,10 +210,55 @@ pub async fn record_in(
                 &workforce_common::financial::masked_text(&notice.text),
                 &notice.at,
                 &workforce_desk::phone::speaker(),
+                &notice.digest,
             ],
         )
         .await?
         .map(|row| row.get(0)))
+}
+
+/// Keeps `digest` on `client`, inside the caller's transaction when it is
+/// one, before the notices that tell of it: whether it wasn't kept already.
+pub async fn digest_in(client: &(impl GenericClient + Sync), digest: &NewDigest) -> Result<bool> {
+    Ok(client
+        .execute(
+            "INSERT INTO boss.turn_digests (id, session, ended_at, outcome, reply, reply_chars, \
+                 facts) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
+            &[
+                &digest.id,
+                &digest.session,
+                &digest.ended_at,
+                &digest.outcome.as_str(),
+                &digest.reply,
+                &i32::try_from(digest.reply.chars().count()).unwrap_or(i32::MAX),
+                &serde_json::to_value(&digest.facts)?,
+            ],
+        )
+        .await?
+        > 0)
+}
+
+fn digest_of(row: &Row) -> Result<TurnDigest> {
+    Ok(TurnDigest {
+        turn: NewDigest {
+            id: row.try_get("id")?,
+            session: row.try_get("session")?,
+            ended_at: row.try_get("ended_at")?,
+            outcome: Outcome::parse(row.try_get("outcome")?)?,
+            reply: row.try_get("reply")?,
+            facts: serde_json::from_value(row.try_get("facts")?)?,
+        },
+        reply_chars: row.try_get("reply_chars")?,
+        digest: row
+            .try_get::<_, Option<serde_json::Value>>("digest")?
+            .map(serde_json::from_value)
+            .transpose()?,
+        state: DigestState::parse(row.try_get("state")?)?,
+        claimed_at: row.try_get("claimed_at")?,
+        attempts: row.try_get("attempts")?,
+        recorded_at: row.try_get("recorded_at")?,
+    })
 }
 
 fn missing(id: Uuid) -> eyre::Report {
@@ -279,6 +329,7 @@ fn child_of(row: &Row) -> Result<Option<Child>> {
                 state: ChannelState::parse(row.try_get("channel_state")?)?,
                 done_at: row.try_get("done_at")?,
                 archived_at: row.try_get("archived_at")?,
+                watch: row.try_get::<_, Option<String>>("role")?.as_deref() == Some(WATCH_ROLE),
             })
         })
         .transpose()
@@ -313,6 +364,7 @@ fn notice_of(row: &Row) -> Result<Notice> {
             dedupe: row.try_get("dedupe")?,
             text: row.try_get("text")?,
             at: row.try_get("at")?,
+            digest: row.try_get("digest")?,
         },
         recorded_at: row.try_get("recorded_at")?,
         state: NoticeState::parse(row.try_get("state")?)?,
@@ -606,7 +658,7 @@ impl BossStore for PostgresBossStore {
              SELECT $1, $2, $3, $4, $5, $6, $7, 'open' \
              WHERE EXISTS (SELECT 1 FROM conversations WHERE id = $5 AND parent IS NULL) \
                AND (SELECT count(*) FROM conversations \
-                   WHERE parent = $5 AND channel_state = 'open') < $8 \
+                   WHERE parent = $5 AND channel_state = 'open' AND role IS NULL) < $8 \
              ON CONFLICT DO NOTHING",
             &[
                 &id,
@@ -643,6 +695,54 @@ impl BossStore for PostgresBossStore {
         }
     }
 
+    async fn ensure_watch(
+        &self,
+        id: Uuid,
+        parent: &Conversation,
+        anchor: &str,
+    ) -> Result<Conversation> {
+        if parent.child.is_some() {
+            return Err(eyre!("boss conversation {} is a child itself", parent.id));
+        }
+        let key = parent.key.child(None, anchor);
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        stops_locked(&tx, &key.person).await?;
+        tx.execute(
+            "INSERT INTO conversations (id, agent, person, scope, parent, anchor, channel_state, \
+                 role) \
+             SELECT $1, $2, $3, $4, $5, $6, 'open', $7 \
+             WHERE EXISTS (SELECT 1 FROM conversations WHERE id = $5 AND parent IS NULL) \
+             ON CONFLICT DO NOTHING",
+            &[
+                &id,
+                &key.agent,
+                &key.person,
+                &key.scope,
+                &parent.id,
+                &anchor,
+                &WATCH_ROLE,
+            ],
+        )
+        .await?;
+        stop_kept(&tx, &key.person).await?;
+        let made = tx
+            .query_opt(
+                "SELECT * FROM conversations WHERE parent = $1 AND role = $2",
+                &[&parent.id, &WATCH_ROLE],
+            )
+            .await?
+            .ok_or_else(|| {
+                eyre!(
+                    "boss conversation {} is no main one, or {id} is another key's",
+                    parent.id
+                )
+            })
+            .and_then(|row| conversation_of(&row))?;
+        tx.commit().await?;
+        Ok(made)
+    }
+
     async fn children(&self, parent: Uuid, archived: bool) -> Result<Vec<Conversation>> {
         self.many(
             "SELECT * FROM conversations \
@@ -668,7 +768,7 @@ impl BossStore for PostgresBossStore {
                 &format!(
                     "UPDATE conversations c SET item = $2 \
                      WHERE c.id = $1 AND c.parent IS NOT NULL AND c.item IS NULL \
-                       AND c.channel_state = 'open' \
+                       AND c.role IS NULL AND c.channel_state = 'open' \
                        AND EXISTS (SELECT 1 FROM work_items w WHERE w.id = $2 \
                            AND w.conversation = c.parent AND w.parent IS NULL AND {OPEN_ITEM}) \
                        AND NOT EXISTS (SELECT 1 FROM conversations o \
@@ -1285,6 +1385,9 @@ impl BossStore for PostgresBossStore {
                  WHERE state IN ('told', 'skipped') AND due_at < $1 ORDER BY due_at LIMIT $2)",
             "DELETE FROM held WHERE id IN (SELECT id FROM held \
                  WHERE settled_at < $1 ORDER BY settled_at LIMIT $2)",
+            "DELETE FROM turn_digests WHERE id IN (SELECT id FROM turn_digests \
+                 WHERE recorded_at < $1 AND state IN ('ready', 'plain') \
+                 ORDER BY recorded_at LIMIT $2)",
             "DELETE FROM charges WHERE session IN (SELECT c.session FROM charges c \
                  WHERE c.since < $1 AND NOT EXISTS (SELECT 1 FROM work_items w \
                      WHERE w.conversation = c.root AND w.holder = 'session:' || c.session \
@@ -1313,6 +1416,80 @@ impl BossStore for PostgresBossStore {
             tracing::error!(%conversation, "something the person did in a boss's Slack thread was dropped: its boss was never back to be given it");
         }
         Ok(removed + lost.len() as u64)
+    }
+
+    async fn record_digest(&self, digest: &NewDigest) -> Result<bool> {
+        digest_in(&**self.pool.get().await?, digest).await
+    }
+
+    async fn digests(&self, ids: &[Uuid]) -> Result<Vec<TurnDigest>> {
+        self.many(
+            "SELECT * FROM turn_digests WHERE id = ANY($1)",
+            &[&ids],
+            digest_of,
+        )
+        .await
+    }
+
+    async fn digests_of(&self, session: Uuid, limit: usize) -> Result<Vec<TurnDigest>> {
+        self.many(
+            "SELECT * FROM turn_digests WHERE session = $1 ORDER BY ended_at DESC LIMIT $2",
+            &[&session, &self::limit(limit)],
+            digest_of,
+        )
+        .await
+    }
+
+    async fn latest_digests(&self, sessions: &[Uuid]) -> Result<Vec<TurnDigest>> {
+        self.many(
+            "SELECT DISTINCT ON (session) * FROM turn_digests WHERE session = ANY($1) \
+             ORDER BY session, ended_at DESC",
+            &[&sessions],
+            digest_of,
+        )
+        .await
+    }
+
+    async fn claim_digests(&self, limit: usize, stale: Duration) -> Result<Vec<TurnDigest>> {
+        self.many(
+            "UPDATE turn_digests SET state = 'digesting', claimed_at = clock_timestamp(), \
+                 attempts = attempts + 1 \
+             WHERE id IN (SELECT id FROM turn_digests \
+                 WHERE state = 'pending' OR (state = 'digesting' \
+                     AND claimed_at < now() - make_interval(secs => $2::double precision)) \
+                 ORDER BY recorded_at LIMIT $1 FOR UPDATE SKIP LOCKED) \
+             RETURNING *",
+            &[&self::limit(limit), &stale.as_secs_f64()],
+            digest_of,
+        )
+        .await
+    }
+
+    async fn finish_digest(
+        &self,
+        id: Uuid,
+        claimed_at: DateTime<Utc>,
+        card: Option<&Digest>,
+    ) -> Result<Option<DigestState>> {
+        let card = card.map(serde_json::to_value).transpose()?;
+        self.first(
+            "UPDATE turn_digests SET digest = $3, claimed_at = NULL, \
+                 state = CASE WHEN $3::jsonb IS NOT NULL THEN 'ready' \
+                     WHEN attempts >= $4 THEN 'plain' ELSE 'pending' END \
+             WHERE id = $1 AND state = 'digesting' AND claimed_at = $2 RETURNING state",
+            &[&id, &claimed_at, &card, &DIGEST_ATTEMPTS],
+            |row| Ok(DigestState::parse(row.try_get(0)?)?),
+        )
+        .await
+    }
+
+    async fn digest_notices(&self, id: Uuid) -> Result<Vec<Notice>> {
+        self.many(
+            "SELECT * FROM inbox WHERE digest = $1 ORDER BY seq",
+            &[&id],
+            notice_of,
+        )
+        .await
     }
 
     async fn seen_running(&self, sessions: &[Uuid], holder: &str, holds: Duration) -> Result<()> {

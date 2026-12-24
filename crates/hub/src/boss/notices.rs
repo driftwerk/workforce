@@ -40,14 +40,15 @@ use workforce_desk::open_item::OpenItem;
 use workforce_desk::phone::speaking;
 
 use super::bus::BossBus;
-use super::store::postgres::record_in;
-use super::store::{Conversation, NewNotice, NoticeKind};
+use super::store::postgres::{digest_in, record_in};
+use super::store::{Conversation, NewDigest, NewNotice, NoticeKind, Outcome};
 use super::{BossStore, Bosses};
 use crate::desk_crew::{own, reported, tracked, CrewHub};
 use crate::serve::AgentService;
 
 /// The most of any one text from a session or a tracker a notice quotes:
-/// past it, its end, the rest read on demand.
+/// past it, its end, the rest read on demand. A turn's reply is quoted so
+/// only to a boss on another hub, which can't read the turn kept here.
 pub const REPLY_MAX: usize = 24_000;
 
 /// The most of what a session asks of the boss a notice quotes: a
@@ -261,8 +262,16 @@ struct Listeners {
 impl Listening for Listeners {
     async fn address(&self, noticed: Noticed<'_>) -> Option<Box<dyn Addressed>> {
         let mut inbox = Vec::new();
+        let mut digests: Vec<NewDigest> = Vec::new();
         for l in &self.listeners {
             for d in drafts(&self.crew, noticed, &l.agent, &l.oversight).await {
+                if let Some(digest) = d
+                    .digest
+                    .as_ref()
+                    .filter(|k| digests.iter().all(|kept| kept.id != k.id))
+                {
+                    digests.push(digest.clone());
+                }
                 inbox
                     .push(super::channels::routed(self.store.as_ref(), d.to(l.conversation)).await);
             }
@@ -277,6 +286,7 @@ impl Listening for Listeners {
         };
         (!inbox.is_empty() || !outbox.is_empty()).then(|| {
             Box::new(Inbox {
+                digests,
                 notices: inbox,
                 outbox,
                 bus: Arc::clone(&self.bus),
@@ -287,9 +297,11 @@ impl Listening for Listeners {
     }
 }
 
-/// Notices addressed, written together, and their conversations and
-/// uplinks woken once they are.
+/// Notices addressed, written together after the turns they tell of, and
+/// their conversations, uplinks and the cards of those turns woken once
+/// they are.
 struct Inbox {
+    digests: Vec<NewDigest>,
     notices: Vec<NewNotice>,
     outbox: Vec<Outgoing>,
     bus: Arc<dyn BossBus>,
@@ -301,6 +313,9 @@ struct Inbox {
 #[async_trait]
 impl Addressed for Inbox {
     async fn record(&self, tx: &Transaction<'_>) -> Result<()> {
+        for d in &self.digests {
+            digest_in(tx, d).await?;
+        }
         speaking(self.phone, async {
             for notice in &self.notices {
                 record_in(tx, notice).await?;
@@ -323,10 +338,14 @@ impl Addressed for Inbox {
         if !self.outbox.is_empty() {
             self.outboxed.send_modify(|n| *n += 1);
         }
+        if !self.digests.is_empty() {
+            super::digest::wake();
+        }
     }
 }
 
-/// A notice before it is addressed to a conversation.
+/// A notice before it is addressed to a conversation, with the turn it
+/// tells of when it keeps one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Draft {
     kind: NoticeKind,
@@ -334,6 +353,7 @@ struct Draft {
     dedupe: String,
     text: String,
     at: DateTime<Utc>,
+    digest: Option<NewDigest>,
 }
 
 impl Draft {
@@ -346,8 +366,18 @@ impl Draft {
             dedupe: self.dedupe,
             text: self.text,
             at: self.at,
+            digest: self.digest.map(|d| d.id),
         }
     }
+}
+
+/// How a notice tells of a session's turn: by the card of the turn kept on
+/// this hub, or, for a boss on another hub that can't read it, by quoting
+/// its reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Telling {
+    Digested,
+    Quoted,
 }
 
 /// What `noticed` tells the boss `agent`, overseeing with `o`.
@@ -355,7 +385,7 @@ async fn drafts(crew: &CrewHub, noticed: Noticed<'_>, agent: &str, o: &Oversight
     match noticed {
         Noticed::Session(change) => {
             let standing = standing(crew, change, agent, o).await;
-            session_drafts(change, &standing, crew.desk().timezone())
+            session_drafts(change, &standing, crew.desk().timezone(), Telling::Digested)
         }
         Noticed::Line(m) => line_draft(m, agent, &line_standing(crew, m, agent, o))
             .into_iter()
@@ -490,38 +520,60 @@ fn from_session(label: &str) -> String {
 }
 
 /// What `change` tells a boss standing toward its session as `standing`
-/// says, times read in `tz`.
-fn session_drafts(change: &SessionChange, standing: &Standing, tz: Tz) -> Vec<Draft> {
+/// says, times read in `tz`, its turn told as `telling` says.
+fn session_drafts(
+    change: &SessionChange,
+    standing: &Standing,
+    tz: Tz,
+    telling: Telling,
+) -> Vec<Draft> {
     let view = &change.session;
     if !standing.oversees {
         return Vec::new();
     }
     let words = !standing.status_only;
+    let kept = (telling == Telling::Digested && words)
+        .then(|| super::digest::outcome(&change.happened))
+        .flatten()
+        .map(|ended| kept(change, standing, ended));
+    let quoted_reply = change.reply.as_deref().filter(|_| kept.is_none());
+    let told = |head: String| match &kept {
+        Some(d) => super::digest::stub(&head, d),
+        None => head,
+    };
     change
         .happened
         .iter()
         .filter_map(|happened| {
-            let (kind, tag, text) = match happened {
-                Happened::Finished => (
-                    NoticeKind::TurnEnd,
-                    "turn_end",
-                    turn_end(
-                        view,
-                        change.reply.as_deref(),
-                        standing.ticket.as_ref(),
-                        words,
-                    ),
+            let (kind, tag, text, turn) = match happened {
+                Happened::Finished => {
+                    let head = turn_end(view, standing.ticket.as_ref(), words);
+                    let text = match &kept {
+                        Some(_) => told(head),
+                        None => format!(
+                            "{head}\n{}",
+                            shown(words, || final_reply(view, change.reply.as_deref()))
+                        ),
+                    };
+                    (NoticeKind::TurnEnd, "turn_end", text, true)
+                }
+                Happened::Failed => (
+                    NoticeKind::Failed,
+                    "failed",
+                    told(turn_failed(view, tz, words)),
+                    true,
                 ),
-                Happened::Failed => (NoticeKind::Failed, "failed", turn_failed(view, tz, words)),
                 Happened::Asked(q) => (
                     NoticeKind::Asked,
                     "asked",
-                    asked(view, q, change.reply.as_deref(), standing.persons, words),
+                    told(asked(view, q, quoted_reply, standing.persons, words)),
+                    true,
                 ),
                 Happened::Stopped(why) => (
                     NoticeKind::Failed,
                     STOPPED,
-                    format!("{} {why}.", named(view)),
+                    told(format!("{} {why}.", named(view))),
+                    true,
                 ),
                 Happened::PersonSaid(said) if standing.runs => (
                     NoticeKind::PersonElsewhere,
@@ -531,6 +583,7 @@ fn session_drafts(change: &SessionChange, standing: &Standing, tz: Tz) -> Vec<Dr
                         named(view),
                         shown(words, || quoted_own(said, "the person"))
                     ),
+                    false,
                 ),
                 Happened::PersonSaid(_) => return None,
             };
@@ -540,9 +593,38 @@ fn session_drafts(change: &SessionChange, standing: &Standing, tz: Tz) -> Vec<Dr
                 dedupe: format!("{tag}:{}:{}", view.id, view.updated_at.timestamp_micros()),
                 text,
                 at: view.updated_at,
+                digest: kept.clone().filter(|_| turn),
             })
         })
         .collect()
+}
+
+/// The turn `change` ended as `ended`, kept once for every boss that hears
+/// of it: its whole reply, every secret in it hidden, and what it says by
+/// rule, read as `standing` stands toward it.
+fn kept(change: &SessionChange, standing: &Standing, ended: (Outcome, Option<&str>)) -> NewDigest {
+    let view = &change.session;
+    let reply = crate::redact::hide_secrets(
+        change
+            .reply
+            .as_deref()
+            .or(view.last_reply.as_deref())
+            .map_or("", str::trim),
+    );
+    NewDigest {
+        id: NewDigest::id_of(view.id, view.updated_at),
+        session: view.id,
+        ended_at: view.updated_at,
+        outcome: ended.0,
+        facts: super::digest::facts(
+            view,
+            &reply,
+            standing.ticket.as_ref(),
+            ended,
+            standing.persons,
+        ),
+        reply,
+    }
 }
 
 /// `text()` where `words` are shown, else [`UNSHOWN`].
@@ -553,12 +635,9 @@ fn shown(words: bool, text: impl FnOnce() -> String) -> String {
     }
 }
 
-fn turn_end(
-    view: &SessionView,
-    reply: Option<&str>,
-    ticket: Option<&(String, String)>,
-    words: bool,
-) -> String {
+/// The first lines of the notice of `view`'s turn ending: where it works,
+/// on what ticket, and what it still waits on.
+fn turn_end(view: &SessionView, ticket: Option<&(String, String)>, words: bool) -> String {
     let mut lines = vec![format!("{} finished its turn.", named(view))];
     let mut facts = vec![format!("folder {}", view.cwd)];
     let ticket = ticket.filter(|_| words);
@@ -581,7 +660,6 @@ fn turn_end(
         1 => lines.push("It still waits on 1 piece of work it started.".into()),
         n => lines.push(format!("It still waits on {n} pieces of work it started.")),
     }
-    lines.push(shown(words, || final_reply(view, reply)));
     lines.join("\n")
 }
 
@@ -720,6 +798,7 @@ fn request_draft(view: &SessionView, p: &PendingApproval, class: Class) -> Draft
             p.id,
         ),
         at: p.since,
+        digest: None,
     }
 }
 
@@ -809,6 +888,7 @@ fn line_draft(m: &LineMessage, agent: &str, standing: &LineStanding) -> Option<D
         dedupe,
         text,
         at: m.updated_at,
+        digest: None,
     })
 }
 
@@ -892,6 +972,7 @@ fn charge_draft(c: &Charge, agent: &str, label: &str) -> Option<Draft> {
         dedupe: format!("taken_back:{}:{}", c.session, at.timestamp_micros()),
         text: left_alone(&named_as(label, c.session)),
         at,
+        digest: None,
     })
 }
 

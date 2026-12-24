@@ -85,6 +85,7 @@ impl CrewHub {
             dedupe: left_dedupe(id),
             text: in_its_words(&text).into_owned(),
             at: Utc::now(),
+            digest: None,
         };
         match bosses.store.record(&notice).await {
             Ok(Some(_)) => bosses.bus.kick(c.id).await,
@@ -195,6 +196,7 @@ impl CrewHub {
             dedupe,
             text: in_its_words(&text).into_owned(),
             at: chrono::Utc::now(),
+            digest: None,
         };
         let kept = bosses.store.record(&notice).await;
         // Nothing waits on a closing turn: the boss's own call, the goal

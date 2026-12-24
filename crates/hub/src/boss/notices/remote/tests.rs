@@ -91,6 +91,7 @@ fn what_leaves_has_every_secret_hidden_whole_and_is_capped() {
         dedupe: "turn_end:s:1".into(),
         text,
         at: Utc::now(),
+        digest: None,
     };
     let out = leaving(link, Sees::Replies, draft.clone());
     assert!(!out.text.contains("ghp_"), "{}", &out.text[..200]);
@@ -160,7 +161,12 @@ fn a_secret_where_its_words_are_cut_is_hidden_whole_first() {
         oversees: true,
         ..Standing::default()
     };
-    let drafts = session_drafts(&hidden_change(&change), &standing, chrono_tz::UTC);
+    let drafts = session_drafts(
+        &hidden_change(&change),
+        &standing,
+        chrono_tz::UTC,
+        super::super::Telling::Quoted,
+    );
     let out = leaving(Uuid::new_v4(), Sees::Replies, drafts[0].clone());
     assert!(!leaks(&out.text), "{}", &out.text[..200]);
 }

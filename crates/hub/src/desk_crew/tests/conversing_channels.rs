@@ -671,6 +671,7 @@ async fn desk_lists_opens_and_stops_only_the_callers_own_channels() {
                 dedupe: "dm:running".into(),
                 text: "Carry on with the export.".into(),
                 at: chrono::Utc::now(),
+                digest: None,
             })
             .await
             .unwrap()

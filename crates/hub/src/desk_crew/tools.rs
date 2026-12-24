@@ -28,7 +28,7 @@ use super::{apart, CrewHub};
 
 /// Every `crew.*` tool: the ones it has at every level first (its reads,
 /// and what it asks of the person, which is never gated).
-pub const READ: [&str; 30] = [
+pub const READ: [&str; 31] = [
     "crew.overview",
     LOGINS,
     "crew.activity",
@@ -36,6 +36,7 @@ pub const READ: [&str; 30] = [
     super::inside::NAME,
     super::decisions::NAME,
     "crew.history",
+    super::digests::NAME,
     super::spend::NAME,
     super::board::NAME,
     super::find::NAME,
@@ -574,6 +575,7 @@ impl CrewTool {
             super::board::NAME => Box::pin(crew.board_tool(b, input)).await,
             super::find::NAME => crew.find_tickets_tool(b, input).await,
             super::notifications::NAME => crew.notifications_tool(b, input).await,
+            super::digests::NAME => crew.digest_tool(b, input).await,
             super::machines::MACHINES | super::machines::FOLDERS => {
                 crew.machine_tool(self.name, b, input).await
             }
@@ -1389,6 +1391,7 @@ pub(crate) fn describe(name: &str) -> &'static str {
             super::board::NAME => super::board::DESCRIPTION,
             super::find::NAME => super::find::DESCRIPTION,
             super::notifications::NAME => super::notifications::DESCRIPTION,
+            super::digests::NAME => super::digests::DESCRIPTION,
             super::tickets::READ => super::tickets::READ_DESCRIPTION,
             super::tickets::EDIT => super::tickets::EDIT_DESCRIPTION,
             super::tickets::COMMENT => super::tickets::COMMENT_DESCRIPTION,
@@ -1471,6 +1474,7 @@ pub(crate) fn schema(name: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
         super::board::NAME => super::board::schema(),
         super::find::NAME => super::find::schema(),
         super::notifications::NAME => super::notifications::schema(),
+        super::digests::NAME => super::digests::schema(),
         super::inside::NAME => super::inside::schema(),
         super::tickets::READ => super::tickets::read_schema(),
         super::tickets::EDIT

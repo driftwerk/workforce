@@ -182,6 +182,7 @@ pub(super) fn quiet_session(view: &SessionView, seen: Option<&str>, now: DateTim
         dedupe: format!("quiet:{}:{}", view.id, view.updated_at.timestamp_micros()),
         text: lines.join("\n"),
         at: now,
+        digest: None,
     }
 }
 
@@ -213,5 +214,6 @@ pub(super) fn orphan(
             quoted(&title, &format!("ticket {key}"))
         ),
         at: now,
+        digest: None,
     }
 }

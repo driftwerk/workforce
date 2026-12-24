@@ -756,6 +756,7 @@ pub fn due_notice(item: &WorkItem, due_at: DateTime<Utc>) -> NewNotice {
             fenced(&line(item))
         ),
         at: due_at,
+        digest: None,
     }
 }
 

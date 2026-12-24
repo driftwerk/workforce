@@ -85,6 +85,7 @@ pub async fn told(state: &GatewayState, talk: &Talk, message: &Message) {
                 dedupe: format!("talk:{}:{}", talk.id, message.seq),
                 text,
                 at: message.at,
+                digest: None,
             };
             match bosses.store.record(&notice).await {
                 Ok(Some(_)) => bosses.bus.kick(conversation).await,

@@ -536,6 +536,7 @@ pub(crate) mod tests {
                 dedupe: "a".into(),
                 text: "can you summarise the board?".into(),
                 at: chrono::Utc::now(),
+                digest: None,
             },
             recorded_at: chrono::Utc::now(),
             state: NoticeState::Pending,

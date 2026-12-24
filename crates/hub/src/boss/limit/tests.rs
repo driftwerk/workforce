@@ -350,6 +350,7 @@ async fn with_the_setting_off_it_pauses_as_asked_and_is_back_once_when_under() {
         dedupe: "turn-1".into(),
         text: "Ticket 3 finished".into(),
         at: Utc::now(),
+        digest: None,
     };
     assert!(install.store.record(&kept).await.unwrap().is_some());
     assert!(limits.sweep().await.is_empty(), "still over");

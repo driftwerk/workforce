@@ -46,6 +46,7 @@ pub(crate) mod conversing;
 pub(crate) mod decide;
 mod decisions;
 pub(crate) mod deliver;
+mod digests;
 mod directives;
 mod down;
 mod extras;
@@ -1227,6 +1228,12 @@ impl CrewHub {
         ));
         if let Some(bosses) = crew.state.boss.clone() {
             let hands = crate::boss::hands::HubHands::new(&crew, bosses.clone());
+            crate::boss::digest::Digester::new(
+                bosses.clone(),
+                Arc::new(crate::boss::digest::HubCarding::new(&crew)),
+                cancel.clone(),
+            )
+            .spawn();
             crate::boss::runner::Runner::new(Arc::new(hands), bosses, cancel.clone()).spawn();
         }
         tokio::spawn(line::line_loop(Arc::clone(&crew), cancel));

@@ -399,6 +399,7 @@ fn notice(conversation: Uuid, dedupe: String, text: String, at: DateTime<Utc>) -
         dedupe,
         text,
         at,
+        digest: None,
     }
 }
 

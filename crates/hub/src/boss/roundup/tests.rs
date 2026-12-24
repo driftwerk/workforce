@@ -52,6 +52,7 @@ fn notice(seq: i64, kind: NoticeKind, session: &str, text: &str) -> Notice {
             dedupe: format!("n{seq}"),
             text: text.into(),
             at: at(12, 20),
+            digest: None,
         },
         recorded_at: at(12, 20),
         state: NoticeState::Done,

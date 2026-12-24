@@ -1093,7 +1093,7 @@ fn lost_with_hub(back: bool) -> &'static str {
 /// `closed` in its terminal, or otherwise.
 fn stopped_words(closed: bool) -> &'static str {
     match closed {
-        true => "closed in its terminal",
+        true => crate::boss_notice::CLOSED_IN_TERMINAL,
         false => "stopped",
     }
 }

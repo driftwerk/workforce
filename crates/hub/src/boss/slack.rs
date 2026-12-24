@@ -1271,6 +1271,7 @@ impl Held {
             dedupe: Via::Slack.dedupe(key),
             text: text.into(),
             at: chrono::Utc::now(),
+            digest: None,
         };
         if self.store().record(&notice).await?.is_some() || self.line.tries > 1 {
             self.bosses.bus.kick(self.c.id).await;

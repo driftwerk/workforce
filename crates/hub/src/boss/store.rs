@@ -243,6 +243,16 @@ pub struct Child {
     pub state: ChannelState,
     pub done_at: Option<DateTime<Utc>>,
     pub archived_at: Option<DateTime<Utc>>,
+    /// It is its family's Watch: the standing child that hears of the
+    /// sessions no channel holds.
+    pub watch: bool,
+}
+
+impl Child {
+    /// Whether it is a thread of main's DM: neither a channel nor Watch.
+    pub fn is_thread(&self) -> bool {
+        self.item.is_none() && !self.watch
+    }
 }
 
 /// The single conversation of a family that acts on a crew session.
@@ -347,6 +357,8 @@ pub struct NewNotice {
     pub dedupe: String,
     pub text: String,
     pub at: DateTime<Utc>,
+    /// The turn digest it tells of, whose card a round shows in its place.
+    pub digest: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -372,6 +384,100 @@ pub struct Notice {
     pub ended_well: Option<bool>,
     /// The person's phone it came from, if one.
     pub phone: Option<Uuid>,
+}
+
+text_enum!(Outcome {
+    Finished => "finished",
+    Asked => "asked",
+    Failed => "failed",
+    Stopped => "stopped",
+});
+
+text_enum!(DigestState {
+    Pending => "pending",
+    Digesting => "digesting",
+    Ready => "ready",
+    Plain => "plain",
+});
+
+/// How many times a turn digest's card is tried before it stays plain.
+pub const DIGEST_ATTEMPTS: i32 = 2;
+
+/// What is read from a session's turn as it ends, by rule alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Facts {
+    /// The session as the person names it.
+    pub label: String,
+    pub headline: String,
+    pub branch: Option<String>,
+    /// Its ticket's key and title.
+    pub ticket: Option<(String, String)>,
+    pub prs: Vec<String>,
+    pub tickets: Vec<String>,
+    pub files: Vec<String>,
+    pub questions: Vec<String>,
+    pub waits_on: usize,
+    pub failure: Option<String>,
+    /// The person has been in the session lately: its questions are theirs.
+    pub persons: bool,
+    /// The person stopped it, closing it in its terminal.
+    pub by_person: bool,
+}
+
+/// The card the light model makes of a turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Digest {
+    pub headline: String,
+    pub did: Vec<String>,
+    pub changed: Vec<String>,
+    pub asks: Vec<String>,
+    pub blockers: Vec<String>,
+    pub failures: Vec<String>,
+    pub next: Option<String>,
+}
+
+/// A session's turn as it ended, kept once for every boss that hears of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewDigest {
+    pub id: Uuid,
+    pub session: Uuid,
+    pub ended_at: DateTime<Utc>,
+    pub outcome: Outcome,
+    /// The whole reply, every secret in it hidden.
+    pub reply: String,
+    pub facts: Facts,
+}
+
+impl NewDigest {
+    /// The id of `session`'s turn ended at `ended_at`: the same on every
+    /// replica and every retry of the change that reports it.
+    pub fn id_of(session: Uuid, ended_at: DateTime<Utc>) -> Uuid {
+        Uuid::new_v5(&session, &ended_at.timestamp_micros().to_be_bytes())
+    }
+}
+
+/// A [`NewDigest`] kept, and where its card stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnDigest {
+    pub turn: NewDigest,
+    pub reply_chars: i32,
+    pub digest: Option<Digest>,
+    pub state: DigestState,
+    /// When a replica last claimed it to make its card: what the claim is
+    /// known by.
+    pub claimed_at: Option<DateTime<Utc>>,
+    /// How many times its card was claimed.
+    pub attempts: i32,
+    pub recorded_at: DateTime<Utc>,
+}
+
+impl TurnDigest {
+    /// Whether its card may still come.
+    pub fn awaited(&self) -> bool {
+        matches!(self.state, DigestState::Pending | DigestState::Digesting)
+    }
 }
 
 text_enum!(WatchKind {
@@ -771,6 +877,14 @@ pub trait BossStore: Send + Sync {
         item: Option<Uuid>,
         anchor: &str,
     ) -> Result<Conversation>;
+    /// The Watch of `parent`, a main conversation, on `anchor`, made with
+    /// `id` when it has none: never counted among its open children.
+    async fn ensure_watch(
+        &self,
+        id: Uuid,
+        parent: &Conversation,
+        anchor: &str,
+    ) -> Result<Conversation>;
     /// `parent`'s children, oldest first: those archived too when
     /// `archived`.
     async fn children(&self, parent: Uuid, archived: bool) -> Result<Vec<Conversation>>;
@@ -914,8 +1028,35 @@ pub trait BossStore: Send + Sync {
     /// settled, before `before`, and the charges made before it that went
     /// stale: an ask, or a session no hub sees running that holds no open
     /// work of its family; and what was kept in a Slack line before it, its
-    /// boss not having been back to be given it.
+    /// boss not having been back to be given it; and the turn digests
+    /// recorded before it whose card is settled.
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
+
+    /// Keeps `digest` unless its id is kept already: whether this call did.
+    async fn record_digest(&self, digest: &NewDigest) -> Result<bool>;
+    /// The turn digests of `ids` that are kept.
+    async fn digests(&self, ids: &[Uuid]) -> Result<Vec<TurnDigest>>;
+    /// `session`'s last `limit` turn digests, newest first.
+    async fn digests_of(&self, session: Uuid, limit: usize) -> Result<Vec<TurnDigest>>;
+    /// The newest turn digest of each of `sessions` that has one.
+    async fn latest_digests(&self, sessions: &[Uuid]) -> Result<Vec<TurnDigest>>;
+    /// Claims up to `limit` turn digests whose card is owed, oldest first:
+    /// pending, or claimed longer than `stale` ago and never finished. Each
+    /// claim counts an attempt; of every replica claiming at once, each
+    /// digest goes to one.
+    async fn claim_digests(&self, limit: usize, stale: Duration) -> Result<Vec<TurnDigest>>;
+    /// Finishes the claim made at `claimed_at` on the digest `id`: ready
+    /// with `card`, or with none pending again, plain once
+    /// [`DIGEST_ATTEMPTS`] were made. Where it stands now, or `None` when
+    /// that claim no longer held.
+    async fn finish_digest(
+        &self,
+        id: Uuid,
+        claimed_at: DateTime<Utc>,
+        card: Option<&Digest>,
+    ) -> Result<Option<DigestState>>;
+    /// The notices that tell of the turn digest `id`, oldest first.
+    async fn digest_notices(&self, id: Uuid) -> Result<Vec<Notice>>;
 
     /// Stamps `sessions` as all `holder` runs, each stamp holding for
     /// `holds` unless renewed: a session it stamped before and leaves out
