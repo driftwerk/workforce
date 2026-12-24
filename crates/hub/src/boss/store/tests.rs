@@ -1672,6 +1672,141 @@ pub(super) async fn slack_threads(store: &dyn BossStore) {
     );
 }
 
+fn slack_wrote(conversation: Uuid, key: &str, said_at: DateTime<Utc>) -> NewSlackLine {
+    NewSlackLine {
+        conversation,
+        key: key.into(),
+        said_at: exact(said_at),
+        workspace: "T1".into(),
+        channel: "D1".into(),
+        thread: "1.1".into(),
+        done: SlackDone::Wrote {
+            id: key.into(),
+            text: format!("words {key}"),
+            files: vec![SharedFile {
+                id: "F1".into(),
+                name: "shot.png".into(),
+                mimetype: "image/png".into(),
+                size: 4,
+                url: Some("https://files.example.com/F1".into()),
+            }],
+        },
+    }
+}
+
+pub(super) async fn slack_line(store: &dyn BossStore) {
+    let c = conversation(store, &unique("kingsley"), "main").await.id;
+    let lease = Duration::from_secs(60);
+    let now = Utc::now();
+    let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
+    assert!(
+        store
+            .put_line(&slack_wrote(Uuid::new_v4(), "a", now))
+            .await
+            .is_err(),
+        "it is a conversation's"
+    );
+    assert_eq!(store.take_line(c, one, lease).await.unwrap(), None);
+
+    let first = slack_wrote(c, "first", now);
+    let edit = NewSlackLine {
+        done: SlackDone::Edited {
+            id: "edit".into(),
+            text: "newer words".into(),
+        },
+        ..slack_wrote(c, "edit", now + minutes(1))
+    };
+    let delete = NewSlackLine {
+        done: SlackDone::Deleted { id: "first".into() },
+        ..slack_wrote(c, "delete", now + minutes(2))
+    };
+    for line in [&delete, &first, &edit] {
+        assert!(store.put_line(line).await.unwrap());
+        assert!(!store.put_line(line).await.unwrap(), "kept once");
+    }
+    let later = store.now().await.unwrap() + minutes(1);
+    let waiting = async || store.lines_waiting(later).await.unwrap().contains(&c);
+    assert!(waiting().await);
+    assert!(!store
+        .lines_waiting(later - minutes(10))
+        .await
+        .unwrap()
+        .contains(&c));
+
+    let taken = store.take_line(c, one, lease).await.unwrap().unwrap();
+    assert_eq!(taken.line, first, "the oldest by when it was said");
+    assert_eq!((taken.tries, taken.holder), (1, one));
+    assert_eq!((&taken.missed, taken.unfetched_since), (&None, None));
+    assert!(!waiting().await, "while a claim holds");
+    let oldest = store.line_waits(c).await.unwrap().unwrap();
+    assert!(oldest.held);
+    assert!(oldest.since <= taken.taken_in_at);
+    assert_eq!(
+        store.take_line(c, two, lease).await.unwrap(),
+        None,
+        "nothing goes ahead of what is being given"
+    );
+    for begun in 1..=2 {
+        let counted = store.fetching_line(taken.id, one).await.unwrap();
+        assert_eq!(counted, Some(begun));
+    }
+    assert_eq!(store.fetching_line(taken.id, two).await.unwrap(), None);
+    let missed = ["shot.png is missing".to_string()];
+    let shot = [SessionAttachment::from_artifact(
+        "shot.png",
+        "image/png",
+        "a1",
+    )];
+    assert!(store
+        .note_line(taken.id, one, &missed, Some(&shot))
+        .await
+        .unwrap());
+    assert!(store.leave_line(taken.id, one, true).await.unwrap());
+    assert!(!store.leave_line(taken.id, one, true).await.unwrap());
+    assert!(waiting().await, "let go");
+    let waits = store.line_waits(c).await.unwrap().unwrap();
+    assert_eq!((waits.held, waits.since), (false, oldest.since));
+
+    // A claim that lapsed is another's to make, and no longer its holder's.
+    let lapsing = store
+        .take_line(c, one, Duration::ZERO)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lapsing.tries, 1, "a try left isn't counted");
+    assert_eq!(lapsing.missed.as_deref(), Some(&missed[..]));
+    assert_eq!(lapsing.fetched.as_deref(), Some(&shot[..]));
+    assert!(lapsing.unfetched_since.is_some());
+    assert!(!store.renew_line(taken.id, one, lease).await.unwrap());
+    let retaken = store.take_line(c, two, lease).await.unwrap().unwrap();
+    assert_eq!((retaken.id, retaken.tries), (taken.id, 2));
+    assert!(!store.renew_line(taken.id, one, lease).await.unwrap());
+    assert!(!store.note_line(taken.id, one, &[], None).await.unwrap());
+    assert!(!store.leave_line(taken.id, one, false).await.unwrap());
+    assert!(!store.drop_line(taken.id, one).await.unwrap());
+    assert!(store.renew_line(taken.id, two, lease).await.unwrap());
+    // Counted unless let go of, and Slack was reached.
+    assert_eq!(store.fetching_line(taken.id, two).await.unwrap(), Some(3));
+    assert!(store.leave_line(taken.id, two, false).await.unwrap());
+    let retaken = store.take_line(c, two, lease).await.unwrap().unwrap();
+    assert_eq!((retaken.id, retaken.unfetched_since), (taken.id, None));
+    assert_eq!(store.fetching_line(taken.id, two).await.unwrap(), Some(3));
+    assert!(store.drop_line(taken.id, two).await.unwrap());
+
+    for next in [&edit, &delete] {
+        let taken = store.take_line(c, one, lease).await.unwrap().unwrap();
+        assert_eq!(&taken.line, next);
+        assert!(store.drop_line(taken.id, one).await.unwrap());
+    }
+    assert_eq!(store.take_line(c, one, lease).await.unwrap(), None);
+    assert_eq!(store.line_waits(c).await.unwrap(), None);
+
+    assert!(store.put_line(&first).await.unwrap());
+    let person = store.conversation(c).await.unwrap().unwrap().key.person;
+    store.forget_person(&person).await.unwrap();
+    assert!(!waiting().await, "gone with its conversation");
+}
+
 fn held(conversation: Uuid, about: &str, at: DateTime<Utc>) -> Held {
     Held {
         id: Uuid::new_v4(),
@@ -2928,6 +3063,7 @@ mod memory {
         running_sessions,
         stops,
         slack_threads,
+        slack_line,
         update_settings,
         heard,
         holds,
@@ -3040,6 +3176,7 @@ mod postgres {
         running_sessions,
         stops,
         slack_threads,
+        slack_line,
         update_settings,
         heard,
         holds,
@@ -3170,6 +3307,34 @@ mod postgres {
                 once_each(&set),
                 "one of them, the other told it came second"
             );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_replicas_never_both_give_a_slack_line() {
+        on_postgres(|a, b, _, _| async move {
+            let c = conversation(&*a, &unique("kingsley"), "main").await.id;
+            let now = Utc::now();
+            for round in 0..ROUNDS {
+                let line = slack_wrote(c, &format!("m-{round:02}"), now + minutes(round as i64));
+                a.put_line(&line).await.unwrap();
+            }
+            let mut given = Vec::new();
+            for _ in 0..ROUNDS {
+                let lease = Duration::from_secs(60);
+                let (x, y) = tokio::join!(
+                    a.take_line(c, Uuid::new_v4(), lease),
+                    b.take_line(c, Uuid::new_v4(), lease),
+                );
+                let mut taken: Vec<SlackLine> =
+                    [x.unwrap(), y.unwrap()].into_iter().flatten().collect();
+                assert_eq!(taken.len(), 1, "one of them");
+                let taken = taken.remove(0);
+                assert!(b.drop_line(taken.id, taken.holder).await.unwrap());
+                given.push(taken.line.key);
+            }
+            assert!(given.is_sorted(), "in order: {given:?}");
         })
         .await;
     }

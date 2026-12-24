@@ -780,3 +780,15 @@ select.wf-form-select { appearance: none; cursor: pointer; }
 .wf-agenda-time { color: var(--rich-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .wf-agenda-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wf-agenda-label { color: var(--rich-muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 140px; }
+
+/* A custom part: the agent's own code, sandboxed in a frame as tall as it
+   says it is. */
+.wf-custom { display: block; width: 100%; border: 0; background: transparent; color-scheme: normal; }
+
+/* An app's table part: a box to pick each row, and buttons acting on one. */
+.wf-pick :is(th, td).wf-pick-box { width: 28px; padding-right: 0; }
+.wf-pick input[type="checkbox"] { accent-color: var(--rich-accent); cursor: pointer; margin: 0; vertical-align: middle; }
+.wf-pick input[type="checkbox"]:disabled { cursor: default; }
+.wf-pick tbody tr.wf-picked { background: color-mix(in srgb, var(--rich-accent) 8%, var(--rich-field)); }
+.wf-pick td.wf-pick-acts { text-align: right; }
+.wf-pick .wf-pick-acts .wf-rt-btn + .wf-rt-btn { margin-left: 6px; }

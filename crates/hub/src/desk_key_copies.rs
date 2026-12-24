@@ -199,14 +199,14 @@ fn refused(status: StatusCode, error: &str) -> Response {
     (status, Json(json!({ "error": error }))).into_response()
 }
 
-/// A connector whose keys a person may copy: in the catalog, kept per
-/// person, and connected by its fields (not Slack's shared bot token, nor
-/// Google's sign-in on this hub's own client).
+/// A connector whose keys a person may copy: in the catalog and connected
+/// by its fields (not a sign-in on this hub's own app, like Google's or
+/// Slack's).
 pub fn copyable(id: &str) -> Option<&'static Connector> {
     CATALOG
         .iter()
         .find(|c| c.id == id)
-        .filter(|c| !c.shared && c.sign_in != SignIn::App && !c.fields.is_empty())
+        .filter(|c| c.sign_in != SignIn::App && !c.fields.is_empty())
 }
 
 /// How the tokens GitHub issues to an app on a sign-in begin: an OAuth

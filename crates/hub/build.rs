@@ -23,6 +23,7 @@ fn main() {
     workforce_build_support::track_dir("migrations_mail");
     workforce_build_support::track_dir("migrations_pictures");
     workforce_build_support::track_dir("migrations_surface");
+    workforce_build_support::track_dir("migrations_slack_rules");
     workforce_build_support::track_dir("migrations_nodes");
     workforce_build_support::track_dir("migrations_sign_in_state");
     workforce_build_support::track_dir("migrations_rate_limits");

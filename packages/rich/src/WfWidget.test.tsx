@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { RichHostProvider } from "./host";
 import styles from "./styles.css?raw";
@@ -72,7 +72,7 @@ describe("WfWidget", () => {
     render(<WfWidget spec={spec} frames={{ [MONEY]: { ...money, cut: true } }} />);
     expect(screen.getByRole("status").textContent).toBe("Waiting for its data…");
     expect(screen.getByText("This widget needs the column ‘month’, which its feed no longer has.")).not.toBeNull();
-    expect(screen.getByText(/made with custom code/)).not.toBeNull();
+    expect(screen.getByTitle("Made with custom code").getAttribute("sandbox")).toBe("allow-scripts");
     expect(screen.getAllByText("Showing the first 2,000 rows.")).toHaveLength(2);
   });
 
@@ -92,6 +92,41 @@ describe("WfWidget", () => {
     const spec = widget([{ feed: MONEY, view: { kind: "chart", chart: "pie", x: "label", y: ["gbp"] } }]);
     const { container } = render(<WfWidget spec={spec} frames={{ [MONEY]: money }} />);
     await waitFor(() => expect(container.querySelector(".wf-chart")).not.toBeNull(), { timeout: 5000 });
+  });
+
+  it("lets an app pick a table part's rows and act on one", async () => {
+    const spec = widget([
+      { feed: MONEY, view: { kind: "stat", value: "gbp" } },
+      { feed: MONEY, view: { kind: "table", columns: ["label", "gbp"] } },
+    ]);
+    const picks: ReadonlySet<number>[] = [];
+    const acted: [string, number][] = [];
+    const draw = (picked: ReadonlySet<number>) => (
+      <WfWidget
+        spec={spec}
+        frames={{ [MONEY]: money }}
+        picks={{
+          1: {
+            picked,
+            onPick: (next) => picks.push(next),
+            rowActions: [{ name: "explain", label: "Explain" }],
+            onRow: (action, row) => acted.push([action, row]),
+          },
+        }}
+      />
+    );
+    const { rerender } = render(draw(new Set()));
+    const second = await screen.findByLabelText("Pick row 2");
+    fireEvent.click(second);
+    expect([...picks[0]]).toEqual([1]);
+    rerender(draw(new Set([1])));
+    expect((screen.getByLabelText("Pick every row") as HTMLInputElement).indeterminate).toBe(true);
+    expect(screen.getByLabelText("Pick row 2").closest("tr")!.className).toBe("wf-picked");
+    fireEvent.click(screen.getByLabelText("Pick every row"));
+    expect([...picks[1]]).toEqual([0, 1]);
+    fireEvent.click(screen.getAllByRole("button", { name: "Explain" })[0]);
+    expect(acted).toEqual([["explain", 0]]);
+    expect(screen.getByText("24,310", { selector: "td" })).not.toBeNull();
   });
 
   it("paints tones from the theme's status tokens alone", () => {

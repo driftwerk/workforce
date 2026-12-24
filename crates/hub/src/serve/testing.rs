@@ -228,9 +228,18 @@ pub(crate) async fn answer_bearer(server: &wiremock::MockServer, access: &str) {
 
 /// A Slack surface that records every message sent through it, as
 /// `(channel, thread, text)`, and their blocks; while refusing, it takes
-/// none, and while hanging, it never answers a message.
+/// none, and while hanging, it never answers a message. It fetches the
+/// files it was given ([`SentToSlack::give_file`]), none while they are held.
 #[derive(Default)]
 pub(crate) struct SentToSlack {
+    files: parking_lot::Mutex<
+        std::collections::HashMap<String, workforce_common::session::SessionAttachment>,
+    >,
+    /// The ids of the files asked for, in order.
+    fetches: parking_lot::Mutex<Vec<String>>,
+    holding: std::sync::atomic::AtomicBool,
+    let_go: tokio::sync::Notify,
+    refused: std::sync::atomic::AtomicUsize,
     sent: parking_lot::Mutex<Vec<(String, Option<String>, String)>>,
     blocks: parking_lot::Mutex<Vec<Option<Vec<serde_json::Value>>>>,
     refusing: std::sync::atomic::AtomicBool,
@@ -248,10 +257,32 @@ impl SentToSlack {
         self.blocks.lock().clone()
     }
 
+    /// Has `file` be what fetching the file `id` gives.
+    pub(crate) fn give_file(&self, id: &str, file: workforce_common::session::SessionAttachment) {
+        self.files.lock().insert(id.into(), file);
+    }
+
+    /// Holds up every fetch from now on, or lets them all go.
+    pub(crate) fn hold_files(&self, holding: bool) {
+        self.holding
+            .store(holding, std::sync::atomic::Ordering::SeqCst);
+        self.let_go.notify_waiters();
+    }
+
+    /// The ids of the files asked for, in order.
+    pub(crate) fn fetches(&self) -> Vec<String> {
+        self.fetches.lock().clone()
+    }
+
     /// Takes nothing from now on, or takes again.
     pub(crate) fn refuse(&self, refusing: bool) {
         self.refusing
             .store(refusing, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many messages it refused.
+    pub(crate) fn refused(&self) -> usize {
+        self.refused.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Never answers a message from now on, or answers again.
@@ -313,6 +344,29 @@ impl workforce_common::channels::ChannelSurface for SentToSlack {
         Ok(())
     }
 
+    async fn fetch_shared(
+        &self,
+        file: &workforce_common::channels::SharedFile,
+        _: &str,
+        _: &str,
+    ) -> Result<workforce_common::session::SessionAttachment, String> {
+        self.fetches.lock().push(file.id.clone());
+        loop {
+            let mut let_go = std::pin::pin!(self.let_go.notified());
+            let_go.as_mut().enable();
+            if !self.holding.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            let_go.await;
+        }
+        self.files.lock().get(&file.id).cloned().ok_or_else(|| {
+            format!(
+                "The user attached `{}`, but it was not downloaded.",
+                file.name
+            )
+        })
+    }
+
     async fn open_conversation(&self, user_id: &str) -> eyre::Result<String> {
         eyre::ensure!(
             !self.refusing.load(std::sync::atomic::Ordering::SeqCst),
@@ -325,10 +379,11 @@ impl workforce_common::channels::ChannelSurface for SentToSlack {
         &self,
         message: &workforce_common::channels::OutboundMessage,
     ) -> eyre::Result<workforce_common::channels::SentMessage> {
-        eyre::ensure!(
-            !self.refusing.load(std::sync::atomic::Ordering::SeqCst),
-            "Slack refused it"
-        );
+        if self.refusing.load(std::sync::atomic::Ordering::SeqCst) {
+            self.refused
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            eyre::bail!("Slack refused it");
+        }
         if self.hanging.load(std::sync::atomic::Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }

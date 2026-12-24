@@ -12,6 +12,7 @@ use workforce_agent::tools::RateLimitedError;
 use workforce_common::channels::{
     ChannelCapabilities, ChannelFile, ChannelInfo, ChannelMessage, ChannelSurface, CustomEmoji,
     HistoryPage, MemberInfo, NotAMember, OutboundMessage, PinnedItem, Reaction, SentMessage,
+    SharedFile,
 };
 use workforce_common::emoji;
 use workforce_common::session::SessionAttachment;
@@ -2181,6 +2182,14 @@ pub fn skipped_note(a: &SessionAttachment) -> Option<&str> {
     (a.filename == ATTACHMENT_NOTE_FILENAME && a.artifact_id.is_none()).then_some(a.data.as_str())
 }
 
+/// The reason `got` gives in place of `file`, when downloading it gave a
+/// note instead: never a file of the person's that is named as a note is.
+fn skipped_in_place_of<'a>(file: &SlackFile, got: &'a SessionAttachment) -> Option<&'a str> {
+    (got.filename != file.name)
+        .then(|| skipped_note(got))
+        .flatten()
+}
+
 /// Note for a file Slack lists without a downloadable copy: hidden by the
 /// workspace's plan limit, deleted, or hosted outside Slack.
 fn unavailable_note(name: &str, mime: &str) -> String {
@@ -2343,6 +2352,22 @@ impl ChannelSurface for SlackSurface {
 
     fn permalink(&self, channel: &str, message_id: &str) -> Option<String> {
         message_link(self.home_team_id(), channel, message_id)
+    }
+
+    async fn fetch_shared(
+        &self,
+        file: &SharedFile,
+        agent_id: &str,
+        user_id: &str,
+    ) -> std::result::Result<SessionAttachment, String> {
+        let file = SlackFile::from(file.clone());
+        let got = self
+            .download_file_staged(&file, agent_id, Some(user_id))
+            .await;
+        match skipped_in_place_of(&file, &got) {
+            Some(note) => Err(note.to_string()),
+            None => Ok(got),
+        }
     }
 
     fn capabilities(&self) -> ChannelCapabilities {
@@ -2915,6 +2940,41 @@ where
 pub(crate) mod tests {
     use super::*;
     use crate::adapters::test_support::canned_response;
+
+    /// A file Slack gives no copy of is said, not given; and only the
+    /// surface's note stands in for a file, never one of the person's that
+    /// is named as it is.
+    #[tokio::test]
+    async fn a_shared_file_slack_wont_give_is_said_in_its_place() {
+        let shared = SharedFile {
+            id: "F1".into(),
+            name: "shot.png".into(),
+            mimetype: "image/png".into(),
+            size: 10,
+            url: None,
+        };
+        let why = SlackSurface::new("xoxb-test")
+            .fetch_shared(&shared, "agent", "U1")
+            .await
+            .unwrap_err();
+        assert!(why.contains("shot.png"), "{why}");
+
+        let note = note_attachment("too big to fetch");
+        let named = |name: &str| {
+            SlackFile::from(SharedFile {
+                name: name.into(),
+                ..shared.clone()
+            })
+        };
+        assert_eq!(
+            skipped_in_place_of(&named("shot.png"), &note),
+            Some("too big to fetch")
+        );
+        assert_eq!(
+            skipped_in_place_of(&named(ATTACHMENT_NOTE_FILENAME), &note),
+            None
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn rate_limit_retry_exhaustion_surfaces_typed_error_with_last_hint() {

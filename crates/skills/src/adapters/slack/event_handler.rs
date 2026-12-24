@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, Mutex};
 use tracing::{debug, warn};
 
-use workforce_common::channels::{ts_instant, ConversationVisibility, InboundEvent};
+use workforce_common::channels::{ts_instant, ConversationVisibility, InboundEvent, SharedFile};
 use workforce_common::engagement::EngagementOverrides;
 use workforce_common::persona::PersonaOverrides;
 use workforce_common::settings::{ResponseMode, SlackChannelOverride};
@@ -87,6 +87,30 @@ impl From<Value> for SlackFile {
             mimetype: text("mimetype").unwrap_or_default().to_string(),
             size: file["size"].as_u64().unwrap_or_default(),
             url_private_download: text("url_private_download").map(str::to_string),
+        }
+    }
+}
+
+impl From<SharedFile> for SlackFile {
+    fn from(file: SharedFile) -> Self {
+        Self {
+            id: file.id,
+            name: file.name,
+            mimetype: file.mimetype,
+            size: file.size,
+            url_private_download: file.url,
+        }
+    }
+}
+
+impl From<&SlackFile> for SharedFile {
+    fn from(file: &SlackFile) -> Self {
+        Self {
+            id: file.id.clone(),
+            name: file.name.clone(),
+            mimetype: file.mimetype.clone(),
+            size: file.size,
+            url: file.url_private_download.clone(),
         }
     }
 }
@@ -178,6 +202,8 @@ pub enum SlackAction {
         workspace_id: String,
         channel: String,
         deleted_ts: String,
+        /// The deletion's own ts: when it was deleted.
+        event_ts: Option<String>,
         /// Who had sent it, and the thread it was in, when Slack says.
         user: Option<String>,
         thread_ts: Option<String>,
@@ -788,6 +814,7 @@ impl SlackEventHandler {
             workspace_id: self.workspace_id.clone(),
             channel,
             deleted_ts,
+            event_ts: event.ts,
             user: was.as_ref().and_then(|m| m.user.clone()),
             thread_ts: was.and_then(|m| m.thread_ts),
         }
@@ -1002,6 +1029,39 @@ mod tests {
 
     fn seen(cap: usize) -> LruCache<String, ()> {
         LruCache::new(NonZeroUsize::new(cap).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_delete_carries_when_it_was_deleted() {
+        let action = make_handler()
+            .handle(serde_json::json!({
+                "event": {
+                    "type": "message",
+                    "subtype": "message_deleted",
+                    "channel": "D1",
+                    "ts": "20.5",
+                    "deleted_ts": "10.1",
+                    "previous_message": {
+                        "type": "message",
+                        "user": "U1",
+                        "ts": "10.1",
+                        "thread_ts": "9.0",
+                    },
+                },
+            }))
+            .await;
+        let SlackAction::MessageDeleted {
+            deleted_ts,
+            event_ts,
+            thread_ts,
+            ..
+        } = action
+        else {
+            panic!("not a delete: {action:?}");
+        };
+        assert_eq!(deleted_ts, "10.1");
+        assert_eq!(event_ts.as_deref(), Some("20.5"));
+        assert_eq!(thread_ts.as_deref(), Some("9.0"));
     }
 
     #[tokio::test]

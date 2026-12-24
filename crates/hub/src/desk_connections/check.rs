@@ -26,7 +26,12 @@ pub struct Services {
     pub github_api: String,
     pub github_web: String,
     pub linear_api: String,
+    /// Slack's Web API, whose `oauth.v2.access` and `auth.test` its sign-in
+    /// uses.
     pub slack_api: String,
+    pub slack_auth: String,
+    /// Desk's page that passes a Slack sign-in on to this hub's loopback.
+    pub slack_forward: String,
     /// `None`: `https://api.{site}`.
     pub datadog_api: Option<String>,
     pub cloudflare_api: String,
@@ -61,6 +66,8 @@ impl Services {
             github_web: "https://github.com".into(),
             linear_api: "https://api.linear.app".into(),
             slack_api: "https://slack.com/api".into(),
+            slack_auth: "https://slack.com/oauth/v2/authorize".into(),
+            slack_forward: super::app::SLACK_FORWARD.into(),
             datadog_api: None,
             cloudflare_api: workforce_skills::adapters::cloudflare::client::API.into(),
             bank_api: workforce_skills::adapters::bank::banksync::API.into(),
@@ -264,30 +271,6 @@ impl Services {
                         .unwrap_or_else(|| field(f, "email").to_string()),
                     },
                     false => refused_or_failed("Jira", status, &body, "token"),
-                }
-            }
-            "slack" => {
-                let (status, body) = answer(
-                    "Slack",
-                    http.post(format!("{}/auth.test", self.slack_api))
-                        .bearer_auth(field(f, "bot_token")),
-                )
-                .await?;
-                let v: Value = serde_json::from_str(&body).unwrap_or_default();
-                match v.get("ok").and_then(Value::as_bool) {
-                    Some(true) => Found::Works {
-                        account: account(&v, &["team", "url"]).unwrap_or_else(|| "Slack".into()),
-                    },
-                    Some(false) => match v.get("error").and_then(Value::as_str) {
-                        Some(
-                            "invalid_auth" | "not_authed" | "token_revoked" | "account_inactive",
-                        ) => Found::Refused("Slack says this token is invalid".into()),
-                        other => Found::Failed(format!(
-                            "Slack said {}",
-                            other.unwrap_or("it couldn't check the token")
-                        )),
-                    },
-                    None => refused_or_failed("Slack", status, &body, "token"),
                 }
             }
             "datadog" => {

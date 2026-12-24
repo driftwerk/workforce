@@ -24,7 +24,7 @@ const money = frame(
 describe("a widget part", () => {
   it("waits while its feed has no data, and custom code isn't drawn yet", () => {
     expect(showPart({ kind: "text", text: "summary" }, undefined)).toEqual({ kind: "waiting" });
-    expect(showPart({ kind: "custom", html: "<p/>" }, money)).toEqual({ kind: "custom" });
+    expect(showPart({ kind: "custom", html: "<p/>" }, money)).toEqual({ kind: "custom", html: "<p/>" });
   });
 
   it("names the column its feed no longer gives", () => {

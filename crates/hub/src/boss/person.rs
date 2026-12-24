@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use eyre::Result;
 use uuid::Uuid;
 use workforce_common::channels::desk::{
@@ -374,7 +375,7 @@ pub(crate) fn unseen(text: &str) -> String {
 }
 
 /// Gives the person's `words` to `c`, which its boss runs as one
-/// conversation ([`take`]), their go-on lifting what holds it back the first
+/// conversation ([`take_after`]), their go-on lifting what holds it back the first
 /// time they are kept when its boss is of this hub's Desk (`crew`): else
 /// what they are answered with.
 pub(crate) async fn spoke(
@@ -384,11 +385,34 @@ pub(crate) async fn spoke(
     c: &Conversation,
     words: Words<'_>,
 ) -> Result<(), String> {
+    spoke_after(crew, bosses, sessions, c, words, Waited::default()).await
+}
+
+/// How the person's words waited before they were given.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Waited {
+    /// When the hub had them, when they waited: a Stop the person put on
+    /// after that isn't lifted by them.
+    pub since: Option<DateTime<Utc>>,
+    /// Whether giving them was begun before and may have been cut short:
+    /// what is done the first time they are kept is done again.
+    pub again: bool,
+}
+
+/// [`spoke`], of words that `waited`.
+pub(crate) async fn spoke_after(
+    crew: Option<&CrewHub>,
+    bosses: &Bosses,
+    sessions: &dyn SessionStore,
+    c: &Conversation,
+    words: Words<'_>,
+    waited: Waited,
+) -> Result<(), String> {
     if let Some(crew) = crew {
         crew.dm_sent(&c.key.agent);
     }
     let said = words.text;
-    let new = take(bosses, sessions, c, words).await.map_err(|e| {
+    let new = take_after(bosses, sessions, c, words, waited).await.map_err(|e| {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's message to their boss wasn't kept");
         UNKEPT.to_string()
     })?;
@@ -405,16 +429,29 @@ pub(crate) async fn spoke(
     Ok(())
 }
 
-/// Gives `words` to `c`: their message kept in its DM and its archive
-/// unless there already, so the files a running turn hears of can be
-/// opened, then its `person` notice recorded, and `c` woken; the
-/// first time either is new, their Stop is lifted. Given again, nothing is
-/// kept twice, and a Stop put on since stays. Whether they were new.
+/// [`take_after`], of words given at once.
+#[cfg(test)]
 pub(crate) async fn take(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
     c: &Conversation,
     words: Words<'_>,
+) -> Result<bool> {
+    take_after(bosses, sessions, c, words, Waited::default()).await
+}
+
+/// Gives `words` to `c`: their message kept in its DM and its archive
+/// unless there already, so the files a running turn hears of can be
+/// opened, then its `person` notice recorded, and `c` woken; the
+/// first time either is new, their Stop is lifted. Given again, nothing is
+/// kept twice, and a Stop put on since stays. Whether they were
+/// new, or were being given before (`waited`).
+async fn take_after(
+    bosses: &Bosses,
+    sessions: &dyn SessionStore,
+    c: &Conversation,
+    words: Words<'_>,
+    waited: Waited,
 ) -> Result<bool> {
     let on = match words.via {
         Via::Thread(parent) if parent != words.id => {
@@ -432,12 +469,15 @@ pub(crate) async fn take(
     {
         let event = super::channels::Event::Wrote;
         super::channels::tell_main(bosses, c, event, &heard.dedupe, text).await?;
-        return Ok(shown);
+        return Ok(shown || waited.again);
     }
     let noticed = bosses.store.record(&heard).await?.is_some();
-    let new = noticed || shown;
+    let new = noticed || shown || waited.again;
     match new {
-        true => conversation::person_spoke(bosses, c).await?,
+        true => match waited.since {
+            Some(at) => conversation::person_spoke_at(bosses, c, at).await?,
+            None => conversation::person_spoke(bosses, c).await?,
+        },
         false => bosses.bus.kick(c.id).await,
     }
     Ok(new)
@@ -515,7 +555,7 @@ fn notice(conversation: Uuid, words: &Words<'_>, on: Option<&str>) -> NewNotice 
         .flatten()
         .collect::<Vec<_>>()
         .join("\n"),
-        at: chrono::Utc::now(),
+        at: Utc::now(),
     }
 }
 

@@ -4,20 +4,19 @@
 //! the conversation's notices, kept once, and its cards are answered with
 //! only what goes to the boss.
 
-use std::sync::LazyLock;
-
-use futures::future::BoxFuture;
 use uuid::Uuid;
 use workforce_common::channels::desk::DeskMark;
+use workforce_common::channels::SharedFile;
 use workforce_common::session::SessionAttachment;
 use workforce_desk::open_item::{NewItem, OpenKind, OpenState};
 use workforce_postgres::PostgresPool;
 use workforce_skills::adapters::image_view::ConversationFiles;
+use workforce_skills::adapters::slack::SlackAction;
 
 use super::conversing::{conversing, with_stores};
 use super::*;
-use crate::boss::slack::{self, Answered, Change, Heard, Post, Pressed};
-use crate::boss::store::Conversation;
+use crate::boss::slack::{self, Answered, At, Change, Heard, Post, Pressed};
+use crate::boss::store::{Conversation, NewSlackLine, SlackDone};
 use crate::boss::{BossKey, BossStore};
 use crate::serve::testing::SentToSlack;
 
@@ -27,36 +26,20 @@ const WORKSPACE: &str = "T1";
 const SLACK_USER: &str = PERSON;
 const DM: &str = "D-person-1";
 
-/// Files attached in Slack, fetched as they are after `takes`, those
-/// `missed` not at all, counting how often they are.
-#[derive(Default)]
-struct Files {
-    files: Vec<SessionAttachment>,
-    missed: Vec<String>,
-    takes: Duration,
-    fetched: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl slack::Attached for Files {
-    fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.missed.is_empty()
-    }
-
-    fn fetch(&self) -> BoxFuture<'static, slack::Fetched> {
-        let fetched = slack::Fetched {
-            files: self.files.clone(),
-            missed: self.missed.clone(),
-        };
-        let (takes, count) = (self.takes, Arc::clone(&self.fetched));
-        Box::pin(async move {
-            tokio::time::sleep(takes).await;
-            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            fetched
-        })
+/// A file attached in Slack, as Slack describes it.
+fn shared(id: &str, name: &str) -> SharedFile {
+    SharedFile {
+        id: id.into(),
+        name: name.into(),
+        mimetype: "application/octet-stream".into(),
+        size: 4,
+        url: Some(format!("https://files.example.com/{id}")),
     }
 }
 
-static NO_FILES: LazyLock<Files> = LazyLock::new(Files::default);
+fn png(name: &str) -> SessionAttachment {
+    SessionAttachment::from_bytes(name, "image/png", b"\x89PNG")
+}
 
 /// A boss whose person has it in Slack when `also_to` names `slack`,
 /// running its conversation on its Desk DM, with a Slack that keeps what
@@ -69,6 +52,8 @@ struct Slacked {
     c: Conversation,
     slack: Arc<SentToSlack>,
     raw: PostgresPool,
+    /// Ends its crew's loops, the one that sweeps and runs turns included.
+    stop: CancellationToken,
 }
 
 /// Its oversight as `runtime`, its reports posted right away, so what the
@@ -82,8 +67,10 @@ fn oversight(runtime: &str, also_to: &str) -> String {
 
 impl Slacked {
     async fn new(dir: &Path, pool: PostgresPool, store: Arc<dyn BossStore>, toml: &str) -> Self {
+        let stop = CancellationToken::new();
+        let d = desk(pool.clone(), dir).await;
         let (overseer, crew, d, _llm) =
-            overseeing_conversing(dir, pool.clone(), toml, Arc::clone(&store)).await;
+            overseeing_conversing_on(dir, d, toml, Arc::clone(&store), stop.clone()).await;
         let slack = SentToSlack::in_workspace(&overseer, WORKSPACE).await;
         let dm = overseer
             .sessions
@@ -103,6 +90,7 @@ impl Slacked {
             c,
             slack,
             raw: pool,
+            stop,
         }
     }
 
@@ -148,11 +136,13 @@ impl Slacked {
         slack::heard(
             &self.overseer,
             Heard {
-                workspace: WORKSPACE,
-                channel: DM,
-                thread,
+                at: At {
+                    workspace: WORKSPACE,
+                    channel: DM,
+                    thread,
+                    user,
+                },
                 ts,
-                user,
                 change,
             },
         )
@@ -305,22 +295,22 @@ async fn the_persons_slack_files_reach_the_boss_in_order_with_their_words() {
         .await;
         s.tell("Ticket 3 is merged.").await;
         let thread = s.thread().await;
-        let attached = Files {
-            files: vec![
-                SessionAttachment::from_bytes("shot.png", "image/png", b"\x89PNG"),
-                SessionAttachment::from_bytes("figures.csv", "text/csv", b"a,b\n1,2"),
-            ],
-            missed: vec!["The user attached `clip.mov`, but it was not downloaded.".into()],
-            takes: Duration::from_millis(300),
-            ..Files::default()
-        };
+        s.slack.give_file("F1", png("shot.png"));
+        let figures = SessionAttachment::from_bytes("figures.csv", "text/csv", b"a,b\n1,2");
+        s.slack.give_file("F2", figures);
+        let attached = [
+            shared("F1", "shot.png"),
+            shared("F2", "figures.csv"),
+            shared("F3", "clip.mov"),
+        ];
+        s.slack.hold_files(true);
         let with_files = Change::Wrote {
             text: "see attached",
             files: &attached,
         };
         let then = Change::Wrote {
             text: "what's wrong in it?",
-            files: &*NO_FILES,
+            files: &[],
         };
 
         assert_eq!(
@@ -331,6 +321,8 @@ async fn the_persons_slack_files_reach_the_boss_in_order_with_their_words() {
             s.heard(&thread, "9.4", SLACK_USER, then).await,
             Some(Ok(()))
         );
+        assert!(s.persons().await.is_empty(), "it waits behind the files");
+        s.slack.hold_files(false);
         let said = eventually("both given", async || {
             Some(s.persons().await).filter(|said| said.len() == 2)
         })
@@ -393,7 +385,7 @@ async fn the_persons_slack_files_reach_the_boss_in_order_with_their_words() {
         );
         let after = Change::Wrote {
             text: "any news?",
-            files: &*NO_FILES,
+            files: &[],
         };
         assert_eq!(
             s.heard(&thread, "9.5", SLACK_USER, after).await,
@@ -404,11 +396,7 @@ async fn the_persons_slack_files_reach_the_boss_in_order_with_their_words() {
         })
         .await;
         assert_eq!(said.len(), 3, "sent again, given once: {said:?}");
-        assert_eq!(
-            attached.fetched.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "fetched once"
-        );
+        assert_eq!(s.slack.fetches(), ["F1", "F2", "F3"], "fetched once");
         assert_eq!(s.rows(&id).len(), 1, "shown once");
     })
     .await;
@@ -429,7 +417,7 @@ async fn the_persons_slack_words_edits_and_deletes_are_each_one_notice() {
         let thread = s.thread().await;
         let wrote = Change::Wrote {
             text: "Matt owns that fix, don't build your own.",
-            files: &*NO_FILES,
+            files: &[],
         };
 
         for _ in 0..2 {
@@ -508,7 +496,8 @@ async fn the_persons_slack_words_edits_and_deletes_are_each_one_notice() {
 
         for _ in 0..2 {
             assert_eq!(
-                s.heard(&thread, "9.1", SLACK_USER, Change::Deleted).await,
+                s.heard(&thread, "9.1", SLACK_USER, Change::Deleted { at: "9.8" })
+                    .await,
                 Some(Ok(()))
             );
         }
@@ -735,20 +724,24 @@ async fn a_thread_is_let_go_once_when_its_person_no_longer_has_the_boss_in_slack
         write_config(&s.overseer, &oversight("\"conversation\"", "\"desk\""));
         let wrote = Change::Wrote {
             text: "How is it going?",
-            files: &*NO_FILES,
+            files: &[],
         };
         for _ in 0..2 {
             assert_eq!(s.heard(&thread, "9.1", SLACK_USER, wrote).await, None);
         }
-        let told: Vec<_> = s
-            .slack
-            .sent()
-            .into_iter()
-            .filter(|(_, t, text)| {
-                t.as_deref() == Some(thread.as_str())
-                    && text.contains("no longer our Desk conversation")
-            })
-            .collect();
+        let told = eventually("told", async || {
+            let told: Vec<_> = s
+                .slack
+                .sent()
+                .into_iter()
+                .filter(|(_, t, text)| {
+                    t.as_deref() == Some(thread.as_str())
+                        && text.contains("no longer our Desk conversation")
+                })
+                .collect();
+            (!told.is_empty()).then_some(told)
+        })
+        .await;
         assert_eq!(told.len(), 1, "told once: {told:?}");
         assert_eq!(s.store.slack_thread(s.c.id).await.unwrap(), None);
         assert!(s.persons().await.is_empty());
@@ -850,7 +843,7 @@ async fn the_persons_go_on_in_slack_lifts_a_limits_pause_as_in_the_dm() {
         s.store.pause(s.c.id, PauseWhy::Limit, None).await.unwrap();
         let go_on = Change::Wrote {
             text: "Go on.",
-            files: &*NO_FILES,
+            files: &[],
         };
         assert_eq!(
             s.heard(&thread, "9.1", SLACK_USER, go_on).await,
@@ -916,16 +909,18 @@ async fn a_channel_tells_the_person_in_a_slack_thread_of_its_own() {
         let before = s.store.now().await.unwrap();
         let wrote = Change::Wrote {
             text: "Semicolons for DE.",
-            files: &*NO_FILES,
+            files: &[],
         };
         let heard = slack::heard(
             &s.overseer,
             Heard {
-                workspace: WORKSPACE,
-                channel: DM,
-                thread: &ts,
+                at: At {
+                    workspace: WORKSPACE,
+                    channel: DM,
+                    thread: &ts,
+                    user: SLACK_USER,
+                },
                 ts: "9.2",
-                user: SLACK_USER,
                 change: wrote,
             },
         )
@@ -977,6 +972,870 @@ async fn a_channel_tells_the_person_in_a_slack_thread_of_its_own() {
         assert!(
             in_main[0].2.starts_with("#Billing export · "),
             "{in_main:?}"
+        );
+    })
+    .await;
+}
+
+/// How something waiting in the conversation's Slack line stands.
+#[derive(Debug, PartialEq)]
+struct Waits {
+    key: String,
+    tries: i32,
+    held: bool,
+    unreached: bool,
+}
+
+/// What of a restart, a redeploy and a second hub the line outlives.
+impl Slacked {
+    /// A hub whose boss has its thread open, its loops stopped so nothing
+    /// but the test gives what waits or takes what was given; and the thread.
+    async fn quiet(dir: &Path, pool: PostgresPool, store: Arc<dyn BossStore>) -> (Self, String) {
+        let s = Self::new(
+            dir,
+            pool,
+            store,
+            &oversight("\"conversation\"", "\"slack\""),
+        )
+        .await;
+        s.tell("Ticket 3 is merged.").await;
+        let thread = s.thread().await;
+        s.stop.cancel();
+        (s, thread)
+    }
+
+    /// Another hub of the same install, started now, its loops stopped too.
+    async fn another(&self, dir: &Path) -> Self {
+        let other = Self::new(
+            dir,
+            self.raw.clone(),
+            Arc::clone(&self.store),
+            &oversight("\"conversation\"", "\"slack\""),
+        )
+        .await;
+        other.stop.cancel();
+        assert_eq!(other.c.id, self.c.id, "the same conversation");
+        other
+    }
+
+    /// What this hub's sweep does with what waits, in the tasks returned.
+    async fn sweeps(&self) -> Vec<tokio::task::JoinHandle<()>> {
+        slack::sweep(
+            &self.crew,
+            self.crew.bosses().unwrap(),
+            chrono::Duration::zero(),
+        )
+        .await
+    }
+
+    async fn sql(&self, sql: &str) -> u64 {
+        let db = self.raw.get().await.unwrap();
+        db.execute(sql, &[&self.c.id]).await.unwrap()
+    }
+
+    /// Ends whatever claim is held, as a hub that died leaves it to lapse.
+    async fn lapse(&self) {
+        let lapsed = "UPDATE boss.slack_line SET held_until = now() - interval '1 second' \
+                      WHERE conversation = $1 AND held_until IS NOT NULL";
+        assert_eq!(self.sql(lapsed).await, 1, "one claim held");
+    }
+
+    /// What waits, in the order it is given.
+    async fn waits(&self) -> Vec<Waits> {
+        self.raw
+            .get()
+            .await
+            .unwrap()
+            .query(
+                "SELECT key, tries, held_until IS NOT NULL, unfetched_since IS NOT NULL \
+                 FROM boss.slack_line WHERE conversation = $1 ORDER BY said_at, id",
+                &[&self.c.id],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| Waits {
+                key: r.get(0),
+                tries: r.get(1),
+                held: r.get(2),
+                unreached: r.get(3),
+            })
+            .collect()
+    }
+
+    async fn wrote(&self, thread: &str, ts: &str, text: &str, files: &[SharedFile]) {
+        let wrote = Change::Wrote { text, files };
+        assert_eq!(
+            self.heard(thread, ts, SLACK_USER, wrote).await,
+            Some(Ok(()))
+        );
+    }
+
+    async fn edited(&self, thread: &str, ts: &str, text: &str, at: &str) {
+        let edited = Change::Edited { text, at };
+        assert_eq!(
+            self.heard(thread, ts, SLACK_USER, edited).await,
+            Some(Ok(()))
+        );
+    }
+
+    async fn deleted(&self, thread: &str, ts: &str, at: &str) {
+        let deleted = Change::Deleted { at };
+        assert_eq!(
+            self.heard(thread, ts, SLACK_USER, deleted).await,
+            Some(Ok(()))
+        );
+    }
+
+    /// The person's notices once there are `n`, and nothing waits.
+    async fn all_given(&self, n: usize) -> Vec<String> {
+        eventually("all given", async || {
+            let said = self.persons().await;
+            (said.len() >= n && self.waits().await.is_empty()).then_some(said)
+        })
+        .await
+    }
+
+    /// The actions Slack's sockets give, dealt with by this hub's loops.
+    fn dispatching(&self) -> Dispatching {
+        let (actions, rx) = tokio::sync::mpsc::channel(16);
+        let finish = CancellationToken::new();
+        let surface: Arc<dyn workforce_common::channels::ChannelSurface> = self.slack.clone();
+        let loops = crate::slack_manager::spawn_slack_dispatch_loop(
+            rx,
+            actions.clone(),
+            Arc::clone(&self.crew.state.registry),
+            HashMap::new(),
+            vec![Arc::clone(&surface)],
+            Vec::new(),
+            HashMap::new(),
+            HashMap::from([(WORKSPACE.to_string(), surface)]),
+            None,
+            workforce_common::sentinel_config::SentinelConfig {
+                owner_slack_ids: vec![SLACK_USER.into()],
+                ..Default::default()
+            },
+            HashMap::new(),
+            self.crew.stopping().clone(),
+            crate::access_gate::AccessGate::new(HashMap::new()),
+            workforce_common::settings::DmRoutingConfig {
+                default_agent: Some("desk".into()),
+                ..Default::default()
+            },
+            Arc::new(crate::channel_coordinator::ChannelCoordinator::new(
+                Vec::new(),
+            )),
+            None,
+            None,
+            None,
+            HashMap::new(),
+            finish.clone(),
+        );
+        Dispatching {
+            actions,
+            finish,
+            loops,
+        }
+    }
+}
+
+/// A hub's Slack loops, and what feeds them.
+struct Dispatching {
+    actions: tokio::sync::mpsc::Sender<SlackAction>,
+    finish: CancellationToken,
+    loops: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Dispatching {
+    /// Ends the loops as the sockets closing does, what was sent dealt with.
+    async fn finish(self) {
+        self.finish.cancel();
+        for ended in futures::future::join_all(self.loops).await {
+            ended.unwrap();
+        }
+    }
+}
+
+fn typed(thread: Option<&str>, ts: &str, text: &str) -> SlackAction {
+    SlackAction::ProcessMessage {
+        workspace_id: WORKSPACE.into(),
+        session_key: format!("slack:{WORKSPACE}:{DM}"),
+        user: SLACK_USER.into(),
+        text: text.into(),
+        raw_text: text.into(),
+        body: text.into(),
+        shared: Vec::new(),
+        channel: DM.into(),
+        thread_ts: thread.map(str::to_string),
+        message_ts: Some(ts.into()),
+        is_dm: true,
+        is_mentioned: true,
+        system_prompt: None,
+        channel_display_name: None,
+        files: Vec::new(),
+    }
+}
+
+fn changed(thread: &str, ts: &str, text: &str, at: &str) -> SlackAction {
+    SlackAction::MessageChanged {
+        workspace_id: WORKSPACE.into(),
+        channel: DM.into(),
+        user: SLACK_USER.into(),
+        old_text: "as it was".into(),
+        new_text: text.into(),
+        message_ts: ts.into(),
+        thread_ts: Some(thread.into()),
+        edit_ts: Some(at.into()),
+    }
+}
+
+fn removed(thread: &str, ts: &str, at: &str) -> SlackAction {
+    SlackAction::MessageDeleted {
+        workspace_id: WORKSPACE.into(),
+        channel: DM.into(),
+        deleted_ts: ts.into(),
+        event_ts: Some(at.into()),
+        user: Some(SLACK_USER.into()),
+        thread_ts: Some(thread.into()),
+    }
+}
+
+/// Asserts `said` is each of `parts`, in order, and nothing else.
+fn in_order(said: &[String], parts: &[&str]) {
+    assert_eq!(said.len(), parts.len(), "once each: {said:#?}");
+    for (said, part) in said.iter().zip(parts) {
+        assert!(said.contains(part), "{part:?} in {said:?}");
+    }
+}
+
+/// A hub dies while it downloads a file, a message, an edit and a delete
+/// waiting behind it: the hub started after it gives all four, in the order
+/// the person did them, once each, whatever the dead one still tries.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waits_behind_a_download_outlives_the_hub_downloading_it() {
+    with_stores(|pool, store| async move {
+        crate::desk_attachments::tests::store();
+        let dir = tempfile::tempdir().unwrap();
+        let (a, thread) = Slacked::quiet(dir.path(), pool, store).await;
+        a.slack.hold_files(true);
+        a.wrote(&thread, "9.1", "see attached", &[shared("F1", "shot.png")])
+            .await;
+        a.wrote(&thread, "9.2", "ignore the footer", &[]).await;
+        a.edited(&thread, "9.1", "see the attached shot", "9.3")
+            .await;
+        a.deleted(&thread, "9.2", "9.4").await;
+        eventually("the download begun", async || {
+            (a.slack.fetches() == ["F1"]).then_some(())
+        })
+        .await;
+        assert!(a.persons().await.is_empty(), "nothing goes ahead of it");
+        assert_eq!(a.waits().await.len(), 4);
+
+        let b = a.another(dir.path()).await;
+        b.slack.give_file("F1", png("shot.png"));
+        b.sweeps().await;
+        assert!(b.slack.fetches().is_empty(), "while the claim holds");
+        a.lapse().await;
+        b.sweeps().await;
+        let said = b.all_given(4).await;
+        let order = [
+            "see attached",
+            "ignore the footer",
+            "see the attached shot",
+            "deleted a message",
+        ];
+        in_order(&said, &order);
+        assert!(said[0].contains("shot.png"), "with its file: {said:?}");
+
+        a.slack.hold_files(false);
+        b.wrote(&thread, "9.1", "see attached", &[shared("F1", "shot.png")])
+            .await;
+        b.wrote(&thread, "9.5", "any news?", &[]).await;
+        let said = b.all_given(5).await;
+        in_order(&said[..4], &order);
+        assert!(said[4].contains("any news?"), "{said:?}");
+        assert_eq!(b.slack.fetches(), ["F1"], "sent again, not fetched again");
+    })
+    .await;
+}
+
+/// Two hubs hear parts of one conversation, as while one takes over from
+/// another: the order is the person's, whichever hub heard what.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_hubs_give_what_each_heard_in_the_persons_order() {
+    with_stores(|pool, store| async move {
+        crate::desk_attachments::tests::store();
+        let dir = tempfile::tempdir().unwrap();
+        let (a, thread) = Slacked::quiet(dir.path(), pool, store).await;
+        let b = a.another(dir.path()).await;
+        a.slack.give_file("F1", png("shot.png"));
+        a.slack.hold_files(true);
+        a.wrote(&thread, "9.1", "see attached", &[shared("F1", "shot.png")])
+            .await;
+        b.deleted(&thread, "9.2", "9.4").await;
+        a.edited(&thread, "9.2", "ignore the header", "9.3").await;
+        b.wrote(&thread, "9.2", "ignore the footer", &[]).await;
+        b.sweeps().await;
+        assert!(b.persons().await.is_empty(), "nothing goes ahead of it");
+
+        a.slack.hold_files(false);
+        in_order(
+            &a.all_given(4).await,
+            &[
+                "see attached",
+                "ignore the footer",
+                "ignore the header",
+                "deleted a message",
+            ],
+        );
+        assert!(b.slack.fetches().is_empty(), "fetched by one hub");
+    })
+    .await;
+}
+
+/// A hub told to stop lets go of what it is downloading, its try not
+/// counted, and still keeps what Slack gives it, for another hub to give.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_hub_leaves_what_waits_to_another() {
+    with_stores(|pool, store| async move {
+        crate::desk_attachments::tests::store();
+        let dir = tempfile::tempdir().unwrap();
+        let (a, thread) = Slacked::quiet(dir.path(), pool, store).await;
+        a.slack.hold_files(true);
+        a.wrote(&thread, "9.1", "see attached", &[shared("F1", "shot.png")])
+            .await;
+        eventually("the download begun", async || {
+            (a.slack.fetches() == ["F1"]).then_some(())
+        })
+        .await;
+        let dispatching = a.dispatching();
+        a.crew.stopping().cancel();
+        dispatching
+            .actions
+            .send(typed(Some(&thread), "9.2", "and the footer"))
+            .await
+            .unwrap();
+        dispatching
+            .actions
+            .send(typed(None, "9.3", "an ordinary message"))
+            .await
+            .unwrap();
+        dispatching.finish().await;
+        let waits = eventually("let go", async || {
+            Some(a.waits().await).filter(|w| w.iter().all(|w| !w.held))
+        })
+        .await;
+        let left = |ts: &str| Waits {
+            key: format!("{WORKSPACE}:{DM}:{ts}"),
+            tries: 0,
+            held: false,
+            unreached: false,
+        };
+        assert_eq!(waits, [left("9.1"), left("9.2")]);
+        a.sweeps().await;
+        assert!(a.persons().await.is_empty());
+
+        let b = a.another(dir.path()).await;
+        b.slack.give_file("F1", png("shot.png"));
+        b.sweeps().await;
+        in_order(&b.all_given(2).await, &["see attached", "and the footer"]);
+    })
+    .await;
+}
+
+/// The loops that deal with Slack's events finish all they were sent when
+/// the sockets close, as when another hub takes them over.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_received_before_the_sockets_closed_are_all_given() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, thread) = Slacked::quiet(dir.path(), pool, store).await;
+        let dispatching = s.dispatching();
+        for action in [
+            typed(Some(&thread), "9.1", "ignore the footer"),
+            changed(&thread, "9.1", "ignore the header", "9.2"),
+            removed(&thread, "9.1", "9.3"),
+        ] {
+            dispatching.actions.send(action).await.unwrap();
+        }
+        dispatching.finish().await;
+        in_order(
+            &s.all_given(3).await,
+            &[
+                "ignore the footer",
+                "ignore the header",
+                "deleted a message",
+            ],
+        );
+    })
+    .await;
+}
+
+/// While a boss's agent isn't live on a hub, as while it restarts, what
+/// its person does is kept all the same, in no hub's memory: they are told
+/// when it isn't coming back soon, and it is all given once it is live.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_done_while_the_agent_starts_waits_for_it() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, thread) = Slacked::quiet(dir.path(), pool.clone(), Arc::clone(&store)).await;
+        s.crew.stopping().cancel();
+        s.wrote(&thread, "9.1", "ignore the footer", &[]).await;
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (scout, _llm) = agent(elsewhere.path(), "scout", "ok").await;
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let crew = CrewHub::start(
+            hub_with(
+                std::slice::from_ref(&scout),
+                Some(crate::boss::Bosses::local(Arc::clone(&store))),
+            ),
+            desk(pool, elsewhere.path()).await,
+            FAST,
+            stop,
+        );
+        let registry = Arc::clone(&crew.state.registry);
+        registry.begin_loading(&AgentConfig {
+            id: "desk".into(),
+            ..Default::default()
+        });
+        let (overseer, _llm) = agent(dir.path(), "desk", "ok").await;
+        write_config(&overseer, &oversight("\"conversation\"", "\"slack\""));
+        let restarting = Slacked {
+            slack: SentToSlack::in_workspace(&overseer, WORKSPACE).await,
+            overseer: Arc::clone(&overseer),
+            crew,
+            ..s
+        };
+        for swept in restarting.sweeps().await {
+            swept.await.unwrap();
+        }
+        let dispatching = restarting.dispatching();
+        for action in [
+            changed(&thread, "9.1", "ignore the header", "9.2"),
+            removed(&thread, "9.1", "9.3"),
+            typed(Some(&thread), "9.4", "start again"),
+        ] {
+            dispatching.actions.send(action).await.unwrap();
+        }
+        let waits = eventually("all kept", async || {
+            Some(restarting.waits().await).filter(|w| w.len() == 4)
+        })
+        .await;
+        assert!(waits.iter().all(|w| w.tries == 0), "left: {waits:?}");
+        assert!(restarting.persons().await.is_empty());
+        assert!(restarting.slack.sent().is_empty(), "it is starting");
+
+        let config = AgentConfig {
+            id: "desk".into(),
+            ..Default::default()
+        };
+        // Not told while another hub, whose boss is live, is giving it.
+        let (other, hold) = (Uuid::new_v4(), Duration::from_secs(60));
+        let taken = restarting
+            .store
+            .take_line(restarting.c.id, other, hold)
+            .await
+            .unwrap()
+            .unwrap();
+        let long_ago = "UPDATE boss.slack_line SET taken_in_at = now() - interval '1 minute' \
+                        WHERE conversation = $1";
+        assert_eq!(restarting.sql(long_ago).await, 4);
+        registry.load_failed(&config, "its folder is gone".into());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(restarting.slack.sent().is_empty(), "being given elsewhere");
+        // Nor while it is new, however long the boss has been waited for:
+        // another hub may be about to give it. Looked at every 5 seconds.
+        let new = "UPDATE boss.slack_line SET taken_in_at = now() + interval '1 hour' \
+                   WHERE conversation = $1";
+        assert_eq!(restarting.sql(new).await, 4);
+        let left = restarting.store.leave_line(taken.id, other, false).await;
+        assert!(left.unwrap());
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(restarting.slack.sent().is_empty(), "not waiting for long");
+        assert_eq!(restarting.sql(long_ago).await, 4);
+        eventually("told it isn't back", async || {
+            (!restarting.slack.sent().is_empty()).then_some(())
+        })
+        .await;
+        let (_, on, text) = restarting.slack.sent().remove(0);
+        assert_eq!(on.as_deref(), Some(thread.as_str()));
+        assert!(text.contains("reaches it once it is back"), "{text}");
+
+        registry.begin_loading(&config);
+        dispatching
+            .actions
+            .send(typed(Some(&thread), "9.5", "and hurry"))
+            .await
+            .unwrap();
+        eventually("kept too", async || {
+            (restarting.waits().await.len() == 5).then_some(())
+        })
+        .await;
+        registry.insert("desk", overseer);
+        in_order(
+            &restarting.all_given(5).await,
+            &[
+                "ignore the footer",
+                "ignore the header",
+                "deleted a message",
+                "start again",
+                "and hurry",
+            ],
+        );
+        let sent = restarting.slack.sent();
+        assert_eq!(sent.len(), 1, "told once: {sent:?}");
+
+        // Gone again, though nothing was done while it was back.
+        restarting.crew.state.registry.remove("desk").unwrap();
+        restarting
+            .crew
+            .state
+            .registry
+            .load_failed(&config, "its folder is gone".into());
+        dispatching
+            .actions
+            .send(typed(Some(&thread), "9.6", "still there?"))
+            .await
+            .unwrap();
+        eventually("told of this time too", async || {
+            (restarting.slack.sent().len() == 2).then_some(())
+        })
+        .await;
+    })
+    .await;
+}
+
+/// A file that can't be fetched after a restart, or whose fetching never
+/// ends, leaves the boss the person's words, and a note that it is missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_not_fetched_after_a_restart_is_said_with_the_words() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, thread) = Slacked::quiet(dir.path(), pool, store).await;
+        a.crew.stopping().cancel();
+        a.wrote(&thread, "9.1", "see attached", &[shared("F1", "shot.png")])
+            .await;
+        let b = a.another(dir.path()).await;
+        b.sweeps().await;
+        let said = b.all_given(1).await;
+        assert!(said[0].contains("see attached"), "{said:?}");
+        assert!(
+            said[0].contains("`shot.png`, but it was not downloaded"),
+            "{said:?}"
+        );
+
+        a.wrote(&thread, "9.2", "and this one", &[shared("F2", "log.txt")])
+            .await;
+        let thrice = "UPDATE boss.slack_line SET fetches = 3 WHERE conversation = $1";
+        assert_eq!(b.sql(thrice).await, 1);
+        b.sweeps().await;
+        let said = b.all_given(2).await;
+        assert!(said[1].contains("and this one"), "{said:?}");
+        assert!(said[1].contains("after several tries"), "{said:?}");
+        assert_eq!(b.slack.fetches(), ["F1"], "not tried a fourth time");
+    })
+    .await;
+}
+
+/// A hub whose Slack isn't up yet leaves a message with files as it was,
+/// however long ago it was sent, and gives it whole once Slack is; only
+/// when Slack stays away is it given without them.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_wait_for_slack_to_come_up() {
+    with_stores(|pool, store| async move {
+        crate::desk_attachments::tests::store();
+        let dir = tempfile::tempdir().unwrap();
+        let (a, thread) = Slacked::quiet(dir.path(), pool, store).await;
+        a.crew.stopping().cancel();
+        let b = a.another(dir.path()).await;
+        let key = workforce_common::channels::SurfaceKey::workspace("slack", WORKSPACE);
+        b.overseer.surface_registry.write().await.deregister(&key);
+        a.wrote(&thread, "9.1", "see attached", &[shared("F1", "shot.png")])
+            .await;
+        let long_ago = "UPDATE boss.slack_line SET taken_in_at = now() - interval '1 day' \
+                        WHERE conversation = $1";
+        assert_eq!(b.sql(long_ago).await, 1);
+        let left =
+            async || Some(b.waits().await).filter(|w| w.iter().any(|w| w.unreached && !w.held));
+        b.sweeps().await;
+        let waits = eventually("left", &left).await;
+        assert_eq!(waits[0].tries, 0, "not counted");
+        assert!(b.persons().await.is_empty());
+
+        let slack = SentToSlack::in_workspace(&b.overseer, WORKSPACE).await;
+        slack.give_file("F1", png("shot.png"));
+        b.sweeps().await;
+        let said = b.all_given(1).await;
+        assert!(said[0].contains("shot.png"), "{said:?}");
+        assert!(!said[0].contains("not seen it"), "{said:?}");
+
+        b.overseer.surface_registry.write().await.deregister(&key);
+        a.wrote(&thread, "9.2", "and this one", &[shared("F2", "log.txt")])
+            .await;
+        b.sweeps().await;
+        eventually("left", &left).await;
+        let gone = "UPDATE boss.slack_line SET unfetched_since = now() - interval '11 minutes' \
+                    WHERE conversation = $1";
+        assert_eq!(b.sql(gone).await, 1);
+        b.sweeps().await;
+        let said = b.all_given(2).await;
+        assert!(said[1].contains("and this one"), "{said:?}");
+        assert!(said[1].contains("no Slack workspace could fetch it"));
+    })
+    .await;
+}
+
+/// A hub that died once the person's words were shown, before their boss
+/// was told: the next tells it, with the files their row kept, what was
+/// said of the others, and their Stop lifted, unless they pressed it since.
+#[tokio::test(flavor = "multi_thread")]
+async fn words_shown_but_not_given_when_a_hub_died_are_given_whole() {
+    use crate::boss::store::PauseWhy;
+
+    with_stores(|pool, store| async move {
+        crate::desk_attachments::tests::store();
+        let dir = tempfile::tempdir().unwrap();
+        let (s, thread) = Slacked::quiet(dir.path(), pool, store).await;
+        s.slack.give_file("F1", png("shot.png"));
+        let files = [shared("F1", "shot.png"), shared("F2", "clip.mov")];
+        s.wrote(&thread, "9.1", "see attached", &files).await;
+        s.all_given(1).await;
+        let fetched = s.slack.fetches();
+        let paused = async || {
+            let c = s.store.conversation(s.c.id).await.unwrap().unwrap();
+            c.pause.map(|p| p.why)
+        };
+
+        let left = |ts: &str| {
+            let id = format!("{WORKSPACE}:{DM}:{ts}");
+            NewSlackLine {
+                conversation: s.c.id,
+                key: id.clone(),
+                said_at: chrono::Utc::now(),
+                workspace: WORKSPACE.into(),
+                channel: DM.into(),
+                thread: thread.clone(),
+                done: SlackDone::Wrote {
+                    id,
+                    text: "see attached".into(),
+                    files: files.to_vec(),
+                },
+            }
+        };
+        for pressed_since in [false, true] {
+            // As the hub that died left it: the row and what was said of
+            // the files kept, the notice not, and its claim lapsed.
+            let untold = "DELETE FROM boss.inbox WHERE conversation = $1 AND source = 'slack'";
+            assert_eq!(s.sql(untold).await, 1);
+            if !pressed_since {
+                s.store.pause(s.c.id, PauseWhy::Stop, None).await.unwrap();
+            }
+            assert!(s.store.put_line(&left("9.1")).await.unwrap());
+            let (died, hold) = (Uuid::new_v4(), Duration::from_secs(60));
+            let taken = s
+                .store
+                .take_line(s.c.id, died, hold)
+                .await
+                .unwrap()
+                .unwrap();
+            let missed = ["`clip.mov` was not downloaded.".to_string()];
+            assert!(s
+                .store
+                .note_line(taken.id, died, &missed, None)
+                .await
+                .unwrap());
+            if pressed_since {
+                s.store.pause(s.c.id, PauseWhy::Stop, None).await.unwrap();
+            }
+            s.lapse().await;
+
+            s.sweeps().await;
+            let said = s.all_given(1).await;
+            assert!(said[0].contains("see attached"), "{said:?}");
+            assert!(said[0].contains(r#""shot.png""#), "{said:?}");
+            assert!(said[0].contains("`clip.mov` was not"), "{said:?}");
+            let stopped = pressed_since.then_some(PauseWhy::Stop);
+            assert_eq!(paused().await, stopped);
+        }
+
+        // One that died before the row was kept left what it had fetched.
+        let shot = crate::boss::person::kept(
+            s.overseer.sessions.as_ref(),
+            &s.c,
+            &format!("{WORKSPACE}:{DM}:9.1"),
+        )
+        .unwrap();
+        assert_eq!(shot.len(), 1, "{shot:?}");
+        assert!(s.store.put_line(&left("9.2")).await.unwrap());
+        let (died, hold) = (Uuid::new_v4(), Duration::from_secs(60));
+        let taken = s
+            .store
+            .take_line(s.c.id, died, hold)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(s
+            .store
+            .note_line(taken.id, died, &[], Some(&shot))
+            .await
+            .unwrap());
+        s.lapse().await;
+        s.sweeps().await;
+        let said = s.all_given(2).await;
+        assert!(said[1].contains(r#""shot.png""#), "{said:?}");
+
+        assert_eq!(s.slack.fetches(), fetched, "nothing fetched again");
+        assert_eq!(s.rows(&format!("{WORKSPACE}:{DM}:9.1")).len(), 1);
+    })
+    .await;
+}
+
+/// What can never be given doesn't hold up what follows for good, nor does
+/// it go unsaid: its person is told, and it waits until Slack took that.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_cant_be_given_is_told_to_the_person_before_it_goes() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, thread) = Slacked::quiet(dir.path(), pool, store).await;
+        let stopping = s.another(dir.path()).await;
+        stopping.crew.stopping().cancel();
+        stopping
+            .wrote(&thread, "9.1", "ignore the footer", &[])
+            .await;
+        let failed = "UPDATE boss.slack_line SET tries = 6, \
+                      taken_in_at = now() - interval '2 hours' WHERE conversation = $1";
+        assert_eq!(s.sql(failed).await, 1);
+
+        s.slack.refuse(true);
+        s.sweeps().await;
+        eventually("Slack refused it", async || {
+            (s.slack.refused() == 1).then_some(())
+        })
+        .await;
+        assert_eq!(s.waits().await.len(), 1, "it stays");
+        s.slack.refuse(false);
+        s.lapse().await;
+        s.sweeps().await;
+        assert!(s.all_given(0).await.is_empty(), "not given");
+        assert_eq!(s.slack.refused(), 1);
+        let told = s.slack.sent().pop().unwrap();
+        assert_eq!(told.1.as_deref(), Some(thread.as_str()));
+        assert!(told.2.contains("send it again"), "{told:?}");
+        assert!(told.2.contains("ignore the footer"), "{told:?}");
+
+        stopping.wrote(&thread, "9.2", "and the header", &[]).await;
+        write_config(&s.overseer, &oversight("\"classic\"", "\"slack\""));
+        s.sweeps().await;
+        assert!(s.all_given(0).await.is_empty(), "no longer its boss's");
+        let told = s.slack.sent().pop().unwrap();
+        assert!(told.2.contains("no longer has this"), "{told:?}");
+        assert!(told.2.contains("and the header"), "{told:?}");
+
+        write_config(&s.overseer, &oversight("\"conversation\"", "\"slack\""));
+        stopping.wrote(&thread, "9.3", "and the logo", &[]).await;
+        let untold = "UPDATE boss.slack_line SET tries = 6, \
+                      taken_in_at = now() - interval '2 days' WHERE conversation = $1";
+        assert_eq!(s.sql(untold).await, 1);
+        stopping.wrote(&thread, "9.4", "any news?", &[]).await;
+        s.slack.refuse(true);
+        s.sweeps().await;
+        in_order(&s.all_given(1).await, &["any news?"]);
+    })
+    .await;
+}
+
+/// A boss whose config can't be read as a hub starts isn't one that no
+/// longer has the conversation: what waits stays until it can be.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waits_stays_while_its_boss_s_config_cant_be_read() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, thread) = Slacked::quiet(dir.path(), pool, store).await;
+        a.crew.stopping().cancel();
+        a.wrote(&thread, "9.1", "ignore the footer", &[]).await;
+        let b = a.another(dir.path()).await;
+        let config = workforce_common::config_files::WORKSPACE_CONFIG;
+        std::fs::write(b.overseer.workspace.join(config), "[[").unwrap();
+        b.crew.reads.forget_all();
+        for swept in b.sweeps().await {
+            swept.await.unwrap();
+        }
+        assert_eq!(b.waits().await.len(), 1, "it stays");
+        assert!(b.slack.sent().is_empty(), "{:?}", b.slack.sent());
+
+        write_config(&b.overseer, &oversight("\"conversation\"", "\"slack\""));
+        b.sweeps().await;
+        in_order(&b.all_given(1).await, &["ignore the footer"]);
+    })
+    .await;
+}
+
+/// An identity store that can't be read.
+struct Unreadable;
+
+impl workforce_identity::store::IdentityStore for Unreadable {
+    fn create(&self, _: &workforce_identity::types::Identity) -> eyre::Result<()> {
+        eyre::bail!("the store is down")
+    }
+    fn get_by_id(&self, _: Uuid) -> eyre::Result<Option<workforce_identity::types::Identity>> {
+        eyre::bail!("the store is down")
+    }
+    fn get_by_email(&self, _: &str) -> eyre::Result<Option<workforce_identity::types::Identity>> {
+        eyre::bail!("the store is down")
+    }
+    fn get_by_linked_id(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> eyre::Result<Option<workforce_identity::types::Identity>> {
+        eyre::bail!("the store is down")
+    }
+    fn update(&self, _: &workforce_identity::types::Identity) -> eyre::Result<()> {
+        eyre::bail!("the store is down")
+    }
+    fn delete(&self, _: Uuid) -> eyre::Result<()> {
+        eyre::bail!("the store is down")
+    }
+    fn list(
+        &self,
+        _: &workforce_identity::store::IdentityFilter,
+    ) -> eyre::Result<Vec<workforce_identity::types::Identity>> {
+        eyre::bail!("the store is down")
+    }
+    fn count_filtered(&self, _: &workforce_identity::store::IdentityFilter) -> eyre::Result<usize> {
+        eyre::bail!("the store is down")
+    }
+}
+
+/// Whose thread it is can't be read just now: the person is asked to say it
+/// again, never taken for someone else, whose edit or delete is no boss's.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_done_while_its_person_cant_be_read_is_said_not_to_be_kept() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, thread) = Slacked::quiet(dir.path(), pool, store).await;
+        let known = "UPDATE boss.conversations SET person = gen_random_uuid()::text WHERE id = $1";
+        assert_eq!(s.sql(known).await, 1);
+        s.overseer.set_identity_store(Arc::new(Unreadable));
+
+        let deleted = Change::Deleted { at: "9.2" };
+        let heard = s.heard(&thread, "9.1", SLACK_USER, deleted).await;
+        assert!(matches!(heard, Some(Err(_))), "{heard:?}");
+        let dispatching = s.dispatching();
+        dispatching
+            .actions
+            .send(removed(&thread, "9.1", "9.2"))
+            .await
+            .unwrap();
+        dispatching.finish().await;
+        assert!(crate::shutdown::settled(Duration::from_secs(10)).await);
+        let sent = s.slack.sent();
+        assert!(
+            sent.iter()
+                .any(|(_, _, text)| text.contains("send it again")),
+            "a stopping hub says so before it goes: {sent:?}"
         );
     })
     .await;

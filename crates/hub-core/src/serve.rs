@@ -1418,21 +1418,25 @@ pub fn platform_user_id(
     user: &str,
     store: Option<Arc<dyn workforce_identity::store::IdentityStore>>,
 ) -> String {
+    read_platform_user_id(user, store).unwrap_or_default()
+}
+
+/// [`platform_user_id`], told apart from an identity that couldn't be read.
+pub fn read_platform_user_id(
+    user: &str,
+    store: Option<Arc<dyn workforce_identity::store::IdentityStore>>,
+) -> Result<String> {
     let Ok(uuid) = uuid::Uuid::parse_str(user) else {
         // Not a UUID → already a platform-native id (unresolved user).
-        return user.to_string();
+        return Ok(user.to_string());
     };
     let Some(store) = store else {
-        return String::new();
+        return Ok(String::new());
     };
-    match store.get_by_id(uuid) {
-        Ok(Some(identity)) => identity
-            .linked_ids
-            .get("slack")
-            .cloned()
-            .unwrap_or_default(),
-        _ => String::new(),
-    }
+    Ok(store
+        .get_by_id(uuid)?
+        .and_then(|identity| identity.linked_ids.get("slack").cloned())
+        .unwrap_or_default())
 }
 
 impl AgentService {

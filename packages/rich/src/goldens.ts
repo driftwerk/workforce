@@ -477,3 +477,74 @@ export const WIDGET_GOLDEN_CASES: { name: string; input: unknown }[] = [
     input: { parts: [{ feed: FEED, view: { kind: "text", text: "t" } }, { feed: FEED, view: { kind: "chips" } }] },
   },
 ];
+
+const APP_PARTS = [
+  { feed: FEED, view: { kind: "stat", value: "count" } },
+  { feed: FEED, view: { kind: "table", columns: ["date", "amount", "id"] } },
+];
+const anApp = (...actions: unknown[]) => ({ title: "Bank lines", parts: APP_PARTS, actions });
+const EXPLAIN = { name: "explain", label: "Explain", tool: "freeagent.explain_transaction" };
+
+export const APP_GOLDEN_CASES: { name: string; input: unknown }[] = [
+  {
+    name: "every-kind-of-action",
+    input: anApp(
+      { ...EXPLAIN, for: "picked", args: { id: "{row.id}", note: "Paid on {row.date}" }, undo: { tool: "freeagent.unexplain_transaction", args: { id: "{row.id}", was: "{result.explanation}" } } },
+      { name: "one", label: "  Explain this one  ", tool: "freeagent.explain_transaction", for: "row", part: 2, args: { id: "{row.id}" } },
+      { name: "refresh", label: "Look again", tool: "freeagent.sync", for: "none" },
+      {
+        name: "ask",
+        label: "Add a note",
+        tool: "freeagent.note",
+        for: "form",
+        form: { fields: [{ name: "note", label: "Note", type: "textarea", required: true }], submit_label: "Add" },
+        args: { note: "{form.note}", plain: 4 },
+        part: 1,
+      },
+    ),
+  },
+  {
+    name: "defaults-filled",
+    input: anApp({ name: "a", label: "A", tool: "x.y", for: null, args: null, undo: null }, { name: "b", label: "B", tool: "x.y", for: "row" }),
+  },
+  { name: "part-ignored-when-not-on-rows", input: anApp({ ...EXPLAIN, part: 9, form: "unused" }) },
+  { name: "holes-left-alone-when-unknown", input: anApp({ ...EXPLAIN, args: { a: "{other.x}", b: "{row.id", c: "{ row.id }" } }) },
+  { name: "twelve-actions", input: anApp(...Array.from({ length: 12 }, (_, i) => ({ ...EXPLAIN, name: `a${i}` }))) },
+  { name: "error-widget-first", input: { parts: [], actions: [EXPLAIN] } },
+  { name: "error-no-actions", input: { parts: APP_PARTS } },
+  { name: "error-actions-empty", input: anApp() },
+  { name: "error-too-many-actions", input: anApp(...Array.from({ length: 13 }, (_, i) => ({ ...EXPLAIN, name: `a${i}` }))) },
+  { name: "error-action-not-an-object", input: anApp("explain") },
+  { name: "error-name-missing", input: anApp({ label: "A", tool: "x.y" }) },
+  { name: "error-name-with-a-dash", input: anApp({ ...EXPLAIN, name: "explain-it" }) },
+  { name: "error-name-twice", input: anApp(EXPLAIN, { ...EXPLAIN, label: "Again" }) },
+  { name: "error-label-blank", input: anApp({ ...EXPLAIN, label: "  " }) },
+  { name: "error-tool-missing", input: anApp({ name: "a", label: "A" }) },
+  { name: "error-tool-with-a-space", input: anApp({ ...EXPLAIN, tool: "freeagent explain" }) },
+  { name: "error-tool-too-long", input: anApp({ ...EXPLAIN, tool: "t".repeat(129) }) },
+  { name: "error-for-unknown", input: anApp({ ...EXPLAIN, for: "all" }) },
+  { name: "error-rows-without-a-table", input: { parts: [APP_PARTS[0]], actions: [{ ...EXPLAIN, for: "picked" }] } },
+  { name: "error-part-out-of-range", input: anApp({ ...EXPLAIN, for: "row", part: 3 }) },
+  { name: "error-part-not-whole", input: anApp({ ...EXPLAIN, for: "row", part: 1.5 }) },
+  { name: "error-part-as-text", input: anApp({ ...EXPLAIN, for: "row", part: "2" }) },
+  { name: "error-part-not-a-table", input: anApp({ ...EXPLAIN, for: "picked", part: 1 }) },
+  { name: "error-form-missing", input: anApp({ ...EXPLAIN, for: "form" }) },
+  { name: "error-form-no-fields", input: anApp({ ...EXPLAIN, for: "form", form: { fields: [] } }) },
+  {
+    name: "error-form-too-many-fields",
+    input: anApp({ ...EXPLAIN, for: "form", form: { fields: Array.from({ length: 65 }, (_, i) => ({ name: `f${i}`, type: "text" })) } }),
+  },
+  { name: "error-form-field-unnamed", input: anApp({ ...EXPLAIN, for: "form", form: { fields: [{ name: "a", type: "text" }, { type: "text" }] } }) },
+  { name: "error-form-field-type", input: anApp({ ...EXPLAIN, for: "form", form: { fields: [{ name: "a", type: "colour" }] } }) },
+  { name: "error-form-field-twice", input: anApp({ ...EXPLAIN, for: "form", form: { fields: [{ name: "a", type: "text" }, { name: "a", type: "email" }] } }) },
+  { name: "error-args-a-list", input: anApp({ ...EXPLAIN, args: ["{row.id}"] }) },
+  { name: "error-undo-no-tool", input: anApp({ ...EXPLAIN, undo: { args: {} } }) },
+  { name: "error-undo-not-an-object", input: anApp({ ...EXPLAIN, undo: "freeagent.unexplain" }) },
+  { name: "error-undo-args-text", input: anApp({ ...EXPLAIN, undo: { tool: "x.y", args: "id" } }) },
+  { name: "error-row-hole-off-rows", input: anApp({ ...EXPLAIN, args: { id: ["{row.id}"] } }) },
+  { name: "error-form-hole-unknown", input: anApp({ ...EXPLAIN, for: "form", form: { fields: [{ name: "a", type: "text" }] }, args: { b: "{form.b}" } }) },
+  { name: "error-result-hole-outside-undo", input: anApp({ ...EXPLAIN, args: { id: "{result.id}" } }) },
+  { name: "error-first-hole-by-text", input: anApp({ ...EXPLAIN, args: { z: "{row.z}", a: "{result.a} {row.b}" } }) },
+  { name: "error-undo-hole", input: anApp({ ...EXPLAIN, undo: { tool: "x.y", args: { id: "{row.id}" } } }) },
+  { name: "error-second-action", input: anApp(EXPLAIN, { name: "b", tool: "x.y" }) },
+];

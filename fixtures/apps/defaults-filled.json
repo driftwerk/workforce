@@ -1,0 +1,90 @@
+{
+  "input": {
+    "title": "Bank lines",
+    "parts": [
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "stat",
+          "value": "count"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "table",
+          "columns": [
+            "date",
+            "amount",
+            "id"
+          ]
+        }
+      }
+    ],
+    "actions": [
+      {
+        "name": "a",
+        "label": "A",
+        "tool": "x.y",
+        "for": null,
+        "args": null,
+        "undo": null
+      },
+      {
+        "name": "b",
+        "label": "B",
+        "tool": "x.y",
+        "for": "row"
+      }
+    ]
+  },
+  "result": {
+    "ok": true,
+    "spec": {
+      "title": "Bank lines",
+      "parts": [
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "stat",
+            "value": "count"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "table",
+            "columns": [
+              {
+                "key": "date"
+              },
+              {
+                "key": "amount"
+              },
+              {
+                "key": "id"
+              }
+            ]
+          }
+        }
+      ],
+      "actions": [
+        {
+          "name": "a",
+          "label": "A",
+          "tool": "x.y",
+          "for": "none",
+          "args": {}
+        },
+        {
+          "name": "b",
+          "label": "B",
+          "tool": "x.y",
+          "for": "row",
+          "part": 2,
+          "args": {}
+        }
+      ]
+    }
+  }
+}
