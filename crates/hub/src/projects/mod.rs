@@ -10,6 +10,9 @@ pub mod cc_rebase;
 pub mod cc_session;
 pub mod fetcher;
 mod git_ops;
+mod git_remote;
+#[cfg(test)]
+pub(crate) mod test_remote;
 pub use crate::hub_core::layout;
 pub mod sandbox_git;
 pub mod setup;

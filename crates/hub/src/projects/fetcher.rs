@@ -5,13 +5,16 @@
 //! GitHub URL + credential-helper plumbing in `git_ops`.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use eyre::{eyre, Result};
 use serde::Serialize;
+use tracing::{info, warn};
 
 use workforce_projects::RepoSource;
 
 use super::git_ops::{github_credential_helper, github_https_url, run_git};
+use super::git_remote::{run_git_remote, STALL};
 
 /// Outcome of `pull` for a single repo.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -32,6 +35,49 @@ pub struct RepoStatus {
     pub dirty: bool,
 }
 
+/// How a fetcher meets a remote that fails: how often a step is tried, how
+/// long before the next try (twice that before the one after), and how long
+/// the remote may send nothing before a try is given up on.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Patience {
+    pub tries: u32,
+    pub wait: Duration,
+    pub stall: Duration,
+}
+
+impl Default for Patience {
+    fn default() -> Self {
+        Self {
+            tries: 3,
+            wait: Duration::from_secs(2),
+            stall: STALL,
+        }
+    }
+}
+
+/// What git says of a failure that trying again will not change: a refused
+/// login, or a repository or branch that is not there.
+const WONT_PASS: [&str; 12] = [
+    "authentication failed",
+    "could not read username",
+    "could not read password",
+    "repository not found",
+    "' not found",
+    "returned error: 401",
+    "returned error: 403",
+    "returned error: 404",
+    "couldn't find remote ref",
+    "not found in upstream",
+    "unknown revision",
+    "access denied",
+];
+
+/// Whether a failed step may succeed if tried again.
+pub(crate) fn may_pass(error: &str) -> bool {
+    let error = error.to_lowercase();
+    !WONT_PASS.iter().any(|said| error.contains(said))
+}
+
 pub struct Fetcher {
     /// GitHub PAT used at clone time and embedded in the per-clone credential
     /// helper. `None` means anonymous (public repos only).
@@ -43,6 +89,7 @@ pub struct Fetcher {
     /// the /cc base clones stay full because they are re-materialised with
     /// `git clone --local`, which does not carry a partial clone's promisor.
     blobless: bool,
+    patience: Patience,
 }
 
 impl Fetcher {
@@ -52,6 +99,51 @@ impl Fetcher {
         Self {
             token,
             blobless: false,
+            patience: Patience::default(),
+        }
+    }
+
+    pub(crate) fn with_patience(mut self, patience: Patience) -> Self {
+        self.patience = patience;
+        self
+    }
+
+    /// Run the step `args`, which may talk to `source`'s remote, trying it
+    /// again while it may yet succeed. `made` is what a failed try may leave
+    /// behind and the next must not find.
+    async fn remote(
+        &self,
+        source: &RepoSource,
+        cwd: Option<&Path>,
+        args: &[&str],
+        made: Option<&Path>,
+    ) -> Result<()> {
+        let Patience { tries, wait, stall } = self.patience;
+        let repo = source.canonical_slug();
+        // The command alone: a clone's arguments hold the token.
+        let step = args[0];
+        let mut attempt = 1;
+        loop {
+            let started = Instant::now();
+            let ran = run_git_remote(cwd, args, self.token.as_deref(), stall).await;
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let error = match ran {
+                Ok(_) => {
+                    info!(%repo, step, attempt, duration_ms, "git step done");
+                    return Ok(());
+                }
+                Err(error) => error,
+            };
+            warn!(%repo, step, attempt, duration_ms, error = %error, "git step failed");
+            if let Some(made) = made {
+                // Git removes its own on most failures, not when killed.
+                let _ = tokio::fs::remove_dir_all(made).await;
+            }
+            if attempt >= tries || !may_pass(&error.to_string()) {
+                return Err(error);
+            }
+            tokio::time::sleep(wait * attempt).await;
+            attempt += 1;
         }
     }
 
@@ -61,6 +153,7 @@ impl Fetcher {
         Self {
             token,
             blobless: true,
+            patience: Patience::default(),
         }
     }
 
@@ -85,7 +178,7 @@ impl Fetcher {
         let dest_str = dest.to_string_lossy();
         let argv = clone_args(branch, self.blobless, &token_url, &dest_str);
         let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-        run_git(None, &argv, self.token.as_deref()).await?;
+        self.remote(source, None, &argv, Some(dest)).await?;
 
         run_git(
             Some(dest),
@@ -156,13 +249,12 @@ impl Fetcher {
         // keep authenticating with the stale token until the base is wiped.
         self.install_credential_helper(dest).await?;
         let before = head_sha(dest).await?;
-        run_git(Some(dest), &["fetch", "origin"], self.token.as_deref()).await?;
-        run_git(
-            Some(dest),
-            &["reset", "--hard", &format!("origin/{branch}")],
-            self.token.as_deref(),
-        )
-        .await?;
+        self.remote(source, Some(dest), &["fetch", "origin"], None)
+            .await?;
+        // A blobless checkout fetches file contents here.
+        let upstream = format!("origin/{branch}");
+        self.remote(source, Some(dest), &["reset", "--hard", &upstream], None)
+            .await?;
         let after = head_sha(dest).await?;
         if before == after {
             Ok(PullOutcome::UpToDate)
@@ -230,6 +322,8 @@ fn clone_args(branch: &str, blobless: bool, url: &str, dest: &str) -> Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log_testing::Lines;
+    use crate::projects::test_remote::{Fault, Remote};
     use std::path::PathBuf;
     use tempfile::TempDir;
     use tokio::process::Command;
@@ -316,6 +410,132 @@ mod tests {
             owner: "acme".into(),
             repo: "widgets".into(),
         }
+    }
+
+    fn hasty(tries: u32) -> Patience {
+        Patience {
+            tries,
+            wait: Duration::from_millis(10),
+            stall: Duration::from_secs(2),
+        }
+    }
+
+    async fn pull_from(remote: Fault, tries: u32) -> (Result<PullOutcome>, usize) {
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("clones/widgets");
+        let remote = Remote::behind(tmp.path(), &dest, remote).await;
+        let fetcher = Fetcher::new(None).with_patience(hasty(tries));
+        let pulled = fetcher.pull_repo(&sample_source(), &dest, "main").await;
+        (pulled, remote.fetches())
+    }
+
+    #[tokio::test]
+    async fn a_fetch_that_fails_is_tried_up_to_twice_more() {
+        let failing = |times| Fault::Status { times, status: 500 };
+        let (pulled, fetches) = pull_from(failing(2), 3).await;
+        assert!(
+            matches!(pulled, Ok(PullOutcome::Updated { .. })),
+            "{pulled:?}"
+        );
+        assert_eq!(fetches, 3);
+        let (pulled, fetches) = pull_from(failing(100), 3).await;
+        pulled.unwrap_err();
+        assert_eq!(fetches, 3);
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_or_a_missing_repository_is_not_tried_again() {
+        for status in [401, 403, 404] {
+            let (pulled, fetches) = pull_from(Fault::Status { times: 100, status }, 3).await;
+            pulled.unwrap_err();
+            assert_eq!(fetches, 1, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_answer_is_not_given_up_on() {
+        // Longer than the stall in all, and never that long with nothing.
+        let (pulled, _) = pull_from(Fault::Trickle(Duration::from_millis(500)), 1).await;
+        assert!(
+            matches!(pulled, Ok(PullOutcome::Updated { .. })),
+            "{pulled:?}"
+        );
+    }
+
+    /// A remote that takes connections and says nothing: over `http`, after
+    /// the request; over `https`, in the TLS handshake.
+    async fn given_up_on_a_silent_remote(scheme: &str) {
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("clones/widgets");
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("{scheme}://{}/repo.git", silent.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let held: Vec<_> = silent.incoming().collect();
+            drop(held);
+        });
+        Remote::behind(
+            tmp.path(),
+            &dest,
+            Fault::Status {
+                times: 0,
+                status: 500,
+            },
+        )
+        .await;
+        run_git(Some(&dest), &["remote", "set-url", "origin", &url], None)
+            .await
+            .unwrap();
+
+        let fetcher = Fetcher::new(None).with_patience(hasty(1));
+        let source = sample_source();
+        let started = Instant::now();
+        let pulled = tokio::time::timeout(
+            Duration::from_secs(30),
+            fetcher.pull_repo(&source, &dest, "main"),
+        )
+        .await
+        .expect("a silent remote is given up on");
+        pulled.unwrap_err();
+        let took = started.elapsed();
+        assert!(took >= Duration::from_secs(2), "{took:?}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_remote_that_answers_nothing_is_given_up_on() {
+        given_up_on_a_silent_remote("http").await;
+    }
+
+    #[tokio::test]
+    async fn a_remote_that_stalls_the_handshake_is_given_up_on() {
+        given_up_on_a_silent_remote("https").await;
+    }
+
+    #[tokio::test]
+    async fn each_try_is_logged_with_its_repository_and_without_the_token() {
+        let (lines, _guard, _others) = Lines::capture();
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("clones/widgets");
+        let failing = Fault::Status {
+            times: 100,
+            status: 500,
+        };
+        Remote::behind(tmp.path(), &dest, failing).await;
+        let fetcher = Fetcher::new(Some("ghp_SECRET".into())).with_patience(hasty(2));
+        fetcher
+            .pull_repo(&sample_source(), &dest, "main")
+            .await
+            .unwrap_err();
+        let log = lines.text();
+        for said in [
+            "attempt=1",
+            "attempt=2",
+            "repo=acme/widgets",
+            "duration_ms=",
+        ] {
+            assert!(log.contains(said), "{said}: {log}");
+        }
+        assert!(!log.contains("ghp_SECRET"), "{log}");
     }
 
     #[tokio::test]

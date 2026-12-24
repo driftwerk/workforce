@@ -32,7 +32,7 @@ use super::pass_state::{
 };
 use super::ring_buffer::RingBuffer;
 use super::KnowledgeService;
-use crate::projects::fetcher::Fetcher;
+use crate::projects::fetcher::{may_pass, Fetcher, Patience};
 use crate::vault::Vault;
 use workforce_codebase_knowledge::graph::RepoLineage;
 use workforce_codebase_knowledge::indexer::IndexResult;
@@ -132,6 +132,8 @@ pub struct MaintenanceRunner {
     /// matching entry, and as the only source for standalone targets.
     global_vault: Option<Arc<Vault>>,
     pull_concurrency: usize,
+    /// How each pull meets a remote that fails.
+    patience: Patience,
     /// Single-flight gate: only one `run_pass*` body at a time. Other
     /// callers receive `PassRunOutcome::AlreadyInFlight` with the
     /// snapshot of the running pass. Per-process; cross-process
@@ -165,6 +167,7 @@ impl MaintenanceRunner {
             agent_vaults,
             global_vault,
             pull_concurrency: pull_concurrency.max(1),
+            patience: Patience::default(),
             in_flight: Arc::new(Mutex::new(())),
             state: RwLock::new(None),
             history: RwLock::new(RingBuffer::new(PASS_HISTORY_CAPACITY)),
@@ -366,8 +369,9 @@ impl MaintenanceRunner {
             "knowledge maintenance pass starting"
         );
 
-        let pulled = self.pull_all(&targets).await;
-        let reports = self.index_all(&targets, &pulled, mode).await;
+        let pulled = self.pull_all(&targets, self.patience).await;
+        let mut reports = self.index_all(&targets, &pulled, mode).await;
+        self.try_again(&targets, &pulled, mode, &mut reports).await;
 
         let duration_ms = start.elapsed().as_millis() as u64;
         info!(
@@ -461,7 +465,11 @@ impl MaintenanceRunner {
         resolve_github_token_for_target(&self.agent_vaults, self.global_vault.as_deref(), target)
     }
 
-    async fn pull_all(&self, targets: &[IndexTarget]) -> Vec<Result<(), String>> {
+    async fn pull_all(
+        &self,
+        targets: &[IndexTarget],
+        patience: Patience,
+    ) -> Vec<Result<(), String>> {
         let semaphore = Arc::new(Semaphore::new(self.pull_concurrency));
         let tasks: Vec<_> = targets
             .iter()
@@ -471,7 +479,7 @@ impl MaintenanceRunner {
                 // Blobless: indexer checkouts are crawled + diffed, never used
                 // as `git clone --local` sources, so a partial clone is safe and
                 // keeps large repos (e.g. HarborRails) inside the timeout.
-                let fetcher = Fetcher::new_blobless(token);
+                let fetcher = Fetcher::new_blobless(token).with_patience(patience);
                 let permit = Arc::clone(&semaphore);
                 tokio::spawn(async move {
                     let _permit = permit
@@ -505,26 +513,62 @@ impl MaintenanceRunner {
     ) -> Vec<TargetReport> {
         let mut reports = Vec::with_capacity(targets.len());
         for (i, (target, pull_result)) in targets.iter().zip(pulled.iter()).enumerate() {
-            if let Err(e) = pull_result {
-                warn!(target = %target.id, error = %e, "pull failed; skipping index");
-                self.mark_target_state(i, TargetState::Failed).await;
-                reports.push(TargetReport {
-                    id: target.id.clone(),
-                    outcome: TargetOutcome::PullFailed { error: e.clone() },
-                });
-                continue;
-            }
-            self.mark_target_state(i, TargetState::Indexing).await;
-            let report = self.index_one(target, mode).await;
-            let terminal = if report.outcome.is_failure() {
-                TargetState::Failed
-            } else {
-                TargetState::Done
-            };
-            self.mark_target_state(i, terminal).await;
-            reports.push(report);
+            reports.push(self.index_pulled(i, target, pull_result, mode).await);
         }
         reports
+    }
+
+    /// Index the pass's `i`th target, if its pull succeeded, and report it.
+    async fn index_pulled(
+        &self,
+        i: usize,
+        target: &IndexTarget,
+        pulled: &Result<(), String>,
+        mode: IndexMode,
+    ) -> TargetReport {
+        if let Err(e) = pulled {
+            warn!(target = %target.id, error = %e, "pull failed; skipping index");
+            self.mark_target_state(i, TargetState::Failed).await;
+            return TargetReport {
+                id: target.id.clone(),
+                outcome: TargetOutcome::PullFailed { error: e.clone() },
+            };
+        }
+        self.mark_target_state(i, TargetState::Indexing).await;
+        let report = self.index_one(target, mode).await;
+        let terminal = if report.outcome.is_failure() {
+            TargetState::Failed
+        } else {
+            TargetState::Done
+        };
+        self.mark_target_state(i, terminal).await;
+        report
+    }
+
+    /// Now that the others are indexed, pull once more each repo whose pull
+    /// failed in a way that may pass, and index those that answer.
+    async fn try_again(
+        &self,
+        targets: &[IndexTarget],
+        pulled: &[Result<(), String>],
+        mode: IndexMode,
+        reports: &mut [TargetReport],
+    ) {
+        let (places, again): (Vec<usize>, Vec<IndexTarget>) = targets
+            .iter()
+            .zip(pulled)
+            .enumerate()
+            .filter(|(_, (_, pulled))| pulled.as_ref().is_err_and(|e| may_pass(e)))
+            .map(|(i, (target, _))| (i, target.clone()))
+            .unzip();
+        let once = Patience {
+            tries: 1,
+            ..self.patience
+        };
+        let pulled = self.pull_all(&again, once).await;
+        for ((i, target), pulled) in places.into_iter().zip(&again).zip(&pulled) {
+            reports[i] = self.index_pulled(i, target, pulled, mode).await;
+        }
     }
 
     async fn index_one(&self, target: &IndexTarget, mode: IndexMode) -> TargetReport {
@@ -1053,6 +1097,7 @@ impl<'a> Drop for PassStateGuard<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::projects::test_remote::{Fault, Remote};
 
     #[test]
     fn a_workspace_path_stays_inside_only_without_a_root_or_a_climb() {
@@ -1387,6 +1432,83 @@ mod tests {
             None,
             1,
         )
+    }
+
+    /// A repo known from the workspace, whose checkout is one commit behind
+    /// a remote with this `fault`.
+    async fn behind_remote(tmp: &TempDir, name: &str, fault: Fault) -> Remote {
+        std::fs::create_dir_all(tmp.path().join(format!("ws/repos/acme/{name}/.git"))).unwrap();
+        let source = RepoSource::Github {
+            owner: "acme".into(),
+            repo: name.into(),
+        };
+        let dest = index_layout::repo_dir(tmp.path(), &source);
+        let dir = tmp.path().join(format!("remote-{name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        Remote::behind(&dir, &dest, fault).await
+    }
+
+    /// A runner whose pulls are tried `tries` times each.
+    fn runner_that_tries(tmp: &TempDir, tries: u32) -> MaintenanceRunner {
+        let store: Arc<dyn ProjectStore> = Arc::new(SqliteProjectStore::in_memory().unwrap());
+        let mut runner = make_runner(tmp, store);
+        runner.patience = Patience {
+            tries,
+            wait: std::time::Duration::from_millis(10),
+            ..Patience::default()
+        };
+        runner
+    }
+
+    async fn pass_over(runner: &MaintenanceRunner) -> Vec<TargetReport> {
+        match runner.run_pass(IndexMode::Incremental).await.unwrap() {
+            PassRunOutcome::Completed(report) => report.targets,
+            other => panic!("expected a completed pass, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repo_whose_pull_fails_is_pulled_again_and_indexed_in_the_same_pass() {
+        let tmp = TempDir::new().unwrap();
+        let once = Fault::Status {
+            times: 1,
+            status: 500,
+        };
+        let remote = behind_remote(&tmp, "widgets", once).await;
+        let reports = pass_over(&runner_that_tries(&tmp, 1)).await;
+        assert!(
+            matches!(reports[0].outcome, TargetOutcome::Indexed { .. }),
+            "{:?}",
+            reports[0].outcome
+        );
+        assert_eq!(remote.fetches(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_repo_that_keeps_failing_is_tried_once_more_and_stops_no_other() {
+        let tmp = TempDir::new().unwrap();
+        let always = Fault::Status {
+            times: 100,
+            status: 500,
+        };
+        let never = Fault::Status {
+            times: 0,
+            status: 500,
+        };
+        let failing = behind_remote(&tmp, "gadgets", always).await;
+        behind_remote(&tmp, "widgets", never).await;
+        let reports = pass_over(&runner_that_tries(&tmp, 2)).await;
+        assert!(
+            matches!(reports[0].outcome, TargetOutcome::PullFailed { .. }),
+            "{:?}",
+            reports[0].outcome
+        );
+        assert!(
+            matches!(reports[1].outcome, TargetOutcome::Indexed { .. }),
+            "{:?}",
+            reports[1].outcome
+        );
+        assert_eq!(failing.fetches(), 3, "two tries, and one at the end");
     }
 
     #[tokio::test]

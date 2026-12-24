@@ -30,7 +30,7 @@ fn resolve_git_timeout(var: Option<&str>) -> Duration {
     Duration::from_secs(secs)
 }
 
-fn git_timeout() -> Duration {
+pub(super) fn git_timeout() -> Duration {
     static TIMEOUT: OnceLock<Duration> = OnceLock::new();
     *TIMEOUT.get_or_init(|| {
         resolve_git_timeout(std::env::var("WORKFORCE_GIT_TIMEOUT_SECS").ok().as_deref())
@@ -54,6 +54,11 @@ pub(super) async fn run_git(
         .await
         .map_err(|_| eyre!("git {} timed out after {}s", args[0], timeout.as_secs()))?
         .map_err(|e| eyre!("git {} could not run: {e}", args[0]))?;
+    checked(args, output, token)
+}
+
+/// `output` of a `git` run with `args`, or how it failed, without `token`.
+pub(super) fn checked(args: &[&str], output: Output, token: Option<&str>) -> Result<Output> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         let sanitised = match token {
