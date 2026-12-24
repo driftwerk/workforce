@@ -605,13 +605,15 @@ async fn connected(d: &Desk, person: &str) -> workforce_desk::phone::Phone {
 }
 
 /// The person's phone, which can sign nothing: a card is approved from it
-/// only when every ask on it is known to be undoable, a plan never is, and
-/// either is turned down.
+/// only when every ask on it is known to be undoable, a plan or a request to
+/// talk never is, and any of them is turned down.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_phone_approves_only_what_is_known_to_be_undoable() {
     use crate::approvals::trust::testing::Books;
     use workforce_agent::tools::view::Undo;
-    use workforce_desk::needs_you::approvals::{PlanRef, DENY_ALL, KEEP_PLAN};
+    use workforce_desk::needs_you::approvals::{
+        PlanRef, TalkRef, ALLOW_ONCE, ALLOW_PAIR, DENY_ALL, KEEP_PLAN,
+    };
     use workforce_desk::open_item::{approval_key, NewItem, OpenKind};
     use workforce_desk::phone::PhoneRefused;
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -675,6 +677,15 @@ async fn a_phone_approves_only_what_is_known_to_be_undoable() {
         let plan = opened(plan.key(), &[]).await;
         assert_eq!(says(plan, APPROVE_PLAN).await, needs_face_id);
         assert_eq!(says(plan, KEEP_PLAN).await, Ok(()));
+
+        let talk = TalkRef {
+            id: uuid::Uuid::new_v4(),
+        };
+        let talk = opened(talk.key(), &[ALLOW_ONCE, ALLOW_PAIR, NO]).await;
+        for allows in [ALLOW_ONCE, ALLOW_PAIR] {
+            assert_eq!(says(talk, allows).await, needs_face_id, "{allows}");
+        }
+        assert_eq!(says(talk, NO).await, Ok(()));
 
         let question = opened("asked:q1".into(), &["Yes", "No"]).await;
         assert_eq!(says(question, "Yes").await, Ok(()), "a message to its boss");
