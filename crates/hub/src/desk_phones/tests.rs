@@ -46,6 +46,24 @@ use crate::desk_crew::tests::{
 };
 use crate::desk_floor::Choice;
 
+/// The hub's holder, asking from their own Desk.
+pub(super) struct Person(pub(super) String);
+
+#[async_trait::async_trait]
+impl Authorize for Person {
+    async fn authorize(
+        &self,
+        _: &HeaderMap,
+        _: Option<&str>,
+    ) -> Result<Option<String>, StatusCode> {
+        Ok(Some(self.0.clone()))
+    }
+
+    async fn authorize_desk(&self, _: &HeaderMap) -> Result<String, StatusCode> {
+        Ok(self.0.clone())
+    }
+}
+
 pub(super) struct Hub {
     pub(super) phones: Arc<DeskPhones>,
     pub(super) person: String,
@@ -1061,7 +1079,7 @@ async fn a_phone_reads_the_theme_its_persons_desk_handed_over_and_sets_none() {
         named["chosen"]["fonts"] = json!({ "ui": "Inter" });
 
         let mut pushed = crate::session_push::subscribe_for_tests();
-        let theirs = hub.phones.desk_routes(Arc::new(Anyone));
+        let theirs = hub.phones.desk_routes(Arc::new(Person(hub.person.clone())));
         for (handed, kept) in [(&system, &system), (&named, &chosen)] {
             let (status, said) = ask(&theirs, "PUT", path, handed.clone()).await;
             assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
@@ -1087,7 +1105,8 @@ async fn a_phone_reads_the_theme_its_persons_desk_handed_over_and_sets_none() {
         let (status, _) = ask(&theirs, "PUT", path, unsaid).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         let its_own = crate::desk_appearance::router(hub.phones.desk.clone(), Arc::new(phone));
-        for app in [&app, &its_own] {
+        let signed_in = hub.phones.desk_routes(Arc::new(Anyone));
+        for app in [&app, &its_own, &signed_in] {
             let (status, _) = ask(app, "PUT", path, system.clone()).await;
             assert_eq!(status, StatusCode::FORBIDDEN);
         }

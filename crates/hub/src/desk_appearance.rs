@@ -114,14 +114,14 @@ async fn read(State((desk, auth)): S, headers: HeaderMap) -> Response {
     }
 }
 
-/// Takes it from the person's own Desk alone: never a phone, an agent or a
-/// session.
+/// Takes it from the person's own Desk alone: never a phone, an agent, a
+/// session or anyone's sign-in.
 async fn hand_over(
     State((desk, auth)): S,
     headers: HeaderMap,
     Json(appearance): Json<Appearance>,
 ) -> Response {
-    if let Err(status) = auth.authorize_holder(&headers, None).await {
+    if let Err(status) = auth.authorize_desk(&headers).await {
         return status.into_response();
     }
     if let Err(why) = appearance.check() {
