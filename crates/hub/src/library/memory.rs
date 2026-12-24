@@ -33,9 +33,29 @@ struct Kept {
     watches: HashMap<(Uuid, String), DateTime<Utc>>,
     actions: Vec<(ActionLog, Option<DateTime<Utc>>)>,
     dashboards: Vec<Dashboard>,
-    /// Whoever was ever kept a dashboard, with the edition of the built-in
-    /// ones they were given.
-    started: HashMap<String, i32>,
+    /// Whoever was ever kept a dashboard, as they stand with the built-in
+    /// ones.
+    started: HashMap<String, Started>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Started {
+    edition: i32,
+    given: bool,
+}
+
+impl Started {
+    const NEW: Self = Self {
+        edition: EDITION,
+        given: false,
+    };
+
+    fn with(self, other: Self) -> Self {
+        Self {
+            edition: self.edition.max(other.edition),
+            given: self.given || other.given,
+        }
+    }
 }
 
 impl Kept {
@@ -167,7 +187,9 @@ impl Kept {
         };
         self.dashboards.retain(|d| d.id != saved.id);
         self.dashboards.push(saved.clone());
-        self.started.entry(owner.to_string()).or_insert(EDITION);
+        self.started
+            .entry(owner.to_string())
+            .or_insert(Started::NEW);
         Ok(saved)
     }
 
@@ -574,10 +596,19 @@ impl LibraryStore for MemoryLibrary {
         at: DateTime<Utc>,
     ) -> Result<Option<Dashboard>> {
         let mut kept = self.kept();
-        Ok(match kept.started.contains_key(owner) {
-            true => None,
-            false => kept.save_dashboard(owner, None, plan, at).ok(),
-        })
+        if kept.started.get(owner).is_some_and(|s| s.given) {
+            return Ok(None);
+        }
+        let started = kept.save_dashboard(owner, None, plan, at).ok();
+        let had = kept.started.get(owner).copied().unwrap_or(Started::NEW);
+        kept.started.insert(
+            owner.to_string(),
+            had.with(Started {
+                edition: EDITION,
+                given: true,
+            }),
+        );
+        Ok(started)
     }
 
     async fn renew_dashboards(
@@ -591,7 +622,7 @@ impl LibraryStore for MemoryLibrary {
         let Some(had) = kept
             .started
             .get(owner)
-            .copied()
+            .map(|s| s.edition)
             .filter(|had| *had < edition)
         else {
             return Ok(None);
@@ -606,7 +637,9 @@ impl LibraryStore for MemoryLibrary {
             kept.save_dashboard(owner, Some((r.id, r.revision)), &r.plan, at)
                 .ok()
         });
-        kept.started.insert(owner.to_string(), edition);
+        if let Some(s) = kept.started.get_mut(owner) {
+            s.edition = edition;
+        }
         Ok(renewed)
     }
 
@@ -728,11 +761,11 @@ impl OwnedRows for MemoryLibrary {
             }
         }
         if let Some(had) = kept.started.remove(from) {
-            let edition = kept
+            let merged = kept
                 .started
                 .get(into)
-                .map_or(had, |theirs| had.max(*theirs));
-            kept.started.insert(into.to_string(), edition);
+                .map_or(had, |theirs| had.with(*theirs));
+            kept.started.insert(into.to_string(), merged);
         }
         Ok(())
     }

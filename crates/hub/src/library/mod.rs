@@ -350,10 +350,10 @@ pub trait LibraryStore: crate::identity_lifecycle::OwnedRows {
         plan: &Plan,
         at: DateTime<Utc>,
     ) -> Result<Result<Dashboard, Clash>>;
-    /// Keeps `plan` at `at` as the owner's first dashboard, unless they
-    /// ever had one: a new dashboard marks its owner started, so this keeps
-    /// at most one per person, on every replica, and never after they
-    /// removed theirs. The dashboard kept, if one was.
+    /// Gives the owner `plan` at `at` as their Overview, once, on every
+    /// replica: never again after they were given it, even once they removed
+    /// it, and a dashboard of theirs already called by its name, in any case,
+    /// is kept as it is and counts as given. The dashboard kept, if one was.
     async fn start_dashboards(
         &self,
         owner: &str,

@@ -27,6 +27,7 @@ use crate::monitor::GovernedInvoker;
 
 const ANN: &str = "6f1c2a3b-4d5e-4f60-8a1b-2c3d4e5f6a7b";
 const BOB: &str = "7a2d3b4c-5e6f-4a71-9b2c-3d4e5f6a7b8c";
+const CAT: &str = "8b3e4c5d-6f7a-4b82-8c3d-4e5f6a7b8c9d";
 
 fn at(minute: u32) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 22, 12, minute, 0).unwrap()
@@ -3451,9 +3452,12 @@ async fn a_person_starts_with_the_overview_of_the_built_in_widgets() {
     let money = ops::new_dashboard(&store, BOB, "Money", dashboard::preset("halves").unwrap())
         .await
         .unwrap();
+    let theirs = ops::dashboards_from_overview(&store, BOB).await.unwrap();
+    assert_eq!(theirs[0], money, "their own stays as it was");
+    assert_eq!(theirs[1].plan(), builtin::overview());
     assert_eq!(
         ops::dashboards_from_overview(&store, BOB).await.unwrap(),
-        vec![money]
+        theirs
     );
 
     let widget = ops::view(&store, &builtin::Unread, ANN, Stream::Plans.widget(), None)
@@ -3479,8 +3483,8 @@ async fn a_person_starts_with_the_overview_of_the_built_in_widgets() {
     );
 }
 
-/// The Overview is kept for someone once, the first time they have no
-/// dashboard, and never for anyone who had one.
+/// The Overview is given to someone once, whatever they had, and never
+/// again; a dashboard of theirs by its name counts as it.
 async fn start_contract(store: &dyn LibraryStore) {
     let plan = builtin::overview();
     let start = |owner: &'static str, minute| {
@@ -3511,8 +3515,27 @@ async fn start_contract(store: &dyn LibraryStore) {
         .await
         .unwrap()
         .unwrap();
-    assert!(store.delete_dashboard(BOB, own.id).await.unwrap());
-    assert!(start(BOB, 5).await.is_none(), "they had one of their own");
+    assert!(start(BOB, 5).await.is_some(), "never given it");
+    assert_eq!(store.dashboards(BOB).await.unwrap()[0], own);
+    assert!(start(BOB, 5).await.is_none());
+
+    let named = store
+        .save_dashboard(
+            CAT,
+            None,
+            &dashboard::blank("OVERVIEW", dashboard::preset("thirds").unwrap()),
+            at(5),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(start(CAT, 5).await.is_none(), "theirs is the Overview");
+    assert_eq!(store.dashboards(CAT).await.unwrap(), vec![named.clone()]);
+    assert!(store.delete_dashboard(CAT, named.id).await.unwrap());
+    assert!(
+        start(CAT, 5).await.is_none(),
+        "theirs counted as given, it never comes back"
+    );
 
     store.forget(ANN).await.unwrap();
     store.reassign(BOB, ANN).await.unwrap();
@@ -3555,6 +3578,162 @@ async fn the_postgres_library_starts_each_person_once_on_every_replica() {
                 1,
                 "BOB's mark went with what they held, so one replica starts them"
             );
+        },
+    )
+    .await;
+}
+
+/// Keeps `plan` as `owner`'s dashboard made at `minute`, as a hub from
+/// before it knew who was given the Overview did.
+#[cfg(feature = "postgres")]
+async fn kept_before_given_was_known(
+    pool: &workforce_postgres::PostgresPool,
+    owner: &str,
+    plan: &Plan,
+    minute: u32,
+) {
+    let conn = pool.get().await.unwrap();
+    let id = Uuid::new_v4();
+    conn.execute(
+        "INSERT INTO dashboards (id, owner, name, layout, theme, revision, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, 1, $6, $6)",
+        &[
+            &id,
+            &owner,
+            &plan.name,
+            &serde_json::to_value(&plan.areas).unwrap(),
+            &plan.theme,
+            &at(minute),
+        ],
+    )
+    .await
+    .unwrap();
+    for p in &plan.placements {
+        conn.execute(
+            "INSERT INTO placements (dashboard, area, hub, item, follow) VALUES ($1, $2, $3, $4, $5)",
+            &[&id, &p.area, &p.hub, &p.item, &p.follow.to_string()],
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn the_postgres_library_gives_the_overview_once_to_whoever_had_dashboards_before_it() {
+    const DAN: &str = "9c4f5d6e-7a8b-4c93-9d4e-5f6a7b8c9d0e";
+    const EVE: &str = "0d5a6e7f-8b9c-4da4-8e5f-6a7b8c9d0e1f";
+    workforce_postgres::test_support::with_test_pool(
+        super::postgres::PostgresLibrary::build_pool,
+        |pool| async move {
+            super::postgres::PostgresLibrary::migrate(&pool, refinery::Target::Version(6))
+                .await
+                .unwrap();
+            let money = || dashboard::blank("Money", dashboard::preset("halves").unwrap());
+            let mut hand_made =
+                dashboard::blank(builtin::OVERVIEW, dashboard::preset("thirds").unwrap());
+            hand_made.placements = hand_made
+                .areas
+                .iter()
+                .zip([Stream::Sessions, Stream::Needs, Stream::Plans])
+                .map(|(area, stream)| Placement {
+                    area: area.id.clone(),
+                    hub: HERE.into(),
+                    item: stream.widget(),
+                    follow: Follow::Published,
+                })
+                .collect();
+            let seeded = [
+                (ANN, money(), 1),
+                (
+                    BOB,
+                    dashboard::blank("Later", dashboard::preset("one").unwrap()),
+                    3,
+                ),
+                (CAT, money(), 4),
+                (CAT, hand_made, 5),
+                (
+                    DAN,
+                    dashboard::blank("overview", dashboard::preset("halves").unwrap()),
+                    6,
+                ),
+                (
+                    EVE,
+                    Plan {
+                        name: "Mine".into(),
+                        ..builtin::overview()
+                    },
+                    7,
+                ),
+            ];
+            for (owner, plan, minute) in seeded {
+                kept_before_given_was_known(&pool, owner, &plan, minute).await;
+            }
+            for (owner, minute) in [(ANN, 1), (BOB, 2), (CAT, 4), (DAN, 6), (EVE, 7)] {
+                pool.get()
+                    .await
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO dashboards_started (owner, at, overview) VALUES ($1, $2, $3)",
+                        &[&owner, &at(minute), &builtin::EDITION],
+                    )
+                    .await
+                    .unwrap();
+            }
+            let a = super::postgres::PostgresLibrary::with_pool(pool.clone())
+                .await
+                .unwrap();
+            let b = super::postgres::PostgresLibrary::with_pool(pool)
+                .await
+                .unwrap();
+            let mut before = BTreeMap::new();
+            for owner in [ANN, BOB, CAT, DAN, EVE] {
+                before.insert(owner, a.dashboards(owner).await.unwrap());
+            }
+
+            let (one, two) = tokio::join!(
+                ops::dashboards_from_overview(&a, ANN),
+                ops::dashboards_from_overview(&b, ANN)
+            );
+            let theirs = a.dashboards(ANN).await.unwrap();
+            assert_eq!(theirs.len(), 2, "one replica gives it");
+            assert_eq!(theirs[0], before[ANN][0], "their own stays as it was");
+            assert_eq!(theirs[1].plan(), builtin::overview());
+            assert_eq!(
+                [one.unwrap(), two.unwrap()],
+                [theirs.clone(), theirs.clone()]
+            );
+            assert_eq!(
+                ops::dashboards_from_overview(&b, ANN).await.unwrap(),
+                theirs,
+                "once"
+            );
+            assert!(a.delete_dashboard(ANN, theirs[1].id).await.unwrap());
+            assert_eq!(
+                ops::dashboards_from_overview(&a, ANN).await.unwrap(),
+                before[ANN],
+                "removed, it never comes back"
+            );
+
+            for owner in [BOB, CAT, DAN, EVE] {
+                assert_eq!(
+                    ops::dashboards_from_overview(&a, owner).await.unwrap(),
+                    before[owner],
+                    "{owner} was given it, or has one of their own, and it stays as it was"
+                );
+            }
+            for (owner, kept) in [(CAT, vec![before[CAT][0].clone()]), (DAN, Vec::new())] {
+                let overview = before[owner]
+                    .iter()
+                    .find(|d| d.name.to_lowercase() == builtin::OVERVIEW.to_lowercase())
+                    .unwrap();
+                assert!(a.delete_dashboard(owner, overview.id).await.unwrap());
+                assert_eq!(
+                    ops::dashboards_from_overview(&b, owner).await.unwrap(),
+                    kept,
+                    "{owner}'s own Overview counted as given, so it never comes back"
+                );
+            }
         },
     )
     .await;
