@@ -45,7 +45,9 @@ pub enum Welcome {
     },
     /// The person didn't allow this phone.
     Declined,
-    /// The person removed this phone: it deletes what it saved.
+    /// The person removed this phone: it deletes what it saved, says so with
+    /// [`Connection::erased`], and closes its socket. Until it has, the
+    /// computer tells it again each time it comes.
     Removed,
     /// Too old for this computer.
     UpdatePhone,
@@ -98,6 +100,9 @@ pub enum Event {
     /// The other end has sent all it will on this stream.
     Ended(StreamId),
     Reset(StreamId, ResetReason),
+    /// On the computer: a phone told [`Welcome::Removed`] deleted what it
+    /// saved. Nothing the relay says stands for this.
+    Erased,
 }
 
 /// Says what happened, never what was said.
@@ -118,6 +123,7 @@ impl fmt::Debug for Event {
             Self::Writable(stream) => f.debug_tuple("Writable").field(&stream.0).finish(),
             Self::Ended(stream) => f.debug_tuple("Ended").field(&stream.0).finish(),
             Self::Reset(stream, reason) => on(f, "Reset", stream, reason),
+            Self::Erased => f.write_str("Erased"),
         }
     }
 }
@@ -155,7 +161,9 @@ enum Progress {
     Greeted,
     /// Streams may open.
     Ready,
-    /// The computer answered anything but ready.
+    /// The phone was told it is removed, and hasn't said it erased itself.
+    Removed,
+    /// The computer answered anything but ready, and nothing more is said.
     TurnedAway,
 }
 
@@ -172,10 +180,8 @@ impl From<&Welcome> for Progress {
     fn from(welcome: &Welcome) -> Self {
         match welcome {
             Welcome::Ready { .. } => Self::Ready,
-            Welcome::Declined
-            | Welcome::Removed
-            | Welcome::UpdatePhone
-            | Welcome::UpdateComputer => Self::TurnedAway,
+            Welcome::Removed => Self::Removed,
+            Welcome::Declined | Welcome::UpdatePhone | Welcome::UpdateComputer => Self::TurnedAway,
         }
     }
 }
@@ -285,7 +291,8 @@ impl Connection {
 
     /// Answers the phone, once. [`Welcome::Ready`] says what it keeps to a
     /// phone being paired, and to no other. Anything else is the last thing to
-    /// send before closing.
+    /// send before closing, but after [`Welcome::Removed`] a computer first
+    /// waits for [`Event::Erased`].
     pub fn welcome(&mut self, welcome: &Welcome) -> Result<(), LinkError> {
         match &mut self.stage {
             Stage::Live(live) if live.progress == Progress::Greeted => {
@@ -294,6 +301,20 @@ impl Connection {
                 }
                 live.greeting.push_back(Frame::Welcome(json(welcome)?));
                 live.progress = welcome.into();
+                Ok(())
+            }
+            Stage::Over => Err(LinkError::Over),
+            _ => Err(LinkError::NotReady),
+        }
+    }
+
+    /// Says that this phone, told [`Welcome::Removed`], deleted what it saved:
+    /// the last thing it sends before closing.
+    pub fn erased(&mut self) -> Result<(), LinkError> {
+        match &mut self.stage {
+            Stage::Live(live) if self.phone && live.progress == Progress::Removed => {
+                live.greeting.push_back(Frame::Erased);
+                live.progress = Progress::TurnedAway;
                 Ok(())
             }
             Stage::Over => Err(LinkError::Over),
@@ -311,6 +332,16 @@ impl Connection {
     pub fn capacity(&self, stream: StreamId) -> usize {
         match &self.stage {
             Stage::Live(live) if live.progress == Progress::Ready => live.streams.capacity(stream),
+            _ => 0,
+        }
+    }
+
+    /// How much of what [`Self::send`] took hasn't been given out by
+    /// [`Self::outgoing`]. A caller that keeps this small lets what is more
+    /// urgent overtake it.
+    pub fn queued(&self, stream: StreamId) -> usize {
+        match &self.stage {
+            Stage::Live(live) => live.streams.queued(stream),
             _ => 0,
         }
     }
@@ -401,6 +432,10 @@ impl Live {
                 }
                 self.progress = Progress::from(&welcome);
                 Ok(Some(Event::Welcomed(welcome)))
+            }
+            (Frame::Erased, Progress::Removed) if !phone => {
+                self.progress = Progress::TurnedAway;
+                Ok(Some(Event::Erased))
             }
             (frame, Progress::Ready) => self.streams.receive(frame),
             _ => Err(LinkError::Protocol("a frame out of place")),
@@ -535,6 +570,22 @@ mod tests {
         let (mut phone, mut computer) = shaken(false);
         said(&mut computer, &mut phone, ready()).unwrap();
         assert!(said(&mut computer, &mut phone, ready()).is_err());
+    }
+
+    #[test]
+    fn a_phone_erases_itself_only_once_told_to() {
+        let (mut phone, mut computer) = shaken(false);
+        said(&mut phone, &mut computer, hello()).unwrap();
+        assert!(said(&mut phone, &mut computer, Frame::Erased).is_err());
+
+        let (mut phone, mut computer) = shaken(false);
+        said(&mut phone, &mut computer, hello()).unwrap();
+        computer.welcome(&Welcome::Removed).unwrap();
+        assert_eq!(
+            said(&mut phone, &mut computer, Frame::Erased),
+            Ok(Some(Event::Erased))
+        );
+        assert!(said(&mut phone, &mut computer, Frame::Erased).is_err());
     }
 
     #[test]

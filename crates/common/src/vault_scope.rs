@@ -166,6 +166,10 @@ pub const DESK_BOSS_LINKS: &str = "desk/links/bosses";
 /// leaves the engine.
 pub const DESK_ENGINE_KEY: &str = "desk/links/engine-key";
 
+/// Where a hub keeps the private halves of the keys its phones know it by and
+/// it holds its room on their relay with: also under [`DESK_LINK_PREFIXES`].
+pub const DESK_PHONE_KEYS: &str = "desk/links/phones";
+
 /// The reserved path of the boss link `link_id`'s token on an engine.
 pub fn desk_boss_link_path(link_id: &str) -> String {
     format!("{DESK_BOSS_LINKS}/{link_id}")
@@ -192,7 +196,7 @@ pub fn is_desk_link(path: &str) -> bool {
 
 #[cfg(test)]
 mod desk_link_tests {
-    use super::{desk_boss_link_path, is_desk_link, DESK_ENGINE_KEY};
+    use super::{desk_boss_link_path, is_desk_link, DESK_ENGINE_KEY, DESK_PHONE_KEYS};
 
     #[test]
     fn an_engines_boss_links_and_key_are_desk_links() {
@@ -204,6 +208,7 @@ mod desk_link_tests {
             DESK_ENGINE_KEY.to_string(),
             format!("users/sam/{DESK_ENGINE_KEY}"),
             DESK_ENGINE_KEY.to_uppercase(),
+            DESK_PHONE_KEYS.to_string(),
         ] {
             assert!(is_desk_link(&p), "{p}");
         }

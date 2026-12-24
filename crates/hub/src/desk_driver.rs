@@ -1226,6 +1226,7 @@ pub async fn mount(
     let cancel_crew = cancel.clone();
     let cancel_uplink = cancel.clone();
     let cancel_sync = cancel.clone();
+    let cancel_phones = cancel.clone();
     let floor = workforce_desk::Floor {
         pricer: Some(Arc::new(crate::desk_ledger::HubPricer::new(Arc::clone(
             &state.registry,
@@ -1407,11 +1408,11 @@ pub async fn mount(
     knows_sync.start(cancel_sync);
     let app = app.merge(crate::gateway::hardened(knows_routes));
     let native = Arc::clone(&crew.native);
-    let phones = served_with(state, config, desk, crew, floor_sources);
+    let phones = Arc::new(served_with(state, config, desk, crew, floor_sources));
     let app = app.merge(desk_api(
         phones.desk_routes(Arc::new(SystemAdmins(Arc::clone(state)))),
     ));
-    crate::desk_phones::install(phones);
+    crate::desk_phones::link::start(phones, &config.desk.phones, cancel_phones);
     // On a machine, Desk's native side reaching it by any route is seen,
     // so a Desk that never asks for its sessions' issue calls is known to
     // be older.
