@@ -1,9 +1,10 @@
 name: Dev install
 
-# Builds the hub (`workforce`) for Apple Silicon Macs from every commit on
-# main, so a developer's Mac can download it (~/bin/desk-fetch.sh) instead of
-# compiling it. The binary is unsigned: whoever downloads it signs it. It is
-# a workflow artifact, kept for 14 days, named with the full commit sha:
+# Builds the hub (`workforce`) for Apple Silicon Macs from main, so a
+# developer's Mac can download it (~/bin/desk-fetch.sh) instead of compiling
+# it. A commit that was replaced while it waited isn't built. The binary is
+# unsigned: whoever downloads it signs it. It is a workflow artifact, kept for
+# 14 days, named with the full commit sha:
 #   workforce-aarch64-apple-darwin-<sha>   holding workforce-<sha8>, its
 #   .sha256 and COMMIT (the sha it was built from).
 # Nothing here deploys, publishes or uses a secret. A pull request that
@@ -17,8 +18,10 @@ on:
     paths: [.github/workflows/dev-install.yml]
   workflow_dispatch:
 
+# GitHub gives us few Macs at once. On main one build runs and always finishes,
+# and only the newest commit waits for it. One started by hand has its own turn.
 concurrency:
-  group: dev-install-${{ github.event.pull_request.head.sha || github.sha }}
+  group: dev-install-${{ github.event_name == 'push' && 'main' || github.event.pull_request.head.sha || github.sha }}
   cancel-in-progress: false
 
 permissions: {}
