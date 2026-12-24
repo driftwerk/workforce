@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
-use tokio::sync::watch;
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -47,6 +47,10 @@ const LOOK_EVERY: Duration = Duration::from_secs(2);
 const LOOK_WITHIN: Duration = Duration::from_secs(2);
 /// How long a phone whose standing can't be read is still let look on.
 const UNREAD_FOR: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 30 });
+
+/// The most views one connected phone has open at once: a terminal's screen,
+/// or what changes on Desk. Each begins with all there is to show.
+pub const VIEWS_MAX: usize = 6;
 
 /// Why a phone is refused, as its app is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +151,7 @@ pub struct Phone {
     desk: Desk,
     holds: HoldsHub,
     now: watch::Receiver<Now>,
+    views: Arc<Semaphore>,
 }
 
 impl Phone {
@@ -163,6 +168,7 @@ impl Phone {
             desk,
             holds,
             now,
+            views: Arc::new(Semaphore::new(VIEWS_MAX)),
         })
     }
 
@@ -185,6 +191,12 @@ impl Phone {
             Needs::Nothing => true,
             Needs::MayRun => self.may_run(),
         }
+    }
+
+    /// Room for one more view, held while it is open; None when it has
+    /// [`VIEWS_MAX`] already.
+    pub fn view(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.views).try_acquire_owned().ok()
     }
 
     /// Waits until it is let in no longer.

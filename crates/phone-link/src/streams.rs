@@ -113,6 +113,10 @@ impl Streams {
             .map_or(0, |stream| stream.credit)
     }
 
+    pub(crate) fn queued(&self, id: StreamId) -> usize {
+        self.open.get(&id).map_or(0, |stream| stream.queued_bytes)
+    }
+
     pub(crate) fn send(&mut self, id: StreamId, data: Bytes) -> Result<(), LinkError> {
         let stream = self.sending(id)?;
         if data.len() > stream.credit {
@@ -247,9 +251,11 @@ impl Streams {
                     .retain(|frame| !matches!(frame, Frame::Reset(ours, _) if *ours == id));
                 Ok(self.cut(id).then_some(Event::Reset(id, reason)))
             }
-            Frame::Hello(_) | Frame::Welcome(_) | Frame::Compare(_) | Frame::Rekey => {
-                Err(LinkError::Protocol("a frame out of place"))
-            }
+            Frame::Hello(_)
+            | Frame::Welcome(_)
+            | Frame::Compare(_)
+            | Frame::Rekey
+            | Frame::Erased => Err(LinkError::Protocol("a frame out of place")),
         }
     }
 

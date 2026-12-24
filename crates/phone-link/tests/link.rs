@@ -342,6 +342,29 @@ fn a_phone_turned_away_hears_why_and_nothing_else() {
 }
 
 #[test]
+fn only_a_removed_phone_says_that_it_erased_itself_and_once() {
+    let (mut phone, mut computer) = known(&ends(), Uuid::new_v4());
+    assert_eq!(phone.erased(), Err(LinkError::NotReady), "not told yet");
+    talk(&mut phone, &mut computer).unwrap();
+    computer.welcome(&Welcome::Removed).unwrap();
+    let (_, before) = talk(&mut phone, &mut computer).unwrap();
+    assert!(before.is_empty(), "having been told isn't enough");
+    assert_eq!(computer.erased(), Err(LinkError::NotReady));
+    phone.erased().unwrap();
+    let (_, on_computer) = talk(&mut phone, &mut computer).unwrap();
+    assert!(matches!(on_computer.as_slice(), [Event::Erased]));
+    assert_eq!(phone.erased(), Err(LinkError::NotReady));
+
+    for welcome in [ready(), Welcome::Declined, Welcome::UpdatePhone] {
+        let (mut phone, mut computer) = known(&ends(), Uuid::new_v4());
+        talk(&mut phone, &mut computer).unwrap();
+        computer.welcome(&welcome).unwrap();
+        talk(&mut phone, &mut computer).unwrap();
+        assert_eq!(phone.erased(), Err(LinkError::NotReady), "{welcome:?}");
+    }
+}
+
+#[test]
 fn a_greeting_from_a_newer_version_still_reads() {
     let hello: Hello = serde_json::from_str(r#"{"protocol":9,"later":true}"#).unwrap();
     assert_eq!(hello.protocol, 9);
