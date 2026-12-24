@@ -18,7 +18,7 @@ use workforce_agent::runner::{InjectedMessage, CURRENT_SESSION_ID};
 use workforce_common::channels::desk::DeskSignal;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::MessageRole;
-use workforce_common::settings::{AccessMode, AgentAccessConfig, WorkforceConfig};
+use workforce_common::settings::{AccessMode, AgentAccessConfig, OwnerType, WorkforceConfig};
 use workforce_desk::crew::{By, Party};
 use workforce_desk::floor::DecideRef;
 use workforce_desk::model::SessionState;
@@ -457,6 +457,8 @@ async fn a_phone_reads_its_needs_you_items_with_secrets_hidden_and_acts_on_them_
         let hub = hub(pool, dir.path()).await;
         let id = hub.paired(false).await;
         let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+        let scout = hub.phones.state.registry.get("scout").unwrap();
+        *scout.owner_override.write() = Some((Some(hub.person.clone()), OwnerType::User));
         let (said, hidden) = ("Run it --password hunter2", "Run it --password [hidden]");
         let new = NewItem {
             needs: Some(NeedsKind::Decision),
