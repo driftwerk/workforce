@@ -1010,6 +1010,9 @@ async fn a_phone_reads_the_theme_its_persons_desk_handed_over_and_sets_none() {
         bad["night"]["background"] = json!("url(//x.example)");
         let (status, _) = ask(&theirs, "PUT", path, bad).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        let unsaid = json!({ "night": night, "day": day });
+        let (status, _) = ask(&theirs, "PUT", path, unsaid).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         let its_own = crate::desk_appearance::router(hub.phones.desk.clone(), Arc::new(phone));
         for app in [&app, &its_own] {
             let (status, _) = ask(app, "PUT", path, system.clone()).await;

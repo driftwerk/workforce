@@ -31,7 +31,8 @@ const TOKEN_CHARS: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Appearance {
     /// The theme the person chose; none while Desk follows the system,
-    /// between `night` and `day`.
+    /// between `night` and `day`. Always said, if only as null.
+    #[serde(deserialize_with = "Option::deserialize")]
     chosen: Option<Look>,
     night: Look,
     day: Look,
