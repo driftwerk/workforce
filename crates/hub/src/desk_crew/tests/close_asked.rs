@@ -80,6 +80,11 @@ async fn prompted(b: &Boss, base: &Path, s: &SessionView) {
 /// `s`, its next turn under way and in a tool call.
 async fn working(b: &Boss, base: &Path, s: &SessionView) {
     prompted(b, base, s).await;
+    in_a_tool_call(b, base, s).await;
+}
+
+/// `s` in a tool call, with nothing the person typed into it.
+async fn in_a_tool_call(b: &Boss, base: &Path, s: &SessionView) {
     hook(
         &hook_url(base, s.id).await,
         json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
@@ -507,7 +512,7 @@ async fn a_close_whose_tool_call_outlasts_the_wait_closes_all_the_same() {
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let b = boss(&base, pool, store).await;
         let s = rested(&b, &base, "metrics").await;
-        working(&b, &base, &s).await;
+        in_a_tool_call(&b, &base, &s).await;
         let waited = chrono::Utc::now()
             - super::super::close_asked::TOOL_WAIT
             - chrono::Duration::minutes(1);
