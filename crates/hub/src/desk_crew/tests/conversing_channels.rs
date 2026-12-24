@@ -549,7 +549,10 @@ async fn main_opens_no_channel_until_the_persons_desk_shows_them() {
         call(&boss, main.id, crate::boss::channels::NAME, open)
             .await
             .unwrap();
-        assert_eq!(store.children(main.id, false).await.unwrap().len(), 1);
+        assert_eq!(
+            child(store.as_ref(), &main).await.child.unwrap().item,
+            Some(goal.id)
+        );
     })
     .await;
 }
