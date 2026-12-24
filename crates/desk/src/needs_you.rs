@@ -315,9 +315,14 @@ fn revision_of(item: &OpenItem, choices: &[Choice]) -> String {
         item.holding_up,
         choices,
     ]);
-    let mut digest = hex::encode(Sha256::digest(read.to_string().as_bytes()));
+    let mut digest = digest(&read);
     digest.truncate(16);
     digest
+}
+
+/// What `read` is told apart from any other by.
+pub(crate) fn digest(read: &serde_json::Value) -> String {
+    hex::encode(Sha256::digest(read.to_string().as_bytes()))
 }
 
 /// `item` as Needs you shows it at `now`, its boss at `full` (Act fully)

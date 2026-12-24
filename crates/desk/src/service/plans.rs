@@ -818,6 +818,7 @@ impl Desk {
             group: p.group.clone(),
             boss: None,
             needs_face_id: false,
+            request: None,
             plan: Some(plan),
         };
         self.0.boss_plans.lock().awaiting.insert(p.id, need);

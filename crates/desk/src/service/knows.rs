@@ -111,6 +111,7 @@ fn hand_need(first: &crate::handed::Handed, n: usize) -> Need {
         group: None,
         boss: None,
         needs_face_id: false,
+        request: None,
         plan: None,
     }
 }

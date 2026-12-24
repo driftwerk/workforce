@@ -36,7 +36,10 @@ use crate::boss::{BossKey, Bosses};
 use crate::broadcast::BroadcastMessage;
 use crate::desk_crew::deliver::theirs_mark;
 use crate::desk_crew::phone_said::Said;
-use crate::desk_crew::tests::{agent, desk, desk_at_home, hold_session, hub_with, write_config};
+use crate::desk_crew::tests::{
+    agent, desk, desk_at_home, desk_remembering, eventually, hold_session, hook, hook_url,
+    hub_with, new_session, write_config,
+};
 use crate::desk_floor::Choice;
 
 pub(super) struct Hub {
@@ -1013,6 +1016,99 @@ async fn a_phones_floor_says_beforehand_which_needs_wait_for_face_id() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_phones_floor_shows_all_a_session_asks_and_its_allow_says_so() {
+    use crate::floor::postgres::PgFloorStore;
+    with_test_pool(build_pool, |pool| async move {
+        with_test_pool(PgFloorStore::build_pool, |floor| async move {
+            let (dir, own) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let mut hub = hub(pool.clone(), dir.path()).await;
+            let id = hub.paired(false).await;
+            let d = desk_remembering(pool, own.path()).await;
+            let (installed, sessions) = (
+                crate::floor::Installed::open(PgFloorStore::with_pool(floor).await.unwrap()),
+                d.clone(),
+            );
+            hub.phones.floor = Some(crate::desk_floor::Sources::new(
+                installed,
+                Arc::new(move || Some(sessions.clone())),
+            ));
+            let s = new_session(&d, own.path(), "acme-web").await;
+            let url = hook_url(own.path(), s.id).await;
+            let asked = tokio::spawn(async move {
+                let input = json!({ "command": "npm test\nrm -rf build" });
+                let body = json!({ "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                    "tool_input": input });
+                hook(&url, body).await
+            });
+            let pending = eventually("the request", async || d.view(s.id).unwrap().pending).await;
+            let at = json!({ "kind": "session", "sessionId": s.id, "approvalId": pending.id });
+            let need: workforce_desk::floor::Need = serde_json::from_value(json!({
+                "id": "wait:1", "kind": "approval", "ask": "Run npm test…?",
+                "who": { "kind": "session", "id": s.id.to_string(), "name": "acme-web" },
+                "since": chrono::Utc::now(), "place": { "kind": "dm" },
+                "answer": { "kind": "decide", "at": at },
+            }))
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(&need).unwrap().get("request"),
+                None,
+                "a browser's floor says nothing of it"
+            );
+            let shown = approvals::foretold(&hub.phones.state.registry, Some(&d), vec![need]).await;
+            let shown = serde_json::to_value(&shown[0]).unwrap();
+            let request = &shown["request"];
+            assert_eq!(
+                (&request["tool"], &request["whole"], &request["fields"]),
+                (
+                    &json!("Bash"),
+                    &json!(true),
+                    &json!([{ "name": "command", "value": "npm test\nrm -rf build" }])
+                )
+            );
+            assert_eq!(shown["answer"]["at"], at, "its app adds the revision");
+            assert_eq!(shown["needsFaceId"], json!(true));
+
+            let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+            let decide = async |revision: Value, choice: &str| {
+                let mut at = at.clone();
+                at["revision"] = revision;
+                let body = json!({ "at": at, "choice": choice });
+                ask(&app, "POST", "/api/desk/needs/decide", body).await
+            };
+            for (revision, status, code) in [
+                (
+                    Value::Null,
+                    StatusCode::FORBIDDEN,
+                    "phone_request_not_shown",
+                ),
+                (
+                    json!("older"),
+                    StatusCode::CONFLICT,
+                    "phone_request_changed",
+                ),
+                (
+                    request["revision"].clone(),
+                    StatusCode::FORBIDDEN,
+                    "phone_needs_face_id",
+                ),
+            ] {
+                let said = decide(revision, "allow").await;
+                assert_eq!((said.0, &said.1["code"]), (status, &json!(code)));
+            }
+            let (status, said) = decide(Value::Null, "deny").await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
+            let answered = asked.await.unwrap();
+            assert_eq!(
+                answered["hookSpecificOutput"]["decision"]["behavior"],
+                "deny"
+            );
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_phone_allows_only_agents_asks_known_to_be_undoable_and_denies_any() {
     use workforce_agent::tools::view::Undo;
     let dir = tempfile::tempdir().unwrap();
@@ -1063,6 +1159,7 @@ async fn a_phone_allows_only_agents_asks_known_to_be_undoable_and_denies_any() {
         approvals::may_decide(&registry, None, at, choice)
             .await
             .unwrap()
+            .map(drop)
     };
     for at in [routed(&undoable), batch(&[&undoable, &undoable])] {
         assert_eq!(allowed(&at, Choice::Allow).await, Ok(()), "{at:?}");
@@ -1097,6 +1194,7 @@ async fn a_phone_allows_only_agents_asks_known_to_be_undoable_and_denies_any() {
         DecideRef::Session {
             session_id: Uuid::new_v4(),
             approval_id: Uuid::new_v4(),
+            revision: None,
         },
         DecideRef::Other,
     ] {

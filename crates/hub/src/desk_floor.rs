@@ -441,6 +441,7 @@ fn routed_need(
         group: None,
         boss: None,
         needs_face_id: false,
+        request: None,
         plan: None,
     }
 }
@@ -567,6 +568,7 @@ pub(crate) fn config_need(
         group: None,
         boss: None,
         needs_face_id: false,
+        request: None,
         plan: None,
     }
 }
@@ -1009,6 +1011,39 @@ pub(crate) enum Unanswered {
     NotOffered,
 }
 
+/// Answers the request of a session `at` names with `choice`, while it still
+/// asks what was `judged`.
+fn answer_session(
+    sources: &Sources,
+    caller: &FloorCaller,
+    at: &DecideRef,
+    choice: Choice,
+    judged: Option<&workforce_desk::model::Request>,
+) -> eyre::Result<Result<(), Unanswered>> {
+    if !caller.personal {
+        return Ok(Err(Unanswered::NotYours));
+    }
+    if matches!(at, DecideRef::Session { .. }) && choice.permission().is_none() {
+        return Ok(Err(Unanswered::NotOffered));
+    }
+    let Some(((session, approval, _), desk)) = at.of_session().zip((sources.desk)()) else {
+        return Ok(Err(Unanswered::Unknown));
+    };
+    match desk.decide_judged(
+        session,
+        approval,
+        choice.decision(),
+        Some(By::you()),
+        judged,
+    ) {
+        Ok(_) => Ok(Ok(())),
+        Err(DeskError::NotFound) => Ok(Err(Unanswered::Unknown)),
+        Err(DeskError::Conflict(_)) => Ok(Err(Unanswered::AlreadyAnswered)),
+        Err(DeskError::Invalid(_)) => Ok(Err(Unanswered::NotOffered)),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Answers the need `at` points to with `choice`, as `caller`, through the
 /// function that answers it everywhere else.
 pub(crate) async fn answer(
@@ -1103,36 +1138,8 @@ pub(crate) async fn answer(
             }
         }
         DecideRef::Other => Ok(Err(Unanswered::Unknown)),
-        DecideRef::Session {
-            session_id,
-            approval_id,
-        }
-        | DecideRef::Codex {
-            session_id,
-            approval_id,
-            ..
-        } => {
-            if !caller.personal {
-                return Ok(Err(Unanswered::NotYours));
-            }
-            if matches!(at, DecideRef::Session { .. }) && choice.permission().is_none() {
-                return Ok(Err(Unanswered::NotOffered));
-            }
-            let Some(desk) = (sources.desk)() else {
-                return Ok(Err(Unanswered::Unknown));
-            };
-            match desk.decide(
-                *session_id,
-                *approval_id,
-                choice.decision(),
-                Some(By::you()),
-            ) {
-                Ok(_) => Ok(Ok(())),
-                Err(DeskError::NotFound) => Ok(Err(Unanswered::Unknown)),
-                Err(DeskError::Conflict(_)) => Ok(Err(Unanswered::AlreadyAnswered)),
-                Err(DeskError::Invalid(_)) => Ok(Err(Unanswered::NotOffered)),
-                Err(e) => Err(e.into()),
-            }
+        DecideRef::Session { .. } | DecideRef::Codex { .. } => {
+            answer_session(sources, caller, at, choice, None)
         }
         DecideRef::Breaker { subject } => {
             // The person's alone: no agent or overseer path reaches here.
@@ -1238,24 +1245,31 @@ async fn decide(
         Ok(found) => found,
         Err(refused) => return refused,
     };
-    if r.phone.is_some() {
+    let judged = if r.phone.is_some() {
         let desk = (sources.desk)();
         match may_decide(&r.state.registry, desk.as_ref(), &body.at, body.choice).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(judged)) => judged,
             Ok(Err(refused)) => return refused.into_response(),
             Err(_) => return refusal(StatusCode::CONFLICT, "already_answered"),
         }
-    }
-    match answer(
-        &r.state,
-        &sources,
-        &caller,
-        &body.at,
-        body.choice,
-        body.budget,
-    )
-    .await
-    {
+    } else {
+        None
+    };
+    let answered = match judged.as_ref().filter(|_| body.budget.is_none()) {
+        Some(judged) => answer_session(&sources, &caller, &body.at, body.choice, Some(judged)),
+        None => {
+            answer(
+                &r.state,
+                &sources,
+                &caller,
+                &body.at,
+                body.choice,
+                body.budget,
+            )
+            .await
+        }
+    };
+    match answered {
         // A plan's card reads the plan as it is now.
         Ok(Ok(())) => match (&body.at, (sources.desk)()) {
             (DecideRef::Plan { plan, .. }, Some(desk)) => match desk.plan(*plan).await {

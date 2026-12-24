@@ -51,9 +51,9 @@ impl CrewHub {
             };
             return self
                 .desk
-                .phone_may_decide(session, approval, decision)
+                .phone_may_decide(session, approval, decision, None)
                 .await
-                .unwrap_or(Ok(()));
+                .map_or(Ok(()), |may| may.map(drop));
         }
         let answer = said.map(str::to_string).or_else(|| {
             choices_of(&item, self.acts_fully(&item.boss))

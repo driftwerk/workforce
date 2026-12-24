@@ -135,6 +135,7 @@ pub mod said_done_store;
 pub mod scope;
 pub mod sees;
 mod service;
+pub mod shown_request;
 pub mod sight;
 pub mod speech;
 pub mod state;

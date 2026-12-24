@@ -3387,6 +3387,7 @@ impl Desk {
                 group: None,
                 boss: None,
                 needs_face_id: false,
+                request: None,
                 plan: None,
             }
         });
@@ -3420,6 +3421,7 @@ impl Desk {
                 group: None,
                 boss: None,
                 needs_face_id: false,
+                request: None,
                 plan: None,
             })
             .chain(stalled)

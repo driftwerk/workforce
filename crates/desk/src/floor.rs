@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::crew::{Counts, ItemQuestion, PartyKind};
 use crate::gist::{self, Doing, Gist, Happening, Paragraph, Said};
 use crate::model::{text_enum, Engine};
+use crate::shown_request::ShownRequest;
 
 /// Whose work a turn is: an agent's (any of its sessions) or one of Desk's
 /// Claude Code / Codex sessions on this hub.
@@ -135,8 +136,14 @@ pub enum Answer {
     rename_all_fields = "camelCase"
 )]
 pub enum DecideRef {
-    /// A Desk session's tool request.
-    Session { session_id: Uuid, approval_id: Uuid },
+    /// A Desk session's tool request; `revision`, of what a phone was shown
+    /// of it ([`ShownRequest::revision`]), which its Allow is held to.
+    Session {
+        session_id: Uuid,
+        approval_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
+    },
     /// An agent's prompt in its live turn.
     Prompt {
         agent_id: String,
@@ -163,6 +170,8 @@ pub enum DecideRef {
         session_id: Uuid,
         approval_id: Uuid,
         choices: Vec<crate::model::Decision>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
     },
     /// A breaker holding a session, an agent or a pool's new starts
     /// (`session:<id>`, `agent:<id>`, `pool:desk`, `pool:group:<id>`):
@@ -192,6 +201,27 @@ pub enum DecideRef {
     /// with nothing to answer it by here.
     #[serde(other)]
     Other,
+}
+
+impl DecideRef {
+    /// The session, its request, and the revision of it a phone was shown,
+    /// when that is what it decides.
+    pub fn of_session(&self) -> Option<(Uuid, Uuid, Option<&str>)> {
+        match self {
+            Self::Session {
+                session_id,
+                approval_id,
+                revision,
+            }
+            | Self::Codex {
+                session_id,
+                approval_id,
+                revision,
+                ..
+            } => Some((*session_id, *approval_id, revision.as_deref())),
+            _ => None,
+        }
+    }
 }
 
 /// A stretch of a turn that waited on the person: one per ask.
@@ -690,6 +720,10 @@ pub struct Need {
     /// On a phone's floor alone: allowing it there waits for Face ID.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_face_id: bool,
+    /// On a phone's floor alone: all a session's request asks to do. An
+    /// Allow says it was read by its revision, put in the need's `at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<ShownRequest>,
     /// What a plan's need asks; none for any other need.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanAsk>,
@@ -978,6 +1012,7 @@ pub fn open_needs(turns: &[Turn]) -> Vec<Need> {
                 group: None,
                 boss: None,
                 needs_face_id: false,
+                request: None,
                 plan: None,
             })
     });
@@ -997,6 +1032,7 @@ pub fn open_needs(turns: &[Turn]) -> Vec<Need> {
             group: None,
             boss: None,
             needs_face_id: false,
+            request: None,
             plan: None,
         })
     });
@@ -1443,6 +1479,7 @@ mod tests {
             at: DecideRef::Session {
                 session_id: Uuid::nil(),
                 approval_id: Uuid::nil(),
+                revision: None,
             },
         }
     }
@@ -1961,6 +1998,7 @@ mod tests {
             group: None,
             boss: None,
             needs_face_id: false,
+            request: None,
             plan: None,
         };
         let nil = Uuid::nil().to_string();

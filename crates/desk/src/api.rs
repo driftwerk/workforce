@@ -1202,6 +1202,9 @@ async fn terminal_colors(
 #[derive(Deserialize)]
 struct DecideBody {
     decision: Decision,
+    /// A phone's: the revision of the request it showed.
+    #[serde(default)]
+    revision: Option<String>,
 }
 
 async fn decide(
@@ -1212,15 +1215,23 @@ async fn decide(
     Json(b): Json<DecideBody>,
 ) -> Response {
     guarded!(s, h, q);
-    if s.auth.phone().is_some() {
-        match s.desk.phone_may_decide(id, approval, b.decision).await {
-            Ok(Ok(())) => {}
-            Ok(Err(refused)) => return refused.into_response(),
-            Err(e) => return e.into_response(),
+    let judged = match s.auth.phone() {
+        Some(_) => {
+            let revision = b.revision.as_deref();
+            match s
+                .desk
+                .phone_may_decide(id, approval, b.decision, revision)
+                .await
+            {
+                Ok(Ok(judged)) => judged,
+                Ok(Err(refused)) => return refused.into_response(),
+                Err(e) => return e.into_response(),
+            }
         }
-    }
+        None => None,
+    };
     s.desk
-        .decide(id, approval, b.decision, Some(By::you()))
+        .decide_judged(id, approval, b.decision, Some(By::you()), judged.as_ref())
         .map(Json)
         .into_response()
 }

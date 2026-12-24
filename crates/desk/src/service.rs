@@ -1649,6 +1649,18 @@ fn background_tasks(count: u32) -> String {
     }
 }
 
+fn still_asks(
+    pending: Option<&PendingApproval>,
+    judged: Option<&crate::model::Request>,
+) -> Result<(), DeskError> {
+    match judged.is_none() || pending.and_then(|p| p.request.as_ref()) == judged {
+        true => Ok(()),
+        false => Err(DeskError::Conflict(
+            "it asks something else now: read it again".into(),
+        )),
+    }
+}
+
 /// Codex asks what Desk can answer: kept with the others it waits on (it
 /// can ask several at once), the same request again if it asks it again,
 /// as a late subscription hears. The first it asks becomes the "Answer in
@@ -5272,8 +5284,21 @@ impl Desk {
         decision: Decision,
         by: Option<By>,
     ) -> Result<SessionView, DeskError> {
+        self.decide_judged(id, approval, decision, by, None)
+    }
+
+    /// [`Self::decide`], refused when `approval` asks something else by now
+    /// than what was `judged`: Codex can ask it again with more to it.
+    pub fn decide_judged(
+        &self,
+        id: Uuid,
+        approval: Uuid,
+        decision: Decision,
+        by: Option<By>,
+        judged: Option<&crate::model::Request>,
+    ) -> Result<SessionView, DeskError> {
         let (closer, why) = answerer(by.as_ref());
-        let view = self.decide_now(id, approval, decision, by)?;
+        let view = self.decide_now(id, approval, decision, by, judged)?;
         let key = crate::open_item::approval_key(&id.to_string(), &approval.to_string());
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let d = self.clone();
@@ -5298,6 +5323,7 @@ impl Desk {
         approval: Uuid,
         decision: Decision,
         by: Option<By>,
+        judged: Option<&crate::model::Request>,
     ) -> Result<SessionView, DeskError> {
         if let Some(boss) = by
             .as_ref()
@@ -5323,7 +5349,7 @@ impl Desk {
             .get(&id)
             .is_some_and(|l| l.codex_asks.iter().any(|a| a.pending.id == approval));
         if codex {
-            return self.decide_codex(id, approval, decision, by);
+            return self.decide_codex(id, approval, decision, by, judged);
         }
         let codex_question = self.0.state.lock().live.get(&id).is_some_and(|l| {
             l.codex_question
@@ -5351,6 +5377,7 @@ impl Desk {
             if live.pending.as_ref().map(|p| p.id) != Some(approval) {
                 return Err(DeskError::Conflict(ALREADY_ANSWERED.into()));
             }
+            still_asks(live.pending.as_ref(), judged)?;
             if matches!(decision, Decision::AllowForSession | Decision::Cancel) {
                 return Err(DeskError::Invalid(
                     "only Codex's requests take that answer".into(),
@@ -5474,6 +5501,7 @@ impl Desk {
         approval: Uuid,
         decision: Decision,
         by: Option<By>,
+        judged: Option<&crate::model::Request>,
     ) -> Result<SessionView, DeskError> {
         // The boss of a session it runs, checked in `decide`; an unbound
         // boss answers Codex too, wherever it asks. A boss served from a
@@ -5509,6 +5537,7 @@ impl Desk {
                 ));
             }
             let asked = &live.codex_asks[at];
+            still_asks(Some(&asked.pending), judged)?;
             // A boss allows only what Desk saw whole: a request whose
             // command or changes it didn't see, or saw only in part, is the
             // person's to allow.

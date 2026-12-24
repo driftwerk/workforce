@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::api::{Authorize, Signed};
 use crate::line::LineMessage;
-use crate::model::Decision;
+use crate::model::{Decision, Request};
 use crate::phone_store::Standing;
 use crate::service::{Desk, DeskError, ALREADY_ANSWERED};
 
@@ -59,6 +59,11 @@ pub enum PhoneRefused {
     NotAllowed,
     MayNotRun,
     NeedsFaceId,
+    /// What it asks can't be shown whole on the phone, or its app didn't say
+    /// it showed it.
+    NotShown,
+    /// It asks something else than the phone was shown.
+    AskedAnew,
     Unavailable,
 }
 
@@ -69,15 +74,20 @@ impl PhoneRefused {
             Self::NotAllowed => "phone_not_allowed",
             Self::MayNotRun => "phone_may_not_run",
             Self::NeedsFaceId => "phone_needs_face_id",
+            Self::NotShown => "phone_request_not_shown",
+            Self::AskedAnew => "phone_request_changed",
             Self::Unavailable => "phone_unavailable",
         }
     }
 
     pub const fn status(self) -> StatusCode {
         match self {
-            Self::Removed | Self::NotAllowed | Self::MayNotRun | Self::NeedsFaceId => {
-                StatusCode::FORBIDDEN
-            }
+            Self::Removed
+            | Self::NotAllowed
+            | Self::MayNotRun
+            | Self::NeedsFaceId
+            | Self::NotShown => StatusCode::FORBIDDEN,
+            Self::AskedAnew => StatusCode::CONFLICT,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
@@ -95,6 +105,11 @@ impl PhoneRefused {
                 "This can't be undone, or Desk can't tell what it does, so it can't be allowed \
                  from a phone yet. Allow it in Desk on your computer."
             }
+            Self::NotShown => {
+                "The phone didn't show all of what this does, so it can't be allowed from there. \
+                 Read it whole and allow it in Desk on your computer."
+            }
+            Self::AskedAnew => "This changed since you read it: read it again, then answer.",
             Self::Unavailable => "Desk couldn't check this phone just now. Try again.",
         }
     }
@@ -344,14 +359,20 @@ impl Desk {
     /// a protected branch), it may; anything else, and allowing more than
     /// the one request, it may not. A question's Allow only shows it in its
     /// terminal.
+    ///
+    /// It allows only what it was shown whole: `revision` is that of what its
+    /// app showed ([`crate::shown_request`]); without one, its app shows no
+    /// more than the approval's one line. Given back is the request judged,
+    /// for [`Self::decide_judged`].
     pub async fn phone_may_decide(
         &self,
         id: Uuid,
         approval: Uuid,
         decision: Decision,
-    ) -> Result<Result<(), PhoneRefused>, DeskError> {
+        revision: Option<&str>,
+    ) -> Result<Result<Option<Request>, PhoneRefused>, DeskError> {
         match decision {
-            Decision::Deny | Decision::Cancel | Decision::Terminal => return Ok(Ok(())),
+            Decision::Deny | Decision::Cancel | Decision::Terminal => return Ok(Ok(None)),
             Decision::AllowForSession => return Ok(Err(PhoneRefused::NeedsFaceId)),
             Decision::Allow => {}
         }
@@ -359,7 +380,17 @@ impl Desk {
             .pending_of(id, approval)
             .ok_or_else(|| DeskError::Conflict(ALREADY_ANSWERED.into()))?;
         if pending.options.is_some() {
-            return Ok(Ok(()));
+            return Ok(Ok(None));
+        }
+        let shown = self.shown_request(&pending);
+        let refused = match revision {
+            Some(read) if read != shown.revision => Some(PhoneRefused::AskedAnew),
+            _ if !shown.whole => Some(PhoneRefused::NotShown),
+            None if !shown.said_by(&pending.detail) => Some(PhoneRefused::NotShown),
+            _ => None,
+        };
+        if let Some(refused) = refused {
+            return Ok(Err(refused));
         }
         // Reads the repository with git.
         let desk = self.clone();
@@ -370,7 +401,7 @@ impl Desk {
         .await
         .unwrap_or(false);
         Ok(match safe {
-            true => Ok(()),
+            true => Ok(pending.request),
             false => Err(PhoneRefused::NeedsFaceId),
         })
     }

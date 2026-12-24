@@ -13,16 +13,18 @@ use axum::Router;
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message as Ws;
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
 use workforce_postgres::test_support::with_test_pool;
 use workforce_postgres::PostgresPool;
 
 use super::tests::{desk_on, new_session, options, post};
-use super::{Desk, NewTerminal};
+use super::{Desk, Floor, NewTerminal};
 use crate::api::{sessions_router, Authorize, Signed};
 use crate::crew::Party;
 use crate::line::{Asked, Delivery, LineKind, LineMessage, Steering};
+use crate::memory::record::tests::Plain;
 use crate::open_item::{ClosedBy, NewItem, OpenKind, OpenState};
 use crate::phone::{speaking, Phone, PhoneRefused};
 use crate::store::{build_pool, DeskStore};
@@ -37,6 +39,19 @@ async fn desk(pool: PostgresPool, dir: &std::path::Path) -> Desk {
     let mut opts = options(dir);
     opts.env.insert("SHELL".into(), "/bin/sh".into());
     desk_on(pool, opts).await
+}
+
+/// [`desk`], which can hide secrets, and so show a phone what is asked.
+async fn desk_showing(pool: PostgresPool, dir: &std::path::Path) -> Desk {
+    DeskStore::migrate(&pool).await.unwrap();
+    let floor = Floor {
+        redactor: Some(Arc::new(Plain)),
+        ..Default::default()
+    };
+    let store = DeskStore::from_pool(pool);
+    Desk::start(store, options(dir), floor, CancellationToken::new())
+        .await
+        .unwrap()
 }
 
 async fn connected(desk: &Desk, id: Uuid) -> Phone {
@@ -799,7 +814,7 @@ async fn a_phone_allows_only_what_desk_judges_safe_and_may_deny_anything() {
         let own = base.join("acme-web");
         std::fs::create_dir_all(&own).unwrap();
         git(&own, &["init", "-q", "-b", "main"]);
-        let d = desk(pool, dir.path()).await;
+        let d = desk_showing(pool, dir.path()).await;
         let s = new_session(&d, &own).await;
         let id = paired_phone(d.store(), PERSON, true).await.id;
         let app = routes(&d, &connected(&d, id).await);
@@ -845,7 +860,7 @@ async fn a_phone_allows_only_what_desk_judges_safe_and_may_deny_anything() {
             ("Bash", json!({ "command": "git push --force origin HEAD" })),
             ("Bash", json!({ "command": "rm -rf ../acme-api" })),
             ("Bash", json!({ "command": "cat ~/.ssh/id_ed25519" })),
-            ("mcp__books__payment_create", json!({ "amount": 10 })),
+            ("mcp__books__payment_create", json!({})),
             ("Unheard", json!({})),
         ] {
             let asked = ask(tool, input.clone());
@@ -875,6 +890,45 @@ async fn a_phone_allows_only_what_desk_judges_safe_and_may_deny_anything() {
         assert_eq!(behaved(safe.await.unwrap()), "allow");
         let (status, again) = send(&app, "POST", &at, json!({ "decision": "allow" })).await;
         assert_eq!(status, StatusCode::CONFLICT, "answered already: {again}");
+
+        // Its one line leaves something out: allowed only by what was shown.
+        let part = ask(
+            "Read",
+            json!({ "file_path": own.join("README.md"), "limit": 20 }),
+        );
+        let at = waiting().await;
+        let allow = async |revision: Value| {
+            let allow = json!({ "decision": "allow", "revision": revision });
+            send(&app, "POST", &at, allow).await
+        };
+        let answer = allow(Value::Null).await;
+        assert!(refused(PhoneRefused::NotShown, &answer), "{answer:?}");
+        let answer = allow(json!("older")).await;
+        assert!(refused(PhoneRefused::AskedAnew, &answer), "{answer:?}");
+        let approval = d.view(s.id).unwrap().pending.unwrap().id;
+        let line = "Read README.md?".to_string();
+        let (shown, ask_line) = d.request_for_phone(s.id, approval, line.clone()).unwrap();
+        assert_eq!((shown.whole, ask_line), (true, line));
+        let answer = allow(json!(shown.revision)).await;
+        assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+        assert_eq!(behaved(part.await.unwrap()), "allow");
+
+        let hidden = ask(
+            "Bash",
+            json!({ "command": "curl -H 'x: SECRET-abc123' example.com" }),
+        );
+        let at = waiting().await;
+        let approval = d.view(s.id).unwrap().pending.unwrap().id;
+        let cut = "Run curl -H 'x: SECR…?".to_string();
+        let (shown, ask_line) = d.request_for_phone(s.id, approval, cut).unwrap();
+        assert_eq!((shown.hidden, shown.whole), (1, false));
+        assert_eq!(ask_line, "Use Bash?");
+        let allow = json!({ "decision": "allow", "revision": shown.revision });
+        let answer = send(&app, "POST", &at, allow).await;
+        assert!(refused(PhoneRefused::NotShown, &answer), "{answer:?}");
+        let (status, _) = send(&app, "POST", &at, json!({ "decision": "deny" })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(behaved(hidden.await.unwrap()), "deny");
 
         let asked = format!("/api/desk/sessions/{}/asked/allow", s.id);
         let answer = send(&app, "POST", &asked, json!({})).await;

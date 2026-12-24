@@ -410,6 +410,7 @@ fn waiting(r: &SessionRecord, key: &str, at: chrono::DateTime<Utc>) -> Turn {
                 at: floor::DecideRef::Session {
                     session_id: r.id,
                     approval_id: Uuid::new_v4(),
+                    revision: None,
                 },
             },
             options: None,

@@ -919,6 +919,31 @@ fn deletes(change: &Value) -> bool {
         || kind.and_then(|k| k.get("type")).and_then(Value::as_str) == Some("delete")
 }
 
+/// Whether a file change's input (as [`ask_of`] keeps it) says how each of
+/// its files changes; true of any other input.
+pub(crate) fn changes_told(input: &Value) -> bool {
+    let list = |k: &str| input.get(k).and_then(Value::as_array);
+    let (Some(paths), Some(changes)) = (list("paths"), list("changes")) else {
+        return true;
+    };
+    let told: Vec<String> = changes
+        .iter()
+        .flat_map(|c| {
+            let touched = changed_paths(c);
+            let diff = c.get("diff").and_then(Value::as_str);
+            let says = deletes(c) || touched.len() > 1 || diff.is_some_and(|d| !d.is_empty());
+            if says {
+                touched
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    paths
+        .iter()
+        .all(|p| p.as_str().is_some_and(|p| told.iter().any(|t| t == p)))
+}
+
 /// Who answers a server request, by its method: every request CLI 0.166's
 /// app-server sends (`app-server-protocol/src/protocol/common.rs`,
 /// `server_request_definitions!`), and any other.

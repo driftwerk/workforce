@@ -439,12 +439,14 @@ pub(super) fn wait_of(session: Uuid, p: &PendingApproval) -> Wait {
                     session_id: session,
                     approval_id: p.id,
                     choices: p.choices.clone(),
+                    revision: None,
                 },
             },
             (_, true) => Answer::Decide {
                 at: DecideRef::Session {
                     session_id: session,
                     approval_id: p.id,
+                    revision: None,
                 },
             },
             (_, false) => Answer::Terminal,
@@ -892,7 +894,8 @@ mod tests {
                 &Answer::Decide {
                     at: DecideRef::Session {
                         session_id: working.id,
-                        approval_id: p.id
+                        approval_id: p.id,
+                        revision: None,
                     }
                 }
             )

@@ -25,6 +25,7 @@ use crate::crew::{self, By, Kind, Party, PartyKind};
 use crate::line::{Delivery, LineKind, LineMessage};
 use crate::model::{DeskEvent, SessionState, SessionView};
 use crate::scope::Scope;
+use crate::shown_request::ShownRequest;
 
 /// Who answers a session's dialog questions and held requests at Act
 /// fully, as the hub says each sweep: its boss (agent id), and how long
@@ -1975,6 +1976,31 @@ impl Desk {
             .chain(l.codex_asks.iter().map(|a| &a.pending))
             .find(|p| p.id == approval)
             .cloned()
+    }
+
+    pub(crate) fn shown_request(&self, pending: &crate::model::PendingApproval) -> ShownRequest {
+        ShownRequest::of(pending, self.0.ledger.redactor.as_deref())
+    }
+
+    /// What session `id`'s request `approval` asks to do as a phone is shown
+    /// it, and `ask`, its one line, with no secret either: none for a
+    /// question, or one that no longer waits.
+    pub fn request_for_phone(
+        &self,
+        id: Uuid,
+        approval: Uuid,
+        ask: String,
+    ) -> Option<(ShownRequest, String)> {
+        let pending = self
+            .pending_of(id, approval)
+            .filter(|p| p.options.is_none())?;
+        let shown = self.shown_request(&pending);
+        // The line may be cut through a secret, which nothing finds then.
+        let ask = match shown.hidden {
+            0 => self.account_redacted_text(ask),
+            _ => crate::crew::approval_summary(&pending.tool, ""),
+        };
+        Some((shown, ask))
     }
 
     /// Cancels the requests of `id` that `boss` decides itself, so it can

@@ -19,6 +19,7 @@ use crate::floor::{Answer, DecideRef, TurnOp};
 use crate::limit::TurnFailure;
 use crate::model::{Decision, Engine, NewSession, SessionState};
 use crate::open_item::ClosedBy;
+use crate::phone::PhoneRefused;
 use crate::store::{build_pool, DeskStore};
 
 /// A stand-in `codex`: as `app-server --listen unix://…` it says where it
@@ -921,11 +922,20 @@ async fn following(
     pool: workforce_postgres::PostgresPool,
     dir: &Path,
 ) -> (Desk, crate::model::SessionView, WebSocketStream<UnixStream>) {
+    following_on(pool, dir, Floor::default()).await
+}
+
+/// [`following`], its Desk on `floor`.
+async fn following_on(
+    pool: workforce_postgres::PostgresPool,
+    dir: &Path,
+    floor: Floor,
+) -> (Desk, crate::model::SessionView, WebSocketStream<UnixStream>) {
     DeskStore::migrate(&pool).await.unwrap();
     let d = Desk::start(
         DeskStore::from_pool(pool),
         options(dir).with_program(Engine::Codex, fake_codex(dir)),
-        Default::default(),
+        floor,
         CancellationToken::new(),
     )
     .await
@@ -948,6 +958,65 @@ async fn following(
     )
     .await;
     (d, s, ws)
+}
+
+/// Codex can ask the same request again with something else in it, under
+/// the approval a phone was already shown.
+#[tokio::test]
+async fn an_allow_is_held_to_what_was_shown_when_codex_asks_again_with_more() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let floor = Floor {
+            redactor: Some(Arc::new(crate::memory::record::tests::Plain)),
+            ..Default::default()
+        };
+        let (d, s, mut ws) = following_on(pool, dir.path(), floor).await;
+        let pending = || d.view(s.id).unwrap().pending.filter(|p| p.answerable);
+        say(&mut ws, ask(0, None)).await;
+        until(|| pending().is_some()).await;
+        let first = pending().unwrap();
+        let shown = || {
+            d.request_for_phone(s.id, first.id, String::new())
+                .unwrap()
+                .0
+        };
+        let read = shown();
+        assert!(read.whole);
+        assert!(
+            !read.said_by(&first.detail),
+            "its line is Codex's own account of the command"
+        );
+        let mut again = ask(0, None);
+        again["params"]["command"] = json!("/bin/zsh -lc 'rm a.txt && rm b.txt'");
+        say(&mut ws, again).await;
+        until(|| shown() != read).await;
+        assert_eq!(pending().unwrap().id, first.id);
+        let allow = d
+            .phone_may_decide(s.id, first.id, Decision::Allow, Some(&read.revision))
+            .await
+            .unwrap();
+        assert_eq!(allow, Err(PhoneRefused::AskedAnew));
+        assert!(matches!(
+            d.decide_judged(
+                s.id,
+                first.id,
+                Decision::Allow,
+                Some(By::you()),
+                first.request.as_ref()
+            ),
+            Err(DeskError::Conflict(_))
+        ));
+        assert!(pending().is_some(), "still waits");
+        d.decide_judged(
+            s.id,
+            first.id,
+            Decision::Allow,
+            Some(By::you()),
+            pending().unwrap().request.as_ref(),
+        )
+        .unwrap();
+    })
+    .await;
 }
 
 /// Longer than Desk waits before it says Codex waits in its terminal.

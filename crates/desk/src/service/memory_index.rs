@@ -723,6 +723,7 @@ fn desk_memory_need(id: &str, ask: &str, since: DateTime<Utc>) -> Need {
         group: None,
         boss: None,
         needs_face_id: false,
+        request: None,
         plan: None,
     }
 }
