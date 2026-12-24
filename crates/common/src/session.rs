@@ -86,6 +86,12 @@ pub struct SpillConfig {
     /// such as `issue_get` — a lone object, never an array — inline.
     #[serde(default = "default_spill_skip_tools")]
     pub skip_tools: Vec<String>,
+    /// The most bytes of any one tool result, a content tool's or a failed
+    /// call's included, that enter an agent's conversation: past it, a
+    /// preview with a handle to read the rest, or a preview alone where no
+    /// tool reads one back. Applies whether or not spilling is enabled.
+    #[serde(default = "default_max_inline_bytes")]
+    pub max_inline_bytes: usize,
 }
 
 /// Whether a session on `session_channel` is on `channel` or a channel under
@@ -101,6 +107,10 @@ fn default_spill_enabled() -> bool {
 }
 
 fn default_spill_threshold_bytes() -> usize {
+    32 * 1024
+}
+
+fn default_max_inline_bytes() -> usize {
     32 * 1024
 }
 
@@ -131,6 +141,7 @@ impl Default for SpillConfig {
             enabled: default_spill_enabled(),
             threshold_bytes: default_spill_threshold_bytes(),
             skip_tools: default_spill_skip_tools(),
+            max_inline_bytes: default_max_inline_bytes(),
         }
     }
 }
@@ -1036,6 +1047,26 @@ impl SessionMessage {
     /// went, without the text it delivered.
     pub fn headline(&self) -> &str {
         self.content.lines().next().unwrap_or_default()
+    }
+
+    /// Cuts `content` to its head within `most` tokens, saying how long it
+    /// was where that fits too; one within them already is left as it is.
+    fn clip_to(&mut self, most: u32) {
+        if self.tokens <= most {
+            return;
+        }
+        let room = most as usize * 4;
+        if self.content.len() > room {
+            let note = format!(
+                "\n… [cut to fit the context window: it was {} characters]",
+                self.content.chars().count()
+            );
+            self.content = match room.checked_sub(note.len()) {
+                Some(head) => format!("{}{note}", crate::text::truncate_str(&self.content, head)),
+                None => crate::text::truncate_str(&self.content, room).to_string(),
+            };
+        }
+        self.tokens = self.tokens.min(estimate_tokens(&self.content));
     }
 
     pub fn is_compaction_summary(&self) -> bool {
@@ -2330,6 +2361,43 @@ impl Session {
         }
     }
 
+    /// The replayed message tokens a prompt with `reserved` may carry and
+    /// stay within `limit`, as [`Self::compaction_pressure_tokens`] weighs
+    /// them: the estimate scaled by this session's calibration.
+    pub fn message_budget(&self, limit: u32, reserved: ReservedContext) -> u32 {
+        (f64::from(limit.saturating_sub(reserved.total())) / f64::from(self.estimate_calibration()))
+            as u32
+    }
+
+    /// Cuts the replayed messages, the largest first, to the one level that
+    /// brings their tokens within `budget` ([`clip_level`]), so a prompt
+    /// with `reserved` fits `limit` by its estimate however few messages
+    /// hold its bulk; how many it cut. Everything but a cut message's
+    /// content and tokens stays as it was.
+    pub fn fit_within(&mut self, limit: u32, reserved: ReservedContext) -> usize {
+        let budget = self.message_budget(limit, reserved);
+        let sizes: Vec<u32> = self
+            .messages
+            .iter()
+            .filter(|m| m.is_replayed())
+            .map(|m| m.tokens)
+            .collect();
+        let Some(level) = clip_level(&sizes, budget) else {
+            return 0;
+        };
+        let cut = self
+            .messages
+            .iter_mut()
+            .filter(|m| m.is_replayed() && m.tokens > level)
+            .fold(0, |cut, m| {
+                m.clip_to(level);
+                cut + 1
+            });
+        self.total_tokens = self.estimated_total_tokens().into();
+        self.updated_at = Utc::now();
+        cut
+    }
+
     /// Prune large tool input/output payloads in-place, replacing content
     /// that exceeds the configured caps with truncation markers.
     ///
@@ -2858,6 +2926,31 @@ impl Session {
         let start = self.messages.len().saturating_sub(n);
         &self.messages[start..]
     }
+}
+
+/// The level every one of `sizes` over it is cut to so that together they
+/// come within `budget`, the most any is left with; `None` when they fit
+/// already. The largest are cut first: the level sits where those cut and
+/// those left whole together just fit.
+fn clip_level(sizes: &[u32], budget: u32) -> Option<u32> {
+    let total: u64 = sizes.iter().map(|&t| u64::from(t)).sum();
+    if total <= u64::from(budget) {
+        return None;
+    }
+    let mut largest: Vec<u64> = sizes.iter().map(|&t| u64::from(t)).collect();
+    largest.sort_unstable_by(|a, b| b.cmp(a));
+    largest
+        .iter()
+        .scan(total, |left, &size| {
+            *left -= size;
+            Some(*left)
+        })
+        .zip(1u64..)
+        .zip(largest.iter().skip(1).copied().chain(std::iter::once(0)))
+        .find_map(|((whole, cut), next)| {
+            let level = u64::from(budget).saturating_sub(whole) / cut;
+            (level >= next).then(|| u32::try_from(level).unwrap_or(u32::MAX))
+        })
 }
 
 /// Rough token estimate (~4 chars per token).
@@ -11176,6 +11269,112 @@ mod tests {
         assert!(!session.messages[1].is_replayed());
         assert!(!session.messages[2].is_replayed());
         assert!(session.messages[0].is_replayed());
+    }
+
+    #[test]
+    fn the_clip_level_cuts_the_largest_first_to_where_all_just_fit() {
+        assert_eq!(clip_level(&[10, 20, 30], 60), None, "they fit");
+        assert_eq!(clip_level(&[], 0), None);
+        assert_eq!(
+            clip_level(&[10, 10, 1_000], 120),
+            Some(100),
+            "only the giant is cut: to what the rest leave"
+        );
+        assert_eq!(
+            clip_level(&[500, 400, 10], 410),
+            Some(200),
+            "two past the level share what the small one leaves"
+        );
+        assert_eq!(clip_level(&[50, 50, 50], 30), Some(10), "all cut alike");
+        assert_eq!(clip_level(&[50, 50], 0), Some(0));
+    }
+
+    #[test]
+    fn fitting_within_a_limit_cuts_only_the_largest_replayed_messages() {
+        let mut session = Session::new("desk", "u", "boss");
+        session.add_system_message("You are the boss.");
+        session.add_user_message("check the queue", None);
+        session.add_user_message(&"n".repeat(400_000), None);
+        session.add_assistant_message("on it", 2);
+        session.add_tool_message(
+            "crew.read",
+            &serde_json::json!({}),
+            &serde_json::json!("r".repeat(100_000)),
+            true,
+            5,
+            None,
+        );
+        let mut shown = SessionMessage::user(&"s".repeat(200_000), None, None, None);
+        shown.desk = Some(crate::channels::desk::DeskMark {
+            noticed: true,
+            ..Default::default()
+        });
+        session.push_message(shown.clone());
+        session.add_user_message(&"m".repeat(800_000), Some("ext-1"));
+        let before = session.clone();
+        let reserved = ReservedContext {
+            system_prompt_tokens: 5_000,
+            ..ReservedContext::default()
+        };
+
+        let cut = session.fit_within(50_000, reserved);
+
+        assert_eq!(cut, 2);
+        assert!(session.compaction_pressure_tokens(reserved) <= 50_000);
+        let ids = |s: &Session| s.messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&session), ids(&before), "every message stays, in order");
+        for at in [0, 1, 3, 4, 5] {
+            assert_eq!(
+                session.messages[at], before.messages[at],
+                "message {at} is kept whole"
+            );
+        }
+        for at in [2, 6] {
+            let m = &session.messages[at];
+            assert!(m.tokens < before.messages[at].tokens, "message {at} is cut");
+            assert!(
+                m.content.ends_with(&format!(
+                    "[cut to fit the context window: it was {} characters]",
+                    before.messages[at].content.len()
+                )),
+                "message {at} says so"
+            );
+            assert_eq!(m.tokens, estimate_tokens(&m.content));
+        }
+        assert_eq!(session.messages[6].external_id.as_deref(), Some("ext-1"));
+        assert_eq!(
+            session.messages[2].tokens, session.messages[6].tokens,
+            "both giants share one level"
+        );
+        assert_eq!(
+            session.total_tokens,
+            u64::from(session.estimated_total_tokens())
+        );
+
+        let settled = session.clone();
+        assert_eq!(session.fit_within(50_000, reserved), 0, "it fits now");
+        assert_eq!(session.messages, settled.messages);
+    }
+
+    #[test]
+    fn fitting_within_a_limit_weighs_messages_as_the_threshold_does() {
+        let mut session = session_with_message_tokens(40_000);
+        session.record_estimate_calibration(80_000, ReservedContext::default());
+        assert!(session.estimate_calibration() > 1.2);
+        assert_eq!(session.fit_within(30_000, ReservedContext::default()), 1);
+        assert!(session.compaction_pressure_tokens(ReservedContext::default()) <= 30_000);
+        assert_eq!(
+            session.fit_within(
+                1_000,
+                ReservedContext {
+                    system_prompt_tokens: 2_000,
+                    ..ReservedContext::default()
+                }
+            ),
+            1,
+            "a reserve past the limit leaves the least each can carry"
+        );
+        assert!(session.messages[0].tokens <= 1);
     }
 
     #[test]

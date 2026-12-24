@@ -93,6 +93,10 @@ const VOICE_SUMMARY_PROMPT: &str = concat!(
     "will make you seem like you forgot the whole conversation."
 );
 
+/// The share of the trigger threshold a compaction leaves a session within,
+/// so the turns right after it don't trigger another.
+const SETTLED_SHARE: f32 = 0.75;
+
 /// The compaction engine — orchestrates pruning, memory flush, and summarisation.
 pub struct CompactionEngine {
     config: CompactionConfig,
@@ -207,7 +211,12 @@ impl CompactionEngine {
     /// This is the main entry point — call it before sending messages to the LLM.
     /// It applies strategies in order:
     /// 1. Prune large tool outputs (if enabled)
-    /// 2. If still over threshold, multi-pass summarisation compaction
+    /// 2. If still over threshold, multi-pass summarisation compaction, the
+    ///    kept messages cut to fit after each pass ([`Self::settled`])
+    /// 3. If still over, an emergency summary of all but the last few
+    ///
+    /// Progress is weighed as the threshold weighs the session, so it always
+    /// ends under it unless the reserved context alone is past it.
     ///
     /// Returns `Ok(true)` if compaction was performed, `Ok(false)` if not needed.
     pub async fn compact_if_needed(
@@ -237,7 +246,7 @@ impl CompactionEngine {
         // Step 2: Multi-pass summarisation compaction
         let max_passes = self.config.max_compaction_passes;
         for pass in 0..max_passes {
-            let tokens_before = session.estimated_total_tokens();
+            let tokens_before = session.compaction_pressure_tokens(reserved);
 
             // Check minimum messages threshold — avoid degenerate summaries
             let compactable = self.messages_to_compact(session);
@@ -285,7 +294,7 @@ impl CompactionEngine {
                         CompactionKind::Summarisation,
                     );
 
-                    let tokens_after = session.estimated_total_tokens();
+                    let tokens_after = session.compaction_pressure_tokens(reserved);
                     info!(
                         session_id = %session.id,
                         pass = pass + 1,
@@ -303,7 +312,7 @@ impl CompactionEngine {
                         );
                         break;
                     }
-                    if !session.needs_compaction(&self.config, reserved) {
+                    if self.settled(session, reserved) {
                         break;
                     }
                     continue;
@@ -322,7 +331,7 @@ impl CompactionEngine {
 
             self.compact_full(session).await?;
 
-            let tokens_after = session.estimated_total_tokens();
+            let tokens_after = session.compaction_pressure_tokens(reserved);
 
             info!(
                 session_id = %session.id,
@@ -342,14 +351,13 @@ impl CompactionEngine {
                 break;
             }
 
-            // Under threshold? Done.
-            if !session.needs_compaction(&self.config, reserved) {
+            if self.settled(session, reserved) {
                 break;
             }
         }
 
         // Emergency: if still over threshold after all passes, aggressively prune
-        if session.needs_compaction(&self.config, reserved) {
+        if !self.settled(session, reserved) {
             warn!(
                 session_id = %session.id,
                 tokens = session.estimated_total_tokens(),
@@ -385,9 +393,49 @@ impl CompactionEngine {
                 tokens_after = event.tokens_after,
                 "Emergency compaction complete"
             );
+            if !self.settled(session, reserved) {
+                warn!(
+                    session_id = %session.id,
+                    pressure_tokens = session.compaction_pressure_tokens(reserved),
+                    reserved_tokens = reserved.total(),
+                    threshold = self.config.trigger_threshold(),
+                    "Compaction left the session over its threshold: its reserved context alone is past it"
+                );
+            }
         }
 
         Ok(true)
+    }
+
+    /// Whether `session` is under the threshold, once its replayed messages
+    /// are cut, largest first, to [`SETTLED_SHARE`] of it when it isn't:
+    /// what a summary keeps can hold most of the context in a few messages,
+    /// which no further summary of the older ones frees.
+    fn settled(&self, session: &mut Session, reserved: ReservedContext) -> bool {
+        if !session.needs_compaction(&self.config, reserved) {
+            return true;
+        }
+        let tokens_before = session.estimated_total_tokens();
+        let target = (self.config.trigger_threshold() as f32 * SETTLED_SHARE) as u32;
+        let cut = session.fit_within(target, reserved);
+        if cut > 0 {
+            let tokens_after = session.estimated_total_tokens();
+            info!(
+                session_id = %session.id,
+                cut_messages = cut,
+                tokens_before,
+                tokens_after,
+                "Cut the largest kept messages to fit the threshold"
+            );
+            session.record_compaction(CompactionEvent {
+                timestamp: chrono::Utc::now(),
+                messages_compacted: cut,
+                tokens_before: tokens_before.into(),
+                tokens_after: tokens_after.into(),
+                kind: CompactionKind::Pruning,
+            });
+        }
+        !session.needs_compaction(&self.config, reserved)
     }
 
     /// Summarise `session` once, whatever its size: one full compaction when
@@ -1775,6 +1823,110 @@ mod tests {
             assert!(!compacted);
             assert_eq!(serde_json::to_value(&session).unwrap(), before);
         }
+    }
+
+    /// A boss's own conversation as it ballooned: a long history, then
+    /// rounds whose inputs alone are each a large share of the window, the
+    /// provider having measured far more than the threshold.
+    fn ballooned_session() -> Session {
+        let mut session = make_large_session(200);
+        for _ in 0..8 {
+            session.add_user_message(&"n".repeat(120_000), None);
+            session.add_tool_message(
+                "crew.read",
+                &serde_json::json!({}),
+                &serde_json::json!("ok"),
+                true,
+                5,
+                None,
+            );
+            session.add_assistant_message("noted", 1);
+        }
+        session.record_observed_input_tokens(485_000);
+        session
+    }
+
+    fn boss_sized() -> CompactionConfig {
+        CompactionConfig {
+            max_context_tokens: 200_000,
+            compaction_threshold: 0.6,
+            keep_recent_messages: 20,
+            enable_memory_flush: false,
+            ..Default::default()
+        }
+    }
+
+    const CUT_NOTE: &str = "[cut to fit the context window";
+
+    #[tokio::test]
+    async fn compaction_ends_under_the_threshold_when_the_kept_messages_alone_are_past_it() {
+        let config = boss_sized();
+        let engine = CompactionEngine::new(
+            config.clone(),
+            Arc::new(MockCompactionLlm::new(vec!["Summary: rounds of notices."])),
+            None,
+        );
+        let reserved = ReservedContext::default();
+        let mut session = ballooned_session();
+        assert!(session.needs_compaction(&config, reserved));
+
+        assert!(engine
+            .compact_if_needed(&mut session, reserved)
+            .await
+            .unwrap());
+
+        assert!(!session.needs_compaction(&config, reserved));
+        assert_eq!(
+            kinds(&session),
+            [CompactionKind::Summarisation, CompactionKind::Pruning],
+            "one summary, then the kept rounds cut: no pass that frees nothing, no emergency"
+        );
+        let cut = session
+            .messages
+            .iter()
+            .filter(|m| m.content.contains(CUT_NOTE))
+            .count();
+        assert!(cut > 0, "the kept rounds are cut, not dropped");
+        assert!(
+            session.messages.iter().all(|m| m.tokens < 30_000),
+            "no kept round stays whole"
+        );
+        assert!(
+            session.compaction_pressure_tokens(reserved)
+                <= (config.trigger_threshold() as f32 * SETTLED_SHARE) as u32,
+            "left with room, so the next turns don't trigger it again"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_giant_newest_message_is_cut_to_fit_with_nothing_to_summarise() {
+        let config = boss_sized();
+        let engine = CompactionEngine::new(
+            config.clone(),
+            Arc::new(MockCompactionLlm::new(vec![])),
+            None,
+        );
+        let reserved = ReservedContext {
+            system_prompt_tokens: 12_000,
+            tool_schema_tokens: 8_000,
+            response_reservation_tokens: 4_000,
+        };
+        let mut session = make_large_session(2);
+        session.add_user_message(&"n".repeat(1_048_576), Some("ext-giant"));
+        let count = session.message_count();
+
+        assert!(engine
+            .compact_if_needed(&mut session, reserved)
+            .await
+            .unwrap());
+
+        assert!(!session.needs_compaction(&config, reserved));
+        assert_eq!(kinds(&session), [CompactionKind::Pruning]);
+        assert_eq!(session.message_count(), count, "nothing is summarised away");
+        let giant = session.messages.last().unwrap();
+        assert_eq!(giant.external_id.as_deref(), Some("ext-giant"));
+        assert!(giant.content.starts_with("nnnn"), "its head is kept");
+        assert!(giant.content.contains(CUT_NOTE));
     }
 
     #[test]

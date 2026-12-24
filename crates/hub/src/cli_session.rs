@@ -106,10 +106,11 @@ pub(crate) fn resumable(window: u32) -> u64 {
 }
 
 /// Whether transcript `slot` is past resuming when a turn asks its CLI for
-/// `model`, which may run it in less than the window it ran in.
+/// `model`: past [`resumable`] of the window it runs in, which may be less
+/// than the one it ran in, so the turn never starts where the CLI would
+/// first have to compact it.
 pub(crate) fn outruns(slot: &EngineSlot, model: &str) -> bool {
-    let window = transcript_window(slot, model);
-    window < ran_in(slot, model) && slot.context_tokens > resumable(window)
+    slot.context_tokens > resumable(transcript_window(slot, model))
 }
 
 impl Default for RotationPolicy {
@@ -343,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn a_transcript_outruns_only_a_smaller_window_than_it_ran_in() {
+    fn a_transcript_outruns_the_window_it_runs_in_past_resuming() {
         let slot = |context_tokens, window| EngineSlot {
             context_tokens,
             window,
@@ -357,9 +358,10 @@ mod tests {
             "still resumable in 200k"
         );
         assert!(
-            !outruns(&slot(300_000, 0), "claude-sonnet-5-5"),
-            "unsaid: it ran in the window the turn asks for"
+            outruns(&slot(170_000, 0), "claude-sonnet-5-5"),
+            "unsaid: past resuming in the 200k the turn asks for, short of the CLI compacting it"
         );
+        assert!(!outruns(&slot(150_000, 0), "claude-sonnet-5-5"));
     }
 
     #[test]

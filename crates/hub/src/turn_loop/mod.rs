@@ -3100,6 +3100,26 @@ pub(crate) enum Pass {
     Summary,
 }
 
+/// Cuts `session`'s largest replayed messages, whatever compaction did or
+/// deferred and in a boss's round too, so its turn starts within the
+/// urgent share of `config`'s window with `reserved`: never an LLM call, so
+/// a turn never waits on it.
+fn start_within_window(
+    session: &mut workforce_common::session::Session,
+    config: &workforce_common::session::CompactionConfig,
+    reserved: workforce_common::session::ReservedContext,
+) {
+    let cut = session.fit_within(config.urgent_threshold(), reserved);
+    if cut > 0 {
+        tracing::warn!(
+            session_id = %session.id,
+            cut_messages = cut,
+            tokens_after = session.estimated_total_tokens(),
+            "Cut the largest messages so the turn starts within its window"
+        );
+    }
+}
+
 /// What compacts an agent's session apart from a turn, once the turn's answer
 /// is saved: the agent's own model provider, memory and cost tracker.
 #[derive(Clone)]
@@ -4152,6 +4172,7 @@ pub(crate) async fn process_admitted(
             );
         }
     }
+    start_within_window(&mut session, &model_aware_config, reserved);
 
     // Build conversation history from session (filters empty content,
     // merges consecutive same-role messages, skips tool/system messages)
@@ -5774,6 +5795,7 @@ pub(crate) async fn stream_admitted(
             );
         }
     }
+    start_within_window(&mut session, &model_aware_config, reserved);
 
     // Build conversation history from session (filters empty content,
     // merges consecutive same-role messages, skips tool/system messages)

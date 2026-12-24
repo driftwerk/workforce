@@ -133,15 +133,99 @@ impl InlineReason {
     }
 }
 
+/// A tool output as it enters an agent's conversation: staged behind a
+/// handle when that is both smaller and readable here
+/// ([`staged_tool_output`]), then held to [`SpillConfig::max_inline_bytes`]
+/// whatever it is ([`capped_tool_output`]). The handle's preview is fenced as
+/// outside content only when the output is (`outside`), so a turn rebuilt
+/// from it is armed exactly as the call armed it.
+pub fn spill_tool_output(
+    tool_name: &str,
+    output_str: String,
+    output: Value,
+    is_error: bool,
+    config: &SpillConfig,
+    surface: RetrievalSurface,
+    outside: bool,
+) -> (String, Value) {
+    let staged = staged_tool_output(
+        tool_name, output_str, output, is_error, config, surface, outside,
+    );
+    capped_tool_output(tool_name, staged, is_error, config, surface, outside)
+}
+
+/// `(output_str, output)` held to [`SpillConfig::max_inline_bytes`]: one
+/// past it is staged whole as a blob behind a preview where `tool.retrieve`
+/// reads it back, else cut to a preview that says how much there was. A
+/// failed call's text is only ever cut, and an output that stages itself
+/// (images, a staged table or blob) passes as it is.
+pub fn capped_tool_output(
+    tool_name: &str,
+    (output_str, output): (String, Value),
+    is_error: bool,
+    config: &SpillConfig,
+    surface: RetrievalSurface,
+    outside: bool,
+) -> (String, Value) {
+    let most = config.max_inline_bytes;
+    if output_str.len() <= most || manages_own_staging(&output) {
+        return (output_str, output);
+    }
+    let staged = (surface.blobs && !is_error && tool_name != RETRIEVE_TOOL_NAME)
+        .then(global_store)
+        .flatten()
+        .zip(
+            CURRENT_AGENT_ID
+                .try_with(|a| a.clone())
+                .ok()
+                .filter(|a| !a.is_empty()),
+        )
+        .and_then(|(store, agent_id)| {
+            stage_blob_candidate(
+                store.as_ref(),
+                &agent_id,
+                tool_name,
+                normalize_mcp_envelope(&output).unwrap_or_else(|| output.clone()),
+                fence_of(outside),
+            )
+        })
+        .filter(|(serialised, _)| serialised.len() <= most);
+    metrics::counter!(
+        "workforce.tool_output.capped",
+        "tool" => tool_name.to_string(),
+        "staged" => staged.is_some().to_string(),
+    )
+    .increment(1);
+    staged.unwrap_or_else(|| {
+        let cut = cut_to(&output_str, most);
+        let output = match estimate_json_bytes(&output) <= most {
+            true => output,
+            false => Value::String(cut.clone()),
+        };
+        (cut, output)
+    })
+}
+
+/// `text` cut to at most `most` bytes, its head kept and its whole length
+/// said.
+fn cut_to(text: &str, most: usize) -> String {
+    let note = format!(
+        "\n… [cut: the result was {} bytes; narrow the call to read the rest]",
+        text.len()
+    );
+    format!(
+        "{}{note}",
+        workforce_common::text::truncate_str(text, most.saturating_sub(note.len()))
+    )
+}
+
 /// Replace a large tool output with a staged handle, when — and only when —
 /// that handle would be both smaller than what it replaces and readable by a
 /// tool this surface registers. Returns the (possibly replaced)
 /// `(output_str, output)` pair; on any miss — too small, error, content tool,
 /// already staged, no store/agent, or the contract unmet — both values pass
-/// through unchanged, so data is never lost. The handle's preview is fenced
-/// as outside content only when the output is (`outside`), so a turn
-/// rebuilt from it is armed exactly as the call armed it.
-pub fn spill_tool_output(
+/// through unchanged, so data is never lost.
+fn staged_tool_output(
     tool_name: &str,
     output_str: String,
     output: Value,
@@ -512,6 +596,14 @@ mod tests {
         })
     }
 
+    /// A config whose cap never bites, for what staging alone does.
+    fn uncapped() -> SpillConfig {
+        SpillConfig {
+            max_inline_bytes: usize::MAX,
+            ..SpillConfig::default()
+        }
+    }
+
     #[test]
     fn under_threshold_disabled_and_errors_pass_through() {
         install_test_global_store();
@@ -524,13 +616,86 @@ mod tests {
         let big = Value::Array(big_rows(2000));
         let disabled = SpillConfig {
             enabled: false,
-            ..SpillConfig::default()
+            ..uncapped()
         };
         let (_, v) = spill_scoped("spill-a", big.clone(), false, &disabled);
         assert_eq!(v, big);
 
-        let (_, v) = spill_scoped("spill-a", big.clone(), true, &SpillConfig::default());
+        let (_, v) = spill_scoped("spill-a", big.clone(), true, &uncapped());
         assert_eq!(v, big, "errors never spill");
+    }
+
+    #[test]
+    fn every_result_past_the_cap_is_held_to_it_whatever_skipped_staging() {
+        install_test_global_store();
+        let cfg = SpillConfig::default();
+        let most = cfg.max_inline_bytes;
+        let big = json!({ "results": big_rows(2000), "count": 2000 });
+        let disabled = SpillConfig {
+            enabled: false,
+            ..SpillConfig::default()
+        };
+        for (what, tool, config) in [
+            ("a content tool", "memory.recall", &cfg),
+            ("spilling disabled", "mcp.fetch_rows", &disabled),
+        ] {
+            let (s, v) = CURRENT_AGENT_ID.sync_scope("spill-cap".to_string(), || {
+                spill_tool_output(
+                    tool,
+                    big.to_string(),
+                    big.clone(),
+                    false,
+                    config,
+                    RetrievalSurface::FULL,
+                    true,
+                )
+            });
+            assert!(s.len() <= most, "{what}: {} bytes", s.len());
+            assert_eq!(v["kind"], CLIPPED_ARTIFACT_KIND, "{what}: readable back");
+            assert_eq!(s, v.to_string(), "{what}");
+        }
+
+        let (s, v) = spill_scoped("spill-cap", big.clone(), true, &cfg);
+        assert!(s.len() <= most, "a failure is cut: {} bytes", s.len());
+        assert!(s.contains(&format!("the result was {} bytes", big.to_string().len())));
+        assert_eq!(v, Value::String(s.clone()), "never staged");
+
+        let (s, v) = spill_tool_output(
+            "mcp.fetch_rows",
+            big.to_string(),
+            big.clone(),
+            false,
+            &cfg,
+            RetrievalSurface::FULL,
+            true,
+        );
+        assert!(s.len() <= most, "no agent to stage for: {} bytes", s.len());
+        assert!(s.starts_with(&big.to_string()[..1_000]), "its head is kept");
+        assert_eq!(v, Value::String(s));
+
+        let (s, _) = spill_scoped_on(
+            RetrievalSurface::NONE,
+            "spill-cap",
+            Value::String("é".repeat(40_000)),
+            false,
+            &cfg,
+        );
+        assert!(
+            s.len() <= most,
+            "nothing reads a handle back: {} bytes",
+            s.len()
+        );
+
+        let failed = "f".repeat(100);
+        let (s, v) = capped_tool_output(
+            "exec.run",
+            (failed.clone(), Value::Null),
+            true,
+            &cfg,
+            RetrievalSurface::FULL,
+            false,
+        );
+        assert_eq!((s, v), (failed, Value::Null), "one within it is untouched");
     }
 
     /// A file chunk is known only from its own tools; the spill itself
@@ -719,7 +884,7 @@ mod tests {
     #[test]
     fn content_tools_never_spill() {
         install_test_global_store();
-        let cfg = SpillConfig::default();
+        let cfg = uncapped();
         let big = json!({ "results": big_rows(2000), "count": 2000 });
         for tool in [
             "memory.recall",
@@ -750,7 +915,7 @@ mod tests {
         install_test_global_store();
         // The recovery primitive's own result is a bounded answer; re-staging it
         // would hand the agent a fresh handle instead of the content it asked for.
-        let cfg = SpillConfig::default();
+        let cfg = uncapped();
         assert!(is_content_tool("tool.retrieve", &cfg.skip_tools));
         let big = json!({ "tool": "datadog.api", "content": "x".repeat(40_000) });
         let (_, v) = CURRENT_AGENT_ID.sync_scope("spill-retrieve".to_string(), || {
@@ -765,6 +930,23 @@ mod tests {
             )
         });
         assert_eq!(v, big, "tool.retrieve output must pass through unchanged");
+
+        let (s, v) = CURRENT_AGENT_ID.sync_scope("spill-retrieve".to_string(), || {
+            spill_tool_output(
+                "tool.retrieve",
+                big.to_string(),
+                big.clone(),
+                false,
+                &SpillConfig::default(),
+                RetrievalSurface::FULL,
+                true,
+            )
+        });
+        assert_eq!(
+            v,
+            Value::String(s),
+            "past the cap it is cut, never re-staged"
+        );
     }
 
     /// Data adapters are NOT content tools: a large bulk list/search result
@@ -851,7 +1033,7 @@ mod tests {
             rows.to_string(),
             rows.clone(),
             false,
-            &SpillConfig::default(),
+            &uncapped(),
             RetrievalSurface::FULL,
             true,
         );
@@ -1233,7 +1415,7 @@ mod contract_tests {
     fn every_shape_on_every_surface_honours_the_contract() {
         let config = SpillConfig {
             threshold_bytes: 8 * 1024,
-            ..SpillConfig::default()
+            ..uncapped()
         };
         let surfaces = [
             ("hub (tables+blobs)", RetrievalSurface::FULL),

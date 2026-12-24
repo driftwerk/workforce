@@ -8,7 +8,8 @@
 //! words only in a session it runs; of a request only from its decide loop,
 //! at Act fully in force, when Desk's own rules leave it to it. What a
 //! session or a tracker says is fenced as data, cut to its end past
-//! [`REPLY_MAX`]; the person's words are fenced as theirs.
+//! [`REPLY_MAX`], the rest left to read on demand; the person's words are
+//! fenced as theirs, cut past [`OWN_MAX`].
 //!
 //! The same changes make the notices of the bosses on other hubs this
 //! engine's links carry them to ([`remote`]), kept in their outbox in the
@@ -44,8 +45,12 @@ use super::{BossStore, Bosses};
 use crate::desk_crew::{own, reported, tracked, CrewHub};
 use crate::serve::AgentService;
 
-/// The most of any one text a notice quotes: past it, its end.
-pub const REPLY_MAX: usize = 24_000;
+/// The most of any one text from a session or a tracker a notice quotes:
+/// past it, its end, the rest read on demand.
+pub const REPLY_MAX: usize = 4_000;
+
+/// The most of the person's or the boss's own words a notice quotes.
+pub const OWN_MAX: usize = 24_000;
 
 /// Where these notices come from ([`NewNotice::source`]).
 const SOURCE: &str = "desk";
@@ -585,7 +590,7 @@ fn final_reply(view: &SessionView, reply: Option<&str>) -> String {
     else {
         return "It ended with no reply Desk heard.".into();
     };
-    let (cut, kept) = clipped(reply);
+    let (cut, kept) = clipped(reply, REPLY_MAX);
     let head = match cut {
         None => "Its final reply:".to_string(),
         Some(length) => format!(
@@ -595,11 +600,11 @@ fn final_reply(view: &SessionView, reply: Option<&str>) -> String {
     format!("{head}\n{}", reported(&kept, &from_session(view.label())))
 }
 
-/// `text`, past [`REPLY_MAX`] characters its end: with its whole length
-/// when it was cut.
-fn clipped(text: &str) -> (Option<usize>, String) {
+/// `text`, past `most` characters its end: with its whole length when it
+/// was cut.
+fn clipped(text: &str, most: usize) -> (Option<usize>, String) {
     let length = text.chars().count();
-    match length.checked_sub(REPLY_MAX).filter(|cut| *cut > 0) {
+    match length.checked_sub(most).filter(|cut| *cut > 0) {
         None => (None, text.to_string()),
         Some(cut) => (Some(length), text.chars().skip(cut).collect()),
     }
@@ -608,13 +613,13 @@ fn clipped(text: &str) -> (Option<usize>, String) {
 /// `text` from `from` fenced as outside data, past [`REPLY_MAX`] its end,
 /// said so.
 fn quoted(text: &str, from: &str) -> String {
-    clipped_in(text, |kept| reported(kept, from))
+    clipped_in(text, REPLY_MAX, |kept| reported(kept, from))
 }
 
 /// `text`, the person's or the boss's own, fenced as theirs: past
-/// [`REPLY_MAX`] its end, said so.
+/// [`OWN_MAX`] its end, said so.
 pub(crate) fn quoted_own(text: &str, from: &str) -> String {
-    clipped_in(text, |kept| own(kept, from))
+    clipped_in(text, OWN_MAX, |kept| own(kept, from))
 }
 
 /// `text` of `item`, fenced by where its words came from: as outside data
@@ -627,14 +632,14 @@ pub(crate) fn quoted_item(item: &OpenItem, text: &str, from: &str) -> String {
     }
 }
 
-/// `text` past [`REPLY_MAX`] cut to its end, fenced by `fence`, with how
-/// much of it there was when cut.
-fn clipped_in(text: &str, fence: impl Fn(&str) -> String) -> String {
-    let (cut, kept) = clipped(text);
+/// `text` past `most` characters cut to its end, fenced by `fence`, with
+/// how much of it there was when cut.
+fn clipped_in(text: &str, most: usize, fence: impl Fn(&str) -> String) -> String {
+    let (cut, kept) = clipped(text, most);
     let fenced = fence(&kept);
     match cut {
         None => fenced,
-        Some(length) => format!("(its last {REPLY_MAX} of {length} characters)\n{fenced}"),
+        Some(length) => format!("(its last {most} of {length} characters)\n{fenced}"),
     }
 }
 

@@ -11,9 +11,10 @@ use super::work::asks::ask_handle;
 use crate::desk_surface::CHECK_IN;
 
 /// The most notices one round is given, and the most of their text: the
-/// rest wait for the next round.
+/// rest wait for the next round. Each round's input stays in the boss's
+/// conversation, so it is held to a small share of its window.
 pub const ROUND_NOTICES: usize = 40;
-pub const ROUND_CHARS: usize = 120_000;
+pub const ROUND_CHARS: usize = 32_000;
 
 const HEAD: &str = "[Notices since your last look, oldest first]";
 pub(crate) const AGAIN: &str = "(again: you may have seen this before the last turn ended)";
@@ -148,11 +149,11 @@ mod tests {
             .collect();
         assert_eq!(next_batch(&many), ROUND_NOTICES);
 
-        let long = "x".repeat(50_000);
+        let long = "x".repeat(15_000);
         let heavy: Vec<Notice> = (0..5)
             .map(|i| notice(i, NoticeKind::TurnEnd, &long, 0))
             .collect();
-        assert_eq!(next_batch(&heavy), 2, "120k characters hold two of 50k");
+        assert_eq!(next_batch(&heavy), 2, "32k characters hold two of 15k");
 
         let huge = [notice(0, NoticeKind::TurnEnd, &"x".repeat(200_000), 0)];
         assert_eq!(next_batch(&huge), 1, "one too long for a round still goes");

@@ -11,7 +11,7 @@ use crate::turn_loop::{
     format_pinned_memories, format_thread_history, fuse_recall_query, observe_replay_prefix,
     observe_system_prefix, plan_turn_extraction, post_answer_reviews_eligible,
     recall_injection_suppressed, run_as_principal, settle_served, should_inject_session_intro,
-    voice_mode_directive, without_request_unless, GroundingOutcome,
+    start_within_window, voice_mode_directive, without_request_unless, GroundingOutcome,
 };
 use chrono::{TimeZone, Utc};
 use std::collections::HashMap;
@@ -22,6 +22,28 @@ use workforce_common::settings::LlmConfig;
 #[test]
 fn named_secret_block_is_none_when_empty() {
     assert!(format_named_secret_block(&[]).is_none());
+}
+
+#[test]
+fn a_turn_starts_within_its_window_whatever_its_session_holds() {
+    let config = workforce_common::session::CompactionConfig::default();
+    let reserved = workforce_common::session::ReservedContext {
+        system_prompt_tokens: 20_000,
+        tool_schema_tokens: 10_000,
+        response_reservation_tokens: 8_000,
+    };
+    let mut session = Session::new("desk", "person", "boss");
+    session.add_user_message("what's the status?", None);
+    session.add_user_message(&"n".repeat(1_048_576), None);
+    session.add_user_message("and the PRs?", None);
+    assert!(session.compaction_pressure_tokens(reserved) > config.max_context_tokens);
+
+    start_within_window(&mut session, &config, reserved);
+
+    assert!(session.compaction_pressure_tokens(reserved) <= config.urgent_threshold());
+    assert_eq!(session.messages.len(), 3);
+    assert_eq!(session.messages[0].content, "what's the status?");
+    assert_eq!(session.messages[2].content, "and the PRs?");
 }
 
 // ── grounding outcomes: only a real finding speaks ──

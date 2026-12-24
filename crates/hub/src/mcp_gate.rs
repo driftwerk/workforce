@@ -28,7 +28,7 @@ use workforce_agent::runner::{
     UNREACHABLE_APPROVER,
 };
 use workforce_agent::security::external_content::tokenize_for_egress;
-use workforce_agent::spill::{spill_tool_output, RetrievalSurface};
+use workforce_agent::spill::{capped_tool_output, spill_tool_output, RetrievalSurface};
 use workforce_agent::tools::access::ToolAccessSnapshot;
 use workforce_agent::tools::approval::{GatedCall, Refusal, TurnApprovals};
 use workforce_agent::tools::computer::{
@@ -255,10 +255,15 @@ impl CallSite {
     /// is none.
     fn shape(&self, tools: &ToolRegistry, name: &str, exec: ToolExecution) -> ToolResult {
         if exec.is_error {
-            return ToolResult::failure(
-                tokenize_for_egress(&exec.output_text, name),
-                exec.duration_ms,
+            let (text, _) = capped_tool_output(
+                name,
+                (exec.output_text, serde_json::Value::Null),
+                true,
+                &self.spill,
+                RetrievalSurface::NONE,
+                false,
             );
+            return ToolResult::failure(tokenize_for_egress(&text, name), exec.duration_ms);
         }
         let output = staged(
             self.program,
