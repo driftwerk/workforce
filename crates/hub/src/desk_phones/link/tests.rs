@@ -18,16 +18,19 @@ use workforce_desk::{Desk, NewTerminal};
 use workforce_identity::types::IdentityStatus;
 use workforce_phone_link::envelope::{Opening, COMPUTER_PATH, PHONE_PATH};
 use workforce_phone_link::{
-    Access, Connection, Hello, LinkKeys, PublicKey, RoomId, Secret, Welcome,
+    Access, Connection, Event, Hello, LinkKeys, PublicKey, RoomId, Secret, Welcome,
 };
 use workforce_phone_relay::testing::{Running, Setup, ADDRESS};
 use workforce_phone_relay::Limits;
 use workforce_postgres::test_support::with_test_database;
 use workforce_postgres::{PostgresConfig, PostgresPool};
 
-use super::testing::{greeted, soon, OnLink, Way};
+use super::testing::{greeted, next_event, soon, OnLink, Way};
 use super::*;
-use crate::desk_phones::tests::{hub, Hub};
+use crate::desk_phones::keys::tests::keys_of;
+use crate::desk_phones::tests::{hub, Hub, COMPUTER};
+
+mod pairing;
 
 /// A way to an address that can be sent elsewhere or cut, saying nothing.
 struct Front {
@@ -104,6 +107,11 @@ struct World {
 }
 
 async fn world(config: &PostgresConfig, dir: &Path) -> World {
+    world_with(config, dir, Limits::default()).await
+}
+
+/// [`world`], whose relay has `limits`, but never too many attempts.
+async fn world_with(config: &PostgresConfig, dir: &Path, limits: Limits) -> World {
     let hub = hub(build_pool(config).unwrap(), dir).await;
     let relay = || Setup {
         limits: Limits {
@@ -111,7 +119,7 @@ async fn world(config: &PostgresConfig, dir: &Path) -> World {
             attempts_per_computer: 10_000,
             attempts_per_phone: 10_000,
             attempts_per_room: 10_000,
-            ..Limits::default()
+            ..limits
         },
         ..Setup::default()
     };
@@ -119,7 +127,7 @@ async fn world(config: &PostgresConfig, dir: &Path) -> World {
         Running::set_up(config, relay()).await,
         Running::set_up(config, relay()).await,
     ];
-    let keys = HubKeys::put_new(hub.phones.state.vault.as_deref().unwrap());
+    let keys = keys_of(hub.phones.state.vault.as_ref().unwrap()).await;
     World {
         front: Front::of(relays[0].public).await,
         room: keys.room().unwrap(),
@@ -130,6 +138,31 @@ async fn world(config: &PostgresConfig, dir: &Path) -> World {
 }
 
 impl World {
+    /// What a copy of the hub whose Desk is `desk` serves phones with.
+    fn phones(&self, desk: Desk) -> Arc<DeskPhones> {
+        let ours = &self.hub.phones;
+        Arc::new(DeskPhones {
+            state: Arc::clone(&ours.state),
+            desk,
+            realtime: Arc::clone(&ours.realtime),
+            speech: Arc::clone(&ours.speech),
+            accounts: Arc::clone(&ours.accounts),
+            crew: Arc::clone(&ours.crew),
+            floor: ours.floor.clone(),
+            computer: ours.computer.clone(),
+        })
+    }
+
+    fn link(&self, desk: Desk, timing: Timing, wall: fn() -> SystemTime) -> Link {
+        Link {
+            phones: self.phones(desk),
+            relay: ADDRESS.parse().unwrap(),
+            timing,
+            wall,
+            url: format!("ws://{}{COMPUTER_PATH}", self.front.at),
+        }
+    }
+
     /// Runs a copy of the hub whose Desk is `desk`, until what this gives is
     /// cancelled.
     fn copy(&self, desk: Desk, timing: Timing, wall: fn() -> SystemTime) -> CancellationToken {
@@ -144,21 +177,9 @@ impl World {
         timing: Timing,
         wall: fn() -> SystemTime,
     ) -> CancellationToken {
-        let ours = &self.hub.phones;
         let link = Link {
-            phones: Arc::new(DeskPhones {
-                state: Arc::clone(&ours.state),
-                desk,
-                realtime: Arc::clone(&ours.realtime),
-                speech: Arc::clone(&ours.speech),
-                accounts: Arc::clone(&ours.accounts),
-                crew: Arc::clone(&ours.crew),
-                floor: ours.floor.clone(),
-            }),
-            relay: ADDRESS.parse().unwrap(),
-            timing,
-            wall,
             url: format!("ws://{at}{COMPUTER_PATH}"),
+            ..self.link(desk, timing, wall)
         };
         let stop = CancellationToken::new();
         tokio::spawn(link.run(stop.clone()));
@@ -166,7 +187,7 @@ impl World {
     }
 
     fn run(&self) -> CancellationToken {
-        self.copy(self.hub.phones.desk.clone(), QUICK, SystemTime::now)
+        self.copy(self.hub.phones.desk.clone(), PATIENT, SystemTime::now)
     }
 
     async fn pair(&self, may_run: bool) -> Handset {
@@ -195,7 +216,7 @@ impl World {
         })
         .await;
         store
-            .phone_link_give_up(copy, Duration::ZERO)
+            .phone_link_give_up(copy, Duration::ZERO, None)
             .await
             .unwrap();
     }
@@ -235,7 +256,7 @@ struct Handset {
     room: RoomId,
     computer: PublicKey,
     /// Everything the relay passed on, each way.
-    tape: Arc<Mutex<Vec<u8>>>,
+    tape: Tape,
 }
 
 #[derive(Debug)]
@@ -244,64 +265,74 @@ enum Turned {
     Closed(Reason),
 }
 
+type Tape = Arc<Mutex<Vec<u8>>>;
+
+/// A phone's socket to the relay at `at`, opened with `opening`.
+async fn dial(at: SocketAddr, opening: &Opening, tape: &Tape) -> Way {
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{at}{PHONE_PATH}"))
+        .await
+        .unwrap();
+    let opening = serde_json::to_string(opening).unwrap();
+    socket.send(Message::Text(opening.into())).await.unwrap();
+    let (mut out, mut back) = socket.split();
+    let (says, comes) = mpsc::channel(8);
+    let (goes, mut said) = mpsc::channel::<Bytes>(8);
+    let (heard, sent) = (Arc::clone(tape), Arc::clone(tape));
+    tokio::spawn(async move {
+        loop {
+            let next = match back.next().await {
+                Some(Ok(Message::Binary(message))) => {
+                    heard.lock().extend_from_slice(&message);
+                    Ok(message)
+                }
+                Some(Ok(Message::Close(frame))) => {
+                    Err(frame.map_or(Reason::Ended, |frame| Reason::from_code(frame.code.into())))
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(_)) | None => Err(Reason::Lost),
+            };
+            let last = next.is_err();
+            if says.send(next).await.is_err() || last {
+                return;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(message) = said.recv().await {
+            sent.lock().extend_from_slice(&message);
+            if out.send(Message::Binary(message)).await.is_err() {
+                return;
+            }
+        }
+        let _ = out.close().await;
+    });
+    Way { comes, goes }
+}
+
+fn hello() -> Hello {
+    Hello {
+        protocol: 1,
+        features: Vec::new(),
+    }
+}
+
 impl Handset {
     /// Comes to the relay at `at`, and stays with what the computer said.
     async fn dial(&self, at: SocketAddr) -> Result<(Connection, Way, Welcome), Reason> {
-        self.dial_with(at, 1).await
+        self.dial_with(at, hello()).await
     }
 
-    /// [`Handset::dial`], making requests of version `protocol`.
+    /// [`Handset::dial`], saying `hello`.
     async fn dial_with(
         &self,
         at: SocketAddr,
-        protocol: u32,
+        hello: Hello,
     ) -> Result<(Connection, Way, Welcome), Reason> {
-        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{at}{PHONE_PATH}"))
-            .await
-            .unwrap();
         let opening = Opening::paired(self.room, self.id, self.pass.clone());
-        let opening = serde_json::to_string(&opening).unwrap();
-        socket.send(Message::Text(opening.into())).await.unwrap();
-        let (mut out, mut back) = socket.split();
-        let (says, comes) = mpsc::channel(8);
-        let (goes, mut said) = mpsc::channel::<Bytes>(8);
-        let (heard, sent) = (Arc::clone(&self.tape), Arc::clone(&self.tape));
-        tokio::spawn(async move {
-            loop {
-                let next =
-                    match back.next().await {
-                        Some(Ok(Message::Binary(message))) => {
-                            heard.lock().extend_from_slice(&message);
-                            Ok(message)
-                        }
-                        Some(Ok(Message::Close(frame))) => Err(frame
-                            .map_or(Reason::Ended, |frame| Reason::from_code(frame.code.into()))),
-                        Some(Ok(_)) => continue,
-                        Some(Err(_)) | None => Err(Reason::Lost),
-                    };
-                let last = next.is_err();
-                if says.send(next).await.is_err() || last {
-                    return;
-                }
-            }
-        });
-        tokio::spawn(async move {
-            while let Some(message) = said.recv().await {
-                sent.lock().extend_from_slice(&message);
-                if out.send(Message::Binary(message)).await.is_err() {
-                    return;
-                }
-            }
-            let _ = out.close().await;
-        });
-        let hello = Hello {
-            protocol,
-            features: Vec::new(),
-        };
+        let mut way = dial(at, &opening, &self.tape).await;
         let access = Access::Paired { phone: self.id };
         let mut link =
             Connection::dial(&self.room, &self.keys, &self.computer, &access, &hello).unwrap();
-        let mut way = Way { comes, goes };
         let welcome = soon("the computer's answer", greeted(&mut link, &mut way)).await?;
         Ok((link, way, welcome))
     }
@@ -693,7 +724,11 @@ async fn a_phone_of_another_version_is_told_which_end_is_old() {
         drop(phone.let_in(&world.relays[0]).await);
         let at = world.relays[0].public;
         for (protocol, phones) in [(0, true), (2, false)] {
-            let (_link, mut way, welcome) = phone.dial_with(at, protocol).await.unwrap();
+            let says = Hello {
+                protocol,
+                ..hello()
+            };
+            let (_link, mut way, welcome) = phone.dial_with(at, says).await.unwrap();
             let told = match welcome {
                 Welcome::UpdatePhone => true,
                 Welcome::UpdateComputer => false,
@@ -845,17 +880,58 @@ async fn a_hub_dials_only_a_relay_that_is_set_and_only_once_a_phone_is_paired() 
 
         let dialed = world.front.came.load(Ordering::SeqCst);
         for relay in [None, Some(format!("http://{}", world.front.at))] {
-            let config = DeskPhonesConfig { relay };
-            start(
-                Arc::clone(&world.hub.phones),
-                &config,
-                CancellationToken::new(),
-            );
+            if let Ok(relay) = relay_of(&relays(relay)) {
+                let phones = Arc::clone(&world.hub.phones);
+                start(phones, relay, CancellationToken::new());
+            }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(world.front.came.load(Ordering::SeqCst), dialed);
     })
     .await;
+}
+
+/// The settings of a hub whose relay is `relay`.
+fn relays(relay: Option<String>) -> DeskPhonesConfig {
+    DeskPhonesConfig {
+        relay,
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_is_told_which_computer_it_reached_and_whether_it_may_run_things() {
+    with_test_database(|config| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let world = world(&config, dir.path()).await;
+        let _run = world.run();
+        let phone = world.pair(false).await;
+        // From here on the relay knows its pass, as it does a real phone's.
+        drop(phone.let_in(&world.relays[0]).await);
+        let store = world.hub.other.store();
+        for may in [false, true] {
+            let changed = store.phone_change(&world.hub.person, phone.id, None, Some(may));
+            changed.await.unwrap().unwrap();
+            let (_, _, welcome) = phone.dial(world.relays[0].public).await.unwrap();
+            let Welcome::Ready {
+                computer, may_run, ..
+            } = welcome
+            else {
+                panic!("{welcome:?}");
+            };
+            assert_eq!((computer.as_deref(), may_run), (Some(COMPUTER), may));
+        }
+        assert!(!holds(&phone.tape.lock(), COMPUTER));
+    })
+    .await;
+}
+
+#[test]
+fn a_relay_that_cant_be_one_is_told_from_none() {
+    let why = |relay: Option<&str>| relay_of(&relays(relay.map(str::to_string))).err();
+    assert_eq!(why(None), Some(NoRelay::Unset));
+    assert_eq!(why(Some("relay.example.com")), Some(NoRelay::Malformed));
+    assert_eq!(why(Some("https://relay.example.com")), None);
 }
 
 #[test]

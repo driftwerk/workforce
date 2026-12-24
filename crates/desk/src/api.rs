@@ -70,6 +70,14 @@ pub trait Authorize: Send + Sync {
         self.authorize(headers, query_token).await
     }
 
+    /// As [`Self::authorize_holder`], for what only their own Desk may ask,
+    /// by its device paired with them: who that is. Nobody, unless the hub
+    /// can tell Desk from whatever else is theirs.
+    async fn authorize_desk(&self, headers: &HeaderMap) -> Result<String, StatusCode> {
+        let _ = headers;
+        Err(StatusCode::FORBIDDEN)
+    }
+
     /// Who asks to settle one of their own cards (an ask, a decision): an
     /// administrator, who may settle any, or a person signed in, who may
     /// settle only theirs. Its default lets in whom `authorize` does, as
@@ -110,7 +118,7 @@ struct ApiState {
 const HAND_OVER_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Deserialize)]
-pub(crate) struct TokenQuery {
+pub struct TokenQuery {
     token: Option<String>,
 }
 
@@ -194,16 +202,33 @@ pub(crate) async fn holder_guard(
     q: &TokenQuery,
     why: &str,
 ) -> Result<Option<String>, Response> {
-    if q.token.is_some() {
-        return Err((
+    header_only(q)?;
+    auth.authorize_holder(headers, None)
+        .await
+        .map_err(|status| {
+            let why = match status {
+                StatusCode::SERVICE_UNAVAILABLE => CANT_TELL,
+                _ => why,
+            };
+            (status, Json(json!({ "error": why }))).into_response()
+        })
+}
+
+/// Said when who asks couldn't be looked up.
+pub(crate) const CANT_TELL: &str =
+    "Desk couldn't check who is asking just now. Try again in a moment.";
+
+/// Refuses a token in the address, which logs keep.
+#[allow(clippy::result_large_err)]
+pub(crate) fn header_only(q: &TokenQuery) -> Result<(), Response> {
+    match q.token {
+        Some(_) => Err((
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "This takes the token in the Authorization header only." })),
         )
-            .into_response());
+            .into_response()),
+        None => Ok(()),
     }
-    auth.authorize_holder(headers, None)
-        .await
-        .map_err(|status| (status, Json(json!({ "error": why }))).into_response())
 }
 
 /// An engine's own sign-in is the hub holder's alone: it signs that

@@ -21,8 +21,6 @@ use crate::{tag, Relay};
 
 /// Passes a computer may register or remove before it waits for the answers.
 const REQUESTS: usize = 16;
-/// How many times an hour's new computers an address may bring in a day.
-const HOURS_WORTH_A_DAY: u32 = 5;
 
 /// Serves a computer's socket: its proof, and then its room.
 pub(crate) async fn serve(relay: Arc<Relay>, socket: WebSocket, entered: Entered) {
@@ -66,15 +64,7 @@ async fn claim(
     if admitted.is_none() {
         let networks = entered.client().limits(limits.rooms_per_address);
         relay
-            .attempt(networks.flat_map(|(network, most)| {
-                [
-                    (Subject::NewRooms(network), most),
-                    (
-                        Subject::NewRoomsToday(network),
-                        most.saturating_mul(HOURS_WORTH_A_DAY),
-                    ),
-                ]
-            }))
+            .attempt(networks.flat_map(|(network, most)| Subject::new_room(network, most)))
             .await
             .map_err(|reason| match reason {
                 Reason::TooMany => Reason::TooManyNew,

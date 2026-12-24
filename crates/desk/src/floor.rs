@@ -651,6 +651,14 @@ pub struct Who {
     pub engine: Option<Engine>,
 }
 
+impl Who {
+    /// Whether this is a session a hub ran one of its agents' turns as:
+    /// that agent's work, never the person's.
+    pub fn is_agent_turn(&self) -> bool {
+        self.kind == PartyKind::Session && gist::agent_turn_folder(&self.name)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NeedKind {
@@ -1322,9 +1330,12 @@ pub fn happening(view: &FloorView, now: DateTime<Utc>) -> Vec<Happening> {
         .iter()
         .filter(|w| w.ended_at.is_some_and(|at| at >= recent));
     let mut by: HashMap<(PartyKind, &str), (Happening, DateTime<Utc>)> = HashMap::new();
-    let theirs =
-        |w: &&Work| w.who.kind == PartyKind::Session && gist::agent_turn_folder(&w.who.name);
-    for w in view.working.iter().chain(lately).filter(|w| !theirs(w)) {
+    for w in view
+        .working
+        .iter()
+        .chain(lately)
+        .filter(|w| !w.who.is_agent_turn())
+    {
         let entry = Happening {
             who: w.who.clone(),
             doing: w.doing(),

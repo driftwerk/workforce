@@ -861,6 +861,27 @@ impl<'a> PersonFloor<'a> {
     pub(crate) async fn usage(&self, now: DateTime<Utc>) -> eyre::Result<UsageView> {
         usage_for(self.state, &self.sources, &self.caller, now).await
     }
+
+    /// Each lane of their work since the earliest midnight anywhere, as the
+    /// Floor's Today reads it.
+    pub(crate) async fn lanes(&self, now: DateTime<Utc>) -> eyre::Result<Vec<floor::Lane>> {
+        Ok(view_of(
+            self.state,
+            &self.sources,
+            &self.caller,
+            now - DAY_REACH,
+            now,
+        )
+        .await?
+        .lanes)
+    }
+
+    /// The hub's Desk, when this is the person who holds it: what its
+    /// Activity log is read through, as `/api/desk/activity` admits only
+    /// them.
+    pub(crate) fn desk(&self) -> Option<Desk> {
+        (self.sources.desk)().filter(|_| self.caller.personal)
+    }
 }
 
 #[derive(Deserialize)]
@@ -871,7 +892,7 @@ struct FloorQuery {
 
 /// How far before now the person's day may start: a midnight in any
 /// timezone, an hour longer on a day DST ends.
-const DAY_REACH: Duration = Duration::hours(25);
+pub(crate) const DAY_REACH: Duration = Duration::hours(25);
 
 /// How far the clock of the Desk that names the day may be from the hub's.
 const CLOCK_SKEW: Duration = Duration::minutes(5);
