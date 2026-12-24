@@ -175,6 +175,35 @@ pub(crate) fn pause_words(
     }
 }
 
+/// [`pause_words`] for the person on a phone that may not run work, whose
+/// words don't lift it.
+pub(crate) fn pause_words_on_phone(
+    pause: &super::store::Pause,
+    failures: i32,
+    at: impl Fn(DateTime<Utc>) -> String,
+) -> String {
+    match pause.why {
+        PauseWhy::Stop => "You stopped it. Resume it in Desk on your computer.".into(),
+        PauseWhy::GlobalStop => {
+            "You stopped all of Desk's work. Let it go on again in Desk on your computer.".into()
+        }
+        PauseWhy::Limit => format!(
+            "It is paused at your plan limit{}. Let it go on in Desk on your computer.",
+            pause
+                .until
+                .map_or_else(String::new, |until| format!(" until {}", at(until)))
+        ),
+        PauseWhy::Runaway => {
+            "It ran far more turns than usual. Let it go on in Desk on your computer.".into()
+        }
+        PauseWhy::Config
+        | PauseWhy::Channels
+        | PauseWhy::Plan
+        | PauseWhy::Budget
+        | PauseWhy::Failing => pause_words(pause, failures, at),
+    }
+}
+
 /// What the person is told of `failures` turns failed in a row: never the
 /// failure itself, which may carry an engine's raw error, and is logged.
 pub(crate) fn failing(failures: i32) -> String {
