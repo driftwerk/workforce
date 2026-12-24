@@ -6,6 +6,7 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use workforce_common::redact::is_credential_field;
 
 use crate::boss_ask::unshown;
 use crate::memory::record::cleaned;
@@ -60,12 +61,13 @@ impl ShownRequest {
             let mut values = Vec::new();
             values_of(String::new(), &r.input, &mut values);
             values
-                .into_iter()
-                .map_while(|(name, value)| showing.field(&name, &value))
+                .iter()
+                .filter(|value| !crate::devin::said_already(value, &values))
+                .map_while(|(name, value)| showing.field(name, value))
                 .collect()
         });
         let told = request.is_some_and(|r| {
-            !r.input.is_null() && !r.clipped() && crate::codex::changes_told(&r.input)
+            !r.input.is_null() && !r.clipped() && crate::codex::told_whole(&r.input)
         });
         let shown = Self {
             tool,
@@ -120,10 +122,18 @@ impl Showing<'_> {
             self.whole = false;
             return None;
         }
-        Some(ShownField {
-            name: self.text(name),
-            value: self.text(value),
-        })
+        // A bare value has none of the words a secret is known by.
+        let secret = name.split('.').any(is_credential_field);
+        let name = self.text(name);
+        let value = match secret {
+            true => {
+                self.hidden += 1;
+                self.whole = false;
+                "[hidden]".to_string()
+            }
+            false => self.text(value),
+        };
+        Some(ShownField { name, value })
     }
 }
 
@@ -266,6 +276,15 @@ mod tests {
         assert_eq!((secret.hidden, secret.whole), (1, false));
         assert!(!format!("{:?}", secret.fields).contains("abc123"));
 
+        let keyed = shown(&asks(
+            "mcp__books__connect",
+            json!({ "password": "hunter2", "env": { "BOOKS": "swordfish" }, "max_tokens": 5 }),
+        ));
+        assert_eq!((keyed.hidden, keyed.whole), (2, false));
+        assert!(values(&keyed).contains(&("max_tokens", "5")));
+        let said = format!("{:?}", keyed.fields);
+        assert!(!said.contains("hunter2") && !said.contains("swordfish"));
+
         let long = shown(&asks(
             "Write",
             json!({ "content": "é".repeat(SHOWN_MAX), "file_path": "/repo/a" }),
@@ -295,6 +314,33 @@ mod tests {
         assert!(!shown(&unsent).whole);
         let unread = ShownRequest::of(&asks("Bash", json!({ "command": "ls" })), None);
         assert!(!unread.whole && unread.fields.is_empty() && unread.tool.is_empty());
+    }
+
+    #[test]
+    fn a_devin_call_shows_what_devin_sent_once() {
+        let hook = json!({ "hook_event_name": "PermissionRequest", "tool_name": "exec",
+            "tool_input": { "command": "npm test\nrm -rf build", "workdir": "/repo", "shell_id": "1" } });
+        let Ok(crate::claude::Hook::Permission { request, .. }) =
+            crate::devin::parse_hook(hook.to_string().as_bytes(), None)
+        else {
+            panic!("a permission request")
+        };
+        let all = shown(&PendingApproval {
+            request: Some(request),
+            ..asks("Bash", json!({}))
+        });
+        assert!(all.whole && all.cwd.as_deref() == Some("/repo"));
+        let mut read = values(&all);
+        read.sort_unstable();
+        assert_eq!(
+            read,
+            [
+                ("command", "npm test\nrm -rf build"),
+                ("devin.input.workdir", "/repo"),
+                ("devin.tool", "exec"),
+                ("shell_id", "1"),
+            ]
+        );
     }
 
     #[test]

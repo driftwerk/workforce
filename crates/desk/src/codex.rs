@@ -919,9 +919,50 @@ fn deletes(change: &Value) -> bool {
         || kind.and_then(|k| k.get("type")).and_then(Value::as_str) == Some("delete")
 }
 
-/// Whether a file change's input (as [`ask_of`] keeps it) says how each of
-/// its files changes; true of any other input.
-pub(crate) fn changes_told(input: &Value) -> bool {
+/// What a request says of itself and not of what it does: whose it is, when
+/// it was asked, Codex's own account of it, the answers it offers and the
+/// standing rules it proposes (which Desk never sends), and its `cwd`, kept
+/// beside its input. As in CLI 0.177's app-server schema.
+const ABOUT_IT: &[&str] = &[
+    "threadId",
+    "turnId",
+    "itemId",
+    "approvalId",
+    "startedAtMs",
+    "reason",
+    "commandActions",
+    "availableDecisions",
+    "proposedExecpolicyAmendment",
+    "proposedNetworkPolicyAmendments",
+    "cwd",
+];
+
+/// Names what a request said that its input leaves out.
+const LEFT_OUT: &str = "leftOutByDesk";
+
+/// `input`, naming what `params` says that it leaves out.
+fn owning_up(mut input: Value, params: &Value) -> Value {
+    let left_out: Vec<&String> = params
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, v)| {
+            !v.is_null() && !ABOUT_IT.contains(&k.as_str()) && input.get(k.as_str()).is_none()
+        })
+        .map(|(k, _)| k)
+        .collect();
+    if !left_out.is_empty() {
+        input[LEFT_OUT] = json!(left_out);
+    }
+    input
+}
+
+/// Whether a request's input (as [`ask_of`] keeps it) leaves out nothing it
+/// said, nor how any of its files changes; true of any other engine's.
+pub(crate) fn told_whole(input: &Value) -> bool {
+    if input.get(LEFT_OUT).is_some() {
+        return false;
+    }
     let list = |k: &str| input.get(k).and_then(Value::as_array);
     let (Some(paths), Some(changes)) = (list("paths"), list("changes")) else {
         return true;
@@ -1129,7 +1170,7 @@ pub fn ask_of(
             },
             whole: input.map(|input| crate::model::Request {
                 tool: tool.into(),
-                input,
+                input: owning_up(input, params),
                 cwd,
                 read_only: false,
             }),
@@ -3598,6 +3639,30 @@ pub(crate) mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn what_a_later_codex_adds_to_a_request_is_named_as_left_out() {
+        let input = |params: &Value| {
+            let seen = ask_of(
+                "item/commandExecution/requestApproval",
+                &json!(0),
+                params,
+                &Changed::default(),
+                None,
+            );
+            match seen.map(|s| s.event) {
+                Some(CodexEvent::Asks(ask)) => ask.whole.unwrap().input,
+                other => panic!("an ask: {other:?}"),
+            }
+        };
+        assert!(told_whole(&input(&escalated())));
+        let mut more = escalated();
+        more["sandbox"] = json!("off");
+        more["later"] = Value::Null;
+        let input = input(&more);
+        assert_eq!(input[LEFT_OUT], json!(["sandbox"]));
+        assert!(!told_whole(&input));
     }
 
     #[test]

@@ -860,12 +860,15 @@ async fn a_phone_allows_only_what_desk_judges_safe_and_may_deny_anything() {
             ("Bash", json!({ "command": "git push --force origin HEAD" })),
             ("Bash", json!({ "command": "rm -rf ../acme-api" })),
             ("Bash", json!({ "command": "cat ~/.ssh/id_ed25519" })),
-            ("mcp__books__payment_create", json!({})),
+            ("mcp__books__payment_create", json!({ "amount": 10 })),
             ("Unheard", json!({})),
         ] {
             let asked = ask(tool, input.clone());
             let at = waiting().await;
-            let answer = send(&app, "POST", &at, json!({ "decision": "allow" })).await;
+            let approval = d.view(s.id).unwrap().pending.unwrap().id;
+            let (shown, _) = d.request_for_phone(s.id, approval, String::new()).unwrap();
+            let allow = json!({ "decision": "allow", "revision": shown.revision });
+            let answer = send(&app, "POST", &at, allow).await;
             assert!(
                 refused(PhoneRefused::NeedsFaceId, &answer),
                 "{tool} {input}: {answer:?}"
