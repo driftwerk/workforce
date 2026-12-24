@@ -3480,9 +3480,11 @@ fn register_messaging_tools(
         ..
     } = admin;
     // Register messaging tools (surfaces are added later via register_surface)
-    tools.register(Arc::new(MessagingSendTool::new(Arc::clone(
-        surface_registry,
-    ))));
+    let send: Arc<dyn workforce_agent::tools::Tool> =
+        Arc::new(MessagingSendTool::new(Arc::clone(surface_registry)));
+    #[cfg(feature = "postgres")]
+    let send = crate::slack_reading::drafting(agent_id.as_str(), send);
+    tools.register(send);
     tools.register(Arc::new(MessagingReadTool::new(Arc::clone(
         surface_registry,
     ))));

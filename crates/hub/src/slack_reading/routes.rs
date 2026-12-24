@@ -1,23 +1,29 @@
 //! Desk's Slack settings and cards, for the person whose Desk this is:
-//! `GET /api/desk/slack` (their signed-in workspaces and what agents read
-//! in each), `PUT /api/desk/slack/workspaces/{team}/reading`,
+//! `GET /api/desk/slack` (their signed-in workspaces, what agents read in
+//! each and whether Desk may send there), `PUT
+//! /api/desk/slack/workspaces/{team}/reading`,
 //! `GET /api/desk/slack/workspaces/{team}/channels` (those they are in, to
-//! choose from) and `GET /api/desk/slack/quotes/{id}` (a message an agent
-//! showed them).
+//! choose from), `GET /api/desk/slack/quotes/{id}` (a message an agent
+//! showed them), their drafts (`GET /api/desk/slack/drafts/{id}`, and
+//! `POST …/send`, `…/discard` and `…/restore`, the only ways one moves),
+//! their sending rules (`GET|PUT /api/desk/slack/sending`) and the agents'
+//! own Slack bots (`GET /api/desk/slack/bots`).
 
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 use tracing::warn;
 use uuid::Uuid;
 
+use super::answers::{Answer, Answered};
 use super::rules::Reading;
+use super::sending::{checked_text, SendRule};
 use super::{installed, Reader};
 use crate::desk_connections::slack::Workspace;
 use crate::gateway::GatewayState;
@@ -31,12 +37,26 @@ pub fn routes(state: Arc<GatewayState>) -> Router {
         .route("/api/desk/slack/workspaces/{team}/reading", put(keep))
         .route("/api/desk/slack/workspaces/{team}/channels", get(channels))
         .route("/api/desk/slack/quotes/{id}", get(quote))
+        .route("/api/desk/slack/drafts/{id}", get(draft))
+        .route("/api/desk/slack/drafts/{id}/send", post(send))
+        .route("/api/desk/slack/drafts/{id}/discard", post(discard))
+        .route("/api/desk/slack/drafts/{id}/restore", post(restore))
+        .route("/api/desk/slack/sending", get(rules).put(keep_rule))
+        .route("/api/desk/slack/bots", get(bots))
         .with_state(state)
 }
 
 #[derive(Deserialize)]
 struct TokenQuery {
     token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Send {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    always: bool,
 }
 
 #[derive(Deserialize)]
@@ -102,6 +122,7 @@ async fn list(State(state): S, h: HeaderMap, Query(q): Query<TokenQuery>) -> Res
             "url": ws.url,
             "connection": ws.connection,
             "reading": reading,
+            "sends": ws.sends,
         }));
     }
     Json(json!({ "workspaces": listed })).into_response()
@@ -196,4 +217,159 @@ async fn quote(
             refusal(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
         }
     }
+}
+
+fn unavailable(e: eyre::Report, what: &str) -> Response {
+    warn!(error = %format!("{e:#}"), "{what}");
+    refusal(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+}
+
+fn no_draft() -> Response {
+    refusal(StatusCode::NOT_FOUND, "That draft isn't there any more")
+}
+
+/// The person's `answer` to their draft `id`: the draft once it moved; or,
+/// when it had moved on already, where it stands.
+async fn answered(
+    state: &GatewayState,
+    h: &HeaderMap,
+    token: Option<&str>,
+    id: Uuid,
+    answer: Answer,
+) -> Response {
+    let (person, reader) = match asking(state, h, token).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+    match reader.answer(state, &person, id, answer).await {
+        Ok(Answered::Moved(draft)) => Json(json!({ "draft": draft })).into_response(),
+        Ok(Answered::Settled(draft)) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "settled", "state": draft.state, "draft": draft })),
+        )
+            .into_response(),
+        Ok(Answered::Gone) => no_draft(),
+        Err(e) => unavailable(e, "a Slack draft couldn't be answered"),
+    }
+}
+
+async fn draft(
+    State(state): S,
+    h: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let (person, reader) = match asking(&state, &h, q.token.as_deref()).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+    match reader.store().draft(&person, id).await {
+        Ok(Some(draft)) => Json(json!({ "draft": draft })).into_response(),
+        Ok(None) => no_draft(),
+        Err(e) => unavailable(e, "a Slack draft couldn't be read"),
+    }
+}
+
+async fn send(
+    State(state): S,
+    h: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<Send>,
+) -> Response {
+    let text = match body.text.as_deref().map(checked_text).transpose() {
+        Ok(text) => text,
+        Err(why) => return refusal(StatusCode::BAD_REQUEST, &why),
+    };
+    let answer = Answer::Send {
+        text,
+        always: body.always,
+    };
+    answered(&state, &h, q.token.as_deref(), id, answer).await
+}
+
+async fn discard(
+    State(state): S,
+    h: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    answered(&state, &h, q.token.as_deref(), id, Answer::Discard).await
+}
+
+async fn restore(
+    State(state): S,
+    h: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    answered(&state, &h, q.token.as_deref(), id, Answer::Restore).await
+}
+
+async fn rules(State(state): S, h: HeaderMap, Query(q): Query<TokenQuery>) -> Response {
+    let (person, reader) = match asking(&state, &h, q.token.as_deref()).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+    match reader.store().rules(&person).await {
+        Ok(rules) => Json(json!({ "rules": rules })).into_response(),
+        Err(e) => unavailable(e, "a person's Slack sending rules couldn't be read"),
+    }
+}
+
+async fn keep_rule(
+    State(state): S,
+    h: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(sent): Json<SendRule>,
+) -> Response {
+    let (person, reader) = match asking(&state, &h, q.token.as_deref()).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+    let rule = match sent.checked() {
+        Ok(rule) => rule,
+        Err(why) => return refusal(StatusCode::BAD_REQUEST, &why),
+    };
+    match reader.store().keep_rule(&person, &rule).await {
+        Ok(()) => {
+            super::post::changed(&person).await;
+            Json(json!({ "rule": rule })).into_response()
+        }
+        Err(e) => unavailable(e, "a Slack sending rule wasn't kept"),
+    }
+}
+
+/// The agents on this hub, each with its own Slack bot's workspaces and
+/// whether a bot token pasted before is kept for it or for every agent.
+async fn bots(State(state): S, h: HeaderMap, Query(q): Query<TokenQuery>) -> Response {
+    if let Err(refused) = crate::desk_connections::owner(&state, &h, q.token.as_deref()).await {
+        return refused;
+    }
+    const PASTED: &str = "slack.bot_token";
+    let everyone = state
+        .vault
+        .as_ref()
+        .is_some_and(|v| v.get(PASTED).is_some());
+    let slack = state.slack.get().cloned();
+    let mut agents = Vec::new();
+    for service in state.registry.all_services() {
+        let id = service.agent_id.as_str().to_string();
+        let workspaces = match &slack {
+            Some(slack) => slack
+                .status(&id)
+                .await
+                .map(|s| s.workspaces)
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        agents.push(json!({
+            "agent": id,
+            "name": crate::desk_crew::name_of(&service),
+            "workspaces": workspaces,
+            "pasted": everyone
+                || service.vault.as_ref().is_some_and(|v| v.get(PASTED).is_some()),
+        }));
+    }
+    Json(json!({ "agents": agents, "running": slack.is_some() })).into_response()
 }
