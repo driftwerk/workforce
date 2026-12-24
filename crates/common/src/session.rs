@@ -2373,8 +2373,12 @@ impl Session {
     /// brings their tokens within `budget` ([`clip_level`]), so a prompt
     /// with `reserved` fits `limit` by its estimate however few messages
     /// hold its bulk; how many it cut. Everything but a cut message's
-    /// content and tokens stays as it was.
+    /// content and tokens stays as it was, and nothing is cut when the
+    /// reserved context alone fills `limit`: no cut could make room.
     pub fn fit_within(&mut self, limit: u32, reserved: ReservedContext) -> usize {
+        if reserved.total() >= limit {
+            return 0;
+        }
         let budget = self.message_budget(limit, reserved);
         let sizes: Vec<u32> = self
             .messages
@@ -11363,6 +11367,7 @@ mod tests {
         assert!(session.estimate_calibration() > 1.2);
         assert_eq!(session.fit_within(30_000, ReservedContext::default()), 1);
         assert!(session.compaction_pressure_tokens(ReservedContext::default()) <= 30_000);
+        let fitted = session.clone();
         assert_eq!(
             session.fit_within(
                 1_000,
@@ -11371,10 +11376,10 @@ mod tests {
                     ..ReservedContext::default()
                 }
             ),
-            1,
-            "a reserve past the limit leaves the least each can carry"
+            0,
+            "a reserve past the limit leaves nothing a cut could make room for"
         );
-        assert!(session.messages[0].tokens <= 1);
+        assert_eq!(session.messages, fitted.messages);
     }
 
     #[test]

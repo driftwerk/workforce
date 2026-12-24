@@ -2249,8 +2249,8 @@ mod tests {
 
     #[tokio::test]
     async fn emergency_compaction_triggers_memory_flush() {
-        // Force emergency compaction: very low threshold, max_passes=1, and the
-        // compact_full summary is deliberately large to keep the session over threshold.
+        // Force emergency compaction: very low threshold, max_passes=1, and a
+        // reserved context past what cutting the kept messages could make room in.
         let llm = Arc::new(MockCompactionLlm::new(vec![
             // compact_full pass: memory flush response
             "Context from normal pass.",
@@ -2282,9 +2282,11 @@ mod tests {
         );
 
         let mut session = make_large_session(20);
-        let result = engine
-            .compact_if_needed(&mut session, ReservedContext::default())
-            .await;
+        let reserved = ReservedContext {
+            system_prompt_tokens: 40,
+            ..ReservedContext::default()
+        };
+        let result = engine.compact_if_needed(&mut session, reserved).await;
         assert!(result.is_ok());
 
         // Verify emergency flush was persisted
