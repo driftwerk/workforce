@@ -60,6 +60,25 @@ pub(super) async fn hub(pool: PostgresPool, dir: &std::path::Path) -> Hub {
 
 /// [`hub`], Scout overseeing as `oversight` says.
 async fn hub_overseen(pool: PostgresPool, dir: &std::path::Path, oversight: &str) -> Hub {
+    hub_until(pool, dir, oversight, CancellationToken::new()).await
+}
+
+/// [`hub`], Scout overseeing in one conversation, its crew's loops stopped:
+/// no turn of Scout's runs on what the person says.
+async fn hub_conversing(pool: PostgresPool, dir: &std::path::Path) -> Hub {
+    let on = "[oversight]\nenabled = true\nruntime = \"conversation\"\n";
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    hub_until(pool, dir, on, stopped).await
+}
+
+/// [`hub_overseen`], its crew's loops running until `stop`.
+async fn hub_until(
+    pool: PostgresPool,
+    dir: &std::path::Path,
+    oversight: &str,
+    stop: CancellationToken,
+) -> Hub {
     let (scout, _llm) = agent(dir, "scout", "Shipped.").await;
     let bosses = (!oversight.is_empty()).then(|| {
         write_config(&scout, oversight);
@@ -97,7 +116,7 @@ async fn hub_overseen(pool: PostgresPool, dir: &std::path::Path, oversight: &str
         Arc::clone(&state),
         desk.clone(),
         crate::desk_crew::Timing::default(),
-        CancellationToken::new(),
+        stop,
     );
     Hub {
         phones: Arc::new(crate::desk_driver::served_with(
@@ -377,8 +396,7 @@ async fn a_person_talks_with_their_boss_from_a_phone_that_may_run_nothing() {
 async fn a_conversing_boss_is_given_a_phones_words_as_that_phones() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let on = "[oversight]\nenabled = true\nruntime = \"conversation\"\n";
-        let hub = hub_overseen(pool, dir.path(), on).await;
+        let hub = hub_conversing(pool, dir.path()).await;
         let state = &hub.phones.state;
         let scout = state.registry.get("scout").unwrap();
         let dm = scout
@@ -426,8 +444,7 @@ async fn a_conversing_boss_is_given_a_phones_words_as_that_phones() {
 async fn a_phone_that_may_not_run_things_never_lifts_a_boss_s_pause() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let on = "[oversight]\nenabled = true\nruntime = \"conversation\"\n";
-        let hub = hub_overseen(pool, dir.path(), on).await;
+        let hub = hub_conversing(pool, dir.path()).await;
         let state = &hub.phones.state;
         let scout = state.registry.get("scout").unwrap();
         let dm = scout

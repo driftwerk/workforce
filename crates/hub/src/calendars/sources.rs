@@ -493,6 +493,12 @@ pub fn google_read(calendar: &Calendar, answer: &Value, window: &Window) -> Read
                     item.get("iCalUID")
                         .and_then(Value::as_str)
                         .map(str::to_string),
+                )
+                .with_organizer(
+                    item.get("organizer")
+                        .and_then(|o| o.get("email"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                 ),
             )
         })

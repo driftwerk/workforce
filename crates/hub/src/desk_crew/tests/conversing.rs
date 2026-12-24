@@ -83,8 +83,9 @@ impl Boss {
         Self::over(dir, d, store, oversight, scope).await
     }
 
-    /// [`Boss::new`], its plan runner stopped: no pass starts a ticket or
-    /// finishes a plan, so a test drives `plan_turn` and `run_plans` itself.
+    /// [`Boss::new`], its crew's loops stopped: no pass starts a ticket or
+    /// finishes a plan, and no round gives notices or takes back those given,
+    /// so a test does so itself.
     pub(super) async fn stopped(
         dir: &Path,
         pool: PostgresPool,
@@ -108,7 +109,7 @@ impl Boss {
         Self::running(dir, d, store, oversight, scope, CancellationToken::new()).await
     }
 
-    /// [`Boss::over`], its plan runner stopped by `stop`.
+    /// [`Boss::over`], its crew's loops running until `stop`.
     async fn running(
         dir: &Path,
         d: Desk,
