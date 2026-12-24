@@ -4,10 +4,12 @@
 //! makes a request a phone's or a phone someone else. What it asks is
 //! checked against [`routes`] before any route sees it.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::time::Duration;
 
-use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, FromRequest as _, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -24,6 +26,8 @@ use crate::desk_floor::Sources;
 use crate::gateway::{resolve_caller_context, AuthFailure, CallerContext, GatewayState};
 
 pub(crate) mod approvals;
+pub mod keys;
+pub(crate) mod link;
 mod owned;
 pub mod routes;
 mod say;
@@ -35,6 +39,11 @@ pub use owned::lifecycle_phones;
 pub(crate) use owned::LifecyclePhones;
 use routes::May;
 
+/// The largest body a phone's request has. It is a message at most: Desk's
+/// own limits are for files and for agents.
+const BODY_MAX: usize = 256 * 1024;
+const BODY_WITHIN: Duration = Duration::from_secs(30);
+
 /// What a phone's routes are built on: what this hub serves Desk with.
 pub struct DeskPhones {
     pub(crate) state: Arc<GatewayState>,
@@ -44,21 +53,6 @@ pub struct DeskPhones {
     pub(crate) accounts: Arc<dyn Accounts>,
     pub(crate) crew: Arc<dyn Crew>,
     pub(crate) floor: Option<Sources>,
-}
-
-static INSTALLED: OnceLock<DeskPhones> = OnceLock::new();
-
-/// Keeps `phones` as what this hub serves its phones with; none are served
-/// until a link asks for one's routes.
-pub(crate) fn install(phones: DeskPhones) {
-    if INSTALLED.set(phones).is_err() {
-        tracing::warn!("what phones are served with was installed twice: the first stands");
-    }
-}
-
-/// What this hub serves its phones with; none on a hub running no Desk.
-pub fn installed() -> Option<&'static DeskPhones> {
-    INSTALLED.get()
 }
 
 /// Whether a person holds this hub, as a phone of theirs goes by it.
@@ -117,22 +111,45 @@ impl DeskPhones {
 /// phone may do now, without any credential it carries, and as that phone
 /// speaking.
 async fn checked(State(phone): State<Phone>, mut request: Request, next: Next) -> Response {
-    let refused = match phone.standing().await {
-        Err(why) => Some(why),
-        Ok(allowed) => match routes::may(request.method(), request.uri().path()) {
-            May::Always => None,
-            May::MayRun if allowed.may_run => None,
-            May::MayRun => Some(PhoneRefused::MayNotRun),
-            May::Never => Some(PhoneRefused::NotAllowed),
-        },
-    };
-    if let Some(why) = refused {
+    let may = routes::may(request.method(), request.uri().path());
+    if let Err(why) = lets(&phone, may).await {
         return why.into_response();
     }
     for credential in [header::AUTHORIZATION, header::COOKIE] {
         request.headers_mut().remove(credential);
     }
+    let (parts, body) = request.into_parts();
+    let request = match received(body).await {
+        Ok(body) => Request::from_parts(parts, body.into()),
+        Err(why) => return why,
+    };
+    // That may have changed while its body came.
+    if let Err(why) = lets(&phone, may).await {
+        return why.into_response();
+    }
     speaking(Some(phone.id()), next.run(request)).await
+}
+
+/// Whether `phone` may ask now for what is marked `may`.
+async fn lets(phone: &Phone, may: May) -> Result<(), PhoneRefused> {
+    if may == May::Never {
+        return Err(PhoneRefused::NotAllowed);
+    }
+    let allowed = phone.standing().await?;
+    match may == May::MayRun && !allowed.may_run {
+        true => Err(PhoneRefused::MayNotRun),
+        false => Ok(()),
+    }
+}
+
+/// All of `body`, if it is small enough and comes in time.
+async fn received(body: Body) -> Result<Bytes, Response> {
+    let mut request = Request::new(body);
+    DefaultBodyLimit::max(BODY_MAX).apply(&mut request);
+    tokio::time::timeout(BODY_WITHIN, Bytes::from_request(request, &()))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT.into_response())?
+        .map_err(IntoResponse::into_response)
 }
 
 /// Who a request is from: `phone`'s person on the routes built for it,

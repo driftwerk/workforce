@@ -312,3 +312,135 @@ async fn what_a_bank_says_reaches_the_model_fenced() {
         );
     }
 }
+
+fn granted(accounts: &[(&str, &str)]) -> Arc<scope::Granted> {
+    Arc::new(scope::Granted::new(accounts.iter().map(
+        |(connection, account)| scope::AccountRef::new(*connection, *account),
+    )))
+}
+
+/// Under a skill's grant an unticked account, connection or forged cursor
+/// is refused before the bank is asked for it.
+#[tokio::test]
+async fn a_skill_reads_only_the_accounts_its_person_ticked() {
+    let ctx = ctx(
+        vec![
+            ("natwest", Fake::new(&["nw1", "nw2"], &[&["a"]])),
+            ("revolut", Fake::new(&["rv"], &[&["b"]])),
+        ],
+        "natwest",
+    );
+    let grant = granted(&[("natwest", "nw1")]);
+    let forged = Resume {
+        account: "nw2".into(),
+        ..resume()
+    }
+    .encode();
+    let refused = [
+        json!({"account": "nw2"}),
+        json!({"cursor": forged}),
+        json!({"workspace": "revolut", "account": "rv"}),
+    ];
+    scope::within(Arc::clone(&grant), async {
+        for input in refused {
+            let out = BankTransactionsTool(ctx.clone())
+                .execute(input.clone())
+                .await
+                .unwrap();
+            assert!(!out.success, "{input}");
+            assert_eq!(out.error.as_deref(), Some(scope::NOT_TICKED), "{input}");
+        }
+        let balance = BankBalancesTool(ctx.clone())
+            .execute(json!({"account": "nw2"}))
+            .await
+            .unwrap();
+        assert_eq!(balance.error.as_deref(), Some(scope::NOT_TICKED));
+    })
+    .await;
+    let asked = |name: &str| ctx.clients.for_caller().0[name].asked.lock().unwrap().len();
+    assert_eq!((asked("natwest"), asked("revolut")), (0, 0));
+    assert!(grant.read().is_empty());
+
+    scope::within(Arc::clone(&grant), async {
+        let out = BankTransactionsTool(ctx.clone())
+            .execute(json!({"account": "nw1"}))
+            .await
+            .unwrap();
+        assert!(out.success, "{:?}", out.error);
+    })
+    .await;
+    assert_eq!(asked("natwest"), 1);
+    assert_eq!(grant.read(), vec![scope::AccountRef::new("natwest", "nw1")]);
+}
+
+#[tokio::test]
+async fn a_skills_listings_hold_only_its_ticked_accounts() {
+    let ctx = ctx(
+        vec![
+            ("natwest", Fake::new(&["nw1", "nw2"], &[&[]])),
+            ("revolut", Fake::new(&["rv"], &[&[]])),
+        ],
+        "natwest",
+    );
+    let grant = granted(&[("natwest", "nw2")]);
+    let (accounts, balances, names) = scope::within(Arc::clone(&grant), async {
+        (
+            BankAccountsTool(ctx.clone())
+                .execute(json!({}))
+                .await
+                .unwrap(),
+            BankBalancesTool(ctx.clone())
+                .execute(json!({}))
+                .await
+                .unwrap(),
+            BankWorkspacesTool(ctx.clone())
+                .execute(json!({}))
+                .await
+                .unwrap(),
+        )
+    })
+    .await;
+    let listed = data(&accounts.output)["accounts"].clone();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["id"], "nw2");
+    let balanced = data(&balances.output)["balances"].clone();
+    assert_eq!(balanced.as_array().unwrap().len(), 1);
+    assert_eq!(balanced[0]["account"], "nw2");
+    assert_eq!(
+        names.output,
+        json!({"workspaces": ["natwest"], "default": "natwest"})
+    );
+    assert_eq!(grant.read(), vec![scope::AccountRef::new("natwest", "nw2")]);
+
+    let unscoped = BankAccountsTool(ctx).execute(json!({})).await.unwrap();
+    assert_eq!(
+        data(&unscoped.output)["accounts"].as_array().unwrap().len(),
+        2,
+        "the person's own reads are unchanged"
+    );
+}
+
+#[tokio::test]
+async fn the_choices_list_every_account_without_a_balance() {
+    let ctx = ctx(
+        vec![
+            ("revolut", Fake::new(&["rv"], &[&[]])),
+            ("natwest", Fake::new(&["nw1", "nw2"], &[&[]])),
+        ],
+        "natwest",
+    );
+    let found = choices(&ctx.clients).await;
+    let picked: Vec<(&str, &str)> = found
+        .iter()
+        .map(|c| (c.connection.as_str(), c.account.as_str()))
+        .collect();
+    assert_eq!(
+        picked,
+        [("natwest", "nw1"), ("natwest", "nw2"), ("revolut", "rv")]
+    );
+    assert_eq!(found[0].number, "•••• 1234");
+    assert!(serde_json::to_value(&found[0])
+        .unwrap()
+        .get("balance")
+        .is_none());
+}

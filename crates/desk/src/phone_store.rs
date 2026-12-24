@@ -6,6 +6,8 @@
 //! is, and is told the person. Everything a person does is theirs alone:
 //! those calls take the person, and another's phone isn't there for them.
 
+use std::time::Duration;
+
 use chrono::{DateTime, Utc};
 use eyre::{eyre, Context, Result};
 use tokio_postgres::{Row, Transaction};
@@ -63,6 +65,18 @@ pub enum Known {
         person: String,
         link_key: PublicKey,
     },
+}
+
+/// The passes to the computer's room on the relay, by phone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Passes {
+    /// What the relay should know: those of phones paired, and of those
+    /// removed that may still be told.
+    pub wanted: Vec<(Uuid, [u8; 32])>,
+    /// What it should have forgotten: those of phones removed and told, of
+    /// those that weren't back to be told in [`UNTOLD_DAYS`], and of those
+    /// erased with their person.
+    pub over: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -485,30 +499,38 @@ impl DeskStore {
             )
             .await
             .context("keeping that a phone was told it was removed")?;
+        self.phones.send_replace(());
         Ok(())
     }
 
-    /// The passes the relay may forget now, by phone: of those removed and
-    /// told, and of those that weren't back to be told in [`UNTOLD_DAYS`].
-    pub async fn phone_passes_over(&self) -> Result<Vec<(Uuid, [u8; 32])>> {
+    /// The passes of every phone, whoever's it is, as the relay should have
+    /// them now.
+    pub async fn phone_passes(&self) -> Result<Passes> {
         let client = self.pool().get().await?;
         client
             .query(
-                "SELECT id, pass_hash FROM desk_phones \
-                 WHERE pass_hash IS NOT NULL \
-                   AND (told_at IS NOT NULL OR removed_at < now() - make_interval(days => $1)) \
-                 ORDER BY removed_at, id",
+                "SELECT id, pass_hash, told_at IS NOT NULL \
+                   OR coalesce(removed_at < now() - make_interval(days => $1), false) \
+                 FROM desk_phones WHERE pass_hash IS NOT NULL \
+                 UNION ALL SELECT phone, NULL, true FROM desk_phone_passes_over \
+                 ORDER BY 1",
                 &[&UNTOLD_DAYS],
             )
             .await
-            .context("reading the passes of phones removed")?
+            .context("reading the phones' passes")?
             .iter()
-            .map(|r| Ok((r.try_get(0)?, bytes(r.try_get(1)?)?)))
-            .collect()
+            .try_fold(Passes::default(), |mut passes, r| {
+                let id = r.try_get(0)?;
+                match r.try_get(2)? {
+                    true => passes.over.push(id),
+                    false => passes.wanted.push((id, bytes(r.try_get(1)?)?)),
+                }
+                Ok(passes)
+            })
     }
 
-    /// Clears the pass of removed phone `id`, once the relay has forgotten
-    /// it.
+    /// Clears the pass of a phone removed or erased, once the relay has
+    /// forgotten it.
     pub async fn phone_pass_forgotten(&self, id: Uuid) -> Result<()> {
         let client = self.pool().get().await?;
         client
@@ -518,6 +540,14 @@ impl DeskStore {
             )
             .await
             .context("forgetting a removed phone's pass")?;
+        client
+            .execute(
+                "DELETE FROM desk_phone_passes_over WHERE phone = $1",
+                &[&id],
+            )
+            .await
+            .context("forgetting an erased phone's pass")?;
+        self.phones.send_replace(());
         Ok(())
     }
 
@@ -552,8 +582,46 @@ impl DeskStore {
     }
 
     /// Moves on at every change made here to a phone or what it may do.
-    pub(crate) fn phones_moved(&self) -> tokio::sync::watch::Receiver<()> {
+    pub fn phones_moved(&self) -> tokio::sync::watch::Receiver<()> {
         self.phones.subscribe()
+    }
+
+    /// Lets copy `holder` of the hub hold the connection to the relay for
+    /// `lasts` from now, unless another copy does or, but for `sooner`, the
+    /// wait of [`Self::phone_link_give_up`] isn't over: whether it holds it.
+    pub async fn phone_link_take(
+        &self,
+        holder: Uuid,
+        lasts: Duration,
+        sooner: bool,
+    ) -> Result<bool> {
+        let client = self.pool().get().await?;
+        let taken = client
+            .execute(
+                "UPDATE desk_phone_link \
+                 SET holder = $1, held_until = now() + make_interval(secs => $2), next_try = NULL \
+                 WHERE (holder IS NULL OR holder = $1 OR held_until < now()) \
+                   AND ($3 OR next_try IS NULL OR next_try <= now())",
+                &[&holder, &lasts.as_secs_f64(), &sooner],
+            )
+            .await
+            .context("taking the connection to the relay")?;
+        Ok(taken == 1)
+    }
+
+    /// Lets any copy have what `holder` held, once `wait` is over.
+    pub async fn phone_link_give_up(&self, holder: Uuid, wait: Duration) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE desk_phone_link SET holder = NULL, held_until = NULL, \
+                   next_try = now() + make_interval(secs => $2) \
+                 WHERE holder = $1",
+                &[&holder, &wait.as_secs_f64()],
+            )
+            .await
+            .context("giving up the connection to the relay")?;
+        Ok(())
     }
 
     /// Clears the keys of offers nobody claimed in time, and forgets old
@@ -640,13 +708,16 @@ impl DeskStore {
     }
 
     /// Erases every phone and offer of `person`, removed ones too, and their
-    /// switch.
+    /// switch. Only the phones' ids stay, until the relay has forgotten them.
     pub async fn phones_forget(&self, person: &str) -> Result<()> {
         let mut client = self.pool().get().await?;
         let tx = client.transaction().await?;
         for erase in [
             "DELETE FROM desk_phone_pairings WHERE person = $1",
-            "DELETE FROM desk_phones WHERE person = $1",
+            "WITH gone AS ( \
+               DELETE FROM desk_phones WHERE person = $1 RETURNING id, pass_hash) \
+             INSERT INTO desk_phone_passes_over (phone) \
+             SELECT id FROM gone WHERE pass_hash IS NOT NULL",
             "DELETE FROM desk_phone_switches WHERE person = $1",
         ] {
             tx.execute(erase, &[&person])
@@ -957,10 +1028,11 @@ mod tests {
                 None,
                 "paired by a second person, it is the first one's no more"
             );
-            let over = store.phone_passes_over().await.unwrap();
+            let mut earlier = [first.id, again.id];
+            earlier.sort();
             assert_eq!(
-                over.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-                [first.id, again.id],
+                store.phone_passes().await.unwrap().over,
+                earlier,
                 "its earlier passes go"
             );
             assert_eq!(
@@ -1088,10 +1160,7 @@ mod tests {
             let paired_still = paired(&store, PERSON, &new_phone(true)).await;
             let told = paired(&store, PERSON, &new_phone(true)).await;
             let lost = paired(&store, PERSON, &new_phone(true)).await;
-            let over = async || {
-                let over = store.phone_passes_over().await.unwrap();
-                over.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
-            };
+            let over = async || store.phone_passes().await.unwrap().over;
             for phone in [&told, &lost] {
                 assert!(store.phone_remove(PERSON, phone.id).await.unwrap());
             }
@@ -1108,9 +1177,14 @@ mod tests {
 
             store.phone_told(told.id).await.unwrap();
             assert_eq!(store.phone(told.id).await.unwrap(), None);
+            let mut wanted = [&paired_still, &lost].map(|p| (p.id, p.pass_hash));
+            wanted.sort();
             assert_eq!(
-                store.phone_passes_over().await.unwrap(),
-                [(told.id, told.pass_hash)]
+                store.phone_passes().await.unwrap(),
+                Passes {
+                    wanted: wanted.into(),
+                    over: vec![told.id],
+                }
             );
             store.phone_pass_forgotten(told.id).await.unwrap();
             assert!(over().await.is_empty());
@@ -1253,7 +1327,51 @@ mod tests {
                 store.phone_people().await.unwrap(),
                 [(OTHER.to_string(), 1)]
             );
+            let passes = store.phone_passes().await.unwrap();
+            assert_eq!(passes.wanted, [(theirs.id, theirs.pass_hash)]);
+            assert_eq!(passes.over.len(), 2, "the relay has yet to forget both");
+            for erased in [phone.id, gone.id] {
+                store.phone_pass_forgotten(erased).await.unwrap();
+            }
+            assert!(store.phone_passes().await.unwrap().over.is_empty());
             assert_eq!(store.phones(OTHER).await.unwrap(), [theirs]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn one_copy_holds_the_relay_until_it_gives_it_up_or_its_time_is_over() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+            let lasts = Duration::from_secs(30);
+            let takes = async |copy| store.phone_link_take(copy, lasts, false).await.unwrap();
+            let (first, second) = tokio::join!(takes(a), takes(b));
+            assert_ne!(first, second, "of two at once, one");
+            let (holder, other) = if first { (a, b) } else { (b, a) };
+            assert!(takes(holder).await, "it renews");
+            store.phone_link_give_up(other, lasts).await.unwrap();
+            assert!(!takes(other).await, "only its holder gives it up");
+            store
+                .phone_link_give_up(holder, Duration::ZERO)
+                .await
+                .unwrap();
+            assert!(takes(other).await);
+
+            store.phone_link_give_up(other, lasts).await.unwrap();
+            assert!(
+                !takes(holder).await && !takes(other).await,
+                "every copy waits"
+            );
+            assert!(store.phone_link_take(holder, lasts, true).await.unwrap());
+            assert!(takes(holder).await, "that wait is over");
+            run(
+                &store,
+                "UPDATE desk_phone_link SET held_until = now() - interval '1 second'",
+            )
+            .await
+            .unwrap();
+            assert!(takes(other).await, "one that died is followed");
         })
         .await;
     }

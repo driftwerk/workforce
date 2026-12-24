@@ -1,0 +1,14 @@
+# The phone relay alone: `target/release/workforce-phone-relay`, copied to
+# bins/ as .github/workflows/relay-image.yml does.
+FROM gcr.io/distroless/cc-debian13:nonroot
+
+LABEL org.opencontainers.image.title="Workforce phone relay" \
+      org.opencontainers.image.source="https://github.com/driftwerk/workforce" \
+      org.opencontainers.image.licenses="Elastic-2.0"
+
+COPY LICENSE NOTICE /usr/share/doc/workforce-phone-relay/
+COPY bins/workforce-phone-relay /usr/local/bin/
+
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/local/bin/workforce-phone-relay"]

@@ -735,7 +735,7 @@ impl CrewTool {
             reason,
             applied,
         } = crew
-            .prepare(self.name, b, input, |a| {
+            .prepare(self.name, b, input, false, |a| {
                 crew.acted_on(agent, CrewHub::session_of(a))
             })
             .await?;
@@ -862,12 +862,15 @@ impl CrewHub {
     /// A boss's call of `tool` with `input`, read into the action it asks
     /// for, before anything weighs whether it may: in its scope, its login
     /// and ticket resolved, the preference it cites checked. `parsed` sees
-    /// the action as soon as it is read.
+    /// the action as soon as it is read. A close the person asked for in
+    /// the main overseer's turn of their own words (`persons_close`)
+    /// reaches a session in any group, as their own End does.
     pub(crate) async fn prepare(
         &self,
         tool: &str,
         b: &Bound,
         input: &Value,
+        persons_close: bool,
         parsed: impl FnOnce(&Action),
     ) -> Result<Prepared, String> {
         let crew = self;
@@ -965,7 +968,20 @@ impl CrewHub {
         parsed(&action);
         // Nothing outside its scope is looked into, before anything is said
         // of it or the gate weighs it.
-        crew.in_scope(&action, &b.seen).await?;
+        match (&action, persons_close) {
+            (
+                Action::Close {
+                    session,
+                    asked: true,
+                },
+                true,
+            ) => crew
+                .desk
+                .view(*session)
+                .map(drop)
+                .map_err(|_| crew.not_ours(&b.oversight.scope))?,
+            _ => crew.in_scope(&action, &b.seen).await?,
+        }
         // Handing work to another engine is suggested only where the
         // person switched it on; at Act fully it runs, as every crew action
         // does whatever the switches say.

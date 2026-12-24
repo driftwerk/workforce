@@ -192,6 +192,9 @@ pub struct ToolsAsk {
     pub skill: String,
     pub description: String,
     pub contract: String,
+    /// Its build fingerprint, binary and manifest: none for a skill that
+    /// predates build fingerprinting.
+    pub build: Option<String>,
     pub permissions: Vec<GrantedPermission>,
     pub hosts: Vec<String>,
     pub standing: ToolsStatus,
@@ -553,6 +556,9 @@ impl Consent {
             skill: skill.manifest.name.clone(),
             description: skill.manifest.description.clone(),
             contract: skill.contract_fingerprint(),
+            build: (!skill.sha256.is_empty())
+                .then(|| skill.grant_fingerprint().ok())
+                .flatten(),
             permissions: permissions_of(&skill),
             hosts: skill.manifest.allowed_hosts.clone(),
             standing,
@@ -798,6 +804,9 @@ impl Consent {
         if permission.is_none() && shares.len() == skill.shares().len() {
             return Ok(outcome(ShareChange::NotShared));
         }
+        if permission.is_some() {
+            widening::<R>(skill_name, &self.uid)?;
+        }
         registry
             .set_access(skill_name, AccessWrite::kept(skill.visibility(), shares))
             .map_err(|e| Refusal::Denied(format!("Could not update sharing: {e}")))?;
@@ -926,6 +935,9 @@ impl Consent {
         registry
             .fixed_reach(&skill, visibility)
             .map_or(Ok(()), Err)?;
+        if visibility != Visibility::Private {
+            widening::<R>(skill_name, &self.uid)?;
+        }
         registry
             .set_access(
                 skill_name,
@@ -1001,6 +1013,21 @@ pub struct TransferBy<'a> {
     pub teams: Option<&'a dyn TeamStore>,
 }
 
+/// Checks a change letting others reach `skill_name`, by `actor`, against
+/// the bank grants anyone holds on it ([`crate::skill_bank::reach_change`]):
+/// a WASM skill's alone, as no other kind reads the bank.
+pub(crate) fn widening<R: SkillRegistry + ?Sized>(
+    skill_name: &str,
+    actor: &str,
+) -> Result<(), Refusal> {
+    match R::KIND {
+        SkillKind::Wasm => {
+            crate::skill_bank::reach_change_blocking(skill_name, actor).map_err(Refusal::Denied)
+        }
+        SkillKind::External => Ok(()),
+    }
+}
+
 /// The one function that changes a skill's owner, so no surface can forget
 /// the audit: `ResourceOwnerChange` is emitted here and nowhere else on the
 /// skills side, beside the override [`SkillCaller::require_owner`] records
@@ -1043,6 +1070,7 @@ pub(crate) fn transfer_skill<R: SkillRegistry + ?Sized>(
             recipient.display
         )));
     }
+    widening::<R>(skill_name, by.actor)?;
     let previous_owner = skill.owner().map(str::to_string);
     let kept = keep
         .keeps_manage()
@@ -1387,6 +1415,7 @@ description = "ping"
             owner: owner.map(str::to_string),
             visibility: Visibility::Private,
             shares: Vec::new(),
+            transferred: false,
         }
     }
 
