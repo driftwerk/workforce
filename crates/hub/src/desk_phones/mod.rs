@@ -111,16 +111,8 @@ impl DeskPhones {
 /// phone may do now, without any credential it carries, and as that phone
 /// speaking.
 async fn checked(State(phone): State<Phone>, mut request: Request, next: Next) -> Response {
-    let refused = match phone.standing().await {
-        Err(why) => Some(why),
-        Ok(allowed) => match routes::may(request.method(), request.uri().path()) {
-            May::Always => None,
-            May::MayRun if allowed.may_run => None,
-            May::MayRun => Some(PhoneRefused::MayNotRun),
-            May::Never => Some(PhoneRefused::NotAllowed),
-        },
-    };
-    if let Some(why) = refused {
+    let may = routes::may(request.method(), request.uri().path());
+    if let Err(why) = lets(&phone, may).await {
         return why.into_response();
     }
     for credential in [header::AUTHORIZATION, header::COOKIE] {
@@ -131,7 +123,23 @@ async fn checked(State(phone): State<Phone>, mut request: Request, next: Next) -
         Ok(body) => Request::from_parts(parts, body.into()),
         Err(why) => return why,
     };
+    // That may have changed while its body came.
+    if let Err(why) = lets(&phone, may).await {
+        return why.into_response();
+    }
     speaking(Some(phone.id()), next.run(request)).await
+}
+
+/// Whether `phone` may ask now for what is marked `may`.
+async fn lets(phone: &Phone, may: May) -> Result<(), PhoneRefused> {
+    if may == May::Never {
+        return Err(PhoneRefused::NotAllowed);
+    }
+    let allowed = phone.standing().await?;
+    match may == May::MayRun && !allowed.may_run {
+        true => Err(PhoneRefused::MayNotRun),
+        false => Ok(()),
+    }
 }
 
 /// All of `body`, if it is small enough and comes in time.

@@ -631,17 +631,16 @@ mod tests {
         assert!(!answers.is_empty(), "the others go on");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_phone_that_opens_too_many_streams_at_once_has_the_rest_reset() {
         let (routes, count) = counted();
         let phone = phone_of(routes).await;
         let mut refused = 0;
-        for _ in 0..OPENED_AT_ONCE + 400 {
+        for _ in 0..OPENED_AT_ONCE + 40 {
             refused += usize::from(phone.ask("POST", "/", "").await.is_empty());
         }
-        assert!(refused > 0);
         let served = count.load(Ordering::SeqCst);
-        assert!(served >= OPENED_AT_ONCE as usize, "{served}");
+        assert_eq!((served, refused), (OPENED_AT_ONCE as usize, 40));
     }
 
     #[tokio::test]

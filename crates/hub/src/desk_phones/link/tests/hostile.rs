@@ -93,6 +93,15 @@ impl Hold {
         }
     }
 
+    /// Closes the connection for `reason`.
+    async fn close(mut self, reason: Reason) {
+        let code = reason.code().into();
+        let reason = "".into();
+        self.say(Message::Close(Some(CloseFrame { code, reason })))
+            .await;
+        self.left().await;
+    }
+
     /// Waits until the hub is gone.
     async fn left(mut self) {
         while self.next().await.is_some() {}
@@ -233,12 +242,8 @@ async fn a_wait_the_relay_asked_for_holds_for_every_copy_until_a_phone_changes()
         let phone = world.pair(false).await;
         let _copies =
             [&world.hub.phones.desk, &world.hub.other].map(|desk| relay.dialed_by(&world, desk));
-        let mut hold = relay.entered(vec![Who::Phone(phone.id)]).await;
-        let code = Reason::Replaced.code().into();
-        let reason = "".into();
-        hold.say(Message::Close(Some(CloseFrame { code, reason })))
-            .await;
-        hold.left().await;
+        let hold = relay.entered(vec![Who::Phone(phone.id)]).await;
+        hold.close(Reason::Replaced).await;
         assert!(relay.is_left_alone_for(Duration::from_secs(3)).await);
 
         world.pair(false).await;
@@ -265,6 +270,24 @@ async fn a_hub_leaves_the_relay_once_no_phone_may_come() {
         world.free().await;
         assert!(relay.is_left_alone_for(Duration::from_secs(1)).await);
         assert!(store.phone_passes().await.unwrap().over.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_during_a_connection_ends_the_wait_after_it() {
+    with_test_database(|config| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let world = world(&config, dir.path()).await;
+        let relay = Relay::new().await;
+        let first = world.pair(false).await;
+        let _run = relay.dialed_by(&world, &world.hub.phones.desk);
+        let mut hold = relay.entered(vec![Who::Phone(first.id)]).await;
+        let second = world.pair(false).await;
+        let asked = hold.told().await;
+        assert!(matches!(asked, FromComputer::Register { phone, .. } if phone == second.id));
+        hold.close(Reason::Replaced).await;
+        relay.entered(Vec::new()).await;
     })
     .await;
 }
