@@ -329,7 +329,7 @@ fn every_text_a_notice_quotes_is_cut_to_its_end_and_stays_fenced() {
         drafts.iter().any(|d| d
             .text
             .contains(&format!("(its last {ASK_MAX} of {length} characters)"))),
-        "a question keeps more than a reply: {drafts:?}"
+        "a question is cut past ASK_MAX: {drafts:?}"
     );
     let mut ask = LineMessage::new(
         session_party(),

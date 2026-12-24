@@ -48,11 +48,10 @@ use crate::serve::AgentService;
 
 /// The most of any one text from a session or a tracker a notice quotes:
 /// past it, its end, the rest read on demand.
-pub const REPLY_MAX: usize = 4_000;
+pub const REPLY_MAX: usize = 24_000;
 
 /// The most of what a session asks of the boss a notice quotes: a
-/// question and its options, a request's step, a message on its line. The
-/// boss answers from the notice, so it is given more of it.
+/// question and its options, a request's step, a message on its line.
 pub const ASK_MAX: usize = 12_000;
 
 /// The most of the person's or the boss's own words a notice quotes.
