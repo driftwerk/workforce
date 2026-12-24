@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 import { RichHostProvider } from "./host";
 import styles from "./styles.css?raw";
@@ -177,5 +177,79 @@ describe("WfWidget", () => {
 
   it("styles every agenda colour slot from the theme", () => {
     for (let n = 1; n <= 8; n++) expect(styles).toContain(`.wf-agenda-dot.series-${n} { --wf-dot: var(--rich-series-${n}); }`);
+  });
+  it("opens a timeline's lane through its host, and moves its now line on each minute", () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    try {
+      vi.setSystemTime(new Date("2026-12-24T12:00:00Z"));
+      const spec = widget([{ feed: MONEY, view: { kind: "timeline", lane: "lane", from: "from", to: "to", label: "who", state: "state", tone: "tone", link: "link" } }]);
+      const lanes: FeedFrame = {
+        columns: ["lane", "who", "state", "tone", "from", "to", "link"].map((key) => ({ key, label: key, type: key === "from" || key === "to" ? "date" : "text" })),
+        rows: [
+          ["session:s1", "Fix the login", "Working", "accent", "2026-12-24T11:00:00Z", null, "desk://session/s1"],
+          ["agent:atlas", "Atlas", "Done", "good", "2026-12-24T10:00:00Z", "2026-12-24T10:30:00Z", null],
+        ],
+      };
+      const open = vi.fn();
+      const { container, rerender } = render(<WfWidget spec={spec} frames={{ [MONEY]: lanes }} open={open} />);
+      fireEvent.click(screen.getByRole("button", { name: "Fix the login" }));
+      expect(open).toHaveBeenCalledWith("desk://session/s1");
+      expect(screen.queryByRole("button", { name: "Atlas" })).toBeNull();
+      expect(screen.getByRole("img", { name: /^Working \d\d:00–now$/ }).className).toContain("tone-accent");
+      expect(container.querySelectorAll(".wf-timeline-key")).toHaveLength(2);
+      const label = () => container.querySelector(".wf-timeline-now-label")!.textContent;
+      const before = label();
+      act(() => void vi.advanceTimersByTime(60_000));
+      expect(label()).not.toBe(before);
+      rerender(<WfWidget spec={spec} frames={{ [MONEY]: lanes }} />);
+      expect(screen.queryByRole("button", { name: "Fix the login" })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("filters a log in place and opens an entry through its host", () => {
+    const spec = widget([
+      {
+        feed: MONEY,
+        view: { kind: "log", at: "at", text: "text", who: "who", detail: "reason", tone: "tone", link: "link", filter: "filter", filters: ["Needs you", "Boss"] },
+      },
+    ]);
+    const now = Date.now();
+    const log: FeedFrame = {
+      columns: ["at", "who", "text", "reason", "tone", "filter", "link"].map((key) => ({ key, label: key, type: key === "at" ? "date" : "text" })),
+      rows: [
+        [new Date(now - 60_000).toISOString(), "Atlas", "asked to deploy", null, "warn", "Needs you", "desk://agent/atlas"],
+        [new Date(now - 120_000).toISOString(), "Desk", "allowed a read", "It only reads.", "accent", "Boss", null],
+      ],
+    };
+    const open = vi.fn();
+    const { container, rerender } = render(<WfWidget spec={spec} frames={{ [MONEY]: log }} open={open} />);
+    const filters = within(screen.getByRole("group", { name: "Show" }));
+    expect(filters.getAllByRole("button").map((r) => [r.textContent, r.getAttribute("aria-pressed")])).toEqual([
+      ["All", "true"],
+      ["Needs you", "false"],
+      ["Boss", "false"],
+    ]);
+    expect(container.querySelectorAll(".wf-log-entry")).toHaveLength(2);
+    expect(screen.getByText("It only reads.")).not.toBeNull();
+    fireEvent.click(filters.getByRole("button", { name: "Boss" }));
+    expect(container.querySelectorAll(".wf-log-entry")).toHaveLength(1);
+    expect(screen.queryByText("asked to deploy")).toBeNull();
+    fireEvent.click(filters.getByRole("button", { name: "Needs you" }));
+    fireEvent.click(screen.getByRole("button", { name: /asked to deploy/ }));
+    expect(open).toHaveBeenCalledWith("desk://agent/atlas");
+    expect(container.querySelector(".wf-log-entry")!.className).toContain("tone-warn");
+    const fewer = widget([{ feed: MONEY, view: { ...spec.parts[0]!.view, filters: ["Boss"] } as never }]);
+    rerender(<WfWidget spec={fewer} frames={{ [MONEY]: log }} open={open} />);
+    expect(filters.getAllByRole("button").map((r) => [r.textContent, r.getAttribute("aria-pressed")])).toEqual([
+      ["All", "true"],
+      ["Boss", "false"],
+    ]);
+    expect(container.querySelectorAll(".wf-log-entry")).toHaveLength(2);
+  });
+
+  it("keeps a timeline's rows and a log's entries at fixed heights, coloured from the theme", () => {
+    for (const rule of [".wf-timeline-row { height: 18px; }", "height: 44px;", ".wf-log-filters { display: flex; gap: 2px; height: 26px;"]) expect(styles).toContain(rule);
   });
 });

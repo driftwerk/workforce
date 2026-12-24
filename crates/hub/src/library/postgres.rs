@@ -11,11 +11,12 @@ use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
 
+use super::builtin::EDITION;
 use super::dashboard::{Area, Follow, Placement, HERE};
 use super::frame::fingerprint;
 use super::{
     free_name, ActionLog, Call, Clash, Dashboard, Draft, Due, Entry, Filter, Frame, Kind,
-    LibraryStore, Placed, Plan, Refused, Settled, Snapshot, Status, Version,
+    LibraryStore, Placed, Plan, Refused, Renew, Settled, Snapshot, Status, Version,
 };
 use crate::identity_lifecycle::OwnedRows;
 
@@ -259,8 +260,9 @@ async fn keep_dashboard(
         .ok_or_else(|| eyre::eyre!("a dashboard just saved wasn't there"))?;
     if at_revision.is_none() {
         tx.execute(
-            "INSERT INTO dashboards_started (owner, at) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-            &[&owner, &at],
+            "INSERT INTO dashboards_started (owner, at, overview) VALUES ($1, $2, $3) \
+             ON CONFLICT DO NOTHING",
+            &[&owner, &at, &EDITION],
         )
         .await?;
     }
@@ -861,6 +863,46 @@ impl LibraryStore for PostgresLibrary {
         Ok(kept)
     }
 
+    async fn renew_dashboards(
+        &self,
+        owner: &str,
+        edition: i32,
+        renew: Renew,
+        at: DateTime<Utc>,
+    ) -> Result<Option<Dashboard>> {
+        const BEHIND: &str =
+            "SELECT overview FROM dashboards_started WHERE owner = $1 AND overview < $2";
+        let mut conn = self.pool.get().await?;
+        if conn.query_opt(BEHIND, &[&owner, &edition]).await?.is_none() {
+            return Ok(None);
+        }
+        let tx = conn.transaction().await?;
+        saver(&tx, &[owner]).await?;
+        let Some(had) = tx.query_opt(BEHIND, &[&owner, &edition]).await? else {
+            return Ok(None);
+        };
+        let rows = tx
+            .query(
+                &format!("SELECT {DASHBOARD} FROM dashboards d WHERE d.owner = $1"),
+                &[&owner],
+            )
+            .await?;
+        let theirs = dashboards_of(&*tx, &rows).await?;
+        let renewed = match renew(&theirs, had.get::<_, i32>("overview")) {
+            Some(r) => keep_dashboard(&tx, owner, Some((r.id, r.revision)), &r.plan, at)
+                .await?
+                .ok(),
+            None => None,
+        };
+        tx.execute(
+            "UPDATE dashboards_started SET overview = $2 WHERE owner = $1",
+            &[&owner, &edition],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(renewed)
+    }
+
     async fn delete_dashboard(&self, owner: &str, id: Uuid) -> Result<bool> {
         Ok(self
             .pool
@@ -1023,9 +1065,10 @@ impl OwnedRows for PostgresLibrary {
             .await?;
         }
         tx.execute(
-            "INSERT INTO dashboards_started (owner, at) \
-             SELECT $2, at FROM dashboards_started WHERE owner = $1 \
-             ON CONFLICT DO NOTHING",
+            "INSERT INTO dashboards_started (owner, at, overview) \
+             SELECT $2, at, overview FROM dashboards_started WHERE owner = $1 \
+             ON CONFLICT (owner) DO UPDATE \
+               SET overview = GREATEST(dashboards_started.overview, EXCLUDED.overview)",
             &[&from, &into],
         )
         .await?;
