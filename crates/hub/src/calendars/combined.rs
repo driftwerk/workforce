@@ -371,8 +371,8 @@ mod tests {
         let mine = google("Mine", true, 1);
         let read = one_each(
             vec![
-                on(&shared, "Sync", at(11), None),
-                on(&mine, "Sync", at(11), None),
+                guests(on(&shared, "Sync", at(11), None), &["ann@example.com"]),
+                guests(on(&mine, "Sync", at(11), None), &["ann@example.com"]),
             ],
             &[shared.clone(), mine.clone()],
             Zone::UTC,
