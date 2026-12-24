@@ -28,7 +28,7 @@ use crate::memory::record::tests::Plain;
 use crate::open_item::{ClosedBy, NewItem, OpenKind, OpenState};
 use crate::phone::{speaking, Phone, PhoneRefused};
 use crate::store::{build_pool, DeskStore};
-use crate::testing::{allow_all, paired_phone};
+use crate::testing::{allow_all, paired_phone, Heard};
 
 const PERSON: &str = "person-1";
 
@@ -542,6 +542,42 @@ async fn a_phones_words_are_told_from_the_same_ones_typed_at_the_computer() {
         );
         assert!(d.line_phoned(s.id, "carry on"));
         assert!(!d.terminal_text(s.id, 4000).unwrap().contains("touch"));
+    })
+    .await;
+}
+
+/// However often a phone says the same words, a session's hook shows none
+/// of them as the person's at the computer.
+#[tokio::test]
+async fn a_phones_words_shown_by_a_sessions_hook_are_never_told_as_typed_there() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let heard = Heard::default();
+        d.store().notice_bosses_with(Arc::new(heard.clone()));
+        let s = new_session(&d, dir.path()).await;
+        let prompted = async |text: &str| {
+            let hook = json!({ "hook_event_name": "UserPromptSubmit", "prompt": text });
+            post(&d, s.id, hook).await;
+        };
+        prompted("build it").await;
+        let id = paired_phone(d.store(), PERSON, false).await.id;
+        let app = routes(&d, &connected(&d, id).await);
+        let line = format!("/api/desk/sessions/{}/line", s.id);
+        for _ in 0..2 {
+            let body = json!({ "text": "start the deploy", "when": "now" });
+            let (status, said) = send(&app, "POST", &line, body).await;
+            assert_eq!(status, StatusCode::CREATED, "{said}");
+            assert_eq!(said["delivery"], "delivered", "{said}");
+        }
+        for _ in 0..2 {
+            prompted("start the deploy").await;
+        }
+        prompted("then the docs").await;
+        assert_eq!(
+            heard.up_to("then the docs").await,
+            ["build it", "then the docs"]
+        );
     })
     .await;
 }

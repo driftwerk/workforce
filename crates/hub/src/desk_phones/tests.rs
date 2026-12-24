@@ -21,6 +21,7 @@ use workforce_common::session::MessageRole;
 use workforce_common::settings::{AccessMode, AgentAccessConfig, WorkforceConfig};
 use workforce_desk::crew::{By, Party};
 use workforce_desk::floor::DecideRef;
+use workforce_desk::model::SessionState;
 use workforce_desk::needs_you::NeedsKind;
 use workforce_desk::open_item::{NewItem, OpenKind};
 use workforce_desk::phone_store::{testing, NewPhone};
@@ -35,14 +36,14 @@ use crate::agent_registry::AgentRegistry;
 use crate::approvals::grant;
 use crate::approvals::store::{PendingApprovalStore, SqlitePendingApprovalStore};
 use crate::approvals::trust::testing::{Books, EXPLAIN};
-use crate::boss::store::{MemoryBossStore, NoticeKind, PauseWhy};
+use crate::boss::store::{BossStore, MemoryBossStore, NoticeKind, PauseWhy};
 use crate::boss::{BossKey, Bosses};
 use crate::broadcast::BroadcastMessage;
 use crate::desk_crew::deliver::theirs_mark;
 use crate::desk_crew::phone_said::Said;
 use crate::desk_crew::tests::{
-    agent, desk, desk_at_home, desk_remembering, eventually, hold_session, hook, hook_url,
-    hub_with, new_session, write_config, Anyone,
+    agent, calls_tool_once, desk, desk_at_home, desk_remembering, eventually, hold_session, hook,
+    hook_url, hub_with, new_session, write_config, Anyone,
 };
 use crate::desk_floor::Choice;
 
@@ -503,6 +504,62 @@ impl Hub {
             .map(|m| (m.role, m.content, m.external_id))
             .collect()
     }
+
+    /// The person's DM with Scout, begun as the conversation Scout runs as,
+    /// and where that is kept.
+    async fn conversation(&self) -> (Uuid, Arc<dyn BossStore>) {
+        let state = &self.phones.state;
+        let scout = state.registry.get("scout").unwrap();
+        let dm = scout
+            .sessions
+            .get_or_create(DESK_CHANNEL, &self.person, "scout")
+            .unwrap();
+        scout.sessions.save(&dm).unwrap();
+        let id = dm.id.parse().unwrap();
+        let store = Arc::clone(&state.boss.as_ref().unwrap().store);
+        let key = BossKey::main("scout", &self.person);
+        store.ensure(id, &key).await.unwrap();
+        (id, store)
+    }
+
+    /// Has Scout's calls go through the gate the hub's start installs.
+    async fn gated(&self) {
+        let state = &self.phones.state;
+        let scout = state.registry.get("scout").unwrap();
+        let computer = self.phones.desk.computer();
+        let _routes = crate::desk_browser::install(
+            state,
+            &scout.config,
+            computer.clone(),
+            CancellationToken::new(),
+        );
+        crate::desk_computer::install(computer, Arc::clone(&scout.config));
+        let crew = crate::desk_crew::for_state(state).unwrap();
+        crew.tooled(&scout).await;
+    }
+
+    /// What Scout's model, given `words` said through `app`, is told of the
+    /// call to `tool` with `input` it answers them with.
+    async fn called(&self, app: &Router, words: &str, tool: &str, input: Value) -> String {
+        calls_tool_once(&self._llm, words, tool, input).await;
+        let body = json!({ "id": Uuid::new_v4(), "text": words });
+        let (status, said) = ask(app, "POST", SAY, body).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        let told = |request: &wiremock::Request| -> Option<String> {
+            let body: Value = serde_json::from_slice(&request.body).ok()?;
+            let messages = body["messages"].as_array()?;
+            let said = messages
+                .iter()
+                .position(|m| m["role"] == "user" && m["content"].to_string().contains(words))?;
+            let answer = messages[said..].iter().find(|m| m["role"] == "tool")?;
+            Some(answer["content"].to_string())
+        };
+        eventually("the model told of its call", async || {
+            let sent = self._llm.received_requests().await?;
+            sent.iter().find_map(told)
+        })
+        .await
+    }
 }
 
 const SAY: &str = "/api/desk/dm/scout/say";
@@ -564,18 +621,7 @@ async fn a_conversing_boss_is_given_a_phones_words_as_that_phones() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let hub = hub_conversing(pool, dir.path()).await;
-        let state = &hub.phones.state;
-        let scout = state.registry.get("scout").unwrap();
-        let dm = scout
-            .sessions
-            .get_or_create(DESK_CHANNEL, &hub.person, "scout")
-            .unwrap();
-        let conversation: Uuid = dm.id.parse().unwrap();
-        let store = Arc::clone(&state.boss.as_ref().unwrap().store);
-        store
-            .ensure(conversation, &BossKey::main("scout", &hub.person))
-            .await
-            .unwrap();
+        let (conversation, store) = hub.conversation().await;
         let phone = hub.paired(false).await;
         let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
         let id = Uuid::new_v4();
@@ -612,18 +658,7 @@ async fn a_phone_that_may_not_run_things_never_lifts_a_boss_s_pause() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let hub = hub_conversing(pool, dir.path()).await;
-        let state = &hub.phones.state;
-        let scout = state.registry.get("scout").unwrap();
-        let dm = scout
-            .sessions
-            .get_or_create(DESK_CHANNEL, &hub.person, "scout")
-            .unwrap();
-        let conversation: Uuid = dm.id.parse().unwrap();
-        let store = Arc::clone(&state.boss.as_ref().unwrap().store);
-        store
-            .ensure(conversation, &BossKey::main("scout", &hub.person))
-            .await
-            .unwrap();
+        let (conversation, store) = hub.conversation().await;
         let phone = hub.paired(false).await;
         let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
         let says = async |text: &str| {
@@ -672,6 +707,105 @@ async fn a_phone_that_may_not_run_things_never_lifts_a_boss_s_pause() {
         assert_eq!(paused().await, Some(PauseWhy::Stop));
         assert_eq!(says("go on").await, None);
         assert_eq!(paused().await, None);
+    })
+    .await;
+}
+
+/// What a boss is told of a call its turn may not make for a phone.
+const WITHHELD: &str = "isn't allowed to start or run work";
+
+/// Asked from a phone that may not run things, a boss, `conversing` or not,
+/// starts nothing, and does once it may.
+async fn starts_only_for_a_phone_that_may_run_things(conversing: bool) {
+    let (tool, runtime) = match conversing {
+        true => ("crew_start", "runtime = \"conversation\"\n"),
+        false => ("crew_start_session", ""),
+    };
+    let oversight = format!("[oversight]\nenabled = true\nlevel = \"full\"\n{runtime}");
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), &oversight).await;
+        hub.gated().await;
+        if conversing {
+            hub.conversation().await;
+        }
+        let folder = dir.path().join("acme-web");
+        std::fs::create_dir_all(&folder).unwrap();
+        let phone = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let start = |goal: &str| json!({ "folder": folder, "goal": goal, "reason": "They asked." });
+        let goals = || -> Vec<String> {
+            let sessions = hub.phones.desk.list();
+            sessions.into_iter().map(|s| s.goal).collect()
+        };
+
+        let words = "Start on the login page";
+        let told = hub.called(&app, words, tool, start("Login page")).await;
+        assert!(told.contains(WITHHELD), "{told}");
+        assert!(goals().is_empty(), "{told}");
+
+        let phones = hub.other.store();
+        phones
+            .phone_change(&hub.person, phone, None, Some(true))
+            .await
+            .unwrap();
+        let words = "Start on the date picker";
+        let told = hub.called(&app, words, tool, start("Date picker")).await;
+        assert!(!told.contains(WITHHELD), "{told}");
+        assert_eq!(goals(), ["Date picker"], "{told}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_classic_boss_starts_nothing_a_limited_phone_asks_for() {
+    starts_only_for_a_phone_that_may_run_things(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversing_boss_starts_nothing_a_limited_phone_asks_for() {
+    starts_only_for_a_phone_that_may_run_things(true).await;
+}
+
+/// A close the person asked for from a phone that may not run things closes
+/// nothing, and does once it may.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_closes_nothing_a_limited_phone_asks_for() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let on = "[oversight]\nenabled = true\nlevel = \"watch\"\nruntime = \"conversation\"\n";
+        let hub = hub_overseen(pool, dir.path(), on).await;
+        hub.gated().await;
+        hub.conversation().await;
+        let s = new_session(&hub.phones.desk, dir.path(), "acme").await;
+        let phone = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let close = json!({
+            "action": "close",
+            "session_id": s.id,
+            "person_asked": true,
+            "reason": "They asked.",
+        });
+        let desk = &hub.phones.desk;
+        let closed = || {
+            desk.view(s.id)
+                .map_or(true, |v| v.state == SessionState::Closed)
+        };
+
+        let words = "Close acme please";
+        let told = hub.called(&app, words, "crew_control", close.clone()).await;
+        assert!(told.contains(WITHHELD), "{told}");
+        assert!(!closed(), "{told}");
+
+        let phones = hub.other.store();
+        phones
+            .phone_change(&hub.person, phone, None, Some(true))
+            .await
+            .unwrap();
+        let words = "Now close acme";
+        let told = hub.called(&app, words, "crew_control", close).await;
+        assert!(!told.contains(WITHHELD), "{told}");
+        eventually("the close", async || closed().then_some(())).await;
     })
     .await;
 }

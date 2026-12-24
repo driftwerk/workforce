@@ -760,6 +760,34 @@ async fn codex_working(
 }
 
 #[tokio::test]
+async fn a_phones_words_shown_by_a_codex_session_are_never_told_as_typed_there() {
+    use crate::codex::tests::{next_sent, say};
+    use crate::testing::{paired_phone, Heard};
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, id, mut ws) = codex_working(pool, dir.path(), true).await;
+        let heard = Heard::default();
+        d.store().notice_bosses_with(Arc::new(heard.clone()));
+        let phone = paired_phone(d.store(), "person-1", false).await.id;
+        let words = "start the deploy";
+        let now = d.line_post(id, words.into(), When::Now);
+        let sent = crate::phone::speaking(Some(phone), now).await.unwrap();
+        next_sent(&mut ws, |v| v["method"] == "turn/steer").await;
+        assert_eq!(row(&d, sent.id).await.via, Some(phone));
+        for text in [words, "then the docs"] {
+            say(
+                &mut ws,
+                json!({"method": "item/started", "params": {"threadId": "t1",
+                "item": {"type": "userMessage", "content": [{"type": "text", "text": text}]}}}),
+            )
+            .await;
+        }
+        assert_eq!(heard.up_to("then the docs").await, ["then the docs"]);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn two_send_nows_in_one_codex_turn_each_come_back_when_refused() {
     use crate::codex::tests::{next_sent, say};
     with_test_pool(build_pool, |pool| async move {
