@@ -25,7 +25,7 @@ use crate::crew::{self, By, Kind, Party, PartyKind};
 use crate::line::{Delivery, LineKind, LineMessage};
 use crate::model::{DeskEvent, SessionState, SessionView};
 use crate::scope::Scope;
-use crate::shown_request::{has_no_secret, ShownOnPhone, ShownRequest};
+use crate::shown_request::{has_no_secret, Hide, ShownOnPhone, ShownRequest};
 
 /// Who answers a session's dialog questions and held requests at Act
 /// fully, as the hub says each sweep: its boss (agent id), and how long
@@ -1988,16 +1988,17 @@ impl Desk {
         self.0.ledger.redactor.as_deref()
     }
 
-    /// The JSON that `said` gives, which is of its sessions, as a phone reads
-    /// it: with the secrets in it hidden, off the async threads.
+    /// The JSON that `said` gives, as a phone reads it: with its secrets
+    /// hidden by `hide`, off the async threads.
     pub(crate) async fn told_to_phone(
         &self,
         said: impl FnOnce() -> serde_json::Result<serde_json::Value> + Send + 'static,
+        hide: Hide,
     ) -> Result<String, DeskError> {
         let desk = self.clone();
         let told = tokio::task::spawn_blocking(move || {
             let mut said = said()?;
-            crate::shown_request::hide_in(&mut said, desk.redactor());
+            hide(&mut said, desk.redactor());
             eyre::Ok(said.to_string())
         });
         Ok(told.await.map_err(eyre::Report::from)??)

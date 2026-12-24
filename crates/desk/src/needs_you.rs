@@ -5,6 +5,7 @@
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use serde::Serialize;
+use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
@@ -24,11 +25,13 @@ pub use sources::{
     NeedsFrom, Part, Scope, SourceChange, SourceSetting, EVERY_SOURCE,
 };
 
+use crate::memory::Redactor;
 use crate::model::text_enum;
 use crate::open_item::{
     matching_option, ClosedBy, NewItem, OpenItem, OpenKind, OpenState, DELEGATED_WHY, DONE_WHY,
     DROPPED_WHY, OUTSIDE_WHY, SET_ASIDE_WHY, WAITING_KEY,
 };
+use crate::shown_request::hide_in;
 
 text_enum!(NeedsKind {
     Decision => "decision",
@@ -134,6 +137,23 @@ pub struct NeedsItem {
     /// The session it is about, when one waits on it: what its Open shows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<Uuid>,
+}
+
+/// Hides the secrets in what the items of `said`, an answer about the list or
+/// one of its items, say. What an answer is matched by stays: an item's
+/// revision, which is of its words as they are, and its choices.
+pub(crate) fn hide_in_items(said: &mut Value, redactor: Option<&dyn Redactor>) {
+    let hide = |item: &mut Value| {
+        for text in ["title", "what", "why", "holdingUp", "source", "result"] {
+            if let Some(text) = item.get_mut(text) {
+                hide_in(text, redactor);
+            }
+        }
+    };
+    if let Some(items) = said.get_mut("items").and_then(Value::as_array_mut) {
+        items.iter_mut().for_each(hide);
+    }
+    said.get_mut("item").into_iter().for_each(hide);
 }
 
 impl NeedsKind {

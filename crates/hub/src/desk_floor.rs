@@ -1295,12 +1295,14 @@ async fn decide(
     )
     .await;
     match answered {
-        // A plan's card reads the plan as it is now.
+        // A plan's card reads the plan as it is now; a phone isn't sent it.
         Ok(Ok(())) => match (&body.at, (sources.desk)()) {
-            (DecideRef::Plan { plan, .. }, Some(desk)) => match desk.plan(*plan).await {
-                Ok(detail) => Json(detail).into_response(),
-                Err(e) => failed(e.into()),
-            },
+            (DecideRef::Plan { plan, .. }, Some(desk)) if r.phone.is_none() => {
+                match desk.plan(*plan).await {
+                    Ok(detail) => Json(detail).into_response(),
+                    Err(e) => failed(e.into()),
+                }
+            }
             _ => StatusCode::NO_CONTENT.into_response(),
         },
         Ok(Err(Unanswered::AlreadyAnswered)) => refusal(StatusCode::CONFLICT, "already_answered"),

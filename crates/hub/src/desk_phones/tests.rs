@@ -19,7 +19,10 @@ use workforce_common::channels::desk::DeskSignal;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::MessageRole;
 use workforce_common::settings::{AccessMode, AgentAccessConfig, WorkforceConfig};
+use workforce_desk::crew::{By, Party};
 use workforce_desk::floor::DecideRef;
+use workforce_desk::needs_you::NeedsKind;
+use workforce_desk::open_item::{NewItem, OpenKind};
 use workforce_desk::phone_store::{testing, NewPhone};
 use workforce_desk::store::build_pool;
 use workforce_identity::types::{Identity, IdentityRole, IdentityStatus};
@@ -424,6 +427,49 @@ async fn a_phone_reads_what_was_said_in_a_session_its_secrets_hidden() {
         let told = messages[1]["text"].as_str().unwrap();
         assert!(told.ends_with("had expired.") && !told.contains(&secret));
         assert_eq!(page["before"], Value::Null);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_reads_its_needs_you_items_with_secrets_hidden_and_acts_on_them_as_they_are() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let id = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+        let (said, hidden) = ("Run it --password hunter2", "Run it --password [hidden]");
+        let new = NewItem {
+            needs: Some(NeedsKind::Decision),
+            holding_up: Some(said.into()),
+            cant_decide: Some(said.into()),
+            source: Some(said.into()),
+            options: vec![said.into()],
+            ..NewItem::ask("scout", OpenKind::Ask, None, said)
+        };
+        hub.phones.desk.store().item_open(&new).await.unwrap();
+        let raw = hub.phones.crew.needs_listed().await.unwrap().remove(0);
+        assert_eq!(raw.what, said, "Desk's own list is told it as it is");
+
+        let path = "/api/desk/needs-you";
+        let (status, listed) = ask(&app, "GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let at = format!("{path}/{}/snooze", raw.id);
+        let snooze = json!({ "until": "hour", "revision": listed["items"][0]["revision"] });
+        let (status, snoozed) = ask(&app, "POST", &at, snooze).await;
+        assert_eq!(status, StatusCode::OK, "{snoozed}");
+        for item in [&listed["items"][0], &snoozed["item"]] {
+            for text in ["title", "what", "why", "holdingUp", "source"] {
+                assert_eq!(item[text], hidden, "{text}");
+            }
+            assert_eq!(item["id"], json!(raw.id));
+            assert_eq!(item["revision"], raw.revision, "of its words as they are");
+            assert_eq!(item["channel"], raw.channel);
+            assert_eq!(
+                item["choices"][0]["label"], said,
+                "an answer is matched by it"
+            );
+        }
     })
     .await;
 }
@@ -1287,6 +1333,36 @@ async fn a_phones_floor_shows_all_a_session_asks_and_its_allow_says_so() {
             assert_eq!(
                 answered["hookSpecificOutput"]["decision"]["behavior"],
                 "deny"
+            );
+
+            let new = workforce_desk::NewPlan {
+                draft: workforce_desk::plan::Draft {
+                    goal: "Ship the checkout".into(),
+                    tickets: vec![workforce_desk::plan::DraftTicket {
+                        title: "Build it".into(),
+                        folder: own.path().to_string_lossy().into_owned(),
+                        ..Default::default()
+                    }],
+                },
+                board: None,
+                parallel: None,
+                engine: workforce_desk::model::Engine::Claude,
+                group: None,
+                budget: None,
+                result: None,
+                goal_ticket: None,
+            };
+            let (boss, by) = (
+                Party::manager("scout", "Scout"),
+                By::manager("scout", "Scout", "For the test."),
+            );
+            let plan = d.propose_plan(new, &boss, &by).await.unwrap().summary.plan;
+            let at = json!({ "kind": "plan", "plan": plan.id, "revision": plan.revision });
+            let deny = json!({ "at": at, "choice": "deny" });
+            assert_eq!(
+                ask(&app, "POST", "/api/desk/needs/decide", deny).await,
+                (StatusCode::NO_CONTENT, Value::Null),
+                "a phone isn't sent the whole plan"
             );
         })
         .await;

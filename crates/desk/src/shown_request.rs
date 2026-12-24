@@ -195,6 +195,9 @@ fn may_be_a_token(word: &str) -> bool {
         || (word.contains(char::is_lowercase) && inside.any(char::is_uppercase))
 }
 
+/// What hides the secrets in an answer.
+pub(crate) type Hide = fn(&mut Value, Option<&dyn Redactor>);
+
 /// Every text in `said` with its secrets hidden, by name alone without a
 /// `redactor`, and without the start of a token it was cut in.
 pub fn hide_in(said: &mut Value, redactor: Option<&dyn Redactor>) {

@@ -31,6 +31,7 @@ use crate::rooms::{Bound, NewMessage, NewRoom, Page, RoomPatch, SearchFilters};
 use crate::service::{
     Clearing, Desk, DeskError, Import, Layout, NewTerminal, Removal, TerminalPatch,
 };
+use crate::shown_request::hide_in;
 use crate::speech::{Speak, SpeakError, Speech};
 
 /// Who [`Authorize::authorize_own`] let in.
@@ -1304,7 +1305,10 @@ async fn told(desk: &Desk, to_phone: bool, e: DeskEvent) -> Result<Option<Messag
     };
     let of_sessions = matches!(e, DeskEvent::Snapshot { .. } | DeskEvent::Session { .. });
     let text = match to_phone && of_sessions {
-        true => desk.told_to_phone(move || serde_json::to_value(e)).await?,
+        true => {
+            desk.told_to_phone(move || serde_json::to_value(e), hide_in)
+                .await?
+        }
         false => serde_json::to_string(&e).unwrap_or_else(|_| "{}".into()),
     };
     Ok(Some(Message::text(text)))

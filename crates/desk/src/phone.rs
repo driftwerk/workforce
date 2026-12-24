@@ -21,8 +21,10 @@ use uuid::Uuid;
 use crate::api::{Authorize, Signed};
 use crate::line::LineMessage;
 use crate::model::{Decision, PendingApproval, Request};
+use crate::needs_you::hide_in_items;
 use crate::phone_store::Standing;
 use crate::service::{Desk, DeskError, ALREADY_ANSWERED};
+use crate::shown_request::{hide_in, Hide};
 
 tokio::task_local! {
     /// The phone whose words or doing what runs here carries out, if one's.
@@ -177,6 +179,24 @@ const SESSIONS: &str = "/api/desk/sessions";
 /// written, and its conversation, which hides its own secrets.
 const AS_IT_IS: [&str; 2] = ["/line", "/conversation"];
 
+/// Where the person's Needs you list is read and acted on.
+const NEEDS_YOU: &str = "/api/desk/needs-you";
+
+/// What hides the secrets in what Desk answers a phone at `path`; none for
+/// what is given as it is.
+fn hiding(path: &str) -> Option<Hide> {
+    let of_sessions = path
+        .strip_prefix(SESSIONS)
+        .is_some_and(|rest| !AS_IT_IS.iter().any(|end| rest.ends_with(end)));
+    if of_sessions {
+        Some(hide_in)
+    } else if path.starts_with(NEEDS_YOU) {
+        Some(hide_in_items)
+    } else {
+        None
+    }
+}
+
 impl Phone {
     /// Phone `id`, for as long as it is connected; why not, when it isn't
     /// paired or its person no longer holds the hub.
@@ -319,27 +339,25 @@ async fn follow(
 
 impl Phone {
     /// `answer`, Desk's to a request of this phone's at `path`, as the phone
-    /// reads it: under [`SESSIONS`], with the secrets in it hidden. Every
-    /// answer goes through here, so a route added there later is hidden too
-    /// unless [`AS_IT_IS`] names it; what others say is left as it is.
+    /// reads it: under [`SESSIONS`] and [`NEEDS_YOU`], with the secrets in it
+    /// hidden. Every answer goes through here, so a route added to either
+    /// later is hidden too, unless [`AS_IT_IS`] names it; what others say is
+    /// left as it is.
     pub async fn reads(&self, path: &str, answer: Response) -> Response {
         let json = answer
             .headers()
             .get(header::CONTENT_TYPE)
             .is_some_and(|of| of.as_bytes().starts_with(b"application/json"));
-        let of_sessions = path
-            .strip_prefix(SESSIONS)
-            .is_some_and(|rest| !AS_IT_IS.iter().any(|end| rest.ends_with(end)));
-        if !json || !of_sessions {
+        let Some(hide) = hiding(path).filter(|_| json) else {
             return answer;
-        }
+        };
         let (mut parts, body) = answer.into_parts();
         let hidden = async {
             let body = to_bytes(body, usize::MAX)
                 .await
                 .map_err(eyre::Report::from)?;
             let said = move || serde_json::from_slice(&body);
-            self.desk.told_to_phone(said).await
+            self.desk.told_to_phone(said, hide).await
         };
         match hidden.await {
             Ok(said) => {
