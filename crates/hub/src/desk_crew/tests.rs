@@ -318,6 +318,21 @@ pub(crate) async fn desk_remembering(pool: workforce_postgres::PostgresPool, dir
     .await
 }
 
+/// [`desk`] that reads what sessions say under `dir`, the person's home,
+/// hiding secrets as the hub does.
+pub(crate) async fn desk_at_home(pool: workforce_postgres::PostgresPool, dir: &Path) -> Desk {
+    let cli = fake_cli(dir);
+    let mut options = options(dir, cli.clone(), cli);
+    options
+        .env
+        .insert("HOME".into(), dir.to_string_lossy().into_owned());
+    let floor = workforce_desk::Floor {
+        redactor: Some(Arc::new(crate::desk_memory::HubRedactor)),
+        ..Default::default()
+    };
+    desk_on(pool, options, floor).await
+}
+
 async fn desk_with(
     pool: workforce_postgres::PostgresPool,
     dir: &Path,

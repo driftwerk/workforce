@@ -20,6 +20,7 @@ use workforce_common::oversight::Level;
 use super::{Desk, DeskError};
 use crate::crew::{self, By, Event, Kind, Party, PartyKind};
 use crate::engine::{Deliver, Steer};
+use crate::given::{Given, Giver};
 use crate::line::{
     self, Asked, Call, Delivery, LineAction, LineKind, LineMessage, LineRun, Reach, Refusal, Send,
     Stance, Steering, Target, Wait, When,
@@ -872,6 +873,7 @@ impl Desk {
             hop: 0,
             preference: None,
             outside: None,
+            desks_words: false,
         };
         let mut said = Vec::new();
         for effect in crate::scope::move_effects(from, to, &ids, charged, &bossed) {
@@ -1011,6 +1013,34 @@ impl Desk {
             text: line::submitted(&line::typable(text)).to_string(),
             at: Instant::now(),
         });
+    }
+
+    /// Keeps that the message `row`, sent in the person's name, holds
+    /// `giver`'s words.
+    pub async fn line_words(&self, row: Uuid, giver: Giver) {
+        if let Err(e) = self.0.store.line_words(row, giver).await {
+            tracing::warn!(message = %row, error = format!("{e:#}"), "couldn't keep whose words a message holds");
+        }
+    }
+
+    /// Keeps that the person's message `m` went into `id` as `text`, with
+    /// what Desk says before it. Anyone else's is kept with its mark.
+    fn line_gave(&self, id: Uuid, m: &LineMessage, text: &str) {
+        if line::marked(m) {
+            return;
+        }
+        let own = line::typable(&m.text);
+        let given = match text.strip_suffix(own.as_str()) {
+            Some(before) => Given::around(before, &own, "", Giver::Person),
+            None => Given::new(text, Giver::Person),
+        };
+        self.gave(
+            id,
+            Given {
+                message: Some(m.id),
+                ..given
+            },
+        );
     }
 
     /// Row `m` didn't go into its session after all.
@@ -1380,10 +1410,11 @@ impl Desk {
                     }
                     self.line_goes_in(m, &m.text);
                 }
-                if let Err(e) = self.type_prompt(id, &m.text, Some(&By::you())) {
+                if let Err(e) = self.type_in(id, &m.text, Some(&By::you())) {
                     Self::line_kept_out(&mut self.0.state.lock(), m);
                     return Err(e.into());
                 }
+                self.line_gave(id, m, &m.text);
             }
             Steering::TurnSteer => {
                 // Said before it is sent: a refusal can come back at once,
@@ -1402,10 +1433,11 @@ impl Desk {
                     .get(&id)
                     .and_then(|l| l._codex.as_ref())
                     .is_some_and(|c| c.line_steers.send((m.id, m.text.clone())).is_ok());
-                if !sent {
+                match sent {
+                    true => self.line_gave(id, m, &m.text),
                     // No observer to steer through: it goes in at the
                     // turn's end.
-                    self.line_steer_refused(id, m.id).await;
+                    false => self.line_steer_refused(id, m.id).await,
                 }
                 return Ok(());
             }
@@ -2391,6 +2423,7 @@ impl Desk {
             self.line_announce(&taken);
             let text = self.rendered(&taken).await;
             self.line_goes_in(&taken, &text);
+            self.line_gave(caller, &taken, &text);
             next = Some(json!({ "id": taken.id, "text": text }));
             break;
         }
@@ -2822,7 +2855,7 @@ impl Desk {
                 self.line_announce(&taken);
             }
             self.line_goes_in(&taken, &text);
-            if let Err(e) = self.type_prompt(id, &text, Self::typed_by(&taken).as_ref()) {
+            if let Err(e) = self.type_in(id, &text, Self::typed_by(&taken).as_ref()) {
                 // Not typed in: it waits on.
                 if let Some(back) = self.untake(id, &taken, how).await? {
                     self.line_announce(&back);
@@ -2830,6 +2863,7 @@ impl Desk {
                 tracing::debug!(session = %id, error = %e, "a line message couldn't be typed in");
                 continue;
             }
+            self.line_gave(id, &taken, &text);
             match how {
                 Delivery::Handed => self.line_said_in(id, taken.id),
                 _ => self.line_delivered_into(id, &taken),

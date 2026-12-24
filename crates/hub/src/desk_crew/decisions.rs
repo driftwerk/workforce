@@ -12,6 +12,7 @@ use uuid::Uuid;
 use workforce_common::channels::desk::DeliveryKind;
 use workforce_desk::crew::{self, By, Extras, Kind, PartyKind, UndoRefused};
 use workforce_desk::decision::{BossDecision, DecisionKind, Handled, How, Need, Undo, UndoPlan};
+use workforce_desk::given::Giver;
 use workforce_desk::line::{Delivery, LineMessage};
 
 use super::actions::{Action, Target};
@@ -730,7 +731,8 @@ impl CrewHub {
     /// Does `plan` as `by` (the person): what was done.
     async fn undo_plan(&self, plan: &UndoPlan, by: By) -> Result<String, String> {
         let person_tells = |session: Uuid, text: String| async move {
-            self.desk
+            let said = self
+                .desk
                 .line_send(
                     workforce_desk::LineSender::Person,
                     workforce_desk::line::Send::Tell {
@@ -746,7 +748,9 @@ impl CrewHub {
                         tracing::warn!(error = %e, "an undo's message wasn't sent");
                         "Something went wrong on this Mac.".to_string()
                     }
-                })
+                })?;
+            self.desk.line_words(said.id, Giver::Desk).await;
+            Ok::<_, String>(())
         };
         let action = match plan {
             UndoPlan::Line {

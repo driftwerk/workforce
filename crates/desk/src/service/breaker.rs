@@ -981,6 +981,11 @@ impl Desk {
     }
 
     pub(super) fn person_prompted(&self, id: Uuid, prompt: &str) -> bool {
+        let digest = crate::given::digest(prompt);
+        let _ = self
+            .0
+            .persist
+            .send(super::Persist::Heard(id, digest, Utc::now()));
         let said = prompt.trim();
         if said.is_empty() || said.starts_with('<') {
             return false;

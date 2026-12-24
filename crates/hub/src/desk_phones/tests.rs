@@ -36,7 +36,7 @@ use crate::boss::{BossKey, Bosses};
 use crate::broadcast::BroadcastMessage;
 use crate::desk_crew::deliver::theirs_mark;
 use crate::desk_crew::phone_said::Said;
-use crate::desk_crew::tests::{agent, desk, hold_session, hub_with, write_config};
+use crate::desk_crew::tests::{agent, desk, desk_at_home, hold_session, hub_with, write_config};
 use crate::desk_floor::Choice;
 
 pub(super) struct Hub {
@@ -76,6 +76,18 @@ async fn hub_until(
     oversight: &str,
     stop: CancellationToken,
 ) -> Hub {
+    let desk = desk(pool.clone(), dir).await;
+    hub_on(desk, pool, dir, oversight, stop).await
+}
+
+/// [`hub_until`], running `desk`.
+async fn hub_on(
+    desk: Desk,
+    pool: PostgresPool,
+    dir: &std::path::Path,
+    oversight: &str,
+    stop: CancellationToken,
+) -> Hub {
     let (scout, _llm) = agent(dir, "scout", "Shipped.").await;
     let bosses = (!oversight.is_empty()).then(|| {
         write_config(&scout, oversight);
@@ -105,8 +117,7 @@ async fn hub_until(
         .unwrap();
     let elsewhere = dir.join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
-    let other = desk(pool.clone(), &elsewhere).await;
-    let desk = desk(pool, dir).await;
+    let other = crate::desk_crew::tests::desk(pool, &elsewhere).await;
     let crew = crate::desk_crew::CrewHub::start(
         Arc::clone(&state),
         desk.clone(),
@@ -306,6 +317,57 @@ async fn a_phone_reaches_what_is_marked_for_it_as_its_person_and_nothing_else() 
             hub.phones.connect(id).await.err(),
             Some(PhoneRefused::Removed)
         );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_reads_what_was_said_in_a_session_its_secrets_hidden() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let desk = desk_at_home(pool.clone(), dir.path()).await;
+        let hub = hub_on(desk, pool, dir.path(), "", CancellationToken::new()).await;
+        let id = hub.paired(true).await;
+        let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+        let start = json!({ "engine": "claude", "name": "s", "cwd": dir.path(),
+            "prompt": "Fix the login" });
+        let (status, said) = ask(&app, "POST", "/api/desk/sessions", start).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        let session = said["id"].as_str().unwrap();
+
+        let secret = format!("ghp_{}", "Mn4".repeat(12));
+        let now = chrono::Utc::now().to_rfc3339();
+        let lines = [
+            json!({ "type": "user", "uuid": "u1", "timestamp": now,
+                "message": { "role": "user", "content": "Fix the login" } }),
+            json!({ "type": "assistant", "uuid": "a1", "timestamp": now,
+                "message": { "role": "assistant", "stop_reason": "end_turn", "content": [
+                    { "type": "text", "text": format!("The token {secret} had expired.") }] } }),
+        ];
+        let project = dir.path().join(".claude/projects/-s");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join(format!("{session}.jsonl")),
+            lines.map(|l| format!("{l}\n")).concat(),
+        )
+        .unwrap();
+
+        let path = format!("/api/desk/sessions/{session}/conversation");
+        let (status, page) = ask(&app, "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let messages = page["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            (&messages[0]["role"], &messages[0]["text"]),
+            (&json!("person"), &json!("Fix the login"))
+        );
+        assert_eq!(
+            (&messages[1]["role"], &messages[1]["hidden"]),
+            (&json!("engine"), &json!(1))
+        );
+        let told = messages[1]["text"].as_str().unwrap();
+        assert!(told.ends_with("had expired.") && !told.contains(&secret));
+        assert_eq!(page["before"], Value::Null);
     })
     .await;
 }

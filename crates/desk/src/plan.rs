@@ -2127,6 +2127,19 @@ pub fn review_instruction(head: &str) -> String {
     REVIEW_VERDICT.replace("{head}", head)
 }
 
+/// `prompt` without the [`review_instruction`] it ends with, if it does.
+pub(crate) fn without_review_instruction(prompt: &str) -> &str {
+    let (opens, _) = REVIEW_VERDICT.split_once("{head}").unwrap_or_default();
+    prompt
+        .rfind(opens)
+        .map(|at| prompt.split_at(at))
+        .filter(|(_, instruction)| {
+            let head = instruction[opens.len()..].split(')').next();
+            head.is_some_and(|head| *instruction == review_instruction(head))
+        })
+        .map_or(prompt, |(own, _)| own.trim_end())
+}
+
 /// The verdict a review's reply ends with ([`REVIEW_VERDICT`]): its last
 /// line reading `REVIEW: clean <sha>` or `REVIEW: changes <sha>`, with the
 /// full SHA of the commit it reviewed, as a model writes it: spaced, in

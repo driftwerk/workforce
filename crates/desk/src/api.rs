@@ -177,6 +177,8 @@ impl IntoResponse for crate::Unshown {
             Self::NoTranscript(_) => (StatusCode::CONFLICT, "engine_not_readable"),
             Self::NoRedactor => (StatusCode::CONFLICT, "secrets_not_hidden"),
             Self::Replaced => (StatusCode::CONFLICT, "transcript_replaced"),
+            Self::Gone => (StatusCode::GONE, "transcript_gone"),
+            Self::Busy => (StatusCode::SERVICE_UNAVAILABLE, "conversations_busy"),
             Self::Unread => (StatusCode::INTERNAL_SERVER_ERROR, "transcript_unread"),
         };
         let body = json!({ "error": self.to_string(), "code": code });
@@ -982,11 +984,14 @@ async fn create(State(s): S, h: HeaderMap, Query(q): Q, Json(start): Json<Start>
                 )
                 .await
         }
-        (None, None) => {
+        // Only a plan's start says what it carries in, or has dependencies
+        // installed.
+        (None, None) if start.deps || start.outside.is_some() => {
             s.desk
                 .create_chosen_carrying(start.new, start.deps, start.outside.flatten())
                 .await
         }
+        (None, None) => s.desk.create_chosen(start.new, false).await,
         (None, Some(id)) if start.handed => s.desk.create_handed(start.new, id).await,
         (None, Some(_)) => Err(DeskError::Invalid(
             "Only a plan's ticket started for its boss, or work handed on, names its session."
@@ -2428,7 +2433,6 @@ struct MessagesParams {
     limit: Option<usize>,
 }
 
-/// What was said in a session, a page at a time from the newest.
 async fn session_conversation(
     State(s): S,
     h: HeaderMap,

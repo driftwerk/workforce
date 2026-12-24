@@ -552,10 +552,26 @@ async fn the_person_reads_any_session_of_theirs_and_is_told_apart_why_one_cant_b
         let removed = kept(home, "removed", &home.join("removed"));
         let mut quiet = kept(home, "quiet", &home.join("quiet"));
         std::fs::remove_file(quiet.transcript.take().unwrap()).unwrap();
+        quiet.last_prompt = None;
+        let lost = kept(home, "lost", &home.join("lost"));
+        std::fs::remove_file(lost.transcript.as_deref().unwrap()).unwrap();
+        let mut outside = kept(home, "outside", &home.join("outside"));
+        let moved = home.join("outside.jsonl");
+        std::fs::rename(outside.transcript.as_deref().unwrap(), &moved).unwrap();
+        outside.transcript = Some(moved.to_string_lossy().into_owned());
+        let mut linked = kept(home, "linked", &home.join("linked"));
+        let link = home.join(".claude/projects/-linked/link.jsonl");
+        std::os::unix::fs::symlink(linked.transcript.as_deref().unwrap(), &link).unwrap();
+        linked.transcript = Some(link.to_string_lossy().into_owned());
+        let long = kept(home, "long", &home.join("long"));
+        let asked = CLAUDE.split_inclusive('\n').next().unwrap();
+        std::fs::write(long.transcript.as_deref().unwrap(), asked.repeat(120)).unwrap();
         let mut devin = kept(home, "devin", &home.join("devin"));
         devin.engine = crate::model::Engine::Devin;
         devin.transcript = None;
-        for r in [&web, &turn, &secret, &off, &removed, &quiet, &devin] {
+        for r in [
+            &web, &turn, &secret, &off, &removed, &quiet, &devin, &lost, &outside, &linked, &long,
+        ] {
             store.put(r).await.unwrap();
         }
         store.set_session_memory(off.id, false).await.unwrap();
@@ -572,6 +588,10 @@ async fn the_person_reads_any_session_of_theirs_and_is_told_apart_why_one_cant_b
         .await
         .unwrap();
         d.remove(removed.id, Default::default()).await.unwrap();
+        assert_eq!(
+            d.session_messages(removed.id, None, 50).await,
+            Err(super::Unshown::NoSession)
+        );
         super::lifecycle_tests::gone(&store, removed.id).await;
 
         for id in [web.id, secret.id, off.id] {
@@ -582,6 +602,13 @@ async fn the_person_reads_any_session_of_theirs_and_is_told_apart_why_one_cant_b
         assert_eq!(
             d.session_messages(quiet.id, None, 50).await,
             Ok(Messages::default())
+        );
+        let fresh = super::given_tests::asking(home, "fresh", "Begin");
+        let fresh = d.create_chosen(fresh, false).await.unwrap();
+        assert_eq!(
+            d.session_messages(fresh.id, None, 50).await,
+            Ok(Messages::default()),
+            "its first prompt is on its way"
         );
 
         let app = crate::api::sessions_router(d, crate::testing::allow_all());
@@ -613,6 +640,9 @@ async fn the_person_reads_any_session_of_theirs_and_is_told_apart_why_one_cant_b
         assert_ne!(older["messages"][0]["id"], newest["messages"][0]["id"]);
         let (_, least) = read(web.id, "?limit=0").await;
         assert_eq!(least, newest);
+        let (_, most) = read(long.id, "?limit=1000").await;
+        assert_eq!(most["messages"].as_array().unwrap().len(), 100);
+        assert!(most["before"].is_string());
 
         let stale = crate::sight::transcript::cursor("other-file", 10);
         for (id, query, refused) in [
@@ -620,6 +650,14 @@ async fn the_person_reads_any_session_of_theirs_and_is_told_apart_why_one_cant_b
             (removed.id, String::new(), (404, "no_session")),
             (turn.id, String::new(), (409, "agents_turn")),
             (devin.id, String::new(), (409, "engine_not_readable")),
+            (lost.id, String::new(), (410, "transcript_gone")),
+            (
+                quiet.id,
+                format!("?before={stale}"),
+                (410, "transcript_gone"),
+            ),
+            (outside.id, String::new(), (500, "transcript_unread")),
+            (linked.id, String::new(), (500, "transcript_unread")),
             (
                 web.id,
                 format!("?before={stale}"),

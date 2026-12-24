@@ -14,6 +14,7 @@ use workforce_desk::board::TicketState;
 use workforce_desk::charge::How;
 use workforce_desk::crew::{self, By, Kind, Party};
 use workforce_desk::engine::{self, Deliver, View};
+use workforce_desk::given::Giver;
 use workforce_desk::mode::Mode;
 use workforce_desk::model::{Engine, NewSession, Origin, SessionState, SessionView};
 use workforce_desk::scope::Seen;
@@ -2340,6 +2341,15 @@ impl CrewHub {
                 reply_to,
             } => {
                 let name = self.session_name(*s);
+                // A boss's words go in as the person's once they say yes.
+                let accepted = by.party.kind == crew::PartyKind::You && by.suggestion_id.is_some();
+                let sent = |row: Uuid| {
+                    apart(move || async move {
+                        if accepted {
+                            d.line_words(row, Giver::Agent).await;
+                        }
+                    })
+                };
                 let sender = match by.party.kind {
                     crew::PartyKind::Manager => workforce_desk::LineSender::Overseer(by),
                     // The person, saying yes to a suggestion.
@@ -2360,6 +2370,7 @@ impl CrewHub {
                             .await
                             .map_err(line)?;
                         done.line = Some((answer.id, answer.delivery));
+                        sent(answer.id).await;
                         let (said, delivery) = apart(|| {
                             self.nudge_said(&name, "answered", &answer, None, order.conversing)
                         })
@@ -2371,7 +2382,7 @@ impl CrewHub {
                     // stale once it asks something else, never sent as a
                     // plain message in its place.
                     (None, Some(turn)) => {
-                        let sent = apart(|| {
+                        let answered = apart(|| {
                             d.line_send_with(
                                 sender,
                                 workforce_desk::line::Send::Answer {
@@ -2383,7 +2394,7 @@ impl CrewHub {
                             )
                         })
                         .await;
-                        let (answer, _) = match sent {
+                        let (answer, _) = match answered {
                             Err(workforce_desk::LineError::Refused(
                                 workforce_desk::line::Refusal::Passed,
                             )) => {
@@ -2392,8 +2403,9 @@ impl CrewHub {
                                 super::picture::STALE
                             ))
                             }
-                            sent => sent.map_err(line)?,
+                            answered => answered.map_err(line)?,
                         };
+                        sent(answer.id).await;
                         let (said, delivery) = apart(|| {
                             self.nudge_said(&name, "answered", &answer, None, order.conversing)
                         })
@@ -2420,6 +2432,7 @@ impl CrewHub {
                         .await
                         .map_err(line)?;
                         done.line = Some((told.id, told.delivery));
+                        sent(told.id).await;
                         let rushed = rushed.and_then(workforce_desk::line::Rushed::said);
                         let (said, delivery) = apart(|| {
                             self.nudge_said(&name, "told", &told, rushed, order.conversing)

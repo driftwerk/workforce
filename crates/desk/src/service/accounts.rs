@@ -1910,7 +1910,8 @@ impl Desk {
                         ),
                         None => accounts::CONTINUE.into(),
                     };
-                    Some(self.restart(id, Some(prompt), by.clone()).await)
+                    let by = by.clone().in_desks_words();
+                    Some(self.restart(id, Some(prompt), by).await)
                 }
             };
             // Not started on it: it is left on the login it was on before.

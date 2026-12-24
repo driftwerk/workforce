@@ -171,6 +171,7 @@ fn caller(id: &str) -> Option<By> {
         hop: 0,
         preference: None,
         outside: None,
+        desks_words: false,
     })
 }
 

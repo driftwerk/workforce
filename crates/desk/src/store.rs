@@ -196,6 +196,9 @@ impl DeskStore {
         client
             .execute("DELETE FROM charges WHERE session = $1", &[&id])
             .await?;
+        client
+            .execute("DELETE FROM session_prompts WHERE session = $1", &[&id])
+            .await?;
         Ok(())
     }
 
@@ -296,6 +299,11 @@ pub(crate) async fn forget_in(
     .await?;
     tx.execute("DELETE FROM charges WHERE session = ANY($1)", &[&ids])
         .await?;
+    tx.execute(
+        "DELETE FROM session_prompts WHERE session = ANY($1)",
+        &[&ids],
+    )
+    .await?;
     tx.execute(
         "DELETE FROM session_said_done WHERE session_id = ANY($1)",
         &[&ids],

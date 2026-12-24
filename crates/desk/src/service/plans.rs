@@ -4106,7 +4106,7 @@ impl Desk {
         };
         let by = By {
             outside: self.carried_by(by).or(self.ticket_carries(t).await),
-            ..by.clone()
+            ..by.clone().in_desks_words()
         };
         self.create_for_as(session, new, boss, by).await
     }

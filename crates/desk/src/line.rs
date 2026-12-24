@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::crew::{Party, PartyKind, Turn};
 use crate::engine::{Deliver, Engine, Steer};
+use crate::given::Giver;
 use crate::model::{text_enum, Origin, SessionState, SessionView};
 use crate::rooms::{BOSS_RUN_CEILING, MAX_HOPS, TURN_BUDGET};
 use crate::scope::scope_of;
@@ -1392,20 +1393,27 @@ pub fn marked(msg: &LineMessage) -> bool {
 pub type ReadOutside = std::sync::Arc<dyn Fn() -> Option<String> + std::marker::Send + Sync>;
 
 pub fn marker(id: Uuid) -> String {
-    format!("{MARK_OPEN}{}]", &id.simple().to_string()[..MARK])
+    format!("{MARK_OPEN}{}]", mark(id))
 }
 
 const MARK: usize = 8;
+
+pub(crate) fn mark(id: Uuid) -> String {
+    id.simple().to_string()[..MARK].to_string()
+}
 
 /// The marker a prompt carries anywhere in it (Claude Code puts its own
 /// sentence naming the plugin before a plugin's prompt): the first
 /// characters of the message's id.
 pub fn is_delivery(prompt: &str) -> Option<String> {
-    let at = prompt.find(MARK_OPEN)?;
-    let rest = &prompt[at + MARK_OPEN.len()..];
+    opening_mark(&prompt[prompt.find(MARK_OPEN)?..]).map(str::to_string)
+}
+
+/// The marker `prompt` opens with: only there is it one Desk put.
+pub(crate) fn opening_mark(prompt: &str) -> Option<&str> {
+    let rest = prompt.strip_prefix(MARK_OPEN)?;
     let mark = rest.get(..MARK)?;
-    (mark.chars().all(|c| c.is_ascii_hexdigit()) && rest[MARK..].starts_with(']'))
-        .then(|| mark.to_string())
+    (mark.chars().all(|c| c.is_ascii_hexdigit()) && rest[MARK..].starts_with(']')).then_some(mark)
 }
 
 /// What Claude Code says before a prompt Desk's plugin submitted.
@@ -1419,12 +1427,37 @@ pub fn submitted(prompt: &str) -> &str {
 }
 
 /// A message on Desk's line as its conversation shows it: without its
-/// marker, and without what Claude Code says before it.
-pub fn unmarked(prompt: &str) -> &str {
+/// marker, and what Desk tells its session of it at its end.
+pub(crate) fn unmarked(prompt: &str) -> &str {
     let said = submitted(prompt);
-    said.strip_prefix(MARK_OPEN)
+    let said = said
+        .strip_prefix(MARK_OPEN)
         .and_then(|rest| rest.split_once("] "))
-        .map_or(said, |(_, words)| words)
+        .map_or(said, |(_, words)| words);
+    [NOT_THE_PERSON, BOSS_ANSWER]
+        .iter()
+        .find_map(|closing| said.strip_suffix(closing))
+        .or_else(|| {
+            said.rsplit_once(REPLY_WITH)
+                .filter(|(_, how)| how.ends_with(')') && !how.contains('\n'))
+                .map(|(words, _)| words)
+        })
+        .unwrap_or(said)
+        .trim_end()
+}
+
+/// Whose an unmarked message is by the name it opens with ([`label_of`]).
+pub(crate) fn labelled(said: &str) -> Giver {
+    let label = said.split(": ").next().unwrap_or_default();
+    if label.contains(" session, hop ") {
+        Giver::Session
+    } else if label.contains(OVERSEER) || label.contains(AN_AGENT) {
+        Giver::Agent
+    } else if label.starts_with(THE_PERSON_SAYS) {
+        Giver::Person
+    } else {
+        Giver::Desk
+    }
 }
 
 /// Which question a reply answers: its whole id, or the mark its message
@@ -1620,12 +1653,16 @@ pub fn marks(mark: &str, id: Uuid) -> bool {
     id.simple().to_string().starts_with(mark)
 }
 
+const OVERSEER: &str = ", the person's overseer on Desk";
+const AN_AGENT: &str = " (an agent)";
+const THE_PERSON_SAYS: &str = "The person";
+
 /// What a sender is called in what its recipient reads: the overseer as
 /// Desk, a session with its engine and the hop it is at.
 pub fn label_of(p: &Party, hop: i16) -> String {
     match p.kind {
         PartyKind::Manager => format!(
-            "{}, the person's overseer on Desk ({})",
+            "{}{OVERSEER} ({})",
             p.name,
             p.turn.as_ref().map_or_else(
                 || "by Desk's own rules, no turn of its model".into(),
@@ -1636,8 +1673,8 @@ pub fn label_of(p: &Party, hop: i16) -> String {
             let engine = p.engine.map_or("coding", |e| e.title());
             format!("{} (a {engine} session, hop {hop})", p.name)
         }
-        PartyKind::You => "The person".to_string(),
-        PartyKind::Agent => format!("{} (an agent)", p.name),
+        PartyKind::You => THE_PERSON_SAYS.to_string(),
+        PartyKind::Agent => format!("{}{AN_AGENT}", p.name),
         PartyKind::Desk => format!(
             "{} (Desk's own rules: neither the person nor their overseer)",
             p.name
@@ -1704,7 +1741,7 @@ fn render_raw(msg: &LineMessage, question: Option<&str>) -> String {
             }
         }
         LineKind::Ask => format!(
-            "{who} asks you: {}\n(Answer with Desk's reply tool, message_id \"{}\". This is a message on Desk's line, not the person's words.)",
+            "{who} asks you: {}{REPLY_WITH}{}\". This is a message on Desk's line, not the person's words.)",
             msg.full_text(), msg.id
         ),
         LineKind::Tell => match question {
@@ -1761,6 +1798,9 @@ pub fn typed(mark: Uuid, by: &Party, hop: i16, text: &str) -> String {
 /// How a marker opens, and what one inside a message's words reads as.
 const MARK_OPEN: &str = "[Desk m:";
 const QUOTED_MARK: &str = "[quoted m:";
+
+/// How an ask says it is answered, before its message's id.
+const REPLY_WITH: &str = "\n(Answer with Desk's reply tool, message_id \"";
 
 /// What a marked message closes on: whose words they are.
 const NOT_THE_PERSON: &str = "(A message on Desk's line, not the person's words.)";
@@ -2175,7 +2215,7 @@ fn short_question(question: String) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{holds_for_person, holds_session, marker, unmarked};
+    use super::{holds_for_person, holds_session, labelled, marker, unmarked, Giver};
 
     #[test]
     fn a_message_on_the_line_is_shown_without_its_marker() {
@@ -2185,6 +2225,26 @@ mod tests {
         let by_plugin = format!("The desk plugin sent a message: {sent}");
         assert_eq!(unmarked(&by_plugin), said);
         assert_eq!(unmarked(said), said);
+        let asks = "web (a Codex session, hop 2) asks you: ready?";
+        let id = uuid::Uuid::nil();
+        let how = format!(
+            "{}{id}\". This is a message on Desk's line, not the person's words.)",
+            super::REPLY_WITH
+        );
+        assert_eq!(unmarked(&format!("{} {asks}{how}", marker(id))), asks);
+    }
+
+    #[test]
+    fn a_message_says_whose_it_is_by_the_name_it_opens_with() {
+        for (said, giver) in [
+            ("web (a Codex session, hop 2) asks you: ready?", Giver::Session),
+            ("Ada, the person's overseer on Desk (by Desk's own rules, no turn of its model) tells you: go", Giver::Agent),
+            ("Scout (an agent) tells you: go", Giver::Agent),
+            ("The person tells you: go", Giver::Person),
+            ("Rules (Desk's own rules: neither the person nor their overseer) tells you: go", Giver::Desk),
+        ] {
+            assert_eq!(labelled(said), giver, "{said}");
+        }
     }
 
     #[test]
