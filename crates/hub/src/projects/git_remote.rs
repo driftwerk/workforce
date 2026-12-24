@@ -1,9 +1,10 @@
-//! A `git` that talks to a remote, given up on once the remote has sent
-//! nothing for a while.
+//! A `git` that talks to a remote, given up on if connecting stalls or the
+//! whole command passes its time limit.
 //!
-//! Git's `http.lowSpeedLimit` covers a request that has been sent and gets no
-//! answer. It does not cover a connection or a TLS handshake that stalls, so
-//! that part is watched here, through git's own curl trace.
+//! A connection or a TLS handshake that stalls is watched for here, through
+//! git's own curl trace. Once a request is sent only the time limit applies:
+//! a busy remote may send no more than a few bytes every five seconds for a
+//! long while, which a rule on the rate or on silence would cut off.
 
 use std::fs::File;
 use std::io::Read;
@@ -13,38 +14,35 @@ use std::time::{Duration, Instant};
 
 use eyre::{eyre, Result};
 
-use super::git_ops::{checked, git_timeout};
+use super::git_ops::checked;
 use crate::git_hardening::hardened_git;
 
-/// How long a remote may send nothing. A server busy preparing a large pack
-/// sends a few bytes every five seconds, which stays above the limit.
+/// How long connecting to a remote may take, its TLS handshake included.
 pub(super) const STALL: Duration = Duration::from_secs(20);
 
 /// How long a stopped `git` has to remove its lock files before it is killed.
 const GRACE: Duration = Duration::from_secs(2);
 
-/// Run a `git` command that may talk to a remote. It fails once the remote
-/// has sent nothing for `stall` (whole seconds, one at least).
+/// Run a `git` command that may talk to a remote. It fails if connecting
+/// takes `stall`, or the command takes `limit`.
 pub(super) async fn run_git_remote(
     cwd: Option<&Path>,
     args: &[&str],
     token: Option<&str>,
     stall: Duration,
+    limit: Duration,
 ) -> Result<Output> {
     let trace = tempfile::NamedTempFile::new()?;
     let mut connection = Connection::new(trace.reopen()?);
     let mut cmd = hardened_git();
     cmd.args(args)
-        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
-        .env("GIT_HTTP_LOW_SPEED_TIME", stall.as_secs().max(1).to_string())
         .env("GIT_TRACE_CURL", trace.path())
         .env("GIT_TRACE_CURL_NO_DATA", "1")
         // A refused login fails; it does not ask.
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     cmd.process_group(0);
     if let Some(d) = cwd {
@@ -79,23 +77,26 @@ pub(super) async fn run_git_remote(
         } else {
             connecting_since = None;
         }
-        if started.elapsed() >= git_timeout() {
+        if started.elapsed() >= limit {
             break format!(
-                "git {} timed out after {}s",
+                "git {} passed its time limit of {}s",
                 args[0],
-                git_timeout().as_secs()
+                limit.as_secs()
             );
         }
     };
     group.signal(libc::SIGTERM);
-    if tokio::time::timeout(GRACE, &mut output).await.is_ok() {
-        group.0 = None;
+    if tokio::time::timeout(GRACE, &mut output).await.is_err() {
+        group.signal(libc::SIGKILL);
     }
+    group.0 = None;
     Err(eyre!(why))
 }
 
 /// Git's process group: `git` and the helper that holds the connection, which
-/// would outlive it. Killed when dropped, unless `git` has ended.
+/// would outlive it. Told to stop when dropped, unless `git` has ended: as
+/// when the caller is cancelled. Not killed, so that `git` removes its lock
+/// files and a clone it had not finished.
 struct Group(Option<u32>);
 
 impl Group {
@@ -114,7 +115,7 @@ impl Group {
 
 impl Drop for Group {
     fn drop(&mut self) {
-        self.signal(libc::SIGKILL);
+        self.signal(libc::SIGTERM);
     }
 }
 

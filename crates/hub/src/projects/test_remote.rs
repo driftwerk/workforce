@@ -1,24 +1,30 @@
 //! A git remote for tests, over plain HTTP, that fails as it is told to.
 
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
+use axum::http::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Child;
 
 use super::git_ops::run_git;
+use crate::git_hardening::hardened_git;
 
 /// How the remote answers.
 #[derive(Clone, Copy)]
 pub(crate) enum Fault {
     /// The first `times` fetches are answered `status`.
     Status { times: usize, status: u16 },
-    /// Each answer comes five bytes at a time, this far apart.
-    Trickle(Duration),
+    /// A real `git upload-pack` answers, and is this long in preparing its
+    /// pack, sending only its keepalives, five seconds apart.
+    SlowPack(Duration),
 }
 
 #[derive(Clone)]
@@ -87,18 +93,71 @@ impl Remote {
                 }
             }
         }
-        let Ok(bytes) = std::fs::read(remote.bare.join(path)) else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        let Fault::Trickle(apart) = remote.fault else {
-            return bytes.into_response();
-        };
-        let pieces: Vec<Bytes> = bytes.chunks(5).map(Bytes::copy_from_slice).collect();
-        let slow = futures::stream::unfold(pieces.into_iter(), move |mut rest| async move {
-            let piece = rest.next()?;
-            tokio::time::sleep(apart).await;
-            Some((Ok::<_, std::io::Error>(piece), rest))
-        });
-        Body::from_stream(slow).into_response()
+        if let Fault::SlowPack(busy) = remote.fault {
+            let path = path.to_owned();
+            return remote.upload_pack(&path, busy, request).await;
+        }
+        match std::fs::read(remote.bare.join(path)) {
+            Ok(bytes) => bytes.into_response(),
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        }
     }
+
+    /// Git's smart protocol, as `git upload-pack` speaks it.
+    async fn upload_pack(&self, path: &str, busy: Duration, request: Request) -> Response {
+        if path == "info/refs" {
+            let refs = hardened_git()
+                .args(["upload-pack", "--stateless-rpc", "--advertise-refs"])
+                .arg(&self.bare)
+                .output()
+                .await
+                .unwrap();
+            let mut body = b"001e# service=git-upload-pack\n0000".to_vec();
+            body.extend(refs.stdout);
+            let kind = "application/x-git-upload-pack-advertisement";
+            return ([(CONTENT_TYPE, kind)], body).into_response();
+        }
+        let gzipped = request.headers().contains_key(CONTENT_ENCODING);
+        let mut asked = axum::body::to_bytes(request.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        if gzipped {
+            let mut gzip = tokio::process::Command::new("gzip");
+            gzip.arg("-dc");
+            let mut gzip = piped(gzip, &asked).await;
+            let mut plain = Vec::new();
+            let mut out = gzip.stdout.take().unwrap();
+            out.read_to_end(&mut plain).await.unwrap();
+            asked = plain.into();
+        }
+        let hook = self.bare.join("slow-pack.sh");
+        let script = format!("sleep {}\nexec \"$@\"\n", busy.as_secs());
+        std::fs::write(&hook, script).unwrap();
+        let mut pack = hardened_git();
+        pack.arg("-c")
+            .arg(format!("uploadpack.packObjectsHook=sh {}", hook.display()))
+            .args(["upload-pack", "--stateless-rpc"])
+            .arg(&self.bare);
+        let child = piped(pack, &asked).await;
+        let said = futures::stream::unfold(child, |mut child| async move {
+            let mut bytes = vec![0; 16 * 1024];
+            let n = child.stdout.as_mut()?.read(&mut bytes).await.ok()?;
+            bytes.truncate(n);
+            (n > 0).then(|| (Ok::<_, std::io::Error>(Bytes::from(bytes)), child))
+        });
+        let kind = "application/x-git-upload-pack-result";
+        ([(CONTENT_TYPE, kind)], Body::from_stream(said)).into_response()
+    }
+}
+
+/// `command`, started and given `input`.
+async fn piped(mut command: tokio::process::Command, input: &[u8]) -> Child {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input).await.unwrap();
+    child
 }
