@@ -8,7 +8,6 @@ use super::Timing;
 
 const AGAIN: Duration = Duration::from_secs(1);
 
-/// This copy's hold on the connection to the relay.
 pub(super) struct Lease<'a> {
     store: &'a DeskStore,
     copy: Uuid,
@@ -82,5 +81,51 @@ impl<'a> Lease<'a> {
         if !matches!(given, Ok(Ok(()))) {
             tracing::debug!("the hold on the phones' relay is left to run out");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use workforce_desk::store::build_pool;
+    use workforce_postgres::test_support::with_test_pool;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_try_whose_answer_never_came_keeps_no_copy_out() {
+        with_test_pool(build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let brief = Duration::from_millis(300);
+            let timing = Timing {
+                lease: Duration::from_secs(600),
+                renew_every: brief,
+                lease_margin: Duration::from_secs(20),
+                look_every: brief,
+            };
+            let mut slow = store.pool().get().await.unwrap();
+            let slow = slow.transaction().await.unwrap();
+            slow.execute("SELECT 1 FROM desk_phone_link FOR UPDATE", &[])
+                .await
+                .unwrap();
+            let answers_again = async {
+                tokio::time::sleep(4 * brief).await;
+                slow.rollback().await.unwrap();
+            };
+            let (unknown, ()) = tokio::join!(
+                Lease::take(&store, Uuid::new_v4(), &timing, false),
+                answers_again
+            );
+            assert!(unknown.is_none());
+
+            let other = Uuid::new_v4();
+            timeout(Duration::from_secs(30), async {
+                while Lease::take(&store, other, &timing, false).await.is_none() {
+                    tokio::time::sleep(brief).await;
+                }
+            })
+            .await
+            .expect("another copy has it");
+        })
+        .await;
     }
 }

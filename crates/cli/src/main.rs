@@ -6484,6 +6484,7 @@ rules:
                 }
                 _ = shutdown => {}
             }
+            background_cancel.cancel();
 
             // Wait for in-flight turns to finish (with configurable timeout).
             // `active_runner_count` covers claimed runner slots; the in-flight

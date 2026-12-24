@@ -169,6 +169,46 @@ async fn a_phones_body_is_small_and_comes_in_time() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_phone_that_holds_back_its_body_does_no_more_than_it_may_when_it_ends() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let id = hub.paired(true).await;
+        let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+        let start = |body: Body| {
+            let request = Request::post("/api/desk/sessions")
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+        let large = start(Body::from(vec![b' '; BODY_MAX + 1])).await.unwrap();
+        assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let new = json!({ "engine": "claude", "name": "s", "cwd": dir.path() }).to_string();
+        let (sends, sent) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        let sent = futures::stream::unfold(sent, |mut sent| async move {
+            sent.recv().await.map(|piece| (piece, sent))
+        });
+        let answer = tokio::spawn(start(Body::from_stream(sent)));
+        for piece in [" ", " ", " "] {
+            sends.send(Ok(Bytes::from(piece))).await.unwrap();
+        }
+        let store = hub.other.store();
+        let off = store.phone_change(&hub.person, id, None, Some(false)).await;
+        off.unwrap().unwrap();
+        sends.send(Ok(Bytes::from(new))).await.unwrap();
+        drop(sends);
+        let answer = answer.await.unwrap().unwrap();
+        assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+        let said = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        let said: Value = serde_json::from_slice(&said).unwrap();
+        assert_eq!(said["code"], "phone_may_not_run");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_phone_reaches_what_is_marked_for_it_as_its_person_and_nothing_else() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();

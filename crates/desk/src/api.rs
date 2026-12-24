@@ -1,6 +1,7 @@
 //! `/api/desk/*` for the Desk app (REST + two websockets), and the loopback
 //! endpoint Claude Code's hooks post to.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -1208,10 +1209,29 @@ fn bounded(ws: WebSocketUpgrade, phone: Option<&Phone>) -> WebSocketUpgrade {
     ws.max_message_size(max).max_frame_size(max)
 }
 
+/// Serves a view over `ws`, if a phone has room for one more.
+fn viewed<F: Future<Output = ()> + Send + 'static>(
+    ws: WebSocketUpgrade,
+    phone: Option<Phone>,
+    serve: impl FnOnce(WebSocket, Option<Phone>) -> F + Send + 'static,
+) -> Response {
+    let view = phone.as_ref().map(Phone::view);
+    if matches!(view, Some(None)) {
+        let body = json!({ "error": "This phone has its most views open already." });
+        return (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+    }
+    bounded(ws, phone.as_ref()).on_upgrade(move |socket| async move {
+        let _view = view;
+        serve(socket, phone).await;
+    })
+}
+
 async fn events(State(s): S, h: HeaderMap, Query(q): Q, ws: WebSocketUpgrade) -> Response {
     guarded!(s, h, q);
     let (desk, phone) = (s.desk.clone(), s.auth.phone().cloned());
-    bounded(ws, phone.as_ref()).on_upgrade(move |socket| stream_events(socket, desk, phone))
+    viewed(ws, phone, move |socket, phone| {
+        stream_events(socket, desk, phone)
+    })
 }
 
 /// Takes nothing but its close from the client.
@@ -1268,8 +1288,9 @@ async fn pty(
     guarded!(s, h, q);
     let phone = s.auth.phone().cloned();
     match s.desk.attach(id) {
-        Ok(pty) => bounded(ws, phone.as_ref())
-            .on_upgrade(move |socket| stream_pty(socket, pty, "session", id, phone)),
+        Ok(pty) => viewed(ws, phone, move |socket, phone| {
+            stream_pty(socket, pty, "session", id, phone)
+        }),
         Err(e) => e.into_response(),
     }
 }
@@ -1601,8 +1622,9 @@ async fn terminal_pty(
     guarded!(s, h, q);
     let phone = s.auth.phone().cloned();
     match s.desk.attach_terminal(id) {
-        Ok(pty) => bounded(ws, phone.as_ref())
-            .on_upgrade(move |socket| stream_pty(socket, pty, "terminal", id, phone)),
+        Ok(pty) => viewed(ws, phone, move |socket, phone| {
+            stream_pty(socket, pty, "terminal", id, phone)
+        }),
         Err(e) => e.into_response(),
     }
 }

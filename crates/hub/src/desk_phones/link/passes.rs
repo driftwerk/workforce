@@ -12,7 +12,8 @@ use workforce_phone_link::Who;
 const ASKS: usize = 16;
 /// How long before what the relay didn't do is asked again.
 const AGAIN: Duration = Duration::from_secs(60);
-/// How long the relay has to answer.
+/// How long an answer is waited for before other things are asked. It still
+/// counts when it comes, and until then the same isn't asked again.
 const ANSWERED_WITHIN: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,15 +52,11 @@ impl Held {
     pub(super) fn asks(&mut self, should: &Passes, now: Instant) -> Vec<FromComputer> {
         self.failed
             .retain(|_, (_, at)| now.duration_since(*at) < AGAIN);
-        let late: Vec<_> = self
+        let waited_for = self
             .asked
-            .iter()
-            .filter(|(_, (_, at))| now.duration_since(*at) >= ANSWERED_WITHIN)
-            .map(|(who, _)| *who)
-            .collect();
-        for who in late {
-            self.answered(who, Err(Reason::Quiet), now);
-        }
+            .values()
+            .filter(|(_, at)| now.duration_since(*at) < ANSWERED_WITHIN)
+            .count();
         let wanted: HashSet<Who> = should
             .wanted
             .iter()
@@ -101,7 +98,7 @@ impl Held {
             .chain(removed)
             .chain(missing)
             .filter(|(who, ..)| !self.asked.contains_key(who) && !self.failed.contains_key(who))
-            .take(ASKS.saturating_sub(self.asked.len()))
+            .take(ASKS.saturating_sub(waited_for))
             .collect();
         now_asked
             .into_iter()
@@ -250,7 +247,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ask_that_is_never_answered_makes_room_and_is_asked_again() {
+    async fn an_ask_answered_late_makes_room_and_still_counts() {
         let ids: Vec<Uuid> = (0..=ASKS).map(|_| Uuid::new_v4()).collect();
         let (mut held, now) = (Held::new(vec![Who::Phone(ids[0])]), Instant::now());
         let should = Passes {
@@ -264,8 +261,15 @@ mod tests {
             1,
             "the one that had no room"
         );
+        assert!(held.asks(&should, late + AGAIN).is_empty());
         assert!(held.to_keep(&should).is_empty(), "nobody said it is");
-        assert_eq!(held.asks(&should, late + AGAIN).len(), ASKS);
+        for id in &ids {
+            held.answered(Who::Phone(*id), Ok(()), late + AGAIN);
+        }
+        assert_eq!(held.to_keep(&should), [Keep::Forgotten(ids[0])]);
+        assert!(held.asks(&should, late + AGAIN).is_empty());
+        let nobody = Passes::default();
+        assert_eq!(held.asks(&nobody, late + AGAIN).len(), ASKS);
     }
 
     #[tokio::test]

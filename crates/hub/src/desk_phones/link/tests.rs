@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
+use workforce_desk::phone::VIEWS_MAX;
 use workforce_desk::store::build_pool;
 use workforce_desk::{Desk, NewTerminal};
 use workforce_identity::types::IdentityStatus;
@@ -767,6 +768,60 @@ async fn a_phones_sockets_take_only_small_messages() {
             .await;
         }
         answers(&on_link).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_has_so_many_views_open_at_once() {
+    with_test_database(|config| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let world = world(&config, dir.path()).await;
+        let _run = world.run();
+        let phone = world.pair(false).await;
+        let on_link = phone.let_in(&world.relays[0]).await;
+        let mut views = vec![on_link.socket("/api/desk/events").await];
+        while views.len() < VIEWS_MAX {
+            views.push(world.terminal(&on_link, dir.path()).await);
+        }
+        let one_more = async || {
+            let stream = on_link.open(Bytes::new()).await;
+            tokio_tungstenite::client_async("ws://phone/api/desk/events", stream).await
+        };
+        match one_more().await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(answer)) => {
+                assert_eq!(answer.status().as_u16(), 429);
+            }
+            other => panic!("{other:?}"),
+        }
+        drop(views.pop());
+        soon("a view that closed to leave room", async {
+            while one_more().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        answers(&on_link).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hub_that_shuts_down_waits_until_its_connection_is_given_up() {
+    with_test_database(|config| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let world = world(&config, dir.path()).await;
+        let run = world.copy(world.hub.phones.desk.clone(), PATIENT, SystemTime::now);
+        let phone = world.pair(false).await;
+        let _on_link = phone.let_in(&world.relays[0]).await;
+        assert!(crate::shutdown::settling() > 0);
+        run.cancel();
+        assert!(crate::shutdown::settled(Duration::from_secs(30)).await);
+        let (store, next) = (world.hub.other.store(), Uuid::new_v4());
+        assert!(store
+            .phone_link_take(next, QUICK.lease, false)
+            .await
+            .unwrap());
     })
     .await;
 }
