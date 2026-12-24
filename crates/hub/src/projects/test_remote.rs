@@ -89,7 +89,10 @@ impl Remote {
             let before = remote.fetches.fetch_add(1, Ordering::SeqCst);
             if let Fault::Status { times, status } = remote.fault {
                 if before < times {
-                    return StatusCode::from_u16(status).unwrap().into_response();
+                    // Git repeats a plain-text body as the remote's words.
+                    // It is a made-up token, to be kept out of logs.
+                    let said = concat!("ghp_AB", "CDEFGHIJKLMNOPQRSTUVWXYZabcdefghij1234");
+                    return (StatusCode::from_u16(status).unwrap(), said).into_response();
                 }
             }
         }

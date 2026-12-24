@@ -19,8 +19,10 @@ use std::time::Instant;
 
 use chrono::Utc;
 use eyre::{eyre, Result};
+use futures::stream::{FuturesUnordered, StreamExt};
 use serde::Serialize;
 use tokio::sync::{Mutex, OwnedMutexGuard, RwLock, Semaphore};
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use workforce_projects::{Project, ProjectRepo, ProjectStore, RepoSource};
 
@@ -473,36 +475,41 @@ impl MaintenanceRunner {
         let semaphore = Arc::new(Semaphore::new(self.pull_concurrency));
         let tasks: Vec<_> = targets
             .iter()
-            .map(|t| {
-                let target = t.clone();
-                let token = self.resolve_github_token_for(&target);
-                // Blobless: indexer checkouts are crawled + diffed, never used
-                // as `git clone --local` sources, so a partial clone is safe and
-                // keeps large repos (e.g. HarborRails) inside the timeout.
-                let fetcher = Fetcher::new_blobless(token).with_patience(patience);
-                let permit = Arc::clone(&semaphore);
-                tokio::spawn(async move {
-                    let _permit = permit
-                        .acquire_owned()
-                        .await
-                        .map_err(|e| format!("semaphore closed: {e}"))?;
-                    fetcher
-                        .pull_repo(&target.source, &target.dest, &target.default_branch)
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
-                })
-            })
+            .map(|target| self.spawn_pull(&semaphore, target, patience))
             .collect();
 
         let mut results = Vec::with_capacity(tasks.len());
         for task in tasks {
-            results.push(match task.await {
-                Ok(r) => r,
-                Err(e) => Err(format!("pull task panicked: {e}")),
-            });
+            results.push(pull_result(task).await);
         }
         results
+    }
+
+    /// Pull `target` in a task of its own, once `semaphore` lets it.
+    fn spawn_pull(
+        &self,
+        semaphore: &Arc<Semaphore>,
+        target: &IndexTarget,
+        patience: Patience,
+    ) -> JoinHandle<Result<(), String>> {
+        let target = target.clone();
+        let token = self.resolve_github_token_for(&target);
+        // Blobless: indexer checkouts are crawled + diffed, never used as
+        // `git clone --local` sources, so a partial clone is safe and keeps
+        // large repos (e.g. HarborRails) inside the timeout.
+        let fetcher = Fetcher::new_blobless(token).with_patience(patience);
+        let permit = Arc::clone(semaphore);
+        tokio::spawn(async move {
+            let _permit = permit
+                .acquire_owned()
+                .await
+                .map_err(|e| format!("semaphore closed: {e}"))?;
+            fetcher
+                .pull_repo(&target.source, &target.dest, &target.default_branch)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
     }
 
     async fn index_all(
@@ -554,20 +561,25 @@ impl MaintenanceRunner {
         mode: IndexMode,
         reports: &mut [TargetReport],
     ) {
-        let (places, again): (Vec<usize>, Vec<IndexTarget>) = targets
+        let once = Patience {
+            tries: 1,
+            at_end: true,
+            ..self.patience
+        };
+        let semaphore = Arc::new(Semaphore::new(self.pull_concurrency));
+        // Each is indexed as soon as it answers, not when the slowest has.
+        let mut pulls: FuturesUnordered<_> = targets
             .iter()
             .zip(pulled)
             .enumerate()
             .filter(|(_, (_, pulled))| pulled.as_ref().is_err_and(|e| may_pass(e)))
-            .map(|(i, (target, _))| (i, target.clone()))
-            .unzip();
-        let once = Patience {
-            tries: 1,
-            ..self.patience
-        };
-        let pulled = self.pull_all(&again, once).await;
-        for ((i, target), pulled) in places.into_iter().zip(&again).zip(&pulled) {
-            reports[i] = self.index_pulled(i, target, pulled, mode).await;
+            .map(|(i, (target, _))| {
+                let pull = self.spawn_pull(&semaphore, target, once);
+                async move { (i, target, pull_result(pull).await) }
+            })
+            .collect();
+        while let Some((i, target, pulled)) = pulls.next().await {
+            reports[i] = self.index_pulled(i, target, &pulled, mode).await;
         }
     }
 
@@ -637,6 +649,12 @@ impl MaintenanceRunner {
             }
         }
     }
+}
+
+/// What a pull's task came to.
+async fn pull_result(task: JoinHandle<Result<(), String>>) -> Result<(), String> {
+    task.await
+        .unwrap_or_else(|e| Err(format!("pull task panicked: {e}")))
 }
 
 /// Resolve the PAT to use for cloning/fetching `target`. Walks every
@@ -1509,6 +1527,23 @@ mod tests {
             reports[1].outcome
         );
         assert_eq!(failing.fetches(), 3, "two tries, and one at the end");
+    }
+
+    #[tokio::test]
+    async fn a_repo_that_is_not_there_is_not_pulled_again_at_the_end_of_the_pass() {
+        let tmp = TempDir::new().unwrap();
+        let missing = Fault::Status {
+            times: 100,
+            status: 404,
+        };
+        let remote = behind_remote(&tmp, "widgets", missing).await;
+        let reports = pass_over(&runner_that_tries(&tmp, 3)).await;
+        assert!(
+            matches!(reports[0].outcome, TargetOutcome::PullFailed { .. }),
+            "{:?}",
+            reports[0].outcome
+        );
+        assert_eq!(remote.fetches(), 1);
     }
 
     #[tokio::test]

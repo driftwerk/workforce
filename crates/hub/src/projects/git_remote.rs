@@ -88,6 +88,12 @@ pub(super) async fn run_git_remote(
     group.signal(libc::SIGTERM);
     if tokio::time::timeout(GRACE, &mut output).await.is_err() {
         group.signal(libc::SIGKILL);
+        let _ = tokio::time::timeout(GRACE, &mut output).await;
+        // A killed reset leaves its lock, which would fail every later pull.
+        // The lock is its own: it ran until now, not refused for another's.
+        if let (Some(cwd), "reset") = (cwd, args[0]) {
+            let _ = std::fs::remove_file(cwd.join(".git/index.lock"));
+        }
     }
     group.0 = None;
     Err(eyre!(why))

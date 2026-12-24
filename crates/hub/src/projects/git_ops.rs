@@ -19,7 +19,8 @@ use crate::git_hardening::hardened_git;
 /// Backstop timeout for any single `git` invocation. Generous because a clone
 /// or fetch of a large repo over a slow link can legitimately take minutes,
 /// while read-only ops (rev-parse, status) never approach it. Override with
-/// the `WORKFORCE_GIT_TIMEOUT_SECS` env var.
+/// the `WORKFORCE_GIT_TIMEOUT_SECS` env var. A `Fetcher`'s `fetch` has a
+/// lower cap of its own, which this can lower but not raise.
 const DEFAULT_GIT_TIMEOUT_SECS: u64 = 600;
 
 fn resolve_git_timeout(var: Option<&str>) -> Duration {
