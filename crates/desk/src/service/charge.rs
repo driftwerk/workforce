@@ -25,6 +25,7 @@ use crate::crew::{self, By, Kind, Party, PartyKind};
 use crate::line::{Delivery, LineKind, LineMessage};
 use crate::model::{DeskEvent, SessionState, SessionView};
 use crate::scope::Scope;
+use crate::shown_request::{has_no_secret, Hide, ShownOnPhone, ShownRequest};
 
 /// Who answers a session's dialog questions and held requests at Act
 /// fully, as the hub says each sweep: its boss (agent id), and how long
@@ -1372,7 +1373,7 @@ impl Desk {
             .map(|b| b.home)
             .or_else(|| self.home_folder())
             .unwrap_or_default();
-        let moved = self.0.state.lock().live.get(&id).is_some_and(|l| l.moved);
+        let moved = self.moved(id);
         let facts = charge::facts_of(view.engine, pending, &view, &home, moved);
         let charge::What::Command(command) = facts.what else {
             return None;
@@ -1716,7 +1717,7 @@ impl Desk {
         let Ok(view) = self.view(id) else {
             return no("that session isn't there any more");
         };
-        let moved = self.0.state.lock().live.get(&id).is_some_and(|l| l.moved);
+        let moved = self.moved(id);
         let mut facts = charge::facts_of(view.engine, pending, &view, &bounds.home, moved);
         // Its folder as the disk spells it.
         if let Ok(own) = std::fs::canonicalize(&facts.own) {
@@ -1852,7 +1853,7 @@ impl Desk {
         let Ok(view) = self.view(id) else {
             return false;
         };
-        let moved = self.0.state.lock().live.get(&id).is_some_and(|l| l.moved);
+        let moved = self.moved(id);
         let facts = charge::facts_of(view.engine, &pending, &view, &home, moved);
         let named = |p: &std::path::Path| {
             let p = crate::computer::boss::resolve_real(p).unwrap_or_else(|| p.to_path_buf());
@@ -1975,6 +1976,81 @@ impl Desk {
             .chain(l.codex_asks.iter().map(|a| &a.pending))
             .find(|p| p.id == approval)
             .cloned()
+    }
+
+    /// Whether `id`'s shell has left the folder it began in.
+    fn moved(&self, id: Uuid) -> bool {
+        self.0.state.lock().live.get(&id).is_some_and(|l| l.moved)
+    }
+
+    /// What finds the secrets in what sessions say, when the hub has it.
+    pub fn redactor(&self) -> Option<&dyn crate::memory::Redactor> {
+        self.0.ledger.redactor.as_deref()
+    }
+
+    /// The JSON that `said` gives, as a phone reads it: with its secrets
+    /// hidden by `hide`, off the async threads.
+    pub(crate) async fn told_to_phone(
+        &self,
+        said: impl FnOnce() -> serde_json::Result<serde_json::Value> + Send + 'static,
+        hide: Hide,
+    ) -> Result<String, DeskError> {
+        let desk = self.clone();
+        let told = tokio::task::spawn_blocking(move || {
+            let mut said = said()?;
+            hide(&mut said, desk.redactor());
+            eyre::Ok(said.to_string())
+        });
+        Ok(told.await.map_err(eyre::Report::from)??)
+    }
+
+    /// `pending`, a request of the session `view`, as a phone is shown it.
+    pub(crate) fn shown_request(
+        &self,
+        view: &crate::model::SessionView,
+        pending: &crate::model::PendingApproval,
+    ) -> ShownRequest {
+        let cwd = charge::runs_in(view.engine, pending, view, self.moved(view.id));
+        ShownRequest::of(pending, view.engine, cwd.as_deref(), self.redactor())
+    }
+
+    /// Session `id`'s request `approval`, whose one line is `ask`, as a
+    /// phone's floor shows it; none once it no longer waits. Off the async
+    /// threads: it is looked through for secrets, and judged with git.
+    pub async fn shown_on_phone(
+        &self,
+        id: Uuid,
+        approval: Uuid,
+        ask: String,
+    ) -> Option<ShownOnPhone> {
+        let desk = self.clone();
+        tokio::task::spawn_blocking(move || desk.on_phone(id, approval, ask))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    fn on_phone(&self, id: Uuid, approval: Uuid, ask: String) -> Option<ShownOnPhone> {
+        let pending = self.pending_of(id, approval)?;
+        let redactor = self.redactor();
+        let shown = self.shown_request(&self.view(id).ok()?, &pending);
+        // A line cut through a secret has none that is found: it is shown
+        // only when all it was cut from was looked through.
+        let looked_through = shown.hidden == 0
+            && (shown.whole || !pending.detail.contains('…'))
+            && has_no_secret(redactor, &pending.detail);
+        let ask = match looked_through && has_no_secret(redactor, &ask) {
+            true => ask,
+            false => crate::crew::approval_summary(&pending.tool, ""),
+        };
+        let request = pending.options.is_none().then_some(shown);
+        let needs_face_id =
+            request.as_ref().is_some_and(|r| r.whole) && !self.safe_unsigned(id, approval);
+        Some(ShownOnPhone {
+            request,
+            ask,
+            needs_face_id,
+        })
     }
 
     /// Cancels the requests of `id` that `boss` decides itself, so it can

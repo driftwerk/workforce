@@ -1117,6 +1117,7 @@ async fn a_write_from_an_older_read_never_undoes_a_change_made_meanwhile() {
             hop: 0,
             preference: None,
             outside: None,
+            desks_words: false,
         };
         let late = d.move_read(read, to(TicketState::Review), &by).await;
         assert!(matches!(late, Err(DeskError::Conflict(_))), "{late:?}");

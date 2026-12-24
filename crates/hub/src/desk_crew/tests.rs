@@ -318,6 +318,21 @@ pub(crate) async fn desk_remembering(pool: workforce_postgres::PostgresPool, dir
     .await
 }
 
+/// [`desk`] that reads what sessions say under `dir`, the person's home,
+/// hiding secrets as the hub does.
+pub(crate) async fn desk_at_home(pool: workforce_postgres::PostgresPool, dir: &Path) -> Desk {
+    let cli = fake_cli(dir);
+    let mut options = options(dir, cli.clone(), cli);
+    options
+        .env
+        .insert("HOME".into(), dir.to_string_lossy().into_owned());
+    let floor = workforce_desk::Floor {
+        redactor: Some(Arc::new(crate::desk_memory::HubRedactor)),
+        ..Default::default()
+    };
+    desk_on(pool, options, floor).await
+}
+
 async fn desk_with(
     pool: workforce_postgres::PostgresPool,
     dir: &Path,
@@ -538,7 +553,7 @@ pub(crate) async fn hold_session(
     .await
 }
 
-struct Anyone;
+pub(crate) struct Anyone;
 
 #[async_trait::async_trait]
 impl Authorize for Anyone {
@@ -2719,7 +2734,7 @@ mod floor {
                     .unwrap()
                     .is_empty());
                 assert_eq!(
-                    answer(&state, &sources, &me(false), &at, Choice::Allow, None)
+                    answer(&state, &sources, &me(false), &at, Choice::Allow, None, None)
                         .await
                         .unwrap(),
                     Err(Unanswered::NotYours)
@@ -2731,6 +2746,7 @@ mod floor {
                         &me(true),
                         &at,
                         Choice::AllowForSession,
+                        None,
                         None
                     )
                     .await
@@ -2739,7 +2755,7 @@ mod floor {
                 );
                 // Keep paused: the need goes; it is still held.
                 assert_eq!(
-                    answer(&state, &sources, &me(true), &at, Choice::Deny, None)
+                    answer(&state, &sources, &me(true), &at, Choice::Deny, None, None)
                         .await
                         .unwrap(),
                     Ok(())
@@ -2749,13 +2765,13 @@ mod floor {
                     .unwrap()
                     .is_empty());
                 assert_eq!(
-                    answer(&state, &sources, &me(true), &at, Choice::Allow, None)
+                    answer(&state, &sources, &me(true), &at, Choice::Allow, None, None)
                         .await
                         .unwrap(),
                     Ok(())
                 );
                 assert_eq!(
-                    answer(&state, &sources, &me(true), &at, Choice::Allow, None)
+                    answer(&state, &sources, &me(true), &at, Choice::Allow, None, None)
                         .await
                         .unwrap(),
                     Err(Unanswered::AlreadyAnswered)
@@ -2931,13 +2947,13 @@ mod floor {
                     "another hub's caller never sees this hub's sessions"
                 );
                 assert_eq!(
-                    answer(&state, &sources, &me(false), &at, Choice::Allow, None).await.unwrap(),
+                    answer(&state, &sources, &me(false), &at, Choice::Allow, None, None).await.unwrap(),
                     Err(Unanswered::NotYours)
                 );
-                assert_eq!(answer(&state, &sources, &me(true), &at, Choice::Allow, None).await.unwrap(), Ok(()));
+                assert_eq!(answer(&state, &sources, &me(true), &at, Choice::Allow, None, None).await.unwrap(), Ok(()));
                 assert_eq!(behaviour(&asked.await.unwrap()), "allow");
                 assert_eq!(
-                    answer(&state, &sources, &me(true), &at, Choice::Allow, None).await.unwrap(),
+                    answer(&state, &sources, &me(true), &at, Choice::Allow, None, None).await.unwrap(),
                     Err(Unanswered::AlreadyAnswered)
                 );
                 eventually("the answered need to go", async || {

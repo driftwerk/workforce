@@ -21,7 +21,7 @@ use workforce_desk::needs_you::approvals::{
     card_item, card_settled, decided_only, plan_item, plan_settled, Asked, CardAsks, CardRef,
     Decided, PlanRef, Verdict, CARD_KEY, GRANT_REFUSAL, PLAN_KEY, TALK_KEY,
 };
-use workforce_desk::needs_you::{default_setting, NeedsFrom};
+use workforce_desk::needs_you::{default_setting, digest, NeedsFrom, NeedsItem, NeedsState};
 use workforce_desk::open_item::{ClosedBy, OpenItem};
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::phone::speaker;
@@ -36,6 +36,15 @@ use crate::serve::AgentService;
 
 /// What a person is told when this hub keeps no approvals to decide.
 const NO_APPROVALS: &str = "Approvals aren't kept on this hub.";
+
+/// What a card whose requests `rows` wait is told apart by.
+fn waiting_revision(rows: &[PendingApproval]) -> String {
+    let mut ids: Vec<&str> = rows.iter().map(|row| row.request_id.as_str()).collect();
+    ids.sort_unstable();
+    let mut revision = digest(&serde_json::json!(ids));
+    revision.truncate(16);
+    revision
+}
 
 /// A card of grouped asks that waits on the person, and its requests that
 /// still wait.
@@ -406,17 +415,19 @@ impl CrewHub {
 
     /// The person's `answer` to an item decided only by its own decisions,
     /// about `decided`: given as theirs, then the item settled from what
-    /// was decided.
+    /// was decided. Refused when a card has other requests waiting than when
+    /// it was read at revision `seen`.
     pub(super) async fn decide_item(
         &self,
         decided: &Decided,
         answer: &str,
+        seen: Option<&str>,
     ) -> Result<String, ItemRefused> {
         let verdict = decided
             .verdict(answer)
             .ok_or_else(|| ItemRefused::Cant(decided.refusal().into()))?;
         let given = match decided {
-            Decided::Card(at) => self.decide_card(at, verdict).await,
+            Decided::Card(at) => self.decide_card(at, verdict, seen).await,
             Decided::Plan(at) => {
                 self.decide_plan_item(*at, verdict == Verdict::Approve)
                     .await
@@ -425,6 +436,18 @@ impl CrewHub {
         };
         self.sync_approvals().await;
         given.map(|()| "Sent.".into())
+    }
+
+    /// `item`'s revision, with that of its card's requests still waiting
+    /// when it is one: another may join the card with no word of it changed.
+    pub(super) fn with_waiting(&self, item: &NeedsItem) -> String {
+        match &item.approval {
+            Some(card) if matches!(item.state, NeedsState::Open | NeedsState::Snoozed) => {
+                let rows = self.card_waiting(card).unwrap_or_default();
+                format!("{}{}", item.revision, waiting_revision(&rows))
+            }
+            _ => item.revision.clone(),
+        }
     }
 
     /// Card `at`'s requests that still wait on the person.
@@ -444,11 +467,19 @@ impl CrewHub {
     /// Card `at`'s requests that still wait, each allowed once or denied,
     /// as the person; a skill's grant ask allowed, for everyone too, or not.
     /// Each answers only the card it is offered on.
-    async fn decide_card(&self, at: &CardRef, verdict: Verdict) -> Result<(), ItemRefused> {
+    async fn decide_card(
+        &self,
+        at: &CardRef,
+        verdict: Verdict,
+        seen: Option<&str>,
+    ) -> Result<(), ItemRefused> {
         let Some(person) = self.person(None) else {
             return Err(ItemRefused::Cant(NO_APPROVALS.into()));
         };
         let rows = self.card_waiting(at)?;
+        if seen.is_some_and(|seen| !seen.ends_with(&waiting_revision(&rows))) {
+            return Err(ItemRefused::Reworded);
+        }
         // Checked again on the very requests decided here: another may have
         // joined the card since.
         if speaker().is_some() && !matches!(verdict, Verdict::Deny | Verdict::No) {

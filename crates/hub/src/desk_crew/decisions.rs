@@ -12,6 +12,7 @@ use uuid::Uuid;
 use workforce_common::channels::desk::DeliveryKind;
 use workforce_desk::crew::{self, By, Extras, Kind, PartyKind, UndoRefused};
 use workforce_desk::decision::{BossDecision, DecisionKind, Handled, How, Need, Undo, UndoPlan};
+use workforce_desk::given::Giver;
 use workforce_desk::line::{Delivery, LineMessage};
 
 use super::actions::{Action, Target};
@@ -732,7 +733,7 @@ impl CrewHub {
         let person_tells = |session: Uuid, text: String| async move {
             self.desk
                 .line_send(
-                    workforce_desk::LineSender::Person,
+                    workforce_desk::LineSender::Person.in_words_of(Some(Giver::Desk)),
                     workforce_desk::line::Send::Tell {
                         to: workforce_desk::line::Target::Session(session),
                         text,
@@ -740,6 +741,7 @@ impl CrewHub {
                     },
                 )
                 .await
+                .map(drop)
                 .map_err(|e| match e {
                     workforce_desk::LineError::Refused(r) => r.to_string(),
                     workforce_desk::LineError::Desk(e) => {

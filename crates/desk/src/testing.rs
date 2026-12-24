@@ -1,9 +1,13 @@
 //! Stand-ins for the hub's side of the desk routes.
 
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use async_trait::async_trait;
 use axum::http::{HeaderMap, StatusCode};
 
 use crate::api::Authorize;
+use crate::boss_notice::{Addressed, BossNotices, Happened, Listening, Noticed};
 use crate::realtime::{KeySource, Provider};
 use crate::speech::{Audio, Speak, SpeakError, Speech};
 
@@ -25,6 +29,45 @@ impl Authorize for Bearer {
 
     fn is_hub_token(&self, h: &HeaderMap) -> bool {
         h.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer hub-token")
+    }
+}
+
+/// Hears, as the bosses' side does, what the person said into sessions.
+#[derive(Clone, Default)]
+pub(crate) struct Heard(Arc<Mutex<Vec<String>>>);
+
+impl Heard {
+    /// All it heard, once it has heard `last`.
+    pub(crate) async fn up_to(&self, last: &str) -> Vec<String> {
+        for _ in 0..500 {
+            let heard = self.0.lock().unwrap().clone();
+            if heard.iter().any(|said| said == last) {
+                return heard;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("never heard {last:?}");
+    }
+}
+
+#[async_trait]
+impl BossNotices for Heard {
+    async fn listening(&self) -> Option<Box<dyn Listening>> {
+        Some(Box::new(self.clone()))
+    }
+}
+
+#[async_trait]
+impl Listening for Heard {
+    async fn address(&self, noticed: Noticed<'_>) -> Option<Box<dyn Addressed>> {
+        if let Noticed::Session(change) = noticed {
+            let said = change.happened.iter().filter_map(|h| match h {
+                Happened::PersonSaid(said) => Some(said.clone()),
+                _ => None,
+            });
+            self.0.lock().unwrap().extend(said);
+        }
+        None
     }
 }
 

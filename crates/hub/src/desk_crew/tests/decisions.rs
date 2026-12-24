@@ -118,6 +118,7 @@ async fn an_undo_withdraws_a_waiting_message_and_corrects_one_gone_in() {
         let inbox = d.store().line_inbox(&s.id.to_string()).await.unwrap();
         assert!(
             inbox.iter().any(|m| m.from.kind == PartyKind::You
+                && m.words == Some(workforce_desk::given::Giver::Desk)
                 && m.text.contains("disregard Desk's earlier message")),
             "{inbox:?}"
         );

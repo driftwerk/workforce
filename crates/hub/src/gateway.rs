@@ -1890,6 +1890,8 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
                 [
                     workforce_desk::needs_you::FEATURE,
                     workforce_desk::needs_you::SOURCES_FEATURE,
+                    workforce_desk::sight::transcript::FEATURE,
+                    workforce_common::channels::desk::DeskSignal::Appearance.feature(),
                 ]
                 .into_iter(),
             )

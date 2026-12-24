@@ -89,27 +89,25 @@ fn hand_need(first: &crate::handed::Handed, n: usize) -> Need {
         n => format!("{n} requests"),
     };
     Need {
-        id: format!("{HAND_NEED}{}", first.agent),
-        kind: NeedKind::Approval,
-        who: Who {
-            kind: crew::PartyKind::Desk,
-            id: format!("{HAND_NEED}{}", first.agent),
-            name: name.clone(),
-            engine: None,
-        },
-        ask: format!("{name} on {on} asked to pass on {what}. May it hand your boss requests?"),
         why: Some("Yes lets it, and passes on what it held now; No keeps it off, and drops that. You can change this in its settings, under What they see.".into()),
-        options: None,
-        chose: None,
-        since: first.asked_at,
-        place: Place::Elsewhere,
-        answer: Answer::Decide {
-            at: DecideRef::Hand {
-                agent: first.agent.clone(),
+        ..Need::new(
+            format!("{HAND_NEED}{}", first.agent),
+            NeedKind::Approval,
+            Who {
+                kind: crew::PartyKind::Desk,
+                id: format!("{HAND_NEED}{}", first.agent),
+                name: name.clone(),
+                engine: None,
             },
-        },
-        group: None,
-        boss: None,
+            format!("{name} on {on} asked to pass on {what}. May it hand your boss requests?"),
+            first.asked_at,
+            Place::Elsewhere,
+            Answer::Decide {
+                at: DecideRef::Hand {
+                    agent: first.agent.clone(),
+                },
+            },
+        )
     }
 }
 
