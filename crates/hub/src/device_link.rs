@@ -134,28 +134,31 @@ pub(crate) fn try_identity_for_device(
     Ok(try_holder_of(store, device_id)?.map(|identity| identity.id.to_string()))
 }
 
+/// Whether `identity` holds `device_id` as a `kind` device, under any key
+/// [`holder_of`] accepts for that kind: its canonical name and aliases
+/// (`desk`), per device or in the single slot.
+fn held_as(identity: &Identity, kind: &str, device_id: &str) -> bool {
+    std::iter::once(kind)
+        .chain(
+            workforce_pairing::types::DEVICE_KIND_ALIASES
+                .iter()
+                .filter(|(_, canonical)| *canonical == kind)
+                .map(|(alias, _)| *alias),
+        )
+        .flat_map(|k| [device_link_key(k, device_id), k.to_string()])
+        .any(|key| {
+            identity
+                .linked_ids
+                .get(&key)
+                .is_some_and(|id| id == device_id)
+        })
+}
+
 /// Whether `device_id` was paired as a desktop (Desk) device to the person
 /// holding it.
 pub(crate) fn is_desktop_device(store: &dyn IdentityStore, device_id: &str) -> bool {
-    // Every key `holder_of` accepts for a desktop: the canonical kind and its
-    // aliases (`desk`), per device or in the legacy single slot.
-    let kinds = std::iter::once("desktop_device").chain(
-        workforce_pairing::types::DEVICE_KIND_ALIASES
-            .iter()
-            .filter(|(_, canonical)| *canonical == "desktop_device")
-            .map(|(alias, _)| *alias),
-    );
-    let keys: Vec<String> = kinds
-        .flat_map(|k| [device_link_key(k, device_id), k.to_string()])
-        .collect();
-    holder_of(store, device_id).is_some_and(|identity| {
-        keys.iter().any(|key| {
-            identity
-                .linked_ids
-                .get(key)
-                .is_some_and(|id| id == device_id)
-        })
-    })
+    holder_of(store, device_id)
+        .is_some_and(|identity| held_as(&identity, "desktop_device", device_id))
 }
 
 /// The identity holding `device_id`, for listing who each device belongs to.
@@ -163,12 +166,10 @@ pub(crate) fn device_owner(store: &dyn IdentityStore, device_id: &str) -> Option
     holder_of(store, device_id)
 }
 
-/// Record `device_id` on `identity` under its own key, dropping any old
-/// single-slot entry for the same device.
+/// Record `device_id` on `identity` under its own key, as `kind` and nothing
+/// else: any other entry for the same device goes.
 fn record_device(identity: &mut Identity, kind: &str, device_id: &str) {
-    identity
-        .linked_ids
-        .retain(|key, id| !(id == device_id && lookup_kinds().any(|k| k == key)));
+    identity.linked_ids.retain(|_, id| id != device_id);
     identity.link_id(device_link_key(kind, device_id), device_id);
 }
 
@@ -563,8 +564,10 @@ pub(crate) struct ExistingLink {
 
 /// Link an already-approved device to an existing identity under
 /// `device_kind`. Refuses an unknown or revoked device, a kind nothing looks
-/// up, and a device already linked to someone else — moving a device off a
-/// person is a deliberate act, not a side effect of linking it elsewhere.
+/// up, a device already linked to someone else — moving a device off a
+/// person is a deliberate act, not a side effect of linking it elsewhere —
+/// and one its person already holds as another kind: what a device is, is
+/// settled when it pairs.
 pub(crate) async fn link_existing_device(
     pairing: &DevicePairingService,
     store: &dyn IdentityStore,
@@ -601,6 +604,12 @@ pub(crate) async fn link_existing_device(
             return Err(format!(
                 "device '{device_id}' is already linked to identity {owner}; \
                  unlink it there before linking it to {target_id}"
+            ));
+        }
+        if !held_as(&target, &kind, device_id) {
+            return Err(format!(
+                "device '{device_id}' is already linked to identity {owner} as another kind \
+                 of device; pair it again to connect it as {kind}"
             ));
         }
         if target
@@ -953,6 +962,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_device_paired_again_is_the_kind_it_now_pairs_as() {
+        let (pairing, store) = (pairing(), SqliteIdentityStore::in_memory().unwrap());
+        let kings = person(&store, "kings@example.com");
+        for (kind, desktop) in [
+            ("desktop_device", true),
+            ("ios_device", false),
+            ("desktop_device", true),
+        ] {
+            let code = request(&pairing, None, Some(kind), Some("client-1")).await;
+            let device =
+                approve_and_link(&pairing, Some(&store), &code, "self", signed_in(kings.id))
+                    .await
+                    .unwrap()
+                    .device;
+            assert!(holds(&store, &kings, kind, &device.id), "{kind}");
+            assert_eq!(is_desktop_device(&store, &device.id), desktop, "{kind}");
+            assert_eq!(
+                store.get_by_id(kings.id).unwrap().unwrap().linked_ids.len(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_device_held_as_two_kinds_is_one_once_paired_again() {
+        let (pairing, store) = (pairing(), SqliteIdentityStore::in_memory().unwrap());
+        let kings = person(&store, "kings@example.com");
+        let pair = async || {
+            let code = request(&pairing, None, Some("ios_device"), Some("client-1")).await;
+            approve_and_link(&pairing, Some(&store), &code, "self", signed_in(kings.id))
+                .await
+                .unwrap()
+                .device
+                .id
+        };
+        let device = pair().await;
+        let mut both = store.get_by_id(kings.id).unwrap().unwrap();
+        both.link_id(device_link_key("desktop_device", &device), device.as_str());
+        store.update(&both).unwrap();
+
+        assert_eq!(pair().await, device, "a re-pair keeps the device id");
+        assert!(holds(&store, &kings, "ios_device", &device));
+        assert!(!holds(&store, &kings, "desktop_device", &device));
+        assert!(!is_desktop_device(&store, &device));
+    }
+
+    #[tokio::test]
     async fn a_code_is_approved_once() {
         let (pairing, store) = (pairing(), SqliteIdentityStore::in_memory().unwrap());
         let kings = person(&store, "kings@example.com");
@@ -1055,6 +1111,85 @@ mod tests {
         .await
         .unwrap();
         assert!(again.already_linked, "linking twice is a no-op");
+    }
+
+    #[tokio::test]
+    async fn an_existing_device_keeps_the_kind_it_was_linked_as() {
+        let (pairing, store) = (pairing(), SqliteIdentityStore::in_memory().unwrap());
+        let kings = person(&store, "kings@example.com");
+        for (paired_as, others) in [
+            ("ios_device", ["desktop_device", "desk", "voice_device"]),
+            ("voice_device", ["desktop_device", "desk", "ios_device"]),
+            (
+                "desktop_device",
+                ["ios_device", "voice_device", "ios-device"],
+            ),
+        ] {
+            let code = pending(&pairing, Some("kings@example.com"), Some(paired_as)).await;
+            let device =
+                approve_and_link(&pairing, Some(&store), &code, "admin", LinkChoice::FromHint)
+                    .await
+                    .unwrap()
+                    .device;
+            let links = || store.get_by_id(kings.id).unwrap().unwrap().linked_ids;
+            let before = links();
+
+            for other in others {
+                let refused = link_existing_device(
+                    &pairing,
+                    &store,
+                    &device.id,
+                    &kings.id.to_string(),
+                    other,
+                )
+                .await
+                .unwrap_err();
+                assert!(refused.contains("another kind"), "{refused}");
+            }
+            assert_eq!(links(), before);
+            assert_eq!(
+                is_desktop_device(&store, &device.id),
+                paired_as == "desktop_device"
+            );
+
+            let same = link_existing_device(
+                &pairing,
+                &store,
+                &device.id,
+                &kings.id.to_string(),
+                paired_as,
+            )
+            .await
+            .unwrap();
+            assert!(same.already_linked, "{paired_as}");
+        }
+    }
+
+    /// A link under a kind's alias or in its single slot is that kind's:
+    /// linking the device as it gives it its own key.
+    #[tokio::test]
+    async fn an_existing_device_linked_under_an_older_key_links_as_its_kind() {
+        for (key, kind) in [
+            ("desk", "desktop_device"),
+            ("desktop_device", "desktop_device"),
+            ("ios_device", "ios_device"),
+        ] {
+            let (pairing, store) = (pairing(), SqliteIdentityStore::in_memory().unwrap());
+            let mut kings = person(&store, "kings@example.com");
+            let code = pending(&pairing, None, None).await;
+            let device =
+                approve_and_link(&pairing, Some(&store), &code, "admin", LinkChoice::FromHint)
+                    .await
+                    .unwrap()
+                    .device;
+            kings.link_id(key, device.id.as_str());
+            store.update(&kings).unwrap();
+
+            link_existing_device(&pairing, &store, &device.id, &kings.id.to_string(), kind)
+                .await
+                .unwrap();
+            assert!(holds(&store, &kings, kind, &device.id), "{key}");
+        }
     }
 
     #[tokio::test]
