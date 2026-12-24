@@ -67,6 +67,16 @@ pub struct Budget {
     pub until: Option<Instant>,
 }
 
+impl Budget {
+    /// Half its bytes, within the same time.
+    pub fn half(self) -> Self {
+        Self {
+            bytes: self.bytes / 2,
+            ..self
+        }
+    }
+}
+
 /// One exchange's span of a record, and its parts in order; `partial` when
 /// only its tail was read before the budget ran out.
 struct Span {
@@ -90,6 +100,8 @@ struct Spans<'a, R: ?Sized> {
     /// Where the last line read starts.
     last: Option<u64>,
     read: u64,
+    /// Whether a whole line was read: until then only bytes run out.
+    whole: bool,
     budget: Budget,
     /// Ran out of budget before the record's start.
     cut: bool,
@@ -108,6 +120,7 @@ impl<'a, R: Ranges + ?Sized> Spans<'a, R> {
             earliest: None,
             last: None,
             read: 0,
+            whole: false,
             budget,
             cut: false,
             tail_given: false,
@@ -115,7 +128,7 @@ impl<'a, R: Ranges + ?Sized> Spans<'a, R> {
     }
 
     fn spent(&self) -> bool {
-        self.read >= self.budget.bytes || (self.read > 0 && self.late())
+        self.read >= self.budget.bytes || (self.whole && self.late())
     }
 
     fn late(&self) -> bool {
@@ -151,6 +164,7 @@ impl<'a, R: Ranges + ?Sized> Spans<'a, R> {
             }
             self.pos = start;
         }
+        self.whole = true;
         Ok(self.lines.pop_back())
     }
 
@@ -411,6 +425,8 @@ pub struct Messages {
     pub before: Option<String>,
 }
 
+/// What a hub that gives a session's messages declares.
+pub const FEATURE: &str = "desk.conversation";
 /// What stands for a line too long to be read.
 const TOO_LONG: &str = "Something here is too long to show.";
 /// How long after a prompt typed while Claude Code worked the turn it became
@@ -1668,6 +1684,20 @@ mod tests {
             ("Read", "Edit")
         );
         assert_eq!(all[2].at, None);
+    }
+
+    #[test]
+    fn a_long_line_is_read_whole_though_time_runs_out() {
+        let long = "o".repeat(usize::try_from(CHUNK).unwrap() * 5 / 2);
+        let r = record(&[ask(0, "Fix the login"), reply(1, &long)]);
+        let late = Budget {
+            bytes: u64::MAX,
+            until: Some(Instant::now()),
+        };
+        let page = told(&r, Engine::Claude, r.len() as u64, 50, late);
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].role, Role::Engine);
+        assert_eq!(walked(&r, 50, late), all_told(&r, Engine::Claude));
     }
 
     #[test]

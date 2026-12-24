@@ -731,10 +731,9 @@ impl CrewHub {
     /// Does `plan` as `by` (the person): what was done.
     async fn undo_plan(&self, plan: &UndoPlan, by: By) -> Result<String, String> {
         let person_tells = |session: Uuid, text: String| async move {
-            let said = self
-                .desk
+            self.desk
                 .line_send(
-                    workforce_desk::LineSender::Person,
+                    workforce_desk::LineSender::Person.in_words_of(Some(Giver::Desk)),
                     workforce_desk::line::Send::Tell {
                         to: workforce_desk::line::Target::Session(session),
                         text,
@@ -742,15 +741,14 @@ impl CrewHub {
                     },
                 )
                 .await
+                .map(drop)
                 .map_err(|e| match e {
                     workforce_desk::LineError::Refused(r) => r.to_string(),
                     workforce_desk::LineError::Desk(e) => {
                         tracing::warn!(error = %e, "an undo's message wasn't sent");
                         "Something went wrong on this Mac.".to_string()
                     }
-                })?;
-            self.desk.line_words(said.id, Giver::Desk).await;
-            Ok::<_, String>(())
+                })
         };
         let action = match plan {
             UndoPlan::Line {

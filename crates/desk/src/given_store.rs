@@ -12,13 +12,18 @@ use crate::given::{Given, Giver, Givers, Started};
 use crate::store::DeskStore;
 
 impl DeskStore {
+    /// Keeps that `given` goes into `session`; one going in again, from when
+    /// it first did.
     pub async fn put_given(&self, session: Uuid, given: &Given) -> Result<()> {
         let client = self.pool().get().await?;
         client
             .execute(
                 "INSERT INTO session_prompts \
-                 (id, session, at, digest, giver, lead, tail, message) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                 (id, session, at, digest, giver, lead, tail) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                 ON CONFLICT (id) DO UPDATE SET session = EXCLUDED.session, \
+                 digest = EXCLUDED.digest, giver = EXCLUDED.giver, \
+                 lead = EXCLUDED.lead, tail = EXCLUDED.tail, heard_at = NULL",
                 &[
                     &given.id,
                     &session,
@@ -27,7 +32,6 @@ impl DeskStore {
                     &given.giver.as_str(),
                     &given.lead,
                     &given.tail,
-                    &given.message,
                 ],
             )
             .await?;
@@ -57,19 +61,6 @@ impl DeskStore {
         Ok(())
     }
 
-    /// The line message `id`, sent in the person's name, holds `giver`'s
-    /// words.
-    pub async fn line_words(&self, id: Uuid, giver: Giver) -> Result<()> {
-        let client = self.pool().get().await?;
-        client
-            .execute(
-                "UPDATE line_messages SET words = $2 WHERE id = $1",
-                &[&id, &giver.as_str()],
-            )
-            .await?;
-        Ok(())
-    }
-
     /// What is known of who gave `session`'s prompts, but where its record's
     /// first one starts.
     pub async fn givers(&self, session: Uuid) -> Result<Givers> {
@@ -77,10 +68,8 @@ impl DeskStore {
         let id = session.to_string();
         let given = client
             .query(
-                "SELECT p.id, p.at, p.digest, COALESCE(m.words, p.giver) AS giver, \
-                 p.lead, p.tail, p.message, p.heard_at \
-                 FROM session_prompts p LEFT JOIN line_messages m ON m.id = p.message \
-                 WHERE p.session = $1 ORDER BY p.at",
+                "SELECT id, at, digest, giver, lead, tail, heard_at \
+                 FROM session_prompts WHERE session = $1 ORDER BY at",
                 &[&session],
             )
             .await?
@@ -93,7 +82,6 @@ impl DeskStore {
                     giver: Giver::parse(row.try_get("giver")?)?,
                     lead: row.try_get("lead")?,
                     tail: row.try_get("tail")?,
-                    message: row.try_get("message")?,
                     heard_at: row.try_get("heard_at")?,
                 })
             })
@@ -149,18 +137,29 @@ impl DeskStore {
                 }),
             }
         }
+        let unkept = client
+            .query_opt(
+                "SELECT 1 FROM sessions WHERE id = $1 AND NOT prompts_kept",
+                &[&session],
+            )
+            .await?
+            .is_some();
         // Its own connection, given back first.
         drop(client);
-        let charged = self.charge(session).await?;
+        let starter = match (unkept, starter) {
+            (false, _) => None,
+            (true, None) => self
+                .charge(session)
+                .await?
+                .is_some_and(|c| c.how == How::Started)
+                .then_some(Giver::Agent),
+            (true, starter) => starter,
+        };
         Ok(Givers {
             given,
             marks,
             restarts,
-            starter: starter.or_else(|| {
-                charged
-                    .is_some_and(|c| c.how == How::Started)
-                    .then_some(Giver::Agent)
-            }),
+            starter,
             first: None,
         })
     }

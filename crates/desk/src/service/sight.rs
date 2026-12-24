@@ -1579,10 +1579,14 @@ impl Desk {
         blocking(move || {
             let _turn = turn;
             let (r, engine) = (&record.ranges, own.r.engine);
-            let first = match givers.starter {
-                Some(_) => transcript::first_prompt(r, engine, scan_budget())
-                    .map_err(|e| unread(id, &e))?,
-                None => None,
+            let budget = scan_budget();
+            let (first, budget) = match givers.starter {
+                Some(_) => {
+                    let half = budget.half();
+                    let first = transcript::first_prompt(r, engine, half);
+                    (first.map_err(|e| unread(id, &e))?, half)
+                }
+                None => (None, budget),
             };
             transcript::messages(
                 r,
@@ -1592,7 +1596,7 @@ impl Desk {
                 limit,
                 &Givers { first, ..givers },
                 own.redactor.as_ref(),
-                scan_budget(),
+                budget,
             )
             .map_err(|e| unread(id, &e))
         })

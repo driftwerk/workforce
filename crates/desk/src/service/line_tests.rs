@@ -13,6 +13,7 @@ use workforce_postgres::test_support::with_test_pool;
 use super::super::tests::{desk, new_session, options, went_in};
 use super::*;
 use crate::crew::By;
+use crate::given::Giver;
 use crate::line::{Delivery, LineKind};
 use crate::model::{Engine, NewSession, SessionState};
 use crate::reads::Urgency;
@@ -830,8 +831,93 @@ async fn a_refusal_puts_back_only_the_message_it_names() {
         d.line_steer_refused(id, other.id).await;
         assert_eq!(row(&d, said.id).await.delivery, Delivery::Delivered);
         assert_eq!(row(&d, other.id).await.delivery, Delivery::Queued);
+        assert_eq!(given(&d, id).await, [(said.id, Giver::Person)]);
         d.line_steer_refused(id, said.id).await;
         assert_eq!(row(&d, said.id).await.delivery, Delivery::Queued);
+        assert!(given(&d, id).await.is_empty(), "it never went in");
+    })
+    .await;
+}
+
+/// The prompts Desk keeps as gone into `id`, and whose each is.
+async fn given(d: &Desk, id: Uuid) -> Vec<(Uuid, Giver)> {
+    let givers = d.0.store.givers(id).await.unwrap();
+    givers.given.iter().map(|g| (g.id, g.giver)).collect()
+}
+
+#[tokio::test]
+async fn words_that_arent_the_persons_wait_until_whose_they_are_is_kept() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool.clone(), dir.path()).await;
+        let s = new_session(&d, dir.path()).await.id;
+        hook(
+            &d,
+            s,
+            json!({"hook_event_name": "SessionStart", "session_id": s.to_string()}),
+        )
+        .await;
+        let client = pool.get().await.unwrap();
+        client
+            .batch_execute("ALTER TABLE session_prompts ADD CONSTRAINT unkept CHECK (FALSE)")
+            .await
+            .unwrap();
+        let mine = d
+            .line_post(s, "Tag it first.".into(), When::Queue)
+            .await
+            .unwrap();
+        d.line_pump(s).await;
+        assert_eq!(row(&d, mine.id).await.delivery, Delivery::Delivered);
+        for turn in [
+            json!({"hook_event_name": "UserPromptSubmit", "prompt": "Tag it first."}),
+            json!({"hook_event_name": "Stop", "last_assistant_message": "Tagged."}),
+        ] {
+            hook(&d, s, turn).await;
+        }
+
+        let hers = d
+            .line_send(
+                Sender::Person.in_words_of(Some(Giver::Agent)),
+                tell(s, "Open the PR."),
+            )
+            .await
+            .unwrap();
+        d.line_pump(s).await;
+        assert_eq!(row(&d, hers.id).await.delivery, Delivery::Queued);
+        assert!(!d.terminal_text(s, 4000).unwrap().contains("Open the PR."));
+
+        client
+            .batch_execute("ALTER TABLE session_prompts DROP CONSTRAINT unkept")
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            d.line_pump(s).await;
+            assert_eq!(row(&d, hers.id).await.delivery, Delivery::Delivered);
+            assert_eq!(given(&d, s).await, [(hers.id, Giver::Agent)]);
+        }
+        until(|| d.terminal_text(s, 4000).unwrap().contains("Open the PR.")).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_send_now_a_dialog_keeps_out_waits_and_isnt_kept_as_gone_in() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        let mut m = LineMessage::new(
+            Party::you(),
+            Party::session(&s),
+            LineKind::Tell,
+            "skip the slow tests".into(),
+            0,
+        );
+        d.0.store.put_line(&m).await.unwrap();
+        d.0.state.lock().records.get_mut(&s.id).unwrap().state = SessionState::Blocked;
+        assert!(d.line_steer(&mut m, Steering::PasteNow).await.is_err());
+        assert_eq!(row(&d, m.id).await.delivery, Delivery::Queued);
+        assert!(given(&d, s.id).await.is_empty());
     })
     .await;
 }

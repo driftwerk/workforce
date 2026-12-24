@@ -11,13 +11,14 @@ use uuid::Uuid;
 
 use crate::boss_notice::{Addressed, Listening, Noticed};
 use crate::crew::Party;
+use crate::given::Giver;
 use crate::line::{Asked, Delivery, LineKind, LineMessage, Urgency};
 use crate::open_item_store::{ALONE, REOPEN};
 use crate::store::{record_notices, DeskStore};
 
 const COLUMNS: &str = "id, at, sender, recipient, kind, text, in_reply_to, hop, delivery, \
     asked, escalation, group_id, delivered_at, handed_at, updated_at, chose, about, why, details, \
-    urgency, outside, via";
+    urgency, outside, via, words";
 
 /// Whether a row's words may go in now: a phone's only while it is paired,
 /// and those its session would act on only while it may run things
@@ -69,6 +70,10 @@ fn message(row: &Row) -> Result<LineMessage> {
         late: false,
         outside: row.try_get("outside")?,
         via: row.try_get("via")?,
+        words: row
+            .try_get::<_, Option<&str>>("words")?
+            .map(Giver::parse)
+            .transpose()?,
     };
     m.shape();
     Ok(m)
@@ -91,7 +96,7 @@ async fn put_line_on(client: &(impl GenericClient + Sync), m: &LineMessage) -> R
         .execute(
             &format!(
                 "INSERT INTO line_messages ({COLUMNS}, acts) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24) \
                  ON CONFLICT (id) DO UPDATE SET recipient = EXCLUDED.recipient, \
                  text = EXCLUDED.text, delivery = EXCLUDED.delivery, \
                  asked = EXCLUDED.asked, escalation = EXCLUDED.escalation, \
@@ -124,6 +129,7 @@ async fn put_line_on(client: &(impl GenericClient + Sync), m: &LineMessage) -> R
                 &m.urgency.map(Urgency::as_str),
                 &m.outside,
                 &m.via,
+                &m.words.map(Giver::as_str),
                 &(m.via.is_some() && m.acts()),
             ],
         )
@@ -423,18 +429,6 @@ impl DeskStore {
         Ok(changed)
     }
 
-    /// Whether row `id`'s words may go in now, by the phone they came from.
-    pub async fn line_may_go(&self, id: Uuid) -> Result<bool> {
-        let client = self.pool().get().await?;
-        let row = client
-            .query_opt(
-                &format!("SELECT {MAY_GO} FROM line_messages WHERE id = $1"),
-                &[&id],
-            )
-            .await?;
-        Ok(row.map(|r| r.try_get(0)).transpose()?.unwrap_or(false))
-    }
-
     /// Gives what waits for the session `from` (queued, or held while it
     /// isn't running) to `to`, whose work it now is. The rows as they now
     /// are; what Desk's plugin already took stays.
@@ -606,7 +600,8 @@ impl DeskStore {
     /// Puts handed rows back in the queue: one the plugin dropped (`id`, no
     /// `before`), or those handed before `before` (a plugin that died
     /// between taking and submitting one): one handed again since is left
-    /// as it is.
+    /// as it is. One no prompt was seen of goes in anew: who gave it is
+    /// kept again then.
     pub async fn line_requeue(
         &self,
         id: Option<Uuid>,
@@ -616,10 +611,14 @@ impl DeskStore {
         client
             .query(
                 &format!(
-                    "UPDATE line_messages SET delivery = 'queued', handed_at = NULL, updated_at = now() \
+                    "WITH back AS (UPDATE line_messages \
+                     SET delivery = 'queued', handed_at = NULL, updated_at = now() \
                      WHERE delivery = 'handed' AND ($1::uuid IS NULL OR id = $1) \
                      AND ($2::timestamptz IS NULL OR handed_at < $2) \
-                     RETURNING {COLUMNS}"
+                     RETURNING {COLUMNS}), \
+                     unkept AS (DELETE FROM session_prompts \
+                     WHERE id IN (SELECT id FROM back) AND heard_at IS NULL) \
+                     SELECT * FROM back"
                 ),
                 &[&id, &before],
             )
@@ -940,17 +939,20 @@ impl DeskStore {
 
     /// Puts a row delivered to `session` back in its queue, as it was
     /// before: one statement, so a row that moved on meanwhile is left as
-    /// it is. The row as it now is, or `None` when it didn't move.
+    /// it is. It never went in, so who gave it isn't kept. The row as it now
+    /// is, or `None` when it didn't move.
     pub async fn line_untake(&self, id: Uuid, session: &str) -> Result<Option<LineMessage>> {
         let client = self.pool().get().await?;
         client
             .query_opt(
                 &format!(
-                    "UPDATE line_messages SET delivery = 'queued', delivered_at = NULL, \
-                     updated_at = now() \
+                    "WITH back AS (UPDATE line_messages \
+                     SET delivery = 'queued', delivered_at = NULL, updated_at = now() \
                      WHERE id = $1 AND delivery = 'delivered' \
                      AND recipient ->> 'kind' = 'session' AND recipient ->> 'id' = $2 \
-                     RETURNING {COLUMNS}"
+                     RETURNING {COLUMNS}), \
+                     unkept AS (DELETE FROM session_prompts WHERE id IN (SELECT id FROM back)) \
+                     SELECT * FROM back"
                 ),
                 &[&id, &session],
             )

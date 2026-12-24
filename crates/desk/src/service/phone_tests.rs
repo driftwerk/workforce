@@ -417,7 +417,6 @@ async fn a_phones_waiting_words_go_in_only_while_it_may_send_them() {
         let delivery = async |id: Uuid| store.line_message(id).await.unwrap().unwrap().delivery;
         let runs = waits(&app, "!touch switched-off").await;
         let reads = waits(&app, "try the other one").await;
-        assert!(store.line_may_go(runs).await.unwrap());
 
         store.set_phones_may_run(PERSON, false).await.unwrap();
         let now = format!("/api/desk/line/{runs}/now");
@@ -567,9 +566,13 @@ async fn waiting_words_keep_whose_they_are_through_an_edit_and_a_move() {
         assert_eq!(moved.len(), 2);
         assert_eq!((via(phones).await, via(windows).await), (None, Some(id)));
         store.set_phones_may_run(PERSON, false).await.unwrap();
-        assert!(store.line_may_go(phones).await.unwrap());
+        let goes = async |row: Uuid| {
+            let taken = store.line_take(row, Delivery::Delivered).await.unwrap();
+            taken.is_some()
+        };
+        assert!(goes(phones).await);
         assert!(
-            !store.line_may_go(windows).await.unwrap(),
+            !goes(windows).await,
             "still held to the phone that wrote it"
         );
     })

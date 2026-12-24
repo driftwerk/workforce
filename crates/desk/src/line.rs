@@ -401,6 +401,9 @@ pub struct LineMessage {
     /// that phone may send them then.
     #[serde(skip)]
     pub via: Option<Uuid>,
+    /// Whose words it holds, when they aren't its sender's.
+    #[serde(skip)]
+    pub words: Option<Giver>,
 }
 
 impl LineMessage {
@@ -436,6 +439,7 @@ impl LineMessage {
             urgency: None,
             late: false,
             outside: None,
+            words: None,
         }
     }
 
@@ -1453,8 +1457,6 @@ pub(crate) fn labelled(said: &str) -> Giver {
         Giver::Session
     } else if label.contains(OVERSEER) || label.contains(AN_AGENT) {
         Giver::Agent
-    } else if label.starts_with(THE_PERSON_SAYS) {
-        Giver::Person
     } else {
         Giver::Desk
     }
@@ -1655,7 +1657,6 @@ pub fn marks(mark: &str, id: Uuid) -> bool {
 
 const OVERSEER: &str = ", the person's overseer on Desk";
 const AN_AGENT: &str = " (an agent)";
-const THE_PERSON_SAYS: &str = "The person";
 
 /// What a sender is called in what its recipient reads: the overseer as
 /// Desk, a session with its engine and the hop it is at.
@@ -1673,7 +1674,7 @@ pub fn label_of(p: &Party, hop: i16) -> String {
             let engine = p.engine.map_or("coding", |e| e.title());
             format!("{} (a {engine} session, hop {hop})", p.name)
         }
-        PartyKind::You => THE_PERSON_SAYS.to_string(),
+        PartyKind::You => "The person".to_string(),
         PartyKind::Agent => format!("{}{AN_AGENT}", p.name),
         PartyKind::Desk => format!(
             "{} (Desk's own rules: neither the person nor their overseer)",
@@ -2240,7 +2241,6 @@ mod tests {
             ("web (a Codex session, hop 2) asks you: ready?", Giver::Session),
             ("Ada, the person's overseer on Desk (by Desk's own rules, no turn of its model) tells you: go", Giver::Agent),
             ("Scout (an agent) tells you: go", Giver::Agent),
-            ("The person tells you: go", Giver::Person),
             ("Rules (Desk's own rules: neither the person nor their overseer) tells you: go", Giver::Desk),
         ] {
             assert_eq!(labelled(said), giver, "{said}");

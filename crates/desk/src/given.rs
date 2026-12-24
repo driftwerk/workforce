@@ -74,13 +74,13 @@ pub(crate) fn digest(prompt: &str) -> Vec<u8> {
 /// before and after theirs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Given {
+    /// Its line message's, when it was one.
     pub id: Uuid,
     pub at: DateTime<Utc>,
     pub digest: Vec<u8>,
     pub giver: Giver,
     pub lead: i32,
     pub tail: i32,
-    pub message: Option<Uuid>,
     pub heard_at: Option<DateTime<Utc>>,
 }
 
@@ -97,7 +97,6 @@ impl Given {
             giver,
             lead: 0,
             tail: 0,
-            message: None,
             heard_at: None,
         }
     }
@@ -156,7 +155,8 @@ pub struct Givers {
     pub marks: HashMap<String, Giver>,
     /// Its starts again on a prompt.
     pub restarts: Vec<Started>,
-    /// Who started it, when it wasn't the person.
+    /// Who started it, when it wasn't the person and Desk didn't yet keep
+    /// who gave its prompts.
     pub starter: Option<Giver>,
     /// Where its record's first prompt starts, when `starter` is known.
     pub first: Option<u64>,

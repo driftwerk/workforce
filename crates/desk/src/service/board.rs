@@ -1695,8 +1695,8 @@ impl Desk {
             text,
             when: When::Queue,
         };
-        let said = self.line_send(sender_of(by), tell).await?;
-        self.line_words(said.id, Giver::Desk).await;
+        let desks = sender_of(by).in_words_of(Some(Giver::Desk));
+        self.line_send(desks, tell).await?;
         Ok(())
     }
 

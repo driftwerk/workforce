@@ -326,6 +326,9 @@ async fn a_phone_reads_what_was_said_in_a_session_its_secrets_hidden() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let desk = desk_at_home(pool.clone(), dir.path()).await;
+        crate::desk_driver::install_desk_for_test(desk.clone());
+        let offered = crate::gateway::desk_features(true);
+        assert!(offered.iter().any(|f| f == "desk.conversation"));
         let hub = hub_on(desk, pool, dir.path(), "", CancellationToken::new()).await;
         let id = hub.paired(true).await;
         let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());

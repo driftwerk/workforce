@@ -2343,13 +2343,7 @@ impl CrewHub {
                 let name = self.session_name(*s);
                 // A boss's words go in as the person's once they say yes.
                 let accepted = by.party.kind == crew::PartyKind::You && by.suggestion_id.is_some();
-                let sent = |row: Uuid| {
-                    apart(move || async move {
-                        if accepted {
-                            d.line_words(row, Giver::Agent).await;
-                        }
-                    })
-                };
+                let words = accepted.then_some(Giver::Agent);
                 let sender = match by.party.kind {
                     crew::PartyKind::Manager => workforce_desk::LineSender::Overseer(by),
                     // The person, saying yes to a suggestion.
@@ -2366,11 +2360,11 @@ impl CrewHub {
                 };
                 match (reply_to, order.answers) {
                     (Some(ask), _) => {
+                        let sender = sender.in_words_of(words);
                         let answer = apart(|| d.line_answer(*ask, sender, message.clone()))
                             .await
                             .map_err(line)?;
                         done.line = Some((answer.id, answer.delivery));
-                        sent(answer.id).await;
                         let (said, delivery) = apart(|| {
                             self.nudge_said(&name, "answered", &answer, None, order.conversing)
                         })
@@ -2384,7 +2378,7 @@ impl CrewHub {
                     (None, Some(turn)) => {
                         let answered = apart(|| {
                             d.line_send_with(
-                                sender,
+                                sender.in_words_of(words),
                                 workforce_desk::line::Send::Answer {
                                     to: *s,
                                     text: message.clone(),
@@ -2405,7 +2399,6 @@ impl CrewHub {
                             }
                             answered => answered.map_err(line)?,
                         };
-                        sent(answer.id).await;
                         let (said, delivery) = apart(|| {
                             self.nudge_said(&name, "answered", &answer, None, order.conversing)
                         })
@@ -2420,7 +2413,7 @@ impl CrewHub {
                         let urgency = super::urgent::of(order, &sender);
                         let (told, rushed) = apart(|| {
                             d.line_send_with(
-                                sender,
+                                sender.in_words_of(words),
                                 workforce_desk::line::Send::Tell {
                                     to: workforce_desk::line::Target::Session(*s),
                                     text: message.clone(),
@@ -2432,7 +2425,6 @@ impl CrewHub {
                         .await
                         .map_err(line)?;
                         done.line = Some((told.id, told.delivery));
-                        sent(told.id).await;
                         let rushed = rushed.and_then(workforce_desk::line::Rushed::said);
                         let (said, delivery) = apart(|| {
                             self.nudge_said(&name, "told", &told, rushed, order.conversing)

@@ -223,6 +223,11 @@ pub enum Sender {
 }
 
 impl Sender {
+    /// Sends the words of `giver`, when it is given, as this one.
+    pub fn in_words_of(self, words: Option<Giver>) -> Worded {
+        Worded { from: self, words }
+    }
+
     /// Who replies, as [`line::reply_target`] judges a reply.
     fn replier(&self) -> line::Replier<'_> {
         match self {
@@ -230,6 +235,19 @@ impl Sender {
             Self::Person => line::Replier::Person,
             Self::Overseer(b) => line::Replier::Overseer(&b.party.id),
         }
+    }
+}
+
+/// A sender, and whose words it sends when they aren't its own.
+#[derive(Debug, Clone)]
+pub struct Worded {
+    from: Sender,
+    words: Option<Giver>,
+}
+
+impl From<Sender> for Worded {
+    fn from(from: Sender) -> Self {
+        from.in_words_of(None)
     }
 }
 
@@ -1015,32 +1033,31 @@ impl Desk {
         });
     }
 
-    /// Keeps that the message `row`, sent in the person's name, holds
-    /// `giver`'s words.
-    pub async fn line_words(&self, row: Uuid, giver: Giver) {
-        if let Err(e) = self.0.store.line_words(row, giver).await {
-            tracing::warn!(message = %row, error = format!("{e:#}"), "couldn't keep whose words a message holds");
-        }
-    }
-
-    /// Keeps that the person's message `m` went into `id` as `text`, with
-    /// what Desk says before it. Anyone else's is kept with its mark.
-    fn line_gave(&self, id: Uuid, m: &LineMessage, text: &str) {
+    /// Keeps whose words `m` holds before it goes into `id` as `text`, with
+    /// what Desk says before them; a marked one's are kept with it. The
+    /// person's go in though that fails: they are told as theirs unkept.
+    async fn line_give(&self, id: Uuid, m: &LineMessage, text: &str) -> eyre::Result<()> {
         if line::marked(m) {
-            return;
+            return Ok(());
         }
+        let giver = m.words.unwrap_or(Giver::Person);
         let own = line::typable(&m.text);
         let given = match text.strip_suffix(own.as_str()) {
-            Some(before) => Given::around(before, &own, "", Giver::Person),
-            None => Given::new(text, Giver::Person),
+            Some(before) => Given::around(before, &own, "", giver),
+            None => Given::new(text, giver),
         };
-        self.gave(
-            id,
-            Given {
-                message: Some(m.id),
-                ..given
-            },
-        );
+        match self
+            .0
+            .store
+            .put_given(id, &Given { id: m.id, ..given })
+            .await
+        {
+            Err(e) if giver == Giver::Person => {
+                tracing::warn!(session = %id, error = format!("{e:#}"), "couldn't keep who gave a prompt");
+                Ok(())
+            }
+            kept => kept,
+        }
     }
 
     /// Row `m` didn't go into its session after all.
@@ -1117,7 +1134,11 @@ impl Desk {
 
     /// Sends on a line, as `from`, under the line's rules; delivered once
     /// its recipient can take it.
-    pub async fn line_send(&self, from: Sender, send: Send) -> Result<LineMessage, LineError> {
+    pub async fn line_send(
+        &self,
+        from: impl Into<Worded>,
+        send: Send,
+    ) -> Result<LineMessage, LineError> {
         Ok(self.line_send_with(from, send, None).await?.0)
     }
 
@@ -1128,18 +1149,19 @@ impl Desk {
     /// else, and for a reply, it is refused or unused.
     pub async fn line_send_with(
         &self,
-        from: Sender,
+        from: impl Into<Worded>,
         send: Send,
         urgency: Option<line::Urgency>,
     ) -> Result<(LineMessage, Option<line::Rushed>), LineError> {
-        self.line_send_threaded(from, send, urgency, None).await
+        self.line_send_threaded(from.into(), send, urgency, None)
+            .await
     }
 
     /// [`Self::line_send_with`], as a reply to the line message
     /// `in_reply_to` when one is given: it says what it replies to.
     async fn line_send_threaded(
         &self,
-        from: Sender,
+        Worded { from, words }: Worded,
         send: Send,
         urgency: Option<line::Urgency>,
         in_reply_to: Option<Uuid>,
@@ -1151,7 +1173,10 @@ impl Desk {
         // The question a boss's answer answers, read with its mark.
         let mut answered = None;
         let (to, text, kind, when) = match send {
-            Send::Reply { to, text } => return Ok((self.line_answer(to, from, text).await?, None)),
+            Send::Reply { to, text } => {
+                let from = from.in_words_of(words);
+                return Ok((self.line_answer(to, from, text).await?, None));
+            }
             Send::Ask { to, text, .. } => (to, text, LineKind::Ask, When::Queue),
             Send::Tell { to, text, when } => (to, text, LineKind::Tell, when),
             Send::Answer { .. } if matches!(from, Sender::Session(_)) => {
@@ -1269,6 +1294,7 @@ impl Desk {
         };
         let mut m = LineMessage::new(party, recipient, kind, text, hop);
         m.in_reply_to = in_reply_to;
+        m.words = words;
         if let Sender::Overseer(by) = &from {
             m.outside = self.carried_by(by);
         }
@@ -1402,30 +1428,26 @@ impl Desk {
         let Some(id) = m.to_session() else {
             return Ok(());
         };
-        match how {
-            Steering::PasteNow => {
-                if m.via.is_some() {
-                    if !self.0.store.line_may_go(m.id).await? {
-                        return Ok(());
-                    }
-                    self.line_goes_in(m, &m.text);
-                }
-                if let Err(e) = self.type_in(id, &m.text, Some(&By::you())) {
-                    Self::line_kept_out(&mut self.0.state.lock(), m);
-                    return Err(e.into());
-                }
-                self.line_gave(id, m, &m.text);
-            }
-            Steering::TurnSteer => {
-                // Said before it is sent: a refusal can come back at once,
-                // and must find it said to put it back in the queue.
-                let Some(taken) = self.0.store.line_take(m.id, Delivery::Delivered).await? else {
-                    return Ok(());
-                };
-                *m = taken;
-                self.line_goes_in(m, &m.text);
-                self.line_announce(m);
-                let sent = self
+        if how == Steering::Queue {
+            return Ok(());
+        }
+        let text = m.text.clone();
+        self.line_give(id, m, &text).await?;
+        // Said before it is sent: a refusal can come back at once, and must
+        // find it said to put it back in the queue. Taken, it can't go in
+        // at its turn's end too.
+        let Some(taken) = self.0.store.line_take(m.id, Delivery::Delivered).await? else {
+            return Ok(());
+        };
+        *m = taken;
+        self.line_goes_in(m, &text);
+        self.line_announce(m);
+        let sent = match how {
+            Steering::PasteNow => self.type_in(id, &text, Some(&By::you())).map(drop),
+            // With no observer to steer through, it goes in at the turn's
+            // end.
+            _ => {
+                let steered = self
                     .0
                     .state
                     .lock()
@@ -1433,24 +1455,20 @@ impl Desk {
                     .get(&id)
                     .and_then(|l| l._codex.as_ref())
                     .is_some_and(|c| c.line_steers.send((m.id, m.text.clone())).is_ok());
-                match sent {
-                    true => self.line_gave(id, m, &m.text),
-                    // No observer to steer through: it goes in at the
-                    // turn's end.
-                    false => self.line_steer_refused(id, m.id).await,
+                if !steered {
+                    self.line_steer_refused(id, m.id).await;
                 }
-                return Ok(());
+                Ok(())
             }
-            Steering::Queue => return Ok(()),
+        };
+        if sent.is_err() {
+            Self::line_kept_out(&mut self.0.state.lock(), m);
+            self.line_steer_refused(id, m.id).await;
         }
-        if let Some(taken) = self.0.store.line_take(m.id, Delivery::Delivered).await? {
-            *m = taken;
-            self.line_announce(m);
-        }
-        Ok(())
+        sent.map_err(LineError::from)
     }
 
-    /// Codex didn't take the line message `row` into its turn: it goes in
+    /// The line message `row` didn't go into `id`'s turn: it goes in
     /// at the next idle instead. Each refusal names its own message, so
     /// however many were said, each comes back and only it.
     pub(super) async fn line_steer_refused(&self, id: Uuid, row: Uuid) {
@@ -1486,11 +1504,12 @@ impl Desk {
     pub async fn line_answer(
         &self,
         ask: Uuid,
-        by: Sender,
+        by: impl Into<Worded>,
         text: String,
     ) -> Result<LineMessage, LineError> {
+        let by = by.into();
         match self.line_answer_ask(ask, by.clone(), text.clone()).await {
-            Err(LineError::Refused(r)) if line::replies_as_message(&r, by.replier()) => {
+            Err(LineError::Refused(r)) if line::replies_as_message(&r, by.from.replier()) => {
                 self.line_reply_told(ask, by, text, r).await
             }
             answered => answered,
@@ -1504,7 +1523,7 @@ impl Desk {
     async fn line_reply_told(
         &self,
         to: Uuid,
-        by: Sender,
+        by: Worded,
         text: String,
         refused: Refusal,
     ) -> Result<LineMessage, LineError> {
@@ -1518,7 +1537,7 @@ impl Desk {
         else {
             return Err(refused.into());
         };
-        let Some(target) = line::reply_target(&original, by.replier()) else {
+        let Some(target) = line::reply_target(&original, by.from.replier()) else {
             return Err(refused.into());
         };
         tracing::info!(message = %to, kind = original.kind.as_str(), "a reply to what no longer waits on its sender goes as a message in reply to it");
@@ -1538,7 +1557,7 @@ impl Desk {
     async fn line_answer_ask(
         &self,
         ask: Uuid,
-        by: Sender,
+        Worded { from: by, words }: Worded,
         text: String,
     ) -> Result<LineMessage, LineError> {
         let text = line::typable(&text).trim().to_string();
@@ -1585,6 +1604,7 @@ impl Desk {
             question.hop,
         );
         a.in_reply_to = Some(question.id);
+        a.words = words;
         a.group = question.group.clone().or_else(|| self.line_group(&a));
         let asker = question.from_session().and_then(|id| self.view(id).ok());
         match &asker {
@@ -2411,19 +2431,19 @@ impl Desk {
             if self.line_overtaken(m).await {
                 continue;
             }
+            let text = self.rendered(m).await;
+            self.line_give(caller, m, &text).await?;
             let Some(taken) = self.0.store.line_take(m.id, Delivery::Handed).await? else {
                 continue;
             };
             after_take(caller);
-            if !self.still_goes_in(caller, &taken) {
+            if taken.text != m.text || !self.still_goes_in(caller, &taken) {
                 self.put_back(caller, &taken, Delivery::Handed).await?;
                 continue;
             }
             self.line_handed(caller, taken.id);
             self.line_announce(&taken);
-            let text = self.rendered(&taken).await;
             self.line_goes_in(&taken, &text);
-            self.line_gave(caller, &taken, &text);
             next = Some(json!({ "id": taken.id, "text": text }));
             break;
         }
@@ -2839,14 +2859,15 @@ impl Desk {
                 true => Delivery::Handed,
                 false => Delivery::Delivered,
             };
+            let text = self.rendered(&m).await;
+            self.line_give(id, &m, &text).await?;
             let Some(taken) = self.0.store.line_take(m.id, how).await? else {
                 continue;
             };
             after_take(id);
-            let text = self.rendered(&taken).await;
-            // What moved while it was taken (its question passed, the
-            // person took the wheel) keeps it out.
-            if !self.still_goes_in(id, &taken) {
+            // What moved while it was taken (its words were changed, its
+            // question passed, the person took the wheel) keeps it out.
+            if taken.text != m.text || !self.still_goes_in(id, &taken) {
                 self.put_back(id, &taken, how).await?;
                 continue;
             }
@@ -2863,7 +2884,6 @@ impl Desk {
                 tracing::debug!(session = %id, error = %e, "a line message couldn't be typed in");
                 continue;
             }
-            self.line_gave(id, &taken, &text);
             match how {
                 Delivery::Handed => self.line_said_in(id, taken.id),
                 _ => self.line_delivered_into(id, &taken),
