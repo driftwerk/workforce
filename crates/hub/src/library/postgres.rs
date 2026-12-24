@@ -861,6 +861,13 @@ impl LibraryStore for PostgresLibrary {
             return Ok(None);
         }
         let kept = keep_dashboard(&tx, owner, None, plan, at).await?.ok();
+        if let Some(given) = &kept {
+            tx.execute(
+                "UPDATE dashboards SET given = true WHERE id = $1",
+                &[&given.id],
+            )
+            .await?;
+        }
         tx.execute(
             "INSERT INTO dashboards_started (owner, at, overview, given) VALUES ($1, $2, $3, true) \
              ON CONFLICT (owner) DO UPDATE \
@@ -892,7 +899,7 @@ impl LibraryStore for PostgresLibrary {
         };
         let rows = tx
             .query(
-                &format!("SELECT {DASHBOARD} FROM dashboards d WHERE d.owner = $1"),
+                &format!("SELECT {DASHBOARD} FROM dashboards d WHERE d.owner = $1 AND d.given"),
                 &[&owner],
             )
             .await?;

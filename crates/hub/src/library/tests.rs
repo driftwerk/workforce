@@ -3630,6 +3630,8 @@ async fn kept_before_given_was_known(
 async fn the_postgres_library_gives_the_overview_once_to_whoever_had_dashboards_before_it() {
     const DAN: &str = "9c4f5d6e-7a8b-4c93-9d4e-5f6a7b8c9d0e";
     const EVE: &str = "0d5a6e7f-8b9c-4da4-8e5f-6a7b8c9d0e1f";
+    const FAY: &str = "1e6b7f8a-9cad-4eb5-9f6a-7b8c9d0e1f2a";
+    const GUS: &str = "2f7c8a9b-adbe-4fc6-8a7b-8c9d0e1f2a3b";
     workforce_postgres::test_support::with_test_pool(
         super::postgres::PostgresLibrary::build_pool,
         |pool| async move {
@@ -3639,12 +3641,20 @@ async fn the_postgres_library_gives_the_overview_once_to_whoever_had_dashboards_
             let money = || dashboard::blank("Money", dashboard::preset("halves").unwrap());
             let mut hand_made =
                 dashboard::blank(builtin::OVERVIEW, dashboard::preset("thirds").unwrap());
-            hand_made.placements = hand_made
+            let streams = [Stream::Sessions, Stream::Needs, Stream::Plans];
+            hand_made.areas = hand_made
                 .areas
+                .into_iter()
+                .zip(streams)
+                .map(|(area, stream)| Area {
+                    id: stream.key().into(),
+                    ..area
+                })
+                .collect();
+            hand_made.placements = streams
                 .iter()
-                .zip([Stream::Sessions, Stream::Needs, Stream::Plans])
-                .map(|(area, stream)| Placement {
-                    area: area.id.clone(),
+                .map(|stream| Placement {
+                    area: stream.key().into(),
                     hub: HERE.into(),
                     item: stream.widget(),
                     follow: Follow::Published,
@@ -3672,11 +3682,25 @@ async fn the_postgres_library_gives_the_overview_once_to_whoever_had_dashboards_
                     },
                     7,
                 ),
+                (
+                    FAY,
+                    dashboard::blank("Taken over", dashboard::preset("one").unwrap()),
+                    8,
+                ),
+                (GUS, builtin::overview(), 10),
             ];
             for (owner, plan, minute) in seeded {
                 kept_before_given_was_known(&pool, owner, &plan, minute).await;
             }
-            for (owner, minute) in [(ANN, 1), (BOB, 2), (CAT, 4), (DAN, 6), (EVE, 7)] {
+            for (owner, minute) in [
+                (ANN, 1),
+                (BOB, 2),
+                (CAT, 4),
+                (DAN, 6),
+                (EVE, 7),
+                (FAY, 9),
+                (GUS, 10),
+            ] {
                 pool.get()
                     .await
                     .unwrap()
@@ -3694,7 +3718,7 @@ async fn the_postgres_library_gives_the_overview_once_to_whoever_had_dashboards_
                 .await
                 .unwrap();
             let mut before = BTreeMap::new();
-            for owner in [ANN, BOB, CAT, DAN, EVE] {
+            for owner in [ANN, BOB, CAT, DAN, EVE, FAY, GUS] {
                 before.insert(owner, a.dashboards(owner).await.unwrap());
             }
 
@@ -3722,11 +3746,30 @@ async fn the_postgres_library_gives_the_overview_once_to_whoever_had_dashboards_
                 "removed, it never comes back"
             );
 
-            for owner in [BOB, CAT, DAN, EVE] {
+            for owner in [BOB, CAT, DAN, EVE, FAY, GUS] {
                 assert_eq!(
                     ops::dashboards_from_overview(&a, owner).await.unwrap(),
                     before[owner],
                     "{owner} was given it, or has one of their own, and it stays as it was"
+                );
+            }
+            let next = builtin::EDITION + 1;
+            let renewed = a
+                .renew_dashboards(GUS, next, edition_themed, at(11))
+                .await
+                .unwrap()
+                .expect("the Overview they were given is renewed");
+            assert_eq!(renewed.id, before[GUS][0].id);
+            for owner in [CAT, DAN] {
+                assert!(a
+                    .renew_dashboards(owner, next, edition_themed, at(11))
+                    .await
+                    .unwrap()
+                    .is_none());
+                assert_eq!(
+                    a.dashboards(owner).await.unwrap(),
+                    before[owner],
+                    "{owner}'s own Overview is never renewed"
                 );
             }
             for (owner, kept) in [(CAT, vec![before[CAT][0].clone()]), (DAN, Vec::new())] {
@@ -3888,20 +3931,22 @@ fn an_overview_someone_changed_keeps_its_layout_and_has_the_new_widgets_kept_asi
     );
 }
 
-/// Someone is given an edition once, and nothing comes back that they
-/// removed.
+/// The Overview among `theirs` themed after edition `from`.
+fn edition_themed(theirs: &[Dashboard], from: i32) -> Option<dashboard::Renewal> {
+    let d = theirs.iter().find(|d| d.name == builtin::OVERVIEW)?;
+    Some(dashboard::Renewal {
+        id: d.id,
+        revision: d.revision,
+        plan: Plan {
+            theme: format!("edition-{from}"),
+            ..d.plan()
+        },
+    })
+}
+
+/// Someone is given an edition once, nothing comes back that they removed,
+/// and an Overview of their own making is never touched.
 async fn renew_contract(store: &dyn LibraryStore) {
-    fn edition_themed(theirs: &[Dashboard], from: i32) -> Option<dashboard::Renewal> {
-        let d = theirs.iter().find(|d| d.name == builtin::OVERVIEW)?;
-        Some(dashboard::Renewal {
-            id: d.id,
-            revision: d.revision,
-            plan: Plan {
-                theme: format!("edition-{from}"),
-                ..d.plan()
-            },
-        })
-    }
     let next = builtin::EDITION + 1;
     let renew = |owner: &'static str, edition, minute| async move {
         store
@@ -3935,6 +3980,44 @@ async fn renew_contract(store: &dyn LibraryStore) {
     assert!(
         store.dashboards(ANN).await.unwrap().is_empty(),
         "removed, it never comes back"
+    );
+    let remade = store
+        .save_dashboard(ANN, None, &builtin::overview(), at(6))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(renew(ANN, next + 2, 6).await.is_none());
+    assert_eq!(
+        store.dashboards(ANN).await.unwrap(),
+        vec![remade],
+        "one they made again after removing theirs is their own"
+    );
+
+    let money = store
+        .save_dashboard(
+            CAT,
+            None,
+            &dashboard::blank("Money", dashboard::preset("halves").unwrap()),
+            at(6),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let hand_made = store
+        .save_dashboard(CAT, None, &builtin::overview(), at(6))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(store
+        .start_dashboards(CAT, &builtin::overview(), at(6))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(renew(CAT, next, 6).await.is_none());
+    assert_eq!(
+        store.dashboards(CAT).await.unwrap(),
+        vec![money, hand_made],
+        "their own Overview stays exactly as it was"
     );
 
     store

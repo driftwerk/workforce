@@ -362,9 +362,10 @@ pub trait LibraryStore: crate::identity_lifecycle::OwnedRows {
     ) -> Result<Option<Dashboard>>;
     /// Brings the owner up to edition `edition` of the built-in dashboards,
     /// once, on every replica: when they were marked at an older one, what
-    /// `renew` makes of their dashboards from it is kept at the revision it
-    /// was read at, and they're marked at `edition` either way. Nothing for
-    /// someone never started. The dashboard renewed, if one was.
+    /// `renew` makes of the Overview they were given from it is kept at the
+    /// revision it was read at, and they're marked at `edition` either way.
+    /// Nothing for someone never started, nor for an Overview of their own
+    /// making. The dashboard renewed, if one was.
     async fn renew_dashboards(
         &self,
         owner: &str,
