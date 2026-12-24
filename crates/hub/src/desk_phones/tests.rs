@@ -1077,6 +1077,10 @@ async fn a_phones_floor_shows_all_a_session_asks_and_its_allow_says_so() {
             };
             assert_eq!(whole(&all), [true; 40]);
             let room = all[0].request.as_ref().unwrap().size() * 2;
+            let mut allowable = all.clone();
+            allowable[39].needs_face_id = false;
+            let first = whole(&approvals::within(allowable, room));
+            assert_eq!((first[0], first[1], first[39]), (true, false, true));
             let capped = approvals::within(all, room);
             assert_eq!(whole(&capped[..4]), [true, true, false, false]);
             let last = &capped[39];

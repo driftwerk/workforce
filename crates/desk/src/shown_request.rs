@@ -22,6 +22,11 @@ const SHOWN_MAX: usize = 16 * 1024;
 /// still known for one.
 const PAST_THE_CUT: usize = 8 * 1024;
 
+/// As much of the start of `text` as is ever read.
+fn start_of(text: &str) -> &str {
+    &text[..text.floor_char_boundary(SHOWN_MAX + PAST_THE_CUT)]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShownRequest {
@@ -244,10 +249,13 @@ fn values_of<'a>(name: String, value: &'a Value, secret: bool, out: &mut Vec<Giv
         }
         Value::Array(items) if !items.is_empty() => {
             // `["--password", …]`
+            let curl = items[0].as_str().filter(|c| *c == "curl");
             let given_by = |option: &str, item: &str| {
                 let mut hidden = 0;
                 if option.starts_with('-') {
-                    secrets::hidden_in(&format!("{option} {item}"), &mut hidden);
+                    let (command, item) = (curl.unwrap_or_default(), start_of(item));
+                    let given = format!("{command} {} {item}", start_of(option));
+                    secrets::hidden_in(&given, &mut hidden);
                 }
                 hidden > 0
             };
@@ -427,6 +435,9 @@ mod tests {
             json!({ "args": ["login", "--password", "hunter2"] }),
             json!({ "refreshToken": "hunter2", "headers": {} }),
             json!({ "script": "PGPASSWORD=hunter2 psql" }),
+            json!({ "args": ["curl", "-u", "sam:hunter2"] }),
+            json!({ "args": ["-H", "token: hunter2"] }),
+            json!({ "args": ["--password", format!("hunter2{}", "x".repeat(4 << 20))] }),
         ] {
             let named = shown(&asks("mcp__books__run", input));
             assert_eq!((named.hidden, named.whole), (1, false), "{named:?}");
@@ -468,6 +479,65 @@ mod tests {
         let nowhere = ShownRequest::of(&ls, Engine::Claude, None, Some(&Plain));
         assert!(!nowhere.whole, "a command that runs Desk can't tell where");
         assert!(!shown(&asks("Bash", json!({ "timeout": 5 }))).whole);
+    }
+
+    #[test]
+    fn everyday_requests_are_shown_whole_and_only_secrets_hidden() {
+        let edit = |text: &str| json!({ "file_path": "/repo/a", "new_string": text });
+        let run = |command: &str| json!({ "command": command });
+        for (tool, input, whole) in [
+            (
+                "Bash",
+                run("cargo test --workspace && git push -u origin main"),
+                true,
+            ),
+            ("Bash", run("sort --key=2 a.txt"), true),
+            (
+                "Bash",
+                run("docker run --rm --user app:staff -e PWD=/app img"),
+                true,
+            ),
+            ("Bash", run("docker exec -u app:staff web ls"), true),
+            ("Bash", run("curl http://localhost:3000/@me"), true),
+            (
+                "Bash",
+                run("gh api -H \"Authorization: Bearer $TOKEN\" /user"),
+                true,
+            ),
+            (
+                "Bash",
+                run("git commit -m 'Fix the token: it was read twice'"),
+                true,
+            ),
+            ("Bash", run("mysql --password=x"), false),
+            ("Bash", run("curl -u sam:x https://example.com"), false),
+            ("Bash", run("psql postgres://app:x@db/app"), false),
+            ("Bash", run("curl -H 'token: x' https://example.com"), false),
+            ("Bash", run("sed 's/token=old/token=new/' a"), false),
+            ("Edit", edit("<Row key={item.id} />"), true),
+            ("Edit", edit("<Login token={token} />"), true),
+            ("Edit", edit("rows = sorted(rows, key=len)"), true),
+            ("Edit", edit("\"next-auth\": \"^4.2.0\","), true),
+            ("Edit", edit("permissions:\n  id-token: write"), true),
+            ("Edit", edit("type Login = {\n  password: string\n}"), true),
+            (
+                "Edit",
+                edit("struct Login {\n    password: String,\n}"),
+                true,
+            ),
+            ("Edit", edit("return {\n  token: getToken()\n}"), true),
+            ("Edit", edit("db:\n  password: x"), false),
+            ("Edit", edit("const password = \"x\""), false),
+            ("Edit", edit("connect({ password: 'x' })"), false),
+            ("Edit", edit("STRIPE_KEY=x"), false),
+            ("Edit", edit("let token=getToken()"), false),
+            ("Edit", edit("{ \"password\": \"string\" }"), false),
+            ("mcp__jira__issue_get", json!({ "key": "DW-12" }), true),
+            ("mcp__books__connect", json!({ "dbPassword": "x" }), false),
+        ] {
+            let all = shown(&asks(tool, input.clone()));
+            assert_eq!((all.whole, all.hidden == 0), (whole, whole), "{input}");
+        }
     }
 
     #[test]

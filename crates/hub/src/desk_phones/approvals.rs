@@ -74,26 +74,34 @@ pub(crate) async fn foretold(
     within(needs, REQUESTS_MAX)
 }
 
-/// `needs` with the requests that `room` bytes hold, the first ones first:
-/// any more say they aren't shown.
+/// `needs` with the requests that `room` bytes hold, those a phone may allow
+/// first: any more say they aren't shown.
 pub(super) fn within(needs: Vec<Need>, mut room: usize) -> Vec<Need> {
+    let allowable = |need: &Need| {
+        !need.needs_face_id && need.request.as_ref().is_some_and(|request| request.whole)
+    };
+    let mut fits = vec![true; needs.len()];
+    let (first, rest): (Vec<_>, Vec<_>) = needs
+        .iter()
+        .enumerate()
+        .partition(|(_, need)| allowable(need));
+    for (i, need) in first.into_iter().chain(rest) {
+        let size = need.request.as_ref().map_or(0, ShownRequest::size);
+        match room.checked_sub(size) {
+            Some(left) => room = left,
+            None => fits[i] = false,
+        }
+    }
     needs
         .into_iter()
-        .map(|need| {
-            let Some(request) = &need.request else {
-                return need;
-            };
-            match room.checked_sub(request.size()) {
-                Some(left) => {
-                    room = left;
-                    need
-                }
-                None => Need {
-                    needs_face_id: false,
-                    request: need.request.map(ShownRequest::without_fields),
-                    ..need
-                },
-            }
+        .zip(fits)
+        .map(|(need, fits)| match fits {
+            true => need,
+            false => Need {
+                needs_face_id: false,
+                request: need.request.map(ShownRequest::without_fields),
+                ..need
+            },
         })
         .collect()
 }

@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::api::{Authorize, Signed};
 use crate::line::LineMessage;
-use crate::model::{Decision, Request};
+use crate::model::{Decision, PendingApproval, Request};
 use crate::phone_store::Standing;
 use crate::service::{Desk, DeskError, ALREADY_ANSWERED};
 
@@ -382,6 +382,21 @@ impl Desk {
         if pending.options.is_some() {
             return Ok(Ok(None));
         }
+        let (desk, revision) = (self.clone(), revision.map(str::to_owned));
+        tokio::task::spawn_blocking(move || desk.judged(id, pending, revision.as_deref()))
+            .await
+            .unwrap_or(Ok(Err(PhoneRefused::NeedsFaceId)))
+    }
+
+    /// `pending`, session `id`'s request, if a phone that read it at
+    /// `revision` may allow it. Off the async threads: it is looked through
+    /// for secrets, and judged with git.
+    fn judged(
+        &self,
+        id: Uuid,
+        pending: PendingApproval,
+        revision: Option<&str>,
+    ) -> Result<Result<Option<Request>, PhoneRefused>, DeskError> {
         let view = self.view(id)?;
         let shown = self.shown_request(&view, &pending);
         let refused = match revision {
@@ -390,16 +405,10 @@ impl Desk {
             None if !shown.said_by(&pending.detail, &view.cwd) => Some(PhoneRefused::NotShown),
             _ => None,
         };
-        if let Some(refused) = refused {
-            return Ok(Err(refused));
-        }
-        let desk = self.clone();
-        let safe = tokio::task::spawn_blocking(move || desk.safe_unsigned(id, approval))
-            .await
-            .unwrap_or(false);
-        Ok(match safe {
-            true => Ok(pending.request),
-            false => Err(PhoneRefused::NeedsFaceId),
+        Ok(match refused {
+            Some(refused) => Err(refused),
+            None if self.safe_unsigned(id, pending.id) => Ok(pending.request),
+            None => Err(PhoneRefused::NeedsFaceId),
         })
     }
 
