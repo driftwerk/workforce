@@ -349,6 +349,71 @@ async fn a_change_during_a_connection_ends_the_wait_after_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_phone_paired_during_a_connection_doesnt_end_the_wait_after_it() {
+    with_test_database(|config| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let world = world(&config, dir.path()).await;
+        let relay = Relay::new().await;
+        // For the hub to be connected before there is a code.
+        let first = world.pair(false).await;
+        let _run = relay.dialed_by(&world, &world.hub.phones.desk);
+        let mut hold = relay.entered(vec![Who::Phone(first.id)]).await;
+        let settings = world.settings(world.hub.other.clone());
+        let ((), offer) = tokio::join!(hold.take_offer(), offered(&settings));
+        let (_, mut link) = introduced(&offer);
+        hold.open(1, Who::Offer(read(&offer["id"])), LINK_VERSION)
+            .await;
+        assert!(matches!(hold.event(1, &mut link).await, Event::Words(_)));
+        let allowed = answer(&settings, &offer, true).await;
+        assert_eq!(allowed.0, StatusCode::NO_CONTENT);
+        hold.take_phone().await;
+        let told = hold.event(1, &mut link).await;
+        assert!(matches!(told, Event::Welcomed(Welcome::Ready { .. })));
+        hold.close(Reason::Replaced).await;
+        assert!(relay.is_left_alone_for(Duration::from_secs(5)).await);
+        // A new code still ends it.
+        relay.coded(&settings).await;
+    })
+    .await;
+}
+
+/// That the phone is sent its pass couldn't be kept in time, so it wasn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_whose_mark_comes_too_late_is_no_phone() {
+    with_test_database(|config| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let world = world(&config, dir.path()).await;
+        let relay = Relay::new().await;
+        let _run = relay.dialed_by(&world, &world.hub.phones.desk);
+        let settings = world.settings(world.hub.other.clone());
+        let (mut hold, offer) = relay.coded(&settings).await;
+        let (_, mut link) = introduced(&offer);
+        hold.open(1, Who::Offer(read(&offer["id"])), LINK_VERSION)
+            .await;
+        assert!(matches!(hold.event(1, &mut link).await, Event::Words(_)));
+        let allowed = answer(&settings, &offer, true).await;
+        assert_eq!(allowed.0, StatusCode::NO_CONTENT);
+        let FromComputer::Register { phone, .. } = hold.told().await else {
+            panic!("the phone's pass comes next");
+        };
+        let pool = PostgresPool::from_config_with_session_init(&config, &[]).unwrap();
+        let mut slow = pool.get().await.unwrap();
+        let slow = slow.transaction().await.unwrap();
+        let lock = "SELECT 1 FROM desk.desk_phones WHERE id = $1 FOR UPDATE";
+        assert_eq!(slow.execute(lock, &[&phone]).await.unwrap(), 1);
+        let who = Who::Phone(phone);
+        hold.tell(&ToComputer::Done { who }).await;
+        assert_eq!(hold.closed().await, (1, Reason::Unavailable));
+        slow.rollback().await.unwrap();
+        let over = state(&settings, &offer, &["allowed", "paired"]).await;
+        assert_eq!(over["state"], "lost");
+        let store = world.hub.other.store();
+        assert!(store.phones(&world.hub.person).await.unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_second_phone_that_comes_by_a_code_changes_nothing_for_the_first() {
     with_test_database(|config| async move {
         let dir = tempfile::tempdir().unwrap();

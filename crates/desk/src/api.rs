@@ -205,8 +205,18 @@ pub(crate) async fn holder_guard(
     header_only(q)?;
     auth.authorize_holder(headers, None)
         .await
-        .map_err(|status| (status, Json(json!({ "error": why }))).into_response())
+        .map_err(|status| {
+            let why = match status {
+                StatusCode::SERVICE_UNAVAILABLE => CANT_TELL,
+                _ => why,
+            };
+            (status, Json(json!({ "error": why }))).into_response()
+        })
 }
+
+/// Said when who asks couldn't be looked up.
+pub(crate) const CANT_TELL: &str =
+    "Desk couldn't check who is asking just now. Try again in a moment.";
 
 /// Refuses a token in the address, which logs keep.
 #[allow(clippy::result_large_err)]

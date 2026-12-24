@@ -140,6 +140,17 @@ impl Held {
         self.asked.is_empty() && !self.passes.iter().any(|who| matches!(who, Who::Phone(_)))
     }
 
+    /// Adds to `tried` what of `should` the relay knows by now.
+    pub(super) fn settled(&self, should: &Passes, tried: &mut Passes) {
+        let has = |who| self.passes.contains(&who);
+        let wanted = should.wanted.iter().filter(|(id, _)| has(Who::Phone(*id)));
+        tried.wanted.extend(wanted);
+        let over = should.over.iter().filter(|id| !has(Who::Phone(**id)));
+        tried.over.extend(over);
+        let offers = should.offers.iter().filter(|o| has(Who::Offer(o.id)));
+        tried.offers.extend(offers.cloned());
+    }
+
     /// Whose passes the relay has.
     pub(super) fn passes(&self) -> HashSet<Who> {
         self.passes.clone()

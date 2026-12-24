@@ -76,6 +76,8 @@ pub(super) struct Line {
     welcomed: Arc<AtomicBool>,
     /// Whether its phone claimed the offer it came by, or may have.
     pub claimed: bool,
+    /// Whether a phone paired on it may have been sent its pass.
+    pub sent: bool,
 }
 
 impl Line {
@@ -94,6 +96,7 @@ impl Line {
             next: None,
             welcomed,
             claimed: false,
+            sent: false,
         };
         (inbox, line)
     }
@@ -294,6 +297,7 @@ async fn pair(shared: &Arc<Shared>, id: Uuid, line: &mut Line) -> Result<Infalli
         return Err(Reason::Refused);
     }
     let welcome = ready(shared, may_run, Some(Paired { phone, pass }));
+    line.sent = true;
     let Some(_place) = shared.place(person, phone) else {
         line.turn_away(&mut link, &welcome).await?;
         return Err(Reason::Full);

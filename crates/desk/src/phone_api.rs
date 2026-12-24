@@ -17,7 +17,7 @@ use serde_json::json;
 use uuid::Uuid;
 use workforce_phone_link::shown_name;
 
-use crate::api::{header_only, holder_guard, Authorize, TokenQuery};
+use crate::api::{header_only, holder_guard, Authorize, TokenQuery, CANT_TELL};
 use crate::phone_store::Phone;
 use crate::service::{Desk, DeskError};
 
@@ -65,7 +65,11 @@ pub async fn at_desk(
 ) -> Result<String, Response> {
     header_only(q)?;
     auth.authorize_desk(h).await.map_err(|status| {
-        let body = json!({ "error": ONLY_DESK, "code": "desk_only" });
+        let (error, code) = match status {
+            StatusCode::SERVICE_UNAVAILABLE => (CANT_TELL, "unavailable"),
+            _ => (ONLY_DESK, "desk_only"),
+        };
+        let body = json!({ "error": error, "code": code });
         (status, Json(body)).into_response()
     })
 }
@@ -219,7 +223,9 @@ mod tests {
     use super::*;
     use crate::phone_store::{Known, Standing};
     use crate::store::build_pool;
-    use crate::testing::{allow_all, at_desk, desk_on, identified, not_holder, paired_phone};
+    use crate::testing::{
+        allow_all, at_desk, desk_on, identified, not_holder, not_looked_up, paired_phone,
+    };
 
     async fn call(app: &Router, method: &str, path: &str, body: Value) -> (u16, Value) {
         let request = Request::builder()
@@ -363,6 +369,12 @@ mod tests {
                     403,
                     "{method} {path}"
                 );
+            }
+            let unknown = phone_router(desk.clone(), not_looked_up());
+            for (on, code) in [(true, json!("unavailable")), (false, Value::Null)] {
+                let (status, said) = call(&unknown, "PATCH", &one, json!({ "mayRun": on })).await;
+                assert_eq!((status, &said["code"]), (503, &code));
+                assert_eq!(said["error"], CANT_TELL);
             }
             let nameless = phone_router(desk.clone(), allow_all());
             assert_eq!(call(&nameless, "GET", "", Value::Null).await.0, 403);

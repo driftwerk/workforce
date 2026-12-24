@@ -369,6 +369,7 @@ const ROUTES: &[Route] = &[
     never("GET", "/api/desk/overview"),
     never("GET", "/api/desk/phones"),
     never("GET", "/api/desk/phones/relay"),
+    never("GET", "/api/desk/phones/offers"),
     never("POST", "/api/desk/phones/offers"),
     never("GET", "/api/desk/phones/offers/{id}"),
     never("POST", "/api/desk/phones/offers/{id}/allow"),

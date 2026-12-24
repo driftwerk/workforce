@@ -166,10 +166,11 @@ impl Link {
                 _ = passes.wait_for(wanted) => {}
                 () = cancel.cancelled() => return,
             }
-            let now = passes.borrow_and_update().clone();
-            let sooner = tried_for.is_some_and(|was| more(&was, &now));
+            let mut tried = passes.borrow_and_update().clone();
+            let sooner = tried_for.is_some_and(|was| more(&was, &tried));
             let began = Instant::now();
-            let over = self.hold(copy, sooner, passes.clone(), &cancel).await;
+            let held = self.hold(copy, sooner, passes.clone(), &mut tried, &cancel);
+            let over = held.await;
             match over {
                 Over::Stopping => return,
                 Over::Elsewhere | Over::Unwanted => {}
@@ -181,20 +182,22 @@ impl Link {
             let mut awake = Awake::new(self.wall);
             tokio::select! {
                 () = tokio::time::sleep(wait(&self.timing, over, failed)) => {}
-                _ = passes.wait_for(|passes| more(&now, passes)) => {}
+                _ = passes.wait_for(|passes| more(&tried, passes)) => {}
                 () = awake.woken() => {}
                 () = cancel.cancelled() => return,
             }
-            tried_for = Some(now);
+            tried_for = Some(tried);
         }
     }
 
-    /// Has the connection, if no other copy does, until it ends.
+    /// Has the connection, if no other copy does, until it ends. What the
+    /// relay took on it is added to `tried`.
     async fn hold(
         &self,
         copy: Uuid,
         sooner: bool,
         passes: watch::Receiver<Passes>,
+        tried: &mut Passes,
         cancel: &CancellationToken,
     ) -> Over {
         let _settling = Settling::begin();
@@ -203,7 +206,7 @@ impl Link {
         };
         let over = tokio::select! {
             () = lease.lost() => Over::Elsewhere,
-            over = self.connect(copy, passes, cancel) => over,
+            over = self.connect(copy, passes, tried, cancel) => over,
         };
         let wait = every_copy_waits(over).unwrap_or_default();
         lease.give_up(wait, over.wrong().as_deref()).await;
@@ -214,6 +217,7 @@ impl Link {
         &self,
         copy: Uuid,
         passes: watch::Receiver<Passes>,
+        tried: &mut Passes,
         cancel: &CancellationToken,
     ) -> Over {
         let entered = tokio::select! {
@@ -226,7 +230,17 @@ impl Link {
                 if let Err(why) = in_time(self.store().phone_link_connected(copy)).await {
                     tracing::warn!(error = %format!("{why:#}"), "Settings doesn't say that the phones' relay is connected");
                 }
-                room::serve(self, copy, Arc::new(keys), wire, held, passes, cancel).await
+                room::serve(
+                    self,
+                    copy,
+                    Arc::new(keys),
+                    wire,
+                    held,
+                    passes,
+                    tried,
+                    cancel,
+                )
+                .await
             }
             Err(over) => over,
         }

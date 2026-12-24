@@ -38,8 +38,8 @@ use crate::credentials::{how_to_add, Caller, Legacy};
 use crate::desk_key_check::{refusal, Live, TestCall, Tried};
 use crate::desk_phones::DeskPhones;
 use crate::desk_tools::DeskTool;
-use crate::device_link::{identity_for_device, is_desktop_device};
-use crate::gateway::{resolve_caller_context, CallerContext, GatewayState};
+use crate::device_link::desktop_holder;
+use crate::gateway::{resolve_caller_context, AuthFailure, CallerContext, GatewayState};
 use crate::hub_core::logins::install_pool;
 use crate::hub_core::logins::store as login_store;
 use crate::projects::layout::WorkRoots;
@@ -179,9 +179,12 @@ pub(crate) fn admins(state: &Arc<GatewayState>) -> Arc<dyn Authorize> {
 
 /// How `caller`, who isn't let in, is told.
 fn turned_away(caller: &CallerContext) -> StatusCode {
-    match caller.identity_id.is_some() || caller.device_id.is_some() {
-        true => StatusCode::FORBIDDEN,
-        false => StatusCode::UNAUTHORIZED,
+    if matches!(caller.auth_failure, Some(AuthFailure::StoreError)) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else if caller.identity_id.is_some() || caller.device_id.is_some() {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::UNAUTHORIZED
     }
 }
 
@@ -245,18 +248,20 @@ impl Authorize for SystemAdmins {
     async fn authorize_desk(&self, headers: &HeaderMap) -> Result<String, StatusCode> {
         let caller = resolve_caller_context(&self.0, headers, None).await;
         let people = self.0.identity_store.as_ref();
-        let theirs = people
-            .zip(caller.device_id.as_deref())
-            .filter(|&(people, device)| is_desktop_device(people.as_ref(), device))
-            .and_then(|(people, device)| identity_for_device(people.as_ref(), device));
-        match caller.identity_id.as_ref() {
-            Some(person)
-                if theirs.as_ref() == Some(person)
-                    && crate::desk_floor::holds_the_hub(people, true, Some(person)) =>
-            {
-                Ok(person.clone())
+        let Some((store, device)) = people.zip(caller.device_id.as_deref()) else {
+            return Err(turned_away(&caller));
+        };
+        let holder = desktop_holder(store.as_ref(), device).and_then(|holder| {
+            let person = holder.map(|holder| holder.id.to_string());
+            let holds = crate::desk_floor::holder_read(people, person.as_deref())?;
+            Ok(person.filter(|_| holds))
+        });
+        match holder {
+            Ok(person) => person.ok_or_else(|| turned_away(&caller)),
+            Err(why) => {
+                tracing::warn!(error = %format!("{why:#}"), "whether Desk itself is asking couldn't be read");
+                Err(StatusCode::SERVICE_UNAVAILABLE)
             }
-            _ => Err(turned_away(&caller)),
         }
     }
 
@@ -1650,6 +1655,53 @@ mod tests {
             Err(StatusCode::UNAUTHORIZED)
         );
     }
+
+    /// Desk itself is never told it isn't Desk while the hub can't tell.
+    #[tokio::test]
+    async fn desk_is_told_when_who_asks_couldnt_be_looked_up() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use workforce_desk::Authorize as _;
+        use workforce_identity::store::IdentityStore as _;
+        use workforce_identity::types::{Identity, IdentityRole};
+
+        use crate::remote_mcp::testing::{bearer, fixture_with_devices, pair_device};
+
+        let (fixture, devices) = fixture_with_devices(false);
+        let mut holder = Identity::new("Sam", IdentityRole::SystemAdmin);
+        fixture.identities.create(&holder).unwrap();
+        let (_, token) = pair_device(&fixture, &devices, &mut holder, "Desk");
+        let (down, by_id) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let people = crate::boss_links::tests::Flaky {
+            inner: Arc::clone(&fixture.identities) as _,
+            fail: Arc::clone(&down),
+            fails_by_id: Arc::clone(&by_id),
+        };
+        let state = Arc::try_unwrap(fixture.state)
+            .ok()
+            .expect("the fixture's only handle");
+        let auth = SystemAdmins(Arc::new(GatewayState {
+            identity_store: Some(Arc::new(people)),
+            ..state
+        }));
+        let desk = bearer(&token);
+        assert_eq!(auth.authorize_desk(&desk).await, Ok(holder.id.to_string()));
+        let unknown = Err(StatusCode::SERVICE_UNAVAILABLE);
+        by_id.store(1, Ordering::SeqCst);
+        assert_eq!(auth.authorize_desk(&desk).await, unknown);
+        down.store(true, Ordering::SeqCst);
+        assert_eq!(auth.authorize_desk(&desk).await, unknown);
+
+        let unread = CallerContext {
+            auth_failure: Some(AuthFailure::StoreError),
+            ..CallerContext::default()
+        };
+        assert_eq!(turned_away(&unread), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     /// Settling a card lets in administrators as such and any other person
     /// signed in as themselves and not suspended, to settle only their own;
     /// no one else.

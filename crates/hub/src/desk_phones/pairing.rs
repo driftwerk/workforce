@@ -144,9 +144,9 @@ const RELAY_NOT_ACCEPTED: Refused = Refused {
            address the relay goes by.",
     retry_in: None,
 };
-const RELAY_REFUSED: Refused = Refused {
+const RELAY_FULL: Refused = Refused {
     status: StatusCode::SERVICE_UNAVAILABLE,
-    code: "relay_refused",
+    code: "relay_full",
     said: "The relay has no room for another code just now. Try again later.",
     retry_in: None,
 };
@@ -300,7 +300,7 @@ impl From<OfferNow> for OfferView {
 /// one of [`why_ended`]'s.
 fn why_refused(reason: &str) -> (&'static str, &'static str) {
     match reason == named(Reason::Full) {
-        true => ("relayFull", RELAY_REFUSED.said),
+        true => ("relayFull", RELAY_FULL.said),
         false => (
             "relayRefused",
             "The relay doesn't take that code any more. Make a new one.",
@@ -432,7 +432,7 @@ impl Pairing {
             match offer.state {
                 OfferState::Opening => {}
                 OfferState::Refused { reason } if reason == named(Reason::Full) => {
-                    return Err(RELAY_REFUSED)
+                    return Err(RELAY_FULL)
                 }
                 OfferState::Refused { .. }
                 | OfferState::Ended { .. }

@@ -143,8 +143,9 @@ struct Room {
 struct Done {
     connection: ConnectionNo,
     who: Who,
-    /// Whether its phone claimed the offer it came by, or may have.
+    /// As [`Line::claimed`] and [`Line::sent`].
     claimed: bool,
+    sent: bool,
     reason: Reason,
 }
 
@@ -155,7 +156,9 @@ enum Turn {
 }
 
 /// Serves the phones that come until `cancel`, or until the socket ends or
-/// there is nothing left to have it for.
+/// there is nothing left to have it for. What the relay took meanwhile is
+/// added to `tried`.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn serve(
     link: &Link,
     copy: Uuid,
@@ -163,6 +166,7 @@ pub(super) async fn serve(
     wire: Wire,
     held: Vec<Who>,
     passes: watch::Receiver<Passes>,
+    tried: &mut Passes,
     cancel: &CancellationToken,
 ) -> Over {
     let Ok(id) = keys.room() else {
@@ -202,6 +206,7 @@ pub(super) async fn serve(
             reason = &mut writes => Over::Closed(reason),
             over = room.listen(link, &mut reader, cancel) => over,
         };
+        room.held.settled(&room.passes.borrow(), tried);
         drop(room);
         if left(over) {
             let _ = timeout(FLUSH_WITHIN, writes).await;
@@ -297,7 +302,7 @@ impl Room {
             }) => match self.open(connection, who, version) {
                 Ok(()) => Ok(()),
                 Err(reason) => {
-                    self.leave(who, reason, false);
+                    self.leave(who, reason, false, false);
                     self.close(connection, reason).await?;
                     self.look().await
                 }
@@ -372,6 +377,7 @@ impl Room {
                 connection,
                 who,
                 claimed: line.claimed,
+                sent: line.sent,
                 reason,
             }
         });
@@ -384,6 +390,7 @@ impl Room {
             connection,
             who,
             claimed,
+            sent,
             reason,
         } = done;
         tracing::debug!(
@@ -394,14 +401,14 @@ impl Room {
         if self.inboxes.remove(&connection).is_some() {
             self.close(connection, reason).await?;
         }
-        self.leave(who, reason, claimed);
+        self.leave(who, reason, claimed, sent);
         self.look().await
     }
 
     /// Notes what a connection of `who` that ended for `reason` leaves: its
     /// pairing if it `claimed` its offer, and else an offer no phone can come
     /// by any more, as the relay lets one in by it once.
-    fn leave(&mut self, who: Who, reason: Reason, claimed: bool) {
+    fn leave(&mut self, who: Who, reason: Reason, claimed: bool, sent: bool) {
         let Who::Offer(offer) = who else {
             return;
         };
@@ -414,6 +421,7 @@ impl Room {
             let left = Left {
                 offer,
                 claimed,
+                sent,
                 reason,
             };
             if !self.left.contains(&left) {

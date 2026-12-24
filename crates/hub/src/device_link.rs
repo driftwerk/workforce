@@ -137,6 +137,15 @@ pub(crate) fn try_identity_for_device(
 /// Whether `device_id` was paired as a desktop (Desk) device to the person
 /// holding it.
 pub(crate) fn is_desktop_device(store: &dyn IdentityStore, device_id: &str) -> bool {
+    desktop_holder(store, device_id).is_ok_and(|holder| holder.is_some())
+}
+
+/// The person `device_id` was paired with as a desktop (Desk) device, or the
+/// store's error when it couldn't answer.
+pub(crate) fn desktop_holder(
+    store: &dyn IdentityStore,
+    device_id: &str,
+) -> eyre::Result<Option<Identity>> {
     // Every key `holder_of` accepts for a desktop: the canonical kind and its
     // aliases (`desk`), per device or in the legacy single slot.
     let kinds = std::iter::once("desktop_device").chain(
@@ -148,14 +157,14 @@ pub(crate) fn is_desktop_device(store: &dyn IdentityStore, device_id: &str) -> b
     let keys: Vec<String> = kinds
         .flat_map(|k| [device_link_key(k, device_id), k.to_string()])
         .collect();
-    holder_of(store, device_id).is_some_and(|identity| {
+    Ok(try_holder_of(store, device_id)?.filter(|identity| {
         keys.iter().any(|key| {
             identity
                 .linked_ids
                 .get(key)
                 .is_some_and(|id| id == device_id)
         })
-    })
+    }))
 }
 
 /// The identity holding `device_id`, for listing who each device belongs to.

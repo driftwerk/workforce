@@ -206,6 +206,8 @@ pub struct Left {
     /// may have. One that surely didn't ends the offer only if nobody has
     /// claimed it: the relay lets no other phone in by it.
     pub claimed: bool,
+    /// Whether its phone may have been sent its pass.
+    pub sent: bool,
     /// Why the connection ended.
     pub reason: String,
 }
@@ -787,8 +789,8 @@ impl DeskStore {
     /// Ends what was under way on a connection that is gone: what it `left`,
     /// or without that all a copy of the hub left that no longer has the
     /// relay's connection, once copy `holder` has. A phone that waited no
-    /// longer does, and one that was paired but never sent its pass is paired
-    /// no more.
+    /// longer does, and one that was paired but surely never sent its pass is
+    /// paired no more.
     ///
     /// It holds the offers before it looks at them, so what was still being
     /// kept of one is waited for and then ended too, and what comes later
@@ -814,13 +816,14 @@ impl DeskStore {
             .map(|row| row.try_get(0))
             .collect::<Result<Vec<Uuid>, _>>()?;
         let claimed = left.is_none_or(|left| left.claimed);
+        let unsent = left.is_some_and(|left| !left.sent);
         let reason = left.map_or("lost", |left| left.reason.as_str());
         let ended = tx
             .execute(
                 &format!(
                     "WITH gone AS ( \
-                       UPDATE desk_phones SET {REMOVED_AND_TOLD} \
-                       WHERE $2 AND given_at IS NULL AND id IN ( \
+                       UPDATE desk_phones SET {REMOVED_AND_TOLD}, given_at = NULL \
+                       WHERE $2 AND (given_at IS NULL OR $5) AND id IN ( \
                          SELECT phone FROM desk_phone_pairings WHERE id = ANY($1)) \
                        RETURNING id) \
                      UPDATE desk_phone_pairings \
@@ -828,7 +831,7 @@ impl DeskStore {
                      WHERE id = ANY($1) AND (phone IN (SELECT id FROM gone) \
                        OR ({UNSETTLED} AND CASE WHEN claimed_at IS NULL THEN $3 ELSE $2 END))"
                 ),
-                &[&offers, &claimed, &left.is_some(), &reason],
+                &[&offers, &claimed, &left.is_some(), &reason, &unsent],
             )
             .await
             .context("ending the pairings of a connection that is gone")?;
@@ -1439,6 +1442,7 @@ mod tests {
         Left {
             offer,
             claimed: true,
+            sent: false,
             reason: "quiet".into(),
         }
     }
@@ -1777,6 +1781,31 @@ mod tests {
             assert!(!store.phone_given(hasnt).await.unwrap());
             let passes = store.phone_passes().await.unwrap();
             assert_eq!((passes.over, passes.waiting), (vec![hasnt], false));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_phone_marked_as_given_its_pass_but_surely_never_sent_it_is_lost() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            for sent in [true, false] {
+                let new = new_phone(true);
+                let offer = allowed(&store, PERSON, &new).await;
+                let phone = store.phone_pair(COPY, offer, &new.pass).await;
+                let phone = phone.unwrap().unwrap().id;
+                assert!(store.phone_given(phone).await.unwrap());
+                let left = Left {
+                    sent,
+                    ..left(offer)
+                };
+                store.phone_pairings_left(COPY, Some(&left)).await.unwrap();
+                let (is, kept) = (state(&store, offer).await, known(&store, phone).await);
+                match sent {
+                    true => assert!(is == OfferState::Paired { phone } && kept.is_some()),
+                    false => assert!(is == OfferState::Lost && kept.is_none()),
+                }
+            }
         })
         .await;
     }

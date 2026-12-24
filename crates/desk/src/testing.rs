@@ -106,8 +106,8 @@ pub(crate) fn identified(name: &str) -> std::sync::Arc<dyn Authorize> {
     std::sync::Arc::new(Fixed(Ok(Some(name.to_string()))))
 }
 
-/// The person `name`'s own Desk.
-struct AtDesk(String);
+/// A person's own Desk, or why the hub can't say it is.
+struct AtDesk(Result<String, StatusCode>);
 
 #[async_trait]
 impl Authorize for AtDesk {
@@ -116,16 +116,21 @@ impl Authorize for AtDesk {
         _: &HeaderMap,
         _: Option<&str>,
     ) -> Result<Option<String>, StatusCode> {
-        Ok(Some(self.0.clone()))
+        self.0.clone().map(Some)
     }
 
     async fn authorize_desk(&self, _: &HeaderMap) -> Result<String, StatusCode> {
-        Ok(self.0.clone())
+        self.0.clone()
     }
 }
 
 pub(crate) fn at_desk(name: &str) -> std::sync::Arc<dyn Authorize> {
-    std::sync::Arc::new(AtDesk(name.to_string()))
+    std::sync::Arc::new(AtDesk(Ok(name.to_string())))
+}
+
+/// Someone the hub couldn't look up.
+pub(crate) fn not_looked_up() -> std::sync::Arc<dyn Authorize> {
+    std::sync::Arc::new(AtDesk(Err(StatusCode::SERVICE_UNAVAILABLE)))
 }
 
 /// A signed-in person who isn't an administrator: refused, as the hub
