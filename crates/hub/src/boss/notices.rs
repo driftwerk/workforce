@@ -8,7 +8,9 @@
 //! words only in a session it runs; of a request only from its decide loop,
 //! at Act fully in force, when Desk's own rules leave it to it. What a
 //! session or a tracker says is fenced as data, cut to its end past
-//! [`REPLY_MAX`]; the person's words are fenced as theirs.
+//! [`REPLY_MAX`], the rest left to read on demand, or past [`ASK_MAX`]
+//! when it asks the boss something; the person's words are fenced as
+//! theirs, cut past [`OWN_MAX`].
 //!
 //! The same changes make the notices of the bosses on other hubs this
 //! engine's links carry them to ([`remote`]), kept in their outbox in the
@@ -44,8 +46,19 @@ use super::{BossStore, Bosses};
 use crate::desk_crew::{own, reported, tracked, CrewHub};
 use crate::serve::AgentService;
 
-/// The most of any one text a notice quotes: past it, its end.
+/// The most of any one text from a session or a tracker a notice quotes:
+/// past it, its end, the rest read on demand.
 pub const REPLY_MAX: usize = 24_000;
+
+/// The most of what a session asks of the boss a notice quotes: a
+/// question and its options, a request's step, a message on its line. The
+/// boss answers from it, so it is never less than [`REPLY_MAX`].
+pub const ASK_MAX: usize = 24_000;
+
+const _: () = assert!(ASK_MAX >= REPLY_MAX);
+
+/// The most of the person's or the boss's own words a notice quotes.
+pub const OWN_MAX: usize = 24_000;
 
 /// Where these notices come from ([`NewNotice::source`]).
 const SOURCE: &str = "desk";
@@ -585,7 +598,7 @@ fn final_reply(view: &SessionView, reply: Option<&str>) -> String {
     else {
         return "It ended with no reply Desk heard.".into();
     };
-    let (cut, kept) = clipped(reply);
+    let (cut, kept) = clipped(reply, REPLY_MAX);
     let head = match cut {
         None => "Its final reply:".to_string(),
         Some(length) => format!(
@@ -595,26 +608,37 @@ fn final_reply(view: &SessionView, reply: Option<&str>) -> String {
     format!("{head}\n{}", reported(&kept, &from_session(view.label())))
 }
 
-/// `text`, past [`REPLY_MAX`] characters its end: with its whole length
-/// when it was cut.
-fn clipped(text: &str) -> (Option<usize>, String) {
-    let length = text.chars().count();
-    match length.checked_sub(REPLY_MAX).filter(|cut| *cut > 0) {
-        None => (None, text.to_string()),
-        Some(cut) => (Some(length), text.chars().skip(cut).collect()),
+/// `text`, past `most` characters its end: with its whole length when it
+/// was cut. One that is cut has its credentials redacted first, so its end
+/// never starts inside one, past what any pattern knows.
+fn clipped(text: &str, most: usize) -> (Option<usize>, String) {
+    if text.chars().count() <= most {
+        return (None, text.to_string());
+    }
+    let safe = workforce_common::redact::redact_secrets(text);
+    let length = safe.chars().count();
+    match length.checked_sub(most).filter(|cut| *cut > 0) {
+        None => (None, safe),
+        Some(cut) => (Some(length), safe.chars().skip(cut).collect()),
     }
 }
 
 /// `text` from `from` fenced as outside data, past [`REPLY_MAX`] its end,
 /// said so.
 fn quoted(text: &str, from: &str) -> String {
-    clipped_in(text, |kept| reported(kept, from))
+    clipped_in(text, REPLY_MAX, |kept| reported(kept, from))
+}
+
+/// `text` a session asks the boss, from `from`, fenced as outside data,
+/// past [`ASK_MAX`] its end, said so.
+fn quoted_ask(text: &str, from: &str) -> String {
+    clipped_in(text, ASK_MAX, |kept| reported(kept, from))
 }
 
 /// `text`, the person's or the boss's own, fenced as theirs: past
-/// [`REPLY_MAX`] its end, said so.
+/// [`OWN_MAX`] its end, said so.
 pub(crate) fn quoted_own(text: &str, from: &str) -> String {
-    clipped_in(text, |kept| own(kept, from))
+    clipped_in(text, OWN_MAX, |kept| own(kept, from))
 }
 
 /// `text` of `item`, fenced by where its words came from: as outside data
@@ -627,14 +651,14 @@ pub(crate) fn quoted_item(item: &OpenItem, text: &str, from: &str) -> String {
     }
 }
 
-/// `text` past [`REPLY_MAX`] cut to its end, fenced by `fence`, with how
-/// much of it there was when cut.
-fn clipped_in(text: &str, fence: impl Fn(&str) -> String) -> String {
-    let (cut, kept) = clipped(text);
+/// `text` past `most` characters cut to its end, fenced by `fence`, with
+/// how much of it there was when cut.
+fn clipped_in(text: &str, most: usize, fence: impl Fn(&str) -> String) -> String {
+    let (cut, kept) = clipped(text, most);
     let fenced = fence(&kept);
     match cut {
         None => fenced,
-        Some(length) => format!("(its last {REPLY_MAX} of {length} characters)\n{fenced}"),
+        Some(length) => format!("(its last {most} of {length} characters)\n{fenced}"),
     }
 }
 
@@ -669,13 +693,13 @@ fn asked(
     let label = view.label();
     let mut lines = vec![
         format!("{} ended its turn asking:", named(view)),
-        shown(words, || quoted(&q.text, &from_session(label))),
+        shown(words, || quoted_ask(&q.text, &from_session(label))),
     ];
     lines.extend(
         q.options
             .as_ref()
             .filter(|o| words && !o.is_empty())
-            .map(|o| quoted(&o.join("\n"), &from_session(label)))
+            .map(|o| quoted_ask(&o.join("\n"), &from_session(label)))
             .map(|o| format!("Its options:\n{o}")),
     );
     if words && reply.is_some_and(|r| r.trim() != q.text.trim()) {
@@ -731,9 +755,9 @@ fn request_text(
             asker.named,
             class.replace('_', " "),
         ),
-        quoted(detail, &from),
+        quoted_ask(detail, &from),
     ];
-    lines.extend(why.map(|why| format!("Its engine says: {}", quoted(why, &from))));
+    lines.extend(why.map(|why| format!("Its engine says: {}", quoted_ask(why, &from))));
     lines.push(format!(
         "Allow or deny it with crew.decide (request {approval})."
     ));
@@ -829,13 +853,13 @@ fn line_asked(asker: &Asker<'_>, m: &OnLine<'_>, persons: bool) -> String {
     let from = from_session(asker.label);
     let mut lines = vec![
         format!("{} asks you on its line (message {}):", asker.named, m.id),
-        shown(m.words, || quoted(m.text, &from)),
+        shown(m.words, || quoted_ask(m.text, &from)),
     ];
-    lines.extend(m.details.filter(|_| m.words).map(|d| quoted(d, &from)));
+    lines.extend(m.details.filter(|_| m.words).map(|d| quoted_ask(d, &from)));
     lines.extend(m.chose.filter(|_| m.words).map(|c| {
         format!(
             "If no answer comes in time, it goes ahead with: {}",
-            quoted(c, &from)
+            quoted_ask(c, &from)
         )
     }));
     lines.extend(persons.then(|| PERSONS.to_string()));
