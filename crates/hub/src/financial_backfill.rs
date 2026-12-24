@@ -553,6 +553,180 @@ mod tests {
         assert_eq!((again.notes_sealed, again.notes_left), (0, 1));
     }
 
+    /// What `sam` keeps sealed, sorted.
+    async fn sealed_to_sam(sealed: &SealedMemory) -> Vec<String> {
+        let mut items: Vec<String> = sealed
+            .items(&sam())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| i.content)
+            .collect();
+        items.sort();
+        items
+    }
+
+    /// One of sam's notes files saying `text`, backfilled: the report, what
+    /// the file says after, and what sam keeps sealed.
+    async fn noted(text: &str) -> (BackfillReport, String, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory/users/sam/note.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        let (sealed, _) = crate::sealed::memory_rows::sealed();
+        let report = backfilled(&InMemoryStore::new(), Some(&sealed), dir.path()).await;
+        let after = std::fs::read_to_string(&path).unwrap();
+        (report, after, sealed_to_sam(&sealed).await)
+    }
+
+    #[tokio::test]
+    async fn a_number_on_the_line_under_its_label_is_sealed_with_it() {
+        for label in [
+            "Account number",
+            "Acct",
+            "a/c",
+            "- account no.",
+            "Routing number",
+            "Account\nnumber",
+        ] {
+            let (report, after, sealed) =
+                noted(&format!("Rent\n{label}\n12345678\nDue monthly\n")).await;
+            assert_eq!((report.notes_sealed, report.notes_left), (1, 0), "{label}");
+            assert_eq!(after, format!("Rent\n{label}\n•••• 5678\nDue monthly\n"));
+            assert_eq!(sealed, [format!("{label}\n12345678")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn every_number_in_a_file_is_sealed_with_its_label() {
+        let (report, after, sealed) = noted(&format!(
+            "# Accounts\n\nAccount number\n12345678\n\nPaid {IBAN} in May\n\nAcct\n87654321\n\
+             a/c 11223344\nSort code 12-34-56, account no. 55667788\n"
+        ))
+        .await;
+        assert_eq!((report.notes_sealed, report.notes_left), (1, 0));
+        assert_eq!(
+            after,
+            "# Accounts\n\nAccount number\n•••• 5678\n\nPaid •••• 5432 in May\n\nAcct\n•••• 4321\n\
+             a/c •••• 3344\nSort code ••-••-••, account no. •••• 7788\n"
+        );
+        assert_eq!(
+            sealed,
+            [
+                "Account number\n12345678".to_string(),
+                "Acct\n87654321".to_string(),
+                format!("Paid {IBAN} in May"),
+                "Sort code 12-34-56, account no. 55667788".to_string(),
+                "a/c 11223344".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_label_and_number_split_inside_a_longer_note_are_sealed_alone() {
+        let (report, after, sealed) = noted(
+            "Met the landlord on 2026-11-02.\nThey said to use the account number\n\
+             12345678 from January, and to\ncall 07700 900123 first.\n",
+        )
+        .await;
+        assert_eq!((report.notes_sealed, report.notes_left), (1, 0));
+        assert_eq!(
+            after,
+            "Met the landlord on 2026-11-02.\nThey said to use the account number\n\
+             •••• 5678 from January, and to\ncall 07700 900123 first.\n"
+        );
+        assert_eq!(
+            sealed,
+            ["They said to use the account number\n12345678 from January, and to"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_number_found_without_its_label_is_sealed_with_the_words_above_it() {
+        let (report, after, sealed) =
+            noted(&format!("Savings IBAN:\n\n{IBAN}\n- 4111 1111 1111 1111\n")).await;
+        assert_eq!((report.notes_sealed, report.notes_left), (1, 0));
+        assert_eq!(after, "Savings IBAN:\n\n•••• 5432\n- •••• 1111\n");
+        assert_eq!(
+            sealed,
+            [format!("Savings IBAN:\n\n{IBAN}\n- 4111 1111 1111 1111")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_with_nothing_to_mask_is_untouched() {
+        let text = "Account number:\n\nasked for on 2026-12-01\nAWS account no. 123456789012\n";
+        let (report, after, sealed) = noted(text).await;
+        assert_eq!(report, BackfillReport::default());
+        assert_eq!(after, text);
+        assert!(sealed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_number_under_its_label_that_can_t_be_sealed_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users/sam.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = "Account number\n12345678\n";
+        std::fs::write(&path, text).unwrap();
+        let report = backfilled(&InMemoryStore::new(), None, dir.path()).await;
+        assert_eq!((report.notes_sealed, report.notes_left), (0, 1));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// A memory of sam's holding one identifier in what it says and another
+    /// in a tag.
+    async fn kept_with_a_tag(store: &InMemoryStore) {
+        let mut memory = Memory::new(
+            format!("pay rent to {IBAN}"),
+            MemoryLayer::Episodic,
+            AgentId::new("robin"),
+        );
+        memory.identity_id = Some("sam".into());
+        memory.tags = vec!["rent".into(), "from acct 12345678".into()];
+        store.remember(memory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_memory_s_matching_tags_are_sealed_before_it_is_purged() {
+        let store = InMemoryStore::new();
+        let (sealed, _) = crate::sealed::memory_rows::sealed();
+        kept_with_a_tag(&store).await;
+        let dir = tempfile::tempdir().unwrap();
+        let report = backfilled(&store, Some(&sealed), dir.path()).await;
+        assert_eq!((report.memories_sealed, report.memories_left), (1, 0));
+        assert!(contents(&store).await.is_empty());
+        assert_eq!(
+            sealed_to_sam(&sealed).await,
+            [
+                "from acct 12345678".to_string(),
+                format!("pay rent to {IBAN}")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_memory_whose_tag_can_t_be_sealed_is_not_purged() {
+        let store = InMemoryStore::new();
+        let (sealed, _) = crate::sealed::memory_rows::sealed();
+        let private = [workforce_common::seal::PRIVATE.to_string()].into();
+        for n in 1..crate::sealed::SEALED_MAX {
+            let content = format!("kept {n}");
+            sealed.keep(&sam(), &private, &content).await.unwrap();
+        }
+        kept_with_a_tag(&store).await;
+        let dir = tempfile::tempdir().unwrap();
+        let report = backfilled(&store, Some(&sealed), dir.path()).await;
+        assert_eq!((report.memories_sealed, report.memories_left), (0, 1));
+        let left = store
+            .list(MemoryFilter::system_unscoped())
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(left.content, format!("pay rent to {IBAN}"));
+        assert_eq!(left.tags, ["rent", "from acct 12345678"]);
+    }
+
     #[test]
     fn a_file_changed_since_it_was_read_is_not_overwritten() {
         let dir = tempfile::tempdir().unwrap();
