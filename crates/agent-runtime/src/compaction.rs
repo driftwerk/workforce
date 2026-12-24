@@ -1842,6 +1842,7 @@ mod tests {
             );
             session.add_assistant_message("noted", 1);
         }
+        session.add_user_message("what's new?", None);
         session.record_observed_input_tokens(485_000);
         session
     }
@@ -1899,7 +1900,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_giant_newest_message_is_cut_to_fit_with_nothing_to_summarise() {
+    async fn one_giant_message_is_cut_to_fit_with_nothing_to_summarise() {
         let config = boss_sized();
         let engine = CompactionEngine::new(
             config.clone(),
@@ -1913,6 +1914,7 @@ mod tests {
         };
         let mut session = make_large_session(2);
         session.add_user_message(&"n".repeat(1_048_576), Some("ext-giant"));
+        session.add_user_message("and now?", None);
         let count = session.message_count();
 
         assert!(engine
@@ -1923,7 +1925,12 @@ mod tests {
         assert!(!session.needs_compaction(&config, reserved));
         assert_eq!(kinds(&session), [CompactionKind::Pruning]);
         assert_eq!(session.message_count(), count, "nothing is summarised away");
-        let giant = session.messages.last().unwrap();
+        assert_eq!(
+            session.messages.last().unwrap().content,
+            "and now?",
+            "the person's latest message is whole"
+        );
+        let giant = &session.messages[count - 2];
         assert_eq!(giant.external_id.as_deref(), Some("ext-giant"));
         assert!(giant.content.starts_with("nnnn"), "its head is kept");
         assert!(giant.content.contains(CUT_NOTE));

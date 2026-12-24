@@ -61,7 +61,8 @@ pub fn stage_blob(
     let note = format!(
         "Full output staged out of context ({bytes} bytes, {shape}). The preview is the head; \
          recover the rest with {retrieve}(handle=\"{id}\", query=\"…\") — pass a query to \
-         keep only matching lines. Do not re-run the tool. Staged data expires after ~1 hour."
+         keep only matching lines, or each result's next_offset as offset to read it all. \
+         Do not re-run the tool. Staged data expires after ~1 hour."
     );
     Ok(json!({
         "kind": CLIPPED_ARTIFACT_KIND,

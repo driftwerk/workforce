@@ -90,8 +90,18 @@ for pass in 0..max_compaction_passes:
     if compactable messages < min_messages_to_compact: break
     run compact_full()
     if tokens_after >= tokens_before: break   // safety valve
-    if under threshold: break                 // done
+    if settled: break                         // done
+if not settled: emergency summary of all but the last 3
 ```
+
+`settled` is under the threshold, once the kept messages are cut to fit when they aren't: the
+largest replayed person's and agent's messages are cut to one shared level, their heads kept with
+a note of how long they were, until the session sits within 75% of the threshold. Nothing is
+removed, tool rows are never cut, and neither is the person's latest message (the turn's own
+question, which the model is given whole). A summary keeps the newest `keep_recent_messages`
+whatever their size, so without this a few huge kept messages would leave the session over the
+threshold however often the older ones were summarised. Every turn also cuts the same way, with no
+LLM call, so it starts within the urgent threshold whatever compaction did or deferred.
 
 Safety guards:
 - **Max passes** (`max_compaction_passes`, default 3): prevents runaway loops

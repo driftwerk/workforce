@@ -44,6 +44,15 @@ fn a_turn_starts_within_its_window_whatever_its_session_holds() {
     assert_eq!(session.messages.len(), 3);
     assert_eq!(session.messages[0].content, "what's the status?");
     assert_eq!(session.messages[2].content, "and the PRs?");
+
+    let giant = "n".repeat(1_048_576);
+    session.add_user_message(&giant, None);
+    let before = session.messages.clone();
+    start_within_window(&mut session, &config, reserved);
+    assert_eq!(
+        session.messages, before,
+        "the turn's own question is given whole: cutting its stored copy frees nothing"
+    );
 }
 
 // ── grounding outcomes: only a real finding speaks ──

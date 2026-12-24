@@ -66,6 +66,10 @@ struct RetrieveInput {
     /// Cap on returned characters (clamped to [`HARD_MAX_CHARS`]).
     #[serde(default)]
     max_chars: Option<usize>,
+    /// Characters to skip before the returned slice, to read on from an
+    /// earlier call's `next_offset`.
+    #[serde(default)]
+    offset: Option<usize>,
 }
 
 /// The retrievable original of a tool message: the stashed `output_full`, or the
@@ -107,7 +111,8 @@ impl Tool for RetrieveTool {
          from the conversation to save context. Pass the `handle` from a marker \
          like `tool.retrieve(handle=\"h:ab12cd34ef\")`, or a `tool` name to fetch \
          its latest output. Add a `query` to return only matching lines. Prefer a \
-         narrow query over fetching everything — the output was compacted for a reason."
+         narrow query over fetching everything — the output was compacted for a reason. \
+         To read it all, pass each result's `next_offset` as `offset` until none is given."
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -117,7 +122,8 @@ impl Tool for RetrieveTool {
                 "handle": { "type": "string", "description": "Exact handle from a marker, e.g. `h:ab12cd34ef`." },
                 "tool": { "type": "string", "description": "Alternative to handle: tool name whose latest output to fetch (e.g. `code.search`)." },
                 "query": { "type": "string", "description": "Case-insensitive substring; only matching lines are returned." },
-                "max_chars": { "type": "integer", "description": "Cap on returned characters (default 6000)." }
+                "max_chars": { "type": "integer", "description": "Cap on returned characters (default 6000)." },
+                "offset": { "type": "integer", "description": "Characters to skip first: the `next_offset` of the call before, to read on." }
             }
         })
     }
@@ -150,12 +156,7 @@ impl Tool for RetrieveTool {
             .as_deref()
             .and_then(|h| ArtifactId::parse(h).ok())
         {
-            return Ok(retrieve_artifact(
-                &id,
-                parsed.query.as_deref(),
-                parsed.max_chars,
-                duration(),
-            ));
+            return Ok(retrieve_artifact(&id, &parsed, duration()));
         }
 
         let Some(session_id) = CURRENT_SESSION_ID
@@ -225,25 +226,14 @@ impl Tool for RetrieveTool {
             return Ok(ToolResult::failure(message, duration()));
         };
 
-        Ok(render_retrieved(
-            &tool_name,
-            &original,
-            parsed.query.as_deref(),
-            parsed.max_chars,
-            duration(),
-        ))
+        Ok(render_retrieved(&tool_name, &original, &parsed, duration()))
     }
 }
 
 /// Recover a blob staged by the spill backstop. The handle is an artifact id;
 /// `read_session_scoped` answers cross-session / cross-user / expired / missing
 /// alike with not-found wording, so an id never leaks existence.
-fn retrieve_artifact(
-    id: &ArtifactId,
-    query: Option<&str>,
-    max_chars: Option<usize>,
-    duration_ms: u64,
-) -> ToolResult {
+fn retrieve_artifact(id: &ArtifactId, slice: &RetrieveInput, duration_ms: u64) -> ToolResult {
     let Some(store) = global_store() else {
         return ToolResult::failure("artifact store unavailable", duration_ms);
     };
@@ -267,44 +257,48 @@ fn retrieve_artifact(
         ArtifactBody::Csv(s) => s,
         ArtifactBody::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
     };
-    render_retrieved(&producer, &original, query, max_chars, duration_ms)
+    render_retrieved(&producer, &original, slice, duration_ms)
 }
 
-/// Egress-scrub the recovered original, apply the optional line query and char
-/// cap, and shape the response. Shared by the stash and blob retrieval paths.
+/// Egress-scrub the recovered original, apply the optional line query, then
+/// return `slice`'s window of it: from its `offset`, at most its character
+/// cap, with the `next_offset` to read on from while any is left. Shared by
+/// the stash and blob retrieval paths.
 fn render_retrieved(
     tool_name: &str,
     original: &str,
-    query: Option<&str>,
-    max_chars: Option<usize>,
+    slice: &RetrieveInput,
     duration_ms: u64,
 ) -> ToolResult {
     // The original is untokenised, so scrub credentials exactly as the ingress
     // path would before this re-enters the prompt.
     let safe = tokenize_for_egress(original, tool_name);
     let total_chars = safe.chars().count();
-    let cap = max_chars
+    let cap = slice
+        .max_chars
         .unwrap_or(DEFAULT_MAX_CHARS)
         .clamp(1, HARD_MAX_CHARS);
 
-    // Query filter: keep only matching lines (case-insensitive). Falls back to a
-    // head slice with a note when nothing matches.
-    let (body, matched_lines, mode) = match query.filter(|q| !q.is_empty()) {
+    // Query filter: keep only matching lines (case-insensitive). Falls back to
+    // the whole original with a note when nothing matches.
+    let (text, matched_lines, mode) = match slice.query.as_deref().filter(|q| !q.is_empty()) {
         Some(q) => {
             let needle = q.to_lowercase();
             let lines: Vec<&str> = safe
                 .lines()
                 .filter(|l| l.to_lowercase().contains(&needle))
                 .collect();
-            if lines.is_empty() {
-                (head(&safe, cap), 0usize, "no_query_match_head")
-            } else {
-                (head(&lines.join("\n"), cap), lines.len(), "query")
+            match lines.len() {
+                0 => (safe.clone(), 0usize, "no_query_match_head"),
+                n => (lines.join("\n"), n, "query"),
             }
         }
-        None => (head(&safe, cap), 0, "head"),
+        None => (safe, 0, "head"),
     };
-    let truncated = body.chars().count() < total_chars && mode != "query";
+    let from = slice.offset.unwrap_or(0);
+    let body: String = text.chars().skip(from).take(cap).collect();
+    let read = from + body.chars().count();
+    let next_offset = (read < text.chars().count()).then_some(read);
 
     ToolResult::success(
         serde_json::json!({
@@ -312,20 +306,13 @@ fn render_retrieved(
             "total_chars": total_chars,
             "returned_chars": body.chars().count(),
             "matched_lines": matched_lines,
-            "truncated": truncated,
+            "truncated": next_offset.is_some() && mode != "query",
+            "next_offset": next_offset,
             "mode": mode,
             "content": body,
         }),
         duration_ms,
     )
-}
-
-/// First `cap` characters of `s` on a char boundary.
-fn head(s: &str, cap: usize) -> String {
-    match s.char_indices().nth(cap) {
-        Some((idx, _)) => s[..idx].to_string(),
-        None => s.to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -588,6 +575,46 @@ mod tests {
         assert_eq!(out.output["tool"], "datadog.incidents_get");
         assert_eq!(out.output["mode"], "query");
         assert!(out.output["content"].as_str().unwrap().contains("S3 creds"));
+    }
+
+    #[tokio::test]
+    async fn a_blob_past_the_hard_cap_is_read_whole_through_its_offsets() {
+        let text: String = (0..7_000).map(|i| format!("diff line {i:05}\n")).collect();
+        let handle = stage_scoped(
+            "page-agent",
+            "page-sess",
+            "github.pr_diff",
+            serde_json::json!(text),
+        );
+        let tool = RetrieveTool::new(Arc::new(InMemorySessionStore::new()));
+        let mut read = String::new();
+        let mut offset = Some(0u64);
+        while let Some(from) = offset {
+            let out = CURRENT_AGENT_ID
+                .scope(
+                    "page-agent".to_string(),
+                    CURRENT_SESSION_ID.scope(
+                        "page-sess".to_string(),
+                        tool.execute(serde_json::json!({
+                            "handle": handle,
+                            "offset": from,
+                            "max_chars": HARD_MAX_CHARS,
+                        })),
+                    ),
+                )
+                .await
+                .unwrap();
+            assert!(out.success, "{:?}", out.error);
+            read.push_str(out.output["content"].as_str().unwrap());
+            assert_eq!(
+                out.output["truncated"],
+                out.output["next_offset"].is_u64(),
+                "truncated while more is left"
+            );
+            offset = out.output["next_offset"].as_u64();
+        }
+        assert!(text.len() > 4 * HARD_MAX_CHARS);
+        assert_eq!(read, text);
     }
 
     #[tokio::test]

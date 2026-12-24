@@ -2369,31 +2369,48 @@ impl Session {
             as u32
     }
 
-    /// Cuts the replayed messages, the largest first, to the one level that
-    /// brings their tokens within `budget` ([`clip_level`]), so a prompt
-    /// with `reserved` fits `limit` by its estimate however few messages
-    /// hold its bulk; how many it cut. Everything but a cut message's
-    /// content and tokens stays as it was, and nothing is cut when the
-    /// reserved context alone fills `limit`: no cut could make room.
+    /// Cuts the replayed person's and agent's messages, the largest first,
+    /// to the one level that brings their tokens within the budget
+    /// ([`clip_level`]), so a prompt with `reserved` fits `limit` by its
+    /// estimate however few messages hold its bulk; how many it cut.
+    /// Everything but a cut message's content and tokens stays as it was.
+    /// The person's latest message is never cut: it is the turn's own
+    /// question, which the model is given whole whatever is stored. Nothing
+    /// is cut when it and the reserved context alone fill `limit`: no cut
+    /// could make room.
     pub fn fit_within(&mut self, limit: u32, reserved: ReservedContext) -> usize {
-        if reserved.total() >= limit {
-            return 0;
-        }
-        let budget = self.message_budget(limit, reserved);
+        let latest = self
+            .messages
+            .iter()
+            .rposition(|m| m.is_replayed() && m.role == MessageRole::User);
+        let cuttable = |at: usize, m: &SessionMessage| {
+            m.is_replayed()
+                && matches!(m.role, MessageRole::User | MessageRole::Assistant)
+                && Some(at) != latest
+        };
         let sizes: Vec<u32> = self
             .messages
             .iter()
-            .filter(|m| m.is_replayed())
-            .map(|m| m.tokens)
+            .enumerate()
+            .filter(|(at, m)| cuttable(*at, m))
+            .map(|(_, m)| m.tokens)
             .collect();
-        let Some(level) = clip_level(&sizes, budget) else {
+        let whole = self
+            .non_system_message_tokens()
+            .saturating_sub(sizes.iter().sum());
+        let budget = self.message_budget(limit, reserved);
+        if whole >= budget {
+            return 0;
+        }
+        let Some(level) = clip_level(&sizes, budget - whole) else {
             return 0;
         };
         let cut = self
             .messages
             .iter_mut()
-            .filter(|m| m.is_replayed() && m.tokens > level)
-            .fold(0, |cut, m| {
+            .enumerate()
+            .filter(|(at, m)| cuttable(*at, m) && m.tokens > level)
+            .fold(0, |cut, (_, m)| {
                 m.clip_to(level);
                 cut + 1
             });
@@ -11315,6 +11332,7 @@ mod tests {
         });
         session.push_message(shown.clone());
         session.add_user_message(&"m".repeat(800_000), Some("ext-1"));
+        session.add_user_message("and the PRs?", None);
         let before = session.clone();
         let reserved = ReservedContext {
             system_prompt_tokens: 5_000,
@@ -11327,7 +11345,7 @@ mod tests {
         assert!(session.compaction_pressure_tokens(reserved) <= 50_000);
         let ids = |s: &Session| s.messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(&session), ids(&before), "every message stays, in order");
-        for at in [0, 1, 3, 4, 5] {
+        for at in [0, 1, 3, 4, 5, 7] {
             assert_eq!(
                 session.messages[at], before.messages[at],
                 "message {at} is kept whole"
@@ -11361,8 +11379,34 @@ mod tests {
     }
 
     #[test]
+    fn the_persons_latest_message_is_never_cut() {
+        let mut session = Session::new("desk", "u", "boss");
+        session.add_user_message(&"o".repeat(40_000), None);
+        session.add_assistant_message("done", 1);
+        session.add_user_message(&"n".repeat(200_000), Some("ext-latest"));
+        session.add_assistant_message(&"a".repeat(8_000), 2_000);
+        let latest = session.messages[2].clone();
+
+        assert_eq!(session.fit_within(52_000, ReservedContext::default()), 2);
+        assert_eq!(
+            session.messages[2], latest,
+            "kept whole, though the largest"
+        );
+        assert!(session.compaction_pressure_tokens(ReservedContext::default()) <= 52_000);
+
+        let fitted = session.clone();
+        assert_eq!(
+            session.fit_within(40_000, ReservedContext::default()),
+            0,
+            "it alone past the limit leaves nothing a cut could make room for"
+        );
+        assert_eq!(session.messages, fitted.messages);
+    }
+
+    #[test]
     fn fitting_within_a_limit_weighs_messages_as_the_threshold_does() {
         let mut session = session_with_message_tokens(40_000);
+        session.add_user_message("and now?", None);
         session.record_estimate_calibration(80_000, ReservedContext::default());
         assert!(session.estimate_calibration() > 1.2);
         assert_eq!(session.fit_within(30_000, ReservedContext::default()), 1);

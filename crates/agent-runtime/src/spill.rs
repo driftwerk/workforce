@@ -197,7 +197,10 @@ pub fn capped_tool_output(
     )
     .increment(1);
     staged.unwrap_or_else(|| {
-        let cut = cut_to(&output_str, most);
+        let cut = cut_to(
+            &crate::security::external_content::tokenize_for_egress(&output_str, tool_name),
+            most,
+        );
         let output = match estimate_json_bytes(&output) <= most {
             true => output,
             false => Value::String(cut.clone()),
@@ -207,7 +210,8 @@ pub fn capped_tool_output(
 }
 
 /// `text` cut to at most `most` bytes, its head kept and its whole length
-/// said.
+/// said. Credentials are tokenised before it comes here, so none is cut
+/// into a prefix no pattern knows.
 fn cut_to(text: &str, most: usize) -> String {
     let note = format!(
         "\n… [cut: the result was {} bytes; narrow the call to read the rest]",
