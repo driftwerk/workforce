@@ -737,6 +737,7 @@ impl Desk {
                 hop: m.hop,
                 preference: None,
                 outside: None,
+                desks_words: false,
             };
             let (engine, dialog, mark) = {
                 let st = self.0.state.lock();

@@ -14,6 +14,7 @@ use workforce_desk::board::TicketState;
 use workforce_desk::charge::How;
 use workforce_desk::crew::{self, By, Kind, Party};
 use workforce_desk::engine::{self, Deliver, View};
+use workforce_desk::given::Giver;
 use workforce_desk::mode::Mode;
 use workforce_desk::model::{Engine, NewSession, Origin, SessionState, SessionView};
 use workforce_desk::scope::Seen;
@@ -725,10 +726,9 @@ pub(super) fn charge_plain(e: workforce_desk::DeskError) -> String {
         | workforce_desk::DeskError::Invalid(why)
         | workforce_desk::DeskError::NotHeld(why)
         | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
-        e
-        @ (workforce_desk::DeskError::CrossesBoss | workforce_desk::DeskError::TooLong { .. }) => {
-            e.to_string()
-        }
+        e @ (workforce_desk::DeskError::AskedAnew
+        | workforce_desk::DeskError::CrossesBoss
+        | workforce_desk::DeskError::TooLong { .. }) => e.to_string(),
         workforce_desk::DeskError::NotFound => "That session isn’t there any more.".into(),
         workforce_desk::DeskError::Internal(e) => {
             tracing::warn!(error = %e, "a charge failed");
@@ -808,10 +808,9 @@ pub(super) fn board_plain(e: workforce_desk::DeskError) -> String {
         | workforce_desk::DeskError::Invalid(why)
         | workforce_desk::DeskError::NotHeld(why)
         | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
-        e
-        @ (workforce_desk::DeskError::CrossesBoss | workforce_desk::DeskError::TooLong { .. }) => {
-            e.to_string()
-        }
+        e @ (workforce_desk::DeskError::AskedAnew
+        | workforce_desk::DeskError::CrossesBoss
+        | workforce_desk::DeskError::TooLong { .. }) => e.to_string(),
         workforce_desk::DeskError::NotFound => "That ticket isn’t there any more.".into(),
         workforce_desk::DeskError::Internal(e) => {
             tracing::warn!(error = %e, "a board change failed");
@@ -2340,6 +2339,9 @@ impl CrewHub {
                 reply_to,
             } => {
                 let name = self.session_name(*s);
+                // A boss's words go in as the person's once they say yes.
+                let accepted = by.party.kind == crew::PartyKind::You && by.suggestion_id.is_some();
+                let words = accepted.then_some(Giver::Agent);
                 let sender = match by.party.kind {
                     crew::PartyKind::Manager => workforce_desk::LineSender::Overseer(by),
                     // The person, saying yes to a suggestion.
@@ -2356,6 +2358,7 @@ impl CrewHub {
                 };
                 match (reply_to, order.answers) {
                     (Some(ask), _) => {
+                        let sender = sender.in_words_of(words);
                         let answer = apart(|| d.line_answer(*ask, sender, message.clone()))
                             .await
                             .map_err(line)?;
@@ -2371,9 +2374,9 @@ impl CrewHub {
                     // stale once it asks something else, never sent as a
                     // plain message in its place.
                     (None, Some(turn)) => {
-                        let sent = apart(|| {
+                        let answered = apart(|| {
                             d.line_send_with(
-                                sender,
+                                sender.in_words_of(words),
                                 workforce_desk::line::Send::Answer {
                                     to: *s,
                                     text: message.clone(),
@@ -2383,7 +2386,7 @@ impl CrewHub {
                             )
                         })
                         .await;
-                        let (answer, _) = match sent {
+                        let (answer, _) = match answered {
                             Err(workforce_desk::LineError::Refused(
                                 workforce_desk::line::Refusal::Passed,
                             )) => {
@@ -2392,7 +2395,7 @@ impl CrewHub {
                                 super::picture::STALE
                             ))
                             }
-                            sent => sent.map_err(line)?,
+                            answered => answered.map_err(line)?,
                         };
                         let (said, delivery) = apart(|| {
                             self.nudge_said(&name, "answered", &answer, None, order.conversing)
@@ -2408,7 +2411,7 @@ impl CrewHub {
                         let urgency = super::urgent::of(order, &sender);
                         let (told, rushed) = apart(|| {
                             d.line_send_with(
-                                sender,
+                                sender.in_words_of(words),
                                 workforce_desk::line::Send::Tell {
                                     to: workforce_desk::line::Target::Session(*s),
                                     text: message.clone(),
@@ -2462,8 +2465,9 @@ impl CrewHub {
                     (true, true) => Decision::AllowForSession,
                     _ => Decision::Allow,
                 };
+                let judged = self.phone_judged(&by.party.id, *session, *approval)?;
                 let v = d
-                    .decide(*session, *approval, decision, Some(by))
+                    .decide_judged(*session, *approval, decision, Some(by), judged.as_ref())
                     .map_err(|e| answer_refused(e).unwrap_or_else(plain))?;
                 Ok(match (order.always, offered) {
                     (true, true) => format!("allowed {} and what is like it for the rest of the session", v.label()),

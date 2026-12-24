@@ -1005,7 +1005,7 @@ impl Desk {
                 new,
                 Some(id),
                 None,
-                Some(by.clone()),
+                Some(by.clone().in_desks_words()),
                 r.folder_chosen,
                 false,
             )
@@ -1066,7 +1066,8 @@ impl Desk {
             })
             .await?;
         let prompt = brief::short_prompt(c.r.engine, named(&c.r), true, tools);
-        match self.resume(back.id, Some(prompt), Some(by.clone())).await {
+        let by = by.clone().in_desks_words();
+        match self.resume(back.id, Some(prompt), Some(by)).await {
             Ok(view) => Ok(view),
             Err(e) => {
                 if let Err(undo) = self.0.store.restore_lineage(back.id, was.as_ref()).await {

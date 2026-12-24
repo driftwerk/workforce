@@ -86,6 +86,8 @@ pub mod def_cmd;
 pub mod desk_knows;
 pub use workforce_hub_core::def_write_auth;
 #[cfg(feature = "postgres")]
+pub(crate) mod desk_appearance;
+#[cfg(feature = "postgres")]
 pub mod desk_floor;
 pub mod edge_memory_move;
 pub mod effective_settings;

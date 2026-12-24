@@ -222,6 +222,7 @@ async fn a_tickets_history_is_the_persons_only_where_they_or_their_bosses_change
             hop: 0,
             preference: None,
             outside: None,
+            desks_words: false,
         };
         let to = |state| workforce_desk::Move {
             state,

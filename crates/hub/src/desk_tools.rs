@@ -171,6 +171,7 @@ fn caller(id: &str) -> Option<By> {
         hop: 0,
         preference: None,
         outside: None,
+        desks_words: false,
     })
 }
 
@@ -315,12 +316,12 @@ impl DeskTool {
             Verb::Approve => {
                 let i: ApproveInput = parse(input)?;
                 // What Codex asks is to leave its sandbox: the person's alone.
-                let codex = d
+                let asked = d
                     .view(i.session_id)
                     .ok()
                     .and_then(|v| v.pending)
-                    .is_some_and(|p| p.id == i.approval_id && !p.choices.is_empty());
-                if codex {
+                    .filter(|p| p.id == i.approval_id);
+                if asked.as_ref().is_some_and(|p| !p.choices.is_empty()) {
                     return Err(DeskError::Invalid(
                         "Codex's requests are the person's to answer: tell them in Desk".into(),
                     ));
@@ -330,7 +331,14 @@ impl DeskTool {
                 } else {
                     Decision::Deny
                 };
-                out(d.decide(i.session_id, i.approval_id, decision, caller(&self.agent))?)
+                let judged = asked.and_then(|p| p.request).filter(|_| i.allow);
+                out(d.decide_judged(
+                    i.session_id,
+                    i.approval_id,
+                    decision,
+                    caller(&self.agent),
+                    judged.as_ref(),
+                )?)
             }
             Verb::Stop => {
                 let i: IdInput = parse(input)?;

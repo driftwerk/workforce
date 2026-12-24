@@ -1,5 +1,6 @@
 //! `/api/desk/phones/offers`: pairing a phone, for Desk's Settings, and
-//! whether the relay phones come through is connected. Only the hub holder's
+//! `/api/desk/phones/relay`: which relay phones come through, and whether it
+//! is connected. Only the hub holder's
 //! own Desk lets a phone in: no sign-in and no other device of theirs. Any
 //! copy of the hub answers these: the one connected to the relay has the
 //! phone, and the offer's row is what they share.
@@ -18,19 +19,20 @@ use uuid::Uuid;
 use workforce_desk::api::TokenQuery;
 use workforce_desk::phone_api::{at_desk, holder};
 use workforce_desk::phone_store::{
-    Allow, LinkState, NoRoom, OfferNow, OfferState, ANOTHER_CODE, STARTED_AGAIN,
+    Allow, LinkState, NoRoom, OfferNow, OfferState, RelayChoice, RelayUnread, ANOTHER_CODE,
+    RELAY_CHANGED, STARTED_AGAIN,
 };
 use workforce_desk::{Authorize, DeskStore};
 use workforce_phone_link::envelope::{Reason, RelayAddress};
 use workforce_phone_link::Secret;
 
 use super::keys::{HubKeys, Kept, Place};
-use super::link::{named, NoRelay, KEYS_UNREAD, NO_KEYS};
+use super::link::{in_force, named, Configured, NoRelay, KEYS_UNREAD, NO_KEYS};
 use super::DeskPhones;
 
 pub(super) struct Pairing {
     pub(super) phones: Arc<DeskPhones>,
-    pub(super) relay: Result<RelayAddress, NoRelay>,
+    pub(super) configured: Configured,
     pub(super) auth: Arc<dyn Authorize>,
     /// How long the relay has to take an offer.
     pub(super) ready_within: Duration,
@@ -41,12 +43,12 @@ type Q = Query<TokenQuery>;
 
 pub(crate) fn router(
     phones: Arc<DeskPhones>,
-    relay: Result<RelayAddress, NoRelay>,
+    configured: Configured,
     auth: Arc<dyn Authorize>,
 ) -> Router {
     served(Pairing {
         phones,
-        relay,
+        configured,
         auth,
         ready_within: Duration::from_secs(15),
     })
@@ -54,7 +56,7 @@ pub(crate) fn router(
 
 pub(super) fn served(pairing: Pairing) -> Router {
     Router::new()
-        .route("/api/desk/phones/relay", get(relay))
+        .route("/api/desk/phones/relay", get(relay).put(choose))
         .route("/api/desk/phones/offers", get(open).post(offer))
         .route("/api/desk/phones/offers/{id}", get(state))
         .route("/api/desk/phones/offers/{id}/allow", post(allow))
@@ -74,15 +76,21 @@ pub(super) struct Refused {
 const NO_RELAY: Refused = Refused {
     status: StatusCode::CONFLICT,
     code: "no_relay",
-    said: "This computer has no relay set, so a phone can't reach it. Set `relay` under \
-           `[desk.phones]` in its settings.",
+    said: "This computer has no relay, so a phone can't reach it. Choose one in Settings.",
     retry_in: None,
 };
 const BAD_RELAY: Refused = Refused {
     status: StatusCode::CONFLICT,
     code: "bad_relay",
-    said: "What is set as this computer's relay can't be one. `relay` under `[desk.phones]` has \
-           to be its `https` address, as in `https://relay.example.com`.",
+    said: "What is set as this computer's relay can't be one. Choose another in Settings, or \
+           correct `relay` under `[desk.phones]`, as in `https://relay.example.com`.",
+    retry_in: None,
+};
+const BAD_ADDRESS: Refused = Refused {
+    status: StatusCode::BAD_REQUEST,
+    code: "bad_relay",
+    said: "That can't be a relay's address. It is `https://` and a host, with nothing after it, \
+           as in `https://relay.example.com`.",
     retry_in: None,
 };
 const TOO_MANY_CODES: Refused = Refused {
@@ -140,8 +148,8 @@ const RELAY_TOO_MANY: Refused = Refused {
 const RELAY_NOT_ACCEPTED: Refused = Refused {
     status: StatusCode::SERVICE_UNAVAILABLE,
     code: "relay_not_accepted",
-    said: "The relay didn't accept this computer. Check that `relay` under `[desk.phones]` is the \
-           address the relay goes by.",
+    said: "The relay didn't accept this computer. Check that its address here is the one the \
+           relay goes by.",
     retry_in: None,
 };
 const RELAY_FULL: Refused = Refused {
@@ -154,6 +162,13 @@ const UNAVAILABLE: Refused = Refused {
     status: StatusCode::SERVICE_UNAVAILABLE,
     code: "unavailable",
     said: "Desk couldn't read or keep what it needs for this. Try again.",
+    retry_in: None,
+};
+const RELAY_UNREAD: Refused = Refused {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    code: "relay_unread",
+    said: "Which relay was chosen for this computer can't be read, so no phone can reach it. \
+           Choose one again in Settings.",
     retry_in: None,
 };
 const NO_OFFER: Refused = Refused {
@@ -239,7 +254,10 @@ fn not_ready(link: LinkState) -> Refused {
 impl From<eyre::Report> for Refused {
     fn from(why: eyre::Report) -> Self {
         tracing::warn!(error = %format!("{why:#}"), "pairing a phone failed");
-        UNAVAILABLE
+        match why.is::<RelayUnread>() {
+            true => RELAY_UNREAD,
+            false => UNAVAILABLE,
+        }
     }
 }
 
@@ -318,6 +336,11 @@ fn why_ended(reason: &str) -> (&'static str, &'static str) {
             STARTED_AGAIN,
             "This computer's phones were started again. Make a new code.",
         )
+    } else if reason == RELAY_CHANGED {
+        (
+            RELAY_CHANGED,
+            "This computer's relay was changed. Make a new code.",
+        )
     } else if was(Reason::UpdatePhone) {
         (
             "updatePhone",
@@ -382,8 +405,15 @@ impl Pairing {
         place.make(replaces).await.map_err(unread)
     }
 
+    async fn relay(&self) -> Result<RelayAddress, Refused> {
+        Ok(in_force(
+            &self.store().phone_relay().await?,
+            &self.configured,
+        )?)
+    }
+
     async fn offer(&self, person: &str, start_again: bool) -> Result<serde_json::Value, Refused> {
-        let relay = self.relay.as_ref().map_err(|why| *why)?;
+        self.relay().await?;
         let keys = self.keys(start_again).await?;
         let room = keys.room()?;
         if let Some(why) = self.store().phones_no_room(person).await? {
@@ -393,14 +423,17 @@ impl Pairing {
         let offer = self.store().phone_offer_put(person, &secret).await?;
         let offer = offer.ok_or(TOO_MANY_CODES)?;
         let taken = match tokio::time::timeout(self.ready_within, self.taken(offer.id)).await {
-            Ok(taken) => taken,
+            // Read only now: a relay chosen before the offer was taken is the
+            // one that took it, and one chosen since has ended it.
+            Ok(Ok(seconds)) => self.relay().await.map(|relay| (seconds, relay)),
+            Ok(Err(why)) => Err(why),
             Err(_) => {
                 let link = self.store().phone_link().await;
                 Err(link.map_or(NOT_READY, not_ready))
             }
         };
-        let seconds_left = match taken {
-            Ok(seconds) => seconds,
+        let (seconds_left, relay) = match taken {
+            Ok(taken) => taken,
             Err(why) => {
                 self.store().phone_offer_decline(person, offer.id).await?;
                 return Err(why);
@@ -455,16 +488,25 @@ impl Pairing {
         }
     }
 
-    /// The relay, and what is wrong with the connection to it.
+    /// The relay and how it was chosen, what is wrong with the connection to
+    /// it, and how many phones another one would cut off.
     async fn link(&self) -> Result<serde_json::Value, Refused> {
+        let choice = self.store().phone_relay().await?;
+        let relay = in_force(&choice, &self.configured);
         let link = self.store().phone_link().await?;
-        let problem = match self.relay {
-            Ok(_) => link.problem.map(|problem| trouble(&problem).0),
-            Err(NoRelay::Unset) => None,
-            Err(NoRelay::Malformed) => Some("badAddress"),
+        let (problem, affected) = match relay {
+            Ok(_) => (
+                link.problem.map(|problem| trouble(&problem).0),
+                self.store().phones_in_all().await?,
+            ),
+            Err(NoRelay::Unset) => (None, 0),
+            Err(NoRelay::Malformed) => (Some("badAddress"), 0),
         };
         Ok(json!({
-            "relay": self.relay.as_ref().ok(),
+            "choice": json!(choice)["choice"],
+            "default": self.configured.as_ref().ok(),
+            "relay": relay.ok(),
+            "phonesAffected": affected,
             "connected": link.connected,
             "problem": problem,
             "retryInSeconds": link.retry_in,
@@ -478,6 +520,54 @@ async fn relay(
     Query(q): Q,
 ) -> Result<Json<serde_json::Value>, Response> {
     holder(&*s.auth, &h, &q).await?;
+    Ok(Json(s.link().await?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Choose {
+    choice: Which,
+    relay: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Which {
+    Default,
+    Off,
+    Own,
+}
+
+impl TryFrom<Choose> for RelayChoice {
+    type Error = Refused;
+
+    fn try_from(chosen: Choose) -> Result<Self, Refused> {
+        match chosen.choice {
+            Which::Default => Ok(Self::Default),
+            Which::Off => Ok(Self::Off),
+            // One at home or on this computer is as good as any: only the
+            // person's own Desk names it, and all the hub does with it is open
+            // a socket at a fixed path to whoever proves the name by TLS.
+            Which::Own => chosen
+                .relay
+                .and_then(|relay| relay.parse().ok())
+                .map(|relay| Self::Own { relay })
+                .ok_or(BAD_ADDRESS),
+        }
+    }
+}
+
+async fn choose(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    Json(choice): Json<Choose>,
+) -> Result<Json<serde_json::Value>, Response> {
+    s.at_desk(&h, &q).await?;
+    let choice = RelayChoice::try_from(choice)?;
+    let default = s.configured.as_ref().ok();
+    let kept = s.store().phone_relay_choose(&choice, default).await;
+    kept.map_err(Refused::from)?;
     Ok(Json(s.link().await?))
 }
 

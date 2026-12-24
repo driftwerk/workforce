@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::crew::{Counts, ItemQuestion, PartyKind};
 use crate::gist::{self, Doing, Gist, Happening, Paragraph, Said};
 use crate::model::{text_enum, Engine};
+use crate::shown_request::ShownRequest;
 
 /// Whose work a turn is: an agent's (any of its sessions) or one of Desk's
 /// Claude Code / Codex sessions on this hub.
@@ -135,8 +136,14 @@ pub enum Answer {
     rename_all_fields = "camelCase"
 )]
 pub enum DecideRef {
-    /// A Desk session's tool request.
-    Session { session_id: Uuid, approval_id: Uuid },
+    /// A Desk session's tool request; `revision`, of what a phone was shown
+    /// of it ([`ShownRequest::revision`]), which its Allow is held to.
+    Session {
+        session_id: Uuid,
+        approval_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
+    },
     /// An agent's prompt in its live turn.
     Prompt {
         agent_id: String,
@@ -163,6 +170,8 @@ pub enum DecideRef {
         session_id: Uuid,
         approval_id: Uuid,
         choices: Vec<crate::model::Decision>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
     },
     /// A breaker holding a session, an agent or a pool's new starts
     /// (`session:<id>`, `agent:<id>`, `pool:desk`, `pool:group:<id>`):
@@ -192,6 +201,27 @@ pub enum DecideRef {
     /// with nothing to answer it by here.
     #[serde(other)]
     Other,
+}
+
+impl DecideRef {
+    /// The session, its request, and the revision of it a phone was shown,
+    /// when that is what it decides.
+    pub fn of_session(&self) -> Option<(Uuid, Uuid, Option<&str>)> {
+        match self {
+            Self::Session {
+                session_id,
+                approval_id,
+                revision,
+            }
+            | Self::Codex {
+                session_id,
+                approval_id,
+                revision,
+                ..
+            } => Some((*session_id, *approval_id, revision.as_deref())),
+            _ => None,
+        }
+    }
 }
 
 /// A stretch of a turn that waited on the person: one per ask.
@@ -695,7 +725,57 @@ pub struct Need {
     /// are the main boss's, and one of a sealed group, which is no one's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boss: Option<String>,
+    /// On a phone's floor alone: allowing it there waits for Face ID.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_face_id: bool,
+    /// On a phone's floor alone: all a session's request asks to do. An
+    /// Allow says it was read by its revision, put in the need's `at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<ShownRequest>,
+    /// What a plan's need asks; none for any other need.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanAsk>,
 }
+
+impl Need {
+    /// A need with nothing more said of it.
+    pub fn new(
+        id: impl Into<String>,
+        kind: NeedKind,
+        who: Who,
+        ask: impl Into<String>,
+        since: DateTime<Utc>,
+        place: Place,
+        answer: Answer,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            who,
+            ask: ask.into(),
+            why: None,
+            options: None,
+            chose: None,
+            since,
+            place,
+            answer,
+            group: None,
+            boss: None,
+            needs_face_id: false,
+            request: None,
+            plan: None,
+        }
+    }
+}
+
+text_enum!(PlanAsk {
+    // To run it for the first time: Deny leaves it as proposed.
+    New => "new",
+    // To run it as changed since it was approved: Deny turns the change down.
+    Change => "change",
+    // To go on after its tickets kept failing to start: Deny leaves it paused.
+    Paused => "paused",
+});
 
 /// A question to the person its session went ahead without, waiting
 /// to be answered late or set aside.
@@ -955,38 +1035,34 @@ pub fn open_needs(turns: &[Turn]) -> Vec<Need> {
             .iter()
             .filter(|w| w.to.is_none())
             .map(move |w| Need {
-                id: format!("wait:{}:{}", t.id, w.key),
-                kind: match (&w.answer, &w.options) {
-                    (Answer::Reply, _) | (_, Some(_)) => NeedKind::Question,
-                    (Answer::Decide { .. } | Answer::Terminal, None) => NeedKind::Approval,
-                },
-                who: t.subject.who(&t.name),
-                ask: w.ask.clone(),
-                why: None,
                 options: w.options.clone(),
-                chose: None,
-                since: w.from,
-                place: t.place.clone(),
-                answer: w.answer.clone(),
-                group: None,
-                boss: None,
+                ..Need::new(
+                    format!("wait:{}:{}", t.id, w.key),
+                    match (&w.answer, &w.options) {
+                        (Answer::Reply, _) | (_, Some(_)) => NeedKind::Question,
+                        (Answer::Decide { .. } | Answer::Terminal, None) => NeedKind::Approval,
+                    },
+                    t.subject.who(&t.name),
+                    w.ask.clone(),
+                    w.from,
+                    t.place.clone(),
+                    w.answer.clone(),
+                )
             })
     });
     let questions = turns.iter().filter(|t| t.asking()).filter_map(|t| {
         let q = t.question.as_ref()?;
         Some(Need {
-            id: format!("question:{}", t.id),
-            kind: NeedKind::Question,
-            who: t.subject.who(&t.name),
-            ask: q.text.clone(),
-            why: None,
             options: q.options.clone(),
-            chose: None,
-            since: t.ended_at.unwrap_or(t.started_at),
-            place: t.place.clone(),
-            answer: Answer::Reply,
-            group: None,
-            boss: None,
+            ..Need::new(
+                format!("question:{}", t.id),
+                NeedKind::Question,
+                t.subject.who(&t.name),
+                q.text.clone(),
+                t.ended_at.unwrap_or(t.started_at),
+                t.place.clone(),
+                Answer::Reply,
+            )
         })
     });
     longest_waiting(waits.chain(questions).collect())
@@ -1435,6 +1511,7 @@ mod tests {
             at: DecideRef::Session {
                 session_id: Uuid::nil(),
                 approval_id: Uuid::nil(),
+                revision: None,
             },
         }
     }
@@ -1935,24 +2012,19 @@ mod tests {
 
     #[test]
     fn needs_have_the_wire_shape_desk_reads() {
-        let need = Need {
-            id: "wait:t:a".into(),
-            kind: NeedKind::Approval,
-            who: Subject::Session {
+        let need = Need::new(
+            "wait:t:a",
+            NeedKind::Approval,
+            Subject::Session {
                 id: Uuid::nil(),
                 engine: Engine::Claude,
             }
             .who("auth-fix"),
-            ask: "Run npm test?".into(),
-            why: None,
-            options: None,
-            chose: None,
-            since: at("2026-10-29T16:30:00Z"),
-            place: Place::Session,
-            answer: decide(),
-            group: None,
-            boss: None,
-        };
+            "Run npm test?",
+            at("2026-10-29T16:30:00Z"),
+            Place::Session,
+            decide(),
+        );
         let nil = Uuid::nil().to_string();
         assert_eq!(
             serde_json::to_value(&need).unwrap(),

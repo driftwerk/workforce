@@ -652,10 +652,10 @@ async fn a_card_desks_looks_make_for_it_is_its_own_row_and_its_answer_comes_back
 
         b.crew.accept(&card).await.unwrap();
         let line = b.d.line_thread(s.id, None, None).await.unwrap();
-        assert!(
-            line.iter().any(|m| m.text.contains("Run the tests.")),
-            "done as the person's own"
-        );
+        let told = line.iter().find(|m| m.text.contains("Run the tests."));
+        let told = told.expect("done as the person's own");
+        let kept = b.d.store().line_message(told.id).await.unwrap().unwrap();
+        assert_eq!(kept.words, Some(workforce_desk::given::Giver::Agent));
         card.state = SuggestionState::Done;
         b.crew.card_answered(&card).await;
         let [told]: [NewNotice; 1] = b

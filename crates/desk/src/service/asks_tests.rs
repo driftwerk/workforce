@@ -410,6 +410,7 @@ fn waiting(r: &SessionRecord, key: &str, at: chrono::DateTime<Utc>) -> Turn {
                 at: floor::DecideRef::Session {
                     session_id: r.id,
                     approval_id: Uuid::new_v4(),
+                    revision: None,
                 },
             },
             options: None,
@@ -952,6 +953,7 @@ async fn only_its_own_boss_clears_a_prompt_its_terminal_shows() {
             hop: 0,
             preference: None,
             outside: None,
+            desks_words: false,
         };
         d.interrupt(s.id, Some(agent.clone()))
             .expect_err("an agent clears nothing");

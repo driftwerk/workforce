@@ -122,6 +122,7 @@ async fn a_proposed_plan_waits_in_backlog_for_the_persons_approval() {
         let needs = d.plan_needs();
         assert_eq!(needs.len(), 1);
         assert_eq!(needs[0].id, format!("plan:{}", plan.id));
+        assert_eq!(needs[0].plan, Some(crate::floor::PlanAsk::New));
         assert_eq!(
             needs[0].answer,
             Answer::Decide {
@@ -335,6 +336,7 @@ async fn the_boss_keeps_a_running_plan_current_and_asks_before_changing_its_scop
             "{}",
             needs[0].ask
         );
+        assert_eq!(needs[0].plan, Some(crate::floor::PlanAsk::Change));
 
         let approved = d.approve_plan(id, 3, &By::you()).await.unwrap();
         assert_eq!(approved.tickets.len(), 3);
