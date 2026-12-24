@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use uuid::Uuid;
 use workforce_phone_link::envelope::{
-    challenge_message, ConnectionNo, FromComputer, Nonce, PassHash, Reason, ToComputer,
+    challenge_message, text, ConnectionNo, FromComputer, Nonce, PassHash, Reason, ToComputer,
 };
 use workforce_phone_link::{RoomId, Who};
 
