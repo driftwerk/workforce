@@ -597,7 +597,7 @@ mod tests {
     }
 
     /// A config whose cap never bites, for what staging alone does.
-    fn uncapped() -> SpillConfig {
+    pub(super) fn uncapped() -> SpillConfig {
         SpillConfig {
             max_inline_bytes: usize::MAX,
             ..SpillConfig::default()
@@ -1306,7 +1306,7 @@ mod majority_rule_tests {
 
 #[cfg(test)]
 mod contract_tests {
-    use super::tests::spill_scoped_on;
+    use super::tests::{spill_scoped_on, uncapped};
     use super::*;
     use crate::artifacts::store::install_test_global_store;
     use serde_json::json;
