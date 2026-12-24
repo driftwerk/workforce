@@ -125,7 +125,7 @@ pub(crate) async fn ask(
         person.unwrap_or(&row.requester_id),
         &row.agent_id,
         &row.tool_name,
-        view.connection.as_deref(),
+        super::grant::apart(row).or(view.connection.as_deref()),
         &place.key(&row.agent_id),
     );
     let Some(person) = person else {

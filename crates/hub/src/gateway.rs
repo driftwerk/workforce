@@ -655,6 +655,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             post(crate::approvals::decide::decision),
         )
         .route(
+            "/api/approvals/{request_id}/bank",
+            get(crate::approvals::bank::accounts).post(crate::approvals::bank::allow),
+        )
+        .route(
             "/api/approvals/decisions",
             post(crate::approvals::decide::decisions),
         )
@@ -1334,6 +1338,9 @@ fn desk_routes(state: Arc<GatewayState>) -> Router {
             // What each agent keeps sealed to the person: theirs to list
             // and forget.
             .merge(crate::sealed::routes::router(Arc::clone(&state)))
+            // The skills the person let read their bank: theirs to list and
+            // revoke.
+            .merge(crate::skill_bank::routes::router(Arc::clone(&state)))
             // The person's Library of feeds, widgets and apps, and the data
             // of the feeds on their screen.
             .merge(crate::library::routes::router(Arc::clone(&state)))
@@ -1890,6 +1897,10 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
             .flatten(),
         )
         .chain((deliveries && crate::sealed::installed().is_some()).then_some(crate::sealed::FEATURE))
+        .chain(
+            (deliveries && crate::skill_bank::installed().is_some())
+                .then_some(crate::skill_bank::FEATURE),
+        )
         .chain(
             (deliveries && crate::library::installed().is_some())
                 .then(|| {
