@@ -98,6 +98,7 @@ pub async fn told(state: &GatewayState, draft: &Draft, done: Done) {
                 ),
                 text,
                 at: draft.updated_at,
+                digest: None,
             };
             match bosses.store.record(&notice).await {
                 Ok(Some(_)) => bosses.bus.kick(conversation).await,
