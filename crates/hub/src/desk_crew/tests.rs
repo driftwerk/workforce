@@ -553,7 +553,7 @@ pub(crate) async fn hold_session(
     .await
 }
 
-struct Anyone;
+pub(crate) struct Anyone;
 
 #[async_trait::async_trait]
 impl Authorize for Anyone {

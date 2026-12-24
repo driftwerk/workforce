@@ -50,6 +50,7 @@ enum LinkFrame<'a> {
     CalendarsChanged,
     PipelinesChanged,
     TalksChanged,
+    AppearanceChanged,
     Pong,
 }
 
@@ -65,6 +66,7 @@ impl<'a> LinkFrame<'a> {
             | Self::ReadChanged { .. }
             | Self::NoticesChanged
             | Self::ChannelsChanged { .. }
+            | Self::AppearanceChanged
             | Self::Pong => true,
             Self::UsageChanged
             | Self::LibraryChanged
@@ -92,6 +94,7 @@ impl<'a> LinkFrame<'a> {
             DeskSignal::Calendars => Self::CalendarsChanged,
             DeskSignal::Pipelines => Self::PipelinesChanged,
             DeskSignal::Talks => Self::TalksChanged,
+            DeskSignal::Appearance => Self::AppearanceChanged,
         }
     }
 }
@@ -419,6 +422,16 @@ mod tests {
         );
         assert_eq!(heard(&theirs, &listener("person-2", true)), None);
         assert_eq!(heard(&hubs, &listener("person-1", true)), None);
+    }
+
+    #[test]
+    fn only_the_holders_links_hear_that_desks_theme_changed() {
+        let themed = BroadcastMessage::desk_signal(DeskSignal::Appearance, None);
+        assert_eq!(
+            heard(&themed, &listener("person-1", true)),
+            Some(serde_json::json!({ "type": "appearance_changed" }))
+        );
+        assert_eq!(heard(&themed, &listener("person-2", false)), None);
     }
 
     #[test]

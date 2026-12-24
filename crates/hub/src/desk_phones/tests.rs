@@ -39,7 +39,7 @@ use crate::desk_crew::deliver::theirs_mark;
 use crate::desk_crew::phone_said::Said;
 use crate::desk_crew::tests::{
     agent, desk, desk_at_home, desk_remembering, eventually, hold_session, hook, hook_url,
-    hub_with, new_session, write_config,
+    hub_with, new_session, write_config, Anyone,
 };
 use crate::desk_floor::Choice;
 
@@ -945,11 +945,79 @@ async fn a_phones_hub_link_is_served_in_memory_says_what_changed_and_ends_with_i
             Some(json!({ "type": "notices_changed" })),
             "its person's Needs you may have moved"
         );
+        let themed = BroadcastMessage::desk_signal(DeskSignal::Appearance, Some(&hub.person));
+        hub.phones.state.broadcast_tx.send(themed).unwrap();
+        assert_eq!(said().await, Some(json!({ "type": "appearance_changed" })));
         let removed = hub.other.store().phone_remove(&hub.person, id);
         assert!(removed.await.unwrap());
         assert_eq!(said().await, None, "removed elsewhere, its link ends");
         assert!(
             ws.send(Ws::text(r#"{"type":"ping"}"#)).await.is_err() || ws.next().await.is_none()
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_reads_the_theme_its_persons_desk_handed_over_and_sets_none() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let id = hub.paired(true).await;
+        let phone = hub.phones.connect(id).await.unwrap();
+        let app = hub.phones.router(&phone);
+        let path = "/api/desk/appearance";
+        let read = async || ask(&app, "GET", path, Value::Null).await;
+        assert_eq!(
+            read().await,
+            (StatusCode::OK, json!({ "appearance": null })),
+            "its app's own until Desk hands one over"
+        );
+
+        let night = json!({ "background": "#111210", "signal": "#C6F24E", "overrides": {} });
+        let day = json!({
+            "background": "#F7F7F2",
+            "signal": "#3F7A12",
+            "text": "#161714",
+            "overrides": { "shadow": "#00000059" },
+        });
+        let system = json!({ "chosen": null, "night": night, "day": day });
+        let chosen = json!({ "chosen": day, "night": night, "day": day });
+        let mut named = chosen.clone();
+        named["chosen"]["name"] = json!("Moss, for Acme");
+        named["chosen"]["fonts"] = json!({ "ui": "Inter" });
+
+        let mut pushed = crate::session_push::subscribe_for_tests();
+        let theirs = hub.phones.desk_routes(Arc::new(Anyone));
+        for (handed, kept) in [(&system, &system), (&named, &chosen)] {
+            let (status, said) = ask(&theirs, "PUT", path, handed.clone()).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
+            assert_eq!(
+                read().await,
+                (StatusCode::OK, json!({ "appearance": kept })),
+                "its colours and nothing else"
+            );
+        }
+        let (status, _) = ask(&theirs, "PUT", path, chosen.clone()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let mut signals = 0;
+        while let Ok(frame) = pushed.try_recv() {
+            signals += usize::from(frame.msg_type == "appearance_changed");
+        }
+        assert_eq!(signals, 2, "one a change, none for the same again");
+
+        let mut bad = system.clone();
+        bad["night"]["background"] = json!("url(//x.example)");
+        let (status, _) = ask(&theirs, "PUT", path, bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let its_own = crate::desk_appearance::router(hub.phones.desk.clone(), Arc::new(phone));
+        for app in [&app, &its_own] {
+            let (status, _) = ask(app, "PUT", path, system.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(
+            read().await,
+            (StatusCode::OK, json!({ "appearance": chosen }))
         );
     })
     .await;

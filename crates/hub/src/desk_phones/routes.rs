@@ -61,6 +61,7 @@ const ROUTES: &[Route] = &[
     // Read sessions, conversations, agents and Needs you; send sessions messages; answer;
     // stop a turn; watch a terminal; talk.
     always("GET", "/api/agents"),
+    always("GET", "/api/desk/appearance"),
     always("GET", "/api/desk/conversations"),
     always("GET", "/api/desk/conversations/{agent}"),
     always("PUT", "/api/desk/conversations/{agent}/read"),
@@ -144,6 +145,7 @@ const ROUTES: &[Route] = &[
     never("POST", "/api/desk/agents/{agent}/speech"),
     never("GET", "/api/desk/allows"),
     never("DELETE", "/api/desk/allows/{id}"),
+    never("PUT", "/api/desk/appearance"),
     never("GET", "/api/desk/assignments"),
     never("POST", "/api/desk/assignments/{id}/close"),
     never("POST", "/api/desk/assignments/{id}/release"),

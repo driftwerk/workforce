@@ -80,12 +80,13 @@ impl DeskPhones {
     pub(crate) fn desk_routes(&self, auth: Arc<dyn Authorize>) -> Router {
         workforce_desk::router(
             self.desk.clone(),
-            auth,
+            Arc::clone(&auth),
             Arc::clone(&self.realtime),
             Arc::clone(&self.speech),
             Arc::clone(&self.accounts),
             Arc::clone(&self.crew),
         )
+        .merge(crate::desk_appearance::router(self.desk.clone(), auth))
     }
 
     /// The phone `id`, connected now, or why it isn't let in. Drop it, and
