@@ -117,6 +117,33 @@ pub(crate) fn deny_all() -> std::sync::Arc<dyn Authorize> {
     std::sync::Arc::new(Fixed(Err(StatusCode::UNAUTHORIZED)))
 }
 
+/// A phone of `person`'s paired in `store`.
+pub(crate) async fn paired_phone(
+    store: &crate::store::DeskStore,
+    person: &str,
+    may_run: bool,
+) -> crate::phone_store::Phone {
+    use crate::phone_store::NewPhone;
+    use workforce_phone_link::{LinkKeys, Secret};
+    let offer = store
+        .phone_offer_put(person, &Secret::generate())
+        .await
+        .unwrap();
+    store.phone_offer_claim(offer.id).await.unwrap();
+    let new = NewPhone {
+        name: "Pocket".into(),
+        link_key: LinkKeys::generate().unwrap().public(),
+        approval_key: None,
+        pass: Secret::generate(),
+        may_run,
+    };
+    store
+        .phone_pair(person, offer.id, &new)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
 /// Options for a desk whose CLIs never run.
 pub(crate) fn options(dir: &std::path::Path) -> crate::service::Options {
     crate::service::Options {

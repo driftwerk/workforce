@@ -42,7 +42,7 @@ async fn caller(
     token: Option<&str>,
     agent: &str,
 ) -> Result<(Owner, Arc<SealedMemory>), ConversationError> {
-    let conversations = HubConversations(Arc::clone(state));
+    let conversations = HubConversations::new(Arc::clone(state));
     let identity = conversations.person(headers, token).await?;
     let service = conversations.agent(agent)?;
     let memory = super::installed().ok_or_else(|| {

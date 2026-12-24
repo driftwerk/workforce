@@ -31,13 +31,13 @@ pub(crate) struct Unread {
 /// next turn's, each under an id a Desk can know it by (the client's, else
 /// one of the hub's); anywhere else (a room, a chat that isn't Desk's) they
 /// are kept as the turn always kept them. Notices a boss's runner gave the
-/// turn are neither: the runner gives them again.
+/// turn are neither, nor is what the person said from a phone: whoever gave
+/// them to the turn gives them again.
 pub(crate) fn unread_plan(desk: Option<&DeskTurnContext>, unread: Vec<Heard>) -> Unread {
     let unread = unread.into_iter().filter(|heard| {
-        !heard
-            .external_id
-            .as_deref()
-            .is_some_and(crate::boss::inbox::is_given)
+        !heard.external_id.as_deref().is_some_and(|id| {
+            crate::boss::inbox::is_given(id) || crate::desk_crew::deliver::phone_of(id).is_some()
+        })
     });
     match desk {
         Some(desk) if matches!(desk.turn.place, DeskPlace::Dm { .. }) => Unread {

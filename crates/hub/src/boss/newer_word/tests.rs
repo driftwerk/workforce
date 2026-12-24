@@ -128,6 +128,7 @@ fn what_the_person_did_elsewhere_holds_only_an_action_on_that() {
         waited_at: None,
         wait_claimed_at: None,
         ended_well: None,
+        phone: None,
     };
     let s = "session:a".to_string();
     let other = [notice(NoticeKind::PersonElsewhere, Some("session:b"))];

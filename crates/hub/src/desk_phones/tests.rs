@@ -1,0 +1,866 @@
+//! A phone's routes as its link serves them: in memory, never on a port.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{to_bytes, Body};
+use axum::http::{Request, StatusCode};
+use futures::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::io::DuplexStream;
+use tokio_tungstenite::tungstenite::Message as Ws;
+use tokio_tungstenite::WebSocketStream;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+use uuid::Uuid;
+use workforce_agent::runner::{InjectedMessage, CURRENT_SESSION_ID};
+use workforce_common::channels::desk::DeskSignal;
+use workforce_common::channels::DESK_CHANNEL;
+use workforce_common::session::MessageRole;
+use workforce_common::settings::{AccessMode, AgentAccessConfig};
+use workforce_desk::floor::DecideRef;
+use workforce_desk::phone_store::NewPhone;
+use workforce_desk::store::build_pool;
+use workforce_identity::types::{Identity, IdentityRole, IdentityStatus};
+use workforce_phone_link::{LinkKeys, Secret};
+use workforce_postgres::test_support::with_test_pool;
+use workforce_postgres::PostgresPool;
+
+use super::*;
+use crate::agent_registry::AgentRegistry;
+use crate::approvals::store::{PendingApprovalStore, SqlitePendingApprovalStore};
+use crate::approvals::trust::testing::{Books, EXPLAIN};
+use crate::boss::store::{MemoryBossStore, NoticeKind, PauseWhy};
+use crate::boss::{BossKey, Bosses};
+use crate::broadcast::BroadcastMessage;
+use crate::desk_crew::deliver::theirs_mark;
+use crate::desk_crew::phone_said::Said;
+use crate::desk_crew::tests::{agent, desk, hold_session, hub_with, write_config};
+use crate::desk_floor::Choice;
+
+struct Hub {
+    phones: DeskPhones,
+    person: String,
+    /// Another copy of the hub's, on the same database.
+    other: Desk,
+    /// How many of its next looks at who a person is fail.
+    unknown: Arc<AtomicUsize>,
+    /// Scout's model.
+    _llm: wiremock::MockServer,
+}
+
+/// A hub running Desk with one agent, Scout, held by one person.
+async fn hub(pool: PostgresPool, dir: &std::path::Path) -> Hub {
+    hub_overseen(pool, dir, "").await
+}
+
+/// [`hub`], Scout overseeing as `oversight` says.
+async fn hub_overseen(pool: PostgresPool, dir: &std::path::Path, oversight: &str) -> Hub {
+    let (scout, _llm) = agent(dir, "scout", "Shipped.").await;
+    let bosses = (!oversight.is_empty()).then(|| {
+        write_config(&scout, oversight);
+        Bosses::local(Arc::new(MemoryBossStore::default()))
+    });
+    let state = Arc::try_unwrap(hub_with(&[scout], bosses))
+        .ok()
+        .expect("the hub's only handle");
+    let unknown = Arc::new(AtomicUsize::new(0));
+    let people = crate::boss_links::tests::Flaky {
+        inner: state.identity_store.clone().unwrap(),
+        fail: Arc::default(),
+        fails_by_id: Arc::clone(&unknown),
+    };
+    let state = Arc::new(GatewayState {
+        identity_store: Some(Arc::new(people)),
+        ..state
+    });
+    let person = Identity::new("Sam", IdentityRole::SystemAdmin);
+    state
+        .identity_store
+        .as_ref()
+        .unwrap()
+        .create(&person)
+        .unwrap();
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let other = desk(pool.clone(), &elsewhere).await;
+    let desk = desk(pool, dir).await;
+    let crew = crate::desk_crew::CrewHub::start(
+        Arc::clone(&state),
+        desk.clone(),
+        crate::desk_crew::Timing::default(),
+        CancellationToken::new(),
+    );
+    Hub {
+        phones: crate::desk_driver::served_with(&state, &Default::default(), desk, crew, None),
+        person: person.id.to_string(),
+        other,
+        unknown,
+        _llm,
+    }
+}
+
+impl Hub {
+    async fn paired(&self, may_run: bool) -> Uuid {
+        let store = self.other.store();
+        let secret = Secret::generate();
+        let offer = store.phone_offer_put(&self.person, &secret).await;
+        let offer = offer.unwrap().id;
+        store.phone_offer_claim(offer).await.unwrap();
+        let phone = NewPhone {
+            name: "Pocket".into(),
+            link_key: LinkKeys::generate().unwrap().public(),
+            approval_key: None,
+            pass: Secret::generate(),
+            may_run,
+        };
+        let paired = store.phone_pair(&self.person, offer, &phone).await.unwrap();
+        paired.unwrap().id
+    }
+}
+
+/// `app`'s answer to a request that carries the hub's own token every way
+/// one can be.
+async fn ask(app: &Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", "Bearer gateway-token")
+        .header("cookie", "token=gateway-token")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let answer = app.clone().oneshot(request).await.unwrap();
+    let status = answer.status();
+    let bytes = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_reaches_what_is_marked_for_it_as_its_person_and_nothing_else() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let id = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+
+        for path in [
+            "/api/desk/sessions",
+            "/api/desk/layout",
+            "/api/desk/needs-you",
+            "/api/desk/conversations",
+            "/api/desk/conversations?token=gateway-token",
+            "/api/desk/conversations/scout",
+        ] {
+            let (status, said) = ask(&app, "GET", path, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {said}");
+        }
+        let (status, agents) = ask(&app, "GET", "/api/agents", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(agents["agents"][0]["id"], "scout");
+        let (status, floor) = ask(&app, "GET", "/api/desk/floor", Value::Null).await;
+        assert_eq!(
+            (status, &floor["error"]),
+            (StatusCode::NOT_FOUND, &json!("no_floor")),
+            "let in: this hub keeps no floor"
+        );
+
+        let one = format!("/api/desk/phones/{id}");
+        for (method, path, body) in [
+            ("GET", "/api/desk/providers", Value::Null),
+            ("GET", "/api/desk/phones", Value::Null),
+            ("PATCH", one.as_str(), json!({ "mayRun": true })),
+            ("DELETE", one.as_str(), Value::Null),
+            ("PUT", "/api/desk/phones/may-run", json!({ "mayRun": true })),
+            ("POST", "/api/desk/run", json!({})),
+            ("GET", "/api/desk/none-such", Value::Null),
+            ("GET", "/api/desk//sessions", Value::Null),
+        ] {
+            let (status, said) = ask(&app, method, path, body).await;
+            assert_eq!(
+                (status, &said["code"]),
+                (StatusCode::FORBIDDEN, &json!("phone_not_allowed")),
+                "{method} {path}: {said}"
+            );
+        }
+        let start = json!({ "engine": "claude", "name": "s", "cwd": dir.path() });
+        let (status, said) = ask(&app, "POST", "/api/desk/sessions", start.clone()).await;
+        assert_eq!(
+            (status, &said["code"]),
+            (StatusCode::FORBIDDEN, &json!("phone_may_not_run"))
+        );
+
+        // Turned on through another copy of the hub: the next request goes by it.
+        hub.other
+            .store()
+            .phone_change(&hub.person, id, None, Some(true))
+            .await
+            .unwrap();
+        let (status, said) = ask(&app, "POST", "/api/desk/sessions", start).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+
+        let removed = hub.other.store().phone_remove(&hub.person, id);
+        assert!(removed.await.unwrap());
+        let (status, said) = ask(&app, "GET", "/api/desk/sessions", Value::Null).await;
+        assert_eq!(
+            (status, &said["code"]),
+            (StatusCode::FORBIDDEN, &json!("phone_removed"))
+        );
+        assert_eq!(
+            hub.phones.connect(id).await.err(),
+            Some(PhoneRefused::Removed)
+        );
+    })
+    .await;
+}
+
+impl Hub {
+    /// The person's messages in their DM with Scout, and Scout's replies.
+    fn dm(&self) -> Vec<(MessageRole, String, Option<String>)> {
+        let scout = self.phones.state.registry.get("scout").unwrap();
+        let dm = scout.sessions.find(DESK_CHANNEL, &self.person).unwrap();
+        dm.map(|dm| dm.messages)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| (m.role, m.content, m.external_id))
+            .collect()
+    }
+}
+
+const SAY: &str = "/api/desk/dm/scout/say";
+
+/// Whatever a phone may do, its person talks with their boss from it: kept
+/// once as theirs from that phone, and answered in the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_talks_with_their_boss_from_a_phone_that_may_run_nothing() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), "[oversight]\nenabled = true\n").await;
+        let phone = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let id = Uuid::new_v4();
+        let body = json!({ "id": id, "text": "How is the release going?" });
+        for _ in 0..2 {
+            let (status, said) = ask(&app, "POST", SAY, body.clone()).await;
+            assert_eq!((status, said), (StatusCode::OK, json!({ "kept": true })));
+        }
+        for _ in 0..500 {
+            if hub.dm().iter().any(|(_, said, _)| said == "Shipped.") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let dm = hub.dm();
+        let mark = theirs_mark(Some(phone), &id.to_string());
+        let theirs: Vec<_> = dm
+            .iter()
+            .filter(|(role, ..)| *role == MessageRole::User)
+            .collect();
+        assert_eq!(theirs.len(), 1, "{dm:?}");
+        assert_eq!(theirs[0].1, "How is the release going?");
+        assert_eq!(theirs[0].2.as_deref(), Some(mark.as_str()));
+        assert!(dm.iter().any(|(_, said, _)| said == "Shipped."), "{dm:?}");
+
+        for (path, text, refused) in [
+            (SAY, " ", StatusCode::BAD_REQUEST),
+            (SAY, "/new", StatusCode::FORBIDDEN),
+            ("/api/desk/dm/ghost/say", "hi", StatusCode::NOT_FOUND),
+        ] {
+            let body = json!({ "id": Uuid::new_v4(), "text": text });
+            let (status, said) = ask(&app, "POST", path, body).await;
+            assert_eq!(status, refused, "{path} {text:?}: {said}");
+        }
+        let long = json!({ "id": Uuid::new_v4(), "text": "a".repeat(20_001) });
+        assert_eq!(
+            ask(&app, "POST", SAY, long).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    })
+    .await;
+}
+
+/// A boss that runs as one conversation is given a phone's words as that
+/// phone's, once however often they are sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversing_boss_is_given_a_phones_words_as_that_phones() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let on = "[oversight]\nenabled = true\nruntime = \"conversation\"\n";
+        let hub = hub_overseen(pool, dir.path(), on).await;
+        let state = &hub.phones.state;
+        let scout = state.registry.get("scout").unwrap();
+        let dm = scout
+            .sessions
+            .get_or_create(DESK_CHANNEL, &hub.person, "scout")
+            .unwrap();
+        let conversation: Uuid = dm.id.parse().unwrap();
+        let store = Arc::clone(&state.boss.as_ref().unwrap().store);
+        store
+            .ensure(conversation, &BossKey::main("scout", &hub.person))
+            .await
+            .unwrap();
+        let phone = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let id = Uuid::new_v4();
+        let body = json!({ "id": id, "text": "How is the release going?" });
+        for _ in 0..2 {
+            let (status, said) = ask(&app, "POST", SAY, body.clone()).await;
+            assert_eq!((status, said), (StatusCode::OK, json!({ "kept": true })));
+        }
+        let mark = theirs_mark(Some(phone), &id.to_string());
+        let kept = store
+            .noticed(conversation, &format!("dm:{mark}"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.notice.kind, NoticeKind::Person);
+        assert_eq!(kept.phone, Some(phone));
+        let theirs: Vec<_> = hub
+            .dm()
+            .into_iter()
+            .filter(|(role, ..)| *role == MessageRole::User)
+            .collect();
+        let said = "How is the release going?".to_string();
+        assert_eq!(theirs, [(MessageRole::User, said, Some(mark))]);
+    })
+    .await;
+}
+
+/// Words from a phone that may not run things never undo the person's Stop,
+/// nor any other pause: they are kept, and the phone is told what holds the
+/// boss. From one that may, they lift it, as from the computer. Neither
+/// phone resumes a boss any other way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_that_may_not_run_things_never_lifts_a_boss_s_pause() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let on = "[oversight]\nenabled = true\nruntime = \"conversation\"\n";
+        let hub = hub_overseen(pool, dir.path(), on).await;
+        let state = &hub.phones.state;
+        let scout = state.registry.get("scout").unwrap();
+        let dm = scout
+            .sessions
+            .get_or_create(DESK_CHANNEL, &hub.person, "scout")
+            .unwrap();
+        let conversation: Uuid = dm.id.parse().unwrap();
+        let store = Arc::clone(&state.boss.as_ref().unwrap().store);
+        store
+            .ensure(conversation, &BossKey::main("scout", &hub.person))
+            .await
+            .unwrap();
+        let phone = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let says = async |text: &str| {
+            let body = json!({ "id": Uuid::new_v4(), "text": text });
+            let (status, said) = ask(&app, "POST", SAY, body).await;
+            assert_eq!((status, &said["kept"]), (StatusCode::OK, &json!(true)));
+            said["paused"].as_str().map(str::to_string)
+        };
+        let paused = async || {
+            let c = store.conversation(conversation).await.unwrap().unwrap();
+            c.pause.map(|p| p.why)
+        };
+
+        for (why, told) in [
+            (
+                PauseWhy::Stop,
+                "You stopped it. Resume it in Desk on your computer.",
+            ),
+            (PauseWhy::Failing, "failing to run"),
+            (PauseWhy::Limit, "paused at your plan limit"),
+            (PauseWhy::Runaway, "far more turns than usual"),
+        ] {
+            store.pause(conversation, why, None).await.unwrap();
+            let said = says("go on").await.expect("told why it waits");
+            assert!(said.contains(told), "{said}");
+            assert_eq!(paused().await, Some(why));
+            store.resume(conversation, &[why]).await.unwrap();
+        }
+        assert_eq!(says("go on").await, None, "nothing holds it");
+
+        store
+            .pause(conversation, PauseWhy::Stop, None)
+            .await
+            .unwrap();
+        let phones = hub.other.store();
+        phones
+            .phone_change(&hub.person, phone, None, Some(true))
+            .await
+            .unwrap();
+        let path = "/api/desk/boss/scout/resume";
+        let (status, refused) = ask(&app, "POST", path, json!({})).await;
+        assert_eq!(
+            (status, &refused["code"]),
+            (StatusCode::FORBIDDEN, &json!("phone_not_allowed"))
+        );
+        assert_eq!(paused().await, Some(PauseWhy::Stop));
+        assert_eq!(says("go on").await, None);
+        assert_eq!(paused().await, None);
+    })
+    .await;
+}
+
+/// Any phone stops the turn its person's boss runs, and none that isn't
+/// theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn any_phone_stops_its_persons_boss() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), "[oversight]\nenabled = true\n").await;
+        let phone = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let stop = async |boss: &str| {
+            let path = format!("/api/desk/dm/{boss}/stop");
+            ask(&app, "POST", &path, json!({})).await
+        };
+        let none = (StatusCode::OK, json!({ "stopped": false }));
+        assert_eq!(stop("scout").await, none);
+        assert_eq!(stop("ghost").await.0, StatusCode::NOT_FOUND);
+
+        let scout = hub.phones.state.registry.get("scout").unwrap();
+        let running = async |person: &str| {
+            let dm = scout
+                .sessions
+                .get_or_create(DESK_CHANNEL, person, "scout")
+                .unwrap();
+            let (turn, inbox) = hold_session(&scout, &dm.id).await;
+            let cancelled = turn.cancel_token();
+            let ended = tokio::spawn({
+                let cancelled = cancelled.clone();
+                async move {
+                    let _held = (turn, inbox);
+                    cancelled.cancelled().await;
+                }
+            });
+            (cancelled, ended)
+        };
+        let (anothers, _held) = running("another-person").await;
+        assert_eq!(stop("scout").await, none);
+        assert!(!anothers.is_cancelled());
+
+        let (_, ended) = running(&hub.person).await;
+        assert_eq!(
+            stop("scout").await,
+            (StatusCode::OK, json!({ "stopped": true }))
+        );
+        ended.await.unwrap();
+        assert_eq!(stop("scout").await, none);
+    })
+    .await;
+}
+
+/// What a phone says to a busy boss: from one that may run things it is
+/// read in the turn running, once however often it is sent, and holds that
+/// turn once the phone no longer may; unread by the time that turn ends, it
+/// has a turn of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_that_may_run_things_is_heard_in_the_running_turn() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), "[oversight]\nenabled = true\n").await;
+        let phone = hub.paired(true).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let scout = hub.phones.state.registry.get("scout").unwrap();
+        let crew = crate::desk_crew::for_state(&hub.phones.state).unwrap();
+        let dm = scout
+            .sessions
+            .get_or_create(DESK_CHANNEL, &hub.person, "scout")
+            .unwrap()
+            .id;
+        let withheld = || {
+            CURRENT_SESSION_ID.sync_scope(dm.clone(), || {
+                crew.phone_withholds("scout", "crew.start_session", &json!({}))
+                    .is_some()
+            })
+        };
+        let (turn, mut inbox) = hold_session(&scout, &dm).await;
+
+        let id = Uuid::new_v4();
+        let body = json!({ "id": id, "text": "Don't merge that." });
+        let sends = || {
+            let (app, body) = (app.clone(), body.clone());
+            tokio::spawn(async move { ask(&app, "POST", SAY, body).await })
+        };
+        let first = sends();
+        let given = tokio::time::timeout(Duration::from_secs(10), inbox.rx.recv()).await;
+        let mark = theirs_mark(Some(phone), &id.to_string());
+        assert!(
+            matches!(
+                given.unwrap(),
+                Some(InjectedMessage::UserMessage { text, external_id, .. })
+                    if text == "Don't merge that." && external_id.as_ref() == Some(&mark)
+            ),
+            "in the turn that runs, as that phone's"
+        );
+        let again = sends();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(inbox.rx.try_recv().is_err(), "once");
+        assert!(!withheld());
+        let phones = hub.other.store();
+        let runs = async |may: bool| {
+            let change = phones.phone_change(&hub.person, phone, None, Some(may));
+            change.await.unwrap();
+        };
+        runs(false).await;
+        assert!(withheld());
+
+        drop((turn, inbox));
+        for sent in [first, again] {
+            let kept = (StatusCode::OK, json!({ "kept": true }));
+            assert_eq!(sent.await.unwrap(), kept);
+        }
+        let theirs = hub
+            .dm()
+            .into_iter()
+            .filter(|(.., said_as)| said_as.as_ref() == Some(&mark));
+        assert_eq!(theirs.count(), 1);
+    })
+    .await;
+}
+
+/// What a phone that may not run things says to a busy boss waits its turn,
+/// in the order it was said, and only so much of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limited_phones_messages_wait_in_order_and_only_so_many() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), "[oversight]\nenabled = true\n").await;
+        let phone = hub.paired(false).await;
+        let scout = hub.phones.state.registry.get("scout").unwrap();
+        let crew = crate::desk_crew::for_state(&hub.phones.state).unwrap();
+        let dm = scout
+            .sessions
+            .get_or_create(DESK_CHANNEL, &hub.person, "scout")
+            .unwrap();
+        let (turn, mut inbox) = hold_session(&scout, &dm.id).await;
+        let says = |id: Uuid, text: String| {
+            crew.phone_said(Arc::clone(&scout), hub.person.clone(), phone, id, text)
+        };
+        let ids: Vec<Uuid> = std::iter::repeat_with(Uuid::new_v4).take(20).collect();
+        let mut waiting = Vec::new();
+        for (n, id) in ids.iter().enumerate() {
+            waiting.push(says(*id, format!("message {n}")).expect("room for it"));
+            // Each asks for its turn before the next is said.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(says(ids[0], "message 0".into()).is_some(), "on its way");
+        assert!(says(Uuid::new_v4(), "one more".into()).is_none());
+        assert!(inbox.rx.try_recv().is_err());
+
+        drop((turn, inbox));
+        for at in &mut waiting {
+            let settled = at.wait_for(|at| *at != Said::Waiting);
+            let settled = tokio::time::timeout(Duration::from_secs(60), settled).await;
+            assert_eq!(*settled.expect("in time").unwrap(), Said::Kept);
+        }
+        let said: Vec<String> = hub
+            .dm()
+            .into_iter()
+            .filter(|(role, ..)| *role == MessageRole::User)
+            .map(|(_, said, _)| said)
+            .collect();
+        let expected: Vec<String> = (0..20).map(|n| format!("message {n}")).collect();
+        assert_eq!(said, expected);
+    })
+    .await;
+}
+
+/// A boss its person's access policy keeps them from is no more theirs to
+/// talk with from a phone than from their computer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_is_held_to_who_may_talk_with_an_agent() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), "[oversight]\nenabled = true\n").await;
+        let phone = hub.paired(true).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let others = AgentAccessConfig {
+            mode: AccessMode::Allowlist,
+            allow: vec!["someone-else".into()],
+            ..Default::default()
+        };
+        hub.phones.state.access_gate.upsert("scout".into(), others);
+        let body = json!({ "id": Uuid::new_v4(), "text": "hello" });
+        let (status, said) = ask(&app, "POST", SAY, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{said}");
+        assert!(hub.dm().is_empty());
+    })
+    .await;
+}
+
+/// The voice whose token a phone would keep once removed is refused; the
+/// one spoken to through the hub isn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_is_given_no_voice_token_of_its_own() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let phone = hub.paired(true).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let asks = async |engine: &str| {
+            let body = json!({ "engine": engine });
+            let (_, said) = ask(&app, "POST", "/api/desk/voice/session", body).await;
+            said["code"].as_str().map(str::to_string)
+        };
+        assert_eq!(
+            asks("gemini-live").await.as_deref(),
+            Some("phone_not_allowed")
+        );
+        assert_eq!(asks("gpt-live").await, None, "let in");
+    })
+    .await;
+}
+
+/// The one end of a link the hub serves a phone's routes on.
+struct Link(Option<DuplexStream>);
+
+impl axum::serve::Listener for Link {
+    type Io = DuplexStream;
+    type Addr = ();
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.0.take() {
+            Some(io) => (io, ()),
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(())
+    }
+}
+
+impl Hub {
+    async fn linked(&self, id: Uuid) -> WebSocketStream<DuplexStream> {
+        let app = self.phones.router(&self.phones.connect(id).await.unwrap());
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move { axum::serve(Link(Some(ours)), app).await });
+        tokio_tungstenite::client_async("ws://phone/ws/desk", theirs)
+            .await
+            .unwrap()
+            .0
+    }
+}
+
+/// What the hub says next, None once it ends.
+async fn heard(ws: &mut WebSocketStream<DuplexStream>) -> Option<Value> {
+    let next = tokio::time::timeout(Duration::from_secs(10), ws.next()).await;
+    match next.expect("a frame in time") {
+        Some(Ok(Ws::Text(t))) => Some(serde_json::from_str(&t).unwrap()),
+        Some(Ok(Ws::Close(_)) | Err(_)) | None => None,
+        Some(Ok(other)) => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspended_persons_phone_is_refused_and_its_open_link_ends() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let id = hub.paired(true).await;
+        let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+        let mut link = hub.linked(id).await;
+        assert_eq!(heard(&mut link).await.unwrap()["type"], "hello");
+
+        let people = hub.phones.state.identity_store.as_ref().unwrap();
+        let mut person = people
+            .get_by_id(hub.person.parse().unwrap())
+            .unwrap()
+            .unwrap();
+        person.status = IdentityStatus::Suspended;
+        people.update(&person).unwrap();
+
+        let (status, said) = ask(&app, "GET", "/api/desk/sessions", Value::Null).await;
+        assert_eq!(
+            (status, &said["code"]),
+            (StatusCode::FORBIDDEN, &json!("phone_not_allowed"))
+        );
+        assert_eq!(
+            hub.phones.connect(id).await.err(),
+            Some(PhoneRefused::NotAllowed)
+        );
+        assert_eq!(heard(&mut link).await, None);
+    })
+    .await;
+}
+
+/// A look at who its person is that fails is no answer: the phone is asked
+/// to try again, and what it has open goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_look_at_its_person_ends_nothing_of_a_phones() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let id = hub.paired(true).await;
+        let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+        let mut link = hub.linked(id).await;
+        assert_eq!(heard(&mut link).await.unwrap()["type"], "hello");
+        let ping = || Ws::text(r#"{"type":"ping"}"#);
+
+        // The phone's own look, every 2 seconds, may meet the failure first.
+        let mut refused = None;
+        for _ in 0..5 {
+            hub.unknown.store(1, Ordering::SeqCst);
+            let (status, said) = ask(&app, "GET", "/api/desk/sessions", Value::Null).await;
+            if status != StatusCode::OK {
+                refused = Some((status, said["code"].clone()));
+                break;
+            }
+        }
+        assert_eq!(
+            refused,
+            Some((StatusCode::SERVICE_UNAVAILABLE, json!("phone_unavailable")))
+        );
+        let (status, _) = ask(&app, "GET", "/api/desk/sessions", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+
+        hub.unknown.store(1, Ordering::SeqCst);
+        for _ in 0..100 {
+            if hub.unknown.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(hub.unknown.load(Ordering::SeqCst), 0, "its looks met it");
+        link.send(ping()).await.unwrap();
+        assert_eq!(heard(&mut link).await.unwrap()["type"], "pong");
+        let mut link = hub.linked(id).await;
+        assert_eq!(heard(&mut link).await.unwrap()["type"], "hello");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phones_hub_link_is_served_in_memory_says_what_changed_and_ends_with_it() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let id = hub.paired(false).await;
+        let mut ws = hub.linked(id).await;
+        let mut said = async || heard(&mut ws).await;
+        assert_eq!(said().await.unwrap()["type"], "hello");
+        for signal in [DeskSignal::Usage, DeskSignal::Read] {
+            let moved = match signal {
+                DeskSignal::Read => {
+                    BroadcastMessage::desk_changed_in(signal, &hub.person, "scout", "desk")
+                }
+                _ => BroadcastMessage::desk_signal(signal, Some(&hub.person)),
+            };
+            hub.phones.state.broadcast_tx.send(moved).unwrap();
+        }
+        assert_eq!(
+            said().await.unwrap()["type"],
+            "read_changed",
+            "nothing of its plans' usage, which a phone may not read"
+        );
+        let removed = hub.other.store().phone_remove(&hub.person, id);
+        assert!(removed.await.unwrap());
+        assert_eq!(said().await, None, "removed elsewhere, its link ends");
+        assert!(
+            ws.send(Ws::text(r#"{"type":"ping"}"#)).await.is_err() || ws.next().await.is_none()
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_allows_only_agents_asks_known_to_be_undoable_and_denies_any() {
+    use workforce_agent::tools::view::Undo;
+    let dir = tempfile::tempdir().unwrap();
+    let service = crate::serve::testing::plain_service(dir.path()).await;
+    for (name, undo) in [
+        (EXPLAIN, Undo::Undoable),
+        ("books.explanation_unexplain", Undo::Delete),
+        ("books.payment_note", Undo::Payment),
+    ] {
+        service.tools.register(Arc::new(Books { name, undo }));
+    }
+    let store: Arc<dyn PendingApprovalStore> =
+        Arc::new(SqlitePendingApprovalStore::in_memory().unwrap());
+    let ask = |agent: &str, tool: &str| {
+        let core = workforce_agent::runner::PendingApprovalCore {
+            request_id: Uuid::new_v4().to_string(),
+            agent_id: agent.into(),
+            tool_name: tool.into(),
+            tool_input: json!({ "workspace": "Acme" }),
+            ..crate::approvals::store::asked_on_its_own()
+        };
+        let until = chrono::Utc::now() + chrono::Duration::hours(1);
+        store.insert_core(&core, None, None, until).unwrap();
+        core.request_id
+    };
+    let me = service.agent_id.to_string();
+    let (undoable, delete, payment, unheard, elsewhere) = (
+        ask(&me, EXPLAIN),
+        ask(&me, "books.explanation_unexplain"),
+        ask(&me, "books.payment_note"),
+        ask(&me, "notes.page_create"),
+        ask("gone", EXPLAIN),
+    );
+    service.set_pending_approval_store(Arc::clone(&store));
+    let registry = AgentRegistry::single(service);
+    let routed = |id: &str| DecideRef::Routed {
+        request_id: id.into(),
+        chat: None,
+        from: None,
+    };
+    let batch = |ids: &[&String]| DecideRef::Batch {
+        batch: "b".into(),
+        request_ids: ids.iter().map(|id| id.to_string()).collect(),
+        chat: None,
+        from: None,
+    };
+    let allowed = async |at: &DecideRef, choice| {
+        approvals::may_decide(&registry, None, at, choice)
+            .await
+            .unwrap()
+    };
+    for at in [routed(&undoable), batch(&[&undoable, &undoable])] {
+        assert_eq!(allowed(&at, Choice::Allow).await, Ok(()), "{at:?}");
+    }
+    for at in [
+        routed(&delete),
+        routed(&payment),
+        routed(&unheard),
+        routed(&elsewhere),
+        routed("no-such-request"),
+        batch(&[]),
+        batch(&[&undoable, &delete]),
+        DecideRef::Prompt {
+            agent_id: me.clone(),
+            session_id: "s1".into(),
+            request_id: "r1".into(),
+        },
+        DecideRef::Config {
+            agent_id: me.clone(),
+            hash: "h".into(),
+        },
+        DecideRef::Breaker {
+            subject: "pool:desk".into(),
+        },
+        DecideRef::Plan {
+            plan: Uuid::new_v4(),
+            revision: 1,
+        },
+        DecideRef::Hand {
+            agent: "hub/scout".into(),
+        },
+        DecideRef::Session {
+            session_id: Uuid::new_v4(),
+            approval_id: Uuid::new_v4(),
+        },
+        DecideRef::Other,
+    ] {
+        for choice in [Choice::Allow, Choice::AllowForSession] {
+            assert_eq!(
+                allowed(&at, choice).await,
+                Err(PhoneRefused::NeedsFaceId),
+                "{at:?}"
+            );
+        }
+        for choice in [Choice::Deny, Choice::Cancel] {
+            assert_eq!(allowed(&at, choice).await, Ok(()), "{at:?}");
+        }
+    }
+}

@@ -370,6 +370,8 @@ pub struct Notice {
     /// Whether the watch a `watch_end` ends ended as it was waited for
     /// ([`BossStore::end_watch`]): unsaid on any other.
     pub ended_well: Option<bool>,
+    /// The person's phone it came from, if one.
+    pub phone: Option<Uuid>,
 }
 
 text_enum!(WatchKind {
@@ -849,7 +851,9 @@ pub trait BossStore: Send + Sync {
     /// `to` is: `from`'s stop goes with `from`.
     async fn reassign_person(&self, from: &str, to: &str, tag: &str) -> Result<u64>;
 
-    /// Records a notice; its `seq`, or `None` when its `dedupe` was there.
+    /// Records a notice, as from the phone speaking
+    /// ([`workforce_desk::phone::speaker`]) when one is; its `seq`, or
+    /// `None` when its `dedupe` was there.
     async fn record(&self, notice: &NewNotice) -> Result<Option<i64>>;
     /// The notice recorded for `conversation` known by `dedupe`, whatever
     /// became of it since, until it is pruned.
@@ -858,6 +862,8 @@ pub trait BossStore: Send + Sync {
     async fn pending(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>>;
     /// Marks those of `seqs` still pending as given to `turn`; those it marked.
     async fn give(&self, conversation: Uuid, seqs: &[i64], turn: &str) -> Result<Vec<i64>>;
+    /// The phones whose words its running turn was given.
+    async fn phones_in(&self, conversation: Uuid) -> Result<Vec<Uuid>>;
     /// Marks what `turn` was given done.
     async fn settle(&self, conversation: Uuid, turn: &str) -> Result<u64>;
     /// Gives `to` the person's words `from` and its follow-ups were given

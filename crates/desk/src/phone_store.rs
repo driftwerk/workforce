@@ -8,7 +8,7 @@
 
 use chrono::{DateTime, Utc};
 use eyre::{eyre, Context, Result};
-use tokio_postgres::Row;
+use tokio_postgres::{Row, Transaction};
 use uuid::Uuid;
 use workforce_phone_link::{phone_name, ApprovalKey, OfferKey, PublicKey, Secret};
 
@@ -65,7 +65,6 @@ pub enum Known {
     },
 }
 
-/// What a phone may do now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Standing {
     /// Paired: `may_run` is its own switch and its person's over all of
@@ -143,6 +142,28 @@ fn offer_of(r: &Row) -> Result<Offer> {
         pass_hash: bytes(r.try_get("pass_hash")?)?,
         expires_at: r.try_get("expires_at")?,
     })
+}
+
+/// Whose phone `id` is and the key it signs approvals with, held until
+/// `tx` ends: read in the transaction that records its decision, a phone
+/// being removed is either gone here or removed only once that decision
+/// stands. None for one removed, or that can't sign. It says nothing of
+/// whether that person still holds the hub (they may be suspended): the
+/// caller checks that too ([`crate::phone::Phone::standing`]).
+pub async fn phone_signs(tx: &Transaction<'_>, id: Uuid) -> Result<Option<(String, ApprovalKey)>> {
+    tx.query_opt(
+        &format!(
+            "SELECT {PHONE} FROM desk_phones \
+             WHERE id = $1 AND removed_at IS NULL FOR SHARE"
+        ),
+        &[&id],
+    )
+    .await
+    .context("reading the key a phone signs with")?
+    .as_ref()
+    .map(phone_of)
+    .transpose()
+    .map(|phone| phone.and_then(|p| p.approval_key.map(|key| (p.person, key))))
 }
 
 impl DeskStore {
@@ -322,6 +343,7 @@ impl DeskStore {
             .context("keeping a phone")?;
         let phone = phone_of(&row)?;
         tx.commit().await?;
+        self.phones.send_replace(());
         Ok(Some(phone))
     }
 
@@ -420,7 +442,7 @@ impl DeskStore {
     ) -> Result<Option<Phone>> {
         let name = name.map(phone_name).transpose()?;
         let client = self.pool().get().await?;
-        client
+        let changed = client
             .query_opt(
                 &format!(
                     "UPDATE desk_phones SET name = coalesce($3, name), \
@@ -430,10 +452,9 @@ impl DeskStore {
                 &[&id, &person, &name, &may_run],
             )
             .await
-            .context("changing a phone")?
-            .as_ref()
-            .map(phone_of)
-            .transpose()
+            .context("changing a phone")?;
+        self.phones.send_replace(());
+        changed.as_ref().map(phone_of).transpose()
     }
 
     /// Removes `person`'s phone `id`, and with it its approval key and all it
@@ -449,6 +470,7 @@ impl DeskStore {
             )
             .await
             .context("removing a phone")?;
+        self.phones.send_replace(());
         Ok(removed == 1)
     }
 
@@ -525,7 +547,13 @@ impl DeskStore {
             )
             .await
             .context("keeping whether a person's phones may run things")?;
+        self.phones.send_replace(());
         Ok(())
+    }
+
+    /// Moves on at every change made here to a phone or what it may do.
+    pub(crate) fn phones_moved(&self) -> tokio::sync::watch::Receiver<()> {
+        self.phones.subscribe()
     }
 
     /// Clears the keys of offers nobody claimed in time, and forgets old
@@ -606,7 +634,9 @@ impl DeskStore {
                 .await
                 .context("handing on a person's phones")?;
         }
-        Ok(tx.commit().await?)
+        tx.commit().await?;
+        self.phones.send_replace(());
+        Ok(())
     }
 
     /// Erases every phone and offer of `person`, removed ones too, and their
@@ -623,7 +653,9 @@ impl DeskStore {
                 .await
                 .context("erasing a person's phones")?;
         }
-        Ok(tx.commit().await?)
+        tx.commit().await?;
+        self.phones.send_replace(());
+        Ok(())
     }
 }
 
@@ -1106,6 +1138,61 @@ mod tests {
             assert_eq!(store.phone(old.id).await.unwrap(), None);
             assert_eq!(store.phone_standing(old.id).await.unwrap(), None);
             assert_eq!(known(&store, back.id).await, Some(back));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_decision_signed_as_its_phone_is_removed_waits_and_finds_no_key() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let phone = paired(&store, PERSON, &new_phone(true)).await;
+            let watch = store.pool().get().await.unwrap();
+            let mut remover = store.pool().get().await.unwrap();
+            let removing = remover.transaction().await.unwrap();
+            removing
+                .execute(
+                    "UPDATE desk_phones SET removed_at = now(), approval_key = NULL, \
+                     may_run = false WHERE id = $1",
+                    &[&phone.id],
+                )
+                .await
+                .unwrap();
+            let mut client = store.pool().get().await.unwrap();
+            let deciding = client.transaction().await.unwrap();
+            let removed = async {
+                waiting(&watch, 1).await;
+                removing.commit().await.unwrap();
+            };
+            let (signs, ()) = tokio::join!(phone_signs(&deciding, phone.id), removed);
+            assert_eq!(signs.unwrap(), None);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_phone_is_removed_before_a_decision_it_signs_or_after_never_during() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let new = new_phone(true);
+            let phone = paired(&store, PERSON, &new).await;
+            let watch = store.pool().get().await.unwrap();
+            let mut client = store.pool().get().await.unwrap();
+            let deciding = client.transaction().await.unwrap();
+            assert_eq!(
+                phone_signs(&deciding, phone.id).await.unwrap(),
+                new.approval_key.map(|key| (PERSON.to_string(), key))
+            );
+            let decided = async {
+                waiting(&watch, 1).await;
+                let still = phone_signs(&deciding, phone.id).await.unwrap().is_some();
+                deciding.commit().await.unwrap();
+                still
+            };
+            let (removed, still) = tokio::join!(store.phone_remove(PERSON, phone.id), decided);
+            assert!(removed.unwrap() && still);
+            let after = client.transaction().await.unwrap();
+            assert_eq!(phone_signs(&after, phone.id).await.unwrap(), None);
         })
         .await;
     }

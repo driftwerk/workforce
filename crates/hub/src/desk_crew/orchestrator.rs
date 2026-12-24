@@ -702,7 +702,9 @@ enum Ran {
 #[derive(Default)]
 pub(super) struct Talk {
     /// The person's own messages: Desk's notes in it, and what another
-    /// sent on ([`super::deliver::SENT_ON_MARK`]), are not theirs.
+    /// sent on ([`super::deliver::SENT_ON_MARK`]), are not theirs. Those
+    /// from a phone that may not run things now are left out: they give no
+    /// go-ahead.
     pub theirs: Vec<(DateTime<Utc>, String)>,
     /// The boss's replies: Desk's posts by it (plan cards, updates,
     /// notices, a turn's failure) aren't its words to answer.
@@ -735,10 +737,22 @@ fn talk_on(
             return Talk::default();
         }
     };
+    let phone = |m: &workforce_desk::conversations::Said| {
+        (m.from == Author::User)
+            .then(|| super::deliver::phone_of(m.client_id.as_deref()?))
+            .flatten()
+    };
+    let phones: std::collections::HashSet<uuid::Uuid> =
+        page.messages.iter().filter_map(phone).collect();
+    let limited = match super::for_agent(service) {
+        Some((crew, _)) => crew.limited_now(phones),
+        None => phones,
+    };
     let (theirs, boss): (Vec<_>, Vec<_>) = page
         .messages
         .into_iter()
         .filter(|m| m.at > since && !m.text.trim().is_empty())
+        .filter(|m| !phone(m).is_some_and(|p| limited.contains(&p)))
         .filter(|m| match m.from {
             Author::User => {
                 !crate::desk_surface::hub_note(m.text.trim())

@@ -326,10 +326,25 @@ pub async fn stop_session_turn(
             Ok(v) => v,
             Err(resp) => return resp,
         };
+    let stopped = stop_turn(&state, &service, &session_id).await;
+    Json(serde_json::json!({
+        "session_id": session_id,
+        "stopped": stopped,
+    }))
+    .into_response()
+}
+
+/// Stops the turn running in `session_id`, wherever it runs, and closes the
+/// browser it was using: whether one was live.
+pub(crate) async fn stop_turn(
+    state: &GatewayState,
+    service: &AgentService,
+    session_id: &str,
+) -> bool {
     let stopped = crate::gateway::steer(
         state.nats.as_ref(),
-        &service,
-        &session_id,
+        service,
+        session_id,
         workforce_nats::chat::TurnControl::Cancel,
     )
     .await
@@ -337,18 +352,14 @@ pub async fn stop_session_turn(
     // Stop closes the browser that turn was using, now, and drops what was
     // allowed for it in this conversation.
     #[cfg(feature = "postgres")]
-    crate::desk_browser::stopped(&session_id).await;
+    crate::desk_browser::stopped(session_id).await;
     // A server hub's headless browser closes too.
     workforce_skills::adapters::browser_headless::close(
-        workforce_skills::adapters::browser_headless::Which::Session(&session_id),
+        workforce_skills::adapters::browser_headless::Which::Session(session_id),
     )
     .await;
     info!(session_id = %session_id, stopped, "Turn stop requested via API");
-    Json(serde_json::json!({
-        "session_id": session_id,
-        "stopped": stopped,
-    }))
-    .into_response()
+    stopped
 }
 
 // ── POST /api/sessions/{id}/model ────────────────────────────────────────

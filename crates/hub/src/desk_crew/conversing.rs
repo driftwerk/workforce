@@ -544,7 +544,7 @@ impl CrewHub {
                         ))
                     })
             }
-            Allowed::Run => match newer_word::check(store, c.id, since, &w.about).await {
+            Allowed::Run => match self.newer_words(store, c, since, &w.about).await {
                 Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "the person's newer words couldn't be read");
                     return Err("Not done: Desk couldn't read whether the person spoke since; try again in a moment.".into());

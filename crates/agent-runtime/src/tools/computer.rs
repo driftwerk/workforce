@@ -83,6 +83,12 @@ pub trait ComputerGate: Send + Sync {
     fn asks_nothing(&self) -> bool {
         false
     }
+    /// Why the call of `tool` with `input` isn't made in the turn in scope,
+    /// whatever else would let it: a boss's turn that answers words from a
+    /// phone that may not have it done. In words the agent can pass on.
+    fn withholds(&self, _tool: &str, _input: &Value) -> Option<String> {
+        None
+    }
     /// What `tool` does when it can't say itself (`effect` is the tool's
     /// own): the hub names a connector's read or write from its tool name.
     /// The tool's own effect stays first.

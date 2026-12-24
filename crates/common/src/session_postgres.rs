@@ -2621,6 +2621,30 @@ impl SessionStore for PostgresSessionStore {
         })
     }
 
+    fn archived_as(&self, session_id: &str, external_id: &str) -> Result<bool> {
+        let Ok(id) = parse_uuid(session_id) else {
+            return Ok(false);
+        };
+        let external_id = external_id.to_string();
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let scoped = self.scope(&mut conn).await?;
+            let row = scoped
+                .query_one(
+                    "SELECT EXISTS (
+                         SELECT 1
+                         FROM session_archive a
+                         JOIN sessions s ON s.id = a.session_id AND s.tenant_id = a.tenant_id
+                         WHERE a.session_id = $1 AND a.external_id = $2
+                           AND s.agent_id = $3 AND a.tenant_id = $4)",
+                    &[&id, &external_id, &self.agent_id, &self.tenant_id()],
+                )
+                .await?;
+            scoped.finish().await?;
+            Ok(row.get(0))
+        })
+    }
+
     fn read_archive_message(
         &self,
         session_id: &str,
@@ -3666,8 +3690,13 @@ pub(crate) mod tests {
             let sa: Arc<dyn SessionStore> = a;
             let sb: Arc<dyn SessionStore> = b;
             let sess = sa.get_or_create("cli", "u", "agent-a").unwrap();
-            let msg = user_msg("archived words");
+            let msg = SessionMessage::user("archived words", Some("c-1"), None, None);
             sa.append_to_archive(&sess.id, &msg).unwrap();
+
+            assert!(sa.archived_as(&sess.id, "c-1").unwrap());
+            assert!(!sa.archived_as(&sess.id, "c-2").unwrap());
+            assert!(!sa.archived_as("not-a-uuid", "c-1").unwrap());
+            assert!(!sb.archived_as(&sess.id, "c-1").unwrap(), "another agent's");
 
             assert!(sa
                 .read_archive_message(&sess.id, &msg.id)

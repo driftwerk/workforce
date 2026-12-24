@@ -3,6 +3,7 @@
 //! conversation, nobody is there as it runs, and what it says to the person
 //! is posted where their Desk shows that conversation.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -189,6 +190,12 @@ impl Hands for RemoteHands {
 
     async fn lifted(&self) -> Vec<Uuid> {
         Vec::new()
+    }
+
+    /// No phone speaks to a boss through its link: one that did would be
+    /// held to nothing here.
+    async fn limited(&self, phones: HashSet<Uuid>) -> HashSet<Uuid> {
+        phones
     }
 
     async fn show(&self, c: &Conversation, given: &[Notice]) -> Result<()> {

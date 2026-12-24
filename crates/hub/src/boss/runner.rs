@@ -83,6 +83,9 @@ pub(crate) trait Hands: Send + Sync {
     /// The conversations whose limit's pause is over and lifted now
     /// ([`super::limit::Limits::sweep`]).
     async fn lifted(&self) -> Vec<Uuid>;
+    /// Of the person's `phones`, those that may not run things now, or that
+    /// can't be told of: a turn on their words is held to what they may do.
+    async fn limited(&self, phones: HashSet<Uuid>) -> HashSet<Uuid>;
     /// Shows `given`, notices of `c` a round gave it, in its DM.
     async fn show(&self, c: &Conversation, given: &[Notice]) -> Result<()>;
     /// Runs `turn`, a turn of `c`, on `input` within `work`.
@@ -580,7 +583,9 @@ impl Runner {
             false => None,
         };
         let turn = super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?);
-        let batch = self.give(c, pending, &turn).await?;
+        let oldest = super::inbox::phones(&pending[..pending.len().min(1)]);
+        let pending = self.alike(pending, oldest).await;
+        let batch = self.give(c, &pending, &turn).await?;
         if batch.is_empty() {
             return Ok(true);
         }
@@ -890,6 +895,20 @@ impl Runner {
         Ok(until)
     }
 
+    /// What of `pending` goes in a turn on words from `phones`
+    /// ([`super::inbox::alike`]).
+    async fn alike(&self, pending: &[Notice], phones: HashSet<Uuid>) -> Vec<Notice> {
+        let all: HashSet<Uuid> = super::inbox::phones(pending)
+            .union(&phones)
+            .copied()
+            .collect();
+        let limited = match all.is_empty() {
+            true => all,
+            false => self.hands.limited(all).await,
+        };
+        super::inbox::alike(pending, &phones, &limited)
+    }
+
     /// Gives as many of `pending` as one round holds to `give`, the
     /// person's words among them on the work list as asks first; those it
     /// gave, oldest first.
@@ -936,6 +955,7 @@ impl Runner {
             return Ok(());
         };
         let pending = store.pending(id, ROUND_NOTICES).await?;
+        let pending = self.alike(&pending, turn.phones()).await;
         let give = format!("{turn_id}:{}", gives.follow_ups.len() + 1);
         let batch = self.give(&c, &pending, &give).await?;
         if batch.is_empty() {

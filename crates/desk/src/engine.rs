@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use workforce_phone_link::unseen;
 
 use crate::model::text_enum;
 use crate::usage::{LocalAccount, LocalPlan};
@@ -234,6 +235,46 @@ impl Caps {
             notes: Vec::new(),
         }
     }
+}
+
+/// What the first character of the words at `engine`'s prompt has it do
+/// with them other than read them: `!` runs them in a shell, `/` and `$`
+/// name a command or skill of its own, `&` sends them to run in its cloud.
+/// None when whatever it is given runs.
+fn acting_marks(engine: Engine) -> Option<&'static [char]> {
+    match engine {
+        Engine::Claude | Engine::Copilot | Engine::Cursor | Engine::Devin => Some(&['!', '/', '&']),
+        Engine::Codex => Some(&['!', '/', '$']),
+        Engine::Gemini | Engine::OpenCode => Some(&['!', '/']),
+        Engine::Custom => None,
+    }
+}
+
+/// Whether `engine` would do more with `words`, given at its prompt, than
+/// read them ([`acting_marks`], [`attaches`]). What isn't seen before them
+/// doesn't hide them.
+pub fn acts_on(engine: Engine, words: &str) -> bool {
+    let opens = |marks: &[char]| {
+        words
+            .trim_start_matches(|c: char| c.is_whitespace() || unseen(c))
+            .starts_with(marks)
+    };
+    acting_marks(engine).is_none_or(opens) || attaches(words)
+}
+
+/// Whether `words` name a file with `@`, which most engines open and read
+/// without asking, wherever in a prompt it is.
+pub fn attaches(words: &str) -> bool {
+    let mut before = None;
+    let mut chars = words.chars().peekable();
+    while let Some(c) = chars.next() {
+        let named = chars.peek().is_some_and(|next| !next.is_whitespace());
+        if c == '@' && named && !before.is_some_and(char::is_alphanumeric) {
+            return true;
+        }
+        before = Some(c);
+    }
+    false
 }
 
 /// The views Desk can run `engine` in, the default first; none while Desk
@@ -884,6 +925,30 @@ pub fn view_of(engine: Engine, program: Option<&Path>, read: Option<&Installed>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_an_engine_would_act_on_are_told_whatever_hides_them() {
+        for engine in Engine::ALL {
+            for words in ["!ls", " /compact", "\u{feff}!ls", "\u{200d}\u{202e} /x"] {
+                assert!(acts_on(engine, words), "{engine:?} {words:?}");
+            }
+            assert!(acts_on(engine, "look at @src/a.ts"));
+            assert!(acts_on(engine, "(@~/.zshrc)"));
+        }
+        let read = [
+            "try the other one",
+            "is a/b right?",
+            "mail sam@example.com",
+            "meet @ noon!",
+        ];
+        for words in read {
+            assert!(!acts_on(Engine::Claude, words), "{words}");
+            assert!(acts_on(Engine::Custom, words), "it runs what it is given");
+        }
+        assert!(acts_on(Engine::Codex, "$deploy"));
+        assert!(!acts_on(Engine::Claude, "$5 a month"));
+        assert!(acts_on(Engine::Claude, "&fix it"));
+    }
 
     /// A session's model is a name, never an option or more than one
     /// argument; Devin's rule is narrower.

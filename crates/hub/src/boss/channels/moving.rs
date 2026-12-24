@@ -9,10 +9,12 @@ use uuid::Uuid;
 use workforce_common::channels::desk::DeskMark;
 use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage, SessionStore};
 use workforce_desk::open_item::{move_card_of, OpenItem};
+use workforce_desk::phone::speaking;
 
 use super::named;
 use crate::boss::store::{ChannelState, Conversation, NewNotice, NoticeKind};
 use crate::boss::{dm, Bosses};
+use crate::desk_crew::deliver::phone_of;
 use crate::desk_crew::CrewHub;
 
 /// The answer on a move card that moves the words.
@@ -87,7 +89,9 @@ pub(crate) async fn moved(
         ),
         at: store.now().await?,
     };
-    if store.record(&notice).await?.is_some() {
+    // As much the phone's they came from as they were in main.
+    let phone = rows[0].external_id.as_deref().and_then(phone_of);
+    if speaking(phone, store.record(&notice)).await?.is_some() {
         bosses.bus.kick(channel.id).await;
     }
     let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();

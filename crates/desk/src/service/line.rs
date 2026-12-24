@@ -83,6 +83,36 @@ pub(crate) struct Lines {
     /// What each session was last told of who answers it on "desk": a
     /// change is said with its next call's result.
     told: HashMap<Uuid, Stance>,
+    /// What phones said that lately went into each session, until its
+    /// prompt shows it ([`Desk::line_phoned`]).
+    phoned: HashMap<Uuid, Vec<Phoned>>,
+}
+
+/// A phone's words as they went into a session.
+#[derive(Debug)]
+struct Phoned {
+    row: Uuid,
+    text: String,
+    at: Instant,
+}
+
+/// How long a session's prompt may take to show a phone's words that went
+/// in. Past it, once Desk restarted meanwhile, or in one prompt with what
+/// was typed at the computer, they read as the person's own there: nothing
+/// typed there is ever taken for a phone's.
+const PHONED_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// Words of the person's on a line, before they go.
+#[derive(Debug, Clone, Copy)]
+pub enum Words<'a> {
+    /// To a session.
+    To(Uuid, &'a str),
+    /// The answer to a question asked on a line.
+    Answered(Uuid, &'a str),
+    /// What a message of theirs that waits now says.
+    Changed(Uuid, &'a str),
+    /// A message as it waits.
+    Kept(Uuid),
 }
 
 /// A question its session waits on.
@@ -940,6 +970,72 @@ impl Desk {
         }
     }
 
+    /// Whether the prompt `p` in session `id` is what phones said, sent in
+    /// by Desk, and nothing else: one message, or several that went in as
+    /// one. Its bosses were told of each as the phone's when it went.
+    pub(super) fn line_phoned(&self, id: Uuid, p: &str) -> bool {
+        let mut left = line::submitted(p);
+        let mut st = self.0.state.lock();
+        let Some(said) = st.lines.phoned.get_mut(&id) else {
+            return false;
+        };
+        said.retain(|s| s.at.elapsed() < PHONED_FOR);
+        let mut shown: Vec<Uuid> = Vec::new();
+        while !left.is_empty() {
+            let next = said
+                .iter()
+                .filter(|s| !s.text.is_empty() && !shown.contains(&s.row))
+                .filter_map(|s| Some((s.row, left.strip_prefix(s.text.as_str())?)))
+                .min_by_key(|(_, after)| after.len());
+            let Some((row, after)) = next else {
+                return false;
+            };
+            shown.push(row);
+            left = after.trim_start();
+        }
+        said.retain(|s| !shown.contains(&s.row));
+        !shown.is_empty()
+    }
+
+    /// `m` goes into its session as `text`: a phone's words are kept to know
+    /// its prompt by.
+    fn line_goes_in(&self, m: &LineMessage, text: &str) {
+        let (Some(_), Some(id)) = (m.via, m.to_session()) else {
+            return;
+        };
+        let mut st = self.0.state.lock();
+        let said = st.lines.phoned.entry(id).or_default();
+        said.retain(|s| s.row != m.id && s.at.elapsed() < PHONED_FOR);
+        said.push(Phoned {
+            row: m.id,
+            text: line::submitted(&line::typable(text)).to_string(),
+            at: Instant::now(),
+        });
+    }
+
+    /// Row `m` didn't go into its session after all.
+    fn line_kept_out(st: &mut super::State, m: &LineMessage) {
+        if let Some(said) = m.to_session().and_then(|id| st.lines.phoned.get_mut(&id)) {
+            said.retain(|s| s.row != m.id);
+        }
+    }
+
+    /// Withdraws what phones sent that they may no longer send: a removed
+    /// phone's, and commands of one that may no longer run things.
+    pub async fn line_phones_changed(&self) -> eyre::Result<()> {
+        let changed = self.0.store.line_withdraw_phones().await?;
+        for m in &changed {
+            tracing::info!(row = %m.id, delivery = m.delivery.as_str(), "a phone's waiting message was withdrawn, or its question asked again");
+            self.line_announce(m);
+        }
+        if changed.iter().any(|m| m.kind == LineKind::Ask) {
+            if let Some(crew) = self.reader() {
+                crew.asked_again().await;
+            }
+        }
+        Ok(())
+    }
+
     /// Records `m` in Activity and tells every window, and what its
     /// sessions' threads are unread by.
     pub(super) fn line_announce(&self, m: &LineMessage) {
@@ -961,6 +1057,9 @@ impl Desk {
                 true => st.lines.went_ahead.insert(m.id, m.clone()),
                 false => st.lines.went_ahead.remove(&m.id),
             };
+            if !matches!(m.delivery, Delivery::Handed | Delivery::Delivered) {
+                Self::line_kept_out(&mut st, m);
+            }
             // A hand-off is judged while it is one, and a retry until it
             // has gone for good.
             if m.delivery != Delivery::Handed {
@@ -1265,13 +1364,26 @@ impl Desk {
     }
 
     /// Says the person's `m` into its recipient's running turn now.
-    async fn line_steer(&self, m: &mut LineMessage, how: Steering) -> Result<(), LineError> {
+    pub(super) async fn line_steer(
+        &self,
+        m: &mut LineMessage,
+        how: Steering,
+    ) -> Result<(), LineError> {
         let Some(id) = m.to_session() else {
             return Ok(());
         };
         match how {
             Steering::PasteNow => {
-                self.type_prompt(id, &m.text, Some(&By::you()))?;
+                if m.via.is_some() {
+                    if !self.0.store.line_may_go(m.id).await? {
+                        return Ok(());
+                    }
+                    self.line_goes_in(m, &m.text);
+                }
+                if let Err(e) = self.type_prompt(id, &m.text, Some(&By::you())) {
+                    Self::line_kept_out(&mut self.0.state.lock(), m);
+                    return Err(e.into());
+                }
             }
             Steering::TurnSteer => {
                 // Said before it is sent: a refusal can come back at once,
@@ -1280,6 +1392,7 @@ impl Desk {
                     return Ok(());
                 };
                 *m = taken;
+                self.line_goes_in(m, &m.text);
                 self.line_announce(m);
                 let sent = self
                     .0
@@ -1500,7 +1613,7 @@ impl Desk {
     /// Waits up to `wait` for the answer to `ask` a tool call waits on,
     /// and takes it as the call's result. The question stays the call's
     /// until `until`, so its answer isn't also sent as a message.
-    async fn line_wait_answer(
+    pub(super) async fn line_wait_answer(
         &self,
         ask: Uuid,
         wait: Duration,
@@ -1556,6 +1669,10 @@ impl Desk {
                 self.line_announce(&taken);
                 return Ok(Some(taken));
             }
+            // Kept back since it was read (its phone may no longer send it),
+            // or gone in another way.
+            let now = self.0.store.line_message(answer.id).await?;
+            return Ok(now.filter(|a| a.delivery == Delivery::Delivered));
         }
         Ok(Some(answer))
     }
@@ -2272,7 +2389,9 @@ impl Desk {
             }
             self.line_handed(caller, taken.id);
             self.line_announce(&taken);
-            next = Some(json!({ "id": taken.id, "text": self.rendered(&taken).await }));
+            let text = self.rendered(&taken).await;
+            self.line_goes_in(&taken, &text);
+            next = Some(json!({ "id": taken.id, "text": text }));
             break;
         }
         self.line_kept(caller, kept);
@@ -2702,6 +2821,7 @@ impl Desk {
                 self.line_handed(id, taken.id);
                 self.line_announce(&taken);
             }
+            self.line_goes_in(&taken, &text);
             if let Err(e) = self.type_prompt(id, &text, Self::typed_by(&taken).as_ref()) {
                 // Not typed in: it waits on.
                 if let Some(back) = self.untake(id, &taken, how).await? {
@@ -2882,6 +3002,7 @@ impl Desk {
         st.lines.typing.remove(&id);
         st.lines.wakes.remove(&id);
         st.lines.told.remove(&id);
+        st.lines.phoned.remove(&id);
         st.lines
             .for_you
             .retain(|_, m| m.from_session() != Some(id) && m.to_session() != Some(id));
@@ -3043,6 +3164,33 @@ impl Desk {
         Ok(m)
     }
 
+    /// The line message `saying` would send, sending nothing: what a phone
+    /// is let send it by. None when there is nothing it says it to.
+    pub async fn line_as_said(&self, saying: Words<'_>) -> Result<Option<LineMessage>, LineError> {
+        let row = async |id| self.0.store.line_message(id).await;
+        let typed = |text: &str| line::typable(text).trim().to_string();
+        Ok(match saying {
+            Words::To(id, text) => Some(LineMessage::new(
+                Party::you(),
+                Party::session(&self.view(id)?),
+                LineKind::Tell,
+                typed(text),
+                0,
+            )),
+            Words::Answered(ask, text) => row(ask).await?.map(|ask| {
+                let kind = LineKind::Answer;
+                let mut a = LineMessage::new(Party::you(), ask.from, kind, typed(text), ask.hop);
+                a.in_reply_to = Some(ask.id);
+                a
+            }),
+            Words::Changed(id, text) => row(id).await?.map(|m| LineMessage {
+                text: typed(text),
+                ..m
+            }),
+            Words::Kept(id) => row(id).await?,
+        })
+    }
+
     /// Takes back the one message `id` a boss sent a session, while it is
     /// queued or held (an Undo of its decision): it never goes in. An
     /// answer taken back puts its question back with the person. The
@@ -3075,7 +3223,8 @@ impl Desk {
         if text.as_deref().is_some_and(str::is_empty) {
             return Err(DeskError::Invalid("the message is empty".into()));
         }
-        match self.0.store.line_edit(id, text.as_deref()).await? {
+        let via = crate::phone::speaker();
+        match self.0.store.line_edit(id, text.as_deref(), via).await? {
             Some(m) => {
                 let _ = self.0.events.send(DeskEvent::Line {
                     message: Box::new(m),

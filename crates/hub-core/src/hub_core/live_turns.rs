@@ -230,8 +230,26 @@ impl Untaken {
 }
 
 impl HeardLog {
-    fn note(&self, heard: Heard) {
-        self.heard.lock().push(heard);
+    /// Hands the turn a message with `send`, noted as `said` if a person
+    /// said it. Noted by the time the turn can act on it; one the turn holds
+    /// already, by its id, isn't handed to it again. Whether the turn has it.
+    fn taking(&self, said: Option<Heard>, send: impl FnOnce() -> bool) -> bool {
+        let mut heard = self.heard.lock();
+        let held = said.as_ref().is_some_and(|new| {
+            new.external_id.is_some() && heard.iter().any(|h| h.external_id == new.external_id)
+        });
+        if held {
+            return true;
+        }
+        let sent = send();
+        heard.extend(said.filter(|_| sent));
+        sent
+    }
+
+    /// The clients' ids of what has arrived so far.
+    fn ids(&self) -> Vec<String> {
+        let heard = self.heard.lock();
+        heard.iter().filter_map(|h| h.external_id.clone()).collect()
     }
 
     /// What has arrived so far, taken out of the log.
@@ -401,17 +419,16 @@ impl Entry {
             }
             return Applied::NotLive;
         }
-        match self.inject.try_send(message) {
-            Ok(()) => {
-                if let Some(heard) = &heard {
-                    self.heard.note(heard.clone());
-                }
-                if said {
-                    self.untaken.handed(heard);
-                }
-                Applied::Injected
+        let handed = self.heard.taking(heard.clone(), || {
+            let sent = self.inject.try_send(message).is_ok();
+            if sent && said {
+                self.untaken.handed(heard);
             }
-            Err(_) => Applied::NotLive,
+            sent
+        });
+        match handed {
+            true => Applied::Injected,
+            false => Applied::NotLive,
         }
     }
 
@@ -512,6 +529,16 @@ impl LiveTurns {
     /// Whether a turn is live for `session_id` on this instance.
     pub fn running(&self, session_id: &str) -> bool {
         self.turns.lock().contains_key(session_id)
+    }
+
+    /// The clients' ids of the follow-ups the turn live for `session_id` on
+    /// this instance took in.
+    pub fn follow_ups(&self, session_id: &str) -> Vec<String> {
+        let turns = self.turns.lock();
+        turns
+            .get(session_id)
+            .map(|entry| entry.heard.ids())
+            .unwrap_or_default()
     }
 
     /// Once the turn live now for `session_id` on this instance ends: at
@@ -991,6 +1018,33 @@ mod tests {
         );
         assert!(taken[0].at >= before && taken[0].at <= chrono::Utc::now());
         assert!(heard.take().is_empty(), "taken once");
+    }
+
+    /// One sent again under its id is the message the turn has, which it is
+    /// known to have before it can act on it; one with no id is always new.
+    #[tokio::test]
+    async fn a_follow_up_sent_again_under_its_id_reaches_the_turn_once() {
+        let turns = LiveTurns::new("allan");
+        let (turn, mut inbox) = begin(&turns, "s1").await;
+        let named = |id: Option<&str>| {
+            Control::from(TurnControl::FollowUp {
+                text: "don't merge that".into(),
+                user: "u1".into(),
+                place: None,
+                queue: false,
+                id: id.map(str::to_string),
+            })
+        };
+        assert!(turns.follow_ups("s1").is_empty());
+        for id in [Some("c-1"), Some("c-1"), None, None, Some("c-2")] {
+            assert_eq!(turns.apply("s1", named(id)).await, Applied::Injected);
+        }
+        assert_eq!(turns.follow_ups("s1"), ["c-1", "c-2"]);
+        assert_eq!(turn.untaken().waiting().len(), 4, "it waits once too");
+        let given = std::iter::from_fn(|| inbox.rx.try_recv().ok()).count();
+        assert_eq!(given, 4);
+        drop(turn);
+        assert!(turns.follow_ups("s1").is_empty(), "gone with the turn");
     }
 
     /// A person's follow-up waits on the turn from when it is handed to it

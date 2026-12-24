@@ -1656,7 +1656,7 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
 }
 
 /// The item id in what `crew.ask_person` said.
-fn item_of(said: &Value) -> Uuid {
+pub(super) fn item_of(said: &Value) -> Uuid {
     let said = said["said"].as_str().unwrap();
     let id = said
         .split("item ")
