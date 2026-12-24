@@ -50,12 +50,13 @@ Both are general: any feed whose columns fit can use them, so agents can build t
 - `tone` is one of the widget tones.
 - `link` is where a click on the lane goes.
 
-The view draws today in the viewer's time zone, from local midnight to now:
+The view draws today in the viewer's time zone, from the local hour the first stretch began (never before local midnight) to now, as the Floor's Today did:
 
 - Stretches are clipped to that window. Lanes with nothing in it are dropped.
 - Lanes are ordered with the ones still running first, then by the latest end.
 - At most `MAX_LIST` lanes are shown, with the usual "Showing the first …" note when more are cut.
 - The axis has a tick on every even local hour, as the Floor's did, and a now line.
+- The legend lists the states in the order of their tones, so it never reorders as lanes do, and keeps its row when empty.
 - It re-draws each minute through `useMinute`, which already ticks for `agenda` and now ticks for `timeline` too.
 
 ### `log`
@@ -67,7 +68,7 @@ The view draws today in the viewer's time zone, from local midnight to now:
 - One row is one entry, drawn newest first by `at`.
 - An entry shows its clock time, a dot in its tone, `who` in bold, then `text`, with `detail` faint below.
 - When the day changes, a day heading such as "Yesterday" or "Mon 21 Dec" goes between entries.
-- `filter` names the column that says which filter an entry belongs under. `filters` lists those filters in order. The view draws a segmented control: "All", then each entry of `filters`.
+- `filter` names the column that says which filter an entry belongs under. `filters` lists those filters in order. The view draws a segmented control of toggle buttons: "All", then each entry of `filters`. A chosen filter the view no longer offers counts as "All".
 - `filter` and `filters` must be given together. The control is fixed, so it never jumps as data changes.
 - `filters` has 1 to 6 labels. Each is non-blank, unique and at most `MAX_LABEL` characters, trimmed as `series_labels` are.
 - At most `MAX_LIST` entries show under the chosen filter, with the note when more are cut.
@@ -106,7 +107,7 @@ Activity entries are mostly turns starting, finishing and asking. Those turns mo
     - background is "Background work", `default`.
   - `link` is `desk://session/<id>` for a session and `desk://agent/<id>` for an agent or boss.
 
-Desk folds a session that ran as an agent's turn into that agent's lane, using what only Desk knows of its sessions. The hub has no way to know this, so such a session keeps a lane of its own, as it does on any hub but Desk's.
+A session a hub ran one of its agents' turns as (named after its `at-dm-…` folder, as `Who::is_agent_turn` says, the test the floor's Right now already makes) is that agent's work, not the person's, so it gets no lane, as the Floor's Today drops it.
 
 ### Activity columns and read
 
@@ -117,7 +118,7 @@ Desk folds a session that ran as an agent's turn into that agent's lane, using w
   - `who` is the lead as Desk's `lineOf` picks it:
     - the actor for the boss, the person ("You") or Desk itself, or when there is no subject;
     - otherwise the subject.
-  - `text` is the entry's text.
+  - `text` is the entry's text, with " · " and whom it is about after it when it leads with someone else and doesn't name them, as `lineOf` does.
   - `reason` is the entry's reason.
   - `kind` is the entry's kind.
   - `tone` is Desk's `toneOf` in widget tones:
@@ -131,7 +132,7 @@ Desk folds a session that ran as an agent's turn into that agent's lane, using w
   - `link` is:
     - the room message (`desk://room/<room>/msg/<message>`) when there is one;
     - else the ticket (`desk://ticket/<id>`);
-    - else the lead's session or agent link;
+    - else the lead's session or agent link, else the subject's;
     - else none.
 
 ## The Overview
@@ -159,7 +160,7 @@ Desk folds a session that ran as an agent's turn into that agent's lane, using w
   - It marks them at `edition` either way, all in one transaction.
   - Postgres first reads the edition without the lock, so the usual case costs one indexed read.
   - The memory store does the same under its mutex.
-- **When it runs.** `ops::dashboards_from_overview` calls it whenever the owner has dashboards. When it renews one, it announces the change and lists again.
+- **When it runs.** `ops::dashboards_from_overview` calls it whenever it didn't just start the owner, including when they have no dashboards left, so that they're marked too and a dashboard they later name Overview is never given anything. When it renews one, it announces the change and lists again.
 - **What `builtin::renewal(theirs, from)` does**, purely:
   - "The Overview" is their dashboard named `Overview`, case aside. If there is none (renamed or deleted), nothing is added.
   - If its areas and placements are exactly edition `from`'s, the person never changed it. It is laid out as the new edition, keeping its name and theme.

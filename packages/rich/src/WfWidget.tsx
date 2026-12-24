@@ -148,15 +148,13 @@ export function WfTimeline({
 }) {
   return (
     <div className="wf-timeline">
-      {legend.length > 0 && (
-        <div className="wf-timeline-legend" aria-hidden="true">
-          {legend.map((k) => (
-            <span key={k.state} className={`wf-timeline-key tone-${k.tone}`}>
-              {k.state}
-            </span>
-          ))}
-        </div>
-      )}
+      <div className="wf-timeline-legend" aria-hidden="true">
+        {legend.map((k) => (
+          <span key={k.state} className={`wf-timeline-key tone-${k.tone}`}>
+            {k.state}
+          </span>
+        ))}
+      </div>
       <div className="wf-timeline-lanes">
         {lanes.map((lane) => (
           <div key={lane.key} className="wf-timeline-row">
@@ -208,12 +206,13 @@ export function WfLog({
   open?: Open;
 }) {
   const options = filters ? [null, ...filters] : [];
+  const chosen = filter !== null && filters?.includes(filter) ? filter : null;
   return (
     <div className="wf-log">
       {options.length > 0 && (
-        <div className="wf-log-filters" role="radiogroup" aria-label="Show">
+        <div className="wf-log-filters" role="group" aria-label="Show">
           {options.map((o) => (
-            <button key={o ?? ""} type="button" role="radio" aria-checked={o === filter} onClick={() => onFilter(o)}>
+            <button key={o ?? ""} type="button" aria-pressed={o === chosen} onClick={() => onFilter(o)}>
               {o ?? "All"}
             </button>
           ))}

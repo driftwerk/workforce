@@ -717,19 +717,20 @@ pub async fn dashboards_from_overview(
 ) -> Result<Vec<Dashboard>, Refusal> {
     let theirs = dashboards(store, owner).await?;
     let now = Utc::now();
-    let changed = match theirs.is_empty() {
-        true => {
-            store
-                .start_dashboards(owner, &builtin::overview(), now)
-                .await
-        }
-        false => {
-            store
-                .renew_dashboards(owner, builtin::EDITION, builtin::renewal, now)
-                .await
-        }
-    }
-    .map_err(|e| unreadable(&e))?;
+    let started = match theirs.is_empty() {
+        true => store
+            .start_dashboards(owner, &builtin::overview(), now)
+            .await
+            .map_err(|e| unreadable(&e))?,
+        false => None,
+    };
+    let changed = match started {
+        Some(started) => Some(started),
+        None => store
+            .renew_dashboards(owner, builtin::EDITION, builtin::renewal, now)
+            .await
+            .map_err(|e| unreadable(&e))?,
+    };
     match changed {
         Some(_) => {
             super::changed(&[owner.to_string()]).await;

@@ -3861,10 +3861,32 @@ async fn the_postgres_library_gives_each_person_an_edition_once_on_every_replica
                 .await
                 .unwrap()
                 .unwrap();
+            let last = ops::dashboards_from_overview(&store, ANN).await.unwrap();
+            assert!(
+                parked(&last[0].plan()).is_empty(),
+                "removed, it never comes back"
+            );
+
+            assert!(store.delete_dashboard(ANN, last[0].id).await.unwrap());
+            earlier(ANN).await;
+            assert!(ops::dashboards_from_overview(&store, ANN)
+                .await
+                .unwrap()
+                .is_empty());
+            store
+                .save_dashboard(
+                    ANN,
+                    None,
+                    &dashboard::blank(builtin::OVERVIEW, dashboard::preset("halves").unwrap()),
+                    at(14),
+                )
+                .await
+                .unwrap()
+                .unwrap();
             assert!(
                 parked(&ops::dashboards_from_overview(&store, ANN).await.unwrap()[0].plan())
                     .is_empty(),
-                "removed, it never comes back"
+                "someone with no dashboards is given the edition too"
             );
         },
     )

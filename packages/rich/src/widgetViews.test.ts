@@ -369,9 +369,9 @@ describe("a timeline", () => {
     expect(shown.lanes[0].spans[0]).toMatchObject({ said: "Working 13:00–now", left: (13 / 14.5) * 100, width: (1.5 / 14.5) * 100 });
     expect(shown.lanes[2].spans[0]).toMatchObject({ said: "Done 00:00–08:00", left: 0 });
     expect(shown.legend).toEqual([
-      { state: "Working", tone: "accent" },
       { state: "Done", tone: "good" },
       { state: "Waiting on you", tone: "warn" },
+      { state: "Working", tone: "accent" },
     ]);
   });
 

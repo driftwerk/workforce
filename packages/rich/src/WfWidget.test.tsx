@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 import { RichHostProvider } from "./host";
 import styles from "./styles.css?raw";
@@ -224,21 +224,29 @@ describe("WfWidget", () => {
       ],
     };
     const open = vi.fn();
-    const { container } = render(<WfWidget spec={spec} frames={{ [MONEY]: log }} open={open} />);
-    expect(screen.getAllByRole("radio").map((r) => [r.textContent, r.getAttribute("aria-checked")])).toEqual([
+    const { container, rerender } = render(<WfWidget spec={spec} frames={{ [MONEY]: log }} open={open} />);
+    const filters = within(screen.getByRole("group", { name: "Show" }));
+    expect(filters.getAllByRole("button").map((r) => [r.textContent, r.getAttribute("aria-pressed")])).toEqual([
       ["All", "true"],
       ["Needs you", "false"],
       ["Boss", "false"],
     ]);
     expect(container.querySelectorAll(".wf-log-entry")).toHaveLength(2);
     expect(screen.getByText("It only reads.")).not.toBeNull();
-    fireEvent.click(screen.getByRole("radio", { name: "Boss" }));
+    fireEvent.click(filters.getByRole("button", { name: "Boss" }));
     expect(container.querySelectorAll(".wf-log-entry")).toHaveLength(1);
     expect(screen.queryByText("asked to deploy")).toBeNull();
-    fireEvent.click(screen.getByRole("radio", { name: "Needs you" }));
+    fireEvent.click(filters.getByRole("button", { name: "Needs you" }));
     fireEvent.click(screen.getByRole("button", { name: /asked to deploy/ }));
     expect(open).toHaveBeenCalledWith("desk://agent/atlas");
     expect(container.querySelector(".wf-log-entry")!.className).toContain("tone-warn");
+    const fewer = widget([{ feed: MONEY, view: { ...spec.parts[0]!.view, filters: ["Boss"] } as never }]);
+    rerender(<WfWidget spec={fewer} frames={{ [MONEY]: log }} open={open} />);
+    expect(filters.getAllByRole("button").map((r) => [r.textContent, r.getAttribute("aria-pressed")])).toEqual([
+      ["All", "true"],
+      ["Boss", "false"],
+    ]);
+    expect(container.querySelectorAll(".wf-log-entry")).toHaveLength(2);
   });
 
   it("keeps a timeline's rows and a log's entries at fixed heights, coloured from the theme", () => {

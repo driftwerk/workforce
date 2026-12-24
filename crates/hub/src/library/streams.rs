@@ -299,10 +299,12 @@ fn party_link(kind: PartyKind, id: &str) -> Option<String> {
     }
 }
 
-/// Each stretch of each lane: whether it is working, waiting on the person,
-/// running in the background or done, and where its lane opens.
+/// Each stretch of each lane but an agent's turn's, which is that agent's
+/// work: whether it is working, waiting on the person, running in the
+/// background or done, and where its lane opens.
 fn timeline(lanes: &[Lane]) -> Frame {
-    Stream::Timeline.frame(lanes.iter().flat_map(|lane| {
+    let shown = lanes.iter().filter(|lane| !lane.who.is_agent_turn());
+    Stream::Timeline.frame(shown.flat_map(|lane| {
         let key = match lane.who.kind {
             PartyKind::Session => format!("session:{}", lane.who.id),
             _ => format!("agent:{}", lane.who.id),
@@ -358,7 +360,7 @@ fn event_tone(event: &Event) -> &'static str {
 }
 
 /// Where an entry opens: the room message it's about, else the ticket, else
-/// whoever it leads with.
+/// whoever it leads with, else whoever it's about.
 fn event_link(event: &Event) -> Option<String> {
     let message = match (&event.place, event.message) {
         (Some(Place::Room { room, .. }), Some(message)) => {
@@ -366,10 +368,25 @@ fn event_link(event: &Event) -> Option<String> {
         }
         _ => None,
     };
-    let party = lead(event);
     message
         .or_else(|| event.ticket.map(|ticket| format!("desk://ticket/{ticket}")))
-        .or_else(|| party_link(party.kind, &party.id))
+        .or_else(|| {
+            std::iter::once(lead(event))
+                .chain(&event.subject)
+                .find_map(|party| party_link(party.kind, &party.id))
+        })
+}
+
+/// An entry's text as Desk's Activity says it: with whom it's about after
+/// it when it leads with someone else and doesn't name them.
+fn event_text(event: &Event) -> String {
+    let text = event.text.trim();
+    match &event.subject {
+        Some(other) if other.id != lead(event).id && !text.contains(other.name.as_str()) => {
+            format!("{text} · {}", other.name)
+        }
+        _ => text.to_string(),
+    }
 }
 
 /// What happened, newest first and each entry once, with the filter it
@@ -391,7 +408,7 @@ fn activity(events: impl Iterator<Item = Event>) -> Frame {
                 PartyKind::You => "You",
                 _ => party.name.as_str(),
             }),
-            json!(event.text.trim()),
+            json!(event_text(event)),
             event.reason.as_ref().map_or(Value::Null, |r| json!(r)),
             json!(event.kind.as_str()),
             json!(event_tone(event)),
@@ -703,6 +720,10 @@ mod tests {
                 "who": { "kind": "agent", "id": "atlas", "name": "Atlas", "engine": null },
                 "spans": [{ "kind": "background", "from": at(5).to_rfc3339(), "to": null }],
             },
+            {
+                "who": { "kind": "session", "id": "5b0e6a4c-0000-4000-8000-000000000002", "name": "at-dm-d4774cbb6c89-2e", "engine": "claude" },
+                "spans": [{ "kind": "working", "from": at(6).to_rfc3339(), "to": null }],
+            },
         ]))
         .unwrap();
         let frame = timeline(&lanes);
@@ -857,9 +878,32 @@ mod tests {
                 json!("desk://agent/atlas")
             ]
         );
-        assert_eq!(column(&frame, "text")[6], json!("needs_you"));
+        assert_eq!(
+            column(&frame, "text"),
+            [
+                json!("summary"),
+                json!("delivered"),
+                json!("failed"),
+                json!("assigned · Fix the login"),
+                json!("replied"),
+                json!("approved · Atlas"),
+                json!("needs_you")
+            ]
+        );
         assert_eq!(column(&frame, "reason")[5], json!("It only reads."));
         assert_eq!(column(&frame, "at")[0], json!("2026-12-23T09:07:00Z"));
+    }
+
+    #[test]
+    fn what_the_person_did_opens_whom_it_was_about() {
+        let you = json!({ "kind": "you", "id": "you", "name": "Ann" });
+        let session = json!({ "kind": "session", "id": "s1", "name": "Fix the login" });
+        let mut stopped = event("e1", 1, "stopped", you, session);
+        stopped.text = "You stopped Fix the login".into();
+        let frame = activity([stopped].into_iter());
+        assert_eq!(column(&frame, "who"), [json!("You")]);
+        assert_eq!(column(&frame, "text"), [json!("You stopped Fix the login")]);
+        assert_eq!(column(&frame, "link"), [json!("desk://session/s1")]);
     }
 
     #[test]

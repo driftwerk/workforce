@@ -16,7 +16,7 @@ import {
   type FlowSpec,
   type InlineTableSpec,
 } from "./spec";
-import { toneOf, viewColumns, type FeedFrame, type WidgetTone, type WidgetView } from "./widget";
+import { toneOf, viewColumns, WIDGET_TONES, type FeedFrame, type WidgetTone, type WidgetView } from "./widget";
 
 export const MAX_LIST = 50;
 
@@ -460,7 +460,8 @@ interface Stretch {
 
 /** Today in the viewer's zone, from the hour its first stretch began (never
  *  before midnight) to now: one lane per `lane`, those still running first,
- *  then the latest; a tick on each even local hour. */
+ *  then the latest; a tick on each even local hour; a legend of its states
+ *  in the order of their tones, so it never reorders as lanes do. */
 function timeline(view: Extract<WidgetView, { kind: "timeline" }>, rows: readonly Row[], at: Moment): Shown {
   const local = zoned(at.zone);
   const midnight = midnightOf(local, at.now);
@@ -515,7 +516,8 @@ function timeline(view: Extract<WidgetView, { kind: "timeline" }>, rows: readonl
   const legend = taken
     .flatMap((l) => l.own)
     .flatMap((s): LegendKey[] => (s.state === undefined ? [] : [{ state: s.state, tone: s.tone }]))
-    .filter((k, i, all) => all.findIndex((o) => o.state === k.state) === i);
+    .filter((k, i, all) => all.findIndex((o) => o.state === k.state) === i)
+    .sort((a, b) => WIDGET_TONES.indexOf(a.tone) - WIDGET_TONES.indexOf(b.tone) || a.state.localeCompare(b.state));
   const note = firstOf(ordered, MAX_LIST, "lanes");
   return {
     kind: "timeline",
