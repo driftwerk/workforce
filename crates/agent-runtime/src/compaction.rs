@@ -212,7 +212,7 @@ impl CompactionEngine {
     /// It applies strategies in order:
     /// 1. Prune large tool outputs (if enabled)
     /// 2. If still over threshold, multi-pass summarisation compaction, the
-    ///    kept messages cut to fit after each pass ([`Self::settled`])
+    ///    kept messages cut to fit after each pass ([`Self::settle`])
     /// 3. If still over, an emergency summary of all but the last few
     ///
     /// Progress is weighed as the threshold weighs the session, so it always
@@ -312,7 +312,7 @@ impl CompactionEngine {
                         );
                         break;
                     }
-                    if self.settled(session, reserved) {
+                    if self.settle(session, reserved) {
                         break;
                     }
                     continue;
@@ -351,13 +351,13 @@ impl CompactionEngine {
                 break;
             }
 
-            if self.settled(session, reserved) {
+            if self.settle(session, reserved) {
                 break;
             }
         }
 
         // Emergency: if still over threshold after all passes, aggressively prune
-        if !self.settled(session, reserved) {
+        if !self.settle(session, reserved) {
             warn!(
                 session_id = %session.id,
                 tokens = session.estimated_total_tokens(),
@@ -393,7 +393,7 @@ impl CompactionEngine {
                 tokens_after = event.tokens_after,
                 "Emergency compaction complete"
             );
-            if !self.settled(session, reserved) {
+            if !self.settle(session, reserved) {
                 warn!(
                     session_id = %session.id,
                     pressure_tokens = session.compaction_pressure_tokens(reserved),
@@ -407,11 +407,13 @@ impl CompactionEngine {
         Ok(true)
     }
 
-    /// Whether `session` is under the threshold, once its replayed messages
-    /// are cut, largest first, to [`SETTLED_SHARE`] of it when it isn't:
-    /// what a summary keeps can hold most of the context in a few messages,
-    /// which no further summary of the older ones frees.
-    fn settled(&self, session: &mut Session, reserved: ReservedContext) -> bool {
+    /// Cuts `session`'s replayed messages, largest first, to
+    /// [`SETTLED_SHARE`] of the threshold when it is past it, and whether it
+    /// is under it then: what a summary keeps can hold most of the context
+    /// in a few messages, which no further summary of the older ones frees.
+    /// A cut forgets the provider's measure of the prompt before it, as a
+    /// summary does.
+    fn settle(&self, session: &mut Session, reserved: ReservedContext) -> bool {
         if !session.needs_compaction(&self.config, reserved) {
             return true;
         }
@@ -427,6 +429,7 @@ impl CompactionEngine {
                 tokens_after,
                 "Cut the largest kept messages to fit the threshold"
             );
+            session.forget_observed_prompt();
             session.record_compaction(CompactionEvent {
                 timestamp: chrono::Utc::now(),
                 messages_compacted: cut,
@@ -1915,6 +1918,7 @@ mod tests {
         let mut session = make_large_session(2);
         session.add_user_message(&"n".repeat(1_048_576), Some("ext-giant"));
         session.add_user_message("and now?", None);
+        session.record_observed_input_tokens(290_000);
         let count = session.message_count();
 
         assert!(engine
@@ -1923,7 +1927,12 @@ mod tests {
             .unwrap());
 
         assert!(!session.needs_compaction(&config, reserved));
-        assert_eq!(kinds(&session), [CompactionKind::Pruning]);
+        assert_eq!(
+            kinds(&session),
+            [CompactionKind::Pruning],
+            "the measure of the prompt before the cut doesn't call for an emergency"
+        );
+        assert_eq!(session.observed_input_tokens(), 0);
         assert_eq!(session.message_count(), count, "nothing is summarised away");
         assert_eq!(
             session.messages.last().unwrap().content,

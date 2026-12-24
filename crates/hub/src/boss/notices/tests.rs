@@ -431,6 +431,28 @@ fn every_text_a_notice_quotes_is_cut_to_its_end_and_stays_fenced() {
     assert!(d.text.len() < 2 * ASK_MAX + 2_000, "{} chars", d.text.len());
 }
 
+#[test]
+fn a_cut_never_starts_inside_a_credential() {
+    let secret = format!("ghp_{}", "Zq9Wv2Lm8T".repeat(4));
+    let tail = "b".repeat(ASK_MAX - 11);
+    let text = format!("{} {secret} {tail}", "a".repeat(100));
+    let (cut, kept) = clipped(&text, ASK_MAX);
+    assert!(cut.is_some());
+    assert!(
+        !kept.contains("Zq9W"),
+        "{}",
+        kept.chars().take(80).collect::<String>()
+    );
+    assert!(kept.ends_with(&tail));
+
+    let whole = format!("{secret} b");
+    assert_eq!(
+        clipped(&whole, ASK_MAX),
+        (None, whole.clone()),
+        "uncut text is as it was"
+    );
+}
+
 fn seen() -> LineStanding {
     LineStanding {
         seen: true,
