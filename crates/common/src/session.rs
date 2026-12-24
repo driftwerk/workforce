@@ -1050,23 +1050,24 @@ impl SessionMessage {
     }
 
     /// Cuts `content` to its head within `most` tokens, saying how long it
-    /// was where that fits too; one within them already is left as it is.
-    fn clip_to(&mut self, most: u32) {
+    /// first was where that fits too; one within them already is left as it
+    /// is. Whether its content was cut.
+    fn clip_to(&mut self, most: u32) -> bool {
         if self.tokens <= most {
-            return;
+            return false;
         }
         let room = most as usize * 4;
-        if self.content.len() > room {
-            let note = format!(
-                "\n… [cut to fit the context window: it was {} characters]",
-                self.content.chars().count()
-            );
+        let cut = self.content.len() > room;
+        if cut {
+            let (body, was) = before_cut(&self.content);
+            let note = format!("{CUT_NOTE}{was} characters]");
             self.content = match room.checked_sub(note.len()) {
-                Some(head) => format!("{}{note}", crate::text::truncate_str(&self.content, head)),
-                None => crate::text::truncate_str(&self.content, room).to_string(),
+                Some(head) => format!("{}{note}", crate::text::truncate_str(body, head)),
+                None => crate::text::truncate_str(body, room).to_string(),
             };
         }
         self.tokens = self.tokens.min(estimate_tokens(&self.content));
+        cut
     }
 
     pub fn is_compaction_summary(&self) -> bool {
@@ -2156,12 +2157,21 @@ impl Session {
     pub fn record_compaction(&mut self, event: CompactionEvent) {
         let replaced_messages = event.kind != CompactionKind::Pruning;
         self.compaction_history.push(event);
-        if let Some(obj) = self.metadata.as_object_mut().filter(|_| replaced_messages) {
+        if replaced_messages {
+            self.forget_observed_prompt();
+        }
+        self.updated_at = Utc::now();
+    }
+
+    /// Drops what the provider measured of the last prompt
+    /// ([`COMPACTION_OWNED_METADATA`]): once the session has shrunk it
+    /// describes a prompt that is gone, and would trigger compaction again.
+    pub fn forget_observed_prompt(&mut self) {
+        if let Some(obj) = self.metadata.as_object_mut() {
             COMPACTION_OWNED_METADATA.iter().for_each(|key| {
                 obj.remove(*key);
             });
         }
-        self.updated_at = Utc::now();
     }
 
     /// Record the ACTUAL input-token count the provider reported for the last
@@ -2364,7 +2374,7 @@ impl Session {
     /// The replayed message tokens a prompt with `reserved` may carry and
     /// stay within `limit`, as [`Self::compaction_pressure_tokens`] weighs
     /// them: the estimate scaled by this session's calibration.
-    pub fn message_budget(&self, limit: u32, reserved: ReservedContext) -> u32 {
+    fn message_budget(&self, limit: u32, reserved: ReservedContext) -> u32 {
         (f64::from(limit.saturating_sub(reserved.total())) / f64::from(self.estimate_calibration()))
             as u32
     }
@@ -2374,8 +2384,9 @@ impl Session {
     /// ([`clip_level`]), so a prompt with `reserved` fits `limit` by its
     /// estimate however few messages hold its bulk; how many it cut.
     /// Everything but a cut message's content and tokens stays as it was.
-    /// The person's latest message is never cut: it is the turn's own
-    /// question, which the model is given whole whatever is stored. Nothing
+    /// The newest replayed person's message is never cut: it is the turn's
+    /// own input (in a boss's conversation, the round that carries the
+    /// person's words), which the model is given whole. Nothing
     /// is cut when it and the reserved context alone fill `limit`: no cut
     /// could make room.
     pub fn fit_within(&mut self, limit: u32, reserved: ReservedContext) -> usize {
@@ -2409,11 +2420,8 @@ impl Session {
             .messages
             .iter_mut()
             .enumerate()
-            .filter(|(at, m)| cuttable(*at, m) && m.tokens > level)
-            .fold(0, |cut, (_, m)| {
-                m.clip_to(level);
-                cut + 1
-            });
+            .filter(|(at, m)| cuttable(*at, m))
+            .fold(0, |cut, (_, m)| cut + usize::from(m.clip_to(level)));
         self.total_tokens = self.estimated_total_tokens().into();
         self.updated_at = Utc::now();
         cut
@@ -2947,6 +2955,21 @@ impl Session {
         let start = self.messages.len().saturating_sub(n);
         &self.messages[start..]
     }
+}
+
+/// What starts the note on a message [`Session::fit_within`] cut.
+const CUT_NOTE: &str = "\n… [cut to fit the context window: it was ";
+
+/// `content` without the note of an earlier cut, and how many characters
+/// it first had: as it is, its own length, when it was never cut.
+fn before_cut(content: &str) -> (&str, usize) {
+    content
+        .rsplit_once(CUT_NOTE)
+        .and_then(|(body, note)| {
+            let was = note.strip_suffix(" characters]")?.parse().ok()?;
+            Some((body, was))
+        })
+        .unwrap_or((content, content.chars().count()))
 }
 
 /// The level every one of `sizes` over it is cut to so that together they
@@ -11376,6 +11399,23 @@ mod tests {
         let settled = session.clone();
         assert_eq!(session.fit_within(50_000, reserved), 0, "it fits now");
         assert_eq!(session.messages, settled.messages);
+    }
+
+    #[test]
+    fn a_message_cut_again_still_says_how_long_it_first_was() {
+        let mut m = SessionMessage::user(&"n".repeat(40_000), None, None, None);
+        assert!(m.clip_to(5_000));
+        assert!(m.clip_to(1_000));
+        assert_eq!(m.content.matches(CUT_NOTE).count(), 1, "{}", m.content);
+        assert!(m.content.ends_with(&format!("{CUT_NOTE}40000 characters]")));
+        assert!(m.tokens <= 1_000);
+        assert!(!m.clip_to(1_000), "within it already");
+
+        let mut overstated = SessionMessage::user("short", None, None, None);
+        overstated.tokens = 500;
+        assert!(!overstated.clip_to(100), "its content is within it");
+        assert_eq!(overstated.content, "short");
+        assert_eq!(overstated.tokens, estimate_tokens("short"));
     }
 
     #[test]

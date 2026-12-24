@@ -113,7 +113,7 @@ pub struct Facts {
 
 `notices::session_drafts` writes the digest row on `tx` for `Happened::{Finished, Asked, Failed, Stopped}`, beside the notice, and sets `NewNotice.digest`. The notice's own `text` becomes the stub: the existing first lines of `turn_end` (name, folder, branch, ticket, waits on), plus `facts.headline` and "Whole reply: N characters, `crew.read` digest_id …". It no longer carries the reply. An older replica that renders `text` during a rolling deploy therefore still shows something true, and the way to the whole.
 
-Asked keeps the question itself whole up to `ASK_MAX = 12_000` (from #834), because the boss answers from it. The rest of the reply goes into the digest. The person's own words keep `OWN_MAX = 24_000`. `REPLY_MAX` and every tail cut of outside text go away.
+Asked keeps the question itself whole up to `ASK_MAX = 24_000`, never less than a reply gets, because the boss answers from it. The rest of the reply goes into the digest. The person's own words keep `OWN_MAX = 24_000`. `REPLY_MAX` and every tail cut of outside text go away.
 
 ### 3.3 The digest: light model, off the person's path
 
@@ -270,10 +270,12 @@ There is no new in-memory state that matters.
 | `spill` cap for every tool result, 32 KB, staged behind `tool.retrieve` with `offset`/`next_offset`; MCP gate error branch; content tools; failures | **Kept**, PR 1 |
 | Result tokenised before any cut (credential-safe) | **Kept**, PR 1; also applied to `turn_digests.reply` (PR 2) |
 | Compaction measured by `compaction_pressure_tokens`; `settled` water-fill cut to 75%; emergency only past the reserve | **Kept**, PR 1; boards are first candidates (PR 3) |
-| The person's latest message never cut; tool rows never cut | **Kept**, PR 1 |
+| The turn's input never cut (the person's latest message, in a boss's conversation the round that carries it); tool rows never cut | **Kept**, PR 1 |
 | `start_within_window` pre-turn guard on both turn paths | **Kept**, PR 1 |
 | CLI transcript past 80% (`resumable`) starts afresh from the bounded catch-up | **Kept**, PR 1 |
-| `ASK_MAX = 12_000`, `OWN_MAX = 24_000` | **Kept**, PR 1 |
+| `ASK_MAX`, `OWN_MAX = 24_000` | **Kept**, PR 1, with `ASK_MAX` raised from #834's 12K to 24K: a question never gets less than a reply (`ASK_MAX >= REPLY_MAX`, checked at compile time) |
+| `tool.retrieve` pages | **Kept**, PR 1, each page also held to 24 KB serialised, so it and its `next_offset` always fit the 32 KB cap |
+| Credentials scrubbed before any cut | **Added**, PR 1: a staged blob's preview is tokenised before its head is taken, and a notice's tail cut redacts before taking the tail |
 | `REPLY_MAX = 4_000` tail cut of session replies | **Dropped**: digests (PR 2). PR 1 leaves `REPLY_MAX` at 24K until PR 2 |
 | `ROUND_CHARS = 32_000` | **Changed** to 48K in PR 2: renders are small, and the bound is a safety net |
 
@@ -332,7 +334,7 @@ PR 2:
 - `digest::facts`: a reply with a PR URL, `#612 PR`, `DW-812`, backticked paths, three questions and a failure yields exactly those. An empty reply yields "no reply heard". Questions are capped at 5 and paths at 20.
 - `digest::render`: ready, plain and pending renders stay ≤ `DIGEST_SHOWN` with a 1 MB reply; the digest text is always inside a `reported` fence; "Whole reply: N characters" carries the digest id.
 - `digest::escalation`, table-driven over every row of §4.2, including "asked but not of the person" (none) and "stopped by the person" (none).
-- Notices (`notices/tests.rs`): a turn end writes one digest row and one notice per hearing boss sharing it; a retried change writes neither twice; the stub has no reply text; Asked keeps a 12K question whole; the person's words keep 24K.
+- Notices (`notices/tests.rs`): a turn end writes one digest row and one notice per hearing boss sharing it; a retried change writes neither twice; the stub has no reply text; Asked keeps a 24K question whole; the person's words keep 24K.
 - Store, Postgres and memory parity:
   - Two concurrent `claim_digests` calls never return the same row.
   - A stale claim is reclaimed.

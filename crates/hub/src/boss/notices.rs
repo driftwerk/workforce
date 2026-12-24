@@ -51,8 +51,11 @@ use crate::serve::AgentService;
 pub const REPLY_MAX: usize = 24_000;
 
 /// The most of what a session asks of the boss a notice quotes: a
-/// question and its options, a request's step, a message on its line.
-pub const ASK_MAX: usize = 12_000;
+/// question and its options, a request's step, a message on its line. The
+/// boss answers from it, so it is never less than [`REPLY_MAX`].
+pub const ASK_MAX: usize = 24_000;
+
+const _: () = assert!(ASK_MAX >= REPLY_MAX);
 
 /// The most of the person's or the boss's own words a notice quotes.
 pub const OWN_MAX: usize = 24_000;
@@ -606,12 +609,17 @@ fn final_reply(view: &SessionView, reply: Option<&str>) -> String {
 }
 
 /// `text`, past `most` characters its end: with its whole length when it
-/// was cut.
+/// was cut. One that is cut has its credentials redacted first, so its end
+/// never starts inside one, past what any pattern knows.
 fn clipped(text: &str, most: usize) -> (Option<usize>, String) {
-    let length = text.chars().count();
+    if text.chars().count() <= most {
+        return (None, text.to_string());
+    }
+    let safe = workforce_common::redact::redact_secrets(text);
+    let length = safe.chars().count();
     match length.checked_sub(most).filter(|cut| *cut > 0) {
-        None => (None, text.to_string()),
-        Some(cut) => (Some(length), text.chars().skip(cut).collect()),
+        None => (None, safe),
+        Some(cut) => (Some(length), safe.chars().skip(cut).collect()),
     }
 }
 
