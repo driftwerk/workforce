@@ -150,18 +150,6 @@ async fn a_free_time_card_is_a_line_desk_draws_and_elsewhere_the_free_times_in_w
     let store = parts.store.as_ref();
     let desk = added(store, new_calendar(ANN, Source::Desk, "Personal")).await;
     let work = added(store, new_calendar(ANN, google("work", "primary"), "Work")).await;
-    let home = added(
-        store,
-        new_calendar(
-            ANN,
-            Source::Mac {
-                source: "iCloud".into(),
-                calendar: "cal-home".into(),
-            },
-            "Home",
-        ),
-    )
-    .await;
     let feed = added(
         store,
         new_calendar(ANN, link("https://example.com/f.ics"), "Rota"),
