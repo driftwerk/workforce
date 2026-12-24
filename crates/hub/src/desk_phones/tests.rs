@@ -39,11 +39,11 @@ use crate::desk_crew::phone_said::Said;
 use crate::desk_crew::tests::{agent, desk, hold_session, hub_with, write_config};
 use crate::desk_floor::Choice;
 
-struct Hub {
-    phones: DeskPhones,
-    person: String,
+pub(super) struct Hub {
+    pub(super) phones: Arc<DeskPhones>,
+    pub(super) person: String,
     /// Another copy of the hub's, on the same database.
-    other: Desk,
+    pub(super) other: Desk,
     /// How many of its next looks at who a person is fail.
     unknown: Arc<AtomicUsize>,
     /// Scout's model.
@@ -51,12 +51,31 @@ struct Hub {
 }
 
 /// A hub running Desk with one agent, Scout, held by one person.
-async fn hub(pool: PostgresPool, dir: &std::path::Path) -> Hub {
+pub(super) async fn hub(pool: PostgresPool, dir: &std::path::Path) -> Hub {
     hub_overseen(pool, dir, "").await
 }
 
 /// [`hub`], Scout overseeing as `oversight` says.
 async fn hub_overseen(pool: PostgresPool, dir: &std::path::Path, oversight: &str) -> Hub {
+    hub_until(pool, dir, oversight, CancellationToken::new()).await
+}
+
+/// [`hub`], Scout overseeing in one conversation, its crew's loops stopped:
+/// no turn of Scout's runs on what the person says.
+async fn hub_conversing(pool: PostgresPool, dir: &std::path::Path) -> Hub {
+    let on = "[oversight]\nenabled = true\nruntime = \"conversation\"\n";
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    hub_until(pool, dir, on, stopped).await
+}
+
+/// [`hub_overseen`], its crew's loops running until `stop`.
+async fn hub_until(
+    pool: PostgresPool,
+    dir: &std::path::Path,
+    oversight: &str,
+    stop: CancellationToken,
+) -> Hub {
     let (scout, _llm) = agent(dir, "scout", "Shipped.").await;
     let bosses = (!oversight.is_empty()).then(|| {
         write_config(&scout, oversight);
@@ -71,8 +90,10 @@ async fn hub_overseen(pool: PostgresPool, dir: &std::path::Path, oversight: &str
         fail: Arc::default(),
         fails_by_id: Arc::clone(&unknown),
     };
+    let vault = crate::vault::Vault::open(&dir.join("vault"), "test-key").unwrap();
     let state = Arc::new(GatewayState {
         identity_store: Some(Arc::new(people)),
+        vault: Some(Arc::new(vault)),
         ..state
     });
     let person = Identity::new("Sam", IdentityRole::SystemAdmin);
@@ -90,10 +111,16 @@ async fn hub_overseen(pool: PostgresPool, dir: &std::path::Path, oversight: &str
         Arc::clone(&state),
         desk.clone(),
         crate::desk_crew::Timing::default(),
-        CancellationToken::new(),
+        stop,
     );
     Hub {
-        phones: crate::desk_driver::served_with(&state, &Default::default(), desk, crew, None),
+        phones: Arc::new(crate::desk_driver::served_with(
+            &state,
+            &Default::default(),
+            desk,
+            crew,
+            None,
+        )),
         person: person.id.to_string(),
         other,
         unknown,
@@ -103,6 +130,12 @@ async fn hub_overseen(pool: PostgresPool, dir: &std::path::Path, oversight: &str
 
 impl Hub {
     async fn paired(&self, may_run: bool) -> Uuid {
+        let keys = LinkKeys::generate().unwrap();
+        self.pair(&keys, Secret::generate(), may_run).await
+    }
+
+    /// Pairs the phone of `keys`, which comes to the relay with `pass`.
+    pub(super) async fn pair(&self, keys: &LinkKeys, pass: Secret, may_run: bool) -> Uuid {
         let store = self.other.store();
         let secret = Secret::generate();
         let offer = store.phone_offer_put(&self.person, &secret).await;
@@ -110,9 +143,9 @@ impl Hub {
         store.phone_offer_claim(offer).await.unwrap();
         let phone = NewPhone {
             name: "Pocket".into(),
-            link_key: LinkKeys::generate().unwrap().public(),
+            link_key: keys.public(),
             approval_key: None,
-            pass: Secret::generate(),
+            pass,
             may_run,
         };
         let paired = store.phone_pair(&self.person, offer, &phone).await.unwrap();
@@ -135,6 +168,61 @@ async fn ask(app: &Router, method: &str, path: &str, body: Value) -> (StatusCode
     let status = answer.status();
     let bytes = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_phones_body_is_small_and_comes_in_time() {
+    let sized = |size| received(Body::from(vec![7; size]));
+    assert_eq!(sized(BODY_MAX).await.unwrap().len(), BODY_MAX);
+    let large = sized(BODY_MAX + 1).await.unwrap_err();
+    assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let begun = tokio::time::Instant::now();
+    let first = futures::stream::once(async { Ok::<_, std::io::Error>(Bytes::from("{")) });
+    let never = futures::StreamExt::chain(first, futures::stream::pending());
+    let late = received(Body::from_stream(never)).await.unwrap_err();
+    assert_eq!(late.status(), StatusCode::REQUEST_TIMEOUT);
+    assert!(begun.elapsed() >= BODY_WITHIN);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_that_holds_back_its_body_does_no_more_than_it_may_when_it_ends() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let id = hub.paired(true).await;
+        let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+        let start = |body: Body| {
+            let request = Request::post("/api/desk/sessions")
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+        let large = start(Body::from(vec![b' '; BODY_MAX + 1])).await.unwrap();
+        assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let new = json!({ "engine": "claude", "name": "s", "cwd": dir.path() }).to_string();
+        let (sends, sent) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        let sent = futures::stream::unfold(sent, |mut sent| async move {
+            sent.recv().await.map(|piece| (piece, sent))
+        });
+        let answer = tokio::spawn(start(Body::from_stream(sent)));
+        for piece in [" ", " ", " "] {
+            sends.send(Ok(Bytes::from(piece))).await.unwrap();
+        }
+        let store = hub.other.store();
+        let off = store.phone_change(&hub.person, id, None, Some(false)).await;
+        off.unwrap().unwrap();
+        sends.send(Ok(Bytes::from(new))).await.unwrap();
+        drop(sends);
+        let answer = answer.await.unwrap().unwrap();
+        assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+        let said = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        let said: Value = serde_json::from_slice(&said).unwrap();
+        assert_eq!(said["code"], "phone_may_not_run");
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -286,8 +374,7 @@ async fn a_person_talks_with_their_boss_from_a_phone_that_may_run_nothing() {
 async fn a_conversing_boss_is_given_a_phones_words_as_that_phones() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let on = "[oversight]\nenabled = true\nruntime = \"conversation\"\n";
-        let hub = hub_overseen(pool, dir.path(), on).await;
+        let hub = hub_conversing(pool, dir.path()).await;
         let state = &hub.phones.state;
         let scout = state.registry.get("scout").unwrap();
         let dm = scout
@@ -335,8 +422,7 @@ async fn a_conversing_boss_is_given_a_phones_words_as_that_phones() {
 async fn a_phone_that_may_not_run_things_never_lifts_a_boss_s_pause() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let on = "[oversight]\nenabled = true\nruntime = \"conversation\"\n";
-        let hub = hub_overseen(pool, dir.path(), on).await;
+        let hub = hub_conversing(pool, dir.path()).await;
         let state = &hub.phones.state;
         let scout = state.registry.get("scout").unwrap();
         let dm = scout

@@ -21,7 +21,8 @@ Its database holds a hash of each computer's public key, the random ids of its p
 
 - Postgres 14 or later. The relay creates its own tables when it starts. Give it a database of its own.
 - A proxy or load balancer that holds the certificate for an `https://` address, since the relay itself serves plain HTTP. It must pass WebSockets through, and leave one open that is quiet for 20 seconds. It must also give up on clients that never finish their request, since the relay's own limits count only finished ones.
-- An open-files limit above the number of connections you allow. The default of 10,000 connections needs more than the 1,024 files many systems start with: raise it with `ulimit -n 20000`, or `LimitNOFILE=20000` in a systemd unit.
+- An open-files limit above the number of connections you allow. Several copies hold up to three files for each connection, so the default of 1,000 connections needs more than the 1,024 files many systems start with: raise it with `ulimit -n 20000`, or `LimitNOFILE=20000` in a systemd unit.
+- 768 MB of memory for each copy of the relay, with the default of 1,000 connections. One takes about 75 KB at rest and 0.6 MB at worst, when somebody makes all of them stop reading at once. If you allow more, give a copy another 768 MB for each 1,000.
 
 ## Run it
 
@@ -50,8 +51,8 @@ export PHONE_RELAY_TRUSTED_PROXIES=10.0.0.7
 | `PHONE_RELAY_TRUSTED_PROXIES` | none | The proxies in front of it: see below. |
 | `PHONE_RELAY_ATTEMPTS_PER_ADDRESS` | `120` | Connections one address may try a minute, on all copies together. |
 | `PHONE_RELAY_ROOMS_PER_ADDRESS` | `100` | Computers the relay has never seen that one address may bring an hour. In a day it may bring five times as many. |
-| `PHONE_RELAY_SOCKETS` | `10000` | Connections one copy holds open. A fifth of them is kept for computers that already have a phone, and their phones. |
-| `PHONE_RELAY_SOCKETS_PER_ADDRESS` | `256` | Connections one copy holds open from one address. |
+| `PHONE_RELAY_SOCKETS` | `1000` | Connections one copy holds open. A fifth of them is kept for computers that already have a phone, and their phones. |
+| `PHONE_RELAY_SOCKETS_PER_ADDRESS` | `128` | Connections one copy holds open from one address. |
 
 Each setting is also an option, such as `--listen`. `--help` lists them all.
 
@@ -65,7 +66,7 @@ Set `PHONE_RELAY_TRUSTED_PROXIES` to the addresses or networks of your proxies, 
 
 An IPv6 client is counted by its /64 network. The /56 around it may have four times one address's limit, and the /48 eight times.
 
-These limits slow one person down, not someone who holds many addresses. When four fifths of a copy's connections are in use, computers without a phone are refused, and one address gets no more than a quarter of its usual limit. Someone with about 65 IPv4 addresses, or eight IPv6 /48 networks, who pairs phones of their own can still fill a copy. If that matters to you, limit connections at your proxy or firewall too.
+These limits slow one person down, not someone who holds many addresses. When four fifths of a copy's connections are in use, computers without a phone are refused, and one address gets no more than a quarter of its usual limit. Someone with about 14 IPv4 addresses, or two IPv6 /48 networks, who pairs phones of their own can still fill a copy. If that matters to you, limit connections at your proxy or firewall too.
 
 ## More than one copy
 
@@ -78,6 +79,8 @@ Run several copies on the same database, and a phone finds its computer whicheve
 | `PHONE_RELAY_COPY_KEY` | A random secret of at least 32 characters, the same for all copies. |
 
 Copies prove to each other that they hold the key, but the traffic between them isn't encrypted a second time. Keep that port on a private network: whoever reaches it from a few addresses can keep the copies from reaching each other.
+
+Keep the copies near each other: the relay holds little for a connection, so a long way between them slows it. Two copies fit the memory given above. With more, one copy can carry phones that came to all the others, so give each copy more memory.
 
 A copy that is told to stop closes its connections with a reason that sends computers and phones to another copy. When a copy dies, its computers connect again and their new copy takes over at once.
 

@@ -36,7 +36,9 @@ pub fn has_scope(scopes: &[String], required: &str) -> bool {
 /// Set this env var (to any value) to restore the legacy behaviour where every
 /// minted token carries `["*"]` regardless of role. The rollback hatch for this
 /// slice: a deploy that locks members or the operator out of chat / sessions is
-/// reverted by setting this var and restarting the hub — no code change.
+/// reverted by setting this var and restarting the hub — no code change. A
+/// paired device is still refused admin routes
+/// (`CallerContext::has_scope`).
 const LEGACY_WILDCARD_ENV: &str = "WORKFORCE_LEGACY_WILDCARD_SCOPES";
 
 /// The scopes a freshly minted token should carry for `role`.
@@ -72,7 +74,9 @@ fn token_scopes(role: IdentityRole) -> Vec<String> {
 /// never admin operations, and is a higher-theft-risk credential than a
 /// password-backed login — so even an admin's device stays bounded. This is
 /// the single source of truth for device-token scopes (mirrors the JWT mint
-/// path) and honours the same `WORKFORCE_LEGACY_WILDCARD_SCOPES` rollback hatch.
+/// path) and honours the same `WORKFORCE_LEGACY_WILDCARD_SCOPES` rollback hatch,
+/// under which a device is still refused admin routes
+/// (`CallerContext::has_scope`).
 pub fn device_scopes() -> Vec<String> {
     token_scopes(IdentityRole::Member)
 }

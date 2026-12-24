@@ -7,16 +7,15 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
-use workforce_phone_link::envelope::{ConnectionNo, Reason, ToComputer, CONNECTION_WINDOW};
+use workforce_phone_link::envelope::{text, ConnectionNo, Reason, ToComputer, CONNECTION_WINDOW};
 use workforce_phone_link::{RoomId, Who};
 
 use crate::limits::Entered;
 use crate::store::Holding;
-use crate::wire::text;
 
 /// Messages waiting to go to a computer, every phone's together. A phone
 /// waits while this is full.
-const TO_COMPUTER: usize = 64;
+const TO_COMPUTER: usize = 16;
 
 /// A computer connected to this copy, and the phones connected to it.
 pub(crate) struct Room {
@@ -93,7 +92,7 @@ impl Room {
     }
 
     pub(crate) async fn tell(&self, message: ToComputer) -> Result<(), Reason> {
-        self.send(text(&message)?).await
+        self.send(Message::text(text(&message)?)).await
     }
 
     pub(crate) async fn send(&self, message: Message) -> Result<(), Reason> {

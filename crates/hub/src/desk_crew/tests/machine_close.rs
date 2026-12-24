@@ -35,10 +35,22 @@ async fn close(
     link: &str,
     input: Value,
 ) -> (ServedStatus, Value) {
+    served(crew, group, super::super::closing::TOOL, boss, link, input).await
+}
+
+/// `input` of `tool` from `boss` on `link`, for `group`.
+async fn served(
+    crew: &Arc<CrewHub>,
+    group: &str,
+    tool: &str,
+    boss: BossRef,
+    link: &str,
+    input: Value,
+) -> (ServedStatus, Value) {
     let r = crew
         .serve_crew(
             ServedCall {
-                tool: super::super::closing::TOOL.into(),
+                tool: tool.into(),
                 input,
                 boss,
                 link_id: Some(link.into()),
@@ -181,6 +193,76 @@ async fn the_person_asked_close_of_a_machine_session_closes_it_through_the_relay
         )
         .await;
         assert_eq!(status, ServedStatus::Refused, "{body}");
+    })
+    .await;
+}
+
+/// On devbox, a session no grant holds for the person's Desk's boss, as one
+/// they put in a group with no boss of its own: their ask to close it,
+/// carried by their Desk's relay, closes it even at Watch. Nothing else
+/// goes that way: not the boss's own close, not any other call, not a
+/// session devbox doesn't have, and not a boss on another hub, on any link.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_persons_close_of_a_machine_session_no_grant_holds_closes_it_and_nothing_else_goes_that_way(
+) {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (theirs, _llm) = agent(dir.path(), "desk", "ok").await;
+        write_config(&theirs, "[oversight]\nenabled = false\n");
+        let state = hub(std::slice::from_ref(&theirs));
+        let d = machine_desk(pool, dir.path()).await;
+        let crew = CrewHub::start(
+            Arc::clone(&state),
+            d.clone(),
+            FAST,
+            CancellationToken::new(),
+        );
+        d.boss_bounds_with(workforce_desk::charge::Bounds {
+            home: dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        eventually("Desk to know who runs what", async || {
+            d.charges_loaded().then_some(())
+        })
+        .await;
+        let s = new_session(&d, dir.path(), "notes").await;
+        d.stop(s.id, None).unwrap();
+        eventually("it to stop", async || {
+            (!d.view(s.id).unwrap().live).then_some(())
+        })
+        .await;
+        let persons = super::super::relay::PERSONS_CLOSE;
+        let relay = super::super::relay::RELAY_LINK;
+        let app = super::super::relay::routes(Arc::clone(&crew.state), Arc::clone(&crew));
+        let relayed = |input: Value| {
+            json!({"group": persons, "tool": super::super::closing::TOOL, "boss": "local:desk",
+                   "linkId": relay, "id": uuid::Uuid::new_v4().to_string(),
+                   "level": "watch", "act": {}, "input": input})
+        };
+
+        let out = post(&app, &crew.state.auth_token, relayed(one(s.id, false))).await;
+        assert_eq!(out["status"], "refused", "{out}");
+        for tool in [
+            "crew.stop",
+            "crew.interrupt",
+            "crew.history",
+            "crew.take_on",
+        ] {
+            let (status, body) = served(&crew, persons, tool, home(), relay, one(s.id, true)).await;
+            assert_eq!(status, ServedStatus::Refused, "{tool}: {body}");
+        }
+        for link in ["link-1", relay] {
+            let (status, body) = close(&crew, persons, allan(), link, one(s.id, true)).await;
+            assert_eq!(status, ServedStatus::Refused, "{link}: {body}");
+        }
+        let elsewhere = one(uuid::Uuid::new_v4(), true);
+        let out = post(&app, &crew.state.auth_token, relayed(elsewhere)).await;
+        assert_eq!(out["status"], "refused", "{out}");
+        assert!(is_open(&d, s.id), "nothing else closed it");
+
+        let out = post(&app, &crew.state.auth_token, relayed(one(s.id, true))).await;
+        assert_eq!(out["status"], "ok", "{out}");
+        assert!(!is_open(&d, s.id), "{out}");
     })
     .await;
 }

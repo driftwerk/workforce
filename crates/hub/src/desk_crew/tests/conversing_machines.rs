@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 use workforce_desk::decision::DecisionKind;
 
-use super::conversing::{with_stores, Boss};
+use super::conversing::{conversing, heard, with_stores, Boss};
 use super::*;
 use crate::boss::store::NoticeKind;
 use crate::desk_crew::relay::{RelayAnswer, RelayCall};
@@ -701,6 +701,112 @@ async fn a_close_the_person_asked_for_of_a_devbox_session_goes_there_and_so_does
         assert_eq!(cleanup.group, "acme");
         assert_eq!(cleanup.input.get("session_id"), None);
         assert_eq!(cleanup.input["person_asked"], true);
+    })
+    .await;
+}
+
+/// VEL-9 on devbox sits in Notes, a sidebar group with no boss of its own,
+/// so no grant there holds it for the main boss. The person's own ask to
+/// close it goes to devbox all the same, as theirs; the boss's word alone
+/// that they asked, and anything else it would do to it, is refused here
+/// and never sent, before and after.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_persons_close_of_a_devbox_session_no_grant_holds_goes_there_and_nothing_else_does() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(
+            dir.path(),
+            pool,
+            store,
+            &conversing("act", "nudge = true, interrupt = true"),
+        )
+        .await;
+        let vel9 = Uuid::new_v4();
+        b.d.change_layout(|l| l.create("notes", "Notes", &[format!("session:devbox/{vel9}")], None))
+            .await
+            .unwrap();
+        let devbox = Devbox::start(&b.crew, vel9, false);
+        eventually("Desk relaying", async || b.crew.relaying().then_some(())).await;
+        let close = json!({"action": "close", "session_id": devbox.named(), "person_asked": true,
+                           "reason": "The person asked to close VEL-9."});
+        let others = [
+            (
+                "crew.send",
+                json!({"session_id": devbox.named(), "message": "Rebase.", "reason": "Behind main."}),
+            ),
+            (
+                "crew.control",
+                json!({"action": "interrupt", "session_id": devbox.named(), "reason": "Stuck."}),
+            ),
+            (
+                "crew.control",
+                json!({"action": "stop", "session_id": devbox.named(), "reason": "Done."}),
+            ),
+        ];
+        let unsent = |devbox: &Devbox| {
+            ["crew.nudge", "crew.interrupt", "crew.stop"]
+                .iter()
+                .all(|t| devbox.sent(t).is_empty())
+        };
+
+        let claimed = b.call("crew.control", close.clone()).await;
+        assert!(claimed.is_err(), "{claimed:?}");
+        assert!(devbox.sent(crate::desk_crew::closing::TOOL).is_empty());
+        for (tool, input) in &others {
+            let refused = b.call(tool, input.clone()).await;
+            assert!(refused.is_err(), "{tool}: {refused:?}");
+        }
+        assert!(unsent(&devbox));
+
+        let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        heard(&b.store, &c, "dm:m1", "Close VEL-9 on devbox.").await;
+        let closed = b.call("crew.control", close).await;
+        assert!(closed.is_ok(), "{closed:?}");
+        let [one] = devbox
+            .sent(crate::desk_crew::closing::TOOL)
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            (one.machine.as_str(), one.group.as_str()),
+            ("devbox", crate::desk_crew::relay::PERSONS_CLOSE)
+        );
+        assert_eq!(one.input["session_id"], json!(vel9.to_string()));
+        assert_eq!(one.input["person_asked"], true);
+
+        for (tool, input) in &others {
+            let refused = b.call(tool, input.clone()).await;
+            assert!(refused.is_err(), "{tool}: {refused:?}");
+        }
+        assert!(unsent(&devbox));
+    })
+    .await;
+}
+
+/// Acme's boss keeps to Acme: the person's ask to close a session outside
+/// it, on devbox or here, is refused and never sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_bosss_close_the_person_asked_for_stays_inside_its_group() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, devbox) = acme_on_devbox(dir.path(), pool, store, "act", "").await;
+        let here = new_session(&b.d, dir.path(), "loose").await;
+        let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        heard(&b.store, &c, "dm:m1", "Close those sessions.").await;
+        for outside in [format!("devbox/{}", Uuid::new_v4()), here.id.to_string()] {
+            let refused = b
+                .call(
+                    "crew.control",
+                    json!({"action": "close", "session_id": outside, "person_asked": true,
+                           "reason": "The person asked to close it."}),
+                )
+                .await;
+            assert!(refused.is_err(), "{outside}: {refused:?}");
+        }
+        assert!(devbox.sent(crate::desk_crew::closing::TOOL).is_empty());
+        assert!(b
+            .d
+            .view(here.id)
+            .is_ok_and(|v| v.state != workforce_desk::model::SessionState::Closed));
     })
     .await;
 }

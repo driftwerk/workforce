@@ -179,6 +179,20 @@ impl Vault {
         self.read(|entries| entries.get(path).map(|entry| entry.value.clone()))
     }
 
+    /// What the store itself holds at `path`, rather than this process's copy
+    /// of it: an error when something is there that can't be read, of which
+    /// [`Vault::get`] says there is nothing.
+    pub fn stored(&self, path: &str) -> Result<Option<String>> {
+        match &self.backend {
+            Backend::File(file) => {
+                file.sync()?;
+                Ok(self.get(path))
+            }
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(scope) => scope.stored(path),
+        }
+    }
+
     /// Get a full entry (value plus audit metadata) by dot-notation path.
     pub fn get_entry(&self, path: &str) -> Option<VaultEntry> {
         self.read(|entries| entries.get(path).cloned())

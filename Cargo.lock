@@ -12444,6 +12444,8 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac 0.12.1",
+ "hyper",
+ "hyper-util",
  "icalendar",
  "ignore",
  "jsonwebtoken",
@@ -12522,6 +12524,7 @@ dependencies = [
  "workforce-pairing",
  "workforce-permissions",
  "workforce-phone-link",
+ "workforce-phone-relay",
  "workforce-policy",
  "workforce-postgres",
  "workforce-projects",
@@ -12941,6 +12944,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "socket2 0.6.3",
  "tokio",
  "tokio-postgres",
  "tokio-tungstenite",
@@ -12951,6 +12955,7 @@ dependencies = [
  "workforce-build-support",
  "workforce-client-address",
  "workforce-phone-link",
+ "workforce-phone-relay",
  "workforce-postgres",
 ]
 

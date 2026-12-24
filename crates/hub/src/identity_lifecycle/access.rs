@@ -508,6 +508,7 @@ impl PermissionRules {
         let mut tally = Self::surface_allows(who, apply).await?;
         tally.absorb(Self::slack_reading(who, apply).await?);
         tally.absorb(Self::agent_talks(who, apply).await?);
+        tally.absorb(Self::bank_grants(who, apply).await?);
         let Some(store) = permission_store(cx)? else {
             return Ok(tally);
         };
@@ -546,6 +547,28 @@ impl PermissionRules {
         }
         let _ = (who, apply);
         Ok(Tally::default())
+    }
+
+    /// The skills the person lets read their bank, and the reads noted for
+    /// them: theirs, by every name they go by.
+    async fn bank_grants(who: &Person, apply: bool) -> Result<Tally> {
+        let Some(store) = crate::skill_bank::installed() else {
+            return Ok(Tally::default());
+        };
+        let mut tally = Tally::default();
+        for name in &who.names {
+            tally.absorb(Tally::of(
+                store
+                    .of(name)
+                    .await?
+                    .into_iter()
+                    .map(|grant| format!("lets {} read their bank", grant.skill)),
+            ));
+            if apply {
+                store.forget_person(name).await?;
+            }
+        }
+        Ok(tally)
     }
 
     /// What the person lets agents read in each Slack workspace, and the
@@ -603,6 +626,9 @@ impl Holding for PermissionRules {
         }
         #[cfg(not(feature = "postgres"))]
         let mut owners = Owners::default();
+        if let Some(store) = crate::skill_bank::installed() {
+            owners.absorb(Owners::counted(store.people().await?));
+        }
         if let Some(store) = permission_store(cx)? {
             owners.absorb(Owners::of(
                 store

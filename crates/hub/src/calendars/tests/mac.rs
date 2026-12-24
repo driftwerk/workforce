@@ -318,16 +318,23 @@ async fn the_macs_calendars_are_added_sent_kept_and_shown_once_beside_google() {
 
     let read = ops::events(&parts, &window(at(0), 3), &[home.clone(), work.clone()]).await;
     assert!(read.problems.is_empty(), "{:?}", read.problems);
-    let shown: Vec<(&str, Uuid, Option<&str>)> = read
+    let shown: Vec<(&str, Uuid, Option<&str>, Vec<Uuid>)> = read
         .occurrences
         .iter()
-        .map(|o| (o.title.as_str(), o.calendar, o.also.as_deref()))
+        .map(|o| {
+            (
+                o.title.as_str(),
+                o.calendar,
+                o.also.as_deref(),
+                o.elsewhere.clone(),
+            )
+        })
         .collect();
     assert_eq!(
         shown,
         [
-            ("Dinner", work.id, Some(combined::ALSO_ON_MAC)),
-            ("Busy", home.id, None)
+            ("Dinner", work.id, Some("Also on Home"), vec![home.id]),
+            ("Busy", home.id, None, Vec::new())
         ],
         "the Mac's copy of a Google event shows once, on the Google calendar"
     );

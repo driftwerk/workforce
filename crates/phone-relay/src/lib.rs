@@ -30,6 +30,8 @@ mod limits;
 mod phone;
 mod room;
 mod store;
+#[cfg(feature = "test-support")]
+pub mod testing;
 mod wire;
 
 use std::future::Future;
@@ -47,6 +49,7 @@ use axum::serve::ListenerExt;
 use axum::Router;
 use eyre::Context;
 use futures::{Sink, Stream};
+use socket2::SockRef;
 use tokio::net::TcpListener;
 use tokio::time::{interval, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -73,6 +76,11 @@ use wire::Wire;
 /// to spare, so that one a little too large is still answered with why.
 const MAX_SOCKET_MESSAGE: usize = 2 * MAX_MESSAGE;
 const SOCKET_BUFFER: usize = 16 * 1024;
+/// What the system may hold for a socket each way; Linux doubles it. Left to
+/// itself, Linux holds 4 MB for whoever stops reading, which counts against
+/// the relay's memory. This slows a socket whose other end is far away, but
+/// what connects here is a proxy or another copy, both near.
+const SYSTEM_BUFFER: usize = 16 * 1024;
 
 /// How this copy of the relay runs.
 #[derive(Clone)]
@@ -113,7 +121,9 @@ pub struct Limits {
     /// one a second.
     pub asks_at_once: u32,
     /// Open on this copy at once. A fifth of them is kept for computers that
-    /// phones have come to, and those phones.
+    /// phones have come to, and those phones. The memory a copy needs is a
+    /// multiple of this: end-user-docs/configuration/phone-relay.mdx says how
+    /// much.
     pub sockets: usize,
     /// Open on this copy at once from one address.
     pub sockets_per_address: u32,
@@ -137,8 +147,8 @@ impl Default for Limits {
             attempts_per_phone: 30,
             attempts_per_room: 120,
             asks_at_once: 80,
-            sockets: 10_000,
-            sockets_per_address: 256,
+            sockets: 1_000,
+            sockets_per_address: 128,
             copies_arriving: 256,
             copies_arriving_per_address: 64,
         }
@@ -274,6 +284,8 @@ async fn serve(
     listener: TcpListener,
     routes: Router<Arc<Relay>>,
 ) -> eyre::Result<()> {
+    // Every socket it accepts gets the same.
+    bound_buffers(&listener).context("limiting what the system holds for each socket")?;
     let listener = listener.tap_io(|stream| {
         if let Err(error) = stream.set_nodelay(true) {
             tracing::debug!(%error, "a socket kept its delay");
@@ -412,6 +424,12 @@ impl Relay {
             .await
             .unwrap_or(Err(Reason::Quiet))
     }
+}
+
+fn bound_buffers<'s>(socket: impl Into<SockRef<'s>>) -> std::io::Result<()> {
+    let socket = socket.into();
+    socket.set_send_buffer_size(SYSTEM_BUFFER)?;
+    socket.set_recv_buffer_size(SYSTEM_BUFFER)
 }
 
 fn socket_config() -> WebSocketConfig {

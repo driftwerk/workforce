@@ -505,7 +505,7 @@ async fn a_devin_session_started_again_at_once_keeps_its_new_runs_files() {
 
         // Ending a run's files takes a while: a resume the moment its
         // process is gone would otherwise start before they are ended.
-        d.0.state.lock().devin_end_delay = Some(Duration::from_millis(600));
+        d.0.state.lock().run_end_delay = Some(Duration::from_millis(600));
         // A new mode while it runs: stopped and resumed in place, the
         // moment its process is gone.
         d.change(s.id, |r, _| r.last_reply = None);
@@ -589,7 +589,7 @@ async fn a_devin_resume_that_fails_while_its_run_ends_keeps_what_the_end_said() 
         // A resume Devin refuses, made while the run before is still ending.
         d.change(s.id, |r, _| r.cli_session_id = Some("-x".into()));
         std::fs::write(dir.path().join("list.json"), r#"[{"id":"-x"}]"#).unwrap();
-        d.0.state.lock().devin_end_delay = Some(Duration::from_millis(600));
+        d.0.state.lock().run_end_delay = Some(Duration::from_millis(600));
         d.stop(s.id, None).unwrap();
         until("its process went", || {
             !d.0.state.lock().live.contains_key(&s.id)

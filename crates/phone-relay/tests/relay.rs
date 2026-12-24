@@ -11,8 +11,8 @@ use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::Serialize;
+use socket2::SockRef;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -24,7 +24,6 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::Layer;
 use uuid::Uuid;
-use workforce_client_address::TrustedProxyConfig;
 use workforce_phone_link::envelope::{
     challenge_message, ConnectionNo, FromComputer, Opening, PassHash, Reason, RelayAddress,
     RelayKey, RelaySignature, ToComputer, COMPUTER_PATH, CONNECTION_WINDOW, PHONE_PATH,
@@ -33,16 +32,19 @@ use workforce_phone_link::{
     Access, Admission, Connection, Event, Hello, LinkKeys, Priority, RoomId, Secret, Welcome, Who,
     LINK_VERSION, MAX_MESSAGE,
 };
-use workforce_phone_relay::{run, without_contents, Copy, Limits, Settings, Store, Timing};
+use workforce_phone_relay::testing::{Running, Setup, ADDRESS};
+use workforce_phone_relay::{without_contents, Limits, Timing};
 use workforce_postgres::test_support::with_test_database;
 use workforce_postgres::{PostgresConfig, PostgresPool};
 
-const ADDRESS: &str = "https://relay.example.com";
-const SECRET: &str = "a key that only the copies of one relay share";
 /// Longer than anything here takes unless it is broken.
 const SOON: Duration = Duration::from_secs(20);
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// More than may wait between a phone and its computer, on the relay and at
+/// the end that stopped reading. The system alone would hold several times it.
+const MOST_HELD: usize = 1024 * 1024;
 
 async fn soon<T>(what: &str, answer: impl Future<Output = T>) -> T {
     timeout(SOON, answer)
@@ -66,126 +68,6 @@ where
         test(config, pool).await;
     })
     .await;
-}
-
-/// How a copy is run, when not as usual.
-struct Setup {
-    limits: Limits,
-    timing: Timing,
-    proxies: &'static [&'static str],
-    /// The secret it shares with other copies, when there are any.
-    secret: Option<&'static str>,
-    /// Where others are told to dial it, when that isn't where it listens.
-    dialed_at: Option<String>,
-}
-
-impl Default for Setup {
-    fn default() -> Self {
-        Self {
-            limits: Limits::default(),
-            timing: Timing::default(),
-            proxies: &[],
-            secret: Some(SECRET),
-            dialed_at: None,
-        }
-    }
-}
-
-/// A copy of the relay on a runtime and a pool of its own, so it can be killed
-/// as a process is: at once, saying nothing.
-struct Running {
-    public: SocketAddr,
-    copies: SocketAddr,
-    stop: CancellationToken,
-    stopped: Option<tokio::sync::oneshot::Receiver<()>>,
-    runtime: Option<Runtime>,
-}
-
-impl Running {
-    async fn start(config: &PostgresConfig, limits: Limits, timing: Timing) -> Self {
-        let setup = Setup {
-            limits,
-            timing,
-            ..Setup::default()
-        };
-        Self::set_up(config, setup).await
-    }
-
-    async fn set_up(config: &PostgresConfig, setup: Setup) -> Self {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let stop = CancellationToken::new();
-        let (config, stopping) = (config.clone(), stop.clone());
-        let (listening, listens) = tokio::sync::oneshot::channel();
-        let (done, stopped) = tokio::sync::oneshot::channel();
-        runtime.spawn(async move {
-            let store = Store::open(&config).await.unwrap();
-            let public = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let copies = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let copies_at = copies.local_addr().unwrap();
-            let dialed_at = setup.dialed_at.unwrap_or(copies_at.to_string());
-            let proxies = setup.proxies.iter().map(|proxy| proxy.parse().unwrap());
-            let settings = Settings {
-                address: ADDRESS.parse().unwrap(),
-                proxies: TrustedProxyConfig::new(proxies.collect(), None).unwrap(),
-                copy: setup
-                    .secret
-                    .map(|secret| Copy::new(dialed_at, secret).unwrap()),
-                limits: setup.limits,
-                timing: setup.timing,
-            };
-            let copies = settings.copy.is_some().then_some(copies);
-            let public_at = public.local_addr().unwrap();
-            listening.send((public_at, copies_at)).unwrap();
-            run(settings, store, public, copies, stopping)
-                .await
-                .unwrap();
-            let _ = done.send(());
-        });
-        let (public, copies) = soon("a copy to start", listens).await.unwrap();
-        Self {
-            public,
-            copies,
-            stop,
-            stopped: Some(stopped),
-            runtime: Some(runtime),
-        }
-    }
-
-    async fn usual(config: &PostgresConfig) -> Self {
-        Self::start(config, Limits::default(), Timing::default()).await
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("ws://{}{path}", self.public)
-    }
-
-    fn kill(&mut self) {
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
-        }
-    }
-
-    async fn health(&self) -> u16 {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut socket = TcpStream::connect(self.public).await.unwrap();
-        socket
-            .write_all(b"GET /health HTTP/1.1\r\nhost: relay\r\nconnection: close\r\n\r\n")
-            .await
-            .unwrap();
-        let mut answer = String::new();
-        socket.read_to_string(&mut answer).await.unwrap();
-        answer.split(' ').nth(1).unwrap().parse().unwrap()
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        self.kill();
-    }
 }
 
 async fn say(socket: &mut Socket, message: &impl Serialize) {
@@ -1403,6 +1285,8 @@ async fn a_phone_is_held_to_its_speed_each_way() {
                 next(&mut phone).await.unwrap();
             }
             let down = started.elapsed();
+            let told = computer.told().await;
+            assert!(matches!(told, Ok(ToComputer::Sent { .. })), "{told:?}");
             let started = Instant::now();
             for _ in 0..12 {
                 phone.send(binary(&message)).await.unwrap();
@@ -1463,7 +1347,7 @@ async fn a_phone_that_stops_reading_holds_up_nobody_else() {
                 }
             }
             assert!(
-                sent < 4096,
+                sent * MAX_MESSAGE < MOST_HELD,
                 "{sent} messages went to a phone that reads none"
             );
 
@@ -1484,6 +1368,41 @@ async fn a_phone_that_stops_reading_holds_up_nobody_else() {
             assert_eq!(next(&mut phone).await.unwrap(), binary(b"still there"));
             phone.close(None).await.unwrap();
             computer.closed(moving_at).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn little_is_held_for_a_computer_that_stops_reading() {
+    with_database(|config, _| async move {
+        let limits = Limits {
+            bytes_per_second: 64 * 1024 * 1024,
+            ..Limits::default()
+        };
+        let here = Running::start(&config, limits.clone(), Timing::default()).await;
+        let there = Running::start(&config, limits, Timing::default()).await;
+        for copy in [&here, &there] {
+            let mut computer = Computer::connect(&here, &Key::generate()).await;
+            let paired = computer.pair().await;
+            let (mut phone, _) = paired.come_back(copy, &mut computer).await;
+            let MaybeTlsStream::Plain(own) = phone.get_ref() else {
+                panic!("a test's sockets are plain");
+            };
+            SockRef::from(own).set_send_buffer_size(16 * 1024).unwrap();
+
+            let message = binary(&[1; MAX_MESSAGE]);
+            let mut sent = 0;
+            while let Ok(went) =
+                timeout(Duration::from_millis(500), phone.send(message.clone())).await
+            {
+                went.unwrap();
+                sent += 1;
+                assert!(
+                    sent * MAX_MESSAGE < MOST_HELD,
+                    "a phone sent {sent} messages to a computer that reads none"
+                );
+            }
         }
     })
     .await;

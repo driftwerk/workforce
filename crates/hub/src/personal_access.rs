@@ -26,6 +26,10 @@ const UNATTENDED: &str = "Everything sealed to the person is forgotten only with
 const IN_BOSS: &str =
     "Nothing sealed to the person is kept or recalled in an overseer's conversation.";
 
+const SKILL_IN_BOSS: &str = "A skill never reads the person's bank in an overseer's conversation.";
+const SKILL_RELAYED: &str = "A skill reads the person's bank only on a turn they started themselves, never one relayed to you.";
+const SKILL_UNNAMED: &str = "Work nobody is watching runs a skill that reads the person's bank only when its `tools` name that skill, with nothing beside it but the bank's own tools and `memory`, and it answers in their Desk DM.";
+
 /// What a job that reads the person's bank is told when it wouldn't answer
 /// in their own Desk conversation.
 pub const JOB_OFF_DESK: &str =
@@ -77,6 +81,53 @@ fn why_not(names: impl Fn(&str) -> bool) -> Option<&'static str> {
     match whitelist.tools.iter().any(|entry| names(entry)) {
         false => Some(UNNAMED),
         true => beside_the_bank(&whitelist.tools).then_some(ONLY_BANK),
+    }
+}
+
+/// Why `skill`, one the person let read their bank, can't read it in the
+/// run in hand; `None` when it can. As [`why_not`] for the bank's own tools,
+/// with the skill standing for them in a run's `tools`, and stricter: never
+/// in an overseer's conversation nor on a turn relayed to the agent, as
+/// what the skill hands back is the person's alone.
+pub fn skill_refusal(skill: &str) -> Option<&'static str> {
+    if crate::memory_fence::in_boss_conversation() {
+        return Some(SKILL_IN_BOSS);
+    }
+    let Some(desk) = workforce_agent::runner::current_desk() else {
+        return Some(OFF_DESK);
+    };
+    if !is_private(&desk.target.place) {
+        return Some(IN_ROOM);
+    }
+    if desk.relayed {
+        return Some(SKILL_RELAYED);
+    }
+    if watched(&desk) {
+        return None;
+    }
+    let names_skill = |entry: &str| crate::turn_loop::tools::names_tool(skill, entry);
+    match workforce_agent::runner::tool_whitelist() {
+        Some(whitelist)
+            if whitelist.tools.iter().any(|entry| names_skill(entry))
+                && whitelist
+                    .tools
+                    .iter()
+                    .all(|t| names_skill(t) || names_personal(t) || names_memory(t)) =>
+        {
+            None
+        }
+        _ => Some(SKILL_UNNAMED),
+    }
+}
+
+/// What the run in hand has read of the person's private connectors that a
+/// skill it calls must keep: all of it in work nobody watches, where the
+/// skill is the one thing that could carry it on; none where the person
+/// watches, as there the agent's own tools are theirs to direct.
+pub fn kept_from_skills() -> Scopes {
+    match workforce_agent::runner::current_desk().is_some_and(|desk| watched(&desk)) {
+        true => Scopes::new(),
+        false => workforce_agent::personal::scopes(),
     }
 }
 
@@ -250,6 +301,23 @@ mod tests {
         names
     }
 
+    /// A skill called by unattended work that read the bank starts sealed
+    /// to it; one the person watches, or a run that read nothing, doesn't.
+    #[tokio::test]
+    async fn a_skill_keeps_what_unattended_work_read() {
+        let bank = Scopes::from([PERSONAL[0].to_string()]);
+        let read = |desk: Option<DeskScope>| {
+            workforce_agent::personal::scoped(true, with_desk(desk, async { kept_from_skills() }))
+        };
+        assert_eq!(read(desk(false)).await, bank);
+        assert_eq!(read(None).await, bank, "a workflow step or a feed");
+        assert_eq!(read(desk(true)).await, Scopes::new());
+        assert_eq!(
+            with_desk(desk(false), async { kept_from_skills() }).await,
+            Scopes::new()
+        );
+    }
+
     #[tokio::test]
     async fn off_desk_every_bank_tool_is_hidden_and_nothing_else() {
         let names = blocked();
@@ -407,6 +475,84 @@ mod tests {
         );
         assert!(with_desk(desk(true), async { read_refusal().is_none() }).await);
         assert!(read_refusal().is_some(), "never off Desk");
+    }
+
+    #[tokio::test]
+    async fn a_skill_reads_the_bank_only_where_the_person_is_or_work_names_it_alone() {
+        let named = |tools: &[&str]| {
+            Some(ToolWhitelist::for_turn(
+                &tools.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+            ))
+        };
+        let unwatched = |tools: Option<ToolWhitelist>| {
+            crate::hub_core::origins::descending_from(
+                Some("heartbeat".into()),
+                with_desk(
+                    desk(false),
+                    with_tool_whitelist(tools, async { skill_refusal("expenses") }),
+                ),
+            )
+        };
+        assert_eq!(skill_refusal("expenses"), Some(OFF_DESK));
+        assert_eq!(
+            with_desk(desk(true), async { skill_refusal("expenses") }).await,
+            None
+        );
+        let room = desk_at(
+            DeskPlace::Room {
+                room: uuid::Uuid::nil(),
+                name: "family".into(),
+                thread: None,
+            },
+            true,
+            false,
+        );
+        assert_eq!(
+            with_desk(room, async { skill_refusal("expenses") }).await,
+            Some(IN_ROOM)
+        );
+        let relayed = desk_at(DeskPlace::Dm { thread: None }, true, true);
+        assert_eq!(
+            with_desk(
+                relayed,
+                with_tool_whitelist(named(&["expenses"]), async { skill_refusal("expenses") })
+            )
+            .await,
+            Some(SKILL_RELAYED)
+        );
+        assert_eq!(unwatched(None).await, Some(SKILL_UNNAMED));
+        assert_eq!(unwatched(named(&["expenses"])).await, None);
+        assert_eq!(
+            unwatched(named(&["expenses.run", "bank", "memory"])).await,
+            None
+        );
+        assert_eq!(unwatched(named(&["bank"])).await, Some(SKILL_UNNAMED));
+        assert_eq!(
+            unwatched(named(&["expenses-other"])).await,
+            Some(SKILL_UNNAMED)
+        );
+        for beside in [
+            "slack.post_message",
+            "linear.issue_get",
+            "web.fetch",
+            "other",
+        ] {
+            assert_eq!(
+                unwatched(named(&["expenses", beside])).await,
+                Some(SKILL_UNNAMED),
+                "{beside}"
+            );
+        }
+        let in_boss = workforce_agent::runner::CURRENT_MEMORY_FENCE
+            .scope(
+                format!(
+                    "agent\t{}g1",
+                    workforce_memory::group_tagged::LINK_BOSS_TAG_PREFIX
+                ),
+                with_desk(desk(true), async { skill_refusal("expenses") }),
+            )
+            .await;
+        assert_eq!(in_boss, Some(SKILL_IN_BOSS));
     }
 
     #[test]

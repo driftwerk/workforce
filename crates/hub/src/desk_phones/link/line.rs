@@ -1,0 +1,305 @@
+//! One phone's connection: its handshake, whether it is let in, and then
+//! what it asks until it goes or is let in no longer.
+
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::time::{interval, timeout, MissedTickBehavior};
+use tokio_tungstenite::tungstenite::Message;
+use uuid::Uuid;
+use workforce_desk::phone::{Phone, PhoneRefused};
+use workforce_desk::phone_store::Known;
+use workforce_phone_link::envelope::{ConnectionNo, Reason, CONNECTION_WINDOW};
+use workforce_phone_link::{Admission, Connection, Event, Hello, LinkError, Welcome};
+
+use super::in_time;
+use super::room::Shared;
+use super::streams::Streams;
+
+/// The version of what a phone may ask over the link: the hub's routes and
+/// what they answer.
+const PROTOCOL: u32 = 1;
+/// How long a phone has to say who it is.
+const GREETED_WITHIN: Duration = Duration::from_secs(15);
+/// How long a removed phone has to say it erased itself.
+const TOLD_WITHIN: Duration = Duration::from_secs(10);
+/// How often it is kept that a connected phone is still there.
+const SEEN_EVERY: Duration = Duration::from_secs(5 * 60);
+/// Messages waiting for one connection. It reads as they come: one that
+/// doesn't is closed.
+const INBOX: usize = 256;
+/// As many until its phone is welcomed, which says less before it is.
+const INBOX_AT_FIRST: usize = 8;
+
+/// What the relay says of one connection.
+#[derive(Debug)]
+pub(super) enum FromRelay {
+    Message(Bytes),
+    /// This many more messages went to the phone.
+    Sent(u32),
+    Closed(Reason),
+}
+
+/// Where what the relay says of one connection is left for it.
+pub(super) struct Inbox {
+    pub to: mpsc::Sender<FromRelay>,
+    welcomed: Arc<AtomicBool>,
+}
+
+impl Inbox {
+    /// Leaves `came`: whether there was room.
+    pub(super) fn leave(&self, came: FromRelay) -> bool {
+        let waiting = self.to.max_capacity() - self.to.capacity();
+        let room = waiting < INBOX_AT_FIRST || self.welcomed.load(Ordering::Relaxed);
+        room && !matches!(self.to.try_send(came), Err(TrySendError::Full(_)))
+    }
+}
+
+/// A connection's way through the relay. A message is made only once it may
+/// be sent: after that, nothing more urgent can overtake it.
+pub(super) struct Line {
+    connection: ConnectionNo,
+    comes: mpsc::Receiver<FromRelay>,
+    goes: mpsc::Sender<Message>,
+    /// How many more messages may be on their way to the phone.
+    credit: usize,
+    next: Option<Message>,
+    welcomed: Arc<AtomicBool>,
+}
+
+impl Line {
+    pub(super) fn new(connection: ConnectionNo, goes: mpsc::Sender<Message>) -> (Inbox, Self) {
+        let (to, comes) = mpsc::channel(INBOX);
+        let welcomed = Arc::new(AtomicBool::new(false));
+        let inbox = Inbox {
+            to,
+            welcomed: Arc::clone(&welcomed),
+        };
+        let line = Self {
+            connection,
+            comes,
+            goes,
+            credit: CONNECTION_WINDOW,
+            next: None,
+            welcomed,
+        };
+        (inbox, line)
+    }
+
+    /// Makes the next message of `link`'s, if it has one and it may be sent.
+    fn load(&mut self, link: &mut Connection) -> Result<(), Reason> {
+        if self.next.is_none() && self.credit > 0 {
+            self.next = link
+                .outgoing(Instant::now())
+                .map_err(broke)?
+                .map(|message| Message::Binary(self.connection.wrap(&message)));
+        }
+        Ok(())
+    }
+
+    /// Takes one step: sends a message of `link`'s, or takes one that came.
+    /// Dropped before it is done, it has lost nothing.
+    pub(super) async fn step(&mut self, link: &mut Connection) -> Result<Option<Event>, Reason> {
+        self.load(link)?;
+        tokio::select! {
+            Ok(place) = self.goes.reserve(), if self.next.is_some() => {
+                if let Some(message) = self.next.take() {
+                    place.send(message);
+                    self.credit -= 1;
+                }
+                Ok(None)
+            }
+            came = self.comes.recv() => match came {
+                Some(FromRelay::Message(message)) => {
+                    link.receive(&message, Instant::now()).map_err(broke)
+                }
+                Some(FromRelay::Sent(messages)) => {
+                    let sent = usize::try_from(messages).unwrap_or(usize::MAX);
+                    self.credit = self.credit.saturating_add(sent).min(CONNECTION_WINDOW);
+                    Ok(None)
+                }
+                Some(FromRelay::Closed(reason)) => Err(reason),
+                None => Err(Reason::Lost),
+            },
+        }
+    }
+
+    pub(super) async fn event(&mut self, link: &mut Connection) -> Result<Event, Reason> {
+        loop {
+            if let Some(event) = self.step(link).await? {
+                return Ok(event);
+            }
+        }
+    }
+
+    /// Sends all that `link` has to say now.
+    pub(super) async fn flush(&mut self, link: &mut Connection) -> Result<(), Reason> {
+        loop {
+            self.load(link)?;
+            if self.next.is_none() && self.credit > 0 {
+                return Ok(());
+            }
+            self.step(link).await?;
+        }
+    }
+}
+
+fn broke(why: LinkError) -> Reason {
+    tracing::debug!(error = %why, "a phone's link failed");
+    Reason::Broke
+}
+
+fn unread(phone: Uuid, why: &eyre::Report) -> Reason {
+    tracing::warn!(%phone, error = %format!("{why:#}"), "a phone that came couldn't be looked up");
+    Reason::Unavailable
+}
+
+/// Serves phone `id` until its connection ends: why it did.
+pub(super) async fn serve(shared: Arc<Shared>, id: Uuid, mut line: Line) -> Reason {
+    match answer(&shared, id, &mut line).await {
+        Ok(never) => match never {},
+        Err(reason) => reason,
+    }
+}
+
+async fn answer(shared: &Arc<Shared>, id: Uuid, line: &mut Line) -> Result<Infallible, Reason> {
+    let store = shared.phones.desk.store();
+    let key = match in_time(store.phone(id))
+        .await
+        .map_err(|why| unread(id, &why))?
+    {
+        Some(Known::Paired(phone)) => phone.link_key,
+        Some(Known::Removed { link_key, .. }) => link_key,
+        None => return Err(Reason::Refused),
+    };
+    let admission = Admission::Paired { phone: id, key };
+    let mut link =
+        Connection::answer(&shared.room, &shared.keys.link, &admission).map_err(broke)?;
+    let greeted = timeout(GREETED_WITHIN, line.event(&mut link))
+        .await
+        .map_err(|_| Reason::Quiet)??;
+    let Event::Greeted(hello) = greeted else {
+        return Err(Reason::Broke);
+    };
+    let phone = match shared.phones.connect(id).await {
+        Ok(phone) => phone,
+        Err(PhoneRefused::Removed) => return tell_removed(shared, id, line, &mut link).await,
+        Err(why) => return Err(refused(why)),
+    };
+    if let Some(update) = outdated(&hello) {
+        link.welcome(&update).map_err(broke)?;
+        line.flush(&mut link).await?;
+        return Err(Reason::Ended);
+    }
+    let person = phone.standing().await.map_err(refused)?.person;
+    let _place = shared.place(person, id).ok_or(Reason::Full)?;
+    let ready = Welcome::Ready {
+        protocol: PROTOCOL,
+        features: Vec::new(),
+        paired: None,
+    };
+    link.welcome(&ready).map_err(broke)?;
+    line.welcomed.store(true, Ordering::Relaxed);
+    tracing::info!(phone = %id, "a phone connected");
+    let Err(reason) = carry(shared, &phone, line, &mut link).await;
+    tracing::info!(phone = %id, ?reason, "a phone's connection ended");
+    Err(reason)
+}
+
+/// What a phone whose requests this hub doesn't know is told.
+fn outdated(hello: &Hello) -> Option<Welcome> {
+    match hello.protocol.cmp(&PROTOCOL) {
+        std::cmp::Ordering::Less => Some(Welcome::UpdatePhone),
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Greater => Some(Welcome::UpdateComputer),
+    }
+}
+
+fn refused(why: PhoneRefused) -> Reason {
+    match why {
+        // It is told when it comes again.
+        PhoneRefused::Removed => Reason::Ended,
+        PhoneRefused::Unavailable => Reason::Unavailable,
+        PhoneRefused::NotAllowed | PhoneRefused::MayNotRun | PhoneRefused::NeedsFaceId => {
+            Reason::Refused
+        }
+    }
+}
+
+/// Tells phone `id` it was removed. It counts as told once the phone itself
+/// says so: nothing the relay says does.
+async fn tell_removed(
+    shared: &Shared,
+    id: Uuid,
+    line: &mut Line,
+    link: &mut Connection,
+) -> Result<Infallible, Reason> {
+    link.welcome(&Welcome::Removed).map_err(broke)?;
+    let said = timeout(TOLD_WITHIN, line.event(link))
+        .await
+        .map_err(|_| Reason::Quiet)??;
+    let Event::Erased = said else {
+        return Err(Reason::Broke);
+    };
+    in_time(shared.phones.desk.store().phone_told(id))
+        .await
+        .map_err(|why| {
+            tracing::warn!(phone = %id, error = %format!("{why:#}"), "that a removed phone was told wasn't kept");
+            Reason::Unavailable
+        })?;
+    tracing::info!(phone = %id, "a removed phone was told");
+    Err(Reason::Ended)
+}
+
+/// Carries what `phone` asks and what it is answered.
+async fn carry(
+    shared: &Shared,
+    phone: &Phone,
+    line: &mut Line,
+    link: &mut Connection,
+) -> Result<Infallible, Reason> {
+    let mut streams = Streams::new(shared.phones.router(phone), shared.stopping.clone());
+    let mut seen = interval(SEEN_EVERY);
+    seen.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            turned = streams.turn(line, link) => turned?,
+            () = phone.gone() => {
+                return Err(phone.standing().await.err().map_or(Reason::Unavailable, refused));
+            }
+            _ = seen.tick() => {
+                let (desk, id) = (shared.phones.desk.clone(), phone.id());
+                tokio::spawn(async move {
+                    if let Err(why) = in_time(desk.store().phone_seen(id)).await {
+                        tracing::debug!(phone = %id, error = %format!("{why:#}"), "when a phone was last seen wasn't kept");
+                    }
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn little_waits_for_a_connection_until_its_phone_is_welcomed() {
+        let (goes, _queue) = mpsc::channel(1);
+        let (inbox, line) = Line::new(ConnectionNo(1), goes);
+        let left = || {
+            (0..2 * INBOX)
+                .filter(|_| inbox.leave(FromRelay::Sent(1)))
+                .count()
+        };
+        assert_eq!(left(), INBOX_AT_FIRST);
+        line.welcomed.store(true, Ordering::Relaxed);
+        assert_eq!(left(), INBOX - INBOX_AT_FIRST);
+        drop(line);
+        assert!(inbox.leave(FromRelay::Sent(1)), "one that ended isn't full");
+    }
+}

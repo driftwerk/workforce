@@ -258,6 +258,10 @@ impl WasmSkillEngine {
         let handler_name = request.handler.clone();
         let request_json = serde_json::to_string(request)?;
         let config = config.clone();
+        let sealed = tool_invoker
+            .as_ref()
+            .map(|invoker| invoker.carried_seal())
+            .unwrap_or_default();
 
         // Build the per-credential scope map from the manifest. Keys not
         // declared default to `User` at lookup time in `host.rs`.
@@ -296,6 +300,7 @@ impl WasmSkillEngine {
                     permissions,
                     tool_invoker,
                     config,
+                    sealed,
                 )
             })
         })
@@ -332,6 +337,7 @@ fn execute_handler_sync(
     permissions: HashMap<String, crate::manifest::ManifestPermission>,
     tool_invoker: Option<Arc<dyn crate::types::SkillToolInvoker>>,
     config: HashMap<String, String>,
+    sealed: workforce_common::seal::Scopes,
 ) -> Result<WasmToolResponse> {
     let _span = info_span!(
         "wasm_skill_execute",
@@ -363,6 +369,7 @@ fn execute_handler_sync(
         document_store: crate::types::skill_document_store(),
         host_response: None,
         policy_notice: None,
+        sealed,
         store_limits: wasmtime::StoreLimitsBuilder::new()
             .memory_size(MAX_GUEST_MEMORY_BYTES)
             .build(),
@@ -494,6 +501,9 @@ fn execute_handler_sync(
     // Host-authoritative: overwrite whatever the guest put there, so a skill
     // can never fabricate a platform notice.
     response.policy_notice = store.data_mut().policy_notice.take();
+    response.sealed_scopes = std::mem::take(&mut store.data_mut().sealed)
+        .into_iter()
+        .collect();
 
     Ok(response)
 }

@@ -15,6 +15,10 @@ path = "src/lib.rs"
 name = "workforce-phone-relay"
 path = "src/main.rs"
 
+[features]
+# Copies of the relay a test runs and kills.
+test-support = []
+
 [dependencies]
 async-trait = { workspace = true }
 axum = { workspace = true }
@@ -30,6 +34,7 @@ refinery = { workspace = true }
 ring = "0.17"
 serde = { workspace = true }
 serde_json = { workspace = true }
+socket2 = "0.6"
 tokio = { workspace = true }
 tokio-postgres = { workspace = true }
 tokio-tungstenite = "0.28"
@@ -42,6 +47,7 @@ workforce-phone-link = { workspace = true }
 workforce-postgres = { workspace = true, features = ["postgres"] }
 
 [dev-dependencies]
+workforce-phone-relay = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 workforce-postgres = { workspace = true, features = ["test-support"] }
 

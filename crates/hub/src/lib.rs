@@ -199,6 +199,7 @@ pub mod private_state;
 pub mod provider_status;
 pub mod shutdown;
 pub mod sign_in_state;
+pub mod skill_bank;
 pub mod skill_cmd;
 pub mod skill_consent;
 pub mod spoken_text;
