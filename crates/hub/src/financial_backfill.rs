@@ -348,7 +348,7 @@ fn passages(text: &str, masked: &str) -> Option<Vec<String>> {
         let mut from = match labelled == at && unnamed(after[at]) {
             true => (0..at)
                 .rev()
-                .find(|&i| lines[i].contains(char::is_alphanumeric))
+                .find(|&i| lines[i].contains(char::is_alphabetic))
                 .unwrap_or(at),
             false => labelled,
         };
@@ -703,6 +703,10 @@ mod tests {
             (
                 format!("Mum's card\n---\n{CARD}\n"),
                 format!("Mum's card\n---\n{CARD}"),
+            ),
+            (
+                format!("Mum's card\n01/27\n{CARD}\n"),
+                format!("Mum's card\n01/27\n{CARD}"),
             ),
             (
                 format!("Mum's card\n1. {CARD}\n"),
