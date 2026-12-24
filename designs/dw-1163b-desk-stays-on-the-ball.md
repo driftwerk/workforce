@@ -215,7 +215,7 @@ pub struct BoardRow {
 - **Rows.** There is one row per open channel (from `children` + `tally` + `open_asks`, as `listed` reads today). There is one row per session Watch holds, and one per open top-level work item that has no channel. Each row takes the latest headline from one `latest_digests` query.
 - **Order:** NeedsYou, Failing, Blocked, Working, Waiting, Idle, Done (closed today only), then most recent first.
 - **Line:** `- {name} [{handle}] · {state}{ · N asks} · {headline} · {at}`. The time is a clock time in the person's zone ("14:02", or "Tue 14:02" before today), not an age, so a board stays the same while nothing on it changes. Otherwise `regive` would find it changed every minute, give it again every round, and break the prompt cache.
-- **Fence.** The lines go inside one `reported()` fence below the board's first line, because each headline is a session's words. Main's guard arms on them as it did on quoted replies.
+- **Fence.** The lines go inside one `reported()` fence below the board's first line, because each headline is a session's words. Main's guard arms on them as it did on quoted replies. `BOARD_CHARS` caps the lines. The fence's own markers, a few hundred characters, come on top.
 - **Watch paused** for anything but channels off shows as its own line, blocked, "paused (why)". With channels off, its sessions are main's again.
 - **Size.** It is capped at `BOARD_ROWS = 40` and `BOARD_CHARS = 6_000`, with "N more: crew.work list" past that. At 30 items it is about 30 × 150 characters, roughly 1.2K tokens.
 - **When it is given.** Every main round gets it through the existing `regive` under key `"board"`, only when its digest changed since the last round. It is never in a child's round.
