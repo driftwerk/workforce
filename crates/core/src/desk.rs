@@ -1278,6 +1278,7 @@ impl DeskSignal {
             Self::Calendars,
             Self::Pipelines,
             Self::Talks,
+            Self::Drafts,
         ]
         .into_iter()
         .find(|s| s.frame() == frame)

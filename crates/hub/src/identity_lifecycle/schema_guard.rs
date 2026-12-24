@@ -622,6 +622,8 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     ("hub", "allows", "person", By(C::PermissionRules)),
     ("hub", "reading", "person", By(C::PermissionRules)),
     ("hub", "quotes", "person", By(C::PermissionRules)),
+    ("hub", "sending", "person", By(C::PermissionRules)),
+    ("hub", "drafts", "person", By(C::PermissionRules)),
     ("hub", "grants", "person", By(C::PermissionRules)),
     (
         "hub",
