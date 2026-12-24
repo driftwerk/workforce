@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
 use tracing::{info, warn};
-use workforce_common::channels::ChannelSurface;
 use workforce_common::secret_lock::RefreshLock;
 use workforce_common::settings::VaultActor;
 use workforce_skills::adapters::slack::transport::SlackTransport;
