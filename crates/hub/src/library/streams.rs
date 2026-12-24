@@ -387,7 +387,9 @@ mod tests {
             editable: true,
             revision: Some(1),
             uid: None,
+            organizer: None,
             also: None,
+            elsewhere: Vec::new(),
         };
         let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
         let read = Agenda {
