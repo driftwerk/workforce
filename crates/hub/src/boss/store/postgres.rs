@@ -1494,7 +1494,7 @@ impl BossStore for PostgresBossStore {
                      WHEN attempts >= $4 THEN 'plain' ELSE 'pending' END \
              WHERE id = $1 AND state = 'digesting' AND claimed_at = $2 RETURNING state",
             &[&id, &claimed_at, &card, &DIGEST_ATTEMPTS],
-            |row| Ok(DigestState::parse(row.try_get(0)?)?),
+            |row| DigestState::parse(row.try_get(0)?),
         )
         .await
     }
