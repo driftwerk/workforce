@@ -235,5 +235,9 @@ mod tests {
         assert_eq!(computer.open(&message, now), Ok(largest));
         let larger = Frame::Hello(Bytes::from(vec![1; MAX_FRAME]));
         assert_eq!(phone.seal(&larger, now), Err(LinkError::TooLarge));
+        assert_eq!(
+            computer.open(&[1; MAX_MESSAGE + 1], now),
+            Err(LinkError::Protocol("an oversized message"))
+        );
     }
 }

@@ -12,6 +12,8 @@ pub(crate) struct Client(Vec<(IpNetwork, u32)>);
 
 impl Client {
     pub(crate) fn at(address: IpAddr) -> Self {
+        // A listener for both kinds sees an IPv4 client as an IPv6 one.
+        let address = address.to_canonical();
         Self(match address {
             IpAddr::V4(_) => vec![(address.into(), 1)],
             IpAddr::V6(address) => [(64, 1), (56, 4), (48, 8)]
@@ -52,7 +54,9 @@ mod tests {
                 .collect()
         };
         let of = |network: &str, most| (network.to_string(), most);
-        assert_eq!(limits("203.0.113.7"), [of("203.0.113.7/32", 10)]);
+        for written in ["203.0.113.7", "::ffff:203.0.113.7"] {
+            assert_eq!(limits(written), [of("203.0.113.7/32", 10)]);
+        }
         assert_eq!(
             limits("2001:db8:1:2ff:3::7"),
             [
