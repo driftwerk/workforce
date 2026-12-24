@@ -24,6 +24,7 @@ use workforce_desk::needs_you::approvals::{
 use workforce_desk::needs_you::{default_setting, NeedsFrom};
 use workforce_desk::open_item::{ClosedBy, OpenItem};
 use workforce_desk::open_item_store::Opened;
+use workforce_desk::phone::speaker;
 use workforce_desk::plan::Plan;
 use workforce_desk::DeskError;
 
@@ -269,11 +270,12 @@ impl CrewHub {
             source: &name,
             waits: waits_of(&name, row),
         };
-        let asks = match row.tool_name == crate::approvals::grant::TOOL {
-            true => CardAsks::Grant {
+        let asks = match crate::approvals::grant::Ask::of_row(row) {
+            Some(ask) if ask.reads_bank() => CardAsks::Bank,
+            Some(_) => CardAsks::Grant {
                 everyone: crate::authz::is_admin(&boss, person),
             },
-            false => CardAsks::Requests,
+            None => CardAsks::Requests,
         };
         match self
             .desk
@@ -425,19 +427,34 @@ impl CrewHub {
         given.map(|()| "Sent.".into())
     }
 
+    /// Card `at`'s requests that still wait on the person.
+    pub(super) fn card_waiting(&self, at: &CardRef) -> Result<Vec<PendingApproval>, ItemRefused> {
+        let (Some(person), Some(store)) = (self.person(None), self.approvals()) else {
+            return Err(ItemRefused::Cant(NO_APPROVALS.into()));
+        };
+        let rows = store
+            .batch(&at.batch, &person, at.since, &at.card.to_string())
+            .map_err(|e| ItemRefused::Cant(Self::item_err(eyre::eyre!("{e}"))))?;
+        Ok(rows
+            .into_iter()
+            .filter(PendingApproval::is_pending)
+            .collect())
+    }
+
     /// Card `at`'s requests that still wait, each allowed once or denied,
     /// as the person; a skill's grant ask allowed, for everyone too, or not.
     /// Each answers only the card it is offered on.
     async fn decide_card(&self, at: &CardRef, verdict: Verdict) -> Result<(), ItemRefused> {
-        let (Some(person), Some(store)) = (self.person(None), self.approvals()) else {
+        let Some(person) = self.person(None) else {
             return Err(ItemRefused::Cant(NO_APPROVALS.into()));
         };
-        let rows: Vec<PendingApproval> = store
-            .batch(&at.batch, &person, at.since, &at.card.to_string())
-            .map_err(|e| ItemRefused::Cant(Self::item_err(eyre::eyre!("{e}"))))?
-            .into_iter()
-            .filter(PendingApproval::is_pending)
-            .collect();
+        let rows = self.card_waiting(at)?;
+        // Checked again on the very requests decided here: another may have
+        // joined the card since.
+        if speaker().is_some() && !matches!(verdict, Verdict::Deny | Verdict::No) {
+            crate::desk_phones::approvals::undoable(&self.state.registry, &rows)
+                .map_err(|refused| ItemRefused::Cant(refused.said().into()))?;
+        }
         let grant = |row: &PendingApproval| row.tool_name == crate::approvals::grant::TOOL;
         let decisions: Vec<(String, PermissionChoice)> = rows
             .iter()

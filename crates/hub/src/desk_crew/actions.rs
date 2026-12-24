@@ -993,6 +993,18 @@ impl CrewHub {
                 return Gate::Refuse;
             }
         }
+        // The person's ask to close one is theirs, whoever runs it and
+        // whoever drives it. Carried by their own Desk (`served`: only its
+        // relay carries it, once its boss there weighed their words), it
+        // is done at every level, as their own End is; a boss's word alone
+        // that they asked is held by its level.
+        if let Action::Close { asked: true, .. } = action {
+            return match (served, o.level) {
+                (true, _) | (false, Level::Act | Level::Full) => Gate::Run,
+                (false, Level::Suggest) => Gate::Suggest("you suggest; the person decides".into()),
+                (false, Level::Watch) => Gate::Refuse,
+            };
+        }
         // The person's own boss on their own machine (`home/<agent>`), at
         // Act fully, is unbound there as at home ([`Self::gate`]), but for
         // taking on again what was let go.
@@ -2495,8 +2507,8 @@ impl CrewHub {
                     if let Some(why) = super::close_asked::kept_open(&was) {
                         return Err(why.into());
                     }
-                    if super::close_asked::mid_turn(was.state) {
-                        return apart(|| self.close_after_turn(&was, &by)).await;
+                    if super::close_asked::in_tool_call(&was) && !order.urgent {
+                        return apart(|| self.close_after_tool(&was, &by)).await;
                     }
                     if let Err(why) = apart(|| self.cancel_to_close(&was, &by)).await {
                         tracing::info!(session = %was.id, %why, "a request wasn't cancelled before a close the person asked for; it ends with its session");

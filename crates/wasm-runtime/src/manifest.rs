@@ -96,9 +96,12 @@ pub fn is_denied_family(tool: &str) -> bool {
         .any(|p| tool == p.trim_end_matches('.') || tool.starts_with(p))
 }
 
-/// Whether `tool` falls in a family that can never be granted to a skill:
-/// one of [`DENIED_TOOL_PREFIXES`], or a person's private connector's
-/// ([`PERSONAL`](workforce_common::connector_binding::PERSONAL)).
+/// Whether `tool` is out of reach of a caller that never acts under a
+/// person's own bank grant (a monitor): one of [`DENIED_TOOL_PREFIXES`], or a
+/// person's private connector's
+/// ([`PERSONAL`](workforce_common::connector_binding::PERSONAL)). A skill may
+/// declare a private connector's tools; the hub calls them only under the
+/// person's bank grant (DW-1084).
 pub fn is_denied_tool(tool: &str) -> bool {
     is_denied_family(tool)
         || workforce_common::connector_binding::is_personal(tool)
@@ -464,7 +467,7 @@ impl SkillManifest {
                     perm.tool
                 );
             }
-            if is_denied_tool(&perm.tool) {
+            if is_denied_family(&perm.tool) {
                 bail!(
                     "Permission tool '{}' is in a family that can never be granted to a \
                      skill (denied prefixes: {})",
@@ -736,7 +739,6 @@ allowed_hosts = []
             "exec.run",
             "workflow",
             "system.logs",
-            "bank.transactions",
         ] {
             let toml = PERMISSIONED_SKILL.replace("slack.post_message", denied);
             let err = SkillManifest::from_toml(&toml)
@@ -748,6 +750,14 @@ allowed_hosts = []
                 "{denied} must be rejected: {err}"
             );
         }
+    }
+
+    #[test]
+    fn a_private_connectors_tools_may_be_declared() {
+        let toml = PERMISSIONED_SKILL.replace("slack.post_message", "bank.transactions");
+        let manifest = SkillManifest::from_toml(&toml).unwrap();
+        manifest.validate().unwrap();
+        assert_eq!(manifest.permissions[0].tool, "bank.transactions");
     }
 
     #[test]

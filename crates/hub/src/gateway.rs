@@ -655,6 +655,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             post(crate::approvals::decide::decision),
         )
         .route(
+            "/api/approvals/{request_id}/bank",
+            get(crate::approvals::bank::accounts).post(crate::approvals::bank::allow),
+        )
+        .route(
             "/api/approvals/decisions",
             post(crate::approvals::decide::decisions),
         )
@@ -1334,6 +1338,9 @@ fn desk_routes(state: Arc<GatewayState>) -> Router {
             // What each agent keeps sealed to the person: theirs to list
             // and forget.
             .merge(crate::sealed::routes::router(Arc::clone(&state)))
+            // The skills the person let read their bank: theirs to list and
+            // revoke.
+            .merge(crate::skill_bank::routes::router(Arc::clone(&state)))
             // The person's Library of feeds, widgets and apps, and the data
             // of the feeds on their screen.
             .merge(crate::library::routes::router(Arc::clone(&state)))
@@ -1890,6 +1897,10 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
             .flatten(),
         )
         .chain((deliveries && crate::sealed::installed().is_some()).then_some(crate::sealed::FEATURE))
+        .chain(
+            (deliveries && crate::skill_bank::installed().is_some())
+                .then_some(crate::skill_bank::FEATURE),
+        )
         .chain(
             (deliveries && crate::library::installed().is_some())
                 .then(|| {
@@ -3764,6 +3775,13 @@ async fn handle_ws(
                                         let service = Arc::clone(&service);
                                         let (desk, stamp) = (desk.clone(), stamp.clone());
                                         let ran = content.clone();
+                                        let quick = desk.as_ref().map(|desk| {
+                                            crate::quick_reply::QuickTo::at(
+                                                Arc::clone(&service),
+                                                session_owner,
+                                                desk.target.clone(),
+                                            )
+                                        });
                                         tokio::spawn(async move {
                                             let forward = {
                                                 let (tx, sid) = (tx.clone(), sid.clone());
@@ -3781,7 +3799,7 @@ async fn handle_ws(
                                                 }
                                             };
                                             let conducted = crate::live_turns::conduct(
-                                                &mut live, &service, progress, forward,
+                                                &mut live, &service, progress, forward, quick,
                                             )
                                             .await;
                                             let end = desk.as_ref().map(|desk| {
@@ -5333,11 +5351,7 @@ async fn chat_handler(
     if let Some(refusal) =
         rest_chat_refusal(&state, agent_id, &service, &caller, &req.message).await
     {
-        let (status, said) = match refusal {
-            RestChatRefusal::Denied(said) => (StatusCode::FORBIDDEN, said),
-            RestChatRefusal::OutOfScope(said) => (StatusCode::UNPROCESSABLE_ENTITY, said),
-        };
-        return Err((status, Json(serde_json::json!({ "error": said }))).into_response());
+        return Err(refusal.into_response());
     }
     let channel = req.channel.as_deref().unwrap_or("rest");
     // A Desk group's boss conversation is talked in only once its link
@@ -5469,17 +5483,27 @@ fn rest_chat_trust(state: &GatewayState, caller: &CallerContext) -> TrustLevel {
 
 /// Why a REST chat message is turned away before it reaches the agent, and
 /// what its sender is told.
-enum RestChatRefusal {
+pub(crate) enum RestChatRefusal {
     /// The agent's access policy does not admit the sender.
     Denied(String),
     /// The agent's scope filter turned this message away.
     OutOfScope(String),
 }
 
+impl IntoResponse for RestChatRefusal {
+    fn into_response(self) -> axum::response::Response {
+        let (status, said) = match self {
+            Self::Denied(said) => (StatusCode::FORBIDDEN, said),
+            Self::OutOfScope(said) => (StatusCode::UNPROCESSABLE_ENTITY, said),
+        };
+        (status, Json(serde_json::json!({ "error": said }))).into_response()
+    }
+}
+
 /// Why `caller` may not put `message` to the agent `agent_id` over REST, if
 /// they may not: the agent's access policy and its scope filter, as the
 /// WebSocket path applies them.
-async fn rest_chat_refusal(
+pub(crate) async fn rest_chat_refusal(
     state: &GatewayState,
     agent_id: &str,
     service: &Arc<crate::serve::AgentService>,
@@ -5657,7 +5681,23 @@ async fn list_agents(
     // filter hid every agent. `resolve_caller_context` is the same resolver
     // the chat ingress and session endpoints use, and it populates `device_id`.
     let caller = resolve_caller_context(&state, &headers, query.token.as_deref()).await;
+    agents_seen_by(&state, caller).await
+}
 
+/// [`list_agents`] on the routes built for a phone: those its person sees,
+/// whatever the request carries.
+#[cfg(feature = "postgres")]
+pub(crate) async fn list_phone_agents(
+    State((state, phone)): State<(Arc<GatewayState>, workforce_desk::phone::Phone)>,
+) -> Result<Json<workforce_gateway_client::AgentsResponse>, StatusCode> {
+    let caller = crate::desk_phones::phone_caller(&phone).await;
+    agents_seen_by(&state, caller).await
+}
+
+async fn agents_seen_by(
+    state: &Arc<GatewayState>,
+    caller: CallerContext,
+) -> Result<Json<workforce_gateway_client::AgentsResponse>, StatusCode> {
     // A rejected or uncheckable credential must not degrade to the anonymous
     // empty roster — HTTP 200 `{"agents": []}` is indistinguishable from
     // "connected, nothing configured" to the iOS app, which is exactly how a
@@ -5670,8 +5710,8 @@ async fn list_agents(
     }
 
     let person = caller_person(&caller);
-    let viewer = AgentViewer::new(&state, caller);
-    let faces = picture_faces(&state).await;
+    let viewer = AgentViewer::new(state, caller);
+    let faces = picture_faces(state).await;
 
     let mut agents = Vec::new();
     for id in state.registry.agent_ids() {
@@ -5802,7 +5842,8 @@ pub struct CallerContext {
     /// `scopes` field or the paired device's `approved_devices.scopes`
     /// column. Admins ignore this (their `is_admin` flag bypasses the
     /// gate); for everyone else, an empty vec denies all scope-gated
-    /// routes — pair the device with the narrowest set it needs.
+    /// routes — pair the device with the narrowest set it needs, which is
+    /// never the `admin` scope ([`Self::has_scope`]).
     pub scopes: Vec<String>,
     /// Set when a credential was presented but did not authenticate. `None`
     /// for both successful auth and credential-less anonymous callers.
@@ -5847,8 +5888,13 @@ impl CallerContext {
 
     /// True if the caller may exercise a route that requires `required`.
     /// Admins bypass the gate; everyone else must carry the scope explicitly
-    /// (or the wildcard `*`). Mirrors `can_see_owner`'s admin-bypass shape.
+    /// (or the wildcard `*`). A paired device never holds
+    /// [`crate::jwt::SCOPE_ADMIN`], whatever its token carries: it manages
+    /// only itself, as [`gateway_principal`] scores it.
     pub(crate) fn has_scope(&self, required: &str) -> bool {
+        if self.device_id.is_some() && required == crate::jwt::SCOPE_ADMIN {
+            return false;
+        }
         self.is_admin || crate::jwt::has_scope(&self.scopes, required)
     }
 }
@@ -9056,10 +9102,10 @@ pub(crate) async fn require_scope(
 /// * A paired-device token (`device_id` set) → always a non-admin Member,
 ///   regardless of the role of the identity it is linked to. This preserves the
 ///   gateway's standing invariant that paired devices never inherit admin
-///   authority (see [`CallerContext::is_admin`]) and matches the pre-migration
-///   behaviour, where these routes rejected device tokens (`check_owner_auth`
-///   does not resolve devices; `require_scope` gated on the device's own
-///   scopes). Admin actions go through a JWT or the static token, never a device.
+///   authority (see [`CallerContext::is_admin`]) and matches the other gates:
+///   `check_owner_auth` does not resolve devices, and
+///   [`CallerContext::has_scope`] never grants one the `admin` scope. Admin
+///   actions go through a JWT or the static token, never a device.
 /// * A JWT caller carrying an `identity_id` → a **live** `get_by_id` lookup so
 ///   role *and* status are current — a suspended admin scores as a non-admin
 ///   Member even with a structurally-valid JWT, closing the suspended-admin-on-
@@ -17461,9 +17507,10 @@ mod session_visibility_tests {
 #[cfg(test)]
 mod caller_scope_tests {
     //! Scope enforcement on `CallerContext::has_scope`. The predicate gates
-    //! every REST handler via `require_scope`; the tests pin the four
-    //! decision paths: admin bypass, wildcard, explicit match, and the new
-    //! empty-deny semantic (security finding 4.1.3).
+    //! every REST handler via `require_scope`; the tests pin the five
+    //! decision paths: admin bypass, wildcard, explicit match, no `admin`
+    //! scope for a device, and the empty-deny semantic (security finding
+    //! 4.1.3).
     use super::*;
 
     fn device(scopes: &[&str]) -> CallerContext {
@@ -17488,11 +17535,25 @@ mod caller_scope_tests {
     }
 
     #[test]
-    fn wildcard_scope_matches_every_required() {
+    fn wildcard_scope_matches_every_scope_a_device_may_hold() {
         let c = device(&[crate::jwt::SCOPE_WILDCARD]);
         assert!(c.has_scope(crate::jwt::SCOPE_CHAT));
-        assert!(c.has_scope(crate::jwt::SCOPE_ADMIN));
         assert!(c.has_scope(crate::jwt::SCOPE_SESSIONS));
+        assert!(c.has_scope(crate::jwt::SCOPE_PAIR));
+    }
+
+    #[test]
+    fn a_device_never_holds_the_admin_scope() {
+        for scope in [crate::jwt::SCOPE_WILDCARD, crate::jwt::SCOPE_ADMIN] {
+            let device = device(&[scope]);
+            assert!(!device.has_scope(crate::jwt::SCOPE_ADMIN), "{scope}");
+            let person = CallerContext {
+                identity_id: Some("user-1".into()),
+                device_id: None,
+                ..device
+            };
+            assert!(person.has_scope(crate::jwt::SCOPE_ADMIN), "{scope}");
+        }
     }
 
     #[test]

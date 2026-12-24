@@ -1096,6 +1096,9 @@ pub trait Crew: Send + Sync {
     async fn answer_item(&self, _id: uuid::Uuid, _answer: &str) -> Result<String, ItemRefused> {
         Err(ItemRefused::Cant("There is no boss here to answer.".into()))
     }
+    /// Questions the person had answered are asked of them again: every Desk
+    /// of theirs shows it.
+    async fn asked_again(&self) {}
     /// The person's Needs you list, in the order it is shown.
     async fn needs_listed(&self) -> Result<Vec<crate::needs_you::NeedsItem>, String> {
         Ok(Vec::new())
@@ -1108,6 +1111,26 @@ pub trait Crew: Send + Sync {
         _act: NeedsAct,
     ) -> Result<crate::needs_you::NeedsItem, ItemRefused> {
         Err(ItemRefused::Cant("There is no boss here.".into()))
+    }
+    /// Whether their phone may do `act` with item `id` with no signature: an
+    /// answer that would allow what can't be undone, or what can't be told,
+    /// waits until it can sign.
+    async fn phone_may_act(
+        &self,
+        _phone: &crate::phone::Phone,
+        _id: uuid::Uuid,
+        act: &NeedsAct,
+    ) -> Result<(), crate::phone::PhoneRefused> {
+        match act {
+            NeedsAct::Answer(_) | NeedsAct::Delegate => {
+                Err(crate::phone::PhoneRefused::NeedsFaceId)
+            }
+            NeedsAct::Snooze(_)
+            | NeedsAct::Wake
+            | NeedsAct::Dismiss
+            | NeedsAct::Done
+            | NeedsAct::Undo => Ok(()),
+        }
     }
     /// Where the person's Needs you list looks, every source.
     async fn needs_sources(&self) -> Result<Vec<crate::needs_you::SourceSetting>, String> {

@@ -5382,9 +5382,7 @@ rules:
                 pairing_limits: Some(pairing_limits),
                 action_limiter: Some(action_limiter),
                 trusted_proxies: std::sync::Arc::new(
-                    workforce_hub::trusted_proxy::TrustedProxyConfig::from_gateway(
-                        &wf_config.gateway,
-                    )?,
+                    workforce_hub::trusted_proxy::TrustedProxyConfig::try_from(&wf_config.gateway)?,
                 ),
                 sockets: std::sync::Arc::new(workforce_hub::socket_limits::SocketLimits::new(
                     wf_config.gateway.sockets,
@@ -6486,6 +6484,7 @@ rules:
                 }
                 _ = shutdown => {}
             }
+            background_cancel.cancel();
 
             // Wait for in-flight turns to finish (with configurable timeout).
             // `active_runner_count` covers claimed runner slots; the in-flight

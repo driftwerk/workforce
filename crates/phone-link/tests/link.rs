@@ -34,6 +34,8 @@ fn ready() -> Welcome {
     Welcome::Ready {
         protocol: 1,
         features: Vec::new(),
+        computer: None,
+        may_run: false,
         paired: None,
     }
 }
@@ -161,6 +163,8 @@ fn a_phone_pairs_and_both_screens_show_the_same_words() {
         .welcome(&Welcome::Ready {
             protocol: 1,
             features: Vec::new(),
+            computer: None,
+            may_run: false,
             paired: Some(Paired {
                 phone: id,
                 pass: pass.clone(),
@@ -250,6 +254,8 @@ fn a_paired_phone_comes_back() {
     let paired = Welcome::Ready {
         protocol: 1,
         features: Vec::new(),
+        computer: None,
+        may_run: false,
         paired: Some(Paired {
             phone: Uuid::new_v4(),
             pass: Secret::generate(),
@@ -342,6 +348,29 @@ fn a_phone_turned_away_hears_why_and_nothing_else() {
 }
 
 #[test]
+fn only_a_removed_phone_says_that_it_erased_itself_and_once() {
+    let (mut phone, mut computer) = known(&ends(), Uuid::new_v4());
+    assert_eq!(phone.erased(), Err(LinkError::NotReady), "not told yet");
+    talk(&mut phone, &mut computer).unwrap();
+    computer.welcome(&Welcome::Removed).unwrap();
+    let (_, before) = talk(&mut phone, &mut computer).unwrap();
+    assert!(before.is_empty(), "having been told isn't enough");
+    assert_eq!(computer.erased(), Err(LinkError::NotReady));
+    phone.erased().unwrap();
+    let (_, on_computer) = talk(&mut phone, &mut computer).unwrap();
+    assert!(matches!(on_computer.as_slice(), [Event::Erased]));
+    assert_eq!(phone.erased(), Err(LinkError::NotReady));
+
+    for welcome in [ready(), Welcome::Declined, Welcome::UpdatePhone] {
+        let (mut phone, mut computer) = known(&ends(), Uuid::new_v4());
+        talk(&mut phone, &mut computer).unwrap();
+        computer.welcome(&welcome).unwrap();
+        talk(&mut phone, &mut computer).unwrap();
+        assert_eq!(phone.erased(), Err(LinkError::NotReady), "{welcome:?}");
+    }
+}
+
+#[test]
 fn a_greeting_from_a_newer_version_still_reads() {
     let hello: Hello = serde_json::from_str(r#"{"protocol":9,"later":true}"#).unwrap();
     assert_eq!(hello.protocol, 9);
@@ -412,4 +441,15 @@ fn one_bad_message_ends_it() {
     );
     assert_eq!(computer.send(stream, "late".into()), Err(LinkError::Over));
     assert_eq!(computer.outgoing(Instant::now()), Ok(None));
+}
+
+#[test]
+fn a_welcome_that_doesnt_say_a_phone_may_run_things_is_read_as_no() {
+    let Welcome::Ready {
+        computer, may_run, ..
+    } = serde_json::from_str(r#"{"kind":"ready","protocol":1}"#).unwrap()
+    else {
+        panic!("it is ready");
+    };
+    assert_eq!((computer, may_run), (None, false));
 }

@@ -595,7 +595,7 @@ pub(crate) fn own_folder(cwd: &Path) -> PathBuf {
 /// Session `s`'s request `pending` as a boss's answer reads it, for its
 /// `engine`. Commands (Claude's `Bash`, Codex's command) are read whole as
 /// they run; file changes by every path they name; MCP tools by their
-/// server and name. A request Desk wasn't sent in full is unknown. When
+/// server and name. A request Desk wasn't sent, or cut, is unknown. When
 /// the session `moved` (its commands changed directory) and its engine
 /// didn't say where the request runs, where is unknown. The repository's
 /// branches are the caller's to read.
@@ -654,6 +654,9 @@ pub fn facts_of(
 }
 
 fn what_of(engine: Engine, r: &Request, cwd: Option<&Path>, home: &Path) -> What {
+    if r.clipped() {
+        return What::Unknown(format!("{} (more than Desk reads of one)", r.tool));
+    }
     let field = |k: &str| r.input.get(k).and_then(Value::as_str);
     // Every path named, or unknown when one can't be told.
     let paths = |raws: Vec<&str>| -> Option<Vec<PathBuf>> {
@@ -1770,6 +1773,51 @@ mod tests {
             judged_moved(Engine::Claude, &edit, &s, true),
             Err("Desk can't tell what a path Desk can't tell does".into())
         );
+    }
+
+    #[test]
+    fn what_desk_cut_is_never_taken_for_the_whole_of_it() {
+        use crate::codex::{ask_of, Changed, CodexEvent};
+        let s = acme("/Users/sam/dev/acme-web");
+        let refused = |tool: &str| {
+            Err(format!(
+                "Desk can't tell what {tool} (more than Desk reads of one) does"
+            ))
+        };
+        let judge =
+            |tool: &str, input: Value| judged(Engine::Codex, &asking(tool, input, None), &s);
+        let inside: Vec<String> = (0..100).map(|n| format!("src/{n}.ts")).collect();
+        let mut edit = json!({ "paths": inside, "grantRoot": null });
+        assert_eq!(judge("Edit", edit.clone()), Ok(()));
+        edit["clipped"] = json!(true);
+        assert_eq!(judge("Edit", edit), refused("Edit"));
+
+        // As Codex asks it: the last of 101 files is outside, and a command
+        // is too long to read.
+        let asked = |method: &str, params: Value, changed: &Changed| match ask_of(
+            method,
+            &json!(1),
+            &params,
+            changed,
+            None,
+        )
+        .map(|s| s.event)
+        {
+            Some(CodexEvent::Asks(ask)) => ask.whole.unwrap().input,
+            other => panic!("an ask: {other:?}"),
+        };
+        let mut changed = Changed::default();
+        let files = inside.iter().map(|f| format!("{}/{f}", s.cwd));
+        let files = files.chain(["/Users/sam/.zshrc".into()]).collect();
+        changed.files.insert("fc".into(), files);
+        let turn = |item: &str| json!({ "threadId": "t1", "turnId": "u1", "itemId": item });
+        let edit = asked("item/fileChange/requestApproval", turn("fc"), &changed);
+        assert!(!edit.to_string().contains(".zshrc"));
+        assert_eq!(judge("Edit", edit), refused("Edit"));
+        let mut long = turn("c1");
+        long["command"] = json!(format!("echo {}; cat ~/.zshrc", "x".repeat(8000)));
+        let run = asked("item/commandExecution/requestApproval", long, &changed);
+        assert_eq!(judge("Bash", run), refused("Bash"));
     }
 
     #[test]

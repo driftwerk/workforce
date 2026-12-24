@@ -1539,7 +1539,7 @@ pub(super) fn boss_says(boss: &AgentService, text: &str) {
 }
 
 /// A question of the boss's about plan `plan`'s goal, proposing `goal`.
-async fn goal_asked(
+pub(super) async fn goal_asked(
     store: &workforce_desk::store::DeskStore,
     plan: uuid::Uuid,
     text: &str,

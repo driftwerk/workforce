@@ -172,6 +172,25 @@ config or `WORKFORCE_NATS_URL` names a url (or with `enabled = true`), since
 port 4222 on a person's computer may be another project's server.
 `[cluster] expected = true` with NATS off is refused at startup.
 
+### `[desk.phones]` — The Person's Phones (optional)
+
+How phones reach a hub that runs Desk. Only Desk itself can pair one, in its
+Settings.
+
+```toml
+[desk.phones]
+relay = "https://relay.example.com"
+computer = "Studio Mac"
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `relay` | Option\<String\> | None | The `https` address of the relay the hub and its phones meet at. It passes on their encrypted messages and can't read them. Without it no phone reaches this hub, and nothing is dialed. A phone keeps the address it was paired with: after a change, pair it again. |
+| `computer` | Option\<String\> | the system's name | What phones call this computer. Set it where the hub runs in a container or in WSL, whose own name says nothing. |
+
+A field this section doesn't have stops the hub from starting. Both are read
+when it starts.
+
 ### `[weaviate]` — Vector Memory
 
 ```toml

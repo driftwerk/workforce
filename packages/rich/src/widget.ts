@@ -9,6 +9,7 @@ import { MAX_COLUMNS, MAX_LABEL, MAX_SERIES, type Cell, type ChartKind, type Val
 export const MAX_PARTS = 12;
 export const MAX_KEY = 64;
 export const MAX_HTML = 65536;
+export const MAX_FILTERS = 6;
 
 export type WidgetTone = "good" | "warn" | "bad" | "accent" | "default";
 export const WIDGET_TONES: readonly WidgetTone[] = ["good", "warn", "bad", "accent", "default"];
@@ -54,6 +55,19 @@ export type WidgetView =
   | { kind: "text"; text: string }
   | { kind: "stages"; name: string; state: string; order?: string }
   | { kind: "flow"; from: string; to: string; label?: string; tone?: string }
+  | { kind: "agenda"; start: string; end?: string; title: string; all_day?: string; label?: string; colour?: string }
+  | { kind: "timeline"; lane: string; from: string; to?: string; label?: string; state?: string; tone?: string; link?: string }
+  | {
+      kind: "log";
+      at: string;
+      text: string;
+      who?: string;
+      detail?: string;
+      tone?: string;
+      link?: string;
+      filter?: string;
+      filters?: string[];
+    }
   | { kind: "custom"; html: string };
 
 export type WidgetViewKind = WidgetView["kind"];
@@ -67,6 +81,9 @@ export const WIDGET_VIEW_KINDS: readonly WidgetViewKind[] = [
   "text",
   "stages",
   "flow",
+  "agenda",
+  "timeline",
+  "log",
   "custom",
 ];
 
@@ -128,8 +145,9 @@ function readView(at: string, view: unknown): WidgetView {
     return refuse(`${at}: its view's kind must be one of ${WIDGET_VIEW_KINDS.join(", ")}`);
   }
   const kind = view.kind as WidgetViewKind;
+  const article = /^[aeiou]/.test(kind) ? "an" : "a";
   const column = (field: string): string =>
-    isKey(view[field]) ? (view[field] as string) : refuse(`${at}: a ${kind} view needs "${field}", the key of a column`);
+    isKey(view[field]) ? (view[field] as string) : refuse(`${at}: ${article} ${kind} view needs "${field}", the key of a column`);
   const maybeColumn = (field: string): string | undefined => {
     const v = view[field];
     if (v === undefined || v === null) return undefined;
@@ -154,6 +172,41 @@ function readView(at: string, view: unknown): WidgetView {
       return shaped({ kind, name: column("name"), state: column("state"), order: maybeColumn("order") });
     case "flow":
       return shaped({ kind, from: column("from"), to: column("to"), label: maybeColumn("label"), tone: maybeColumn("tone") });
+    case "agenda":
+      return shaped({
+        kind,
+        start: column("start"),
+        end: maybeColumn("end"),
+        title: column("title"),
+        all_day: maybeColumn("all_day"),
+        label: maybeColumn("label"),
+        colour: maybeColumn("colour"),
+      });
+    case "timeline":
+      return shaped({
+        kind,
+        lane: column("lane"),
+        from: column("from"),
+        to: maybeColumn("to"),
+        label: maybeColumn("label"),
+        state: maybeColumn("state"),
+        tone: maybeColumn("tone"),
+        link: maybeColumn("link"),
+      });
+    case "log": {
+      const filter = maybeColumn("filter");
+      return shaped({
+        kind,
+        at: column("at"),
+        text: column("text"),
+        who: maybeColumn("who"),
+        detail: maybeColumn("detail"),
+        tone: maybeColumn("tone"),
+        link: maybeColumn("link"),
+        filter,
+        filters: readFilters(at, filter, view.filters),
+      });
+    }
     case "custom": {
       const html = view.html;
       if (typeof html !== "string" || !html.trim()) return refuse(`${at}: a custom view needs its "html"`);
@@ -194,6 +247,18 @@ function readChart(at: string, view: Record<string, unknown>, x: string): Widget
     horizontal: view.horizontal === true && chart === "bar",
     ...(unit ? { unit } : {}),
   };
+}
+
+function readFilters(at: string, filter: string | undefined, given: unknown): string[] | undefined {
+  const none = given === undefined || given === null;
+  if (none) return filter === undefined ? undefined : refuse(`${at}: "filter" goes with "filters", the labels it offers`);
+  if (filter === undefined) return refuse(`${at}: "filters" goes with "filter", the column each row's filter is in`);
+  const labels = Array.isArray(given) ? given.map(toLabel) : [];
+  if (labels.length === 0 || labels.length > MAX_FILTERS || labels.some((l) => l === undefined)) {
+    return refuse(`${at}: "filters" must list 1 to ${MAX_FILTERS} labels`);
+  }
+  if (new Set(labels).size !== labels.length) return refuse(`${at}: "filters" names each label once`);
+  return labels as string[];
 }
 
 function readTableColumns(at: string, columns: unknown): WidgetTableColumn[] {
@@ -260,6 +325,12 @@ export function viewColumns(view: WidgetView): string[] {
       return named(view.name, view.state, view.order);
     case "flow":
       return named(view.from, view.to, view.label, view.tone);
+    case "agenda":
+      return named(view.start, view.title, view.end, view.all_day, view.label, view.colour);
+    case "timeline":
+      return named(view.lane, view.from, view.to, view.label, view.state, view.tone, view.link);
+    case "log":
+      return named(view.at, view.text, view.who, view.detail, view.tone, view.link, view.filter);
     case "custom":
       return [];
   }

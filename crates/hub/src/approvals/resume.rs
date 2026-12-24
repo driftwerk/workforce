@@ -18,6 +18,8 @@ use workforce_common::channels::OutboundMessage;
 
 use super::store::{ApprovalOutcome, PendingApproval};
 use crate::agent_registry::AgentRegistry;
+use crate::desk_crew::deliver::sent_on_mark;
+use crate::desk_crew::phone_words::phone_asked;
 use crate::serve::AgentService;
 
 /// Resolve the [`AgentService`] for a pending row's agent. The resume turn
@@ -179,6 +181,14 @@ async fn resume_turn(
         )
         .is_some()
     });
+    // Carried on held to the phone whose words had it asked, if one's did,
+    // whoever has spoken there since.
+    let asked_from = session.as_ref().and_then(|session| {
+        decided
+            .iter()
+            .find_map(|resumed| phone_asked(session, resumed.row.created_at))
+    });
+    let mark = asked_from.map(|phone| sent_on_mark(Some(phone), &row.request_id));
     let desk = session.and_then(|session| {
         session
             .desk_origin()
@@ -227,8 +237,10 @@ async fn resume_turn(
                                 channel_id,
                                 CURRENT_THREAD_ID.scope(
                                     thread_id,
-                                    CURRENT_PREEXECUTE
-                                        .scope(preexecute, run_turn(svc, row, &directive)),
+                                    CURRENT_PREEXECUTE.scope(
+                                        preexecute,
+                                        run_turn(svc, row, &directive, mark.as_deref()),
+                                    ),
                                 ),
                             ),
                         ),
@@ -263,6 +275,7 @@ async fn run_turn(
     svc: &Arc<AgentService>,
     row: &PendingApproval,
     directive: &str,
+    mark: Option<&str>,
 ) -> eyre::Result<String> {
     // The session is keyed on `(channel = session_key, owner = user)`, so the
     // resume must pass the requester as `user` to reload the *original*
@@ -277,7 +290,7 @@ async fn run_turn(
             &row.session_key,
             &row.requester_id,
             directive,
-            None,
+            mark,
             None,
             row.channel_id.as_deref(),
             row.thread_ts.as_deref(),

@@ -756,6 +756,81 @@ select.wf-form-select { appearance: none; cursor: pointer; }
   border: 1px solid color-mix(in srgb, var(--wf-tone) 40%, transparent);
 }
 
+/* An agenda: a day's events under its name, each dot its calendar's slot of
+   the categorical palette, ended ones faded. */
+.wf-agenda { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.wf-agenda-next { margin: 0; font-size: 13px; font-weight: 600; line-height: 1.45; }
+.wf-agenda-day { display: flex; flex-direction: column; gap: 4px; }
+.wf-agenda-day-name { font-size: 12px; color: var(--rich-muted); }
+.wf-agenda-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.wf-agenda-row {
+  display: grid; grid-template-columns: 8px 92px minmax(0, 1fr) auto; gap: 8px; align-items: center;
+  font-size: 13px; line-height: 1.4;
+}
+.wf-agenda-row.is-past { opacity: 0.5; }
+.wf-agenda-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--wf-dot, var(--rich-accent)); }
+.wf-agenda-dot.series-1 { --wf-dot: var(--rich-series-1); }
+.wf-agenda-dot.series-2 { --wf-dot: var(--rich-series-2); }
+.wf-agenda-dot.series-3 { --wf-dot: var(--rich-series-3); }
+.wf-agenda-dot.series-4 { --wf-dot: var(--rich-series-4); }
+.wf-agenda-dot.series-5 { --wf-dot: var(--rich-series-5); }
+.wf-agenda-dot.series-6 { --wf-dot: var(--rich-series-6); }
+.wf-agenda-dot.series-7 { --wf-dot: var(--rich-series-7); }
+.wf-agenda-dot.series-8 { --wf-dot: var(--rich-series-8); }
+.wf-agenda-time { color: var(--rich-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.wf-agenda-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wf-agenda-label { color: var(--rich-muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 140px; }
+
+/* A link a host opens: a button that reads as the text it holds. */
+.wf-opens {
+  appearance: none; border: 0; padding: 0; margin: 0; background: none; font: inherit; color: inherit;
+  text-align: left; cursor: pointer; min-width: 0;
+}
+.wf-opens:hover { color: var(--rich-accent); }
+.wf-opens:focus-visible { outline: 2px solid var(--rich-accent); outline-offset: 2px; border-radius: 3px; }
+
+/* A timeline: one fixed-height lane per row across today, each stretch in
+   its tone, a now line at the right edge. */
+.wf-timeline { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.wf-timeline-legend { display: flex; flex-wrap: nowrap; gap: 12px; height: 16px; overflow: hidden; font-size: 12px; color: var(--rich-muted); }
+.wf-timeline-key { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.wf-timeline-key::before { content: ""; width: 10px; height: 10px; border-radius: 3px; background: var(--wf-tone); }
+.wf-timeline-lanes { display: flex; flex-direction: column; gap: 6px; }
+.wf-timeline-row, .wf-timeline-axis { display: grid; grid-template-columns: minmax(80px, 140px) minmax(0, 1fr); gap: 10px; align-items: center; }
+.wf-timeline-row { height: 18px; }
+.wf-timeline-name { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wf-timeline-lane { position: relative; height: 14px; border-radius: 4px; background: color-mix(in srgb, var(--rich-border) 60%, transparent); }
+.wf-timeline-span { position: absolute; top: 0; bottom: 0; border-radius: 4px; background: var(--wf-tone); }
+.wf-timeline-now { position: absolute; top: -3px; bottom: -3px; right: 0; width: 2px; background: var(--rich-accent); }
+.wf-timeline-ticks { position: relative; height: 16px; font-size: 11.5px; color: var(--rich-muted); font-variant-numeric: tabular-nums; }
+.wf-timeline-ticks span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.wf-timeline-ticks .wf-timeline-now-label { right: 0; transform: none; color: var(--rich-text); }
+
+/* A log: entries newest first in fixed-height rows, a dot in each one's
+   tone, a heading where the day changes, a fixed filter bar above. */
+.wf-log { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.wf-log-filters { display: flex; gap: 2px; height: 26px; padding: 2px; border-radius: 7px; background: color-mix(in srgb, var(--rich-border) 50%, transparent); align-self: flex-start; }
+.wf-log-filters button {
+  appearance: none; border: 0; border-radius: 5px; padding: 0 10px; font: inherit; font-size: 12px;
+  color: var(--rich-muted); background: transparent; cursor: pointer; white-space: nowrap;
+}
+.wf-log-filters button[aria-pressed="true"] { color: var(--rich-text); background: var(--rich-bg); }
+.wf-log-filters button:focus-visible { outline: 2px solid var(--rich-accent); outline-offset: 1px; }
+.wf-log-days, .wf-log-entries { list-style: none; margin: 0; padding: 0; }
+.wf-log-day-name {
+  height: 26px; display: flex; align-items: flex-end; padding-bottom: 4px;
+  font-size: 11.5px; font-weight: 600; letter-spacing: 0.03em; text-transform: uppercase; color: var(--rich-muted);
+}
+.wf-log-entry {
+  display: grid; grid-template-columns: 40px 10px minmax(0, 1fr); gap: 8px; align-items: start;
+  height: 44px; padding-top: 6px; border-top: 1px solid var(--rich-border); font-size: 13px; line-height: 17px;
+}
+.wf-log-time { font-size: 12px; color: var(--rich-muted); font-variant-numeric: tabular-nums; }
+.wf-log-dot { width: 8px; height: 8px; margin-top: 4px; border-radius: 50%; background: var(--wf-tone); }
+.wf-log-text { display: flex; flex-direction: column; min-width: 0; }
+.wf-log-line, .wf-log-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wf-log-detail { font-size: 12px; color: var(--rich-muted); }
+
 /* A custom part: the agent's own code, sandboxed in a frame as tall as it
    says it is. */
 .wf-custom { display: block; width: 100%; border: 0; background: transparent; color-scheme: normal; }

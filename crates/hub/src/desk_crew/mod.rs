@@ -31,6 +31,7 @@ use crate::serve::AgentService;
 
 mod actions;
 mod answer;
+mod answers;
 pub(crate) mod asks_in_tool;
 mod assignments;
 mod away;
@@ -44,7 +45,7 @@ pub(crate) mod context;
 pub(crate) mod conversing;
 pub(crate) mod decide;
 mod decisions;
-mod deliver;
+pub(crate) mod deliver;
 mod directives;
 mod down;
 mod extras;
@@ -54,9 +55,10 @@ mod github_seen;
 mod goal;
 mod goal_check;
 mod handed;
+pub(crate) use answers::goes_to_boss;
 pub(crate) use down::{data_volume_filling, data_volume_ok, skill_call_refused};
 pub(crate) use handed::delivering;
-pub(crate) use items::{goes_to_boss, needs_you};
+pub(crate) use items::needs_you;
 pub(crate) use plan_limit::at_time;
 mod handover;
 mod held;
@@ -75,6 +77,7 @@ pub(crate) mod monitors;
 mod needs_approvals;
 mod needs_collect;
 mod needs_nudge;
+mod needs_phone;
 mod needs_roundup;
 mod needs_sources;
 mod needs_talks;
@@ -83,6 +86,8 @@ mod notifications;
 mod observe;
 mod orchestrator;
 mod own_settings;
+pub(crate) mod phone_said;
+pub(crate) mod phone_words;
 mod picture;
 mod plan;
 mod plan_conversing;
@@ -320,6 +325,12 @@ pub struct CrewHub {
     /// The DM sessions running a message another overseer sent on: not
     /// the person's, so never their order.
     relayed_turns: Mutex<std::collections::HashSet<String>>,
+    /// The turns running on words from the person's phone.
+    phone_turns: Arc<deliver::PhoneTurns>,
+    /// What the person said from a phone that waits on each boss's DM.
+    phone_lines: phone_said::PhoneLines,
+    /// The turns running of bosses that run as one conversation.
+    boss_turns: Arc<phone_words::BossTurns>,
     /// What each boss last told each session on its line, in plain form,
     /// and when: the same instruction again soon after isn't sent twice.
     told_lines: Mutex<ToldLines>,
@@ -1093,6 +1104,9 @@ impl CrewHub {
             turn_acts: Mutex::default(),
             person_turns: Mutex::default(),
             relayed_turns: Mutex::default(),
+            phone_turns: Arc::default(),
+            phone_lines: Mutex::default(),
+            boss_turns: Arc::default(),
             told_lines: Mutex::default(),
             turn_bases: Mutex::default(),
             lanes: Mutex::default(),
@@ -2286,6 +2300,12 @@ impl Crew for CrewHub {
         answered
     }
 
+    async fn asked_again(&self) {
+        let me = self.me();
+        me.show_asks().await;
+        me.needs_moved().await;
+    }
+
     async fn needs_listed(&self) -> Result<Vec<workforce_desk::needs_you::NeedsItem>, String> {
         self.me().needs_listed().await
     }
@@ -2296,6 +2316,15 @@ impl Crew for CrewHub {
         act: workforce_desk::crew::NeedsAct,
     ) -> Result<workforce_desk::needs_you::NeedsItem, workforce_desk::crew::ItemRefused> {
         self.me().needs_act(id, act).await
+    }
+
+    async fn phone_may_act(
+        &self,
+        phone: &workforce_desk::phone::Phone,
+        id: uuid::Uuid,
+        act: &workforce_desk::crew::NeedsAct,
+    ) -> Result<(), workforce_desk::phone::PhoneRefused> {
+        self.me().phone_may(phone, id, act).await
     }
 
     async fn needs_sources(&self) -> Result<Vec<workforce_desk::needs_you::SourceSetting>, String> {

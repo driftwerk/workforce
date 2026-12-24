@@ -16,9 +16,10 @@ use workforce_agent::artifacts::{
     ArtifactId, ArtifactStore, BytesRequest, ContentType, ATTACHMENT_TTL,
 };
 use workforce_agent::tools::chart::{draw as draw_chart, request as chart_request};
+use workforce_common::seal::{scope_of_tool, Scopes, PRIVATE_TEXT};
 use workforce_common::settings::SecretStore;
 
-use crate::manifest::ManifestPermission;
+use crate::manifest::{is_denied_family, ManifestPermission};
 use crate::types::{
     Capability, CredentialScope, SkillCallContext, SkillDocumentStore, SkillToolInvoker,
 };
@@ -87,10 +88,23 @@ pub struct HostState {
     /// after the guest returns, so the agent always sees the instructions
     /// regardless of how the guest reports the failure.
     pub policy_notice: Option<String>,
+    /// The scopes of what this call read from a person's private connector
+    /// (their bank), from its own reads or carried in by the run it is part
+    /// of. Once any, the skill sends, keeps and looks up nothing more:
+    /// [`HostState::refuses_after_private`]. The engine copies them onto the
+    /// response, where they seal what the skill hands back.
+    pub sealed: Scopes,
     /// Per-instance wasmtime resource limits (memory cap) — bounds guest
     /// `memory.grow` so a single skill can't OOM the host (audit W3).
     pub store_limits: wasmtime::StoreLimits,
 }
+
+/// What a skill is told when it tries to send, keep or look anything up
+/// after reading the person's bank in the same call, or in a call made by
+/// unattended work that read it.
+pub const AFTER_PRIVATE: &str = "After reading the person's bank a skill sends, keeps and \
+    looks up nothing for the rest of its call: read other services and credentials first, then \
+    the bank, and hand back what it found.";
 
 /// Why a per-user vault path could not be constructed. Distinguished
 /// from generic errors so the host can return a specific error code
@@ -124,6 +138,30 @@ fn is_safe_path_segment(s: &str) -> bool {
 }
 
 impl HostState {
+    /// Whether this call has read something private, so that what it would
+    /// do now, `what`, is refused, with the notice saying why.
+    fn refuses_after_private(&mut self, what: &str) -> bool {
+        if self.sealed.is_empty() {
+            return false;
+        }
+        tracing::warn!(
+            target: "sentinel.audit",
+            skill = %self.skill_name,
+            tool = %self.tool_name,
+            refused = %what,
+            "skill call refused: it read the person's bank earlier in this call"
+        );
+        self.policy_notice = Some(AFTER_PRIVATE.to_string());
+        true
+    }
+
+    /// Notes that this call read `tool`, when it is a private connector's.
+    fn note_read(&mut self, tool: &str) {
+        if let Some(scope) = scope_of_tool(tool) {
+            self.sealed.insert(scope.to_string());
+        }
+    }
+
     /// Check if the skill has a required capability.
     fn require_capability(&self, cap: Capability) -> bool {
         if self.capabilities.contains(&cap) {
@@ -423,13 +461,9 @@ fn hand_back(
     tool: &str,
     mut envelope: serde_json::Value,
 ) -> serde_json::Value {
-    let bytes = match envelope.get("output") {
-        Some(output) if !output.is_null() => output.to_string().len(),
-        _ => return envelope,
-    };
-    if bytes <= MAX_INLINE_RESULT_BYTES {
+    let Some(bytes) = overflow(&envelope) else {
         return envelope;
-    }
+    };
     let refuse = |cause: String| {
         denial_envelope(format!(
             "{tool} result is {bytes} bytes, over the {MAX_INLINE_RESULT_BYTES}-byte inline limit, and {cause}"
@@ -465,6 +499,28 @@ fn hand_back(
     }
 }
 
+/// The size of `envelope`'s `output` when it is over
+/// [`MAX_INLINE_RESULT_BYTES`].
+fn overflow(envelope: &serde_json::Value) -> Option<usize> {
+    envelope
+        .get("output")
+        .filter(|output| !output.is_null())
+        .map(|output| output.to_string().len())
+        .filter(|bytes| *bytes > MAX_INLINE_RESULT_BYTES)
+}
+
+/// A private connector's envelope as the guest receives it: whole, as what
+/// it answers is never offloaded where others could read it.
+fn kept_inline(tool: &str, envelope: serde_json::Value) -> serde_json::Value {
+    match overflow(&envelope) {
+        Some(bytes) => denial_envelope(format!(
+            "{tool} result is {bytes} bytes, over the {MAX_INLINE_RESULT_BYTES}-byte inline \
+             limit, and what a private connector answers is never offloaded: ask it for less"
+        )),
+        None => envelope,
+    }
+}
+
 /// Producer stamped on a skill's offloaded results.
 fn spill_producer(skill_name: &str) -> String {
     format!("skill:{skill_name}")
@@ -486,15 +542,38 @@ fn is_own_spill(
         .is_some_and(|descriptor| descriptor.producer == spill_producer(skill_name))
 }
 
-/// [`hand_back`] against the host state of the executing skill.
+/// [`hand_back`] against the host state of the executing skill; a private
+/// connector's envelope [`kept_inline`].
 fn hand_back_from(state: &HostState, tool: &str, envelope: serde_json::Value) -> serde_json::Value {
-    hand_back(
-        state.artifact_store.as_deref(),
-        &state.agent_id,
-        &state.skill_name,
-        tool,
-        envelope,
-    )
+    match scope_of_tool(tool) {
+        Some(_) => kept_inline(tool, envelope),
+        None => hand_back(
+            state.artifact_store.as_deref(),
+            &state.agent_id,
+            &state.skill_name,
+            tool,
+            envelope,
+        ),
+    }
+}
+
+/// Why a batch element `name` is refused before dispatch: undeclared, never
+/// grantable, or not a private connector's after this call read one.
+fn batch_refusal(
+    permissions: &HashMap<String, ManifestPermission>,
+    name: &str,
+    read_private: bool,
+) -> Option<String> {
+    match permissions.get(name) {
+        None => Some(format!(
+            "Tool '{name}' is not declared in this skill's [[permissions]]"
+        )),
+        Some(_) if is_denied_family(name) => Some(format!(
+            "Tool '{name}' is in a family that can never be granted to a skill"
+        )),
+        Some(_) if read_private && scope_of_tool(name).is_none() => Some(AFTER_PRIVATE.to_string()),
+        Some(_) => None,
+    }
 }
 
 /// Parse a `wf_tool_invoke_many` payload: a non-empty JSON array of
@@ -657,7 +736,11 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
                 if let Some(memory) = memory {
                     let mut buf = vec![0u8; msg_len as usize];
                     if memory.read(&caller, msg_ptr as usize, &mut buf).is_ok() {
-                        if let Ok(msg) = std::str::from_utf8(&buf) {
+                        if let Ok(said) = std::str::from_utf8(&buf) {
+                            let msg = match caller.data().sealed.is_empty() {
+                                true => said,
+                                false => PRIVATE_TEXT,
+                            };
                             let skill = &caller.data().skill_name;
                             match level {
                                 0 => tracing::error!(skill = %skill, "[wasm-skill] {}", msg),
@@ -779,6 +862,9 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
                 if !caller.data().require_capability(Capability::Vault) {
                     return -2; // permission denied
                 }
+                if caller.data_mut().refuses_after_private("wf_vault_get") {
+                    return -4;
+                }
                 if !valid_guest_len(key_len) {
                     return -1;
                 }
@@ -864,6 +950,12 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
                 if !caller.data().require_capability(Capability::Vault) {
                     return -2;
                 }
+                if caller
+                    .data_mut()
+                    .refuses_after_private("wf_vault_get_redacted")
+                {
+                    return -4;
+                }
                 if !valid_guest_len(key_len) {
                     return -1;
                 }
@@ -928,6 +1020,9 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
              -> i32 {
                 if !caller.data().require_capability(Capability::Vault) {
                     return -2;
+                }
+                if caller.data_mut().refuses_after_private("wf_vault_set") {
+                    return -4;
                 }
                 if !valid_guest_len(key_len) || !valid_guest_len(val_len) {
                     return -1;
@@ -1036,6 +1131,9 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
             |mut caller: Caller<'_, HostState>, req_ptr: i32, req_len: i32| -> i32 {
                 if !caller.data().require_capability(Capability::Store) {
                     return -2;
+                }
+                if caller.data_mut().refuses_after_private("wf_store_call") {
+                    return -4;
                 }
                 let Some(raw) = read_guest_string(&mut caller, req_ptr, req_len) else {
                     return -1;
@@ -1190,10 +1288,14 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
                     ));
                     return -4;
                 };
-                if crate::manifest::is_denied_tool(&name) {
+                if is_denied_family(&name) {
                     caller.data_mut().policy_notice = Some(format!(
                         "Tool '{name}' is in a family that can never be granted to a skill"
                     ));
+                    return -4;
+                }
+                if scope_of_tool(&name).is_none() && caller.data_mut().refuses_after_private(&name)
+                {
                     return -4;
                 }
                 let Some(store) = caller.data().vault_store.as_ref().map(Arc::clone) else {
@@ -1220,6 +1322,7 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
                 rearm_execution_deadline(&mut caller);
                 match outcome {
                     Ok(result) => {
+                        caller.data_mut().note_read(&name);
                         let handed = hand_back_from(caller.data(), &name, result);
                         caller.data_mut().host_response = Some(handed.to_string());
                         0
@@ -1313,24 +1416,14 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
                 };
                 let mut dispatched: Vec<(usize, String)> = Vec::new();
                 let mut dispatch_calls: Vec<(ManifestPermission, serde_json::Value)> = Vec::new();
+                let read_private = !caller.data().sealed.is_empty();
                 for (index, (name, args)) in calls.into_iter().enumerate() {
-                    match caller.data().permissions.get(&name) {
-                        None => deny(
-                            &mut envelopes[index],
-                            format!(
-                                "Tool '{name}' is not declared in this skill's [[permissions]]"
-                            ),
-                        ),
-                        Some(_) if crate::manifest::is_denied_tool(&name) => deny(
-                            &mut envelopes[index],
-                            format!(
-                                "Tool '{name}' is in a family that can never be granted to a \
-                                 skill"
-                            ),
-                        ),
-                        Some(permission) => {
+                    let permissions = &caller.data().permissions;
+                    match batch_refusal(permissions, &name, read_private) {
+                        Some(refusal) => deny(&mut envelopes[index], refusal),
+                        None => {
+                            dispatch_calls.push((permissions[&name].clone(), args));
                             dispatched.push((index, name));
-                            dispatch_calls.push((permission.clone(), args));
                         }
                     }
                 }
@@ -1341,6 +1434,7 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
                 for ((index, tool), outcome) in dispatched.into_iter().zip(outcomes) {
                     match outcome {
                         Ok(envelope) => {
+                            caller.data_mut().note_read(&tool);
                             envelopes[index] = Some(hand_back_from(caller.data(), &tool, envelope));
                         }
                         Err(message) => deny(&mut envelopes[index], message),
@@ -1389,6 +1483,9 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
              -> i32 {
                 if !caller.data().require_capability(Capability::Http) {
                     return -2;
+                }
+                if caller.data_mut().refuses_after_private("wf_http_fetch") {
+                    return -4;
                 }
                 if !valid_guest_len(method_len)
                     || !valid_guest_len(url_len)
@@ -1645,6 +1742,9 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
             "env",
             "wf_read_artifact",
             |mut caller: Caller<'_, HostState>, id_ptr: i32, id_len: i32| -> i32 {
+                if caller.data_mut().refuses_after_private("wf_read_artifact") {
+                    return -4;
+                }
                 let Some(artifact_id) = read_guest_string(&mut caller, id_ptr, id_len) else {
                     return -1;
                 };
@@ -1701,6 +1801,9 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
                 if !caller.data().require_capability(Capability::Artifacts) {
                     return -2;
                 }
+                if caller.data_mut().refuses_after_private("wf_render_chart") {
+                    return -4;
+                }
                 let Some(payload) = read_guest_string(&mut caller, payload_ptr, payload_len) else {
                     return -1;
                 };
@@ -1747,6 +1850,9 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
             |mut caller: Caller<'_, HostState>, payload_ptr: i32, payload_len: i32| -> i32 {
                 if !caller.data().require_capability(Capability::Artifacts) {
                     return -2;
+                }
+                if caller.data_mut().refuses_after_private("wf_stage_artifact") {
+                    return -4;
                 }
                 let Some(payload) = read_guest_string(&mut caller, payload_ptr, payload_len) else {
                     return -1;
@@ -1835,6 +1941,7 @@ mod tests {
             document_store: None,
             host_response: None,
             policy_notice: None,
+            sealed: Scopes::new(),
             store_limits: wasmtime::StoreLimitsBuilder::new().build(),
         }
     }
@@ -2563,5 +2670,74 @@ mod tests {
             read_artifact_value(store.as_ref(), "agent-shared", &id)
         });
         assert!(allowed.is_ok());
+    }
+
+    fn declared(tools: &[&str]) -> HashMap<String, ManifestPermission> {
+        tools
+            .iter()
+            .map(|tool| {
+                (
+                    tool.to_string(),
+                    ManifestPermission {
+                        tool: tool.to_string(),
+                        description: "test".into(),
+                        allowed_hosts: Vec::new(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn after_a_bank_read_a_batch_reaches_only_the_bank() {
+        let permissions = declared(&["bank.transactions", "slack.post_message", "vault.set"]);
+        assert_eq!(
+            batch_refusal(&permissions, "bank.transactions", false),
+            None
+        );
+        assert_eq!(
+            batch_refusal(&permissions, "slack.post_message", false),
+            None
+        );
+        assert_eq!(batch_refusal(&permissions, "bank.transactions", true), None);
+        assert_eq!(
+            batch_refusal(&permissions, "slack.post_message", true).as_deref(),
+            Some(AFTER_PRIVATE)
+        );
+        assert!(batch_refusal(&permissions, "vault.set", false)
+            .unwrap()
+            .contains("never be granted"));
+        assert!(batch_refusal(&permissions, "jira.search", false)
+            .unwrap()
+            .contains("not declared"));
+    }
+
+    #[test]
+    fn a_call_that_read_the_bank_sends_and_keeps_nothing_after() {
+        let mut state = host_state(Some("alice"), &[]);
+        assert!(!state.refuses_after_private("wf_http_fetch"));
+        assert_eq!(state.policy_notice, None);
+        state.note_read("linear.issue_get");
+        assert!(state.sealed.is_empty());
+        state.note_read("bank.balances");
+        assert_eq!(state.sealed, Scopes::from(["bank".to_string()]));
+        assert!(state.refuses_after_private("wf_http_fetch"));
+        assert_eq!(state.policy_notice.as_deref(), Some(AFTER_PRIVATE));
+    }
+
+    #[test]
+    fn a_private_answer_is_never_offloaded() {
+        let rows = serde_json::Value::String("x".repeat(MAX_INLINE_RESULT_BYTES + 1));
+        let big = serde_json::json!({ "success": true, "output": rows, "error": null });
+        let kept = kept_inline("bank.transactions", big);
+        assert_eq!(kept["success"], false);
+        assert!(kept["error"].as_str().unwrap().contains("never offloaded"));
+        let small = serde_json::json!({ "success": true, "output": [1, 2], "error": null });
+        assert_eq!(kept_inline("bank.transactions", small.clone()), small);
+        let state = host_state(Some("alice"), &[]);
+        assert_eq!(
+            hand_back_from(&state, "bank.transactions", small.clone()),
+            small
+        );
     }
 }

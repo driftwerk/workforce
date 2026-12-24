@@ -1,0 +1,130 @@
+name: Relay image
+
+# Builds the phone relay's image and starts it against a Postgres. On main it
+# is then pushed to Docker Hub as `sha-<commit>`; deployments pin a tag
+# elsewhere. It is a workflow of its own because deploy-signal.yml waits for
+# every job of the hub's Image workflow. The Docker Hub credentials live in the
+# `dockerhub` environment, which only main may use, and only the job that
+# pushes has it.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - .dockerignore
+      - .github/actions/pull-image/**
+      - .github/actions/start-postgres/**
+      - .github/workflows/relay-image.yml
+      - Cargo.lock
+      - Cargo.toml
+      - Dockerfile.relay
+      - LICENSE
+      - NOTICE
+      - crates/build-support/**
+      - crates/client-address/**
+      - crates/phone-link/**
+      - crates/phone-relay/**
+      - crates/postgres/**
+      - rust-toolchain.toml
+  workflow_dispatch:
+
+concurrency:
+  group: relay-image-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+env:
+  IMAGE: kingsleyh/driftwerk-phone-relay:sha-${{ github.sha }}
+  ARCHIVE: phone-relay-image.tar.gz
+
+jobs:
+  build:
+    name: Build and start the relay image
+    # Older than the Debian runtime image, so the binary never needs a newer
+    # glibc than the image has.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: relay-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the release binary
+        run: |
+          cargo build --release --locked -p workforce-phone-relay
+          mkdir -p bins
+          cp target/release/workforce-phone-relay bins/
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile.relay
+          load: true
+          pull: true
+          tags: ${{ env.IMAGE }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+      - uses: ./.github/actions/start-postgres
+        with:
+          name: postgres
+          user: relay
+      - name: Start the image and stop it
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::$1"
+            docker logs relay
+            exit 1
+          }
+          docker run -d --name relay --network host \
+            --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -e PHONE_RELAY_ADDRESS=https://relay.example.com \
+            -e PHONE_RELAY_LISTEN=127.0.0.1:8080 \
+            -e PHONE_RELAY_POSTGRES_URL=postgres://relay:relay@127.0.0.1:5432/postgres \
+            "$IMAGE"
+          curl -fsS --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8080/health \
+            || fail "the relay never became healthy"
+          [ "$(docker top relay -eo pid,uid | awk 'NR == 2 { print $2 }')" = 65532 ] || fail "the relay doesn't run as the image's own user"
+          docker stop --time 30 relay
+          [ "$(docker inspect relay --format '{{.State.ExitCode}}')" = 0 ] || fail "the relay didn't stop cleanly"
+      - name: Save the image
+        if: github.event_name != 'pull_request'
+        run: docker save "$IMAGE" | gzip > "$RUNNER_TEMP/$ARCHIVE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: phone-relay-image
+          path: ${{ runner.temp }}/${{ env.ARCHIVE }}
+          retention-days: 1
+          if-no-files-found: error
+
+  push:
+    name: Push the relay image
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: dockerhub
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: phone-relay-image
+          path: ${{ runner.temp }}
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - run: |
+          docker load < "$RUNNER_TEMP/$ARCHIVE"
+          docker push "$IMAGE"

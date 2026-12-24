@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
+use workforce_client_address::{BadNetwork, TrustedProxyConfig};
 
 use crate::postgres::PostgresConfig;
 use crate::session::{CompactionConfig, SessionContextType, SpillConfig};
@@ -883,6 +884,9 @@ pub struct DeskConfig {
     /// Sees): this engine's limits for sending it.
     #[serde(default)]
     pub knows: DeskKnowsSyncConfig,
+    /// The person's phones (`[desk.phones]`).
+    #[serde(default)]
+    pub phones: DeskPhonesConfig,
     /// Whether a person's paired Desk may copy their own personal keys
     /// (the `users/<id>/` tier of this hub's vault, never a shared, agent
     /// or org key) into Desk's vault on their computer, as Settings →
@@ -891,6 +895,23 @@ pub struct DeskConfig {
     /// takes effect without a restart. Default: on.
     #[serde(default = "default_true")]
     pub allow_personal_key_export: bool,
+}
+
+/// `[desk.phones]`: how phones reach this hub.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeskPhonesConfig {
+    /// The relay this hub and its phones meet at, as its `https` address
+    /// (`https://relay.example.com`). It moves their encrypted messages and
+    /// can't read them. A phone keeps the address it was paired with, so one
+    /// paired through another relay is paired again. Unset: no phone reaches
+    /// this hub, and nothing is dialed.
+    #[serde(default)]
+    pub relay: Option<String>,
+    /// What this computer is called, as its phones show it. Unset: what its
+    /// system calls it, which for a hub in a container says nothing.
+    #[serde(default)]
+    pub computer: Option<String>,
 }
 
 /// `[desk.knows]`: how Desk sends each agent what its rule covers.
@@ -1238,6 +1259,7 @@ impl Default for DeskConfig {
             memory: DeskMemoryConfig::default(),
             bosses: DeskBossesConfig::default(),
             knows: DeskKnowsSyncConfig::default(),
+            phones: DeskPhonesConfig::default(),
             allow_personal_key_export: true,
         }
     }
@@ -9542,21 +9564,16 @@ impl GatewayConfig {
     /// `client_address_header` as a header name, when one is set, once the
     /// forwarding settings are known to be safe.
     pub fn client_address_header_name(&self) -> eyre::Result<Option<http::HeaderName>> {
-        if let Some(all) = self.trusted_proxies.iter().find(|net| net.prefix() == 0) {
-            eyre::bail!(
+        workforce_client_address::check(&self.trusted_proxies).map_err(|bad| match bad {
+            BadNetwork::Everyone(all) => eyre::eyre!(
                 "[gateway] trusted_proxies must not hold {all}: a /0 trusts every peer's \
                  forwarded address, so any client could choose its own."
-            );
-        }
-        if let Some(mapped) = self.trusted_proxies.iter().find(|net| match net {
-            ipnetwork::IpNetwork::V6(v6) => v6.prefix() >= 96 && v6.ip().to_ipv4_mapped().is_some(),
-            ipnetwork::IpNetwork::V4(_) => false,
-        }) {
-            eyre::bail!(
+            ),
+            BadNetwork::Mapped(mapped) => eyre::eyre!(
                 "[gateway] trusted_proxies entry {mapped} is an IPv4 address written as IPv6; \
                  write it as IPv4, the way the hub sees its peers."
-            );
-        }
+            ),
+        })?;
         self.client_address_header
             .as_deref()
             .map(|name| {
@@ -9570,9 +9587,20 @@ impl GatewayConfig {
     }
 }
 
+/// The forwarding settings, refused as [`GatewayConfig::validate`] refuses
+/// them.
+impl TryFrom<&GatewayConfig> for TrustedProxyConfig {
+    type Error = eyre::Report;
+
+    fn try_from(gateway: &GatewayConfig) -> eyre::Result<Self> {
+        let header = gateway.client_address_header_name()?;
+        Ok(Self::new(gateway.trusted_proxies.clone(), header)?)
+    }
+}
+
 #[cfg(test)]
 mod gateway_forwarding_tests {
-    use super::{GatewayConfig, WorkforceConfig};
+    use super::{GatewayConfig, TrustedProxyConfig, WorkforceConfig};
 
     fn gateway(toml: &str) -> GatewayConfig {
         toml::from_str(toml).expect("gateway table parses")
@@ -9590,6 +9618,19 @@ mod gateway_forwarding_tests {
             assert_eq!(config.trusted_proxies, vec!["10.0.0.0/8".parse().unwrap()]);
             assert_eq!(config.client_address_header, None);
             config.validate().expect("the default validates");
+        }
+    }
+
+    #[test]
+    fn the_default_believes_a_ten_network_proxy_that_replaced_the_header() {
+        let proxies = TrustedProxyConfig::try_from(&GatewayConfig::default()).unwrap();
+        let headers = http::HeaderMap::from_iter([(
+            http::HeaderName::from_static("x-forwarded-for"),
+            http::HeaderValue::from_static("203.0.113.7"),
+        )]);
+        for (peer, client) in [("10.0.1.20", "203.0.113.7"), ("172.31.4.4", "172.31.4.4")] {
+            let peer = std::net::SocketAddr::new(peer.parse().unwrap(), 4321);
+            assert_eq!(proxies.client_ip(Some(peer), &headers).to_string(), client);
         }
     }
 
@@ -9622,6 +9663,10 @@ mod gateway_forwarding_tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("/0"), "{all}: {err}");
+            assert!(TrustedProxyConfig::try_from(&gateway(&format!(
+                "trusted_proxies = [\"{all}\"]"
+            )))
+            .is_err());
         }
         assert!(
             toml::from_str::<WorkforceConfig>("[gateway]\ntrusted_proxies = [\"0.0.0.0/0\"]")

@@ -42,9 +42,14 @@ A calendar comes from one of these places:
   time zone it doesn't know is read as UTC and said beside the calendar, as
   for links.
 
-When the same event shows on a Mac calendar and on a calendar Desk reads
-directly, such as the Google calendar the Mac also shows, it appears once,
-from the direct one, marked "Also on this Mac".
+When the same event is on several calendars, such as a Google calendar the
+Mac also shows, it appears once, and its details list every calendar it is
+on. Events are the same when they share an iCalendar UID and start, or have
+the same title, time and guests and the same organiser. Where one calendar
+doesn't say who organised it, events with guests and all-day events, such as
+holidays, still count as the same; someone's own block of time doesn't. The
+one shown comes from a calendar you can write to before one you can't, then
+from one Desk reads directly before the Mac's.
 
 Each calendar has a name, one of eight colours, and can be hidden without
 being removed. A **view** is a named set of calendars shown together, such as
@@ -58,6 +63,28 @@ on weekdays unless weekends are asked for, long enough for what's wanted.
 Events marked free, and invitations the person declined, don't count.
 Agents can add teammates by email: their Google free/busy counts too, and a
 slot is given only when everyone is free.
+
+## Free time in the conversation
+
+Asked "when am I free Thursday for an hour with the team?", an agent can
+show the answer in the conversation as a card (`calendar.show`): a strip for
+each day, with the person's busy times in their calendars' colours, each
+teammate's busy times in grey, and the times free for everyone to pick from,
+within working hours and in the time zone asked about. The card reads the
+calendars live, so it's always current. **Hold** keeps the picked time on a
+calendar as busy; **Send invite** puts it on a Google calendar and invites
+the teammates. Both go through the same go-ahead as any other change.
+Teammates Google can't see are said, not counted as free. Outside Desk, the
+agent gives the free times in words instead.
+
+## Your agenda on a dashboard
+
+The Library's **Agenda** widget shows today and the next three days from
+every calendar you show, grouped by day, with what's next and whether it
+overlaps something else. Add it to a dashboard from the Library, or ask
+Desk to pin it. It reads your calendars again whenever they change, and
+every minute while it's on screen, so it rolls over at midnight and picks
+up changes made in Google or iCloud.
 
 ## Changing events in Desk
 
@@ -100,6 +127,7 @@ a Library feed that reads them can't be shared.
 | `calendar.list` | Lists the person's calendars and views; with `google`, `mac` or `icloud`, the calendars they could add from there. |
 | `calendar.events` | Reads what the calendars show between two times. |
 | `calendar.free_time` | Finds free time, with teammates' Google free/busy. |
+| `calendar.show` | Shows free time in the conversation as a card to pick from, or in words outside Desk. |
 | `calendar.connect` | Adds a Desk calendar, a Google calendar, a calendar link, a Mac calendar or an iCloud calendar; given only a Google account, lists its calendars. |
 | `calendar.change` | Renames, recolours, shows, hides or removes a calendar. |
 | `calendar.save_view` | Keeps, changes or removes a view. |

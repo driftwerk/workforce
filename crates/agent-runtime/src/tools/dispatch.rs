@@ -209,6 +209,17 @@ fn gate_with(
     decision: Option<&Decision>,
     gating: Gating,
 ) -> GateOutcome {
+    if let Some(reason) = gates
+        .computer_gate
+        .as_deref()
+        .and_then(|g| g.withholds(tool_name, input))
+    {
+        return GateOutcome::Blocked {
+            message: reason.clone(),
+            reason,
+            consumed: Vec::new(),
+        };
+    }
     let request = policy_request(
         gates.agent_id.clone(),
         gates.team_id.clone(),
@@ -3008,6 +3019,52 @@ mod tests {
         fn unbound(&self) -> bool {
             self.0
         }
+    }
+
+    /// Withholds every call of `crew.start`.
+    struct Withholding;
+
+    impl ComputerGate for Withholding {
+        fn decides(&self, tool: &str) -> bool {
+            Standing(false).decides(tool)
+        }
+        fn verdict(
+            &self,
+            tool: &str,
+            effect: &workforce_core::computer::Effect,
+        ) -> workforce_core::computer::Verdict {
+            Standing(false).verdict(tool, effect)
+        }
+        fn record(&self, _record: crate::tools::computer::Record) {}
+        fn withholds(&self, tool: &str, _input: &Value) -> Option<String> {
+            (tool == "crew.start").then(|| "not from their phone".to_string())
+        }
+    }
+
+    /// What a gate withholds never runs, whatever else would let it.
+    #[test]
+    fn a_call_the_gate_withholds_is_blocked_with_its_reason() {
+        let calls = Arc::new(Calls::default());
+        let tools = ToolRegistry::new();
+        let mut g = gates(&calls, None, CascadeState::Allow);
+        g.computer_gate = Some(Arc::new(Withholding));
+        let gated = |tool: &str| {
+            gate_tool_call(
+                &g,
+                &permissive_policy(),
+                &tools,
+                tool,
+                &serde_json::json!({}),
+            )
+        };
+        let withheld = gated("crew.start");
+        assert!(
+            matches!(&withheld, GateOutcome::Blocked { reason, message, .. }
+                if reason == "not from their phone" && message == reason),
+            "{withheld:?}"
+        );
+        let other = gated("crew.sessions");
+        assert!(matches!(other, GateOutcome::Execute { .. }), "{other:?}");
     }
 
     /// A credential typed into a page as it is, or put anywhere else, is

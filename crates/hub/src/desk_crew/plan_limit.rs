@@ -129,10 +129,11 @@ fn answer_of(item: &OpenItem, answer: &str) -> Option<Answer> {
         .map(Answer::Raise)
 }
 
-/// Whether `answer` to `item` is the person's word on a plan-limit pause,
-/// which Desk acts on, never the boss.
-pub(super) fn answers(item: &OpenItem, answer: &str) -> bool {
-    answer_of(item, answer).is_some()
+/// Whether `answer` to `item`, the person's word on a plan-limit pause,
+/// raises their limit; none when it is no such word, which Desk acts on and
+/// never the boss.
+pub(super) fn raises(item: &OpenItem, answer: &str) -> Option<bool> {
+    answer_of(item, answer).map(|a| matches!(a, Answer::Raise(_)))
 }
 
 /// "09:00" today, "Fri 09:00" within the week, else "Fri 4 Dec 09:00", in
@@ -742,7 +743,9 @@ pub(super) mod tests {
             None,
             "not a plan-limit ask"
         );
-        assert!(answers(&offers, "Keep"));
+        assert_eq!(raises(&offers, "Keep"), Some(false));
+        assert_eq!(raises(&offers, "Raise to 95%"), Some(true));
+        assert_eq!(raises(&offers, "Later"), None);
     }
 
     #[test]

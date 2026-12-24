@@ -20,6 +20,7 @@ use uuid::Uuid;
 use workforce_desk::conversations::ConversationError;
 
 use super::acts::{self, Act};
+use super::combined;
 use super::free::Wanted;
 use super::mac::{self, Answer};
 use super::ops::{self, Adding, Edit, Fields, Parts, Refusal, Removal, Scope, Teammates};
@@ -103,6 +104,10 @@ struct FreeBody {
     #[serde(default)]
     weekends: bool,
     view: Option<Uuid>,
+    calendars: Option<Vec<Uuid>>,
+    #[serde(default)]
+    people: Vec<String>,
+    account: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -154,7 +159,7 @@ async fn caller(
     headers: &HeaderMap,
     token: Option<&str>,
 ) -> Result<Caller, ConversationError> {
-    let person = HubConversations(Arc::clone(&routes.gateway))
+    let person = HubConversations::new(Arc::clone(&routes.gateway))
         .person(headers, token)
         .await?;
     let parts = routes
@@ -301,9 +306,14 @@ async fn free(
     async {
         let c = caller(&routes, &headers, q.token.as_deref()).await?;
         let window = window(&body.from, &body.to, body.zone)?;
-        let chosen = ops::chosen(c.parts.store.as_ref(), &c.person, body.view, None)
-            .await
-            .map_err(refused)?;
+        let chosen = ops::chosen(
+            c.parts.store.as_ref(),
+            &c.person,
+            body.view,
+            body.calendars.as_deref(),
+        )
+        .await
+        .map_err(refused)?;
         let base = Wanted::default();
         let wanted = Wanted {
             minutes: body.minutes.unwrap_or(base.minutes),
@@ -311,18 +321,35 @@ async fn free(
             day_end: body.day_end.unwrap_or(base.day_end),
             weekends: body.weekends,
         };
-        let (slots, _) = ops::free(
+        let teammates = Teammates {
+            people: body.people,
+            account: body.account,
+        };
+        let found = ops::free(
             &c.parts,
             &c.person,
             &c.agent,
             &window,
             wanted,
             &chosen,
-            &Teammates::default(),
+            teammates,
         )
         .await
         .map_err(refused)?;
-        Ok::<_, ConversationError>(Json(json!({ "slots": slots })))
+        let busy: Vec<_> = combined::busy_occurrences(&found.read, &window)
+            .map(|(o, span)| {
+                json!({ "start": span.start, "end": span.end, "title": o.title, "calendar": o.calendar })
+            })
+            .collect();
+        let clock = |t: NaiveTime| t.format("%H:%M").to_string();
+        Ok::<_, ConversationError>(Json(json!({
+            "slots": found.slots,
+            "day_start": clock(wanted.day_start),
+            "day_end": clock(wanted.day_end),
+            "busy": busy,
+            "teammates": found.teammates,
+            "problems": found.read.problems,
+        })))
     }
     .await
     .into_response()

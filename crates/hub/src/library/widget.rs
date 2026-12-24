@@ -3,6 +3,8 @@
 //! normalises and refuses exactly as `validateWidget` in `@workforce/rich`
 //! does, which `fixtures/widgets` holds it to.
 
+use std::collections::BTreeSet;
+
 use serde::Serialize;
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -16,8 +18,10 @@ pub const MAX_PARTS: usize = 12;
 pub const MAX_KEY: usize = 64;
 pub const MAX_HTML: usize = 65536;
 const MAX_SERIES: usize = 8;
-pub const VIEW_KINDS: [&str; 9] = [
-    "stat", "chart", "table", "bars", "chips", "text", "stages", "flow", "custom",
+pub const MAX_FILTERS: usize = 6;
+pub const VIEW_KINDS: [&str; 12] = [
+    "stat", "chart", "table", "bars", "chips", "text", "stages", "flow", "agenda", "timeline",
+    "log", "custom",
 ];
 const CHART_KINDS: [&str; 5] = ["pie", "bar", "line", "area", "scatter"];
 const COLUMN_FORMATS: [&str; 6] = ["number", "currency", "integer", "percent", "id", "text"];
@@ -102,6 +106,48 @@ pub enum View {
         #[serde(skip_serializing_if = "Option::is_none")]
         tone: Option<String>,
     },
+    Agenda {
+        start: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        end: Option<String>,
+        title: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        all_day: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        colour: Option<String>,
+    },
+    Timeline {
+        lane: String,
+        from: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tone: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        link: Option<String>,
+    },
+    Log {
+        at: String,
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        who: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tone: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        link: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        filter: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        filters: Option<Vec<String>>,
+    },
     Custom {
         html: String,
     },
@@ -134,6 +180,33 @@ impl View {
                 label,
                 tone,
             } => named(&[from, to], &[label, tone]),
+            Self::Agenda {
+                start,
+                end,
+                title,
+                all_day,
+                label,
+                colour,
+            } => named(&[start, title], &[end, all_day, label, colour]),
+            Self::Timeline {
+                lane,
+                from,
+                to,
+                label,
+                state,
+                tone,
+                link,
+            } => named(&[lane, from], &[to, label, state, tone, link]),
+            Self::Log {
+                at,
+                text,
+                who,
+                detail,
+                tone,
+                link,
+                filter,
+                ..
+            } => named(&[at, text], &[who, detail, tone, link, filter]),
             Self::Custom { .. } => Vec::new(),
         }
     }
@@ -201,9 +274,13 @@ struct Fields<'a> {
 
 impl Fields<'_> {
     fn column(&self, field: &str) -> Result<String, String> {
+        let article = match self.kind.starts_with(['a', 'e', 'i', 'o', 'u']) {
+            true => "an",
+            false => "a",
+        };
         self.view.get(field).and_then(key).ok_or_else(|| {
             format!(
-                "{}: a {} view needs \"{field}\", the key of a column",
+                "{}: {article} {} view needs \"{field}\", the key of a column",
                 self.at, self.kind
             )
         })
@@ -270,8 +347,64 @@ fn view(at: &str, given: Option<&Value>) -> Result<View, String> {
             label: f.maybe_column("label")?,
             tone: f.maybe_column("tone")?,
         },
+        "agenda" => View::Agenda {
+            start: f.column("start")?,
+            end: f.maybe_column("end")?,
+            title: f.column("title")?,
+            all_day: f.maybe_column("all_day")?,
+            label: f.maybe_column("label")?,
+            colour: f.maybe_column("colour")?,
+        },
+        "timeline" => View::Timeline {
+            lane: f.column("lane")?,
+            from: f.column("from")?,
+            to: f.maybe_column("to")?,
+            label: f.maybe_column("label")?,
+            state: f.maybe_column("state")?,
+            tone: f.maybe_column("tone")?,
+            link: f.maybe_column("link")?,
+        },
+        "log" => log(&f)?,
         _ => custom(at, view.get("html"))?,
     })
+}
+
+fn log(f: &Fields<'_>) -> Result<View, String> {
+    let filter = f.maybe_column("filter")?;
+    Ok(View::Log {
+        at: f.column("at")?,
+        text: f.column("text")?,
+        who: f.maybe_column("who")?,
+        detail: f.maybe_column("detail")?,
+        tone: f.maybe_column("tone")?,
+        link: f.maybe_column("link")?,
+        filters: filters(f.at, filter.is_some(), f.view.get("filters"))?,
+        filter,
+    })
+}
+
+/// The labels a log's filter offers, which go with the column it reads.
+fn filters(at: &str, filter: bool, given: Option<&Value>) -> Result<Option<Vec<String>>, String> {
+    match (given.filter(|g| !g.is_null()), filter) {
+        (None, false) => Ok(None),
+        (None, true) => Err(format!(
+            "{at}: \"filter\" goes with \"filters\", the labels it offers"
+        )),
+        (Some(_), false) => Err(format!(
+            "{at}: \"filters\" goes with \"filter\", the column each row's filter is in"
+        )),
+        (Some(given), true) => {
+            let labels: Vec<String> = given
+                .as_array()
+                .filter(|labels| (1..=MAX_FILTERS).contains(&labels.len()))
+                .and_then(|labels| labels.iter().map(|l| label(Some(l))).collect())
+                .ok_or_else(|| format!("{at}: \"filters\" must list 1 to {MAX_FILTERS} labels"))?;
+            match labels.iter().collect::<BTreeSet<_>>().len() == labels.len() {
+                true => Ok(Some(labels)),
+                false => Err(format!("{at}: \"filters\" names each label once")),
+            }
+        }
+    }
 }
 
 fn custom(at: &str, html: Option<&Value>) -> Result<View, String> {

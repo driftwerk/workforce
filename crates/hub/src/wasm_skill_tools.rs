@@ -299,6 +299,7 @@ pub(crate) async fn uninstall_skill(
     let removed = hosts.unload_skill(name);
     engine.remove_module(name, installed.binary_version).await;
     store.remove(name)?;
+    crate::skill_bank::forget_skill(name).await;
     info!(skill = %name, removed = removed.len(), "WASM skill uninstalled");
     Ok(removed)
 }

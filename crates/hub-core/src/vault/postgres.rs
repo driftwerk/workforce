@@ -600,6 +600,37 @@ impl PgStore {
         Ok(())
     }
 
+    /// The value at `path` as the database has it: an error for a row that
+    /// doesn't decrypt.
+    async fn stored(&self, scope: &str, path: &str) -> Result<Option<String>> {
+        for _ in 0..2 {
+            let keyring = self.keyring();
+            let row = self
+                .pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT k.active_key_id, e.path_mac, e.key_id, e.nonce, e.ciphertext
+                     FROM vault_keyring k
+                     LEFT JOIN vault_entries e ON e.scope = $1 AND e.path_mac = $2",
+                    &[&scope, &keyring.active.path_mac(scope, path)],
+                )
+                .await?;
+            if row.try_get::<_, Uuid>("active_key_id")? == keyring.active.id() {
+                return row
+                    .try_get::<_, Option<Uuid>>("key_id")?
+                    .map(|_| {
+                        open_logged(&keyring, scope, &row)
+                            .map(|(_, entry)| entry.value)
+                            .ok_or_else(|| unreadable(scope))
+                    })
+                    .transpose();
+            }
+            self.refresh_keyring().await?;
+        }
+        bail!("the vault key changed twice during one read")
+    }
+
     async fn sync_live(&self) -> Result<()> {
         let caches = self.live_caches();
         if caches.is_empty() {
@@ -1193,8 +1224,15 @@ async fn import_refusal(client: &impl GenericClient, scope: &str) -> Result<Opti
     Ok((entries > 0).then_some(Import::Diverged { entries }))
 }
 
+fn unreadable(scope: &str) -> eyre::Report {
+    VaultError::Unreadable {
+        scope: scope.to_owned(),
+    }
+    .into()
+}
+
 /// The stored entries `ops` touch. A row that doesn't decrypt counts as
-/// absent, so a normal write can replace it.
+/// absent, so a normal write can replace it, but [`VaultOp::Insert`] can't.
 async fn current_entries(
     client: &impl GenericClient,
     keyring: &Keyring,
@@ -1208,16 +1246,30 @@ async fn current_entries(
         .into_iter()
         .map(|path| keyring.active.path_mac(scope, path))
         .collect();
-    Ok(client
+    let rows = client
         .query(
             "SELECT path_mac, key_id, nonce, ciphertext FROM vault_entries
              WHERE scope = $1 AND path_mac = ANY($2)",
             &[&scope, &path_macs],
         )
-        .await?
+        .await?;
+    let entries: HashMap<_, _> = rows
         .iter()
         .filter_map(|row| open_logged(keyring, scope, row))
-        .collect())
+        .collect();
+    let lost = |op: &VaultOp<'_>| {
+        let mac = keyring.active.path_mac(scope, op.path());
+        matches!(op, VaultOp::Insert { .. })
+            && !entries.contains_key(op.path())
+            && rows.iter().any(|row| {
+                row.try_get::<_, &[u8]>("path_mac")
+                    .is_ok_and(|at| at == mac)
+            })
+    };
+    match ops.iter().any(lost) {
+        true => Err(unreadable(scope)),
+        false => Ok(entries),
+    }
 }
 
 /// Persist a plan's changed rows and audit records; returns each changed
@@ -1373,6 +1425,10 @@ impl PgScope {
 
     pub fn sync(&self) -> Result<()> {
         self.store.block_on(self.store.sync_scope(&self.cache))
+    }
+
+    pub fn stored(&self, path: &str) -> Result<Option<String>> {
+        self.store.block_on(self.store.stored(self.scope(), path))
     }
 
     pub fn refresh_lock(&self) -> Arc<dyn RefreshLock> {
@@ -1535,6 +1591,68 @@ mod tests {
 
             va.set("slack/bot_token", "xoxb-2").unwrap();
             eventually(|| vb.get("slack/bot_token").as_deref() == Some("xoxb-2")).await;
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_is_stored_and_cant_be_read_isnt_taken_for_nothing() {
+        with_test_pool(build_pool, |pool| async move {
+            let (a, b) = (connect(&pool).await, connect(&pool).await);
+            let (va, vb) = (open(&a, "global").await, open(&b, "global").await);
+            assert_eq!(vb.stored("desk/links/phones").unwrap(), None);
+            va.set("desk/links/phones", "kept").unwrap();
+            assert_eq!(
+                vb.stored("desk/links/phones").unwrap().as_deref(),
+                Some("kept"),
+                "a peer's write is there at once"
+            );
+
+            sql(&pool, "UPDATE vault_entries SET ciphertext = '\\x00'").await;
+            let row = "SELECT count(*) FROM vault_entries WHERE ciphertext = '\\x00'";
+            let restarted = open(&connect(&pool).await, "global").await;
+            assert_eq!(restarted.get("desk/links/phones"), None);
+            let lost = |why: eyre::Report| {
+                matches!(why.downcast_ref(), Some(VaultError::Unreadable { .. }))
+            };
+            let actor = VaultActor::System("test");
+            assert!(lost(restarted.stored("desk/links/phones").unwrap_err()));
+            let inserted = restarted.insert_with_actor("desk/links/phones", "new", actor);
+            assert!(lost(inserted.unwrap_err()));
+            assert_eq!(count(&pool, row).await, 1, "it is left as it was");
+
+            restarted.set("desk/links/phones", "again").unwrap();
+            for (path, set) in [("desk/links/phones", false), ("desk/links/other", true)] {
+                assert_eq!(
+                    restarted.insert_with_actor(path, "new", actor).unwrap(),
+                    set
+                );
+            }
+            va.sync().unwrap();
+            assert_eq!(va.get("desk/links/phones").as_deref(), Some("again"));
+            assert_eq!(va.get("desk/links/other").as_deref(), Some("new"));
+        })
+        .await;
+    }
+
+    /// A vault that is open can't tell such a row from none: whoever inserts
+    /// has to know otherwise whether something was there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_was_stored_under_a_replaced_keyring_looks_like_nothing() {
+        with_test_pool(build_pool, |pool| async move {
+            let path = "desk/links/phones";
+            let vault = open(&connect(&pool).await, "global").await;
+            vault.set(path, "kept").unwrap();
+            sql(&pool, "DELETE FROM vault_keyring").await;
+            let _makes_another = connect(&pool).await;
+            assert_eq!(vault.stored(path).unwrap(), None);
+            assert_eq!(
+                count(&pool, "SELECT count(*) FROM vault_entries").await,
+                1,
+                "it is still there"
+            );
+            let actor = VaultActor::System("test");
+            assert!(vault.insert_with_actor(path, "new", actor).unwrap());
         })
         .await;
     }

@@ -56,7 +56,7 @@ impl Introduction {
     /// couldn't be shown.
     pub fn new(name: &str, approval_key: Option<ApprovalKey>) -> Self {
         Self {
-            name: phone_name(name).unwrap_or_else(|_| "Phone".into()),
+            name: shown_name(name).unwrap_or_else(|_| "Phone".into()),
             approval_key,
         }
     }
@@ -76,10 +76,10 @@ impl Introduction {
     }
 }
 
-/// `name` as a phone may be called, when it is paired and when it is
-/// renamed: less anything that couldn't be shown, and no longer than it may
-/// be. One with nothing left to see is refused.
-pub fn phone_name(name: &str) -> Result<String, LinkError> {
+/// `name` as a phone or a computer may be called: less anything that couldn't
+/// be shown, and no longer than it may be. One with nothing left to see is
+/// refused.
+pub fn shown_name(name: &str) -> Result<String, LinkError> {
     let shown: String = name.chars().filter(|c| !misleads(*c)).collect();
     let shown: String = shown.trim().chars().take(MAX_NAME).collect();
     check_name(&shown).map(|()| shown)
@@ -96,6 +96,12 @@ fn check_name(name: &str) -> Result<(), LinkError> {
 
 /// Unseen, but part of how emoji and some languages are written.
 const JOINERS: [char; 3] = ['\u{200c}', '\u{200d}', '\u{fe0f}'];
+
+/// Whether `c` is a character a reader doesn't see, or one that turns or
+/// breaks the line it is in.
+pub fn unseen(c: char) -> bool {
+    misleads(c) || JOINERS.contains(&c)
+}
 
 /// Whether a character could make a name on the approval screen read as
 /// something else: one that isn't seen, or that turns or breaks the line.
@@ -473,7 +479,7 @@ mod tests {
         ] {
             let introduction = Introduction::new(given, None);
             assert_eq!(introduction.name, shown);
-            match phone_name(given) {
+            match shown_name(given) {
                 Ok(renamed) => assert_eq!(renamed, shown),
                 Err(why) => assert_eq!((why, shown), (LinkError::Name, "Phone")),
             }

@@ -71,6 +71,13 @@ const GRANT_EVERYONE_OFFERS: &[Offer] = &[
     },
 ];
 
+/// A skill that reads the person's bank is allowed only on its card,
+/// ticking its accounts: here it is only turned down.
+const BANK_OFFERS: &[Offer] = &[Offer {
+    label: NO,
+    then: "It may not read your bank.",
+}];
+
 const PLAN_OFFERS: &[Offer] = &[Offer {
     label: APPROVE_PLAN,
     then: "Desk starts its tickets as the plan says.",
@@ -119,12 +126,14 @@ pub struct PlanRef {
     pub revision: i32,
 }
 
-/// What a card asks: its requests approved or denied, or a skill's grant
-/// allowed, for everyone too when the person may.
+/// What a card asks: its requests approved or denied, a skill's grant
+/// allowed, for everyone too when the person may, or a skill's bank grant,
+/// which only its card allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardAsks {
     Requests,
     Grant { everyone: bool },
+    Bank,
 }
 
 /// A request to talk: its talk.
@@ -306,6 +315,7 @@ pub fn card_item(boss: &str, card: &CardRef, asked: &Asked<'_>, asks: CardAsks) 
         CardAsks::Requests => CARD_OFFERS,
         CardAsks::Grant { everyone: false } => GRANT_OFFERS,
         CardAsks::Grant { everyone: true } => GRANT_EVERYONE_OFFERS,
+        CardAsks::Bank => BANK_OFFERS,
     };
     item(boss, card.key(), asked, offers)
 }
@@ -511,6 +521,10 @@ mod tests {
             |everyone| card_item("desk", &c, &asked(), CardAsks::Grant { everyone }).options;
         assert_eq!(grant(false), [ALLOW, NO]);
         assert_eq!(grant(true), [ALLOW, NO, ALLOW_EVERYONE]);
+        assert_eq!(
+            card_item("desk", &c, &asked(), CardAsks::Bank).options,
+            [NO]
+        );
         assert_eq!(new.source.as_deref(), Some("Robin"));
         let mut i = crate::needs_you::test_item(Some(NeedsKind::Approval));
         i.dedupe_key = new.dedupe_key.clone();

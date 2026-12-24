@@ -3931,6 +3931,7 @@ pub(crate) async fn process_admitted(
     let archive_base = session.messages.len();
 
     session.add_user_message_with_trust(message, external_id, attachments.clone(), trust_level);
+    let _phoned = crate::desk_crew::phone_words::picked_up(service, &session, message);
     let request = carry_on::taken(
         service,
         &session.id,
@@ -5560,6 +5561,7 @@ pub(crate) async fn stream_admitted(
             trust_level,
         );
     }
+    let phoned = crate::desk_crew::phone_words::picked_up(service, &session, message);
     let mut started = None;
     if let Some(desk) = desk.filter(|_| held.is_none()) {
         let files = crate::desk_attachments::carried(
@@ -6053,6 +6055,7 @@ pub(crate) async fn stream_admitted(
                 // Hold (and background-renew) the fleet-wide turn claim
                 // until every exit path of this task has run.
                 let _turn_claim = turn_claim;
+                let _phoned = phoned;
                 let _turn_over = turn_over;
                 let _in_flight = in_flight_for_task;
                 let started_at = chrono::Utc::now();

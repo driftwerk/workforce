@@ -9,6 +9,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use workforce_common::settings::GatewayConfig;
 use workforce_hub::agent_registry::AgentRegistry;
+use workforce_hub::jwt::device_scopes;
 use workforce_hub::rate_limit::{LimitStore, PairingLimits, PairingLimitsConfig, RateLimitConfig};
 use workforce_hub::trusted_proxy::TrustedProxyConfig;
 use workforce_identity::sqlite::SqliteIdentityStore;
@@ -22,6 +23,7 @@ use crate::support::{agent_service, serve, token_for, GatewayParts, GATEWAY_TOKE
 struct Hub {
     addr: SocketAddr,
     identities: Arc<dyn IdentityStore>,
+    pairing: Arc<DevicePairingService>,
     _data: tempfile::TempDir,
 }
 
@@ -32,7 +34,7 @@ async fn hub_with(config: PairingConfig) -> Hub {
 /// A hub behind a proxy on loopback, so each request names its own client
 /// address in `X-Forwarded-For`, with `limits` on pairing.
 async fn hub_behind_proxy(config: PairingConfig, limits: PairingLimits) -> Hub {
-    let trusted_proxies = TrustedProxyConfig::from_gateway(&GatewayConfig {
+    let trusted_proxies = TrustedProxyConfig::try_from(&GatewayConfig {
         trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
         ..GatewayConfig::default()
     })
@@ -49,14 +51,15 @@ async fn hub_from(config: PairingConfig, wire: impl FnOnce(GatewayParts) -> Gate
     let data = tempfile::tempdir().unwrap();
     let service = agent_service(data.path()).await;
     let identities: Arc<dyn IdentityStore> = Arc::new(SqliteIdentityStore::in_memory().unwrap());
+    let pairing = Arc::new(DevicePairingService::new(
+        Arc::new(SqlitePairingStore::in_memory().unwrap()),
+        PairingConfig {
+            device_pairing_enabled: true,
+            ..config
+        },
+    ));
     let state = wire(GatewayParts {
-        device_pairing: Some(Arc::new(DevicePairingService::new(
-            Arc::new(SqlitePairingStore::in_memory().unwrap()),
-            PairingConfig {
-                device_pairing_enabled: true,
-                ..config
-            },
-        ))),
+        device_pairing: Some(Arc::clone(&pairing)),
         ..GatewayParts::new(
             AgentRegistry::from_parts(
                 [("default".to_string(), service)].into_iter().collect(),
@@ -70,6 +73,7 @@ async fn hub_from(config: PairingConfig, wire: impl FnOnce(GatewayParts) -> Gate
     Hub {
         addr: serve(state).await,
         identities,
+        pairing,
         _data: data,
     }
 }
@@ -84,6 +88,19 @@ impl Hub {
         self.identities.create(&identity).unwrap();
         let token = token_for(&identity);
         (identity, token)
+    }
+
+    /// A device of `person`'s whose token carries `scopes`: its id and token.
+    fn device_of(&self, person: &Identity, scopes: &[String]) -> (String, String) {
+        let asked = self
+            .pairing
+            .initiate("Studio Mac", scopes.to_vec(), None, None, None, None)
+            .unwrap();
+        let (device, token) = self.pairing.approve(&asked.code, "admin").unwrap();
+        let mut person = self.identities.get_by_id(person.id).unwrap().unwrap();
+        person.link_id(format!("desktop_device:{}", device.id), device.id.as_str());
+        self.identities.update(&person).unwrap();
+        (device.id, token)
     }
 
     async fn call(
@@ -532,6 +549,184 @@ async fn a_device_revokes_itself_and_nothing_else() {
         StatusCode::UNAUTHORIZED,
         "only a device token unpairs a device"
     );
+}
+
+/// Managing devices is an administrator's, signed in as themselves: a device
+/// is refused it whoever it belongs to and whatever its token carries.
+#[tokio::test]
+async fn a_device_manages_no_device_through_the_admin_routes() {
+    let hub = hub().await;
+    let (admin, _) = hub.person("admin@example.com", IdentityRole::SystemAdmin);
+    let everything = ["*".to_string()];
+    let (own, token) = hub.device_of(&admin, &everything);
+    let (other, other_token) = hub.device_of(&admin, &device_scopes());
+    let code = hub.request_code(None).await["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for (method, path, body) in [
+        (Method::GET, "/api/pair/pending".to_string(), None),
+        (Method::GET, "/api/pair/allowlist".to_string(), None),
+        (Method::GET, "/api/pair/devices".to_string(), None),
+        (
+            Method::POST,
+            "/api/pair/device".to_string(),
+            Some(json!({ "device_name": "Another Mac" })),
+        ),
+        (Method::POST, format!("/api/pair/approve/{code}"), None),
+        (Method::POST, format!("/api/pair/reject/{code}"), None),
+        (
+            Method::POST,
+            "/api/pair/device/approve".to_string(),
+            Some(json!({ "code": code, "identity_id": admin.id.to_string() })),
+        ),
+        (
+            Method::POST,
+            format!("/api/pair/devices/{other}/rotate"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/pair/devices/{other}/revoke"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/pair/devices/{own}/rotate"),
+            None,
+        ),
+        (Method::GET, "/api/tools".to_string(), None),
+        (
+            Method::PUT,
+            "/api/agents/default/environments".to_string(),
+            Some(json!({})),
+        ),
+    ] {
+        let (status, answer) = hub.call(Some(&token), method.clone(), &path, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {answer}");
+    }
+
+    assert_eq!(hub.status(&code).await.1["status"], "pending");
+    assert_eq!(hub.pairing.list_devices().unwrap().len(), 2);
+    let (status, _) = hub
+        .call(Some(&other_token), Method::GET, "/api/me", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "the other device is as it was");
+}
+
+/// What Desk, the phone and the voice apps do with their own token.
+#[tokio::test]
+async fn a_device_works_as_its_person_and_manages_itself() {
+    let hub = hub().await;
+    for (email, role) in [
+        ("member@example.com", IdentityRole::Member),
+        ("admin@example.com", IdentityRole::SystemAdmin),
+    ] {
+        let (person, _) = hub.person(email, role);
+        for scopes in [device_scopes(), vec!["*".to_string()]] {
+            let (own, first) = hub.device_of(&person, &scopes);
+            let (status, body) = hub
+                .call(Some(&first), Method::GET, "/api/agents", None)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+
+            let (status, rotated) = hub
+                .call(Some(&first), Method::POST, "/api/pair/device/rotate", None)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{rotated}");
+            let renewed = rotated["token"].as_str().unwrap();
+            let (status, me) = hub.call(Some(renewed), Method::GET, "/api/me", None).await;
+            assert_eq!(status, StatusCode::OK, "{me}");
+            assert_eq!(me["id"], person.id.to_string());
+            assert_eq!(me["device_id"], own);
+
+            let (status, _) = hub
+                .call(
+                    Some(renewed),
+                    Method::POST,
+                    "/api/pair/device/revoke-self",
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            let (status, _) = hub.call(Some(renewed), Method::GET, "/api/me", None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+    }
+}
+
+/// The gateway token, as Desk pairs itself with the hub it starts and as the
+/// CLI is given it, and an administrator signed in to the web UI.
+#[tokio::test]
+async fn the_gateway_token_and_an_admin_manage_every_device() {
+    let hub = hub().await;
+    let (owner, admin_token) = hub.person("admin@example.com", IdentityRole::SystemAdmin);
+    for bearer in [GATEWAY_TOKEN, admin_token.as_str()] {
+        let (status, asked) = hub
+            .call(
+                Some(bearer),
+                Method::POST,
+                "/api/pair/device",
+                Some(json!({
+                    "device_name": "Desk on Studio",
+                    "identity_hint": owner.id.to_string(),
+                    "device_kind": "desktop_device",
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{asked}");
+        let code = asked["code"].as_str().unwrap();
+        let (status, approved) = hub
+            .call(
+                Some(bearer),
+                Method::POST,
+                &format!("/api/pair/approve/{code}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        assert_eq!(approved["linked_identity_id"], owner.id.to_string());
+        let device = approved["device_id"].as_str().unwrap();
+
+        let (status, listed) = hub
+            .call(Some(bearer), Method::GET, "/api/pair/devices", None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        assert!(
+            listed["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["id"] == device),
+            "{listed}"
+        );
+
+        let (status, rotated) = hub
+            .call(
+                Some(bearer),
+                Method::POST,
+                &format!("/api/pair/devices/{device}/rotate"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{rotated}");
+        let token = rotated["token"].as_str().unwrap();
+        let (_, me) = hub.call(Some(token), Method::GET, "/api/me", None).await;
+        assert_eq!(me["id"], owner.id.to_string());
+
+        let (status, _) = hub
+            .call(
+                Some(bearer),
+                Method::POST,
+                &format!("/api/pair/devices/{device}/revoke"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = hub.call(Some(token), Method::GET, "/api/me", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
 }
 
 /// Pairing limits of `requests` codes asked for or guessed, `polls` status

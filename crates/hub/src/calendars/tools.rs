@@ -7,24 +7,25 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use chrono::NaiveTime;
+use chrono::{NaiveDate, NaiveTime};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_agent::tools::view::{ApprovalView, FieldKind, FieldSpec, Undo, ViewSpec};
 use workforce_agent::tools::{Reach, Tool, ToolResult};
 
-use super::free::Wanted;
+use super::free::{Slot, Wanted};
 use super::ops::{self, reference, Adding, Edit, Fields, Parts, Removal, Scope, Teammates};
 use super::recur::Occurrence;
 use super::sources::READ_FOR;
 use super::when::{hub_zone, instant, When, Window, Zone};
 use super::{Calendar, Change, Source};
 
-const OPS: [Op; 9] = [
+const OPS: [Op; 10] = [
     Op::List,
     Op::Events,
     Op::FreeTime,
+    Op::Show,
     Op::Connect,
     Op::Change,
     Op::SaveView,
@@ -34,6 +35,12 @@ const OPS: [Op; 9] = [
 ];
 
 const MAX_LISTED: usize = 300;
+/// The most days one free-time card shows.
+const MAX_SHOWN_DAYS: usize = 7;
+/// What a desk calendar answers an invitation.
+pub(super) const DESK_INVITES: &str = "A Desk calendar can't send invitations; put the event on \
+a Google calendar to invite people.";
+const HOLD_GUESTS: &str = "A hold has no guests; leave out `invite`.";
 const NO_PERSON: &str =
     "Calendars are a person's: use them in a conversation with the person they're for.";
 const UNAVAILABLE: &str = "This hub keeps no calendars right now.";
@@ -46,6 +53,7 @@ pub(super) enum Op {
     List,
     Events,
     FreeTime,
+    Show,
     Connect,
     Change,
     SaveView,
@@ -60,6 +68,7 @@ impl Op {
             Self::List => "calendar.list",
             Self::Events => "calendar.events",
             Self::FreeTime => "calendar.free_time",
+            Self::Show => "calendar.show",
             Self::Connect => "calendar.connect",
             Self::Change => "calendar.change",
             Self::SaveView => "calendar.save_view",
@@ -70,7 +79,10 @@ impl Op {
     }
 
     const fn reads(self) -> bool {
-        matches!(self, Self::List | Self::Events | Self::FreeTime)
+        matches!(
+            self,
+            Self::List | Self::Events | Self::FreeTime | Self::Show
+        )
     }
 }
 
@@ -151,6 +163,14 @@ and `to`, within working hours (`day_start`/`day_end`, default 09:00-17:00, in `
 unless `weekends`. Busy events on their shown calendars (or `calendars`) count. Add teammates by \
 email in `people` and their Google free/busy counts too, read through the Google account \
 `account` (default when left out); only when each slot is free for everyone is it given.";
+
+const SHOW: &str = "Show free time right here in the conversation, live: this gives the line to \
+put in your reply, on a line of its own and exactly as it is, and Desk draws a day strip there of \
+the person's calendars and their teammates' busy times, with the times free for everyone to pick \
+from. Takes what calendar.free_time takes, for at most 7 days, plus `calendar` (the ref a hold or \
+invite goes on; else the person picks) and `title` (what a hold or invite is called). Its Hold and \
+Send invite ask the person first, as other changes to their calendars do. Where the conversation \
+isn't in Desk, the line is the free times in words.";
 
 const CONNECT: &str = "Add a calendar to the person's Desk: `{desk: {name, colour}}` makes a new \
 calendar kept in Desk; `{google: {account, calendar, name?, colour?}}` adds one of a connected \
@@ -275,6 +295,33 @@ struct FreeInput {
     account: Option<String>,
 }
 
+impl FreeInput {
+    fn wanted(&self) -> Wanted {
+        let base = Wanted::default();
+        Wanted {
+            minutes: self.minutes.unwrap_or(base.minutes),
+            day_start: self.day_start.unwrap_or(base.day_start),
+            day_end: self.day_end.unwrap_or(base.day_end),
+            weekends: self.weekends,
+        }
+    }
+
+    fn teammates(&self) -> Teammates {
+        Teammates {
+            people: self.people.clone(),
+            account: self.account.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ShowInput {
+    #[serde(flatten)]
+    free: FreeInput,
+    calendar: Option<String>,
+    title: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct ChangeInput {
     calendar: String,
@@ -343,34 +390,188 @@ fn with_instants(given: &Value) -> Result<Value, String> {
     Ok(given)
 }
 
+/// `fields` as a hold: busy, titled as one.
+fn hold(fields: Fields) -> Fields {
+    let title = fields
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map_or_else(|| "Hold".to_string(), |t| format!("{t} (hold)"));
+    Fields {
+        title: Some(title),
+        busy: Some(true),
+        ..fields
+    }
+}
+
+/// `fields`, made a hold when `hold`: a hold has no guests.
+pub(super) fn held_fields(fields: Fields, hold: bool, invite: &[String]) -> Result<Fields, String> {
+    match (hold, invite.is_empty()) {
+        (false, _) => Ok(fields),
+        (true, true) => Ok(self::hold(fields)),
+        (true, false) => Err(HOLD_GUESTS.into()),
+    }
+}
+
 /// `ask` as the hold it asks for: busy, titled as a hold, with no guests.
 fn held(ask: EventInput, op: Op) -> Result<EventInput, String> {
     match (ask.hold, op) {
         (false, _) => Ok(ask),
-        (true, Op::Create) if ask.invite.is_empty() => {
-            let title = ask
-                .edit
-                .fields
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map_or_else(|| "Hold".to_string(), |t| format!("{t} (hold)"));
-            Ok(EventInput {
-                edit: Edit {
-                    fields: Fields {
-                        title: Some(title),
-                        busy: Some(true),
-                        ..ask.edit.fields
-                    },
-                    ..ask.edit
-                },
-                ..ask
-            })
-        }
-        (true, Op::Create) => Err("A hold has no guests; leave out `invite`.".into()),
+        (true, Op::Create) => Ok(EventInput {
+            edit: Edit {
+                fields: held_fields(ask.edit.fields, true, &ask.invite)?,
+                ..ask.edit
+            },
+            ..ask
+        }),
         (true, _) => Err("Only a new event can be a hold.".into()),
     }
+}
+
+/// The person's calendar `named` refers to, when it can be written to.
+async fn writable(parts: &Parts, person: &str, named: &str) -> Result<Calendar, String> {
+    let (claimed, id) = referred(named)?;
+    let calendar = parts
+        .store
+        .calendars(person)
+        .await
+        .map_err(|e| super::sources::unread(&e))?
+        .into_iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| {
+            "There's no such calendar of yours; calendar.list gives them.".to_string()
+        })?;
+    if claimed.is_some_and(|k| k != calendar.source.kind()) {
+        return Err(format!(
+            "That calendar's ref is {}; use it as calendar.list gives it.",
+            reference(&calendar)
+        ));
+    }
+    match (&calendar.source, calendar.writable) {
+        (Source::Ics { .. }, _) | (_, false) => {
+            Err(format!("\"{}\" can only be read.", calendar.name))
+        }
+        _ => Ok(calendar),
+    }
+}
+
+/// `text` as a quoted directive attribute's value: on one line, with no
+/// quotes.
+fn attribute(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('"', "")
+}
+
+/// A free-time card, as `calendar.show` writes it for Desk to draw.
+struct Card<'a> {
+    window: &'a Window,
+    wanted: Wanted,
+    teammates: &'a Teammates,
+    view: Option<Uuid>,
+    calendars: Option<&'a [Calendar]>,
+    target: Option<&'a Calendar>,
+    title: Option<&'a str>,
+}
+
+impl Card<'_> {
+    /// Its days in words.
+    fn label(&self) -> String {
+        let days: Vec<NaiveDate> = self.window.days().collect();
+        match (days.first(), days.last()) {
+            (Some(first), Some(last)) if first != last => format!(
+                "Free time, {} – {}",
+                first.format("%a %-d %b"),
+                last.format("%a %-d %b")
+            ),
+            (Some(day), _) => format!("Free time, {}", day.format("%A %-d %B")),
+            _ => "Free time".into(),
+        }
+    }
+
+    /// The directive, every value quoted.
+    fn line(&self) -> String {
+        let clock = |t: NaiveTime| t.format("%H:%M").to_string();
+        let ids = |cs: &[Calendar]| {
+            cs.iter()
+                .map(|c| c.id.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let attributes = [
+            ("from", Some(self.window.from.to_rfc3339())),
+            ("to", Some(self.window.to.to_rfc3339())),
+            ("zone", Some(self.window.zone.name().to_string())),
+            ("minutes", Some(self.wanted.minutes.to_string())),
+            ("day_start", Some(clock(self.wanted.day_start))),
+            ("day_end", Some(clock(self.wanted.day_end))),
+            ("weekends", self.wanted.weekends.then(|| "true".to_string())),
+            (
+                "people",
+                (!self.teammates.people.is_empty()).then(|| self.teammates.people.join(",")),
+            ),
+            ("account", self.teammates.account.as_deref().map(attribute)),
+            ("view", self.view.map(|v| v.to_string())),
+            ("calendars", self.calendars.map(ids)),
+            ("calendar", self.target.map(reference)),
+            (
+                "title",
+                self.title
+                    .map(|t| {
+                        attribute(t)
+                            .chars()
+                            .take(ops::MAX_TITLE)
+                            .collect::<String>()
+                    })
+                    .filter(|t| !t.is_empty()),
+            ),
+        ];
+        let written = attributes
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|v| format!("{key}=\"{v}\"")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "::calendar[{}]{{{written}}}",
+            crate::library::inline::label(&self.label())
+        )
+    }
+}
+
+/// `slot` in words, in `zone`.
+fn slot_text(slot: Slot, zone: Zone) -> String {
+    let local = |t: chrono::DateTime<chrono::Utc>| t.with_timezone(&zone.0);
+    format!(
+        "{} – {}",
+        local(slot.start).format("%a %d %b %H:%M"),
+        local(slot.end).format("%H:%M")
+    )
+}
+
+/// Free time found, in words: the slots, and the teammates Google couldn't
+/// see.
+fn slots_said(found: &ops::Free, zone: Zone) -> String {
+    let who = match found.teammates.is_empty() {
+        true => "You're free",
+        false => "Free for everyone",
+    };
+    let free = match found.slots.as_slice() {
+        [] => format!("{who} at no time then."),
+        slots => format!(
+            "{who} ({zone}): {}.",
+            slots
+                .iter()
+                .map(|s| slot_text(*s, zone))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    std::iter::once(free)
+        .chain(found.teammates.iter().filter_map(|t| t.problem.clone()))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// An occurrence as an agent reads it: its times in `zone`.
@@ -444,43 +645,29 @@ impl CalendarTool {
                 let ask: FreeInput = input(given)?;
                 let window = window(&ask.window)?;
                 let chosen = self.chosen(parts, person, &ask.window).await?;
-                let base = Wanted::default();
-                let wanted = Wanted {
-                    minutes: ask.minutes.unwrap_or(base.minutes),
-                    day_start: ask.day_start.unwrap_or(base.day_start),
-                    day_end: ask.day_end.unwrap_or(base.day_end),
-                    weekends: ask.weekends,
-                };
-                let teammates = Teammates {
-                    people: ask.people,
-                    account: ask.account,
-                };
-                let (slots, read) = ops::free(
+                let found = ops::free(
                     parts,
                     person,
                     &self.agent,
                     &window,
-                    wanted,
+                    ask.wanted(),
                     &chosen,
-                    &teammates,
+                    ask.teammates(),
                 )
                 .await
                 .map_err(ops::Refusal::said)?;
-                let local = |t: chrono::DateTime<chrono::Utc>| {
-                    t.with_timezone(&window.zone.0)
-                        .format("%a %d %b %H:%M")
-                        .to_string()
-                };
                 Ok(json!({
                     "zone": window.zone,
-                    "slots": slots.iter().map(|s| json!({
+                    "slots": found.slots.iter().map(|s| json!({
                         "start": s.start,
                         "end": s.end,
-                        "local": format!("{} – {}", local(s.start), s.end.with_timezone(&window.zone.0).format("%H:%M")),
+                        "local": slot_text(*s, window.zone),
                     })).collect::<Vec<_>>(),
-                    "problems": read.problems,
+                    "unseen": found.teammates.iter().filter_map(|t| t.problem.as_deref()).collect::<Vec<_>>(),
+                    "problems": found.read.problems,
                 }))
             }
+            Op::Show => self.show(person, parts, input(given)?).await,
             Op::Connect => {
                 if let Some(account) = given
                     .pointer("/google/account")
@@ -580,29 +767,64 @@ impl CalendarTool {
     ) -> Result<(Calendar, EventInput, Option<Scope>), String> {
         let ask = held(input::<EventInput>(&with_instants(given)?)?, self.op)?;
         let scope = given.get("scope").map(|_| ask.edit.scope);
-        let (claimed, id) = referred(&ask.calendar)?;
-        let calendar = parts
-            .store
-            .calendars(person)
-            .await
-            .map_err(|e| super::sources::unread(&e))?
-            .into_iter()
-            .find(|c| c.id == id)
-            .ok_or_else(|| {
-                "There's no such calendar of yours; calendar.list gives them.".to_string()
-            })?;
-        if claimed.is_some_and(|k| k != calendar.source.kind()) {
+        let calendar = writable(parts, person, &ask.calendar).await?;
+        Ok((calendar, ask, scope))
+    }
+
+    /// The line that shows free time in this conversation: the card's
+    /// directive in Desk, else the free times in words.
+    async fn show(&self, person: &str, parts: &Parts, ask: ShowInput) -> Result<Value, String> {
+        let window = window(&ask.free.window)?;
+        if window.days().count() > MAX_SHOWN_DAYS {
             return Err(format!(
-                "That calendar's ref is {}; use it as calendar.list gives it.",
-                reference(&calendar)
+                "Show at most {MAX_SHOWN_DAYS} days at a time; calendar.free_time reads longer."
             ));
         }
-        match (&calendar.source, calendar.writable) {
-            (Source::Ics { .. }, _) | (_, false) => {
-                Err(format!("\"{}\" can only be read.", calendar.name))
-            }
-            _ => Ok((calendar, ask, scope)),
+        let wanted = ask.free.wanted().checked()?;
+        let teammates = ask.free.teammates().checked().map_err(ops::Refusal::said)?;
+        let chosen = self.chosen(parts, person, &ask.free.window).await?;
+        let target = match &ask.calendar {
+            Some(r) => Some(writable(parts, person, r).await?),
+            None => None,
+        };
+        if workforce_agent::runner::current_desk().is_some() {
+            let card = Card {
+                window: &window,
+                wanted,
+                teammates: &teammates,
+                view: ask.free.window.view,
+                calendars: ask
+                    .free
+                    .window
+                    .calendars
+                    .is_some()
+                    .then_some(chosen.as_slice()),
+                target: target.as_ref(),
+                title: ask.title.as_deref(),
+            };
+            return Ok(json!({
+                "line": card.line(),
+                "said": "Put this line in your reply on a line of its own, exactly as it is: Desk \
+                         draws the free time there, live, for the person to pick from.",
+            }));
         }
+        let found = ops::free(
+            parts,
+            person,
+            &self.agent,
+            &window,
+            wanted,
+            &chosen,
+            teammates,
+        )
+        .await
+        .map_err(ops::Refusal::said)?;
+        Ok(json!({
+            "line": slots_said(&found, window.zone),
+            "said": "This conversation isn't in Desk, so the free time can't be drawn here: put \
+                     this line in your reply.",
+            "problems": found.read.problems,
+        }))
     }
 
     async fn write(&self, person: &str, parts: &Parts, given: &Value) -> Result<Value, String> {
@@ -701,11 +923,7 @@ impl CalendarTool {
         ask: EventInput,
     ) -> Result<Value, String> {
         if !ask.invite.is_empty() {
-            return Err(
-                "A Desk calendar can't send invitations; put the event on a Google calendar to \
-                 invite people."
-                    .into(),
-            );
+            return Err(DESK_INVITES.into());
         }
         let store = parts.store.as_ref();
         let event = || {
@@ -893,6 +1111,7 @@ impl Tool for CalendarTool {
             Op::List => LIST,
             Op::Events => EVENTS,
             Op::FreeTime => FREE_TIME,
+            Op::Show => SHOW,
             Op::Connect => CONNECT,
             Op::Change => CHANGE,
             Op::SaveView => SAVE_VIEW,
@@ -948,7 +1167,7 @@ impl Tool for CalendarTool {
             Op::Events => {
                 json!({ "type": "object", "properties": window, "required": ["from", "to"] })
             }
-            Op::FreeTime => {
+            Op::FreeTime | Op::Show => {
                 let mut props = window;
                 props["minutes"] =
                     json!({ "type": "integer", "description": "How long, 5 to 1440 (default 60)" });
@@ -959,6 +1178,10 @@ impl Tool for CalendarTool {
                 props["weekends"] = json!({ "type": "boolean" });
                 props["people"] = json!({ "type": "array", "items": { "type": "string" }, "description": "Teammates' emails" });
                 props["account"] = json!({ "type": "string", "description": "The Google account to read their free/busy through" });
+                if self.op == Op::Show {
+                    props["calendar"] = json!({ "type": "string", "description": "The ref of the calendar a hold or invite goes on" });
+                    props["title"] = json!({ "type": "string", "description": "What a hold or invite is called" });
+                }
                 json!({ "type": "object", "properties": props, "required": ["from", "to"] })
             }
             Op::Connect => json!({ "type": "object", "properties": {
@@ -996,7 +1219,7 @@ impl Tool for CalendarTool {
 
     /// Events and free/busy are what others wrote: invitations, links.
     fn reads_outside_content(&self) -> bool {
-        matches!(self.op, Op::Events | Op::FreeTime)
+        matches!(self.op, Op::Events | Op::FreeTime | Op::Show)
     }
 
     fn effect(&self, _input: &Value) -> workforce_core::computer::Effect {

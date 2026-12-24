@@ -1852,7 +1852,10 @@ async fn the_built_in_items_list_for_everyone_and_never_change() {
             "Work right now",
             "Needs you",
             "Plans and usage",
-            "Pipeline runs"
+            "Pipeline runs",
+            "Agenda",
+            "Today's timeline",
+            "Activity log"
         ]
     );
     let plans: Vec<String> = store
@@ -3425,11 +3428,19 @@ async fn a_person_starts_with_the_overview_of_the_built_in_widgets() {
             .iter()
             .map(|p| (p.area.as_str(), p.hub.as_str(), p.item))
             .collect::<Vec<_>>(),
-        Stream::ALL
-            .iter()
-            .map(|s| (s.key(), HERE, s.widget()))
-            .collect::<Vec<_>>()
+        [
+            Stream::Sessions,
+            Stream::Needs,
+            Stream::Timeline,
+            Stream::Activity,
+            Stream::Plans,
+            Stream::Pipelines
+        ]
+        .iter()
+        .map(|s| (s.key(), HERE, s.widget()))
+        .collect::<Vec<_>>()
     );
+    assert!(dashboard::tiles(&overview.areas));
     for p in &overview.placements {
         ops::placeable(&store, BOB, p).await.unwrap();
     }
@@ -3543,6 +3554,339 @@ async fn the_postgres_library_starts_each_person_once_on_every_replica() {
                     .count(),
                 1,
                 "BOB's mark went with what they held, so one replica starts them"
+            );
+        },
+    )
+    .await;
+}
+
+fn a_dashboard(plan: Plan) -> Dashboard {
+    Dashboard {
+        id: Uuid::new_v4(),
+        owner: ANN.into(),
+        name: plan.name,
+        areas: plan.areas,
+        placements: plan.placements,
+        theme: plan.theme,
+        revision: 3,
+        created_at: at(0),
+        updated_at: at(0),
+    }
+}
+
+fn parked(plan: &Plan) -> Vec<(&str, Uuid)> {
+    plan.areas
+        .iter()
+        .filter(|a| a.rect.is_none())
+        .map(|a| {
+            let item = plan.placements.iter().find(|p| p.area == a.id).unwrap();
+            (a.id.as_str(), item.item)
+        })
+        .collect()
+}
+
+#[test]
+fn an_overview_never_changed_is_laid_out_as_the_new_edition() {
+    let first = builtin::overview_of(1);
+    assert_eq!(builtin::overview_of(1).checked().unwrap(), first);
+    let mut theirs = a_dashboard(Plan {
+        theme: "dusk".into(),
+        ..first
+    });
+    theirs.placements.reverse();
+    let renewal = builtin::renewal(&[theirs.clone()], 1).unwrap();
+    assert_eq!((renewal.id, renewal.revision), (theirs.id, 3));
+    assert_eq!(
+        renewal.plan,
+        Plan {
+            theme: "dusk".into(),
+            ..builtin::overview()
+        }
+    );
+    assert_eq!(
+        builtin::renewal(&[a_dashboard(builtin::overview())], 1),
+        None,
+        "it already shows it all"
+    );
+    assert_eq!(
+        builtin::renewal(&[a_dashboard(builtin::overview())], builtin::EDITION),
+        None
+    );
+}
+
+#[test]
+fn an_overview_someone_changed_keeps_its_layout_and_has_the_new_widgets_kept_aside() {
+    let mut changed = builtin::overview_of(1);
+    changed.placements.retain(|p| p.area != "plans");
+    let renewal = builtin::renewal(
+        &[
+            a_dashboard(dashboard::blank(
+                "Money",
+                dashboard::preset("halves").unwrap(),
+            )),
+            a_dashboard(Plan {
+                name: "overview".into(),
+                ..changed.clone()
+            }),
+        ],
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        parked(&renewal.plan),
+        [
+            ("timeline", Stream::Timeline.widget()),
+            ("activity", Stream::Activity.widget())
+        ]
+    );
+    assert_eq!(renewal.plan.name, "overview");
+    assert_eq!(
+        renewal.plan.areas[..4],
+        changed.areas[..],
+        "its own areas stay where they were"
+    );
+
+    let mut shows_activity = changed.clone();
+    shows_activity.placements.push(Placement {
+        area: "plans".into(),
+        hub: HERE.into(),
+        item: Stream::Activity.widget(),
+        follow: Follow::Published,
+    });
+    let renewal = builtin::renewal(&[a_dashboard(shows_activity)], 1).unwrap();
+    assert_eq!(
+        parked(&renewal.plan),
+        [("timeline", Stream::Timeline.widget())]
+    );
+
+    let mut taken = changed.clone();
+    taken.areas[2].id = "timeline".into();
+    let renewal = builtin::renewal(&[a_dashboard(taken)], 1).unwrap();
+    let kept = parked(&renewal.plan);
+    assert_eq!(kept.len(), 2);
+    assert!(kept[0].0.starts_with("a-") && kept[0].1 == Stream::Timeline.widget());
+    assert_eq!(kept[1], ("activity", Stream::Activity.widget()));
+    assert!(renewal.plan.clone().checked().is_ok());
+
+    let mut full = changed.clone();
+    let room = dashboard::MAX_AREAS - full.areas.len() - 1;
+    for n in 0..room {
+        full.areas.push(Area {
+            id: format!("aside-{n}"),
+            rect: None,
+        });
+        full.placements.push(Placement {
+            area: format!("aside-{n}"),
+            hub: HERE.into(),
+            item: Uuid::new_v4(),
+            follow: Follow::Published,
+        });
+    }
+    let renewal = builtin::renewal(&[a_dashboard(full)], 1).unwrap();
+    assert_eq!(renewal.plan.areas.len(), dashboard::MAX_AREAS);
+    assert_eq!(
+        parked(&renewal.plan).last(),
+        Some(&("timeline", Stream::Timeline.widget()))
+    );
+
+    assert_eq!(
+        builtin::renewal(
+            &[a_dashboard(Plan {
+                name: "Mine".into(),
+                ..changed
+            })],
+            1
+        ),
+        None,
+        "an Overview renamed or removed is given nothing"
+    );
+}
+
+/// Someone is given an edition once, and nothing comes back that they
+/// removed.
+async fn renew_contract(store: &dyn LibraryStore) {
+    fn edition_themed(theirs: &[Dashboard], from: i32) -> Option<dashboard::Renewal> {
+        let d = theirs.iter().find(|d| d.name == builtin::OVERVIEW)?;
+        Some(dashboard::Renewal {
+            id: d.id,
+            revision: d.revision,
+            plan: Plan {
+                theme: format!("edition-{from}"),
+                ..d.plan()
+            },
+        })
+    }
+    let next = builtin::EDITION + 1;
+    let renew = |owner: &'static str, edition, minute| async move {
+        store
+            .renew_dashboards(owner, edition, edition_themed, at(minute))
+            .await
+            .unwrap()
+    };
+    assert!(renew(ANN, next, 1).await.is_none(), "never started");
+    let first = store
+        .start_dashboards(ANN, &builtin::overview(), at(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        renew(ANN, builtin::EDITION, 3).await.is_none(),
+        "they started at it"
+    );
+    let renewed = renew(ANN, next, 4).await.expect("given the next edition");
+    assert_eq!(
+        (renewed.id, renewed.revision, renewed.theme),
+        (
+            first.id,
+            first.revision + 1,
+            format!("edition-{}", builtin::EDITION)
+        )
+    );
+    assert!(renew(ANN, next, 5).await.is_none(), "once");
+
+    assert!(store.delete_dashboard(ANN, first.id).await.unwrap());
+    assert!(renew(ANN, next + 1, 6).await.is_none());
+    assert!(
+        store.dashboards(ANN).await.unwrap().is_empty(),
+        "removed, it never comes back"
+    );
+
+    store
+        .start_dashboards(BOB, &builtin::overview(), at(7))
+        .await
+        .unwrap()
+        .unwrap();
+    store.reassign(ANN, BOB).await.unwrap();
+    assert!(
+        renew(BOB, next + 1, 8).await.is_none(),
+        "taken over at the later edition"
+    );
+    store.forget(BOB).await.unwrap();
+    assert!(renew(BOB, next + 2, 9).await.is_none(), "forgotten");
+}
+
+#[tokio::test]
+async fn the_memory_library_gives_each_person_an_edition_once() {
+    renew_contract(&MemoryLibrary::default()).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn the_postgres_library_gives_each_person_an_edition_once_on_every_replica() {
+    workforce_postgres::test_support::with_test_pool(
+        super::postgres::PostgresLibrary::build_pool,
+        |pool| async move {
+            let a = super::postgres::PostgresLibrary::with_pool(pool.clone())
+                .await
+                .unwrap();
+            let b = super::postgres::PostgresLibrary::with_pool(pool.clone())
+                .await
+                .unwrap();
+            renew_contract(&a).await;
+
+            let earlier = |owner: &'static str| {
+                let pool = pool.clone();
+                async move {
+                    pool.get()
+                        .await
+                        .unwrap()
+                        .execute(
+                            "UPDATE dashboards_started SET overview = 1 WHERE owner = $1",
+                            &[&owner],
+                        )
+                        .await
+                        .unwrap();
+                }
+            };
+            let started = a
+                .start_dashboards(ANN, &builtin::overview_of(1), at(10))
+                .await
+                .unwrap()
+                .unwrap();
+            earlier(ANN).await;
+            let (one, two) = tokio::join!(
+                a.renew_dashboards(ANN, builtin::EDITION, builtin::renewal, at(11)),
+                b.renew_dashboards(ANN, builtin::EDITION, builtin::renewal, at(11))
+            );
+            let renewed: Vec<Dashboard> =
+                [one.unwrap(), two.unwrap()].into_iter().flatten().collect();
+            assert_eq!(renewed.len(), 1, "one replica renews them");
+            assert_eq!(renewed[0].id, started.id);
+
+            let store = builtin::Builtins::over(Arc::new(b));
+            let theirs = ops::dashboards_from_overview(&store, ANN).await.unwrap();
+            let by_area = |mut plan: Plan| {
+                plan.placements.sort_by(|a, b| a.area.cmp(&b.area));
+                plan
+            };
+            assert_eq!(by_area(theirs[0].plan()), by_area(builtin::overview()));
+
+            let mut without = theirs[0].plan();
+            without
+                .placements
+                .retain(|p| p.item != Stream::Timeline.widget());
+            let kept = store
+                .save_dashboard(
+                    ANN,
+                    Some((theirs[0].id, theirs[0].revision)),
+                    &without,
+                    at(12),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            earlier(ANN).await;
+            let again = ops::dashboards_from_overview(&store, ANN).await.unwrap();
+            let plan = again[0].plan();
+            let given = parked(&plan);
+            assert_eq!(
+                given.len(),
+                1,
+                "a person marked earlier is given what they lack once"
+            );
+            assert_eq!(given[0].1, Stream::Timeline.widget());
+            assert_ne!(again[0].revision, kept.revision);
+            let mut removed = again[0].plan();
+            removed.areas.retain(|a| a.rect.is_some());
+            removed
+                .placements
+                .retain(|p| p.item != Stream::Timeline.widget());
+            store
+                .save_dashboard(
+                    ANN,
+                    Some((again[0].id, again[0].revision)),
+                    &removed,
+                    at(13),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let last = ops::dashboards_from_overview(&store, ANN).await.unwrap();
+            assert!(
+                parked(&last[0].plan()).is_empty(),
+                "removed, it never comes back"
+            );
+
+            assert!(store.delete_dashboard(ANN, last[0].id).await.unwrap());
+            earlier(ANN).await;
+            assert!(ops::dashboards_from_overview(&store, ANN)
+                .await
+                .unwrap()
+                .is_empty());
+            store
+                .save_dashboard(
+                    ANN,
+                    None,
+                    &dashboard::blank(builtin::OVERVIEW, dashboard::preset("halves").unwrap()),
+                    at(14),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                parked(&ops::dashboards_from_overview(&store, ANN).await.unwrap()[0].plan())
+                    .is_empty(),
+                "someone with no dashboards is given the edition too"
             );
         },
     )

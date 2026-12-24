@@ -10,10 +10,13 @@
 //!   close it withdrawn ([`CrewHub::clear_for_close`]). Work in its folder
 //!   keeps it among the closed sessions instead of removed; nothing is
 //!   lost.
-//! - **Mid-turn**, it closes as soon as that turn ends, never in the middle
-//!   of a tool call: kept in Postgres (`session_close_asked`), taken once
-//!   by whichever hub sees the turn end, so the boss never asks again. The
-//!   person typing into it after asking takes it back.
+//! - **Mid-turn**, it closes at once, its turn ended with it, unless a
+//!   tool call is under way: then as soon as that call ends, or once
+//!   [`TOOL_WAIT`] has passed whatever it runs. Kept in Postgres
+//!   (`session_close_asked`), taken once by whichever hub sees the call
+//!   end, so the boss never asks again. The person typing into it after
+//!   asking takes it back. One that still can't close is told to the
+//!   person, never dropped in silence.
 //! - **Only real limits stay** ([`kept_open`]): a session in the person's
 //!   own Desk terminal, or running in another terminal, where closing it
 //!   would cut off what they are typing into.
@@ -22,12 +25,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::Utc;
+use serde_json::{json, Value};
 
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use workforce_desk::close_asked_store::CloseAsked;
-use workforce_desk::crew::By;
+use workforce_desk::crew::{By, MachineSession};
 use workforce_desk::model::{DeskEvent, Origin, SessionState, SessionView};
 use workforce_desk::open_item::{ClosedBy, OpenKind};
 
@@ -39,9 +43,15 @@ use super::CrewHub;
 /// Why what a session waited on the person for closes with it.
 const CLOSED_WITH_IT: &str = "Its session was closed, as the person asked.";
 
-/// In the middle of a turn: closed only once it ends.
+/// In the middle of a turn.
 pub(super) fn mid_turn(state: SessionState) -> bool {
     matches!(state, SessionState::Starting | SessionState::Working)
+}
+
+/// In the middle of a tool call, its own or a sub-agent's: what a close the
+/// person asked for waits on, for [`TOOL_WAIT`] at most.
+pub(super) fn in_tool_call(v: &SessionView) -> bool {
+    mid_turn(v.state) && (v.current_tool.is_some() || v.background.is_some())
 }
 
 /// Why `v` stays open even though the person asked it closed: closing it
@@ -55,9 +65,17 @@ pub(super) fn kept_open(v: &SessionView) -> Option<&'static str> {
     )
 }
 
-/// How long a close kept for a turn's end waits before it is dropped: no
-/// turn runs that long.
+/// How long a close the person asked for waits on a tool call under way:
+/// past it, it closes all the same, as the person's own End would.
+pub(super) const TOOL_WAIT: chrono::Duration = chrono::Duration::minutes(5);
+
+/// How long a close kept for a session this hub doesn't know is kept: it
+/// was removed meanwhile.
 const KEPT_FOR: chrono::Duration = chrono::Duration::days(1);
+
+/// How long after a close the person asked for on a machine its home looks
+/// whether it happened: [`TOOL_WAIT`], and a while for the close itself.
+const LOOKED_AFTER: std::time::Duration = std::time::Duration::from_secs(7 * 60);
 
 /// Why a cleanup with no names leaves `v` open, if it does: it could cut
 /// off the person, or it asks something only they can answer. One
@@ -79,9 +97,9 @@ pub(crate) struct Cleanup {
     pub(crate) left: Vec<(Uuid, &'static str)>,
 }
 
-/// Closes what waits for its turn to end, as each turn ends, and looks
-/// again every crew minute for what another hub kept or an event missed:
-/// once Desk knows whose sessions are whose.
+/// Closes what waits on a tool call, as each call ends, and looks again
+/// every crew minute for what another hub kept, an event missed or
+/// [`TOOL_WAIT`] let go: once Desk knows whose sessions are whose.
 pub(super) async fn close_asked_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
     while !crew.desk.charges_loaded() {
         tokio::select! {
@@ -97,7 +115,7 @@ pub(super) async fn close_asked_loop(crew: Arc<CrewHub>, cancel: CancellationTok
             () = cancel.cancelled() => return,
             received = events.recv() => match received {
                 Ok(DeskEvent::Session { session })
-                    if !mid_turn(session.state) && crew.close_waits(session.id) =>
+                    if !in_tool_call(&session) && crew.close_waits(session.id) =>
                 {
                     Some(session.id)
                 }
@@ -112,7 +130,7 @@ pub(super) async fn close_asked_loop(crew: Arc<CrewHub>, cancel: CancellationTok
             .into_iter()
             .filter(|a| only.is_none_or(|id| a.session == id))
         {
-            crew.close_when_turn_ended(asked).await;
+            crew.close_when_tool_ended(asked).await;
         }
     }
 }
@@ -160,8 +178,8 @@ impl CrewHub {
     }
 
     /// Keeps the close the person asked `by` for of `v`, in the middle of
-    /// a turn, for when that turn ends: what the boss is told.
-    pub(super) async fn close_after_turn(
+    /// a tool call, for when that call ends: what the boss is told.
+    pub(super) async fn close_after_tool(
         &self,
         v: &SessionView,
         by: &By,
@@ -172,24 +190,25 @@ impl CrewHub {
             .close_asked_put(v.id, &by.party.id, why, Utc::now())
             .await
             .map_err(|e| {
-                tracing::warn!(session = %v.id, error = %format!("{e:#}"), "a close for after a turn wasn't kept");
-                "Not done: the close couldn't be kept for when its turn ends; try again in a moment."
+                tracing::warn!(session = %v.id, error = %format!("{e:#}"), "a close for after a tool call wasn't kept");
+                "Not done: the close couldn't be kept for when its tool call ends; try again in a moment."
                     .to_string()
             })?;
         self.closing.lock().asked.insert(v.id);
         Ok(format!(
-            "{} is in the middle of a turn: it closes by itself as soon as that turn ends. Nothing more to do; don't close it again.",
-            v.label()
+            "{} is in the middle of a tool call: it closes by itself as soon as that call ends, and within {} minutes whatever it runs. Nothing more to do; don't close it again.",
+            v.label(),
+            TOOL_WAIT.num_minutes()
         ))
     }
 
-    /// Whether a close the person asked for waits on `session`'s turn, as
-    /// this hub last read them.
+    /// Whether a close the person asked for waits on `session`, as this
+    /// hub last read them.
     fn close_waits(&self, session: Uuid) -> bool {
         self.closing.lock().asked.contains(&session)
     }
 
-    /// The closes the person asked for that wait on a turn, read again.
+    /// The closes the person asked for that wait on a tool call, read again.
     async fn closes_waiting(&self) -> Vec<CloseAsked> {
         match self.desk.store().close_asked_all().await {
             Ok(all) => {
@@ -197,30 +216,34 @@ impl CrewHub {
                 all
             }
             Err(e) => {
-                tracing::info!(error = %format!("{e:#}"), "the closes waiting on a turn couldn't be read");
+                tracing::info!(error = %format!("{e:#}"), "the closes waiting on a tool call couldn't be read");
                 Vec::new()
             }
         }
     }
 
-    /// Closes `asked`'s session as the person asked, once its turn has
-    /// ended: left for later while this hub doesn't know the session, then
-    /// taken once, whichever hub gets it; dropped when it is closed already
-    /// or the person typed into it since asking. A close refused then, or
-    /// one whose turn never ended within [`KEPT_FOR`], is told to its boss,
-    /// to tell the person.
-    pub(super) async fn close_when_turn_ended(&self, asked: CloseAsked) {
+    /// Closes `asked`'s session as the person asked, once its tool call has
+    /// ended or [`TOOL_WAIT`] has passed: left for later while this hub
+    /// doesn't know the session, then taken once, whichever hub gets it;
+    /// dropped when it is closed or removed already, or the person typed
+    /// into it since asking. A close refused then is told to its boss, to
+    /// tell the person.
+    pub(super) async fn close_when_tool_ended(&self, asked: CloseAsked) {
         let session = asked.session;
         let view = self.desk.view(session).ok();
-        let lapsed = Utc::now() - asked.asked_at > KEPT_FOR;
-        if !lapsed && view.as_ref().is_none_or(|v| mid_turn(v.state)) {
+        let waited = Utc::now() - asked.asked_at;
+        let due = match &view {
+            Some(v) => !in_tool_call(v) || waited > TOOL_WAIT,
+            None => waited > KEPT_FOR,
+        };
+        if !due {
             return;
         }
         match self.desk.store().close_asked_take(session).await {
             Ok(Some(_)) => {}
             Ok(None) => return,
             Err(e) => {
-                tracing::info!(%session, error = %format!("{e:#}"), "a close waiting on a turn couldn't be taken");
+                tracing::info!(%session, error = %format!("{e:#}"), "a close waiting on a tool call couldn't be taken");
                 return;
             }
         }
@@ -228,20 +251,6 @@ impl CrewHub {
         let Some(v) = view.filter(|v| v.state != SessionState::Closed) else {
             return;
         };
-        if lapsed {
-            tracing::info!(%session, boss = %asked.boss, "a close kept for a turn's end lapsed");
-            self.wake_on(
-                &asked.boss,
-                session,
-                format!(
-                    "{} didn't close as the person asked: its turn hadn't ended a day on. Tell the person in plain words, and close it once it is at rest.",
-                    v.label()
-                ),
-                format!("close-asked:{session}"),
-                "a close the person asked for",
-            );
-            return;
-        }
         if self
             .desk
             .person_input_at(session)
@@ -255,17 +264,21 @@ impl CrewHub {
             session,
             asked: true,
         };
-        match self.perform_with(&close, by, &Order::default()).await {
+        let now = Order {
+            urgent: true,
+            ..Order::default()
+        };
+        match self.perform_with(&close, by, &now).await {
             Ok(done) => {
-                tracing::info!(%session, boss = %asked.boss, %done, "a session the person asked closed closed once its turn ended");
+                tracing::info!(%session, boss = %asked.boss, %done, "a session the person asked closed closed once its tool call ended");
             }
             Err(refused) => {
-                tracing::info!(%session, boss = %asked.boss, %refused, "a session the person asked closed couldn't be closed once its turn ended");
+                tracing::info!(%session, boss = %asked.boss, %refused, "a session the person asked closed couldn't be closed once its tool call ended");
                 self.wake_on(
                     &asked.boss,
                     session,
                     format!(
-                        "{} didn't close once its turn ended, as the person asked: {refused} Tell the person in plain words.",
+                        "{} didn't close as the person asked: {refused} Tell the person in plain words.",
                         v.label()
                     ),
                     format!("close-asked:{session}"),
@@ -273,6 +286,111 @@ impl CrewHub {
                 );
             }
         }
+    }
+
+    /// What closing several sessions at once came to, as their boss is
+    /// told: each of `closes`, by its session id, done (what was said) or
+    /// not (why), and what it `left` open, with why.
+    pub(crate) fn cleared(
+        &self,
+        closes: Vec<(String, Result<Value, Value>)>,
+        left: &[(Uuid, &'static str)],
+    ) -> Value {
+        let (done, not_done) = closes.into_iter().fold(
+            (Vec::new(), Vec::new()),
+            |(mut done, mut not_done), (id, closed)| {
+                match closed {
+                    Ok(said) => done.push(said),
+                    Err(why) => not_done.push(json!({ "session_id": id, "why": why })),
+                }
+                (done, not_done)
+            },
+        );
+        let left_open: Vec<Value> = left
+            .iter()
+            .map(|(id, why)| json!({ "session_id": id.to_string(), "name": self.session_name(*id), "why": why }))
+            .collect();
+        json!({ "done": done, "not_done": not_done, "left_open": left_open })
+    }
+
+    /// Looks, once a close the person asked `agent` for of `machine`'s
+    /// sessions has had [`TOOL_WAIT`] to happen there, whether each did:
+    /// the one `input` names, or those its cleanup there closed (`answer`'s
+    /// `closing`). One still open is told to the boss, to tell the person,
+    /// as one here is ([`Self::close_when_tool_ended`]): no boss on the
+    /// machine hears it there.
+    pub(super) fn follow_machine_close(
+        self: &Arc<Self>,
+        machine: &str,
+        agent: &str,
+        input: &Value,
+        answer: &Value,
+    ) {
+        if !input["person_asked"].as_bool().unwrap_or(false) {
+            return;
+        }
+        let ids: Vec<String> = match input["session_id"].as_str() {
+            Some(id) => vec![id.to_string()],
+            None => answer["closing"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let crew = Arc::clone(self);
+        let (machine, agent) = (machine.to_string(), agent.to_string());
+        tokio::spawn(async move {
+            tokio::time::sleep(LOOKED_AFTER).await;
+            let listed = crew
+                .machine_sessions_within(&machine, None, &agent, json!({ "ids": &ids }))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|v| {
+                    serde_json::from_value::<Vec<MachineSession>>(v).map_err(|e| e.to_string())
+                });
+            let said: Vec<(String, String)> = match listed {
+                Ok(listed) => listed
+                    .into_iter()
+                    .filter(|s| ids.contains(&s.id.to_string()) && s.state != "closed")
+                    .map(|s| {
+                        let name = s.display_name.unwrap_or(s.name);
+                        (
+                            format!("close-asked:{machine}/{}", s.id),
+                            format!(
+                                "{machine}/{} ({name}) didn't close as the person asked: it is still open there {} minutes on. Tell the person in plain words.",
+                                s.id,
+                                TOOL_WAIT.num_minutes()
+                            ),
+                        )
+                    })
+                    .collect(),
+                Err(e) => vec![(
+                    format!("close-asked:{machine}"),
+                    format!(
+                        "Whether {} closed on {machine} as the person asked couldn't be read ({e}). Tell the person in plain words, so they can look.",
+                        ids.iter()
+                            .map(|id| format!("{machine}/{id}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                )],
+            };
+            for (about, line) in said {
+                tracing::info!(%machine, boss = %agent, %line, "a close the person asked for on a machine is told to its boss");
+                crew.wake_on(
+                    &agent,
+                    Uuid::nil(),
+                    line,
+                    about,
+                    "a close the person asked for",
+                );
+            }
+        });
     }
 
     /// What a cleanup the person asked `boss` for with no names does: every

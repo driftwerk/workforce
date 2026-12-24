@@ -1,6 +1,7 @@
 //! `/api/desk/*` for the Desk app (REST + two websockets), and the loopback
 //! endpoint Claude Code's hooks post to.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -21,6 +22,7 @@ use uuid::Uuid;
 use crate::crew::By;
 use crate::model::Engine as CliEngine;
 use crate::model::{Decision, NewSession, SessionPatch};
+use crate::phone::{gone, Needs, Phone, PhoneRefused};
 use crate::providers::{self, AccountError, Accounts, Catalog, ConnectBody, Entry};
 use crate::pty::Frame;
 use crate::realtime::{Engine, Realtime, RealtimeError};
@@ -37,6 +39,13 @@ pub enum Signed {
     Admin,
     /// A person who isn't an administrator.
     Person(String),
+    /// A phone `person` paired, over its own link: only the [`Phone`] the
+    /// hub made for that link says so, never a header or a token.
+    Phone {
+        phone: Uuid,
+        person: String,
+        may_run: bool,
+    },
 }
 
 /// Decides whether a request may use the desk, and says who it is from: the
@@ -61,6 +70,14 @@ pub trait Authorize: Send + Sync {
         self.authorize(headers, query_token).await
     }
 
+    /// As [`Self::authorize_holder`], for what only their own Desk may ask,
+    /// by its device paired with them: who that is. Nobody, unless the hub
+    /// can tell Desk from whatever else is theirs.
+    async fn authorize_desk(&self, headers: &HeaderMap) -> Result<String, StatusCode> {
+        let _ = headers;
+        Err(StatusCode::FORBIDDEN)
+    }
+
     /// Who asks to settle one of their own cards (an ask, a decision): an
     /// administrator, who may settle any, or a person signed in, who may
     /// settle only theirs. Its default lets in whom `authorize` does, as
@@ -82,6 +99,12 @@ pub trait Authorize: Send + Sync {
         let _ = headers;
         false
     }
+
+    /// The phone every request here is from, on the routes the hub built for
+    /// it; none on any other.
+    fn phone(&self) -> Option<&Phone> {
+        None
+    }
 }
 
 struct ApiState {
@@ -95,7 +118,7 @@ struct ApiState {
 const HAND_OVER_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Deserialize)]
-struct TokenQuery {
+pub struct TokenQuery {
     token: Option<String>,
 }
 
@@ -173,23 +196,39 @@ macro_rules! guarded {
 /// own sign-in or the Desk paired with it, never the hub's own token alone,
 /// another person's, an agent's or a session's; from the `Authorization`
 /// header alone, never a token in the address, which logs keep.
-async fn holder_guard(
+pub(crate) async fn holder_guard(
     auth: &dyn Authorize,
     headers: &HeaderMap,
     q: &TokenQuery,
     why: &str,
-) -> Result<(), Response> {
-    if q.token.is_some() {
-        return Err((
+) -> Result<Option<String>, Response> {
+    header_only(q)?;
+    auth.authorize_holder(headers, None)
+        .await
+        .map_err(|status| {
+            let why = match status {
+                StatusCode::SERVICE_UNAVAILABLE => CANT_TELL,
+                _ => why,
+            };
+            (status, Json(json!({ "error": why }))).into_response()
+        })
+}
+
+/// Said when who asks couldn't be looked up.
+pub(crate) const CANT_TELL: &str =
+    "Desk couldn't check who is asking just now. Try again in a moment.";
+
+/// Refuses a token in the address, which logs keep.
+#[allow(clippy::result_large_err)]
+pub(crate) fn header_only(q: &TokenQuery) -> Result<(), Response> {
+    match q.token {
+        Some(_) => Err((
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "This takes the token in the Authorization header only." })),
         )
-            .into_response());
+            .into_response()),
+        None => Ok(()),
     }
-    auth.authorize_holder(headers, None)
-        .await
-        .map(drop)
-        .map_err(|status| (status, Json(json!({ "error": why }))).into_response())
 }
 
 /// An engine's own sign-in is the hub holder's alone: it signs that
@@ -878,8 +917,65 @@ struct Start {
 /// is taken to carry.
 const HANDED_UNSAID: &str = "a start handed from another computer that didn't say what it carried";
 
+/// Whether a phone that may run things may start `start`: the person's own
+/// session, whose approvals are asked of them. Every field is named, so a
+/// new one is settled here.
+fn phone_may_start(start: &Start) -> Result<(), PhoneRefused> {
+    let Start {
+        new,
+        boss,
+        id,
+        deps,
+        free_resting,
+        assigned,
+        outside,
+        handed,
+    } = start;
+    let NewSession {
+        engine: _,
+        view: _,
+        name: _,
+        cwd: _,
+        goal: _,
+        worktree: _,
+        fresh_worktree: _,
+        worktree_beside: _,
+        prompt: _,
+        // Who is asked, Desk or its terminal: the person either way.
+        approvals: _,
+        approve_for_me,
+        fast: _,
+        model: _,
+        // One of the person's own logins.
+        account: _,
+        env,
+        group: _,
+        review_of,
+    } = new;
+    let desks_own = boss.is_some()
+        || id.is_some()
+        || *deps
+        || *free_resting
+        || assigned.is_some()
+        || outside.is_some()
+        || *handed
+        // It could have the engine load and run anything.
+        || !env.is_empty()
+        || review_of.is_some();
+    match (desks_own, approve_for_me) {
+        (true, _) => Err(PhoneRefused::NotAllowed),
+        (false, true) => Err(PhoneRefused::NeedsFaceId),
+        (false, false) => Ok(()),
+    }
+}
+
 async fn create(State(s): S, h: HeaderMap, Query(q): Q, Json(start): Json<Start>) -> Response {
     guarded!(s, h, q);
+    if s.auth.phone().is_some() {
+        if let Err(refused) = phone_may_start(&start) {
+            return refused.into_response();
+        }
+    }
     match (start.boss, start.id) {
         (Some(boss), id) => {
             let outside = start
@@ -1017,6 +1113,9 @@ async fn interrupt(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid>)
 
 async fn allow_asked(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid>) -> Response {
     guarded!(s, h, q);
+    if s.auth.phone().is_some() {
+        return PhoneRefused::NeedsFaceId.into_response();
+    }
     s.desk
         .allow_asked(id, Some(By::you()))
         .map(Json)
@@ -1093,6 +1192,13 @@ async fn decide(
     Json(b): Json<DecideBody>,
 ) -> Response {
     guarded!(s, h, q);
+    if s.auth.phone().is_some() {
+        match s.desk.phone_may_decide(id, approval, b.decision).await {
+            Ok(Ok(())) => {}
+            Ok(Err(refused)) => return refused.into_response(),
+            Err(e) => return e.into_response(),
+        }
+    }
     s.desk
         .decide(id, approval, b.decision, Some(By::you()))
         .map(Json)
@@ -1119,35 +1225,73 @@ async fn dismiss_restore(State(s): S, h: HeaderMap, Query(q): Q) -> Response {
 /// into a terminal or a voice event, with room to spare.
 const SOCKET_MAX_MESSAGE: usize = 16 * 1024 * 1024;
 
-fn bounded(ws: WebSocketUpgrade) -> WebSocketUpgrade {
-    ws.max_message_size(SOCKET_MAX_MESSAGE)
-        .max_frame_size(SOCKET_MAX_MESSAGE)
+/// The largest a phone's take, which may have many open: it sends a longer
+/// paste in pieces.
+const PHONE_SOCKET_MAX_MESSAGE: usize = 64 * 1024;
+
+fn bounded(ws: WebSocketUpgrade, phone: Option<&Phone>) -> WebSocketUpgrade {
+    let max = phone.map_or(SOCKET_MAX_MESSAGE, |_| PHONE_SOCKET_MAX_MESSAGE);
+    ws.max_message_size(max).max_frame_size(max)
+}
+
+/// Serves a view over `ws`, if a phone has room for one more.
+fn viewed<F: Future<Output = ()> + Send + 'static>(
+    ws: WebSocketUpgrade,
+    phone: Option<Phone>,
+    serve: impl FnOnce(WebSocket, Option<Phone>) -> F + Send + 'static,
+) -> Response {
+    let view = phone.as_ref().map(Phone::view);
+    if matches!(view, Some(None)) {
+        let body = json!({ "error": "This phone has its most views open already." });
+        return (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+    }
+    bounded(ws, phone.as_ref()).on_upgrade(move |socket| async move {
+        let _view = view;
+        serve(socket, phone).await;
+    })
 }
 
 async fn events(State(s): S, h: HeaderMap, Query(q): Q, ws: WebSocketUpgrade) -> Response {
     guarded!(s, h, q);
-    let desk = s.desk.clone();
-    bounded(ws).on_upgrade(move |socket| stream_events(socket, desk))
+    let (desk, phone) = (s.desk.clone(), s.auth.phone().cloned());
+    viewed(ws, phone, move |socket, phone| {
+        stream_events(socket, desk, phone)
+    })
 }
 
-async fn stream_events(socket: WebSocket, desk: Desk) {
+/// Takes nothing but its close from the client.
+async fn stream_events(socket: WebSocket, desk: Desk, phone: Option<Phone>) {
     let (mut tx, mut rx) = socket.split();
     let (snapshot, mut changes) = desk.subscribe();
-    let send = |e: &crate::model::DeskEvent| {
-        Message::text(serde_json::to_string(e).unwrap_or_else(|_| "{}".into()))
+    let send = |e: crate::model::DeskEvent| {
+        match phone {
+            Some(_) => e.for_phone(),
+            None => Some(e),
+        }
+        .map(|e| Message::text(serde_json::to_string(&e).unwrap_or_else(|_| "{}".into())))
     };
-    if tx.send(send(&snapshot)).await.is_err() {
-        return;
+    if let Some(m) = send(snapshot) {
+        if tx.send(m).await.is_err() {
+            return;
+        }
     }
     loop {
         tokio::select! {
+            () = gone(phone.as_ref()) => {
+                let _ = tx.send(Message::Close(None)).await;
+                return;
+            }
             change = changes.recv() => match change {
-                Ok(e) => if tx.send(send(&e)).await.is_err() { return },
+                Ok(e) => if let Some(m) = send(e) {
+                    if tx.send(m).await.is_err() { return }
+                },
                 // Fell behind: start again from a fresh snapshot.
                 Err(RecvError::Lagged(_)) => {
                     let (snapshot, fresh) = desk.subscribe();
                     changes = fresh;
-                    if tx.send(send(&snapshot)).await.is_err() { return }
+                    if let Some(m) = send(snapshot) {
+                        if tx.send(m).await.is_err() { return }
+                    }
                 }
                 Err(RecvError::Closed) => return,
             },
@@ -1167,8 +1311,11 @@ async fn pty(
     ws: WebSocketUpgrade,
 ) -> Response {
     guarded!(s, h, q);
+    let phone = s.auth.phone().cloned();
     match s.desk.attach(id) {
-        Ok(pty) => bounded(ws).on_upgrade(move |socket| stream_pty(socket, pty, "session", id)),
+        Ok(pty) => viewed(ws, phone, move |socket, phone| {
+            stream_pty(socket, pty, "session", id, phone)
+        }),
         Err(e) => e.into_response(),
     }
 }
@@ -1179,6 +1326,18 @@ enum Control {
     Resize { cols: u16, rows: u16 },
     Claim,
 }
+
+impl Control {
+    /// What a phone needs to send it.
+    fn needs(&self) -> Needs {
+        match self {
+            Self::Resize { .. } | Self::Claim => Needs::MayRun,
+        }
+    }
+}
+
+/// Bytes typed at a terminal.
+const TYPED: Needs = Needs::MayRun;
 
 /// A frame as the viewer `me` is sent it: output and snapshots as binary,
 /// the terminal's size and this viewer's role as text.
@@ -1193,6 +1352,20 @@ fn pty_message(me: u64, frame: Frame) -> Option<Message> {
                 .to_string(),
         )),
         Frame::Exit => None,
+    }
+}
+
+/// Whether `phone`'s viewer only looks on, as it is told.
+fn read_only(phone: &Phone) -> Message {
+    Message::text(json!({ "type": "readOnly", "readOnly": !phone.may_run() }).to_string())
+}
+
+/// Waits until what `phone` may do changes, whether it is still let in;
+/// forever for anyone else.
+async fn moved(phone: &mut Option<Phone>) -> bool {
+    match phone {
+        Some(phone) => phone.changed().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1212,13 +1385,27 @@ impl Drop for Detached {
 /// Binary frames carry terminal bytes both ways; text frames carry control
 /// messages: `resize` and `claim` from the viewer, `size` and `role` to it.
 /// Only the active viewer's keys and size reach the terminal; a viewer that
-/// falls behind is sent the screen again rather than losing bytes.
-async fn stream_pty(socket: WebSocket, pty: Arc<crate::pty::Pty>, kind: &'static str, id: Uuid) {
+/// falls behind is sent the screen again rather than losing bytes. A
+/// `phone`'s viewer only looks on while it may not run things, whatever it
+/// sends, from the moment that changes; it is told so (`readOnly`), and its
+/// socket closes once it is let in no longer.
+async fn stream_pty(
+    socket: WebSocket,
+    pty: Arc<crate::pty::Pty>,
+    kind: &'static str,
+    id: Uuid,
+    mut phone: Option<Phone>,
+) {
     let (mut tx, mut rx) = socket.split();
-    let (viewer, frames, mut output) = pty.attach();
+    let (viewer, frames, mut output) = pty.attach_as(phone.as_ref().is_none_or(Phone::may_run));
     let me = viewer.id();
     tracing::info!(kind, id = %id, viewer = me, "terminal viewer attached");
     let _detached = Detached { kind, id, me };
+    if let Some(p) = &phone {
+        if tx.send(read_only(p)).await.is_err() {
+            return;
+        }
+    }
     for frame in frames {
         if let Some(m) = pty_message(me, frame) {
             if tx.send(m).await.is_err() {
@@ -1226,8 +1413,20 @@ async fn stream_pty(socket: WebSocket, pty: Arc<crate::pty::Pty>, kind: &'static
             }
         }
     }
+    let lets = |phone: &Option<Phone>, needs: Needs| phone.as_ref().is_none_or(|p| p.has(needs));
     loop {
         tokio::select! {
+            let_in = moved(&mut phone) => {
+                let Some(p) = phone.as_ref().filter(|_| let_in) else {
+                    let _ = tx.send(Message::Close(None)).await;
+                    return;
+                };
+                match p.may_run() {
+                    true => viewer.take_part(),
+                    false => viewer.look_on(),
+                }
+                if tx.send(read_only(p)).await.is_err() { return }
+            }
             out = output.recv() => match out {
                 Ok(Frame::Exit) | Err(RecvError::Closed) => {
                     let _ = tx.send(Message::Close(None)).await;
@@ -1249,6 +1448,7 @@ async fn stream_pty(socket: WebSocket, pty: Arc<crate::pty::Pty>, kind: &'static
                 }
             },
             incoming = rx.next() => match incoming {
+                Some(Ok(Message::Binary(_))) if !lets(&phone, TYPED) => {}
                 Some(Ok(Message::Binary(bytes))) => {
                     if let Err(e) = viewer.input(&bytes) {
                         tracing::debug!(error = %e, "terminal input dropped");
@@ -1256,6 +1456,7 @@ async fn stream_pty(socket: WebSocket, pty: Arc<crate::pty::Pty>, kind: &'static
                     }
                 }
                 Some(Ok(Message::Text(text))) => match serde_json::from_str::<Control>(&text) {
+                    Ok(control) if !lets(&phone, control.needs()) => {}
                     Ok(Control::Resize { cols, rows }) => {
                         if let Err(e) = viewer.resize(cols, rows) {
                             tracing::debug!(error = %e, "terminal resize failed");
@@ -1444,8 +1645,11 @@ async fn terminal_pty(
     ws: WebSocketUpgrade,
 ) -> Response {
     guarded!(s, h, q);
+    let phone = s.auth.phone().cloned();
     match s.desk.attach_terminal(id) {
-        Ok(pty) => bounded(ws).on_upgrade(move |socket| stream_pty(socket, pty, "terminal", id)),
+        Ok(pty) => viewed(ws, phone, move |socket, phone| {
+            stream_pty(socket, pty, "terminal", id, phone)
+        }),
         Err(e) => e.into_response(),
     }
 }
@@ -2433,6 +2637,10 @@ pub fn router(
             desk.clone(),
             Arc::clone(&auth),
         ))
+        .merge(crate::phone_api::phone_router(
+            desk.clone(),
+            Arc::clone(&auth),
+        ))
         .merge(crate::crew_api::crew_router(desk, Arc::clone(&auth), crew))
         .merge(voice_router(Arc::clone(&auth), realtime, speech))
         .merge(providers_router(auth, accounts))
@@ -2556,11 +2764,17 @@ async fn voice_session(
     Json(b): Json<SessionBody>,
 ) -> Response {
     guarded!(s, h, q);
+    // Gemini is spoken to with a token of its own, which a phone would still
+    // hold once removed: its voice goes through the hub.
+    if s.auth.phone().is_some() && b.engine != Engine::GptLive {
+        return PhoneRefused::NotAllowed.into_response();
+    }
     let host = h
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("127.0.0.1");
-    match s.realtime.grant(b.engine, host).await {
+    let phone = s.auth.phone().map(Phone::id);
+    match s.realtime.grant(b.engine, host, phone).await {
         Ok(grant) => Json(grant).into_response(),
         Err(e) => {
             let status = match e {
@@ -2578,17 +2792,30 @@ struct RelayQuery {
 }
 
 /// The GPT-Live relay; the single-use ticket from `voice_session` is the
-/// credential.
+/// credential. A phone's ends with it.
 async fn voice_relay(
     State(s): State<Arc<VoiceApi>>,
     Query(r): Query<RelayQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !s.realtime.redeem(&r.ticket) {
+    let phone = s.auth.phone().cloned();
+    let id = phone.as_ref().map(Phone::id);
+    if !s.realtime.redeem(&r.ticket, id) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let call = id.map(|id| s.realtime.call(id));
+    if matches!(call, Some(None)) {
+        let body = json!({ "error": "This phone has its most calls open already." });
+        return (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+    }
     let realtime = Arc::clone(&s.realtime);
-    bounded(ws).on_upgrade(move |socket| async move { realtime.relay(socket).await })
+    bounded(ws, phone.as_ref()).on_upgrade(move |socket| async move {
+        let _call = call;
+        tokio::select! {
+            () = realtime.relay(socket) => {}
+            () = gone(phone.as_ref()) => {}
+        }
+    })
 }
 
 impl IntoResponse for SpeakError {

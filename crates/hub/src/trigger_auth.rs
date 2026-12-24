@@ -565,7 +565,7 @@ mod tests {
 
     async fn forwarded_peer(peer: &str, trusted: &[&str]) -> String {
         let peer: SocketAddr = peer.parse().unwrap();
-        let config = TrustedProxyConfig::from_gateway(&workforce_common::settings::GatewayConfig {
+        let config = TrustedProxyConfig::try_from(&workforce_common::settings::GatewayConfig {
             trusted_proxies: trusted.iter().map(|net| net.parse().unwrap()).collect(),
             ..Default::default()
         })

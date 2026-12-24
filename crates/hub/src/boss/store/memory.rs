@@ -184,6 +184,7 @@ impl Rows {
                 waited_at: None,
                 wait_claimed_at: None,
                 ended_well: None,
+                phone: workforce_desk::phone::speaker(),
             },
         );
         Ok(Some(self.seq))
@@ -841,6 +842,21 @@ impl BossStore for MemoryBossStore {
                 n.seq
             })
             .collect())
+    }
+
+    async fn phones_in(&self, conversation: Uuid) -> Result<Vec<Uuid>> {
+        let mut rows = self.rows.lock();
+        let running: HashSet<String> = rows
+            .notices(conversation)
+            .filter(|n| n.state == NoticeState::Given)
+            .filter_map(|n| n.given_turn.clone())
+            .collect();
+        let phones: HashSet<Uuid> = rows
+            .notices(conversation)
+            .filter(|n| n.given_turn.as_ref().is_some_and(|t| running.contains(t)))
+            .filter_map(|n| n.phone)
+            .collect();
+        Ok(phones.into_iter().collect())
     }
 
     async fn settle(&self, conversation: Uuid, turn: &str) -> Result<u64> {

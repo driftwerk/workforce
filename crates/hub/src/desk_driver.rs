@@ -36,8 +36,10 @@ use workforce_desk::{
 use crate::agent_llm::vault_provider_name;
 use crate::credentials::{how_to_add, Caller, Legacy};
 use crate::desk_key_check::{refusal, Live, TestCall, Tried};
+use crate::desk_phones::DeskPhones;
 use crate::desk_tools::DeskTool;
-use crate::gateway::{resolve_caller_context, GatewayState};
+use crate::device_link::desktop_holder;
+use crate::gateway::{resolve_caller_context, AuthFailure, CallerContext, GatewayState};
 use crate::hub_core::logins::install_pool;
 use crate::hub_core::logins::store as login_store;
 use crate::projects::layout::WorkRoots;
@@ -170,6 +172,22 @@ pub fn register_tools(service: &AgentService) {
 
 struct SystemAdmins(Arc<GatewayState>);
 
+/// Whoever may use Desk's routes on this hub.
+pub(crate) fn admins(state: &Arc<GatewayState>) -> Arc<dyn Authorize> {
+    Arc::new(SystemAdmins(Arc::clone(state)))
+}
+
+/// How `caller`, who isn't let in, is told.
+fn turned_away(caller: &CallerContext) -> StatusCode {
+    if matches!(caller.auth_failure, Some(AuthFailure::StoreError)) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else if caller.identity_id.is_some() || caller.device_id.is_some() {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::UNAUTHORIZED
+    }
+}
+
 #[async_trait]
 impl Authorize for SystemAdmins {
     async fn authorize(
@@ -178,10 +196,9 @@ impl Authorize for SystemAdmins {
         query_token: Option<&str>,
     ) -> Result<Option<String>, StatusCode> {
         let caller = resolve_caller_context(&self.0, headers, query_token).await;
-        match caller {
-            c if c.is_admin => Ok(c.identity_id),
-            c if c.identity_id.is_some() || c.device_id.is_some() => Err(StatusCode::FORBIDDEN),
-            _ => Err(StatusCode::UNAUTHORIZED),
+        match caller.is_admin {
+            true => Ok(caller.identity_id),
+            false => Err(turned_away(&caller)),
         }
     }
 
@@ -221,9 +238,30 @@ impl Authorize for SystemAdmins {
         ) {
             return Ok(caller.identity_id);
         }
-        match caller {
-            c if c.identity_id.is_some() || c.device_id.is_some() => Err(StatusCode::FORBIDDEN),
-            _ => Err(StatusCode::UNAUTHORIZED),
+        Err(turned_away(&caller))
+    }
+
+    /// The token of a device paired as a desktop with the person who holds
+    /// the hub: what Desk has for every hub it uses, the one on its own
+    /// computer included. A sign-in has no device, and no other kind of
+    /// device passes, whatever it may do.
+    async fn authorize_desk(&self, headers: &HeaderMap) -> Result<String, StatusCode> {
+        let caller = resolve_caller_context(&self.0, headers, None).await;
+        let people = self.0.identity_store.as_ref();
+        let Some((store, device)) = people.zip(caller.device_id.as_deref()) else {
+            return Err(turned_away(&caller));
+        };
+        let holder = desktop_holder(store.as_ref(), device).and_then(|holder| {
+            let person = holder.map(|holder| holder.id.to_string());
+            let holds = crate::desk_floor::holder_read(people, person.as_deref())?;
+            Ok(person.filter(|_| holds))
+        });
+        match holder {
+            Ok(person) => person.ok_or_else(|| turned_away(&caller)),
+            Err(why) => {
+                tracing::warn!(error = %format!("{why:#}"), "whether Desk itself is asking couldn't be read");
+                Err(StatusCode::SERVICE_UNAVAILABLE)
+            }
         }
     }
 
@@ -1192,13 +1230,14 @@ pub async fn mount(
     config: &WorkforceConfig,
     cancel: CancellationToken,
 ) -> Result<Router> {
+    let floor_sources = crate::desk_floor::Sources::installed()
+        .map(|sources| sources.reading_plans(state, cancel.clone()));
     let app = app.merge(crate::gateway::hardened(
         crate::surface_allows::routes(Arc::clone(state))
             .merge(crate::slack_reading::routes(Arc::clone(state)))
             .merge(crate::desk_floor::router(
                 Arc::clone(state),
-                crate::desk_floor::Sources::installed()
-                    .map(|sources| sources.reading_plans(state, cancel.clone())),
+                floor_sources.clone(),
             )),
     ));
     if let Some(floor) = crate::floor::installed() {
@@ -1224,6 +1263,7 @@ pub async fn mount(
     let cancel_crew = cancel.clone();
     let cancel_uplink = cancel.clone();
     let cancel_sync = cancel.clone();
+    let cancel_phones = cancel.clone();
     let floor = workforce_desk::Floor {
         pricer: Some(Arc::new(crate::desk_ledger::HubPricer::new(Arc::clone(
             &state.registry,
@@ -1345,7 +1385,6 @@ pub async fn mount(
         Arc::clone(state),
         Some(Arc::clone(&crew)),
     )));
-    let voice = Realtime::new(Arc::new(VaultKeys::new(state.vault.clone())));
     let app = app.merge(crate::gateway::hardened(crate::desk_connections::install(
         state,
         config,
@@ -1406,12 +1445,38 @@ pub async fn mount(
     knows_sync.start(cancel_sync);
     let app = app.merge(crate::gateway::hardened(knows_routes));
     let native = Arc::clone(&crew.native);
-    let app = app.merge(desk_api(workforce_desk::router(
+    let phones = Arc::new(served_with(state, config, desk, crew, floor_sources));
+    let admins = admins(state);
+    let relay = crate::desk_phones::link::relay_of(&config.desk.phones);
+    let app = app.merge(desk_api(phones.desk_routes(Arc::clone(&admins)).merge(
+        crate::desk_phones::pairing::router(Arc::clone(&phones), relay.clone(), admins),
+    )));
+    if let Ok(relay) = relay {
+        crate::desk_phones::link::start(phones, relay, cancel_phones);
+    }
+    // On a machine, Desk's native side reaching it by any route is seen,
+    // so a Desk that never asks for its sessions' issue calls is known to
+    // be older.
+    Ok(match is_machine(&config.desk) {
+        true => crate::desk_crew::relay::noting_native(app, state.auth_token.clone(), native),
+        false => app,
+    })
+}
+
+/// What this hub serves its Desk with, on its own port and to its phones.
+pub(crate) fn served_with(
+    state: &Arc<GatewayState>,
+    config: &WorkforceConfig,
+    desk: Desk,
+    crew: Arc<dyn workforce_desk::crew::Crew>,
+    floor: Option<crate::desk_floor::Sources>,
+) -> DeskPhones {
+    DeskPhones {
+        state: Arc::clone(state),
         desk,
-        Arc::new(SystemAdmins(Arc::clone(state))),
-        Arc::new(voice),
-        Arc::new(VaultKeys::new(state.vault.clone())),
-        Arc::new(HubAccounts {
+        realtime: Arc::new(Realtime::new(Arc::new(VaultKeys::new(state.vault.clone())))),
+        speech: Arc::new(VaultKeys::new(state.vault.clone())),
+        accounts: Arc::new(HubAccounts {
             vault: state.vault.clone(),
             known: {
                 let state = Arc::clone(state);
@@ -1433,14 +1498,9 @@ pub async fn mount(
                 }),
         }),
         crew,
-    )));
-    // On a machine, Desk's native side reaching it by any route is seen,
-    // so a Desk that never asks for its sessions' issue calls is known to
-    // be older.
-    Ok(match is_machine(&config.desk) {
-        true => crate::desk_crew::relay::noting_native(app, state.auth_token.clone(), native),
-        false => app,
-    })
+        floor,
+        computer: crate::desk_phones::computer_name(&config.desk.phones),
+    }
 }
 
 /// The largest request Desk's own routes take where one sets no limit of its
@@ -1449,7 +1509,7 @@ pub async fn mount(
 const DESK_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 /// Desk's own routes with the gateway's security headers and their body limit.
-fn desk_api(routes: Router) -> Router {
+pub(crate) fn desk_api(routes: Router) -> Router {
     crate::gateway::secured(routes, DESK_BODY_LIMIT)
 }
 
@@ -1595,6 +1655,53 @@ mod tests {
             Err(StatusCode::UNAUTHORIZED)
         );
     }
+
+    /// Desk itself is never told it isn't Desk while the hub can't tell.
+    #[tokio::test]
+    async fn desk_is_told_when_who_asks_couldnt_be_looked_up() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use workforce_desk::Authorize as _;
+        use workforce_identity::store::IdentityStore as _;
+        use workforce_identity::types::{Identity, IdentityRole};
+
+        use crate::remote_mcp::testing::{bearer, fixture_with_devices, pair_device};
+
+        let (fixture, devices) = fixture_with_devices(false);
+        let mut holder = Identity::new("Sam", IdentityRole::SystemAdmin);
+        fixture.identities.create(&holder).unwrap();
+        let (_, token) = pair_device(&fixture, &devices, &mut holder, "Desk");
+        let (down, by_id) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let people = crate::boss_links::tests::Flaky {
+            inner: Arc::clone(&fixture.identities) as _,
+            fail: Arc::clone(&down),
+            fails_by_id: Arc::clone(&by_id),
+        };
+        let state = Arc::try_unwrap(fixture.state)
+            .ok()
+            .expect("the fixture's only handle");
+        let auth = SystemAdmins(Arc::new(GatewayState {
+            identity_store: Some(Arc::new(people)),
+            ..state
+        }));
+        let desk = bearer(&token);
+        assert_eq!(auth.authorize_desk(&desk).await, Ok(holder.id.to_string()));
+        let unknown = Err(StatusCode::SERVICE_UNAVAILABLE);
+        by_id.store(1, Ordering::SeqCst);
+        assert_eq!(auth.authorize_desk(&desk).await, unknown);
+        down.store(true, Ordering::SeqCst);
+        assert_eq!(auth.authorize_desk(&desk).await, unknown);
+
+        let unread = CallerContext {
+            auth_failure: Some(AuthFailure::StoreError),
+            ..CallerContext::default()
+        };
+        assert_eq!(turned_away(&unread), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     /// Settling a card lets in administrators as such and any other person
     /// signed in as themselves and not suspended, to settle only their own;
     /// no one else.

@@ -82,6 +82,12 @@ pub struct PostgresConfig {
     /// Postgres is still coming up alongside the hub.
     #[serde(default = "default_backend_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
+
+    /// How long the server may leave what was sent it unacknowledged before
+    /// the connection is given up, where the system can tell. The system's
+    /// own default when not set.
+    #[serde(skip)]
+    pub unacknowledged_within: Option<std::time::Duration>,
 }
 
 fn default_pool_size() -> usize {
@@ -126,6 +132,7 @@ impl Default for PostgresConfig {
             application_name: None,
             sslmode: SslMode::Disable,
             connect_timeout_secs: default_backend_connect_timeout_secs(),
+            unacknowledged_within: None,
         }
     }
 }
@@ -179,6 +186,9 @@ impl PostgresConfig {
         cfg.keepalives_idle(Duration::from_secs(30));
         cfg.keepalives_interval(Duration::from_secs(10));
         cfg.keepalives_retries(3);
+        if let Some(within) = self.unacknowledged_within {
+            cfg.tcp_user_timeout(within);
+        }
 
         Ok(cfg)
     }

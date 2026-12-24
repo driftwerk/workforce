@@ -182,6 +182,7 @@ mod tests {
             owner: owner.map(str::to_string),
             visibility: Visibility::Private,
             shares,
+            transferred: false,
         }
     }
 

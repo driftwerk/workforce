@@ -83,8 +83,9 @@ impl Boss {
         Self::over(dir, d, store, oversight, scope).await
     }
 
-    /// [`Boss::new`], its plan runner stopped: no pass starts a ticket or
-    /// finishes a plan, so a test drives `plan_turn` and `run_plans` itself.
+    /// [`Boss::new`], its crew's loops stopped: no pass starts a ticket or
+    /// finishes a plan, and no round gives notices or takes back those given,
+    /// so a test does so itself.
     pub(super) async fn stopped(
         dir: &Path,
         pool: PostgresPool,
@@ -108,7 +109,7 @@ impl Boss {
         Self::running(dir, d, store, oversight, scope, CancellationToken::new()).await
     }
 
-    /// [`Boss::over`], its plan runner stopped by `stop`.
+    /// [`Boss::over`], its crew's loops running until `stop`.
     async fn running(
         dir: &Path,
         d: Desk,
@@ -1004,7 +1005,7 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
 
 /// The person's words, keyed `dedupe`, recorded for `c`, given to its
 /// latest turn and on its work list as an ask.
-async fn heard(
+pub(super) async fn heard(
     store: &Arc<dyn BossStore>,
     c: &crate::boss::store::Conversation,
     dedupe: &str,
@@ -1656,7 +1657,7 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
 }
 
 /// The item id in what `crew.ask_person` said.
-fn item_of(said: &Value) -> Uuid {
+pub(super) fn item_of(said: &Value) -> Uuid {
     let said = said["said"].as_str().unwrap();
     let id = said
         .split("item ")

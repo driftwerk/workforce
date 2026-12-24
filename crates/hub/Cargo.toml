@@ -76,6 +76,13 @@ reqwest = { workspace = true }
 # The engine's uplink to a boss hub (`desk_uplink`), on rustls with the
 # system's roots, as the hub's own clients.
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
+# Each request of a phone's is served in memory, over its link.
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["service", "tokio"], optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }
+workforce-phone-link = { workspace = true, optional = true }
+# What the computer is called, for its phones.
+whoami = { version = "2.1", optional = true }
 blake3 = { workspace = true }
 base64 = { workspace = true }
 aes-gcm = { workspace = true }
@@ -98,7 +105,7 @@ glob = "0.3"
 ignore = { workspace = true }
 regex = "1.10"
 once_cell = { workspace = true }
-ipnetwork = { workspace = true }
+workforce-client-address = { workspace = true }
 rust-embed = { version = "8", features = ["interpolate-folder-path", "include-exclude"] }
 mime_guess = "2"
 
@@ -191,6 +198,11 @@ oidc = ["dep:openidconnect"]
 postgres = [
     "dep:tokio-postgres",
     "dep:workforce-desk",
+    "dep:workforce-phone-link",
+    "dep:whoami",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:tower",
     "dep:deadpool-postgres",
     "dep:refinery",
     "workforce-common/postgres",
@@ -210,7 +222,8 @@ curve25519-dalek = "4"
 workforce-hub-core = { path = "../hub-core", features = ["test-support"] }
 workforce-hub = { path = ".", features = ["test-support"] }
 workforce-agent = { path = "../agent-runtime", features = ["s3", "test-support"] }
-workforce-phone-link = { workspace = true }
+workforce-phone-relay = { path = "../phone-relay", features = ["test-support"] }
+workforce-desk = { path = "../desk", features = ["test-support"] }
 tempfile = "3"
 tower = "0.5"
 wiremock = "0.6"

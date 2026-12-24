@@ -1,6 +1,8 @@
 //! What every hub's Library holds of its own: a feed for each stream the hub
 //! serves itself (what runs now, what waits on the person, their plans'
-//! usage and the pipelines they may read) and a widget for each. Their data
+//! usage, the pipelines they may read, their calendars' agenda, their day's
+//! timeline and what happened on the hub's Desk) and a widget for each.
+//! Their data
 //! is read live as whoever reads it, never kept or refreshed, so each person
 //! sees only their own and every replica reads the same. Together they make
 //! the Overview, the dashboard a person starts with.
@@ -14,7 +16,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::channels::desk::DeskSignal;
 
-use super::dashboard::{Area, Follow, Placement, Plan, Rect, DESK_THEME, HERE};
+use super::dashboard::{
+    new_area, Area, Follow, Placement, Plan, Rect, Renew, Renewal, DESK_THEME, HERE, MAX_AREAS,
+};
 use super::frame::{self, Column, ColumnType, Frame};
 use super::{
     ActionLog, Call, Clash, Dashboard, Draft, Due, Entry, Filter, Kind, LibraryStore, Placed,
@@ -31,10 +35,21 @@ pub enum Stream {
     Needs,
     Plans,
     Pipelines,
+    Agenda,
+    Timeline,
+    Activity,
 }
 
 impl Stream {
-    pub const ALL: [Self; 4] = [Self::Sessions, Self::Needs, Self::Plans, Self::Pipelines];
+    pub const ALL: [Self; 7] = [
+        Self::Sessions,
+        Self::Needs,
+        Self::Plans,
+        Self::Pipelines,
+        Self::Agenda,
+        Self::Timeline,
+        Self::Activity,
+    ];
 
     pub const fn key(self) -> &'static str {
         match self {
@@ -42,6 +57,9 @@ impl Stream {
             Self::Needs => "needs",
             Self::Plans => "plans",
             Self::Pipelines => "pipelines",
+            Self::Agenda => "agenda",
+            Self::Timeline => "timeline",
+            Self::Activity => "activity",
         }
     }
 
@@ -52,6 +70,9 @@ impl Stream {
             Self::Needs => 0xd980_b11e_0000_4000_8000_0000_0000_0002,
             Self::Plans => 0xd980_b11e_0000_4000_8000_0000_0000_0003,
             Self::Pipelines => 0xd980_b11e_0000_4000_8000_0000_0000_0004,
+            Self::Agenda => 0xd980_b11e_0000_4000_8000_0000_0000_0005,
+            Self::Timeline => 0xd980_b11e_0000_4000_8000_0000_0000_0006,
+            Self::Activity => 0xd980_b11e_0000_4000_8000_0000_0000_0007,
         })
     }
 
@@ -62,6 +83,9 @@ impl Stream {
             Self::Needs => 0xd980_b11e_0000_4000_8000_0000_0000_0102,
             Self::Plans => 0xd980_b11e_0000_4000_8000_0000_0000_0103,
             Self::Pipelines => 0xd980_b11e_0000_4000_8000_0000_0000_0104,
+            Self::Agenda => 0xd980_b11e_0000_4000_8000_0000_0000_0105,
+            Self::Timeline => 0xd980_b11e_0000_4000_8000_0000_0000_0106,
+            Self::Activity => 0xd980_b11e_0000_4000_8000_0000_0000_0107,
         })
     }
 
@@ -73,14 +97,15 @@ impl Stream {
     /// What the hub signals when its data may have changed.
     pub const fn signals(self) -> &'static [DeskSignal] {
         match self {
-            Self::Sessions | Self::Needs => &[DeskSignal::Floor],
+            Self::Sessions | Self::Needs | Self::Timeline | Self::Activity => &[DeskSignal::Floor],
             Self::Plans => &[DeskSignal::Usage],
             Self::Pipelines => &[DeskSignal::Pipelines],
+            Self::Agenda => &[DeskSignal::Calendars],
         }
     }
 
     pub fn columns(self) -> Vec<Column> {
-        use ColumnType::{Date, Number, Text};
+        use ColumnType::{Bool, Date, Number, Text};
         let columns: &[(&str, &str, ColumnType)] = match self {
             Self::Sessions => &[
                 ("name", "Who", Text),
@@ -112,6 +137,34 @@ impl Stream {
                 ("items", "Items", Number),
                 ("last_moved", "Last moved", Date),
             ],
+            Self::Agenda => &[
+                ("start", "Starts", Date),
+                ("end", "Ends", Date),
+                ("all_day", "All day", Bool),
+                ("title", "What", Text),
+                ("calendar", "Calendar", Text),
+                ("colour", "Colour", Number),
+                ("location", "Where", Text),
+            ],
+            Self::Timeline => &[
+                ("lane", "Lane", Text),
+                ("who", "Who", Text),
+                ("state", "State", Text),
+                ("tone", "Tone", Text),
+                ("from", "From", Date),
+                ("to", "To", Date),
+                ("link", "Opens", Text),
+            ],
+            Self::Activity => &[
+                ("at", "When", Date),
+                ("who", "Who", Text),
+                ("text", "What", Text),
+                ("reason", "Why", Text),
+                ("kind", "Kind", Text),
+                ("tone", "Tone", Text),
+                ("filter", "Shown under", Text),
+                ("link", "Opens", Text),
+            ],
         };
         columns
             .iter()
@@ -142,6 +195,20 @@ impl Stream {
                 "Pipelines",
                 "The pipelines you can see, with how many items are moving and how many finished.",
             ),
+            Self::Agenda => (
+                "Your calendars",
+                "What your shown calendars hold today and the next three days.",
+            ),
+            Self::Timeline => (
+                "Today's work",
+                "When each agent and session worked, waited on you and finished, since the start \
+                 of your day.",
+            ),
+            Self::Activity => (
+                "Activity",
+                "What happened on this hub's Desk, newest first: sessions started and finished, \
+                 approvals, questions and the boss's actions.",
+            ),
         }
     }
 
@@ -155,6 +222,18 @@ impl Stream {
             Self::Needs => ("Needs you", "The approvals and questions waiting on you."),
             Self::Plans => ("Plans and usage", "How full each window of your plans is."),
             Self::Pipelines => ("Pipeline runs", "Where the items of your pipelines stand."),
+            Self::Agenda => (
+                "Agenda",
+                "Today and the next few days, from every calendar you show.",
+            ),
+            Self::Timeline => (
+                "Today's timeline",
+                "Who worked today, and when something waited on you.",
+            ),
+            Self::Activity => (
+                "Activity log",
+                "What happened, newest first, with what needs you and what the boss did.",
+            ),
         }
     }
 
@@ -191,6 +270,36 @@ impl Stream {
                 ("finished", "Finished"),
                 ("last_moved", "Last moved"),
             ]),
+            Self::Agenda => json!({
+                "kind": "agenda",
+                "start": "start",
+                "end": "end",
+                "title": "title",
+                "all_day": "all_day",
+                "label": "calendar",
+                "colour": "colour",
+            }),
+            Self::Timeline => json!({
+                "kind": "timeline",
+                "lane": "lane",
+                "from": "from",
+                "to": "to",
+                "label": "who",
+                "state": "state",
+                "tone": "tone",
+                "link": "link",
+            }),
+            Self::Activity => json!({
+                "kind": "log",
+                "at": "at",
+                "text": "text",
+                "who": "who",
+                "detail": "reason",
+                "tone": "tone",
+                "link": "link",
+                "filter": "filter",
+                "filters": [NEEDS_YOU, BOSS],
+            }),
         }
     }
 
@@ -215,6 +324,11 @@ impl Stream {
         frame::built(self.columns(), rows)
     }
 }
+
+/// The Activity log's filter of what waits on the person.
+pub const NEEDS_YOU: &str = "Needs you";
+/// The Activity log's filter of what the boss did.
+pub const BOSS: &str = "Boss";
 
 /// When the built-in items were first made: the same on every hub.
 fn since() -> DateTime<Utc> {
@@ -495,6 +609,16 @@ impl LibraryStore for Builtins {
         self.0.start_dashboards(owner, plan, at).await
     }
 
+    async fn renew_dashboards(
+        &self,
+        owner: &str,
+        edition: i32,
+        renew: Renew,
+        at: DateTime<Utc>,
+    ) -> Result<Option<Dashboard>> {
+        self.0.renew_dashboards(owner, edition, renew, at).await
+    }
+
     async fn delete_dashboard(&self, owner: &str, id: Uuid) -> Result<bool> {
         self.0.delete_dashboard(owner, id).await
     }
@@ -507,33 +631,142 @@ impl LibraryStore for Builtins {
 /// The name of the dashboard a person starts with.
 pub const OVERVIEW: &str = "Overview";
 
-/// The Overview: what runs now beside what waits on the person, over their
-/// plans and their pipelines, each the built-in widget on this hub.
-pub fn overview() -> Plan {
-    let shown = [
-        (Stream::Sessions, Rect::new(0, 0, 8, 7)),
-        (Stream::Needs, Rect::new(8, 0, 4, 7)),
-        (Stream::Plans, Rect::new(0, 7, 6, 5)),
-        (Stream::Pipelines, Rect::new(6, 7, 6, 5)),
-    ];
+/// The Overview's edition now. Each edition shows more of the built-in
+/// widgets, and a person given an older one is given what it adds once.
+pub const EDITION: i32 = 2;
+
+const FIRST: [(Stream, Rect); 4] = [
+    (Stream::Sessions, Rect::new(0, 0, 8, 7)),
+    (Stream::Needs, Rect::new(8, 0, 4, 7)),
+    (Stream::Plans, Rect::new(0, 7, 6, 5)),
+    (Stream::Pipelines, Rect::new(6, 7, 6, 5)),
+];
+
+const SECOND: [(Stream, Rect); 6] = [
+    (Stream::Sessions, Rect::new(0, 0, 8, 4)),
+    (Stream::Needs, Rect::new(8, 0, 4, 4)),
+    (Stream::Timeline, Rect::new(0, 4, 8, 4)),
+    (Stream::Activity, Rect::new(8, 4, 4, 8)),
+    (Stream::Plans, Rect::new(0, 8, 4, 4)),
+    (Stream::Pipelines, Rect::new(4, 8, 4, 4)),
+];
+
+/// The built-in widgets edition `edition` of the Overview shows, and where.
+fn shown(edition: i32) -> &'static [(Stream, Rect)] {
+    match edition {
+        ..=1 => &FIRST,
+        _ => &SECOND,
+    }
+}
+
+fn placed(area: String, stream: Stream) -> Placement {
+    Placement {
+        area,
+        hub: HERE.into(),
+        item: stream.widget(),
+        follow: Follow::Published,
+    }
+}
+
+/// Edition `edition` of the Overview: what runs now beside what waits on
+/// the person, their day beside what happened, over their plans and their
+/// pipelines, each the built-in widget on this hub, as far as the edition
+/// shows them.
+pub fn overview_of(edition: i32) -> Plan {
+    let (areas, placements) = shown(edition)
+        .iter()
+        .map(|(stream, rect)| {
+            (
+                Area {
+                    id: stream.key().into(),
+                    rect: Some(*rect),
+                },
+                placed(stream.key().into(), *stream),
+            )
+        })
+        .unzip();
     Plan {
         name: OVERVIEW.into(),
-        areas: shown
-            .iter()
-            .map(|(stream, rect)| Area {
-                id: stream.key().into(),
-                rect: Some(*rect),
-            })
-            .collect(),
-        placements: shown
-            .iter()
-            .map(|(stream, _)| Placement {
-                area: stream.key().into(),
-                hub: HERE.into(),
-                item: stream.widget(),
-                follow: Follow::Published,
-            })
-            .collect(),
+        areas,
+        placements,
         theme: DESK_THEME.into(),
     }
+}
+
+/// The Overview a person starts with.
+pub fn overview() -> Plan {
+    overview_of(EDITION)
+}
+
+/// Whether `plan` is laid out and placed exactly as edition `edition`.
+fn untouched(plan: &Plan, edition: i32) -> bool {
+    let sorted = |plan: &Plan| {
+        let mut areas = plan.areas.clone();
+        let mut placements = plan.placements.clone();
+        areas.sort_by(|a, b| a.id.cmp(&b.id));
+        placements.sort_by(|a, b| a.area.cmp(&b.area));
+        (areas, placements)
+    };
+    sorted(plan) == sorted(&overview_of(edition))
+}
+
+/// `plan` with each of `streams`' widgets it doesn't show yet kept aside in
+/// a parked area of its own, while it has room.
+fn kept_aside(plan: Plan, streams: impl Iterator<Item = Stream>) -> Plan {
+    streams.fold(plan, |plan, stream| {
+        let shows = plan
+            .placements
+            .iter()
+            .any(|p| p.here() && p.item == stream.widget());
+        if shows || plan.areas.len() >= MAX_AREAS {
+            return plan;
+        }
+        let area = match plan.areas.iter().any(|a| a.id == stream.key()) {
+            true => new_area(),
+            false => stream.key().into(),
+        };
+        Plan {
+            areas: [
+                plan.areas,
+                vec![Area {
+                    id: area.clone(),
+                    rect: None,
+                }],
+            ]
+            .concat(),
+            placements: [plan.placements, vec![placed(area, stream)]].concat(),
+            ..plan
+        }
+    })
+}
+
+/// What the person's Overview, among `theirs`, becomes as they're given
+/// what this edition adds to edition `from`: laid out as this edition when
+/// they never changed it, else with what it adds kept aside. Nothing when
+/// they have no Overview any more, or it already shows it all.
+pub fn renewal(theirs: &[Dashboard], from: i32) -> Option<Renewal> {
+    let board = theirs
+        .iter()
+        .find(|d| d.name.to_lowercase() == OVERVIEW.to_lowercase())?;
+    let plan = board.plan();
+    let renewed = match untouched(&plan, from) {
+        true => Plan {
+            name: plan.name.clone(),
+            theme: plan.theme.clone(),
+            ..overview()
+        },
+        false => kept_aside(
+            plan.clone(),
+            shown(EDITION)
+                .iter()
+                .map(|(stream, _)| *stream)
+                .filter(|stream| !shown(from).iter().any(|(had, _)| had == stream)),
+        ),
+    };
+    let renewed = renewed.checked().ok()?;
+    (renewed != plan).then_some(Renewal {
+        id: board.id,
+        revision: board.revision,
+        plan: renewed,
+    })
 }

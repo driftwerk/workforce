@@ -106,6 +106,33 @@ pub(crate) fn identified(name: &str) -> std::sync::Arc<dyn Authorize> {
     std::sync::Arc::new(Fixed(Ok(Some(name.to_string()))))
 }
 
+/// A person's own Desk, or why the hub can't say it is.
+struct AtDesk(Result<String, StatusCode>);
+
+#[async_trait]
+impl Authorize for AtDesk {
+    async fn authorize(
+        &self,
+        _: &HeaderMap,
+        _: Option<&str>,
+    ) -> Result<Option<String>, StatusCode> {
+        self.0.clone().map(Some)
+    }
+
+    async fn authorize_desk(&self, _: &HeaderMap) -> Result<String, StatusCode> {
+        self.0.clone()
+    }
+}
+
+pub(crate) fn at_desk(name: &str) -> std::sync::Arc<dyn Authorize> {
+    std::sync::Arc::new(AtDesk(Ok(name.to_string())))
+}
+
+/// Someone the hub couldn't look up.
+pub(crate) fn not_looked_up() -> std::sync::Arc<dyn Authorize> {
+    std::sync::Arc::new(AtDesk(Err(StatusCode::SERVICE_UNAVAILABLE)))
+}
+
 /// A signed-in person who isn't an administrator: refused, as the hub
 /// refuses them (403).
 pub(crate) fn not_an_admin() -> std::sync::Arc<dyn Authorize> {
@@ -116,6 +143,8 @@ pub(crate) fn not_an_admin() -> std::sync::Arc<dyn Authorize> {
 pub(crate) fn deny_all() -> std::sync::Arc<dyn Authorize> {
     std::sync::Arc::new(Fixed(Err(StatusCode::UNAUTHORIZED)))
 }
+
+pub(crate) use crate::phone_store::testing::paired as paired_phone;
 
 /// Options for a desk whose CLIs never run.
 pub(crate) fn options(dir: &std::path::Path) -> crate::service::Options {

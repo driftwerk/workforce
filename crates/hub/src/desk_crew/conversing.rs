@@ -39,7 +39,9 @@ use crate::boss::store::{BossStore, Conversation, SetBy};
 use crate::boss::tools::allowed::{allowed, Acting, Allowed, Control, Recipient, Ticket};
 use crate::boss::{newer_word, person, slack};
 
-pub(crate) use route::{all_in_its_words, in_its_words, plainly, route, schema, Call, PLANNED};
+pub(crate) use route::{
+    all_in_its_words, cleans_up, in_its_words, plainly, route, schema, Call, PLANNED,
+};
 
 /// A boss's call read into what it would do, and what the level table
 /// weighs it by.
@@ -171,7 +173,7 @@ impl CrewHub {
         input: &Value,
     ) -> Result<Weighed, String> {
         let agent = b.service.agent_id.as_str();
-        if let Some(weighed) = self.weigh_machine(b, tool, input)? {
+        if let Some(weighed) = self.weigh_machine(b, tool, input, c).await? {
             return Ok(weighed);
         }
         // A ticket of an open plan changes through its plan.
@@ -218,7 +220,15 @@ impl CrewHub {
                 },
             });
         }
-        let mut prepared = self.prepare(tool, b, input, |_| {}).await?;
+        // The person's own close, in the words the turn was given, is
+        // theirs whoever runs it; the main overseer's reaches any session.
+        let persons_close = tool == super::closing::TOOL
+            && self
+                .close_acting(input["person_asked"].as_bool().unwrap_or(false), c)
+                .await
+                == Acting::PersonsClose;
+        let reaches_any = persons_close && b.oversight.scope == Scope::Ungrouped;
+        let mut prepared = self.prepare(tool, b, input, reaches_any, |_| {}).await?;
         self.answer_is_boss(b, &prepared.action)?;
         self.review_head(b, &mut prepared.action, &mut prepared.input)
             .await?;
@@ -228,13 +238,17 @@ impl CrewHub {
             always: input["always"].as_bool().unwrap_or(false),
             ..Order::of(input)
         };
-        let acting = self
-            .acting(&prepared.action, agent, level, order.urgent, c)
-            .await;
+        let acting = match persons_close {
+            true => Acting::PersonsClose,
+            false => {
+                self.acting(&prepared.action, agent, level, order.urgent, c)
+                    .await
+            }
+        };
         let about = about(&prepared.action);
         let rules = match acting {
             Acting::Updates { theirs: true } => None,
-            Acting::Control(Control::End { charge: true }) => {
+            Acting::Control(Control::End { charge: true }) | Acting::PersonsClose => {
                 Some(self.ending_rules(&prepared.action, &b.oversight))
             }
             _ => Some(self.gate(&prepared.action, &b.oversight)),
@@ -275,13 +289,16 @@ impl CrewHub {
     }
 
     /// A call naming a session on one of the person's machines
-    /// (`<machine>/<id>`), with the grant it goes under there; none when it
-    /// names none.
-    fn weigh_machine(
+    /// (`<machine>/<id>`), in the boss's turn of `c`, with the grant it goes
+    /// under there; none when it names none. The person's own close of one
+    /// no grant there holds for the main overseer goes under
+    /// [`super::relay::PERSONS_CLOSE`].
+    async fn weigh_machine(
         self: &Arc<Self>,
         b: &Bound,
         tool: &'static str,
         input: &Value,
+        c: &Conversation,
     ) -> Result<Option<Weighed>, String> {
         let Some((machine, id)) = input["session_id"]
             .as_str()
@@ -295,8 +312,13 @@ impl CrewHub {
                 answer: input["reply_to"].as_str().is_some(),
                 urgent: input["urgent"].as_bool().unwrap_or(false),
             },
-            // Whose it is there is the machine's to judge, under its grant.
+            // Whose it is there is the machine's to judge, under its grant,
+            // and the person's ask to close one is carried to it.
             "crew.stop" | "crew.release" => Acting::Control(Control::End { charge: true }),
+            super::closing::TOOL => {
+                self.close_acting(input["person_asked"].as_bool().unwrap_or(false), c)
+                    .await
+            }
             "crew.interrupt" => Acting::Control(Control::Interrupt),
             "crew.resume" | "crew.restart" => Acting::Control(Control::Restart),
             "crew.approve" | "crew.deny" => Acting::Decide {
@@ -311,14 +333,15 @@ impl CrewHub {
             }
         };
         let grant = CrewTool::named(self, tool, b.service.agent_id.as_str(), &b.oversight.scope)
-            .grant_for(self, b, machine, id)?;
-        let mut sent = input.clone();
+            .grant_for(self, b, machine, id)
+            .or_else(|why| match (&acting, &b.oversight.scope) {
+                (Acting::PersonsClose, Scope::Ungrouped) => {
+                    Ok(super::relay::PERSONS_CLOSE.to_string())
+                }
+                _ => Err(why),
+            })?;
+        let mut sent = super::preferences::unpreferred(input);
         sent["session_id"] = json!(id.to_string());
-        if let Some(o) = sent.as_object_mut() {
-            for f in super::preferences::ACT_FIELDS {
-                o.remove(f);
-            }
-        }
         Ok(Some(Weighed {
             acting,
             about: vec![format!(
@@ -371,7 +394,7 @@ impl CrewHub {
             Action::StartSession { .. } | Action::TakeOn { .. } => Acting::Start { from: false },
             Action::Handoff { .. } => Acting::Start { from: true },
             // The person's ask to close one is theirs, whoever runs it.
-            Action::Close { asked: true, .. } => Acting::Control(Control::End { charge: true }),
+            Action::Close { asked: true, .. } => self.close_acting(true, c).await,
             Action::Stop { session }
             | Action::Close { session, .. }
             | Action::Release { session, .. } => Acting::Control(Control::End {
@@ -416,15 +439,31 @@ impl CrewHub {
             Action::MachineRun { .. } => Acting::MachineRun,
             Action::Preference { tool, .. } if tool == super::cadence_tool::NAME => {
                 Acting::Updates {
-                    theirs: match self.bosses() {
-                        Some(bosses) => crate::boss::updates::heard(bosses.store.as_ref(), c).await,
-                        None => false,
-                    },
+                    theirs: self.heard(c).await,
                 }
             }
             Action::Preference { .. }
             | Action::ChangeOversight { .. }
             | Action::Escalate { .. } => Acting::Preference,
+        }
+    }
+
+    /// Whether the turn of `c` now running was given the person's own
+    /// words alone ([`crate::boss::updates::heard`]).
+    async fn heard(&self, c: &Conversation) -> bool {
+        match self.bosses() {
+            Some(bosses) => crate::boss::updates::heard(bosses.store.as_ref(), c).await,
+            None => false,
+        }
+    }
+
+    /// How a close is weighed: as the person's own when they asked for it
+    /// (`asked`) in the words the turn of `c` was given; else as an end of
+    /// a session the boss runs, which its level holds.
+    async fn close_acting(&self, asked: bool, c: &Conversation) -> Acting {
+        match asked && self.heard(c).await {
+            true => Acting::PersonsClose,
+            false => Acting::Control(Control::End { charge: true }),
         }
     }
 
@@ -460,7 +499,7 @@ impl CrewHub {
         tool: &'static str,
         input: &Value,
     ) -> Result<Value, String> {
-        if route::cleans_up(tool, input) {
+        if cleans_up(tool, input) {
             return self.clean_up(store, c, since, b, input).await;
         }
         let level = self.conversing_level(b);
@@ -476,6 +515,23 @@ impl CrewHub {
                 return Err(why);
             }
         };
+        self.act_weighed(store, c, since, b, tool, input, w).await
+    }
+
+    /// [`Self::act_conversing`] of `tool`'s call with `input`, once
+    /// weighed into `w`.
+    #[allow(clippy::too_many_arguments)]
+    async fn act_weighed(
+        self: &Arc<Self>,
+        store: &dyn BossStore,
+        c: &Conversation,
+        since: chrono::DateTime<chrono::Utc>,
+        b: &Bound,
+        tool: &'static str,
+        input: &Value,
+        w: Weighed,
+    ) -> Result<Value, String> {
+        let level = self.conversing_level(b);
         if let Some(why) = self.start_refused(c, tool, input).await {
             let refused = Refused::new(Refusal::PastLimit, why);
             self.record_refused(b, &w, &refused).await;
@@ -504,7 +560,7 @@ impl CrewHub {
                         ))
                     })
             }
-            Allowed::Run => match newer_word::check(store, c.id, since, &w.about).await {
+            Allowed::Run => match self.newer_words(store, c, since, &w.about).await {
                 Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "the person's newer words couldn't be read");
                     return Err("Not done: Desk couldn't read whether the person spoke since; try again in a moment.".into());
@@ -536,10 +592,11 @@ impl CrewHub {
     }
 
     /// Closes several sessions at once for the boss `b`: those `input`
-    /// names in `session_ids`, or, when the person asked and none are
-    /// named, every one it still has ([`CrewHub::cleanup_of`]). Each is
-    /// closed as one close is; the answer says what became of each, and
-    /// which it left open and why.
+    /// names in `session_ids`, here or on the person's machines, or, when
+    /// the person asked and none are named, every one it still has, here
+    /// ([`CrewHub::cleanup_of`]) and on each machine it runs sessions on,
+    /// whose Desk closes its own. Each is closed as one close is; the
+    /// answer says what became of each, and which it left open and why.
     async fn clean_up(
         self: &Arc<Self>,
         store: &dyn BossStore,
@@ -558,40 +615,79 @@ impl CrewHub {
             .map(str::to_string)
             .collect();
         let person_asked = input["person_asked"].as_bool().unwrap_or(false);
-        let (close, left) = match (named.is_empty(), person_asked) {
-            (false, _) => (named, Vec::new()),
+        let agent = b.service.agent_id.as_str();
+        let (close, left, machines) = match (named.is_empty(), person_asked) {
+            (false, _) => (named, Vec::new(), Vec::new()),
             (true, true) => {
-                let cleanup = self.cleanup_of(b.service.agent_id.as_str());
+                let cleanup = self.cleanup_of(agent);
                 let close = cleanup.close.iter().map(Uuid::to_string).collect();
-                (close, cleanup.left)
+                (
+                    close,
+                    cleanup.left,
+                    self.machine_grants_of(agent, &b.oversight),
+                )
             }
             (true, false) => {
                 return Err("Say which session to close (session_id, or session_ids for several), or set person_asked when the person asked you to clean up.".into())
             }
         };
-        let left_open: Vec<Value> = left
-            .iter()
-            .map(|(id, why)| json!({ "session_id": id.to_string(), "name": self.session_name(*id), "why": why }))
-            .collect();
-        if close.is_empty() && left_open.is_empty() {
+        if close.is_empty() && left.is_empty() && machines.is_empty() {
             return Ok(json!("Nothing to close: you have no session open."));
         }
-        let mut done = Vec::new();
-        let mut not_done = Vec::new();
+        let mut closes = Vec::new();
         for id in close {
             let mut one = input.clone();
             if let Some(o) = one.as_object_mut() {
                 o.remove("session_ids");
                 o.insert("session_id".into(), json!(id));
             }
-            match Box::pin(self.act_conversing(store, c, since, b, super::closing::TOOL, &one))
-                .await
-            {
-                Ok(said) => done.push(said),
-                Err(why) => not_done.push(json!({ "session_id": id, "why": why })),
-            }
+            let closed =
+                Box::pin(self.act_conversing(store, c, since, b, super::closing::TOOL, &one))
+                    .await
+                    .map_err(Value::from);
+            closes.push((id, closed));
         }
-        Ok(json!({ "done": done, "not_done": not_done, "left_open": left_open }))
+        let sent = {
+            let mut sent = super::preferences::unpreferred(input);
+            if let Some(o) = sent.as_object_mut() {
+                o.remove("session_ids");
+            }
+            sent
+        };
+        let acting = self.close_acting(person_asked, c).await;
+        let on_machines = machines.into_iter().map(|(machine, grant)| {
+            let doing = Doing::Machine {
+                tool: super::closing::TOOL,
+                machine: machine.clone(),
+                grant,
+                input: sent.clone(),
+            };
+            let acting = acting.clone();
+            async move {
+                let w = Weighed {
+                    acting,
+                    about: Vec::new(),
+                    rules: None,
+                    doing,
+                };
+                let tool = super::closing::TOOL;
+                Box::pin(self.act_weighed(store, c, since, b, tool, input, w))
+                    .await
+                    .map_or_else(
+                        |why| json!({ "machine": machine, "not_done": why }),
+                        |done| {
+                            let ids = format!("Name them as {machine}/<id>.");
+                            json!({ "machine": machine, "done": done, "ids": ids })
+                        },
+                    )
+            }
+        });
+        let on_machines = futures::future::join_all(on_machines).await;
+        let mut said = self.cleared(closes, &left);
+        if !on_machines.is_empty() {
+            said["machines"] = Value::Array(on_machines);
+        }
+        Ok(said)
     }
 
     /// Why `tool` with `input` may not run for `c`'s boss now: it starts a
@@ -662,7 +758,12 @@ impl CrewHub {
                     &format!("{machine}'s answer"),
                 );
                 match answer.status {
-                    super::served::ServedStatus::Ok => Ok(Outcome::Done(json!(said))),
+                    super::served::ServedStatus::Ok => {
+                        if *tool == super::closing::TOOL {
+                            self.follow_machine_close(machine, agent, input, &answer.body);
+                        }
+                        Ok(Outcome::Done(json!(said)))
+                    }
                     super::served::ServedStatus::Refused => Err(Refused::other(format!(
                         "Not sent: {}",
                         super::relay::older(machine, tool, &answer).unwrap_or(said)

@@ -63,6 +63,7 @@ fn notice(seq: i64, kind: NoticeKind, session: &str, text: &str) -> Notice {
         waited_at: None,
         wait_claimed_at: None,
         ended_well: None,
+        phone: None,
     }
 }
 

@@ -205,6 +205,11 @@ fn session_of(key: &str) -> Option<Uuid> {
     key.strip_prefix(KEY)?.split(':').next()?.parse().ok()
 }
 
+/// The session waiting item `i` is about.
+pub(super) fn waits_in(i: &OpenItem) -> Option<Uuid> {
+    i.session.or_else(|| session_of(&i.dedupe_key))
+}
+
 /// Whether `phrase` is in `lower` as words: never "your callback" for
 /// "your call", nor "until desktop" for "until desk".
 fn says(lower: &str, phrase: &str) -> bool {
@@ -999,7 +1004,7 @@ impl CrewHub {
     /// the person to answer.
     pub(super) async fn reopen_unsent_answers(&self, answered: &[OpenItem]) {
         for i in answered.iter().filter(|i| is_waiting(&i.dedupe_key)) {
-            let Some(s) = i.session.or_else(|| session_of(&i.dedupe_key)) else {
+            let Some(s) = waits_in(i) else {
                 continue;
             };
             let sent = self
@@ -1026,10 +1031,7 @@ impl CrewHub {
             workforce_desk::LineError::Refused(r) => r.to_string(),
             workforce_desk::LineError::Desk(e) => format!("Desk couldn't send it: {e}"),
         };
-        match (
-            i.line_message,
-            i.session.or_else(|| session_of(&i.dedupe_key)),
-        ) {
+        match (i.line_message, waits_in(i)) {
             (Some(m), _) => {
                 self.desk
                     .line_answer(m, workforce_desk::LineSender::Person, answer.to_string())
@@ -1053,7 +1055,7 @@ impl CrewHub {
     /// input into the session, the boss's word reaching it, or the session
     /// going on; with the one line that says so.
     pub(super) async fn waiting_past(&self, i: &OpenItem) -> Option<(ClosedBy, String)> {
-        let s = i.session.or_else(|| session_of(&i.dedupe_key))?;
+        let s = waits_in(i)?;
         let view = match self.desk.view(s) {
             Ok(v) => v,
             Err(workforce_desk::DeskError::NotFound) => {

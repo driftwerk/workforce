@@ -89,8 +89,12 @@ async fn own(
     let id = id.parse::<uuid::Uuid>().map_err(|_| missing())?;
     match signed {
         Signed::Admin => Ok(id),
-        Signed::Person(person) if s.crew.is_theirs(card(id), &person).await => Ok(id),
-        Signed::Person(_) => Err(missing()),
+        Signed::Person(person) | Signed::Phone { person, .. }
+            if s.crew.is_theirs(card(id), &person).await =>
+        {
+            Ok(id)
+        }
+        Signed::Person(_) | Signed::Phone { .. } => Err(missing()),
     }
 }
 
@@ -438,6 +442,11 @@ async fn needs_you_act(
         Ok(act) => act,
         Err(why) => return error(StatusCode::BAD_REQUEST, why),
     };
+    if let Some(phone) = s.auth.phone() {
+        if let Err(refused) = s.crew.phone_may_act(phone, id, &act).await {
+            return refused.into_response();
+        }
+    }
     match s.crew.needs_act(id, act).await {
         Ok(item) => Json(json!({ "item": item })).into_response(),
         Err(e) => item_result(Err(e)),
@@ -1537,7 +1546,7 @@ mod tests {
         ) -> Result<Option<String>, StatusCode> {
             match &self.0 {
                 Signed::Admin => Ok(None),
-                Signed::Person(_) => Err(StatusCode::FORBIDDEN),
+                Signed::Person(_) | Signed::Phone { .. } => Err(StatusCode::FORBIDDEN),
             }
         }
 

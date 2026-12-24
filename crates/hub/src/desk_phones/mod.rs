@@ -1,5 +1,200 @@
+//! Desk's routes as one connected phone is served them. The hub builds them
+//! afresh for each phone, on what only that phone's link reaches: every
+//! request there is that phone's, whatever it carries, so no header or token
+//! makes a request a phone's or a phone someone else. What it asks is
+//! checked against [`routes`] before any route sees it.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, FromRequest as _, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use uuid::Uuid;
+use workforce_common::settings::DeskPhonesConfig;
+use workforce_desk::crew::Crew;
+use workforce_desk::phone::{speaking, HoldsHub, Phone, PhoneRefused};
+use workforce_desk::providers::Accounts;
+use workforce_desk::realtime::Realtime;
+use workforce_desk::speech::Speech;
+use workforce_desk::{Authorize, Desk};
+use workforce_phone_link::shown_name;
+
+use crate::desk_floor::Sources;
+use crate::gateway::{resolve_caller_context, AuthFailure, CallerContext, GatewayState};
+
+pub(crate) mod approvals;
+pub mod keys;
+pub(crate) mod link;
 mod owned;
+pub(crate) mod pairing;
+pub mod routes;
+mod say;
+#[cfg(test)]
+mod tests;
 
 pub use owned::lifecycle_phones;
 #[cfg(test)]
 pub(crate) use owned::LifecyclePhones;
+use routes::May;
+
+/// The largest body a phone's request has. It is a message at most: Desk's
+/// own limits are for files and for agents.
+const BODY_MAX: usize = 256 * 1024;
+const BODY_WITHIN: Duration = Duration::from_secs(30);
+
+/// What a phone's routes are built on: what this hub serves Desk with.
+pub struct DeskPhones {
+    pub(crate) state: Arc<GatewayState>,
+    pub(crate) desk: Desk,
+    pub(crate) realtime: Arc<Realtime>,
+    pub(crate) speech: Arc<dyn Speech>,
+    pub(crate) accounts: Arc<dyn Accounts>,
+    pub(crate) crew: Arc<dyn Crew>,
+    pub(crate) floor: Option<Sources>,
+    /// What this computer is called, as its phones show it.
+    pub(crate) computer: Option<String>,
+}
+
+/// What this computer is called: what its settings say, else what its system
+/// calls it, as Desk does.
+pub(crate) fn computer_name(config: &DeskPhonesConfig) -> Option<String> {
+    let system = [whoami::devicename, whoami::hostname];
+    let system = system.into_iter().filter_map(|name| name().ok());
+    let mut names = config.computer.clone().into_iter().chain(system);
+    names.find_map(|name| shown_name(&name).ok())
+}
+
+/// Whether a person holds this hub, as a phone of theirs goes by it.
+pub(crate) fn holds(state: &GatewayState) -> HoldsHub {
+    let identities = state.identity_store.clone();
+    Arc::new(move |person| crate::desk_floor::holder_read(identities.as_ref(), Some(person)))
+}
+
+impl DeskPhones {
+    /// Desk's own routes, for whoever `auth` lets in.
+    pub(crate) fn desk_routes(&self, auth: Arc<dyn Authorize>) -> Router {
+        workforce_desk::router(
+            self.desk.clone(),
+            auth,
+            Arc::clone(&self.realtime),
+            Arc::clone(&self.speech),
+            Arc::clone(&self.accounts),
+            Arc::clone(&self.crew),
+        )
+    }
+
+    /// The phone `id`, connected now, or why it isn't let in. Drop it, and
+    /// every router built for it, when its link ends.
+    pub async fn connect(&self, id: Uuid) -> Result<Phone, PhoneRefused> {
+        Phone::connect(self.desk.clone(), id, holds(&self.state)).await
+    }
+
+    /// Every route `phone` may reach. Served over its link alone, never on a
+    /// port: whoever reaches it is that phone.
+    pub fn router(&self, phone: &Phone) -> Router {
+        let served = self
+            .desk_routes(Arc::new(phone.clone()))
+            .merge(crate::desk_conversations::phone_router(
+                Arc::clone(&self.state),
+                phone.clone(),
+            ))
+            .merge(crate::desk_floor::phone_router(
+                Arc::clone(&self.state),
+                self.floor.clone(),
+                phone.clone(),
+            ))
+            .merge(
+                Router::new()
+                    .route("/api/agents", get(crate::gateway::list_phone_agents))
+                    .route("/api/desk/dm/{agent}/say", post(say::say))
+                    .route("/api/desk/dm/{agent}/stop", post(say::stop))
+                    .route("/ws/desk", get(crate::desk_surface::link::phone_handler))
+                    .with_state((Arc::clone(&self.state), phone.clone())),
+            );
+        crate::desk_driver::desk_api(served)
+            .layer(axum::middleware::from_fn_with_state(phone.clone(), checked))
+    }
+}
+
+/// Lets a request through to its route only as [`routes`] says, by what the
+/// phone may do now, without any credential it carries, and as that phone
+/// speaking.
+async fn checked(State(phone): State<Phone>, mut request: Request, next: Next) -> Response {
+    let may = routes::may(request.method(), request.uri().path());
+    if let Err(why) = lets(&phone, may).await {
+        return why.into_response();
+    }
+    for credential in [header::AUTHORIZATION, header::COOKIE] {
+        request.headers_mut().remove(credential);
+    }
+    let (parts, body) = request.into_parts();
+    let request = match received(body).await {
+        Ok(body) => Request::from_parts(parts, body.into()),
+        Err(why) => return why,
+    };
+    // That may have changed while its body came.
+    if let Err(why) = lets(&phone, may).await {
+        return why.into_response();
+    }
+    speaking(Some(phone.id()), next.run(request)).await
+}
+
+/// Whether `phone` may ask now for what is marked `may`.
+async fn lets(phone: &Phone, may: May) -> Result<(), PhoneRefused> {
+    if may == May::Never {
+        return Err(PhoneRefused::NotAllowed);
+    }
+    let allowed = phone.standing().await?;
+    match may == May::MayRun && !allowed.may_run {
+        true => Err(PhoneRefused::MayNotRun),
+        false => Ok(()),
+    }
+}
+
+/// All of `body`, if it is small enough and comes in time.
+async fn received(body: Body) -> Result<Bytes, Response> {
+    let mut request = Request::new(body);
+    DefaultBodyLimit::max(BODY_MAX).apply(&mut request);
+    tokio::time::timeout(BODY_WITHIN, Bytes::from_request(request, &()))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT.into_response())?
+        .map_err(IntoResponse::into_response)
+}
+
+/// Who a request is from: `phone`'s person on the routes built for it,
+/// whatever the request carries, else whoever its token names.
+pub(crate) async fn caller_of(
+    state: &GatewayState,
+    phone: Option<&Phone>,
+    headers: &HeaderMap,
+    token: Option<&str>,
+) -> CallerContext {
+    match phone {
+        Some(phone) => phone_caller(phone).await,
+        None => resolve_caller_context(state, headers, token).await,
+    }
+}
+
+/// The caller a phone's request is: its person, never an administrator.
+pub(crate) async fn phone_caller(phone: &Phone) -> CallerContext {
+    match phone.standing().await {
+        Ok(allowed) => CallerContext {
+            identity_id: Some(allowed.person),
+            scopes: vec![crate::jwt::SCOPE_SESSIONS.to_string()],
+            ..Default::default()
+        },
+        Err(PhoneRefused::Unavailable) => CallerContext {
+            auth_failure: Some(AuthFailure::StoreError),
+            ..Default::default()
+        },
+        Err(_) => CallerContext {
+            auth_failure: Some(AuthFailure::InvalidCredentials),
+            ..Default::default()
+        },
+    }
+}

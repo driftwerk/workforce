@@ -407,6 +407,52 @@ export const WIDGET_GOLDEN_CASES: { name: string; input: unknown }[] = [
     name: "twelve-parts",
     input: { parts: Array.from({ length: 12 }, (_, i) => ({ feed: FEED, view: { kind: "text", text: `t${i}` } })) },
   },
+  {
+    name: "agenda",
+    input: {
+      title: "Agenda",
+      parts: [
+        { feed: FEED, view: { kind: "agenda", start: "start", end: "end", title: "title", all_day: "all_day", label: "calendar", colour: "colour" } },
+        { feed: FEED, view: { kind: "agenda", start: "start", title: "title", end: null, location: "location" } },
+      ],
+    },
+  },
+  {
+    name: "timeline",
+    input: {
+      title: "Today",
+      parts: [
+        {
+          feed: FEED,
+          view: { kind: "timeline", lane: "lane", from: "from", to: "to", label: "who", state: "state", tone: "tone", link: "link" },
+        },
+        { feed: FEED, view: { kind: "timeline", lane: "lane", from: "from", to: null, colour: "colour" } },
+      ],
+    },
+  },
+  {
+    name: "log",
+    input: {
+      title: "Activity",
+      parts: [
+        {
+          feed: FEED,
+          view: {
+            kind: "log",
+            at: "at",
+            text: "text",
+            who: "who",
+            detail: "reason",
+            tone: "tone",
+            link: "link",
+            filter: "filter",
+            filters: [" Needs you ", "Boss"],
+          },
+        },
+        { feed: FEED, view: { kind: "log", at: "at", text: "text", who: null, filters: null } },
+      ],
+    },
+  },
   { name: "error-not-an-object", input: ["parts"] },
   { name: "error-no-parts", input: { title: "Empty", parts: [] } },
   { name: "error-parts-not-a-list", input: { parts: { feed: FEED } } },
@@ -454,6 +500,31 @@ export const WIDGET_GOLDEN_CASES: { name: string; input: unknown }[] = [
   { name: "error-bars-no-label", input: { parts: [{ feed: FEED, view: { kind: "bars", value: "v" } }] } },
   { name: "error-flow-no-to", input: { parts: [{ feed: FEED, view: { kind: "flow", from: "a" } }] } },
   { name: "error-stages-no-state", input: { parts: [{ feed: FEED, view: { kind: "stages", name: "a" } }] } },
+  { name: "error-agenda-no-start", input: { parts: [{ feed: FEED, view: { kind: "agenda", title: "title", end: "end" } }] } },
+  { name: "error-agenda-colour-not-a-key", input: { parts: [{ feed: FEED, view: { kind: "agenda", start: "start", title: "title", colour: "slot 1" } }] } },
+  { name: "error-timeline-no-lane", input: { parts: [{ feed: FEED, view: { kind: "timeline", from: "from", to: "to" } }] } },
+  { name: "error-log-no-text", input: { parts: [{ feed: FEED, view: { kind: "log", at: "at" } }] } },
+  { name: "error-log-filter-before-text", input: { parts: [{ feed: FEED, view: { kind: "log", at: "at", filter: "a b" } }] } },
+  { name: "error-log-filters-without-filter", input: { parts: [{ feed: FEED, view: { kind: "log", at: "at", text: "text", filters: ["Boss"] } }] } },
+  { name: "error-log-filter-without-filters", input: { parts: [{ feed: FEED, view: { kind: "log", at: "at", text: "text", filter: "filter" } }] } },
+  {
+    name: "error-log-filters-blank",
+    input: { parts: [{ feed: FEED, view: { kind: "log", at: "at", text: "text", filter: "filter", filters: ["Boss", " "] } }] },
+  },
+  {
+    name: "error-log-filters-not-a-list",
+    input: { parts: [{ feed: FEED, view: { kind: "log", at: "at", text: "text", filter: "filter", filters: "Boss" } }] },
+  },
+  {
+    name: "error-log-filters-repeated",
+    input: { parts: [{ feed: FEED, view: { kind: "log", at: "at", text: "text", filter: "filter", filters: ["Boss", " Boss"] } }] },
+  },
+  {
+    name: "error-log-too-many-filters",
+    input: {
+      parts: [{ feed: FEED, view: { kind: "log", at: "at", text: "text", filter: "filter", filters: ["a", "b", "c", "d", "e", "f", "g"] } }],
+    },
+  },
   { name: "error-custom-no-html", input: { parts: [{ feed: FEED, view: { kind: "custom", html: "  " } }] } },
   { name: "error-custom-only-a-bom", input: { parts: [{ feed: FEED, view: { kind: "custom", html: "\u{FEFF} " } }] } },
   {

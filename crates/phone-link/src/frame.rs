@@ -51,6 +51,8 @@ pub(crate) enum Frame {
     Credit(StreamId, u32),
     End(StreamId),
     Reset(StreamId, ResetReason),
+    /// The phone deleted what it saved, having been told it was removed.
+    Erased,
 }
 
 const HELLO: u8 = 1;
@@ -62,6 +64,7 @@ const CREDIT: u8 = 6;
 const END: u8 = 7;
 const RESET: u8 = 8;
 const COMPARE: u8 = 9;
+const ERASED: u8 = 10;
 
 impl Frame {
     pub(crate) fn encode(&self) -> BytesMut {
@@ -80,6 +83,7 @@ impl Frame {
                 out.put_slice(added);
             }
             Self::Rekey => out.put_u8(REKEY),
+            Self::Erased => out.put_u8(ERASED),
             Self::Open {
                 stream,
                 priority,
@@ -138,6 +142,7 @@ impl Frame {
                 .map(Self::Compare)
                 .map_err(|_| LinkError::Protocol("a malformed frame")),
             REKEY if rest.is_empty() => Ok(Self::Rekey),
+            ERASED if rest.is_empty() => Ok(Self::Erased),
             OPEN | DATA | CREDIT | END | RESET => {
                 let (stream, body) = split_stream(&rest)?;
                 Self::of_stream(kind, stream, body)
@@ -196,6 +201,7 @@ pub(crate) mod tests {
             body().prop_map(Frame::Welcome),
             any::<[u8; 32]>().prop_map(Frame::Compare),
             Just(Frame::Rekey),
+            Just(Frame::Erased),
             (
                 stream(),
                 prop_oneof![
@@ -247,8 +253,9 @@ pub(crate) mod tests {
     fn malformed_frames_are_refused() {
         let refused = |bytes: &[u8]| Frame::decode(Bytes::copy_from_slice(bytes)).is_err();
         assert!(refused(&[]), "empty");
-        assert!(refused(&[0]) && refused(&[10]), "unknown kinds");
+        assert!(refused(&[0]) && refused(&[11]), "unknown kinds");
         assert!(refused(&[REKEY, 0]), "a rekey with a body");
+        assert!(refused(&[ERASED, 0]), "an erasure with a body");
         assert!(refused(&[COMPARE, 1]), "a short addition");
         assert!(refused(&[DATA, 0, 0, 0]), "a short stream id");
         assert!(refused(&[END, 0, 0, 0, 0]), "stream 0");

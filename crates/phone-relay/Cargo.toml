@@ -1,0 +1,55 @@
+[package]
+name = "workforce-phone-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "The relay that lets a phone reach the person's own computer: it moves their encrypted messages and can't read them"
+
+[lib]
+name = "workforce_phone_relay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "workforce-phone-relay"
+path = "src/main.rs"
+
+[features]
+# Copies of the relay a test runs and kills.
+test-support = []
+
+[dependencies]
+async-trait = { workspace = true }
+axum = { workspace = true }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+clap = { workspace = true }
+eyre = { workspace = true }
+futures = { workspace = true }
+ipnetwork = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+refinery = { workspace = true }
+ring = "0.17"
+serde = { workspace = true }
+serde_json = { workspace = true }
+socket2 = "0.6"
+tokio = { workspace = true }
+tokio-postgres = { workspace = true }
+tokio-tungstenite = "0.28"
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+workforce-client-address = { workspace = true }
+workforce-phone-link = { workspace = true }
+workforce-postgres = { workspace = true, features = ["postgres"] }
+
+[dev-dependencies]
+workforce-phone-relay = { path = ".", features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
+workforce-postgres = { workspace = true, features = ["test-support"] }
+
+[build-dependencies]
+workforce-build-support = { path = "../build-support" }

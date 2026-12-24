@@ -12,6 +12,6 @@
   },
   "result": {
     "ok": false,
-    "error": "part 1: its view's kind must be one of stat, chart, table, bars, chips, text, stages, flow, custom"
+    "error": "part 1: its view's kind must be one of stat, chart, table, bars, chips, text, stages, flow, agenda, timeline, log, custom"
   }
 }

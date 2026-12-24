@@ -8,7 +8,7 @@
 //! With a NATS bus the registry also listens on each live turn's control
 //! subject, so a client connected to another instance reaches it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -185,26 +185,71 @@ struct Kept {
     notify: tokio::sync::Notify,
 }
 
-impl HeardLog {
-    /// Notes `message` if it is something a person said: an approval answer
-    /// is no message, and the hub's own injections (a job's result) are no
-    /// one's.
-    fn note(&self, message: &InjectedMessage) {
-        if let InjectedMessage::UserMessage {
-            text,
-            user,
-            external_id,
-        } = message
-        {
-            if user != "system" {
-                self.heard.lock().push(Heard {
-                    text: text.clone(),
-                    user: user.clone(),
-                    external_id: external_id.clone(),
-                    at: chrono::Utc::now(),
-                });
-            }
+impl Heard {
+    /// `message`, heard now, if it is something a person said: an approval
+    /// answer is no message, and the hub's own injections (a job's result)
+    /// are no one's.
+    fn of(message: &InjectedMessage) -> Option<Self> {
+        match message {
+            InjectedMessage::UserMessage {
+                text,
+                user,
+                external_id,
+            } if user != "system" => Some(Self {
+                text: text.clone(),
+                user: user.clone(),
+                external_id: external_id.clone(),
+                at: chrono::Utc::now(),
+            }),
+            _ => None,
         }
+    }
+}
+
+/// The messages a live turn was handed and hasn't yet taken into its run,
+/// oldest first, each the person's words or the hub's own (none): each goes
+/// once the run says it took it in ([`ProgressEvent::InjectedMessage`]).
+#[derive(Debug, Clone, Default)]
+pub struct Untaken(Arc<Mutex<VecDeque<Option<Heard>>>>);
+
+impl Untaken {
+    fn handed(&self, heard: Option<Heard>) {
+        self.0.lock().push_back(heard);
+    }
+
+    fn took(&self, count: usize) {
+        let mut waiting = self.0.lock();
+        let taken = count.min(waiting.len());
+        waiting.drain(..taken);
+    }
+
+    /// The person's words waiting on the turn now, oldest first.
+    pub fn waiting(&self) -> Vec<Heard> {
+        self.0.lock().iter().flatten().cloned().collect()
+    }
+}
+
+impl HeardLog {
+    /// Hands the turn a message with `send`, noted as `said` if a person
+    /// said it. Noted by the time the turn can act on it; one the turn holds
+    /// already, by its id, isn't handed to it again. Whether the turn has it.
+    fn taking(&self, said: Option<Heard>, send: impl FnOnce() -> bool) -> bool {
+        let mut heard = self.heard.lock();
+        let held = said.as_ref().is_some_and(|new| {
+            new.external_id.is_some() && heard.iter().any(|h| h.external_id == new.external_id)
+        });
+        if held {
+            return true;
+        }
+        let sent = send();
+        heard.extend(said.filter(|_| sent));
+        sent
+    }
+
+    /// The clients' ids of what has arrived so far.
+    fn ids(&self) -> Vec<String> {
+        let heard = self.heard.lock();
+        heard.iter().filter_map(|h| h.external_id.clone()).collect()
     }
 
     /// What has arrived so far, taken out of the log.
@@ -254,6 +299,7 @@ struct Entry {
     answered: Arc<AtomicBool>,
     inject: mpsc::Sender<InjectedMessage>,
     heard: HeardLog,
+    untaken: Untaken,
     desk: Option<Arc<DeskLive>>,
 }
 
@@ -360,23 +406,29 @@ impl Entry {
 
     /// Hand `message` to the turn. A turn whose answer is already out is
     /// wound up instead, so the message starts the next turn once this one
-    /// has saved.
+    /// has saved; the hub's own note never winds it up.
     async fn inject(&self, message: InjectedMessage) -> Applied {
         if self.cancel.is_cancelled() {
             return Applied::NotLive;
         }
+        let said = matches!(message, InjectedMessage::UserMessage { .. });
+        let heard = Heard::of(&message);
         if self.answered.load(Ordering::Acquire) {
-            self.stop().await;
+            if !said || heard.is_some() {
+                self.stop().await;
+            }
             return Applied::NotLive;
         }
-        let heard = self.heard.clone();
-        let noted = message.clone();
-        match self.inject.try_send(message) {
-            Ok(()) => {
-                heard.note(&noted);
-                Applied::Injected
+        let handed = self.heard.taking(heard.clone(), || {
+            let sent = self.inject.try_send(message).is_ok();
+            if sent && said {
+                self.untaken.handed(heard);
             }
-            Err(_) => Applied::NotLive,
+            sent
+        });
+        match handed {
+            true => Applied::Injected,
+            false => Applied::NotLive,
         }
     }
 
@@ -438,6 +490,7 @@ impl LiveTurns {
             answered: Arc::new(AtomicBool::new(false)),
             inject,
             heard: heard.clone(),
+            untaken: Untaken::default(),
             desk: desk.map(|desk| {
                 Arc::new(DeskLive {
                     place: desk.turn.place.clone(),
@@ -476,6 +529,16 @@ impl LiveTurns {
     /// Whether a turn is live for `session_id` on this instance.
     pub fn running(&self, session_id: &str) -> bool {
         self.turns.lock().contains_key(session_id)
+    }
+
+    /// The clients' ids of the follow-ups the turn live for `session_id` on
+    /// this instance took in.
+    pub fn follow_ups(&self, session_id: &str) -> Vec<String> {
+        let turns = self.turns.lock();
+        turns
+            .get(session_id)
+            .map(|entry| entry.heard.ids())
+            .unwrap_or_default()
     }
 
     /// Once the turn live now for `session_id` on this instance ends: at
@@ -534,14 +597,19 @@ impl LiveTurns {
 pub struct TurnWatch {
     cancel: CancellationToken,
     answered: Arc<AtomicBool>,
+    untaken: Untaken,
     desk: Option<Arc<DeskLive>>,
 }
 
 impl TurnWatch {
     /// Notes `event`; the Desk turn's card when it changed.
     fn note(&self, event: &ProgressEvent) -> Option<ProgressEvent> {
-        if matches!(event, ProgressEvent::AnswerSettled) {
-            self.answered.store(true, Ordering::Release);
+        match event {
+            ProgressEvent::AnswerSettled => self.answered.store(true, Ordering::Release),
+            ProgressEvent::InjectedMessage { count } => self
+                .untaken
+                .took(usize::try_from(*count).unwrap_or(usize::MAX)),
+            _ => {}
         }
         let desk = self.desk.as_ref()?;
         let mut mirror = desk.mirror.lock();
@@ -605,8 +673,14 @@ impl LiveTurn {
         TurnWatch {
             cancel: self.entry.cancel.clone(),
             answered: Arc::clone(&self.entry.answered),
+            untaken: self.entry.untaken.clone(),
             desk: self.entry.desk.clone(),
         }
+    }
+
+    /// The person's follow-ups the turn hasn't taken into its run yet.
+    pub fn untaken(&self) -> Untaken {
+        self.entry.untaken.clone()
     }
 
     /// Also answer to `session_id` — the successor a rollover moved the turn
@@ -946,6 +1020,81 @@ mod tests {
         assert!(heard.take().is_empty(), "taken once");
     }
 
+    /// One sent again under its id is the message the turn has, which it is
+    /// known to have before it can act on it; one with no id is always new.
+    #[tokio::test]
+    async fn a_follow_up_sent_again_under_its_id_reaches_the_turn_once() {
+        let turns = LiveTurns::new("allan");
+        let (turn, mut inbox) = begin(&turns, "s1").await;
+        let named = |id: Option<&str>| {
+            Control::from(TurnControl::FollowUp {
+                text: "don't merge that".into(),
+                user: "u1".into(),
+                place: None,
+                queue: false,
+                id: id.map(str::to_string),
+            })
+        };
+        assert!(turns.follow_ups("s1").is_empty());
+        for id in [Some("c-1"), Some("c-1"), None, None, Some("c-2")] {
+            assert_eq!(turns.apply("s1", named(id)).await, Applied::Injected);
+        }
+        assert_eq!(turns.follow_ups("s1"), ["c-1", "c-2"]);
+        assert_eq!(turn.untaken().waiting().len(), 4, "it waits once too");
+        let given = std::iter::from_fn(|| inbox.rx.try_recv().ok()).count();
+        assert_eq!(given, 4);
+        drop(turn);
+        assert!(turns.follow_ups("s1").is_empty(), "gone with the turn");
+    }
+
+    /// A person's follow-up waits on the turn from when it is handed to it
+    /// until the run says it took it in, oldest first; the hub's own
+    /// injections never wait.
+    #[tokio::test]
+    async fn a_follow_up_waits_on_the_turn_until_its_run_takes_it_in() {
+        let turns = LiveTurns::new("agent");
+        let (turn, _inbox) = begin(&turns, "s1").await;
+        let untaken = turn.untaken();
+        for text in ["first", "second"] {
+            assert_eq!(turns.apply("s1", follow_up(text)).await, Applied::Injected);
+        }
+        turns
+            .apply(
+                "s1",
+                Control::Inject(InjectedMessage::UserMessage {
+                    text: "job finished".into(),
+                    user: "system".into(),
+                    external_id: None,
+                }),
+            )
+            .await;
+        let texts = |u: &Untaken| u.waiting().into_iter().map(|h| h.text).collect::<Vec<_>>();
+        assert_eq!(texts(&untaken), ["first", "second"]);
+        assert!(
+            !turn.is_cancelled(),
+            "what the person writes never stops it"
+        );
+
+        turn.watch()
+            .note(&ProgressEvent::InjectedMessage { count: 1 });
+        assert_eq!(texts(&untaken), ["second"]);
+        turn.watch()
+            .note(&ProgressEvent::InjectedMessage { count: 2 });
+        assert!(untaken.waiting().is_empty());
+        assert_eq!(
+            turns.apply("s1", follow_up("third")).await,
+            Applied::Injected
+        );
+        assert_eq!(
+            texts(&untaken),
+            ["third"],
+            "the hub's own was taken with it"
+        );
+        turn.watch()
+            .note(&ProgressEvent::InjectedMessage { count: 5 });
+        assert!(untaken.waiting().is_empty(), "never more than waits");
+    }
+
     /// The session's turn is held until what a turn left of its follow-ups
     /// is kept, once something undertook to keep it; otherwise not at all.
     #[tokio::test]
@@ -989,6 +1138,20 @@ mod tests {
         );
         drop(turn);
         assert_eq!(offered.await.unwrap(), Applied::NotLive);
+    }
+
+    #[tokio::test]
+    async fn the_hub_s_own_note_after_the_answer_never_winds_the_turn_up() {
+        let turns = LiveTurns::new("allan");
+        let (turn, _inbox) = begin(&turns, "s1").await;
+        turn.watch().note(&ProgressEvent::AnswerSettled);
+        let note = Control::Inject(InjectedMessage::UserMessage {
+            text: "replied quickly".into(),
+            user: "system".into(),
+            external_id: None,
+        });
+        assert_eq!(turns.apply("s1", note).await, Applied::NotLive);
+        assert!(!turn.is_cancelled());
     }
 
     #[tokio::test]

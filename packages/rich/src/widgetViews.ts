@@ -16,7 +16,7 @@ import {
   type FlowSpec,
   type InlineTableSpec,
 } from "./spec";
-import { toneOf, viewColumns, type FeedFrame, type WidgetTone, type WidgetView } from "./widget";
+import { toneOf, viewColumns, WIDGET_TONES, type FeedFrame, type WidgetTone, type WidgetView } from "./widget";
 
 export const MAX_LIST = 50;
 
@@ -37,6 +37,68 @@ export interface ChipShown {
   tone: WidgetTone;
 }
 
+export interface AgendaRow {
+  time: string;
+  title: string;
+  label?: string;
+  /** Its calendar colour slot, 1–8, or null for the accent. */
+  colour: number | null;
+  past: boolean;
+}
+
+export interface AgendaDay {
+  /** The day, YYYY-MM-DD. */
+  day: string;
+  name: string;
+  rows: AgendaRow[];
+}
+
+export interface TimelineSpan {
+  /** Where it sits on the axis, in percent. */
+  left: number;
+  width: number;
+  tone: WidgetTone;
+  said: string;
+}
+
+export interface TimelineLane {
+  key: string;
+  label: string;
+  link?: string;
+  spans: TimelineSpan[];
+}
+
+export interface TimelineTick {
+  time: string;
+  left: number;
+}
+
+export interface LegendKey {
+  state: string;
+  tone: WidgetTone;
+}
+
+export interface LogEntry {
+  time: string;
+  text: string;
+  who?: string;
+  detail?: string;
+  tone: WidgetTone;
+  link?: string;
+}
+
+export interface LogDay {
+  day: string;
+  name: string;
+  entries: LogEntry[];
+}
+
+/** When a timed view is drawn: the instant and the viewer's time zone. */
+export interface Moment {
+  now: number;
+  zone: string;
+}
+
 export type Shown =
   | { kind: "waiting" }
   | { kind: "missing"; column: string }
@@ -49,7 +111,10 @@ export type Shown =
   | { kind: "bars"; bars: BarShown[]; note?: string }
   | { kind: "chips"; chips: ChipShown[]; note?: string }
   | { kind: "text"; text: string }
-  | { kind: "diagram"; spec: FlowSpec; note?: string };
+  | { kind: "diagram"; spec: FlowSpec; note?: string }
+  | { kind: "agenda"; days: AgendaDay[]; next?: string; note?: string }
+  | { kind: "timeline"; lanes: TimelineLane[]; ticks: TimelineTick[]; now: string; legend: LegendKey[]; note?: string }
+  | { kind: "log"; days: LogDay[]; filters?: string[]; note?: string };
 
 type Row = (key: string) => Cell;
 
@@ -69,8 +134,8 @@ const text = (cell: Cell, unit?: string): string => {
   return cell;
 };
 
-const firstOf = (rows: readonly Row[], cap: number, what: string): string | undefined =>
-  rows.length > cap ? `Showing the first ${cap} ${what}.` : undefined;
+const firstOf = (all: readonly unknown[], cap: number, what: string): string | undefined =>
+  all.length > cap ? `Showing the first ${cap} ${what}.` : undefined;
 
 function stat(view: Extract<WidgetView, { kind: "stat" }>, row: Row): StatShown {
   const delta = view.delta === undefined ? null : row(view.delta);
@@ -228,9 +293,298 @@ function flow(view: Extract<WidgetView, { kind: "flow" }>, rows: readonly Row[])
   return diagram(nodes, edges, edges.length < linked.length ? `Showing the first ${edges.length} links.` : undefined);
 }
 
+const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
+export const MINUTE_MS = 60_000;
+
+/** A date cell as an instant: an ISO string, or seconds or milliseconds
+ *  since 1970 as the hub reads them. */
+const instant = (cell: Cell): number | null => {
+  if (typeof cell === "number" && Number.isFinite(cell)) return Math.abs(cell) >= 1e11 ? cell : cell * 1000;
+  if (typeof cell !== "string") return null;
+  const ms = Date.parse(cell);
+  return Number.isFinite(ms) ? ms : null;
+};
+
+const dayKey = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
+
+const zoned = (zone: string) => {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: zone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+  return (ms: number): { day: string; time: string; hour: number; minute: number } => {
+    const p = Object.fromEntries(parts.formatToParts(ms).map((x) => [x.type, x.value]));
+    return { day: `${p.year}-${p.month}-${p.day}`, time: `${p.hour}:${p.minute}`, hour: Number(p.hour), minute: Number(p.minute) };
+  };
+};
+
+type Local = ReturnType<typeof zoned>;
+
+const SHORT_DAY = new Intl.DateTimeFormat("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" });
+const dayAfter = (day: string, by: number): string => dayKey(Date.parse(`${day}T00:00:00Z`) + by * DAY_MS);
+const nextDay = (day: string): string => dayAfter(day, 1);
+
+/** "Today", "Tomorrow", "Yesterday", else "Mon 21 Dec". */
+const dayName = (day: string, today: string): string =>
+  day === today
+    ? "Today"
+    : day === nextDay(today)
+      ? "Tomorrow"
+      : day === dayAfter(today, -1)
+        ? "Yesterday"
+        : SHORT_DAY.format(Date.parse(`${day}T00:00:00Z`)).replace(/,/g, "");
+
+interface Happening {
+  start: number;
+  end: number;
+  allDay: boolean;
+  /** Its first day, YYYY-MM-DD; an all-day event's floating. */
+  first: string;
+  title: string;
+  label?: string;
+  colour: number | null;
+}
+
+const minutes = (n: number): string => `${n} minute${n === 1 ? "" : "s"}`;
+
+function agenda(view: Extract<WidgetView, { kind: "agenda" }>, rows: readonly Row[], at: Moment): Shown {
+  const local = zoned(at.zone);
+  const today = local(at.now).day;
+  const happenings = rows.flatMap((row): Happening[] => {
+    const start = instant(row(view.start));
+    const title = row(view.title);
+    if (start === null || title === null) return [];
+    const allDay = view.all_day !== undefined && row(view.all_day) === true;
+    const given = view.end === undefined ? null : instant(row(view.end));
+    const end = given !== null && given > start ? given : start + (allDay ? DAY_MS : 0);
+    const colour = view.colour === undefined ? null : toNumber(row(view.colour));
+    const label = view.label === undefined ? null : row(view.label);
+    return [
+      {
+        start,
+        end,
+        allDay,
+        first: allDay ? dayKey(start) : local(start).day,
+        title: text(title),
+        ...(label === null ? {} : { label: text(label) }),
+        colour: colour !== null && Number.isInteger(colour) && colour >= 1 && colour <= 8 ? colour : null,
+      },
+    ];
+  });
+  if (happenings.length === 0) return { kind: "empty" };
+  const over = (h: Happening): boolean => (h.allDay ? dayKey(h.end) <= today : h.end <= at.now);
+  const dayOf = (h: Happening): string => (h.first < today && !over(h) ? today : h.first);
+  const ordered = [...happenings].sort(
+    (a, b) =>
+      dayOf(a).localeCompare(dayOf(b)) || Number(b.allDay) - Number(a.allDay) || a.start - b.start || a.title.localeCompare(b.title),
+  );
+  const taken = ordered.slice(0, MAX_LIST);
+  const nameOf = (day: string): string => dayName(day, today);
+  const days = taken.reduce<AgendaDay[]>((grouped, h) => {
+    const day = dayOf(h);
+    const row: AgendaRow = {
+      time: h.allDay ? "All day" : h.end > h.start ? `${local(h.start).time}–${local(h.end).time}` : local(h.start).time,
+      title: h.title,
+      ...(h.label === undefined ? {} : { label: h.label }),
+      colour: h.colour,
+      past: over(h),
+    };
+    const last = grouped[grouped.length - 1];
+    return last?.day === day ? [...grouped.slice(0, -1), { ...last, rows: [...last.rows, row] }] : [...grouped, { day, name: nameOf(day), rows: [row] }];
+  }, []);
+  const timed = ordered.filter((h) => !h.allDay);
+  const coming = timed.find((h) => h.start > at.now);
+  const note = firstOf(rows, MAX_LIST, "events");
+  return { kind: "agenda", days, ...(coming ? { next: nextLine(coming, timed, at, local, today, nameOf) } : {}), ...(note ? { note } : {}) };
+}
+
+function nextLine(
+  next: Happening,
+  timed: readonly Happening[],
+  at: Moment,
+  local: Local,
+  today: string,
+  nameOf: (day: string) => string,
+): string {
+  const { day, time } = local(next.start);
+  const when = day === today ? `at ${time}` : `${day === nextDay(today) ? "tomorrow" : `on ${nameOf(day)}`} at ${time}`;
+  const wait = Math.ceil((next.start - at.now) / MINUTE_MS);
+  const soon = wait <= 60 ? `, in ${minutes(wait)}` : "";
+  const clash = timed.find((h) => h !== next && h.start < next.end && h.end > next.start);
+  const overlap = clash ? ` It overlaps ${clash.title} by ${minutes(Math.round((Math.min(clash.end, next.end) - Math.max(clash.start, next.start)) / MINUTE_MS))}.` : "";
+  return `Next: ${next.title} ${when}${soon}.${overlap}`;
+}
+
+/** The start of the local clock hour `ms` is in. Subtracted rather than
+ *  set, so the hour a clock change repeats is never taken for the other. */
+const hourOf = (local: Local, ms: number): number => ms - local(ms).minute * MINUTE_MS - (((ms % MINUTE_MS) + MINUTE_MS) % MINUTE_MS);
+
+const nextHour = (local: Local, ms: number): number => hourOf(local, ms + HOUR_MS + HOUR_MS / 2);
+
+/** The first instant of the local day `ms` is in: its earliest whole hour
+ *  still on that day. */
+const midnightOf = (local: Local, ms: number): number => {
+  const day = local(ms).day;
+  const earlier = (hour: number): number => {
+    const before = hourOf(local, hour - 1);
+    return local(before).day === day ? earlier(before) : hour;
+  };
+  return earlier(hourOf(local, ms));
+};
+
+/** Each local whole hour from `from`, itself one, up to `to`. */
+const hoursFrom = (local: Local, from: number, to: number): number[] => (from > to ? [] : [from, ...hoursFrom(local, nextHour(local, from), to)]);
+
+const LINK = /^(?:desk|https?):/i;
+
+const linkOf = (cell: Cell): string | undefined => (typeof cell === "string" && LINK.test(cell.trim()) ? cell.trim() : undefined);
+
+const MIN_WIDTH = 0.6;
+
+interface Stretch {
+  lane: string;
+  label: string;
+  link?: string;
+  from: number;
+  to: number;
+  running: boolean;
+  state?: string;
+  tone: WidgetTone;
+}
+
+/** Today in the viewer's zone, from the hour its first stretch began (never
+ *  before midnight) to now: one lane per `lane`, those still running first,
+ *  then the latest; a tick on each even local hour; a legend of its states
+ *  in the order of their tones, so it never reorders as lanes do. */
+function timeline(view: Extract<WidgetView, { kind: "timeline" }>, rows: readonly Row[], at: Moment): Shown {
+  const local = zoned(at.zone);
+  const midnight = midnightOf(local, at.now);
+  const stretches = rows.flatMap((row): Stretch[] => {
+    const lane = row(view.lane);
+    const start = instant(row(view.from));
+    if (lane === null || start === null) return [];
+    const end = view.to === undefined ? null : instant(row(view.to));
+    const running = end === null;
+    const from = Math.max(start, midnight);
+    const to = Math.min(end ?? at.now, at.now);
+    if (to < midnight || from > at.now) return [];
+    const label = view.label === undefined ? null : row(view.label);
+    const state = view.state === undefined ? null : row(view.state);
+    const link = view.link === undefined ? undefined : linkOf(row(view.link));
+    return [
+      {
+        lane: text(lane),
+        label: text(label ?? lane),
+        ...(link ? { link } : {}),
+        from,
+        to: Math.max(from, to),
+        running,
+        ...(state === null ? {} : { state: text(state) }),
+        tone: view.tone === undefined ? "default" : toneOf(row(view.tone)),
+      },
+    ];
+  });
+  if (stretches.length === 0) return { kind: "empty" };
+  const start = Math.min(Math.max(hourOf(local, Math.min(...stretches.map((s) => s.from))), midnight), at.now - MINUTE_MS);
+  const length = at.now - start;
+  const place = (s: Stretch): TimelineSpan => {
+    const from = Math.max(s.from, start);
+    const width = Math.max(MIN_WIDTH, ((Math.max(s.to, from) - from) / length) * 100);
+    const times = `${local(s.from).time}–${s.running ? "now" : local(s.to).time}`;
+    return {
+      left: Math.min(((from - start) / length) * 100, 100 - width),
+      width,
+      tone: s.tone,
+      said: s.state === undefined ? times : `${s.state} ${times}`,
+    };
+  };
+  const lanes = [...new Set(stretches.map((s) => s.lane))].map((key) => {
+    const own = stretches.filter((s) => s.lane === key);
+    return { key, own, running: own.some((s) => s.running), last: Math.max(...own.map((s) => s.to)) };
+  });
+  const ordered = [...lanes].sort((a, b) => Number(b.running) - Number(a.running) || b.last - a.last || a.key.localeCompare(b.key));
+  const taken = ordered.slice(0, MAX_LIST);
+  const ticks = hoursFrom(local, hourOf(local, start) < start ? nextHour(local, start) : start, at.now)
+    .filter((t) => local(t).hour % 2 === 0)
+    .map((t) => ({ time: local(t).time, left: ((t - start) / length) * 100 }));
+  const legend = taken
+    .flatMap((l) => l.own)
+    .flatMap((s): LegendKey[] => (s.state === undefined ? [] : [{ state: s.state, tone: s.tone }]))
+    .filter((k, i, all) => all.findIndex((o) => o.state === k.state) === i)
+    .sort((a, b) => WIDGET_TONES.indexOf(a.tone) - WIDGET_TONES.indexOf(b.tone) || a.state.localeCompare(b.state));
+  const note = firstOf(ordered, MAX_LIST, "lanes");
+  return {
+    kind: "timeline",
+    lanes: taken.map(({ key, own }) => {
+      const link = own.find((s) => s.link)?.link;
+      return {
+        key,
+        label: own[0].label,
+        ...(link ? { link } : {}),
+        spans: [...own].sort((a, b) => a.from - b.from).map(place),
+      };
+    }),
+    ticks,
+    now: local(at.now).time,
+    legend,
+    ...(note ? { note } : {}),
+  };
+}
+
+/** Its entries newest first, under a heading for each day in the viewer's
+ *  zone, only those under `filter` when one is picked. */
+function log(view: Extract<WidgetView, { kind: "log" }>, rows: readonly Row[], at: Moment, filter: string | null): Shown {
+  const local = zoned(at.zone);
+  const today = local(at.now).day;
+  const picked = filter !== null && view.filter !== undefined && view.filters?.includes(filter) ? { key: view.filter, label: filter } : null;
+  const entries = rows
+    .flatMap((row) => {
+      const when = instant(row(view.at));
+      const said = row(view.text);
+      if (when === null || said === null) return [];
+      if (picked && row(picked.key) !== picked.label) return [];
+      return [{ when, row, said }];
+    })
+    .sort((a, b) => b.when - a.when);
+  const taken = entries.slice(0, MAX_LIST);
+  const days = taken.reduce<LogDay[]>((grouped, { when, row, said }) => {
+    const { day, time } = local(when);
+    const who = view.who === undefined ? null : row(view.who);
+    const detail = view.detail === undefined ? null : row(view.detail);
+    const link = view.link === undefined ? undefined : linkOf(row(view.link));
+    const entry: LogEntry = {
+      time,
+      text: text(said),
+      ...(who === null ? {} : { who: text(who) }),
+      ...(detail === null ? {} : { detail: text(detail) }),
+      tone: view.tone === undefined ? "default" : toneOf(row(view.tone)),
+      ...(link ? { link } : {}),
+    };
+    const last = grouped[grouped.length - 1];
+    return last?.day === day ? [...grouped.slice(0, -1), { ...last, entries: [...last.entries, entry] }] : [...grouped, { day, name: dayName(day, today), entries: [entry] }];
+  }, []);
+  const note = firstOf(entries, MAX_LIST, "entries");
+  return { kind: "log", days, ...(view.filters ? { filters: view.filters } : {}), ...(note ? { note } : {}) };
+}
+
+export const viewerZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone;
+
 /** What `view` shows of `frame`: nothing while it has no data, which column
- *  it lacks when its feed no longer gives one, else what to draw. */
-export function showPart(view: WidgetView, frame: FeedFrame | undefined): Shown {
+ *  it lacks when its feed no longer gives one, else what to draw. An agenda
+ *  and a timeline are drawn as of `at`, a log under `filter` when it offers
+ *  that one. */
+export function showPart(
+  view: WidgetView,
+  frame: FeedFrame | undefined,
+  at: Moment = { now: Date.now(), zone: viewerZone() },
+  filter: string | null = null,
+): Shown {
   if (view.kind === "custom") return { kind: "custom", html: view.html };
   if (!frame) return { kind: "waiting" };
   const missing = viewColumns(view).find((key) => !frame.columns.some((c) => c.key === key));
@@ -256,5 +610,11 @@ export function showPart(view: WidgetView, frame: FeedFrame | undefined): Shown 
       return stages(view, rows);
     case "flow":
       return flow(view, rows);
+    case "agenda":
+      return agenda(view, rows, at);
+    case "timeline":
+      return timeline(view, rows, at);
+    case "log":
+      return log(view, rows, at, filter);
   }
 }

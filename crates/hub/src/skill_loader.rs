@@ -3636,6 +3636,33 @@ fn load_grafana_from_vault(
     })
 }
 
+/// The bank connections in `store`, read as whoever calls.
+fn bank_skill(
+    store: Arc<dyn workforce_common::settings::SecretStore>,
+) -> workforce_skills::adapters::bank::BankSkill {
+    use workforce_skills::adapters::bank::{banksync, BankSkill};
+    let selector = selector(store.as_ref(), "bank", "skills/bank/default_workspace");
+    BankSkill::with_store(store, selector, banksync::API)
+}
+
+/// Every account of the caller's bank connections, as `service` reads
+/// them: what they may tick for a skill of theirs to read.
+pub(crate) async fn bank_choices(
+    service: &AgentService,
+) -> Vec<workforce_skills::adapters::bank::tools::Choice> {
+    match service.vault.as_ref() {
+        Some(vault) => {
+            bank_skill(layered_user_store(
+                Arc::clone(vault),
+                service.global_vault.clone(),
+            ))
+            .choices()
+            .await
+        }
+        None => Vec::new(),
+    }
+}
+
 /// The person's bank connections, read as whoever calls: nothing to load
 /// when the caller has none and none is shared.
 fn load_bank_from_vault(
@@ -3643,14 +3670,13 @@ fn load_bank_from_vault(
     global_vault: Option<Arc<Vault>>,
     registry: &ToolRegistry,
 ) -> eyre::Result<SkillLoadResult> {
-    use workforce_skills::adapters::bank::{banksync, BankSkill};
+    use workforce_skills::adapters::bank::BankSkill;
     let store = layered_user_store(vault, global_vault);
     let paths = BankSkill::instance_paths();
     if paths.names(store.as_ref()).is_empty() {
         eyre::bail!("No bank connections. Set one up with connections.setup {{service: 'bank'}}.");
     }
-    let selector = selector(store.as_ref(), "bank", "skills/bank/default_workspace");
-    let skill = BankSkill::with_store(store, selector, banksync::API);
+    let skill = bank_skill(store);
     registry.set_instance_source("bank", skill.instance_source());
     let names: Vec<String> = skill
         .tools()

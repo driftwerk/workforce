@@ -14,6 +14,7 @@ use chrono::{DateTime, Utc};
 use eyre::Result;
 use uuid::Uuid;
 use workforce_agent::security::external_content::{unfenced, unfenced_from_last};
+use workforce_desk::phone::speaking;
 
 use super::{beyond_title, blank, clip, fenced, first_line, handle, line, Told, TEXT_MAX};
 use crate::boss::person::{self, Via};
@@ -21,6 +22,7 @@ use crate::boss::store::{
     BossStore, Conversation, Holder, ItemKind, ItemState, NewNotice, Notice, NoticeKind,
     NoticeState, WorkItem,
 };
+use crate::desk_crew::deliver::phone_of;
 
 /// What an ask's `source` starts with, before its notice's key.
 const SOURCE: &str = "asked:";
@@ -51,6 +53,12 @@ pub fn thread(ask: &WorkItem) -> Option<String> {
         .as_deref()
         .and_then(|s| s.strip_prefix(SOURCE))
         .and_then(person::thread_of)
+}
+
+/// The phone the words of `ask` came from, if one.
+fn phone(ask: &WorkItem) -> Option<Uuid> {
+    let dedupe = ask.source.as_deref()?.strip_prefix(SOURCE)?;
+    Via::of_dedupe(dedupe).and_then(|(_, id)| phone_of(id))
 }
 
 /// The person's own words of `text`, their notice's: the message of the DM
@@ -334,7 +342,8 @@ pub async fn tell_carried(
     {
         let Some(at) = item.carry_at else { continue };
         let notice = stalled(&item).then(|| carry_notice(&item, at));
-        match store.fire_carry(item.id, at, notice.as_ref()).await {
+        let fired = store.fire_carry(item.id, at, notice.as_ref());
+        match speaking(phone(&item), fired).await {
             Ok(Some(seq)) => told.told.push((item.acting(), seq)),
             Ok(None) => {}
             Err(e) => {

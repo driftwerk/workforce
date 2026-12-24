@@ -107,7 +107,7 @@ Each guarantee links to the test or audit-log query that verifies it.
 ### 4.9 A client cannot choose the address its per-IP limits key on
 
 - Forwarded addresses are read only from a direct peer in `[gateway] trusted_proxies`. `X-Forwarded-For` is walked right to left past trusted hops, so a client-sent leftmost entry never wins. A `/0` entry is refused at config load. A configured `client_address_header` is likewise read only from a trusted peer. A forwarded loopback or unspecified address is never believed, so a forged one cannot reach the limiters' loopback exemption, and IPv6 clients are limited per `/64` so one client cannot spread its attempts across its own addresses.
-- **Verified by:** `crates/hub/src/trusted_proxy.rs::tests::*`, `crates/common/src/settings.rs::gateway_forwarding_tests::*`.
+- **Verified by:** `crates/client-address/src/lib.rs::tests::*`, `crates/common/src/settings.rs::gateway_forwarding_tests::*`.
 
 ## 5. Operator responsibilities (out of scope for code)
 

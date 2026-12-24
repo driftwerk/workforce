@@ -20,6 +20,7 @@ members = [
     "crates/distributed",
     "crates/pairing",
     "crates/phone-link",
+    "crates/phone-relay",
     "crates/identity",
     "crates/permissions",
     "crates/projects",
@@ -29,6 +30,7 @@ members = [
     "crates/desk",
     "crates/gateway-client",
     "crates/cli",
+    "crates/client-address",
     "crates/codebase-knowledge",
     "crates/knowledge-service",
     "crates/local-mcp",
@@ -192,6 +194,7 @@ workforce-sift = { path = "crates/sift" }
 workforce-agent = { path = "crates/agent-runtime" }
 workforce-gateway-client = { path = "crates/gateway-client" }
 workforce-pairing = { path = "crates/pairing" }
+workforce-client-address = { path = "crates/client-address" }
 workforce-phone-link = { path = "crates/phone-link" }
 workforce-projects = { path = "crates/projects" }
 workforce-worker = { path = "crates/worker" }
