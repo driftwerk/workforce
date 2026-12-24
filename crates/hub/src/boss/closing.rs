@@ -291,6 +291,15 @@ impl BossTurn {
         (!words.is_empty()).then(|| words.join("\n\n"))
     }
 
+    /// Whether it was given the person's words in the follow-up known as
+    /// `follow_up`, or at its start when that is `None`.
+    fn given_words(&self, follow_up: Option<&str>) -> bool {
+        self.heard
+            .lock()
+            .iter()
+            .any(|h| h.follow_up.as_deref() == follow_up)
+    }
+
     /// Notes the person's words in `given`, given to it in the follow-up
     /// `follow_up` names or at its start, where it answers them, and
     /// whether it carries a notice that matters.
@@ -475,6 +484,16 @@ pub(crate) fn unanswered(c: &Conversation, owed: &[String]) -> String {
 pub(crate) const UNFINISHED: &str = "I didn't finish answering you: I worked on it but stopped \
      before telling you what I found. It's still on my work list, so I'll come back to it.";
 
+/// Marks `session`'s row `id` as holding the person's words when the boss
+/// turn in scope was given them there: at its start (`follow_up` is `None`)
+/// or in the follow-up known as `follow_up`. No cut to fit a prompt ever
+/// shortens it.
+pub(crate) fn hold_words(session: &mut Session, id: &str, follow_up: Option<&str>) {
+    if super::hands::boss_turn().is_some_and(|turn| turn.given_words(follow_up)) {
+        session.hold_person_words(id);
+    }
+}
+
 /// Weighs the closing words of the turn in scope that `result` left, just
 /// saved last in `session`, as the working note they are ([`note_weight`]).
 pub(crate) fn weigh(session: &mut Session, result: &RunResult) {
@@ -536,6 +555,7 @@ pub(crate) mod tests {
                 dedupe: "a".into(),
                 text: "can you summarise the board?".into(),
                 at: chrono::Utc::now(),
+                digest: None,
             },
             recorded_at: chrono::Utc::now(),
             state: NoticeState::Pending,
@@ -888,6 +908,43 @@ pub(crate) mod tests {
         let (onward, _shown) = mpsc::channel(1);
         let (_, outside) = Hearing::tap(onward);
         outside.caught_up().await;
+    }
+
+    /// The rows that carry the person's words, at a round's start or in a
+    /// follow-up, are held from every cut; a round of notices alone, or a
+    /// row outside a boss turn, is not.
+    #[tokio::test]
+    async fn the_rows_a_round_gave_the_persons_words_in_are_held_from_every_cut() {
+        let held = |turn: Option<Arc<BossTurn>>, follow_up: Option<&'static str>| {
+            crate::boss::hands::within_boss_turn(turn, async move {
+                let mut session = Session::new("desk", "kingsley", "desk");
+                let row = session.add_user_message("the round", follow_up);
+                hold_words(&mut session, &row, follow_up);
+                session.person_words().contains(&row)
+            })
+        };
+        let spoken = || Some(BossTurn::new("c:1".into(), &[notice(NoticeKind::Person)]));
+        assert!(held(spoken(), None).await);
+        assert!(
+            !held(spoken(), Some("f:1")).await,
+            "not given in that follow-up"
+        );
+        assert!(
+            !held(
+                Some(BossTurn::new("c:2".into(), &[notice(NoticeKind::TurnEnd)])),
+                None
+            )
+            .await
+        );
+        assert!(!held(None, None).await, "no boss turn in scope");
+
+        let turn = BossTurn::new("c:3".into(), &[notice(NoticeKind::TurnEnd)]);
+        turn.followed_up("f:1", &[notice(NoticeKind::Person)]);
+        assert!(held(Some(Arc::clone(&turn)), Some("f:1")).await);
+        assert!(
+            !held(Some(turn), None).await,
+            "its start carried notices alone"
+        );
     }
 
     /// Closing words are a working note always, whatever they say: weighed,

@@ -11,9 +11,10 @@ use super::work::asks::ask_handle;
 use crate::desk_surface::CHECK_IN;
 
 /// The most notices one round is given, and the most of their text: the
-/// rest wait for the next round.
+/// rest wait for the next round. A session's turn is its card, so the
+/// bound on their text is a safety net.
 pub const ROUND_NOTICES: usize = 40;
-pub const ROUND_CHARS: usize = 120_000;
+pub const ROUND_CHARS: usize = 48_000;
 
 const HEAD: &str = "[Notices since your last look, oldest first]";
 pub(crate) const AGAIN: &str = "(again: you may have seen this before the last turn ended)";
@@ -126,6 +127,7 @@ mod tests {
                 dedupe: seq.to_string(),
                 text: text.into(),
                 at: Utc.with_ymd_and_hms(2026, 12, 11, 14, 2, 0).unwrap(),
+                digest: None,
             },
             recorded_at: Utc::now(),
             state: NoticeState::Pending,
@@ -148,11 +150,11 @@ mod tests {
             .collect();
         assert_eq!(next_batch(&many), ROUND_NOTICES);
 
-        let long = "x".repeat(50_000);
+        let long = "x".repeat(20_000);
         let heavy: Vec<Notice> = (0..5)
             .map(|i| notice(i, NoticeKind::TurnEnd, &long, 0))
             .collect();
-        assert_eq!(next_batch(&heavy), 2, "120k characters hold two of 50k");
+        assert_eq!(next_batch(&heavy), 2, "48k characters hold two of 20k");
 
         let huge = [notice(0, NoticeKind::TurnEnd, &"x".repeat(200_000), 0)];
         assert_eq!(next_batch(&huge), 1, "one too long for a round still goes");

@@ -785,6 +785,7 @@ async fn the_persons_newer_word_holds_a_send_once_and_is_quoted() {
                 dedupe: "person:1".into(),
                 text: theirs.into(),
                 at: Utc::now(),
+                digest: None,
             })
             .await
             .unwrap();
@@ -1020,6 +1021,7 @@ pub(super) async fn heard(
             dedupe: dedupe.into(),
             text: words.into(),
             at: Utc::now(),
+            digest: None,
         })
         .await
         .unwrap()

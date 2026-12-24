@@ -31,6 +31,7 @@ async fn record(
             dedupe: Uuid::new_v4().to_string(),
             text: text.into(),
             at: Utc::now(),
+            digest: None,
         })
         .await
         .unwrap()
@@ -117,6 +118,7 @@ fn what_the_person_did_elsewhere_holds_only_an_action_on_that() {
             dedupe: "d".into(),
             text: "t".into(),
             at: Utc::now(),
+            digest: None,
         },
         recorded_at: Utc::now(),
         state: NoticeState::Pending,

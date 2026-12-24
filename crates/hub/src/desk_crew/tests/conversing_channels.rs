@@ -57,8 +57,15 @@ async fn said_to(
     panic!("{text:?} was never told")
 }
 
+/// The one child of `main` beside the Watch that stands with channels on.
 async fn child(store: &dyn BossStore, main: &Conversation) -> Conversation {
-    let children = store.children(main.id, true).await.unwrap();
+    let children: Vec<Conversation> = store
+        .children(main.id, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| !c.child.as_ref().is_some_and(|k| k.watch))
+        .collect();
     assert_eq!(children.len(), 1, "{children:?}");
     children.into_iter().next().unwrap()
 }
@@ -542,7 +549,10 @@ async fn main_opens_no_channel_until_the_persons_desk_shows_them() {
         call(&boss, main.id, crate::boss::channels::NAME, open)
             .await
             .unwrap();
-        assert_eq!(store.children(main.id, false).await.unwrap().len(), 1);
+        assert_eq!(
+            child(store.as_ref(), &main).await.child.unwrap().item,
+            Some(goal.id)
+        );
     })
     .await;
 }
@@ -671,6 +681,7 @@ async fn desk_lists_opens_and_stops_only_the_callers_own_channels() {
                 dedupe: "dm:running".into(),
                 text: "Carry on with the export.".into(),
                 at: chrono::Utc::now(),
+                digest: None,
             })
             .await
             .unwrap()

@@ -556,12 +556,15 @@ pub(crate) fn keep_heard(
     desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
 ) {
     for follow_up in heard {
-        session.add_user_message_with_trust(
+        let row = session.add_user_message_with_trust(
             &follow_up.text,
             follow_up.external_id.as_deref(),
             None,
             trust_level,
         );
+        if let Some(external_id) = follow_up.external_id.as_deref() {
+            crate::boss::closing::hold_words(session, &row, Some(external_id));
+        }
         if let Some(said) = session.messages.last_mut() {
             said.timestamp = follow_up.at;
             said.desk = desk.map(|desk| workforce_common::channels::desk::DeskMark {
