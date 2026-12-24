@@ -585,21 +585,9 @@ async fn a_plans_card_in_the_boss_dm_is_its_items_card() {
 
 /// A phone of `person`'s, connected, that may not run things.
 async fn connected(d: &Desk, person: &str) -> workforce_desk::phone::Phone {
-    use workforce_phone_link::{LinkKeys, Secret};
-    let store = d.store();
-    let secret = Secret::generate();
-    let offer = store.phone_offer_put(person, &secret).await.unwrap().id;
-    store.phone_offer_claim(offer).await.unwrap();
-    let new = workforce_desk::phone_store::NewPhone {
-        name: "Pocket".into(),
-        link_key: LinkKeys::generate().unwrap().public(),
-        approval_key: None,
-        pass: Secret::generate(),
-        may_run: false,
-    };
-    let phone = store.phone_pair(person, offer, &new).await.unwrap();
+    let phone = workforce_desk::phone_store::testing::paired(d.store(), person, false).await;
     let holds: workforce_desk::phone::HoldsHub = Arc::new(|_: &str| Ok(true));
-    workforce_desk::phone::Phone::connect(d.clone(), phone.unwrap().id, holds)
+    workforce_desk::phone::Phone::connect(d.clone(), phone.id, holds)
         .await
         .unwrap()
 }

@@ -4,8 +4,8 @@
 //! Every copy of a hub has the same room, and the relay gives it to whoever
 //! came last. So one copy at a time dials, by a lease in Postgres
 //! ([`lease`]). It dials only while there is a reason: a phone paired, one
-//! removed that can still be told, or a pass the relay has yet to forget.
-//! With no relay in the settings nothing here runs.
+//! removed that can still be told, a pass the relay has yet to forget, or an
+//! offer to pair one. With no relay in the settings nothing here runs.
 
 mod awake;
 mod lease;
@@ -32,7 +32,7 @@ use workforce_desk::DeskStore;
 use workforce_phone_link::envelope::{Reason, RelayAddress};
 
 use self::lease::Lease;
-use super::keys::HubKeys;
+use super::keys::{HubKeys, Kept};
 use super::DeskPhones;
 
 /// How long a connection lasts before the one after it is dialed as if none
@@ -83,30 +83,50 @@ enum Over {
     Closed(Reason),
 }
 
-/// Holds the connection to the relay in `config`, if it names one, for as
-/// long as there is a phone to come through it.
-pub(crate) fn start(phones: Arc<DeskPhones>, config: &DeskPhonesConfig, cancel: CancellationToken) {
-    let Some(relay) = &config.relay else {
-        return;
-    };
-    match relay.parse() {
-        Ok(relay) => {
-            let link = Link {
-                phones,
-                relay,
-                timing: Timing::default(),
-                wall: SystemTime::now,
-                #[cfg(test)]
-                dialed_at: None,
-            };
-            tokio::spawn(link.run(cancel));
+impl Over {
+    /// What a person is told is wrong with the connection, if anything is.
+    fn wrong(self) -> Option<String> {
+        match self {
+            Self::NoKeys => Some("noKeys".into()),
+            Self::Closed(reason) => Some(named(reason)),
+            Self::Elsewhere | Self::Slept | Self::Stopping => None,
         }
+    }
+}
+
+/// `reason` as the relay writes it.
+fn named(reason: Reason) -> String {
+    serde_json::to_value(reason)
+        .ok()
+        .and_then(|name| name.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// The relay `config` names, if it does and it can be one.
+pub(crate) fn relay_of(config: &DeskPhonesConfig) -> Option<RelayAddress> {
+    match config.relay.as_deref()?.parse() {
+        Ok(relay) => Some(relay),
         Err(why) => {
             tracing::error!(
                 "[desk.phones] relay can't be used, so no phone reaches this hub: {why}"
             );
+            None
         }
     }
+}
+
+/// Holds the connection to `relay` for as long as there is a phone to come
+/// through it.
+pub(crate) fn start(phones: Arc<DeskPhones>, relay: RelayAddress, cancel: CancellationToken) {
+    let link = Link {
+        phones,
+        relay,
+        timing: Timing::default(),
+        wall: SystemTime::now,
+        #[cfg(test)]
+        dialed_at: None,
+    };
+    tokio::spawn(link.run(cancel));
 }
 
 impl Link {
@@ -160,20 +180,27 @@ impl Link {
                 () = cancel.cancelled() => Over::Stopping,
             }
         };
-        let over = self.connect(passes, stop).await;
-        lease.give_up().await;
+        let over = match self.store().phone_pairings_left(copy, None).await {
+            Ok(()) => self.connect(copy, passes, stop).await,
+            Err(why) => {
+                tracing::warn!(error = %format!("{why:#}"), "what an earlier connection left couldn't be ended");
+                Over::Closed(Reason::Unavailable)
+            }
+        };
+        lease.give_up(over.wrong().as_deref()).await;
         over
     }
 
     async fn connect(
         &self,
+        copy: Uuid,
         passes: watch::Receiver<Passes>,
         stop: impl std::future::Future<Output = Over>,
     ) -> Over {
         let keys = match self.phones.state.vault.as_deref().map(HubKeys::kept) {
-            Some(Ok(Some(keys))) => keys,
-            Some(Ok(None)) | None => {
-                tracing::error!("phones are paired, but this hub's keys for them are gone from its vault: put the vault back, or pair them again");
+            Some(Ok(Kept::Keys(keys))) => keys,
+            Some(Ok(Kept::Nothing | Kept::Unreadable)) | None => {
+                tracing::error!("phones are paired, but this hub's keys for them are gone from its vault, or can't be read: put the vault back, or pair them again");
                 return Over::NoKeys;
             }
             Some(Err(why)) => {
@@ -189,7 +216,10 @@ impl Link {
         match entered {
             Ok((wire, held)) => {
                 tracing::info!(relay = %self.relay, "phones can reach this hub");
-                room::serve(self, Arc::new(keys), wire, held, passes, stop).await
+                if let Err(why) = self.store().phone_link_connected(copy).await {
+                    tracing::warn!(error = %format!("{why:#}"), "Settings doesn't say that the phones' relay is connected");
+                }
+                room::serve(self, copy, Arc::new(keys), wire, held, passes, stop).await
             }
             Err(reason) => Over::Closed(reason),
         }
@@ -227,7 +257,14 @@ fn wait(timing: &Timing, over: Over, tries: u32) -> Duration {
 
 /// Whether there is anything to be connected to the relay for.
 fn wanted(passes: &Passes) -> bool {
-    !passes.wanted.is_empty() || !passes.over.is_empty()
+    let Passes {
+        wanted,
+        over,
+        offers,
+        withdrawn: _,
+        waiting,
+    } = passes;
+    *waiting || !(wanted.is_empty() && over.is_empty() && offers.is_empty())
 }
 
 /// Keeps `read` as what the store says of the phones' passes: at once after

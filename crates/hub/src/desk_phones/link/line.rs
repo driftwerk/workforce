@@ -2,6 +2,7 @@
 //! what it asks until it goes or is let in no longer.
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,9 +12,11 @@ use tokio::time::{interval, timeout, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 use workforce_desk::phone::{Phone, PhoneRefused};
-use workforce_desk::phone_store::Known;
+use workforce_desk::phone_store::{Claimed, Known, OfferState, Waiting};
 use workforce_phone_link::envelope::{ConnectionNo, Reason, CONNECTION_WINDOW};
-use workforce_phone_link::{Admission, Connection, Event, Hello, LinkError, Welcome};
+use workforce_phone_link::{
+    Admission, Connection, Event, Hello, LinkError, Paired, Secret, Welcome, Who,
+};
 
 use super::room::Shared;
 use super::streams::Streams;
@@ -25,6 +28,8 @@ const PROTOCOL: u32 = 1;
 const GREETED_WITHIN: Duration = Duration::from_secs(15);
 /// How long a removed phone has to close, once it was told.
 const TOLD_WITHIN: Duration = Duration::from_secs(10);
+/// How long the relay has to take a new phone's pass.
+const REGISTERED_WITHIN: Duration = Duration::from_secs(30);
 /// How often it is kept that a connected phone is still there.
 const SEEN_EVERY: Duration = Duration::from_secs(5 * 60);
 
@@ -103,6 +108,18 @@ impl Line {
         }
     }
 
+    /// What `answer` comes to, while the phone does nothing but wait.
+    async fn meanwhile<T>(
+        &mut self,
+        link: &mut Connection,
+        answer: impl Future<Output = T>,
+    ) -> Result<T, Reason> {
+        tokio::select! {
+            answer = answer => Ok(answer),
+            event = self.event(link) => Err(event.err().unwrap_or(Reason::Broke)),
+        }
+    }
+
     /// Says `welcome`, and waits until the relay has sent it on.
     async fn turn_away(&mut self, link: &mut Connection, welcome: &Welcome) -> Result<(), Reason> {
         link.welcome(welcome).map_err(broke)?;
@@ -125,33 +142,45 @@ fn broke(why: LinkError) -> Reason {
     Reason::Broke
 }
 
-fn unread(phone: Uuid, why: &eyre::Report) -> Reason {
-    tracing::warn!(%phone, error = %format!("{why:#}"), "a phone that came couldn't be looked up");
+fn unread(id: Uuid, why: &eyre::Report) -> Reason {
+    tracing::warn!(%id, error = %format!("{why:#}"), "a phone that came couldn't be looked up");
     Reason::Unavailable
 }
 
-/// Serves phone `id` until its connection ends: why it did.
-pub(super) async fn serve(shared: Arc<Shared>, id: Uuid, mut line: Line) -> Reason {
-    match answer(&shared, id, &mut line).await {
+/// Serves `who` until its connection ends: why it did.
+pub(super) async fn serve(shared: Arc<Shared>, who: Who, mut line: Line) -> Reason {
+    let answered = match who {
+        Who::Phone(id) => come_back(&shared, id, &mut line).await,
+        Who::Offer(id) => pair(&shared, id, &mut line).await,
+    };
+    match answered {
         Ok(never) => match never {},
         Err(reason) => reason,
     }
 }
 
-async fn answer(shared: &Arc<Shared>, id: Uuid, line: &mut Line) -> Result<Infallible, Reason> {
+/// The link to a phone that is who `admission` says, and what it says first.
+async fn greet(
+    shared: &Shared,
+    admission: &Admission,
+    line: &mut Line,
+) -> Result<(Connection, Event), Reason> {
+    let mut link = Connection::answer(&shared.room, &shared.keys.link, admission).map_err(broke)?;
+    let greeting = timeout(GREETED_WITHIN, line.event(&mut link))
+        .await
+        .map_err(|_| Reason::Quiet)??;
+    Ok((link, greeting))
+}
+
+async fn come_back(shared: &Arc<Shared>, id: Uuid, line: &mut Line) -> Result<Infallible, Reason> {
     let store = shared.phones.desk.store();
     let key = match store.phone(id).await.map_err(|why| unread(id, &why))? {
         Some(Known::Paired(phone)) => phone.link_key,
         Some(Known::Removed { link_key, .. }) => link_key,
         None => return Err(Reason::Refused),
     };
-    let admission = Admission::Paired { phone: id, key };
-    let mut link =
-        Connection::answer(&shared.room, &shared.keys.link, &admission).map_err(broke)?;
-    let greeted = timeout(GREETED_WITHIN, line.event(&mut link))
-        .await
-        .map_err(|_| Reason::Quiet)??;
-    let Event::Greeted(hello) = greeted else {
+    let (mut link, greeting) = greet(shared, &Admission::Paired { phone: id, key }, line).await?;
+    let Event::Greeted(hello) = greeting else {
         return Err(Reason::Broke);
     };
     let phone = match shared.phones.connect(id).await {
@@ -165,14 +194,111 @@ async fn answer(shared: &Arc<Shared>, id: Uuid, line: &mut Line) -> Result<Infal
     }
     let person = phone.standing().await.map_err(refused)?.person;
     let _place = shared.place(person, id).ok_or(Reason::Full)?;
-    let ready = Welcome::Ready {
-        protocol: PROTOCOL,
-        features: Vec::new(),
-        paired: None,
-    };
-    link.welcome(&ready).map_err(broke)?;
+    link.welcome(&ready(None)).map_err(broke)?;
     tracing::info!(phone = %id, "a phone connected");
     carry(shared, &phone, line, &mut link).await
+}
+
+/// Pairs the phone that comes by offer `id`, once its person allows it, and
+/// then serves it. The phone is sent its pass only when the relay has it, and
+/// it is kept that it was sent just before: a phone without that mark surely
+/// never had it.
+async fn pair(shared: &Arc<Shared>, id: Uuid, line: &mut Line) -> Result<Infallible, Reason> {
+    let store = shared.phones.desk.store();
+    let unread = |why: eyre::Report| unread(id, &why);
+    let offer = store.phone_offer(id).await.map_err(unread)?;
+    let key = offer.ok_or(Reason::Refused)?.key;
+    let (mut link, greeting) = greet(shared, &Admission::Offer { offer: id, key }, line).await?;
+    let Event::Introduced {
+        key,
+        introduction,
+        words,
+        hello,
+    } = greeting
+    else {
+        return Err(Reason::Broke);
+    };
+    if let Some(update) = outdated(&hello) {
+        line.turn_away(&mut link, &update).await?;
+        return Err(Reason::Ended);
+    }
+    let waiting = Waiting {
+        name: introduction.name,
+        link_key: key,
+        approval_key: introduction.approval_key,
+        words: words.to_string(),
+    };
+    let claimed = store.phone_offer_claim(shared.copy, id, &waiting).await;
+    let taken = matches!(claimed.map_err(unread)?, Claimed::Taken { .. });
+    let paired = match taken {
+        true => line.meanwhile(&mut link, allowed(shared, id)).await??,
+        false => None,
+    };
+    let Some((phone, pass)) = paired else {
+        line.turn_away(&mut link, &Welcome::Declined).await?;
+        return Err(Reason::Ended);
+    };
+    line.meanwhile(&mut link, registered(shared, phone))
+        .await??;
+    let connected = shared.phones.connect(phone).await.map_err(refused)?;
+    let person = connected.standing().await.map_err(refused)?.person;
+    if !store.phone_given(phone).await.map_err(unread)? {
+        return Err(Reason::Refused);
+    }
+    let welcome = ready(Some(Paired { phone, pass }));
+    let Some(_place) = shared.place(person, phone) else {
+        line.turn_away(&mut link, &welcome).await?;
+        return Err(Reason::Full);
+    };
+    link.welcome(&welcome).map_err(broke)?;
+    tracing::info!(%phone, "a phone was paired");
+    carry(shared, &connected, line, &mut link).await
+}
+
+/// Waits for the person's answer to the phone waiting on offer `id`: the
+/// phone it is now and its pass, or none when it isn't allowed.
+async fn allowed(shared: &Shared, id: Uuid) -> Result<Option<(Uuid, Secret)>, Reason> {
+    let store = shared.phones.desk.store();
+    let mut moved = store.phones_moved();
+    loop {
+        moved.mark_unchanged();
+        match store.phone_offer_state(id).await {
+            Ok(Some((_, OfferState::Waiting { .. }))) => {}
+            Ok(Some((_, OfferState::Allowed { .. }))) => {
+                let pass = Secret::generate();
+                let paired = store.phone_pair(shared.copy, id, &pass).await;
+                return paired
+                    .map(|phone| phone.map(|phone| (phone.id, pass)))
+                    .map_err(|why| unread(id, &why));
+            }
+            Ok(_) => return Ok(None),
+            Err(why) => {
+                tracing::warn!(error = %format!("{why:#}"), "whether a phone is allowed couldn't be read");
+            }
+        }
+        tokio::select! {
+            () = tokio::time::sleep(shared.look_every) => {}
+            _ = moved.changed() => {}
+        }
+    }
+}
+
+/// Waits until the relay lets `phone` in by its pass.
+async fn registered(shared: &Shared, phone: Uuid) -> Result<(), Reason> {
+    let mut held = shared.held.subscribe();
+    let held = held.wait_for(|held| held.contains(&Who::Phone(phone)));
+    match timeout(REGISTERED_WITHIN, held).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(_)) | Err(_) => Err(Reason::Unavailable),
+    }
+}
+
+fn ready(paired: Option<Paired>) -> Welcome {
+    Welcome::Ready {
+        protocol: PROTOCOL,
+        features: Vec::new(),
+        paired,
+    }
 }
 
 /// What a phone whose requests this hub doesn't know is told.

@@ -20,7 +20,7 @@ use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::MessageRole;
 use workforce_common::settings::{AccessMode, AgentAccessConfig};
 use workforce_desk::floor::DecideRef;
-use workforce_desk::phone_store::NewPhone;
+use workforce_desk::phone_store::{testing, NewPhone};
 use workforce_desk::store::build_pool;
 use workforce_identity::types::{Identity, IdentityRole, IdentityStatus};
 use workforce_phone_link::{LinkKeys, Secret};
@@ -111,17 +111,13 @@ async fn hub_overseen(pool: PostgresPool, dir: &std::path::Path, oversight: &str
 
 impl Hub {
     async fn paired(&self, may_run: bool) -> Uuid {
-        let keys = LinkKeys::generate().unwrap();
-        self.pair(&keys, Secret::generate(), may_run).await
+        testing::paired(self.other.store(), &self.person, may_run)
+            .await
+            .id
     }
 
     /// Pairs the phone of `keys`, which comes to the relay with `pass`.
     pub(super) async fn pair(&self, keys: &LinkKeys, pass: Secret, may_run: bool) -> Uuid {
-        let store = self.other.store();
-        let secret = Secret::generate();
-        let offer = store.phone_offer_put(&self.person, &secret).await;
-        let offer = offer.unwrap().id;
-        store.phone_offer_claim(offer).await.unwrap();
         let phone = NewPhone {
             name: "Pocket".into(),
             link_key: keys.public(),
@@ -129,14 +125,20 @@ impl Hub {
             pass,
             may_run,
         };
-        let paired = store.phone_pair(&self.person, offer, &phone).await.unwrap();
-        paired.unwrap().id
+        testing::pair(self.other.store(), &self.person, &phone)
+            .await
+            .id
     }
 }
 
 /// `app`'s answer to a request that carries the hub's own token every way
 /// one can be.
-async fn ask(app: &Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+pub(super) async fn ask(
+    app: &Router,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> (StatusCode, Value) {
     let request = Request::builder()
         .method(method)
         .uri(path)

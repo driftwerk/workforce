@@ -46,7 +46,7 @@ impl<'a> Lease<'a> {
             let left = (since + lasts).saturating_duration_since(asked);
             match timeout(
                 left,
-                self.store.phone_link_take(self.copy, self.timing.lease),
+                self.store.phone_link_renew(self.copy, self.timing.lease),
             )
             .await
             {
@@ -64,10 +64,11 @@ impl<'a> Lease<'a> {
         }
     }
 
-    pub(super) async fn give_up(self) {
+    /// Lets another copy have it, and says what was `wrong` for the person.
+    pub(super) async fn give_up(self, wrong: Option<&str>) {
         let given = timeout(
             self.timing.lease_margin,
-            self.store.phone_link_give_up(self.copy),
+            self.store.phone_link_give_up(self.copy, wrong),
         )
         .await;
         if !matches!(given, Ok(Ok(()))) {

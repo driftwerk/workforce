@@ -1,12 +1,12 @@
 //! The hub's room on the relay while it is connected: every phone's
 //! connection on the one socket, and the passes that let them in.
 
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-
-use parking_lot::Mutex;
+use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{interval, Instant, MissedTickBehavior};
@@ -18,9 +18,9 @@ use workforce_phone_link::{RoomId, Who, LINK_VERSION};
 
 use super::awake::Awake;
 use super::line::{self, FromRelay, Line};
-use super::passes::Held;
+use super::passes::{Held, Keep};
 use super::wire::{closing, text, Heard, Reader, Wire};
-use super::{Link, Over};
+use super::{named, Link, Over};
 use crate::desk_phones::keys::HubKeys;
 use crate::desk_phones::DeskPhones;
 
@@ -38,9 +38,15 @@ const INBOX: usize = 256;
 
 /// What every connection of the room is answered with.
 pub(super) struct Shared {
+    /// This copy of the hub, as it holds the connection.
+    pub copy: Uuid,
     pub phones: Arc<DeskPhones>,
     pub keys: Arc<HubKeys>,
     pub room: RoomId,
+    /// How often what other copies of the hub changed is read.
+    pub look_every: Duration,
+    /// Whose passes the relay has.
+    pub held: watch::Sender<HashSet<Who>>,
     connected: Mutex<Vec<(String, Uuid)>>,
 }
 
@@ -51,6 +57,40 @@ pub(super) struct Place {
 }
 
 impl Shared {
+    /// Keeps what the relay answered, and ends what the connections of `left`
+    /// left under way: of those, the ones that are done with. What fails is
+    /// tried again at the next look.
+    async fn keep(&self, answers: Vec<Keep>, left: HashSet<Uuid>) -> HashSet<Uuid> {
+        let store = self.phones.desk.store();
+        for answer in answers {
+            let kept = match answer {
+                Keep::Forgotten(phone) => store.phone_pass_forgotten(phone).await,
+                Keep::Ready(offer) => store.phone_offer_relayed(self.copy, offer, None).await,
+                Keep::Refused(offer, reason) => {
+                    let reason = named(reason);
+                    store
+                        .phone_offer_relayed(self.copy, offer, Some(&reason))
+                        .await
+                }
+            };
+            if let Err(why) = kept {
+                tracing::warn!(error = %format!("{why:#}"), "what the relay answered isn't kept yet");
+            }
+        }
+        let mut done = HashSet::new();
+        for offer in left {
+            match store.phone_pairings_left(self.copy, Some(offer)).await {
+                Ok(()) => {
+                    done.insert(offer);
+                }
+                Err(why) => {
+                    tracing::warn!(error = %format!("{why:#}"), "what a phone being paired left isn't ended yet");
+                }
+            }
+        }
+        done
+    }
+
     /// None when as many of `person`'s other phones are connected as may be.
     pub(super) fn place(self: &Arc<Self>, person: String, phone: Uuid) -> Option<Place> {
         let mut connected = self.connected.lock();
@@ -83,20 +123,30 @@ struct Room {
     shared: Arc<Shared>,
     out: mpsc::Sender<Message>,
     held: Held,
-    inboxes: HashMap<ConnectionNo, mpsc::Sender<FromRelay>>,
-    lines: JoinSet<(ConnectionNo, Reason)>,
-    clearing: JoinSet<()>,
+    inboxes: HashMap<ConnectionNo, (Who, mpsc::Sender<FromRelay>)>,
+    lines: JoinSet<Done>,
+    /// Offers whose phone's connection ended, until what it left is.
+    left: HashSet<Uuid>,
+    keeping: JoinSet<HashSet<Uuid>>,
+}
+
+/// A connection this end is done with.
+struct Done {
+    connection: ConnectionNo,
+    who: Who,
+    reason: Reason,
 }
 
 enum Turn {
     Heard(Result<Heard, Reason>),
-    Ended(Result<(ConnectionNo, Reason), JoinError>),
+    Ended(Result<Done, JoinError>),
     Look,
 }
 
 /// Serves the phones that come until `stop`, or until the socket ends.
 pub(super) async fn serve(
     link: &Link,
+    copy: Uuid,
     keys: Arc<HubKeys>,
     wire: Wire,
     held: Vec<Who>,
@@ -111,18 +161,23 @@ pub(super) async fn serve(
         mut writer,
     } = wire;
     let (out, queue) = mpsc::channel(QUEUE);
+    let held = Held::new(held);
     let mut room = Room {
         shared: Arc::new(Shared {
+            copy,
             phones: Arc::clone(&link.phones),
             keys,
             room: id,
+            look_every: link.timing.look_every,
+            held: watch::Sender::new(held.passes()),
             connected: Mutex::default(),
         }),
         out,
-        held: Held::new(held),
+        held,
         inboxes: HashMap::new(),
         lines: JoinSet::new(),
-        clearing: JoinSet::new(),
+        left: HashSet::new(),
+        keeping: JoinSet::new(),
     };
     let over = tokio::select! {
         over = stop => over,
@@ -159,7 +214,7 @@ impl Room {
             let taken = match turn {
                 Turn::Heard(Ok(heard)) => self.take(heard, &passes).await,
                 Turn::Heard(Err(reason)) => Err(reason),
-                Turn::Ended(ended) => self.ended(ended).await,
+                Turn::Ended(ended) => self.ended(ended, &passes).await,
                 Turn::Look => self.look(&passes).await,
             };
             if let Err(reason) = taken {
@@ -178,7 +233,7 @@ impl Room {
                 messages,
             }) => self.pass(connection, FromRelay::Sent(messages)).await,
             Heard::Told(ToComputer::Closed { connection, reason }) => {
-                if let Some(inbox) = self.inboxes.remove(&connection) {
+                if let Some((_, inbox)) = self.inboxes.remove(&connection) {
                     let _ = inbox.try_send(FromRelay::Closed(reason));
                 }
                 Ok(())
@@ -193,11 +248,12 @@ impl Room {
             },
             Heard::Told(ToComputer::Done { who }) => {
                 self.held.answered(who, Ok(()), Instant::now());
+                self.shared.held.send_replace(self.held.passes());
                 self.look(passes).await
             }
             Heard::Told(ToComputer::NotDone { who, reason }) => {
                 self.held.answered(who, Err(reason), Instant::now());
-                Ok(())
+                self.look(passes).await
             }
             Heard::Told(ToComputer::Unknown) => Ok(()),
             Heard::Told(ToComputer::Challenge { .. } | ToComputer::Ready { .. }) => {
@@ -208,7 +264,7 @@ impl Room {
 
     /// Hands a connection what came for it. One closed already is ignored.
     async fn pass(&mut self, connection: ConnectionNo, came: FromRelay) -> Result<(), Reason> {
-        let full = self.inboxes.get(&connection).is_some_and(|inbox| {
+        let full = self.inboxes.get(&connection).is_some_and(|(_, inbox)| {
             matches!(
                 inbox.try_send(came),
                 Err(mpsc::error::TrySendError::Full(_))
@@ -227,73 +283,85 @@ impl Room {
             std::cmp::Ordering::Greater => return Err(Reason::UpdateComputer),
             std::cmp::Ordering::Equal => {}
         }
-        let Who::Phone(phone) = who else {
-            return Err(Reason::Refused);
-        };
         if self.lines.len() >= CONNECTIONS {
             return Err(Reason::Full);
         }
         let (inbox, comes) = mpsc::channel(INBOX);
-        if self.inboxes.insert(connection, inbox).is_some() {
+        if self.inboxes.insert(connection, (who, inbox)).is_some() {
             return Err(Reason::Broke);
         }
         let line = Line::new(connection, comes, self.out.clone());
-        let answered = line::serve(Arc::clone(&self.shared), phone, line);
-        self.lines
-            .spawn(async move { (connection, answered.await) });
+        let answered = line::serve(Arc::clone(&self.shared), who, line);
+        self.lines.spawn(async move {
+            Done {
+                connection,
+                who,
+                reason: answered.await,
+            }
+        });
         Ok(())
     }
 
     /// Closes a connection this end is done with, unless it is closed.
     async fn ended(
         &mut self,
-        ended: Result<(ConnectionNo, Reason), JoinError>,
+        ended: Result<Done, JoinError>,
+        passes: &watch::Receiver<Passes>,
     ) -> Result<(), Reason> {
         match ended {
-            Ok((connection, reason)) => {
+            Ok(Done {
+                connection,
+                who,
+                reason,
+            }) => {
                 tracing::info!(
                     connection = connection.0,
                     ?reason,
                     "a phone's connection ended"
                 );
-                match self.inboxes.remove(&connection) {
-                    Some(_) => self.say(&closing(connection, reason)).await,
-                    None => Ok(()),
+                if self.inboxes.remove(&connection).is_some() {
+                    self.say(&closing(connection, reason)).await?;
                 }
+                self.leave(who);
             }
             Err(why) => {
                 tracing::error!(error = %why, "a phone's connection failed");
                 let failed: Vec<_> = self
                     .inboxes
-                    .extract_if(|_, inbox| inbox.is_closed())
-                    .map(|(connection, _)| connection)
+                    .extract_if(|_, (_, inbox)| inbox.is_closed())
+                    .map(|(connection, (who, _))| (connection, who))
                     .collect();
-                for connection in failed {
+                for (connection, who) in failed {
                     self.say(&closing(connection, Reason::Unavailable)).await?;
+                    self.leave(who);
                 }
-                Ok(())
             }
+        }
+        self.look(passes).await
+    }
+
+    fn leave(&mut self, who: Who) {
+        if let Who::Offer(offer) = who {
+            self.left.insert(offer);
         }
     }
 
-    /// Asks the relay for what its passes should be, and lets go of those it
-    /// has forgotten.
+    /// Asks the relay for what its passes should be, and keeps what it
+    /// answered and what connections that ended have left.
     async fn look(&mut self, passes: &watch::Receiver<Passes>) -> Result<(), Reason> {
         let should = passes.borrow().clone();
         for ask in self.held.asks(&should, Instant::now()) {
             self.say(&ask).await?;
         }
-        while self.clearing.try_join_next().is_some() {}
-        let forgotten = self.held.forgotten(&should);
-        if !forgotten.is_empty() && self.clearing.is_empty() {
-            let phones = Arc::clone(&self.shared.phones);
-            self.clearing.spawn(async move {
-                for phone in forgotten {
-                    if let Err(why) = phones.desk.store().phone_pass_forgotten(phone).await {
-                        tracing::warn!(%phone, error = %format!("{why:#}"), "a pass the relay forgot is still kept here");
-                    }
-                }
-            });
+        while let Some(done) = self.keeping.try_join_next() {
+            let ended = done.unwrap_or_default();
+            self.left.retain(|offer| !ended.contains(offer));
+        }
+        let keep = self.held.to_keep(&should);
+        if self.keeping.is_empty() && !(keep.is_empty() && self.left.is_empty()) {
+            let (shared, left) = (Arc::clone(&self.shared), self.left.clone());
+            self.keeping
+                .spawn(async move { shared.keep(keep, left).await });
         }
         Ok(())
     }

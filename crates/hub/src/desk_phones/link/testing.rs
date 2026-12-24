@@ -39,16 +39,22 @@ impl Way {
     }
 }
 
-/// What the computer says to a phone that dials.
-pub(super) async fn greeted(link: &mut Connection, way: &mut Way) -> Result<Welcome, Reason> {
+/// What happens next to a phone that dials.
+pub(super) async fn next_event(link: &mut Connection, way: &mut Way) -> Result<Event, Reason> {
     loop {
         way.send_all(link).await?;
         let message = way.next().await?;
-        match link.receive(&message, Instant::now()).unwrap() {
-            Some(Event::Welcomed(welcome)) => return Ok(welcome),
-            Some(other) => panic!("{other:?}"),
-            None => {}
+        if let Some(event) = link.receive(&message, Instant::now()).unwrap() {
+            return Ok(event);
         }
+    }
+}
+
+/// What the computer says to a phone that dials.
+pub(super) async fn greeted(link: &mut Connection, way: &mut Way) -> Result<Welcome, Reason> {
+    match next_event(link, way).await? {
+        Event::Welcomed(welcome) => Ok(welcome),
+        other => panic!("{other:?}"),
     }
 }
 

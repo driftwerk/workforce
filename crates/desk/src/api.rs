@@ -109,7 +109,7 @@ struct ApiState {
 const HAND_OVER_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Deserialize)]
-pub(crate) struct TokenQuery {
+pub struct TokenQuery {
     token: Option<String>,
 }
 

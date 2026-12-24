@@ -21,52 +21,57 @@ use crate::vault::Vault;
 const ACTOR: VaultActor<'static> = VaultActor::System("desk_phones");
 const KEY: usize = 32;
 
+/// What the vault has for the keys.
+pub enum Kept {
+    Keys(HubKeys),
+    Nothing,
+    /// Something is there that isn't keys.
+    Unreadable,
+}
+
 pub struct HubKeys {
     pub link: LinkKeys,
     relay: Ed25519KeyPair,
 }
 
 impl HubKeys {
-    /// The keys kept, if there are any.
-    pub fn kept(vault: &Vault) -> eyre::Result<Option<Self>> {
+    pub fn kept(vault: &Vault) -> eyre::Result<Kept> {
         vault.sync()?;
-        vault
-            .get(DESK_PHONE_KEYS)
-            .map(Zeroizing::new)
-            .map(|kept| Self::read(&kept))
-            .transpose()
+        Ok(match vault.get(DESK_PHONE_KEYS).map(Zeroizing::new) {
+            Some(kept) => Self::read(&kept).map_or(Kept::Unreadable, Kept::Keys),
+            None => Kept::Nothing,
+        })
     }
 
-    /// The keys kept, or new ones, the same on every copy of the hub.
-    pub async fn make(vault: &Vault) -> eyre::Result<Self> {
+    /// The keys kept, or new ones, the same on every copy of the hub. What
+    /// can't be read is replaced only when the person `starts_again`.
+    pub async fn make(vault: &Vault, starts_again: bool) -> eyre::Result<Self> {
         let _one = vault
             .refresh_lock()
             .lock(&vault.write_location(DESK_PHONE_KEYS))
             .await?;
-        if let Some(kept) = Self::kept(vault)? {
-            return Ok(kept);
+        match Self::kept(vault)? {
+            Kept::Keys(keys) => return Ok(keys),
+            Kept::Unreadable if !starts_again => {
+                eyre::bail!("the keys kept for this hub's phones can't be read")
+            }
+            Kept::Unreadable | Kept::Nothing => {}
         }
         let mut private = Zeroizing::new([0_u8; 2 * KEY]);
         rand::rngs::OsRng.fill_bytes(private.as_mut_slice());
         let kept = Zeroizing::new(STANDARD.encode(private.as_slice()));
-        let keys = Self::read(&kept)?;
+        let keys = Self::read(&kept).ok_or_else(|| eyre::eyre!("new keys can't be read"))?;
         vault.set_with_actor(DESK_PHONE_KEYS, &kept, ACTOR)?;
         Ok(keys)
     }
 
-    fn read(kept: &str) -> eyre::Result<Self> {
-        STANDARD
-            .decode(kept.trim())
-            .map(Zeroizing::new)
-            .ok()
-            .and_then(|private| {
-                let (link, relay) = private.split_first_chunk::<KEY>()?;
-                Some(Self {
-                    link: LinkKeys::from_private(Zeroizing::new(*link)).ok()?,
-                    relay: Ed25519KeyPair::from_seed_unchecked(relay).ok()?,
-                })
-            })
-            .ok_or_else(|| eyre::eyre!("the keys kept for this hub's phones can't be read"))
+    fn read(kept: &str) -> Option<Self> {
+        let private = STANDARD.decode(kept.trim()).map(Zeroizing::new).ok()?;
+        let (link, relay) = private.split_first_chunk::<KEY>()?;
+        Some(Self {
+            link: LinkKeys::from_private(Zeroizing::new(*link)).ok()?,
+            relay: Ed25519KeyPair::from_seed_unchecked(relay).ok()?,
+        })
     }
 
     fn relay_key(&self) -> eyre::Result<RelayKey> {
@@ -102,9 +107,11 @@ mod tests {
     async fn the_keys_are_made_once_and_stay_the_same() {
         let dir = tempfile::tempdir().unwrap();
         let vault = vault(dir.path());
-        assert!(HubKeys::kept(&vault).unwrap().is_none());
-        let (a, b) = tokio::join!(HubKeys::make(&vault), HubKeys::make(&vault));
-        let kept = HubKeys::kept(&vault).unwrap().unwrap();
+        assert!(matches!(HubKeys::kept(&vault), Ok(Kept::Nothing)));
+        let (a, b) = tokio::join!(HubKeys::make(&vault, true), HubKeys::make(&vault, false));
+        let Ok(Kept::Keys(kept)) = HubKeys::kept(&vault) else {
+            panic!("they are kept");
+        };
         for keys in [a.unwrap(), b.unwrap()] {
             assert_eq!(keys.link.public(), kept.link.public());
             assert_eq!(keys.room().unwrap(), kept.room().unwrap());
@@ -112,15 +119,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn keys_that_cant_be_read_are_never_replaced() {
+    async fn keys_that_cant_be_read_are_replaced_only_by_starting_again() {
         let dir = tempfile::tempdir().unwrap();
         let vault = vault(dir.path());
         for unreadable in ["", "not base64!", "c2hvcnQ="] {
             vault.set(DESK_PHONE_KEYS, unreadable).unwrap();
-            assert!(HubKeys::kept(&vault).is_err());
-            let why = HubKeys::make(&vault).await.err().unwrap();
+            assert!(matches!(HubKeys::kept(&vault), Ok(Kept::Unreadable)));
+            let why = HubKeys::make(&vault, false).await.err().unwrap();
             assert!(!format!("{why:?}").contains("short"), "{why:?}");
             assert_eq!(vault.get(DESK_PHONE_KEYS).as_deref(), Some(unreadable));
         }
+        HubKeys::make(&vault, true).await.unwrap();
+        assert!(matches!(HubKeys::kept(&vault), Ok(Kept::Keys(_))));
     }
 }

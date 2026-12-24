@@ -215,6 +215,7 @@ workforce-hub-core = { path = "../hub-core", features = ["test-support"] }
 workforce-hub = { path = ".", features = ["test-support"] }
 workforce-agent = { path = "../agent-runtime", features = ["s3", "test-support"] }
 workforce-phone-relay = { path = "../phone-relay", features = ["test-support"] }
+workforce-desk = { path = "../desk", features = ["test-support"] }
 tempfile = "3"
 tower = "0.5"
 wiremock = "0.6"

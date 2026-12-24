@@ -42,18 +42,20 @@ async fn settle(desk: &Desk) {
 }
 
 /// The person whose phones these are.
-async fn holder(s: &PhoneApi, h: &HeaderMap, q: &TokenQuery) -> Result<String, Response> {
-    holder_guard(&*s.auth, h, q, ONLY_YOU)
-        .await?
-        .ok_or_else(|| {
-            let body = json!({ "error": ONLY_YOU });
-            (StatusCode::FORBIDDEN, Json(body)).into_response()
-        })
+pub async fn holder(
+    auth: &dyn Authorize,
+    h: &HeaderMap,
+    q: &TokenQuery,
+) -> Result<String, Response> {
+    holder_guard(auth, h, q, ONLY_YOU).await?.ok_or_else(|| {
+        let body = json!({ "error": ONLY_YOU });
+        (StatusCode::FORBIDDEN, Json(body)).into_response()
+    })
 }
 
 macro_rules! holder {
     ($s:expr, $h:expr, $q:expr) => {
-        match holder(&$s, &$h, &$q).await {
+        match holder(&*$s.auth, &$h, &$q).await {
             Ok(person) => person,
             Err(r) => return r,
         }

@@ -1409,10 +1409,14 @@ pub async fn mount(
     let app = app.merge(crate::gateway::hardened(knows_routes));
     let native = Arc::clone(&crew.native);
     let phones = Arc::new(served_with(state, config, desk, crew, floor_sources));
-    let app = app.merge(desk_api(
-        phones.desk_routes(Arc::new(SystemAdmins(Arc::clone(state)))),
-    ));
-    crate::desk_phones::link::start(phones, &config.desk.phones, cancel_phones);
+    let admins: Arc<dyn Authorize> = Arc::new(SystemAdmins(Arc::clone(state)));
+    let relay = crate::desk_phones::link::relay_of(&config.desk.phones);
+    let app = app.merge(desk_api(phones.desk_routes(Arc::clone(&admins)).merge(
+        crate::desk_phones::pairing::router(Arc::clone(&phones), relay.clone(), admins),
+    )));
+    if let Some(relay) = relay {
+        crate::desk_phones::link::start(phones, relay, cancel_phones);
+    }
     // On a machine, Desk's native side reaching it by any route is seen,
     // so a Desk that never asks for its sessions' issue calls is known to
     // be older.

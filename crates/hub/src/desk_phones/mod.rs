@@ -27,6 +27,7 @@ pub(crate) mod approvals;
 pub mod keys;
 pub(crate) mod link;
 mod owned;
+pub(crate) mod pairing;
 pub mod routes;
 mod say;
 #[cfg(test)]

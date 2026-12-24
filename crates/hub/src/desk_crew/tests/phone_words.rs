@@ -6,9 +6,8 @@ use uuid::Uuid;
 use workforce_agent::runner::CURRENT_SESSION_ID;
 use workforce_common::session::{MessageRole, SessionMessage};
 use workforce_desk::phone::speaking;
-use workforce_desk::phone_store::NewPhone;
+use workforce_desk::phone_store::testing::paired;
 use workforce_identity::types::{Identity, IdentityRole};
-use workforce_phone_link::{LinkKeys, Secret};
 
 use super::conversing::{conversing, with_stores, Boss};
 use super::decides_at_once::{asked, behavior};
@@ -26,19 +25,8 @@ pub(super) async fn phone_of(crew: &CrewHub, d: &Desk, may_run: bool) -> (String
     let people = crew.state.identity_store.as_ref().unwrap();
     people.create(&person).unwrap();
     let person = person.id.to_string();
-    let store = d.store();
-    let secret = Secret::generate();
-    let offer = store.phone_offer_put(&person, &secret).await.unwrap().id;
-    store.phone_offer_claim(offer).await.unwrap();
-    let new = NewPhone {
-        name: "Pocket".into(),
-        link_key: LinkKeys::generate().unwrap().public(),
-        approval_key: None,
-        pass: Secret::generate(),
-        may_run,
-    };
-    let phone = store.phone_pair(&person, offer, &new).await.unwrap();
-    (person, phone.unwrap().id)
+    let phone = paired(d.store(), &person, may_run).await;
+    (person, phone.id)
 }
 
 /// Whether the boss "desk" is kept from calling `tool` in a turn of
