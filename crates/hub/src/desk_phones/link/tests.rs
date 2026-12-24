@@ -80,6 +80,11 @@ impl Front {
     }
 }
 
+/// The relay the hub's own settings name.
+fn configured() -> Configured {
+    Ok(ADDRESS.parse().unwrap())
+}
+
 const QUICK: Timing = Timing {
     lease: Duration::from_secs(4),
     renew_every: Duration::from_secs(1),
@@ -157,6 +162,7 @@ impl World {
         Link {
             phones: self.phones(desk),
             relay: ADDRESS.parse().unwrap(),
+            configured: configured(),
             timing,
             wall,
             url: format!("ws://{}{COMPUTER_PATH}", self.front.at),
@@ -880,10 +886,8 @@ async fn a_hub_dials_only_a_relay_that_is_set_and_only_once_a_phone_is_paired() 
 
         let dialed = world.front.came.load(Ordering::SeqCst);
         for relay in [None, Some(format!("http://{}", world.front.at))] {
-            if let Ok(relay) = relay_of(&relays(relay)) {
-                let phones = Arc::clone(&world.hub.phones);
-                start(phones, relay, CancellationToken::new());
-            }
+            let phones = Arc::clone(&world.hub.phones);
+            start(phones, relay_of(&relays(relay)), CancellationToken::new());
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(world.front.came.load(Ordering::SeqCst), dialed);

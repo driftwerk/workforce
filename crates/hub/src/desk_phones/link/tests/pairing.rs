@@ -47,7 +47,7 @@ impl World {
     pub(super) fn pairing(&self, desk: Desk) -> Pairing {
         Pairing {
             phones: self.phones(desk),
-            relay: Ok(ADDRESS.parse().unwrap()),
+            configured: configured(),
             auth: Arc::new(Person(self.hub.person.clone())),
             ready_within: Duration::from_secs(20),
         }
@@ -212,7 +212,10 @@ fn a_phone_is_paired_from_a_code_and_comes_back() {
         assert_eq!(
             link.1,
             json!({
+                "choice": "default",
+                "default": ADDRESS,
                 "relay": ADDRESS,
+                "phonesAffected": 0,
                 "connected": true,
                 "problem": null,
                 "retryInSeconds": null
@@ -442,6 +445,7 @@ async fn only_the_holders_own_desk_lets_a_phone_in() {
         let at = format!("{OFFERS}/{}", offer["id"].as_str().unwrap());
         let (allow, decline) = (format!("{at}/allow"), format!("{at}/decline"));
         let all = "/api/desk/phones/may-run";
+        let relay_off = json!({ "choice": "off" });
         let (on, off) = (json!({ "mayRun": true }), json!({ "mayRun": false }));
         for (token, theirs) in [
             (ios.as_str(), true),
@@ -461,6 +465,7 @@ async fn only_the_holders_own_desk_lets_a_phone_in() {
                 ("POST", decline.as_str(), &Value::Null),
                 ("PATCH", phone.as_str(), &on),
                 ("PUT", all, &on),
+                ("PUT", "/api/desk/phones/relay", &relay_off),
             ] {
                 let (status, said) = call(&app, token, method, path, body.clone()).await;
                 assert!(matches!(status, 401 | 403), "{method} {path}: {status}");
@@ -575,7 +580,7 @@ async fn a_code_is_refused_for_a_reason_the_person_can_act_on() {
             (NoRelay::Malformed, "bad_relay", json!("badAddress")),
         ] {
             let without = || Pairing {
-                relay: Err(why),
+                configured: Err(why),
                 ..world.pairing(desk())
             };
             assert_eq!(refused(without(), json!({})).await, (409, as_code(code)));

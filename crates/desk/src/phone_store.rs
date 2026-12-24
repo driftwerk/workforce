@@ -10,11 +10,14 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use eyre::{eyre, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use tokio_postgres::{Row, Transaction};
 use uuid::Uuid;
+use workforce_phone_link::envelope::RelayAddress;
 use workforce_phone_link::{shown_name, ApprovalKey, OfferKey, PublicKey, Secret};
 
+use crate::memory_store::keep_setting;
 use crate::store::DeskStore;
 
 /// How long an offer may be claimed.
@@ -34,6 +37,8 @@ const UNTOLD_DAYS: i32 = 30;
 const PHONES_EACH: i64 = 8;
 /// How many phones' passes the relay keeps for one hub.
 const PASSES: i64 = 64;
+/// The setting that keeps the [`RelayChoice`].
+const RELAY: &str = "phones.relay";
 
 /// A phone the person allows: what it said of itself, and the pass it is
 /// given to the computer's room on the relay.
@@ -197,6 +202,34 @@ pub struct OfferNow {
 pub const ANOTHER_CODE: &str = "anotherCode";
 /// Why one ended with every phone's pairing.
 pub const STARTED_AGAIN: &str = "startedAgain";
+
+/// Why one ended when the person chose another relay, or none.
+pub const RELAY_CHANGED: &str = "relayChanged";
+
+/// Which relay phones reach this computer through, as chosen in Settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "choice", rename_all = "camelCase")]
+pub enum RelayChoice {
+    /// The one the hub's own settings name, if they do.
+    #[default]
+    Default,
+    /// None: no phone reaches it.
+    Off,
+    Own {
+        relay: RelayAddress,
+    },
+}
+
+impl RelayChoice {
+    /// The relay this comes to, where the hub's own settings name `default`.
+    pub fn relay<'a>(&'a self, default: Option<&'a RelayAddress>) -> Option<&'a RelayAddress> {
+        match self {
+            Self::Default => default,
+            Self::Off => None,
+            Self::Own { relay } => Some(relay),
+        }
+    }
+}
 
 /// What a connection to the relay that is over leaves of one offer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -408,6 +441,55 @@ async fn keep_phone(tx: &Transaction<'_>, person: &str, new: &NewPhone) -> Resul
         .await
         .context("keeping a phone")?;
     phone_of(&row)
+}
+
+/// Ends what was under way of `offers`, held by `tx`: those claimed, those
+/// nobody has, or both. A phone paired by one that never had its pass, or
+/// surely wasn't sent it (`unsent`), is paired no more.
+async fn end_pairings(
+    tx: &Transaction<'_>,
+    offers: &[Uuid],
+    (claimed, unclaimed): (bool, bool),
+    unsent: bool,
+    why: &str,
+) -> Result<u64> {
+    tx.execute(
+        &format!(
+            "WITH gone AS ( \
+               UPDATE desk_phones SET {REMOVED_AND_TOLD}, given_at = NULL \
+               WHERE $2 AND (given_at IS NULL OR $5) AND id IN ( \
+                 SELECT phone FROM desk_phone_pairings WHERE id = ANY($1)) \
+               RETURNING id) \
+             UPDATE desk_phone_pairings \
+             SET ended_at = now(), why_ended = $4, paired_at = NULL, offer_key = NULL \
+             WHERE id = ANY($1) AND (phone IN (SELECT id FROM gone) \
+               OR ({UNSETTLED} AND CASE WHEN claimed_at IS NULL THEN $3 ELSE $2 END))"
+        ),
+        &[&offers, &claimed, &unclaimed, &why, &unsent],
+    )
+    .await
+    .context("ending the pairings under way")
+}
+
+fn ids_of(rows: &[Row]) -> Result<Vec<Uuid>> {
+    Ok(rows
+        .iter()
+        .map(|row| row.try_get(0))
+        .collect::<Result<_, _>>()?)
+}
+
+/// Takes the connection to the relay from whichever copy of the hub has it,
+/// with all that is kept of it.
+async fn take_back_link(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute(
+        "UPDATE desk_phone_link \
+         SET holder = NULL, held_until = NULL, next_try = NULL, \
+           connected = false, problem = NULL",
+        &[],
+    )
+    .await
+    .context("taking back the connection to the relay")?;
+    Ok(())
 }
 
 /// Why `person` can't have `more` phones than are paired or allowed now, if
@@ -811,30 +893,12 @@ impl DeskStore {
                 &[&holder, &left.map(|left| left.offer)],
             )
             .await
-            .context("holding the pairings of a connection that is gone")?
-            .iter()
-            .map(|row| row.try_get(0))
-            .collect::<Result<Vec<Uuid>, _>>()?;
+            .context("holding the pairings of a connection that is gone")?;
+        let offers = ids_of(&offers)?;
         let claimed = left.is_none_or(|left| left.claimed);
         let unsent = left.is_some_and(|left| !left.sent);
         let reason = left.map_or("lost", |left| left.reason.as_str());
-        let ended = tx
-            .execute(
-                &format!(
-                    "WITH gone AS ( \
-                       UPDATE desk_phones SET {REMOVED_AND_TOLD}, given_at = NULL \
-                       WHERE $2 AND (given_at IS NULL OR $5) AND id IN ( \
-                         SELECT phone FROM desk_phone_pairings WHERE id = ANY($1)) \
-                       RETURNING id) \
-                     UPDATE desk_phone_pairings \
-                     SET ended_at = now(), why_ended = $4, paired_at = NULL, offer_key = NULL \
-                     WHERE id = ANY($1) AND (phone IN (SELECT id FROM gone) \
-                       OR ({UNSETTLED} AND CASE WHEN claimed_at IS NULL THEN $3 ELSE $2 END))"
-                ),
-                &[&offers, &claimed, &left.is_some(), &reason, &unsent],
-            )
-            .await
-            .context("ending the pairings of a connection that is gone")?;
+        let ended = end_pairings(&tx, &offers, (claimed, left.is_some()), unsent, reason).await?;
         tx.commit().await?;
         if ended > 0 {
             self.phones.send_replace(());
@@ -848,24 +912,95 @@ impl DeskStore {
     pub async fn phones_start_again(&self) -> Result<()> {
         let mut client = self.pool().get().await?;
         let tx = client.transaction().await?;
+        take_back_link(&tx).await?;
         for end in [
-            "UPDATE desk_phone_link \
-             SET holder = NULL, held_until = NULL, next_try = NULL, \
-               connected = false, problem = NULL",
-            &format!(
+            format!(
                 "UPDATE desk_phone_pairings \
                  SET ended_at = now(), why_ended = '{STARTED_AGAIN}', offer_key = NULL \
                  WHERE {UNSETTLED}"
             ),
-            &format!("UPDATE desk_phones SET {REMOVED_AND_TOLD} WHERE told_at IS NULL"),
+            format!("UPDATE desk_phones SET {REMOVED_AND_TOLD} WHERE told_at IS NULL"),
         ] {
-            tx.execute(end, &[])
+            tx.execute(&end, &[])
                 .await
                 .context("ending every phone's pairing")?;
         }
         tx.commit().await?;
         self.phones.send_replace(());
         Ok(())
+    }
+
+    /// Which relay the person chose. An error for a choice that can't be read,
+    /// never the default: they may have turned it off.
+    pub async fn phone_relay(&self) -> Result<RelayChoice> {
+        let chosen = self.setting(RELAY).await?;
+        chosen.map_or_else(
+            || Ok(RelayChoice::default()),
+            |chosen| serde_json::from_value(chosen).context("reading which relay was chosen"),
+        )
+    }
+
+    /// Keeps `choice`, on a hub whose own settings name `default`. When it
+    /// comes to another relay than before, what is under way through that one
+    /// ends: whichever copy of the hub is connected to it stops, and every
+    /// offer is over. Phones stay paired.
+    ///
+    /// It holds the connection's row first, as whoever says something of an
+    /// offer does: what is said of one from then on is said by a copy that
+    /// took the connection after this choice.
+    pub async fn phone_relay_choose(
+        &self,
+        choice: &RelayChoice,
+        default: Option<&RelayAddress>,
+    ) -> Result<()> {
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        tx.execute("SELECT 1 FROM desk_phone_link FOR UPDATE", &[])
+            .await
+            .context("holding the connection to the relay")?;
+        let was = tx
+            .query_opt("SELECT value FROM settings WHERE key = $1", &[&RELAY])
+            .await
+            .context("reading which relay was chosen")?
+            .map(|row| row.try_get::<_, Value>(0))
+            .transpose()?
+            .map_or(Ok(RelayChoice::default()), serde_json::from_value);
+        if !was.is_ok_and(|was| was.relay(default) == choice.relay(default)) {
+            take_back_link(&tx).await?;
+            let offers = tx
+                .query(
+                    "SELECT id FROM desk_phone_pairings \
+                     WHERE num_nonnulls(declined_at, ended_at) = 0 ORDER BY id FOR UPDATE",
+                    &[],
+                )
+                .await
+                .context("holding the pairings through the relay that was")?;
+            end_pairings(&tx, &ids_of(&offers)?, (true, true), false, RELAY_CHANGED).await?;
+        }
+        keep_setting(&*tx, RELAY, &json!(choice)).await?;
+        tx.commit().await?;
+        self.phones.send_replace(());
+        Ok(())
+    }
+
+    /// How many phones are paired with this computer or being paired,
+    /// everyone's together.
+    pub async fn phones_in_all(&self) -> Result<u64> {
+        let client = self.pool().get().await?;
+        let phones: i64 = client
+            .query_one(
+                &format!(
+                    "SELECT (SELECT count(*) FROM desk_phones WHERE removed_at IS NULL) \
+                       + (SELECT count(*) FROM desk_phone_pairings \
+                          WHERE {UNSETTLED} \
+                            AND claimed_at > now() - make_interval(secs => $1::int))"
+                ),
+                &[&ALLOW_SECS],
+            )
+            .await
+            .context("counting everyone's phones")?
+            .try_get(0)?;
+        Ok(u64::try_from(phones)?)
     }
 
     /// Phone `id`, whoever's it is. None for one never paired, removed and
@@ -2002,6 +2137,74 @@ mod tests {
             assert!(!store.phone_link().await.unwrap().connected);
             let lasts = Duration::from_secs(30);
             assert!(!store.phone_link_renew(COPY, lasts).await.unwrap());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn another_relay_ends_what_is_under_way_and_the_same_one_nothing() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let at = |relay: &str| relay.parse::<RelayAddress>().unwrap();
+            let (default, home) = (at("https://relay.example.com"), at("https://relay.home"));
+            let own = |relay: &RelayAddress| RelayChoice::Own {
+                relay: relay.clone(),
+            };
+            let choose = async |choice: &RelayChoice| {
+                let kept = store.phone_relay_choose(choice, Some(&default)).await;
+                kept.unwrap();
+                assert_eq!(store.phone_relay().await.unwrap(), *choice);
+            };
+            let in_all = async || store.phones_in_all().await.unwrap();
+            let holds = async || {
+                let lasts = Duration::from_secs(600);
+                store.phone_link_renew(COPY, lasts).await.unwrap()
+            };
+            assert_eq!(store.phone_relay().await.unwrap(), RelayChoice::Default);
+
+            let phone = paired(&store, PERSON, &new_phone(true)).await;
+            let gone = paired(&store, OTHER, &new_phone(true)).await;
+            assert!(store.phone_remove(OTHER, gone.id).await.unwrap());
+            let new = new_phone(true);
+            let half = allowed(&store, OTHER, &new).await;
+            let made = store.phone_pair(COPY, half, &new.pass).await;
+            made.unwrap().unwrap();
+            let granted = allowed(&store, "person-3", &new_phone(true)).await;
+            let waits = claimed(&store, "person-4", &new_phone(true)).await;
+            let open = offered(&store, PERSON).await;
+            assert_eq!(in_all().await, 4);
+
+            choose(&own(&default)).await;
+            assert!(holds().await, "it is the relay it was");
+            assert_eq!(state(&store, open).await, OfferState::Opening);
+            assert_eq!(in_all().await, 4);
+
+            choose(&own(&home)).await;
+            assert!(!holds().await);
+            assert_eq!(state(&store, open).await, ended(RELAY_CHANGED));
+            assert_eq!(state(&store, waits).await, ended(RELAY_CHANGED));
+            assert_eq!(state(&store, granted).await, OfferState::Lost);
+            assert_eq!(state(&store, half).await, OfferState::Lost);
+            assert!(store.phones(OTHER).await.unwrap().is_empty());
+            assert_eq!(store.phones(PERSON).await.unwrap(), [phone]);
+            assert_eq!(in_all().await, 1);
+
+            connected(&store).await;
+            let lasts = Duration::from_secs(1800);
+            let refused = store.phone_link_give_up(COPY, lasts, Some("tooManyNew"));
+            refused.await.unwrap();
+            choose(&RelayChoice::Off).await;
+            let link = store.phone_link().await.unwrap();
+            assert_eq!((link.problem, link.retry_in), (None, None));
+
+            store
+                .put_setting(RELAY, &json!({ "choice": "own", "relay": "http://a" }))
+                .await
+                .unwrap();
+            assert!(store.phone_relay().await.is_err());
+            connected(&store).await;
+            choose(&RelayChoice::Default).await;
+            assert!(!holds().await, "nobody knows which relay that was");
         })
         .await;
     }

@@ -12,6 +12,8 @@ use super::*;
 use crate::desk_phones::pairing::{served, Pairing};
 use crate::desk_phones::tests::ask;
 
+mod choice;
+
 struct Relay(TcpListener);
 
 /// One connection of the hub's to it.

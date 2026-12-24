@@ -5,7 +5,8 @@
 //! came last. So one copy at a time dials, by a lease in Postgres
 //! ([`lease`]). It dials only while there is a reason: a phone paired, one
 //! removed that can still be told, a pass the relay has yet to forget, or an
-//! offer to pair one. With no relay in the settings nothing here runs.
+//! offer to pair one. Which relay it is the person chooses in Settings, on
+//! any copy of the hub, and every copy follows ([`follow`]).
 
 mod awake;
 mod bucket;
@@ -29,7 +30,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use workforce_common::settings::DeskPhonesConfig;
-use workforce_desk::phone_store::Passes;
+use workforce_desk::phone_store::{Passes, RelayChoice};
 use workforce_desk::DeskStore;
 use workforce_phone_link::envelope::{Reason, RelayAddress};
 use workforce_phone_link::Who;
@@ -70,6 +71,7 @@ impl Default for Timing {
 pub(super) struct Link {
     pub phones: Arc<DeskPhones>,
     pub relay: RelayAddress,
+    pub configured: Configured,
     pub timing: Timing,
     /// The computer's clock, which goes on while it sleeps.
     pub wall: fn() -> SystemTime,
@@ -82,6 +84,8 @@ pub(super) struct Link {
 enum Over {
     /// Another copy of the hub has it.
     Elsewhere,
+    /// The person chose another relay, or none.
+    NotChosen,
     /// The keys are missing, or what is there isn't keys.
     NoKeys,
     /// They couldn't be read just then.
@@ -105,7 +109,9 @@ impl Over {
             Self::NoKeys => Some(NO_KEYS.into()),
             Self::KeysUnread => Some(KEYS_UNREAD.into()),
             Self::Closed(reason) => Some(named(reason)),
-            Self::Elsewhere | Self::Slept | Self::Stopping | Self::Unwanted => None,
+            Self::Elsewhere | Self::NotChosen | Self::Slept | Self::Stopping | Self::Unwanted => {
+                None
+            }
         }
     }
 }
@@ -126,33 +132,94 @@ pub(crate) enum NoRelay {
     Malformed,
 }
 
-/// The relay `config` names.
-pub(crate) fn relay_of(config: &DeskPhonesConfig) -> Result<RelayAddress, NoRelay> {
+/// What the hub's own settings name as its relay.
+pub(crate) type Configured = Result<RelayAddress, NoRelay>;
+
+pub(crate) fn relay_of(config: &DeskPhonesConfig) -> Configured {
     let relay = config.relay.as_deref().ok_or(NoRelay::Unset)?;
     relay.parse().map_err(|why| {
-        tracing::error!("[desk.phones] relay can't be used, so no phone reaches this hub: {why}");
+        tracing::error!("[desk.phones] relay can't be used, so no phone reaches this hub unless Settings names another: {why}");
         NoRelay::Malformed
     })
 }
 
-/// Holds the connection to `relay` for as long as there is a phone to come
-/// through it.
-pub(crate) fn start(phones: Arc<DeskPhones>, relay: RelayAddress, cancel: CancellationToken) {
-    let link = Link {
-        phones,
-        url: relay.computer_url(),
-        relay,
-        timing: Timing::default(),
-        wall: SystemTime::now,
+/// The relay `choice` comes to on a hub whose own settings are `configured`.
+pub(super) fn in_force(choice: &RelayChoice, configured: &Configured) -> Configured {
+    match choice {
+        RelayChoice::Default => configured.clone(),
+        chosen => chosen.relay(None).cloned().ok_or(NoRelay::Unset),
+    }
+}
+
+/// Holds the connection to whichever relay is in force, for as long as there
+/// is a phone to come through it.
+pub(crate) fn start(phones: Arc<DeskPhones>, configured: Configured, cancel: CancellationToken) {
+    tokio::spawn(async move {
+        let link = |relay: RelayAddress| Link {
+            phones: Arc::clone(&phones),
+            url: relay.computer_url(),
+            relay,
+            configured: configured.clone(),
+            timing: Timing::default(),
+            wall: SystemTime::now,
+        };
+        let look_every = Timing::default().look_every;
+        follow(phones.desk.store(), &configured, look_every, link, cancel).await;
+    });
+}
+
+/// Runs the `link` of the relay in force, and when that changes says goodbye
+/// to the one that was and runs the next.
+pub(super) async fn follow(
+    store: &DeskStore,
+    configured: &Configured,
+    look_every: Duration,
+    link: impl Fn(RelayAddress) -> Link,
+    cancel: CancellationToken,
+) {
+    let (read, mut relay) = watch::channel(None);
+    let ask = move || async move {
+        let choice = store.phone_relay().await?;
+        Ok::<_, eyre::Report>(in_force(&choice, configured).ok())
     };
-    tokio::spawn(link.run(cancel));
+    let following = async {
+        while !cancel.is_cancelled() {
+            let now = relay.borrow_and_update().clone();
+            let stop = cancel.child_token();
+            let running = async {
+                match now {
+                    Some(relay) => link(relay).run(stop.clone()).await,
+                    None => stop.cancelled().await,
+                }
+            };
+            let changed = async {
+                let _ = relay.changed().await;
+                stop.cancel();
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                () = running => {}
+                () = changed => {}
+            }
+        }
+    };
+    tokio::select! {
+        () = keep_reading(store, look_every, "which relay phones come through", ask, read) => {}
+        () = following => {}
+    }
 }
 
 impl Link {
     pub(super) async fn run(self, cancel: CancellationToken) {
         let (read, passes) = watch::channel(Passes::default());
         tokio::select! {
-            () = keep_reading(self.store(), self.timing.look_every, read) => {}
+            () = keep_reading(
+                self.store(),
+                self.timing.look_every,
+                "the phones' passes",
+                || self.store().phone_passes(),
+                read,
+            ) => {}
             () = self.keep_up(passes, cancel) => {}
         }
     }
@@ -173,7 +240,7 @@ impl Link {
             let over = held.await;
             match over {
                 Over::Stopping => return,
-                Over::Elsewhere | Over::Unwanted => {}
+                Over::Elsewhere | Over::NotChosen | Over::Unwanted => {}
                 over => {
                     tracing::info!(relay = %self.relay, ?over, "the connection phones come through ended")
                 }
@@ -247,6 +314,15 @@ impl Link {
     }
 
     async fn enter(&self, copy: Uuid) -> Result<(HubKeys, Wire, Vec<Who>), Over> {
+        // Read only once this copy has the connection: a choice made since
+        // would have taken it back.
+        let choice = in_time(self.store().phone_relay()).await.map_err(|why| {
+            tracing::warn!(error = %format!("{why:#}"), "which relay phones come through couldn't be read");
+            Over::Closed(Reason::Unavailable)
+        })?;
+        if in_force(&choice, &self.configured).as_ref() != Ok(&self.relay) {
+            return Err(Over::NotChosen);
+        }
         let keys = self.keys().await?;
         in_time(self.store().phone_pairings_left(copy, None))
             .await
@@ -302,7 +378,7 @@ fn every_copy_waits(over: Over) -> Option<Duration> {
 fn wait(timing: &Timing, over: Over, failed: u32) -> Duration {
     every_copy_waits(over).unwrap_or_else(|| match over {
         Over::Slept | Over::Stopping | Over::Unwanted => Duration::ZERO,
-        Over::Elsewhere => timing.look_every,
+        Over::Elsewhere | Over::NotChosen => timing.look_every,
         Over::NoKeys | Over::KeysUnread => Duration::from_secs(60),
         Over::Closed(_) => crate::desk_uplink::backoff(failed.saturating_sub(1)),
     })
@@ -347,25 +423,31 @@ fn more(was: &Passes, now: &Passes) -> bool {
         || now.offers.iter().any(|offer| !offered(offer.id))
 }
 
-/// Keeps `read` as what the store says of the phones' passes: at once after
-/// a change on this copy of the hub, and every `look_every` for the others.
-async fn keep_reading(store: &DeskStore, look_every: Duration, read: watch::Sender<Passes>) {
+/// Keeps `read` as what `ask` finds in the store: at once after a change to
+/// the phones on this copy of the hub, and every `look_every` for the others.
+async fn keep_reading<T: PartialEq, A: Future<Output = eyre::Result<T>>>(
+    store: &DeskStore,
+    look_every: Duration,
+    what: &str,
+    ask: impl Fn() -> A,
+    read: watch::Sender<T>,
+) {
     let mut moved = store.phones_moved();
     let mut unread = false;
     loop {
         moved.mark_unchanged();
-        match in_time(store.phone_passes()).await {
-            Ok(passes) => {
+        match in_time(ask()).await {
+            Ok(now) => {
                 unread = false;
                 read.send_if_modified(|was| {
-                    let changed = *was != passes;
-                    *was = passes;
+                    let changed = *was != now;
+                    *was = now;
                     changed
                 });
             }
             Err(why) if !unread => {
                 unread = true;
-                tracing::warn!(error = %format!("{why:#}"), "the phones' passes couldn't be read");
+                tracing::warn!(error = %format!("{why:#}"), "{what} couldn't be read");
             }
             Err(_) => {}
         }

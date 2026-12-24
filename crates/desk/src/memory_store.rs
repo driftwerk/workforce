@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use eyre::{Context, Result};
 use serde::Serialize;
 use serde_json::Value;
+use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
 use crate::engine::Engine;
@@ -170,6 +171,22 @@ pub struct Swept {
 
 /// The setting key of the pause.
 pub const PAUSED: &str = "memory.paused";
+
+/// Sets the person's setting `key`.
+pub(crate) async fn keep_setting(
+    client: &(impl GenericClient + Sync),
+    key: &str,
+    value: &Value,
+) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, now()) \
+             ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = now()",
+            &[&key, value],
+        )
+        .await?;
+    Ok(())
+}
 
 impl DeskStore {
     /// Keeps one step of a record in one transaction: the ledger's rows, the
@@ -443,14 +460,7 @@ impl DeskStore {
         let tx = client.transaction().await?;
         for (key, value) in settings {
             match value {
-                Some(value) => {
-                    tx.execute(
-                        "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, now()) \
-                         ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = now()",
-                        &[key, value],
-                    )
-                    .await?;
-                }
+                Some(value) => keep_setting(&*tx, key, value).await?,
                 None => {
                     tx.execute("DELETE FROM settings WHERE key = $1", &[key])
                         .await?;
@@ -477,15 +487,7 @@ impl DeskStore {
     }
 
     pub async fn put_setting(&self, key: &str, value: &Value) -> Result<()> {
-        let client = self.pool().get().await?;
-        client
-            .execute(
-                "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, now()) \
-                 ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = now()",
-                &[&key, value],
-            )
-            .await?;
-        Ok(())
+        keep_setting(&**self.pool().get().await?, key, value).await
     }
 
     /// Merges `fields` into the object setting `key`, in one statement: two
