@@ -76,6 +76,7 @@ mod mind;
 pub(crate) mod monitors;
 mod needs_approvals;
 mod needs_collect;
+mod needs_drafts;
 mod needs_nudge;
 mod needs_phone;
 mod needs_roundup;
@@ -580,6 +581,16 @@ pub(crate) fn for_state_ref(state: &GatewayState) -> Option<Arc<CrewHub>> {
         .iter()
         .filter_map(Weak::upgrade)
         .find(|c| std::ptr::eq(Arc::as_ptr(&c.state), state))
+}
+
+/// Whether `agent`'s person's Needs you list carries what waits on them
+/// from agents: a line that asks is then quiet, its item's popup being the
+/// one alert.
+pub(crate) async fn carried(agent: &AgentService) -> bool {
+    match for_agent(agent) {
+        Some((crew, _)) => crew.carries_approvals().await,
+        None => false,
+    }
 }
 
 /// Whether a sync of the crews' approval items is on its way.

@@ -298,14 +298,53 @@ Connections today keeps Slack as **one shared bot token** at the Global tier ("S
 
 ### 2.4 Sending (phase 4)
 
-- Messages go **from the workspace's bot**, never with the person's user token. Each carries a context block, "Desk, on <display name>'s behalf". The adapter adds it in `slack.send` and `slack.reply` for every message sent with a person's rules. A tool's input can't remove it. A reply to a DM goes to the bot's own DM with that person.
-- The rule is "Ask before sending" by default, with "Send without asking" or "Never send" per channel or person (`slackrules.sending`). It is checked inside the send tools, for every turn: attended or not, boss or not, Act fully or not.
-- "Ask before sending" holds the draft as a `slack.drafts` row and posts an approval card (screen E) carrying `DeskMark.draft`:
-  - Send: `POST /api/desk/slack/drafts/{id}/send` `{text?}`. An edited text is the person's and is sent as it stands, attribution added.
-  - Don't send.
-  - Don't ask again for this channel or person: sends, and keeps a rule.
-  - The full draft is shown and editable in the card. Like the talk card, only the person's route sends a held draft.
-- "Never send" refuses in words. Every send is audited (who, workspace, channel, length; never the text).
+Phase 3 kept only the person's read sign-in and hid the shared bot token from Connections. Phase 4 has two ways to post, and each post says which it uses:
+
+| Voice | Token | Shows in Slack as | For |
+| --- | --- | --- | --- |
+| `person` | the person's own user token (`chat:write`, `im:write` added to the sign-in) | the person, with a context block "Desk, on <display name>'s behalf" | replying in the person's DMs, threads and channels |
+| `agent` | the agent's own Slack bot (the app `slack.connect` keeps per agent, or the bot token pasted before) | the agent's bot, with a context block "For <display name>, from Desk" | an agent speaking as itself |
+
+**Why the person's user token, not a shared bot, carries "on my behalf".** A reply lands where the conversation is: in the thread, the DM or the channel, with no bot to invite. Nobody else's token is ever used, because each draft is sent with its own person's token, which is read from their own tier when they press Send and never kept anywhere else. The attribution block is added on the hub, so a post is never unmarked. A bot token is shared by everyone on the hub by design, so it posts only as the agent, never as a person.
+
+**What changes, and how.**
+
+- **Scopes.** `chat:write` ("sending messages") and `im:write` ("starting direct messages") join `SLACK_USER_SCOPES` and Desk's manifest. Whether the person's workspace can send is read from the scopes its sign-in granted. `GET /api/desk/slack` says `sends` per workspace.
+- **Approving again is one click.** A workspace that can't send shows **Let Desk send** in Connections → Slack, which runs the existing Approve again. Slack doesn't document what it does with a user scope that the app's settings don't list. If the scopes granted still lack sending, the row says so and offers **Ask Desk to update the app**: Desk's agent adds the scopes on the app's page, as at setup. It never ends in a note.
+- **Connections → Slack shows two things.**
+  - **You**: the person's sign-ins, with reading (phase 3) and sending.
+  - **Agents' Slack bots** (`GET /api/desk/slack/bots`): each agent on this hub with the workspaces its bot is connected to (`SlackControl::status`), and whether a bot token pasted before is kept (`slack.bot_token`, read by the old connector as before). Existing keys show as connected and are never entered again. An agent without a bot offers **Ask <agent> to set up its Slack bot**: the agent makes the app from its manifest and connects it with `slack.app_scaffold` and `slack.connect`, so nothing is pasted.
+- **One tool, `slack.draft`** `{voice, workspace?, channel? | to?, thread_ts?, text}`. Its name is not a send verb, and it never collides with the old connector's `slack.send`, which is unchanged.
+  - It declares `SurfaceEffect::Writes` on Desk with no destination and `Reach::Stays`. What the call itself does is keep a draft in Desk.
+  - The surface gate and the content guard don't ask before it, so the draft card is the one ask. Under a "Send without asking" rule it posts only as the checks below allow.
+  - `slack.draft` is in `connector::OWN`: it keeps state on the hub, and the person's route makes the change.
+- **One way to post a message from Desk.** The old connector's `slack.send` isn't registered on a hub, and a skill's Slack post from a Desk turn is refused already. `messaging.send` with `platform: "slack"` from a Desk turn on a hub that keeps drafts asks to post as `slack.draft` does, in the agent's voice (`slack_reading::drafting` wraps it): the same card, rules, `never` and attribution. Its gates see it as `slack.draft` (`Writes` on Desk, `Reach::Stays`). Off a Desk turn it posts as before. The agent's voice reaches the workspaces its own bot is in and those whose bot every agent shares, as the agent's Slack setup serves them. A surface "Always allow" for a Slack place no longer covers it: the first post to each place asks on the card, and a job's post waits on its draft. Files (`messaging.send_file`) still ask through the surface gate, so this is one way to post a message.
+- **Slack's names don't reach a model.** What an agent is told of a draft's place (the tool's result, the card's line, what came of it) names a person by their Slack id and a channel by the characters Slack allows in its name, never by a display name anyone in the workspace can set. The person sees the real names on the card.
+- **A card can say never.** "Never post to X" keeps a `never` rule for that place and puts the draft away: Settings lists only rules already kept, so this is where a `never` for a new place is made.
+- **Rules** (`slackrules.sending`, per person, workspace, target and voice): `ask` (no row, the default), `send` or `never`. The target is a channel id (`C…`/`G…`), or for a DM the other person's user id.
+  - A call posts at once only when all three hold: the rule is `send`; the turn has a content guard (`caller_content_guard()`); and that guard is not armed, so no outside content (Slack included) steered the turn.
+  - Every other case keeps a draft: no guard, an armed turn, or the rule `ask`. This is checked inside the tool on every turn, attended or not, boss or not, Act fully or not.
+  - `never` refuses, in words.
+- **Drafts** (`slackrules.drafts`): `held → sending → sent`, `held → discarded` (and back, with Show it again), and `unsure`.
+  - The send is claimed with `UPDATE … SET state = 'sending' WHERE id = $1 AND person = $2 AND state IN ('held') RETURNING`, so two clicks or two replicas send it once.
+  - What happens when Slack answers:
+    - Slack refuses: the draft is held again, with why in this hub's own words.
+    - Slack can't be reached, or answers with an error after which part of the call may have gone (`internal_error`, `fatal_error`, `service_unavailable`, `request_timeout`): the draft is `unsure`, "may have been sent, check Slack", and is never sent again.
+    - A `sending` row older than two minutes reads as `unsure`.
+  - The agent's text is kept with its secrets redacted (`redact_secrets`), and Slack's broadcast mentions (`<!here>`, `<!channel>`, `<!everyone>`) are defused. The person's own edit is sent as they wrote it.
+- **The card** (screen E) is a `Notice` row in the agent's Desk DM with the person, carrying `DeskMark.draft`. It is read live from `GET /api/desk/slack/drafts/{id}`, which gives the draft, its target, its voice, and the message it replies to when it was read (`slackrules.quotes`).
+  - Send `POST …/{id}/send {text?, always?}`: `always` sends, then keeps the rule `send` for that target and voice.
+  - Don't send `POST …/{id}/discard`, and Show it again `POST …/{id}/restore`.
+  - Only the draft's person's route acts on it. Anyone else gets a 404.
+  - Every change sends `DeskSignal::Drafts` (`drafts_changed`, feature `desk.slack_drafts`, personal).
+  - The card and Needs you answer through one path (`Reader::answer`): the conditional move, then the audit, the signal, the Needs you sync and the agent told, only on the replica whose move took.
+- **Needs you.** Each held draft is a hub Needs you item (key `slack-draft:_<id>`, source Agents), decided only by Send or Don't send as the person; editing is on the card. `sync_approvals` keeps it in step from Postgres on every look and on every move, so 2+ replicas open it once; a draft being sent still waits, and the item closes saying it was sent, not sent, may have been sent, or is gone. Show it again opens a new item. While Needs you carries Agents the card's line is posted quiet. A boss's own draft anchors its item on the card; another agent's gets the item's card in its boss's DM. Send from a phone needs Face ID. A Send Slack refuses says why and the item stays.
+- **The agent is told** what the person did (sent, edited and sent, didn't send, Slack refused, may have been sent). A draft made in a boss conversation (`drafts.boss`) records a `NoticeKind::Draft` notice (Routine; `boss/V020` widens `inbox_kind_check` `NOT VALID`) and kicks it; the person's edit is in it as their own words. Any other agent gets a quiet line in its Desk DM, which never holds the text.
+- **Rules routes:** `GET /api/desk/slack/sending` lists the person's rules, and `PUT` sets one (`ask` removes it).
+- **Attribution** is built on the hub: section blocks of at most 3000 characters each, plus a `plain_text` context block, so a name can't inject markup. The fallback `text` ends with the same line, because notifications show it. A message is at most 12,000 characters.
+- **Audit.** Every post is audited in the hub's audit log (`slack.sent`): who, which voice, the workspace, the channel and the length, never the text. A post that may have gone is audited with the outcome `error`.
+- **Slack's API** gains `post` (a JSON body). `chat.postMessage`, `conversations.open` and `chat.getPermalink` use the same `rests` as reads, so a 429 waits on every replica and the draft stays held, with words. Posts as the agent go through the bot's own surface (`SlackControl::bot_post`), behind a `Bots` trait so that tests use a fake.
+- **Sign-out and identity removal** take the person's drafts and rules with their reading.
 
 ### 2.5 Tests (phases 3 and 4)
 
@@ -315,11 +354,15 @@ Connections today keeps Slack as **one shared bot token** at the Global tier ("S
   - reading rules (a channel not chosen is refused);
   - 429 backoff;
   - the lease;
-  - drafts held and sent once;
+  - drafts held and sent once, by two replicas too;
   - an edited draft;
   - "don't ask again";
-  - attribution always present;
-  - "never send".
+  - attribution always present, in both voices;
+  - "never send";
+  - an armed turn, or one with no guard, keeps a draft under a "send" rule;
+  - an unsure send is never sent again;
+  - each draft is sent with its own person's token alone;
+  - the gates let `slack.draft` run without asking (one ask: the card).
 - No test reaches real Slack.
 
 ## Part 3: Chrome is the last resort (phase 5)
@@ -337,6 +380,6 @@ Connections today keeps Slack as **one shared bot token** at the Global tier ("S
    - **1b**: the `agents.talk` tool, `Delivery.talk`, the transport over linked hubs, the driver and the boss notice (§1.6 to §1.8). The driver tests of §1.11.
 2. **Desk**: the approval card, the thread card and full view, step in and Stop, Settings → Agents, linking a hub on Allow (§1.9). `hub.ref` pinned to phase 1.
 3. **Hub**: Slack signed in per person on the local hub, several workspaces, reading rules and politeness, Needs you over it; Desk's Connections page for Slack (screen D).
-4. **Hub and Desk**: sending with asks, the editable draft card, per channel or person rules, attribution (screen E).
+4. **Hub and Desk**: sending with asks, the editable draft card, per channel or person rules, attribution (screen E); the agents' Slack bots beside the person's sign-in (§2.4).
 5. **Hub and Desk**: the Chrome fallback hint and the order (screen G).
 6. **Hub and Desk**: a remote agent asks first (§1.10).

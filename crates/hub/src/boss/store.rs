@@ -284,14 +284,15 @@ text_enum!(NoticeKind {
     Plan => "plan",
     Channel => "channel",
     Talk => "talk",
+    Draft => "draft",
 });
 
 impl NoticeKind {
     /// How much a row of this kind matters in the boss's DM: what went
     /// wrong, waits on the person, was handed to them or a channel tells
     /// main of is important; its sessions' turns, its own books, its plans'
-    /// moves, its roundups and its talks with agents on other hubs (shown
-    /// live on their own cards) are routine. A
+    /// moves, its roundups, its talks with agents on other hubs and its
+    /// Slack drafts (shown live on their own cards) are routine. A
     /// watch's end is weighed by how it ended ([`super::dm::weight`]).
     pub fn weight(self) -> Weight {
         match self {
@@ -312,7 +313,8 @@ impl NoticeKind {
             | Self::Preference
             | Self::Roundup
             | Self::Plan
-            | Self::Talk => Weight::Routine,
+            | Self::Talk
+            | Self::Draft => Weight::Routine,
         }
     }
 

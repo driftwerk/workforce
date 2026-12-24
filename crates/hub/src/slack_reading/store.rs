@@ -2,7 +2,8 @@
 //! agents read in each workspace, when Slack asked Desk to leave a
 //! workspace alone until, and the messages agents showed the person in
 //! their chat, so Desk draws each from what was read, never from what a
-//! model wrote. Every replica reads and writes the same rows.
+//! model wrote. Their drafts and sending rules are kept beside them
+//! ([`super::drafts`]). Every replica reads and writes the same rows.
 
 use std::collections::BTreeMap;
 
@@ -17,6 +18,9 @@ use workforce_postgres::{
 };
 
 use super::rules::{Channel, Reading};
+
+/// The tables a person's own rows are in, by `person` and `team`.
+const PERSONS_TABLES: [&str; 4] = ["reading", "quotes", "sending", "drafts"];
 
 /// How many days a message shown in chat is kept after it was last read:
 /// its card says it isn't kept any more after that.
@@ -81,7 +85,7 @@ fn quote_of(row: &Row) -> Result<Quote> {
 }
 
 pub struct PgSlackRules {
-    pool: PostgresPool,
+    pub(super) pool: PostgresPool,
 }
 
 impl PgSlackRules {
@@ -251,7 +255,7 @@ impl PgSlackRules {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
         let mut gone = 0;
-        for table in ["reading", "quotes"] {
+        for table in PERSONS_TABLES {
             gone += tx
                 .execute(
                     &format!("DELETE FROM {table} WHERE person = $1 AND team = $2"),
@@ -275,14 +279,28 @@ impl PgSlackRules {
             .iter()
             .map(|row| row.try_get(0))
             .collect::<Result<_, _>>()?;
-        let quotes: i64 = conn
-            .query_one("SELECT count(*) FROM quotes WHERE person = $1", &[&person])
-            .await?
-            .try_get(0)?;
+        let count = |table: &'static str| {
+            let conn = &conn;
+            async move {
+                let n: i64 = conn
+                    .query_one(
+                        &format!("SELECT count(*) FROM {table} WHERE person = $1"),
+                        &[&person],
+                    )
+                    .await?
+                    .try_get(0)?;
+                eyre::Ok(n)
+            }
+        };
+        let quotes = count("quotes").await?;
+        let rules = count("sending").await?;
+        let drafts = count("drafts").await?;
         Ok(teams
             .into_iter()
             .map(|team| format!("what agents may read in Slack workspace {team}"))
             .chain((quotes > 0).then(|| format!("{quotes} Slack messages shown in chat")))
+            .chain((rules > 0).then(|| format!("{rules} rules for posting to Slack")))
+            .chain((drafts > 0).then(|| format!("{drafts} Slack drafts")))
             .collect())
     }
 
@@ -291,7 +309,9 @@ impl PgSlackRules {
         let conn = self.pool.get().await?;
         conn.query(
             "SELECT person, count(*) FROM (SELECT person FROM reading \
-                 UNION ALL SELECT person FROM quotes) held GROUP BY person",
+                 UNION ALL SELECT person FROM quotes \
+                 UNION ALL SELECT person FROM sending \
+                 UNION ALL SELECT person FROM drafts) held GROUP BY person",
             &[],
         )
         .await?
@@ -308,7 +328,7 @@ impl PgSlackRules {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
         let mut gone = 0;
-        for table in ["reading", "quotes"] {
+        for table in PERSONS_TABLES {
             gone += tx
                 .execute(
                     &format!("DELETE FROM {table} WHERE person = $1"),

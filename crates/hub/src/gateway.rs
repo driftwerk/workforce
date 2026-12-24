@@ -1925,6 +1925,10 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
             (deliveries && talks_kept())
                 .then(|| workforce_common::channels::desk::DeskSignal::Talks.feature()),
         )
+        .chain(
+            (deliveries && slack_drafts_kept())
+                .then(|| workforce_common::channels::desk::DeskSignal::Drafts.feature()),
+        )
         .chain(signals)
         .chain(reads)
         .chain(in_postgres.then_some(DESK_CLIENT_IDS))
@@ -1962,6 +1966,18 @@ fn talks_kept() -> bool {
     #[cfg(feature = "postgres")]
     {
         crate::agent_talks::installed().is_some()
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        false
+    }
+}
+
+/// Whether this hub keeps its people's Slack drafts.
+fn slack_drafts_kept() -> bool {
+    #[cfg(feature = "postgres")]
+    {
+        crate::slack_reading::installed().is_some()
     }
     #[cfg(not(feature = "postgres"))]
     {

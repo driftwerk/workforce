@@ -815,6 +815,10 @@ pub struct DeskMark {
     /// from its hub at `GET /api/desk/agent-talks/{id}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub talk: Option<Uuid>,
+    /// The Slack draft the row stands for, read live from its hub at
+    /// `GET /api/desk/slack/drafts/{id}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<Uuid>,
 }
 
 /// The batch of routed approvals an approval card asks: the requests of one
@@ -1203,6 +1207,9 @@ pub enum DeskSignal {
     /// One of the person's talks between agents, or their OKs for them,
     /// changed: their Desks read their talks again.
     Talks,
+    /// One of the person's Slack drafts, or what they let agents send
+    /// without asking, changed: their Desks read them again.
+    Drafts,
     /// The theme the person's Desk is drawn in changed: their phones read it
     /// again.
     Appearance,
@@ -1221,6 +1228,7 @@ impl DeskSignal {
             Self::Calendars => "calendars_changed",
             Self::Pipelines => "pipelines_changed",
             Self::Talks => "talks_changed",
+            Self::Drafts => "drafts_changed",
             Self::Appearance => "appearance_changed",
         }
     }
@@ -1237,6 +1245,7 @@ impl DeskSignal {
             Self::Calendars => "desk.calendars",
             Self::Pipelines => "desk.pipelines",
             Self::Talks => "desk.talks",
+            Self::Drafts => "desk.slack_drafts",
             Self::Appearance => "desk.appearance",
         }
     }
@@ -1252,6 +1261,7 @@ impl DeskSignal {
                 | Self::Library
                 | Self::Calendars
                 | Self::Talks
+                | Self::Drafts
         )
     }
 
@@ -1273,6 +1283,7 @@ impl DeskSignal {
             Self::Calendars,
             Self::Pipelines,
             Self::Talks,
+            Self::Drafts,
             Self::Appearance,
         ]
         .into_iter()
@@ -1736,6 +1747,11 @@ mod tests {
             Some(DeskSignal::Talks)
         );
         assert!(DeskSignal::Talks.personal());
+        assert_eq!(
+            DeskSignal::of_frame("drafts_changed"),
+            Some(DeskSignal::Drafts)
+        );
+        assert!(DeskSignal::Drafts.personal());
         assert!(!DeskSignal::Floor.personal() && !DeskSignal::Usage.personal());
     }
 
