@@ -12497,6 +12497,7 @@ dependencies = [
  "uuid",
  "vellev-client",
  "vellev-core",
+ "whoami 2.1.1",
  "wiremock",
  "workforce-agent",
  "workforce-build-support",

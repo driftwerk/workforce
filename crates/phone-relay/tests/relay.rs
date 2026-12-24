@@ -2106,6 +2106,8 @@ async fn nothing_the_relay_handles_or_keeps_says_what_was_said() {
             let ready = Welcome::Ready {
                 protocol: 1,
                 features: Vec::new(),
+                computer: None,
+                may_run: false,
                 paired: None,
             };
             answered.welcome(&ready).unwrap();

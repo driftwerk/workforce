@@ -908,6 +908,10 @@ pub struct DeskPhonesConfig {
     /// this hub, and nothing is dialed.
     #[serde(default)]
     pub relay: Option<String>,
+    /// What this computer is called, as its phones show it. Unset: what its
+    /// system calls it, which for a hub in a container says nothing.
+    #[serde(default)]
+    pub computer: Option<String>,
 }
 
 /// `[desk.knows]`: how Desk sends each agent what its rule covers.

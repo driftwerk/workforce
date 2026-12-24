@@ -52,3 +52,13 @@ impl Lines {
             .collect()
     }
 }
+
+/// A runtime whose every thread logs where this one does.
+pub(crate) fn runtime() -> tokio::runtime::Runtime {
+    let here = tracing::dispatcher::get_default(Dispatch::clone);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(move || std::mem::forget(tracing::dispatcher::set_default(&here)))
+        .build()
+        .unwrap()
+}

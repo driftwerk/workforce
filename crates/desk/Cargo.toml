@@ -58,6 +58,10 @@ keyring = { version = "3", features = ["apple-native"] }
 [build-dependencies]
 workforce-build-support = { path = "../build-support" }
 
+[features]
+# Phones paired without the relay, for tests of what a phone may do.
+test-support = []
+
 [dev-dependencies]
 tempfile = "3"
 tracing-subscriber = { workspace = true }
