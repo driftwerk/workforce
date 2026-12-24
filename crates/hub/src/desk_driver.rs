@@ -38,7 +38,8 @@ use crate::credentials::{how_to_add, Caller, Legacy};
 use crate::desk_key_check::{refusal, Live, TestCall, Tried};
 use crate::desk_phones::DeskPhones;
 use crate::desk_tools::DeskTool;
-use crate::gateway::{resolve_caller_context, GatewayState};
+use crate::device_link::{identity_for_device, is_desktop_device};
+use crate::gateway::{resolve_caller_context, CallerContext, GatewayState};
 use crate::hub_core::logins::install_pool;
 use crate::hub_core::logins::store as login_store;
 use crate::projects::layout::WorkRoots;
@@ -171,6 +172,19 @@ pub fn register_tools(service: &AgentService) {
 
 struct SystemAdmins(Arc<GatewayState>);
 
+/// Whoever may use Desk's routes on this hub.
+pub(crate) fn admins(state: &Arc<GatewayState>) -> Arc<dyn Authorize> {
+    Arc::new(SystemAdmins(Arc::clone(state)))
+}
+
+/// How `caller`, who isn't let in, is told.
+fn turned_away(caller: &CallerContext) -> StatusCode {
+    match caller.identity_id.is_some() || caller.device_id.is_some() {
+        true => StatusCode::FORBIDDEN,
+        false => StatusCode::UNAUTHORIZED,
+    }
+}
+
 #[async_trait]
 impl Authorize for SystemAdmins {
     async fn authorize(
@@ -179,10 +193,9 @@ impl Authorize for SystemAdmins {
         query_token: Option<&str>,
     ) -> Result<Option<String>, StatusCode> {
         let caller = resolve_caller_context(&self.0, headers, query_token).await;
-        match caller {
-            c if c.is_admin => Ok(c.identity_id),
-            c if c.identity_id.is_some() || c.device_id.is_some() => Err(StatusCode::FORBIDDEN),
-            _ => Err(StatusCode::UNAUTHORIZED),
+        match caller.is_admin {
+            true => Ok(caller.identity_id),
+            false => Err(turned_away(&caller)),
         }
     }
 
@@ -222,9 +235,28 @@ impl Authorize for SystemAdmins {
         ) {
             return Ok(caller.identity_id);
         }
-        match caller {
-            c if c.identity_id.is_some() || c.device_id.is_some() => Err(StatusCode::FORBIDDEN),
-            _ => Err(StatusCode::UNAUTHORIZED),
+        Err(turned_away(&caller))
+    }
+
+    /// The token of a device paired as a desktop with the person who holds
+    /// the hub: what Desk has for every hub it uses, the one on its own
+    /// computer included. A sign-in has no device, and no other kind of
+    /// device passes, whatever it may do.
+    async fn authorize_desk(&self, headers: &HeaderMap) -> Result<String, StatusCode> {
+        let caller = resolve_caller_context(&self.0, headers, None).await;
+        let people = self.0.identity_store.as_ref();
+        let theirs = people
+            .zip(caller.device_id.as_deref())
+            .filter(|&(people, device)| is_desktop_device(people.as_ref(), device))
+            .and_then(|(people, device)| identity_for_device(people.as_ref(), device));
+        match caller.identity_id.as_ref() {
+            Some(person)
+                if theirs.as_ref() == Some(person)
+                    && crate::desk_floor::holds_the_hub(people, true, Some(person)) =>
+            {
+                Ok(person.clone())
+            }
+            _ => Err(turned_away(&caller)),
         }
     }
 
@@ -1409,12 +1441,12 @@ pub async fn mount(
     let app = app.merge(crate::gateway::hardened(knows_routes));
     let native = Arc::clone(&crew.native);
     let phones = Arc::new(served_with(state, config, desk, crew, floor_sources));
-    let admins: Arc<dyn Authorize> = Arc::new(SystemAdmins(Arc::clone(state)));
+    let admins = admins(state);
     let relay = crate::desk_phones::link::relay_of(&config.desk.phones);
     let app = app.merge(desk_api(phones.desk_routes(Arc::clone(&admins)).merge(
         crate::desk_phones::pairing::router(Arc::clone(&phones), relay.clone(), admins),
     )));
-    if let Some(relay) = relay {
+    if let Ok(relay) = relay {
         crate::desk_phones::link::start(phones, relay, cancel_phones);
     }
     // On a machine, Desk's native side reaching it by any route is seen,

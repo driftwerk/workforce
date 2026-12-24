@@ -27,6 +27,7 @@ use workforce_postgres::{PostgresConfig, PostgresPool};
 
 use super::testing::{greeted, next_event, soon, OnLink, Way};
 use super::*;
+use crate::desk_phones::keys::tests::keys_of;
 use crate::desk_phones::tests::{hub, Hub, COMPUTER};
 
 mod pairing;
@@ -126,8 +127,7 @@ async fn world_with(config: &PostgresConfig, dir: &Path, limits: Limits) -> Worl
         Running::set_up(config, relay()).await,
         Running::set_up(config, relay()).await,
     ];
-    let vault = hub.phones.state.vault.as_deref().unwrap();
-    let keys = HubKeys::make(vault, false).await.unwrap();
+    let keys = keys_of(hub.phones.state.vault.as_ref().unwrap()).await;
     World {
         front: Front::of(relays[0].public).await,
         room: keys.room().unwrap(),
@@ -187,7 +187,7 @@ impl World {
     }
 
     fn run(&self) -> CancellationToken {
-        self.copy(self.hub.phones.desk.clone(), QUICK, SystemTime::now)
+        self.copy(self.hub.phones.desk.clone(), PATIENT, SystemTime::now)
     }
 
     async fn pair(&self, may_run: bool) -> Handset {
@@ -880,7 +880,7 @@ async fn a_hub_dials_only_a_relay_that_is_set_and_only_once_a_phone_is_paired() 
 
         let dialed = world.front.came.load(Ordering::SeqCst);
         for relay in [None, Some(format!("http://{}", world.front.at))] {
-            if let Some(relay) = relay_of(&relays(relay)) {
+            if let Ok(relay) = relay_of(&relays(relay)) {
                 let phones = Arc::clone(&world.hub.phones);
                 start(phones, relay, CancellationToken::new());
             }
@@ -922,6 +922,14 @@ async fn a_phone_is_told_which_computer_it_reached_and_whether_it_may_run_things
         assert!(!holds(&phone.tape.lock(), COMPUTER));
     })
     .await;
+}
+
+#[test]
+fn a_relay_that_cant_be_one_is_told_from_none() {
+    let why = |relay: Option<&str>| relay_of(&relays(relay.map(str::to_string))).err();
+    assert_eq!(why(None), Some(NoRelay::Unset));
+    assert_eq!(why(Some("relay.example.com")), Some(NoRelay::Malformed));
+    assert_eq!(why(Some("https://relay.example.com")), None);
 }
 
 #[test]

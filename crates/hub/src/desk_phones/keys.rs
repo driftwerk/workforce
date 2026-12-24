@@ -4,10 +4,13 @@
 //! answered. With them gone no paired phone can reach this hub again, so
 //! ones that can't be read are never taken for none.
 
+use std::sync::Arc;
+
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use rand::RngCore as _;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
+use workforce_common::secret_lock::RefreshGuard;
 use workforce_common::settings::{SecretStore as _, VaultActor};
 use workforce_common::vault_scope::DESK_PHONE_KEYS;
 use workforce_phone_link::envelope::{
@@ -34,9 +37,56 @@ pub struct HubKeys {
     relay: Ed25519KeyPair,
 }
 
+/// The place the keys have in the vault, held so that no other copy of the
+/// hub changes it meanwhile.
+pub struct Place {
+    vault: Arc<Vault>,
+    _lock: RefreshGuard,
+}
+
+impl Place {
+    pub async fn hold(vault: &Arc<Vault>) -> eyre::Result<Self> {
+        let lock = vault
+            .refresh_lock()
+            .lock(&vault.write_location(DESK_PHONE_KEYS))
+            .await?;
+        Ok(Self {
+            vault: Arc::clone(vault),
+            _lock: lock,
+        })
+    }
+
+    pub async fn kept(&self) -> eyre::Result<Kept> {
+        HubKeys::kept(&self.vault).await
+    }
+
+    /// Makes the hub's keys and keeps them where there are none, or for one
+    /// that `replaces` them, in place of what is there.
+    pub async fn make(self, replaces: bool) -> eyre::Result<HubKeys> {
+        let mut private = Zeroizing::new([0_u8; 2 * KEY]);
+        rand::rngs::OsRng.fill_bytes(private.as_mut_slice());
+        let new = Zeroizing::new(STANDARD.encode(private.as_slice()));
+        let keys = HubKeys::read(&new).ok_or_else(|| eyre::eyre!("new keys can't be read"))?;
+        let vault = Arc::clone(&self.vault);
+        let kept = tokio::task::spawn_blocking(move || match replaces {
+            true => vault
+                .set_with_actor(DESK_PHONE_KEYS, &new, ACTOR)
+                .map(|()| true),
+            false => vault.insert_with_actor(DESK_PHONE_KEYS, &new, ACTOR),
+        });
+        eyre::ensure!(
+            kept.await??,
+            "something is already kept as the keys for this hub's phones"
+        );
+        Ok(keys)
+    }
+}
+
 impl HubKeys {
-    pub fn kept(vault: &Vault) -> eyre::Result<Kept> {
-        let kept = match vault.stored(DESK_PHONE_KEYS) {
+    pub async fn kept(vault: &Arc<Vault>) -> eyre::Result<Kept> {
+        let vault = Arc::clone(vault);
+        let stored = tokio::task::spawn_blocking(move || vault.stored(DESK_PHONE_KEYS));
+        let kept = match stored.await? {
             Ok(kept) => kept.map(Zeroizing::new),
             Err(why) => match why.downcast_ref() {
                 Some(VaultError::Unreadable { .. }) => return Ok(Kept::Unreadable),
@@ -46,39 +96,6 @@ impl HubKeys {
         Ok(kept.map_or(Kept::Nothing, |kept| {
             Self::read(&kept).map_or(Kept::Unreadable, Kept::Keys)
         }))
-    }
-
-    /// The keys kept, or new ones, the same on every copy of the hub. What
-    /// can't be read is replaced only when the person `starts_again`.
-    pub async fn make(vault: &Vault, starts_again: bool) -> eyre::Result<Self> {
-        let _one = vault
-            .refresh_lock()
-            .lock(&vault.write_location(DESK_PHONE_KEYS))
-            .await?;
-        let replaces = match Self::kept(vault)? {
-            Kept::Keys(keys) => return Ok(keys),
-            Kept::Unreadable => true,
-            Kept::Nothing => false,
-        };
-        eyre::ensure!(
-            starts_again || !replaces,
-            "the keys kept for this hub's phones can't be read"
-        );
-        let mut private = Zeroizing::new([0_u8; 2 * KEY]);
-        rand::rngs::OsRng.fill_bytes(private.as_mut_slice());
-        let new = Zeroizing::new(STANDARD.encode(private.as_slice()));
-        let keys = Self::read(&new).ok_or_else(|| eyre::eyre!("new keys can't be read"))?;
-        if replaces {
-            vault.set_with_actor(DESK_PHONE_KEYS, &new, ACTOR)?;
-        } else if !vault.insert_with_actor(DESK_PHONE_KEYS, &new, ACTOR)? {
-            return match Self::kept(vault)? {
-                Kept::Keys(keys) => Ok(keys),
-                Kept::Nothing | Kept::Unreadable => {
-                    eyre::bail!("what was kept for this hub's phones meanwhile isn't keys")
-                }
-            };
-        }
-        Ok(keys)
     }
 
     fn read(kept: &str) -> Option<Self> {
@@ -112,40 +129,72 @@ impl HubKeys {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use workforce_hub_core::vault::testing::postgres_vault;
+    use workforce_postgres::test_support::with_test_database;
+
     use super::*;
 
-    fn vault(dir: &std::path::Path) -> Vault {
-        Vault::open(&dir.join("vault"), "test-key").unwrap()
+    fn vault(dir: &std::path::Path) -> Arc<Vault> {
+        Arc::new(Vault::open(&dir.join("vault"), "test-key").unwrap())
+    }
+
+    /// The keys kept, or new ones where there are none.
+    pub(in crate::desk_phones) async fn keys_of(vault: &Arc<Vault>) -> HubKeys {
+        let place = Place::hold(vault).await.unwrap();
+        match place.kept().await.unwrap() {
+            Kept::Keys(keys) => keys,
+            Kept::Nothing => place.make(false).await.unwrap(),
+            Kept::Unreadable => panic!("they can't be read"),
+        }
+    }
+
+    async fn one_pair_of_keys(vaults: [&Arc<Vault>; 2]) {
+        let kept = HubKeys::kept(vaults[0]).await;
+        assert!(matches!(kept, Ok(Kept::Nothing)));
+        let (a, b) = tokio::join!(keys_of(vaults[0]), keys_of(vaults[1]));
+        for vault in vaults {
+            let kept = keys_of(vault).await;
+            for keys in [&a, &b] {
+                assert_eq!(keys.link.public(), kept.link.public());
+                assert_eq!(keys.room().unwrap(), kept.room().unwrap());
+            }
+        }
     }
 
     #[tokio::test]
     async fn the_keys_are_made_once_and_stay_the_same() {
         let dir = tempfile::tempdir().unwrap();
         let vault = vault(dir.path());
-        assert!(matches!(HubKeys::kept(&vault), Ok(Kept::Nothing)));
-        let (a, b) = tokio::join!(HubKeys::make(&vault, true), HubKeys::make(&vault, false));
-        let Ok(Kept::Keys(kept)) = HubKeys::kept(&vault) else {
-            panic!("they are kept");
-        };
-        for keys in [a.unwrap(), b.unwrap()] {
-            assert_eq!(keys.link.public(), kept.link.public());
-            assert_eq!(keys.room().unwrap(), kept.room().unwrap());
-        }
+        one_pair_of_keys([&vault, &vault]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_copies_of_the_hub_making_the_keys_at_once_have_the_same() {
+        with_test_database(|config| async move {
+            let copies = [postgres_vault(&config).await, postgres_vault(&config).await];
+            one_pair_of_keys([&copies[0], &copies[1]]).await;
+        })
+        .await;
     }
 
     #[tokio::test]
-    async fn keys_that_cant_be_read_are_replaced_only_by_starting_again() {
+    async fn what_is_kept_is_replaced_only_when_asked() {
         let dir = tempfile::tempdir().unwrap();
         let vault = vault(dir.path());
+        let make = async |replaces| {
+            let place = Place::hold(&vault).await.unwrap();
+            place.make(replaces).await
+        };
         for unreadable in ["", "not base64!", "c2hvcnQ="] {
             vault.set(DESK_PHONE_KEYS, unreadable).unwrap();
-            assert!(matches!(HubKeys::kept(&vault), Ok(Kept::Unreadable)));
-            let why = HubKeys::make(&vault, false).await.err().unwrap();
+            let kept = HubKeys::kept(&vault).await;
+            assert!(matches!(kept, Ok(Kept::Unreadable)));
+            let why = make(false).await.err().unwrap();
             assert!(!format!("{why:?}").contains("c2hvcnQ="), "{why:?}");
             assert_eq!(vault.get(DESK_PHONE_KEYS).as_deref(), Some(unreadable));
         }
-        HubKeys::make(&vault, true).await.unwrap();
-        assert!(matches!(HubKeys::kept(&vault), Ok(Kept::Keys(_))));
+        let made = make(true).await.unwrap();
+        assert_eq!(made.link.public(), keys_of(&vault).await.link.public());
     }
 }

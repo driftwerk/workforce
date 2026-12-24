@@ -51,7 +51,7 @@ pub(super) enum FromRelay {
 
 /// Where what the relay says of one connection is left for it.
 pub(super) struct Inbox {
-    pub to: mpsc::Sender<FromRelay>,
+    to: mpsc::Sender<FromRelay>,
     welcomed: Arc<AtomicBool>,
 }
 
@@ -74,6 +74,8 @@ pub(super) struct Line {
     credit: usize,
     next: Option<Message>,
     welcomed: Arc<AtomicBool>,
+    /// Whether its phone claimed the offer it came by, or may have.
+    pub claimed: bool,
 }
 
 impl Line {
@@ -91,6 +93,7 @@ impl Line {
             credit: CONNECTION_WINDOW,
             next: None,
             welcomed,
+            claimed: false,
         };
         (inbox, line)
     }
@@ -182,10 +185,10 @@ fn unread(id: Uuid, why: &eyre::Report) -> Reason {
 }
 
 /// Serves `who` until its connection ends: why it did.
-pub(super) async fn serve(shared: Arc<Shared>, who: Who, mut line: Line) -> Reason {
+pub(super) async fn serve(shared: &Arc<Shared>, who: Who, line: &mut Line) -> Reason {
     let answered = match who {
-        Who::Phone(id) => come_back(&shared, id, &mut line).await,
-        Who::Offer(id) => pair(&shared, id, &mut line).await,
+        Who::Phone(id) => come_back(shared, id, line).await,
+        Who::Offer(id) => pair(shared, id, line).await,
     };
     match answered {
         Ok(never) => match never {},
@@ -261,7 +264,10 @@ async fn pair(shared: &Arc<Shared>, id: Uuid, line: &mut Line) -> Result<Infalli
     };
     if let Some(update) = outdated(&hello) {
         line.turn_away(&mut link, &update).await?;
-        return Err(Reason::Ended);
+        return Err(match update {
+            Welcome::UpdatePhone => Reason::UpdatePhone,
+            _ => Reason::UpdateComputer,
+        });
     }
     let waiting = Waiting {
         name: introduction.name,
@@ -269,9 +275,10 @@ async fn pair(shared: &Arc<Shared>, id: Uuid, line: &mut Line) -> Result<Infalli
         approval_key: introduction.approval_key,
         words: words.to_string(),
     };
-    let claimed = in_time(store.phone_offer_claim(shared.copy, id, &waiting)).await;
-    let taken = matches!(claimed.map_err(unread)?, Claimed::Taken { .. });
-    let paired = match taken {
+    line.claimed = true;
+    let claim = in_time(store.phone_offer_claim(shared.copy, id, &waiting)).await;
+    line.claimed = matches!(claim.map_err(unread)?, Claimed::Taken { .. });
+    let paired = match line.claimed {
         true => line.meanwhile(&mut link, allowed(shared, id)).await??,
         false => None,
     };
@@ -306,9 +313,10 @@ async fn allowed(shared: &Shared, id: Uuid) -> Result<Option<(Uuid, Secret)>, Re
     let mut moved = store.phones_moved();
     loop {
         moved.mark_unchanged();
-        match in_time(store.phone_offer_state(id)).await {
-            Ok(Some((_, OfferState::Waiting { .. }))) => {}
-            Ok(Some((_, OfferState::Allowed { .. }))) => {
+        let offer = in_time(store.phone_offer_state(id)).await;
+        match offer.map(|offer| offer.map(|offer| offer.state)) {
+            Ok(Some(OfferState::Waiting { .. })) => {}
+            Ok(Some(OfferState::Allowed { .. })) => {
                 let pass = Secret::generate();
                 let paired = in_time(store.phone_pair(shared.copy, id, &pass)).await;
                 return paired
@@ -332,9 +340,12 @@ async fn allowed(shared: &Shared, id: Uuid) -> Result<Option<(Uuid, Secret)>, Re
 async fn registered(shared: &Shared, phone: Uuid) -> Result<(), Reason> {
     let mut held = shared.held.subscribe();
     let held = held.wait_for(|held| held.contains(&Who::Phone(phone)));
-    match timeout(REGISTERED_WITHIN, held).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(_)) | Err(_) => Err(Reason::Unavailable),
+    let registered = timeout(REGISTERED_WITHIN, held)
+        .await
+        .map(|held| held.is_ok());
+    match registered {
+        Ok(true) => Ok(()),
+        Ok(false) | Err(_) => Err(Reason::Unavailable),
     }
 }
 

@@ -10,8 +10,10 @@ use workforce_phone_link::Who;
 /// How many things are asked of the relay before its answers are waited for:
 /// it reads no more of anything from a computer that has many unanswered.
 const ASKS: usize = 16;
-/// How long before what the relay didn't do is asked again.
+/// How long before what the relay won't do is asked again.
 const AGAIN: Duration = Duration::from_secs(60);
+/// How long before what it couldn't do just then is.
+const SOON: Duration = Duration::from_secs(5);
 /// How long an answer is waited for before other things are asked. It still
 /// counts when it comes, and until then the same isn't asked again.
 const ANSWERED_WITHIN: Duration = Duration::from_secs(30);
@@ -20,6 +22,11 @@ const ANSWERED_WITHIN: Duration = Duration::from_secs(30);
 enum Ask {
     Register,
     Remove,
+}
+
+/// Whether the relay won't do it, rather than can't just then.
+fn wont(reason: Reason) -> bool {
+    matches!(reason, Reason::Full | Reason::Refused)
 }
 
 /// What is to be kept of the relay's answers.
@@ -50,8 +57,10 @@ impl Held {
 
     /// What to ask now for the relay to know what it should.
     pub(super) fn asks(&mut self, should: &Passes, now: Instant) -> Vec<FromComputer> {
-        self.failed
-            .retain(|_, (_, at)| now.duration_since(*at) < AGAIN);
+        self.failed.retain(|_, (reason, at)| {
+            let again = if wont(*reason) { AGAIN } else { SOON };
+            now.duration_since(*at) < again
+        });
         let waited_for = self
             .asked
             .values()
@@ -145,7 +154,7 @@ impl Held {
         let offers = should.offers.iter().filter_map(|offer| {
             let who = Who::Offer(offer.id);
             match self.failed.get(&who) {
-                Some((reason, _)) => Some(Keep::Refused(offer.id, *reason)),
+                Some((reason, _)) => wont(*reason).then_some(Keep::Refused(offer.id, *reason)),
                 None => {
                     (self.passes.contains(&who) && !offer.ready).then_some(Keep::Ready(offer.id))
                 }
@@ -244,6 +253,29 @@ mod tests {
             ..should
         };
         assert!(held.to_keep(&kept).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_offer_the_relay_couldnt_take_just_then_is_asked_again_soon() {
+        let id = Uuid::new_v4();
+        let offer = OfferPass {
+            id,
+            pass_hash: [8; 32],
+            seconds: 100,
+            ready: false,
+        };
+        let should = Passes {
+            offers: vec![offer],
+            ..Passes::default()
+        };
+        let (mut held, now) = (Held::new(Vec::new()), Instant::now());
+        assert_eq!(held.asks(&should, now).len(), 1);
+        held.answered(Who::Offer(id), Err(Reason::Unavailable), now);
+        assert!(held.to_keep(&should).is_empty(), "it isn't over");
+        assert!(held.asks(&should, now).is_empty());
+        assert_eq!(held.asks(&should, now + SOON).len(), 1);
+        held.answered(Who::Offer(id), Ok(()), now + SOON);
+        assert_eq!(held.to_keep(&should), [Keep::Ready(id)]);
     }
 
     #[tokio::test]

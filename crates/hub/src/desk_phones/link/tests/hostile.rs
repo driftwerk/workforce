@@ -1,11 +1,16 @@
 //! A hub whose relay does as it likes.
 
+use axum::http::StatusCode;
+use axum::Router;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::WebSocketStream;
 use workforce_phone_link::envelope::{text, ConnectionNo, FromComputer, Nonce, ToComputer};
 use workforce_phone_link::{Event, Who, LINK_VERSION, MAX_MESSAGE};
 
+use super::pairing::{answer, introduced, offered, read, state, OFFERS};
 use super::*;
+use crate::desk_phones::pairing::{served, Pairing};
+use crate::desk_phones::tests::ask;
 
 struct Relay(TcpListener);
 
@@ -35,6 +40,17 @@ impl Relay {
         hold.newer().await;
         hold.tell(&ToComputer::Ready { passes }).await;
         hold
+    }
+
+    /// The first connection of a hub no phone is paired with, and the code it
+    /// is for, once this relay has taken it.
+    async fn coded(&self, settings: &Router) -> (Hold, Value) {
+        let taken = async {
+            let mut hold = self.entered(Vec::new()).await;
+            hold.take_offer().await;
+            hold
+        };
+        tokio::join!(taken, offered(settings))
     }
 
     async fn is_left_alone_for(&self, a_while: Duration) -> bool {
@@ -84,6 +100,63 @@ impl Hold {
         }
     }
 
+    /// Takes the next offer the hub asks it to, and does what it is asked
+    /// before that.
+    async fn take_offer(&mut self) {
+        loop {
+            match self.told().await {
+                FromComputer::Offer { offer, .. } => {
+                    let who = Who::Offer(offer);
+                    return self.tell(&ToComputer::Done { who }).await;
+                }
+                FromComputer::Register { phone, .. } => {
+                    let who = Who::Phone(phone);
+                    self.tell(&ToComputer::Done { who }).await;
+                }
+                FromComputer::Remove { who } => self.tell(&ToComputer::Done { who }).await,
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// Takes the pass of the next phone the hub registers: which it is.
+    async fn take_phone(&mut self) -> Uuid {
+        let FromComputer::Register { phone, .. } = self.told().await else {
+            panic!("a phone's pass comes next");
+        };
+        let who = Who::Phone(phone);
+        self.tell(&ToComputer::Done { who }).await;
+        phone
+    }
+
+    async fn send_all(&mut self, connection: u32, link: &mut Connection) {
+        while let Some(message) = link.outgoing(std::time::Instant::now()).unwrap() {
+            let message = ConnectionNo(connection).wrap(&message);
+            self.say(Message::Binary(message)).await;
+        }
+    }
+
+    /// Hands `link` the next message for the phone of `connection`.
+    async fn hand(&mut self, connection: u32, link: &mut Connection) -> Option<Event> {
+        loop {
+            if let Message::Binary(message) = self.next().await.expect("an answer") {
+                let (to, message) = ConnectionNo::unwrap(&message).unwrap();
+                assert_eq!(to.0, connection);
+                return link.receive(&message, std::time::Instant::now()).unwrap();
+            }
+        }
+    }
+
+    /// What happens next to the phone of `connection`.
+    async fn event(&mut self, connection: u32, link: &mut Connection) -> Event {
+        loop {
+            self.send_all(connection, link).await;
+            if let Some(event) = self.hand(connection, link).await {
+                return event;
+            }
+        }
+    }
+
     /// How the hub closes the next connection it closes.
     async fn closed(&mut self) -> (u32, Reason) {
         loop {
@@ -123,21 +196,8 @@ async fn only_the_phones_own_word_counts_as_told() {
         let access = Access::Paired { phone: phone.id };
         let mut link =
             Connection::dial(&world.room, &phone.keys, &world.computer, &access, &hello()).unwrap();
-        let now = std::time::Instant::now;
-        let welcome = loop {
-            while let Some(message) = link.outgoing(now()).unwrap() {
-                hold.say(Message::Binary(ConnectionNo(1).wrap(&message)))
-                    .await;
-            }
-            let Message::Binary(message) = hold.next().await.expect("an answer") else {
-                continue;
-            };
-            let (_, message) = ConnectionNo::unwrap(&message).unwrap();
-            if let Some(Event::Welcomed(welcome)) = link.receive(&message, now()).unwrap() {
-                break welcome;
-            }
-        };
-        assert!(matches!(welcome, Welcome::Removed));
+        let told = hold.event(1, &mut link).await;
+        assert!(matches!(told, Event::Welcomed(Welcome::Removed)));
         let connection = ConnectionNo(1);
         for said in [
             ToComputer::Sent {
@@ -284,6 +344,167 @@ async fn a_change_during_a_connection_ends_the_wait_after_it() {
         assert!(matches!(asked, FromComputer::Register { phone, .. } if phone == second.id));
         hold.close(Reason::Replaced).await;
         relay.entered(Vec::new()).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_phone_that_comes_by_a_code_changes_nothing_for_the_first() {
+    with_test_database(|config| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let world = world(&config, dir.path()).await;
+        let relay = Relay::new().await;
+        let _run = relay.dialed_by(&world, &world.hub.phones.desk);
+        let settings = world.settings(world.hub.other.clone());
+        let (mut hold, offer) = relay.coded(&settings).await;
+        let who = Who::Offer(read(&offer["id"]));
+        let ((_, mut first), (_, mut second)) = (introduced(&offer), introduced(&offer));
+        hold.open(1, who, LINK_VERSION).await;
+        hold.open(2, who, LINK_VERSION).await;
+        // The second is under way when the first claims the code.
+        hold.send_all(2, &mut second).await;
+        assert!(hold.hand(2, &mut second).await.is_none());
+        let words = hold.event(1, &mut first).await;
+        assert!(matches!(words, Event::Words(_)), "{words:?}");
+        let waits = state(&settings, &offer, &["ready"]).await;
+        assert_eq!(waits["state"], "waiting");
+
+        let words = hold.event(2, &mut second).await;
+        assert!(matches!(words, Event::Words(_)), "{words:?}");
+        let told = hold.event(2, &mut second).await;
+        assert!(matches!(told, Event::Welcomed(Welcome::Declined)));
+        assert_eq!(hold.closed().await, (2, Reason::Ended));
+        hold.open(3, who, LINK_VERSION).await;
+        assert_eq!(hold.closed().await, (3, Reason::Refused));
+        tokio::time::sleep(5 * PATIENT.look_every).await;
+        assert_eq!(state(&settings, &offer, &[]).await, waits);
+
+        let allowed = answer(&settings, &offer, true).await;
+        assert_eq!(allowed.0, StatusCode::NO_CONTENT);
+        let phone = hold.take_phone().await;
+        let told = hold.event(1, &mut first).await;
+        let Event::Welcomed(Welcome::Ready { paired, .. }) = told else {
+            panic!("{told:?}");
+        };
+        assert_eq!(paired.map(|paired| paired.phone), Some(phone));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_the_relay_used_up_for_nothing_says_why_it_is_over() {
+    with_test_database(|config| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let world = world(&config, dir.path()).await;
+        let relay = Relay::new().await;
+        // For the hub to stay connected between the codes.
+        world.pair(false).await;
+        let _run = relay.dialed_by(&world, &world.hub.phones.desk);
+        let settings = world.settings(world.hub.other.clone());
+        let why = async |offer: &Value| {
+            let over = state(&settings, offer, &["ready"]).await;
+            assert_eq!(over["state"], "ended");
+            assert!(over["error"].as_str().unwrap().contains("new code"));
+            over["reason"].clone()
+        };
+
+        let (mut hold, too_new) = relay.coded(&settings).await;
+        let who = Who::Offer(read(&too_new["id"]));
+        hold.open(1, who, LINK_VERSION + 1).await;
+        assert_eq!(hold.closed().await, (1, Reason::UpdateComputer));
+        assert_eq!(why(&too_new).await, "updateComputer");
+
+        let ((), cut_off) = tokio::join!(hold.take_offer(), offered(&settings));
+        let who = Who::Offer(read(&cut_off["id"]));
+        hold.open(2, who, LINK_VERSION).await;
+        let (connection, reason) = (ConnectionNo(2), Reason::Lost);
+        hold.tell(&ToComputer::Closed { connection, reason }).await;
+        assert_eq!(why(&cut_off).await, "phoneLeft");
+    })
+    .await;
+}
+
+/// It is kept that the phone is sent its pass, and the phone never has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_whose_pass_was_on_its_way_when_the_hub_died_is_kept() {
+    with_test_database(|config| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let world = world(&config, dir.path()).await;
+        let relay = Relay::new().await;
+        let url = format!("ws://{}{COMPUTER_PATH}", relay.0.local_addr().unwrap());
+        let copy = Link {
+            url,
+            ..world.link(world.hub.phones.desk.clone(), QUICK, SystemTime::now)
+        };
+        let killed = tokio::spawn(copy.run(CancellationToken::new()));
+        let settings = world.settings(world.hub.other.clone());
+        let (mut hold, offer) = relay.coded(&settings).await;
+        let (_, mut link) = introduced(&offer);
+        hold.open(1, Who::Offer(read(&offer["id"])), LINK_VERSION)
+            .await;
+        assert!(matches!(hold.event(1, &mut link).await, Event::Words(_)));
+        let allowed = answer(&settings, &offer, true).await;
+        assert_eq!(allowed.0, StatusCode::NO_CONTENT);
+        let phone = hold.take_phone().await;
+        let paired = json!({ "state": "paired", "phone": phone });
+        let not_yet = ["waiting", "allowed"];
+        assert_eq!(state(&settings, &offer, &not_yet).await, paired);
+        killed.abort();
+        drop(hold);
+
+        let _next = relay.dialed_by(&world, &world.hub.other);
+        relay.entered(vec![Who::Phone(phone)]).await;
+        assert_eq!(state(&settings, &offer, &[]).await, paired);
+        let kept = world.hub.other.store().phones(&world.hub.person).await;
+        assert_eq!(kept.unwrap().len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_the_relay_asked_for_holds_while_a_code_runs_down() {
+    with_test_database(|config| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let world = world(&config, dir.path()).await;
+        let relay = Relay::new().await;
+        let _run = relay.dialed_by(&world, &world.hub.phones.desk);
+        let settings = served(Pairing {
+            ready_within: Duration::from_secs(6),
+            ..world.pairing(world.hub.other.clone())
+        });
+        let closed = async |reason| {
+            let hold = relay.entered(Vec::new()).await;
+            hold.close(reason).await;
+            assert!(relay.is_left_alone_for(Duration::from_secs(5)).await);
+        };
+        for (reason, code, problem, wait) in [
+            (
+                Reason::TooManyNew,
+                "relay_too_many_new",
+                "tooManyNew",
+                Some(1500..=1800),
+            ),
+            (Reason::TooMany, "relay_too_many", "tooMany", Some(1..=60)),
+            (Reason::Refused, "relay_not_accepted", "notAccepted", None),
+        ] {
+            let refused = ask(&settings, "POST", OFFERS, json!({}));
+            let ((status, said), ()) = tokio::join!(refused, closed(reason));
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(said["code"], code, "{said}");
+            match (wait, said["retryInSeconds"].as_u64()) {
+                (Some(wait), Some(seconds)) => assert!(wait.contains(&seconds), "{said}"),
+                (wait, seconds) => assert!(wait.is_none() && seconds.is_none(), "{said}"),
+            }
+            let path = "/api/desk/phones/relay";
+            let (_, link) = ask(&settings, "GET", path, Value::Null).await;
+            assert_eq!(link["problem"], problem, "{link}");
+        }
+
+        let settings = world.settings(world.hub.other.clone());
+        let (hold, offer) = relay.coded(&settings).await;
+        hold.close(Reason::Replaced).await;
+        assert!(relay.is_left_alone_for(Duration::from_secs(5)).await);
+        assert_eq!(state(&settings, &offer, &[]).await["state"], "ready");
     })
     .await;
 }

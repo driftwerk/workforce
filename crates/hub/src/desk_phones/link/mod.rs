@@ -82,8 +82,10 @@ pub(super) struct Link {
 enum Over {
     /// Another copy of the hub has it.
     Elsewhere,
-    /// The keys are missing, or can't be read.
+    /// The keys are missing, or what is there isn't keys.
     NoKeys,
+    /// They couldn't be read just then.
+    KeysUnread,
     Slept,
     Stopping,
     /// No phone may come any more.
@@ -91,11 +93,17 @@ enum Over {
     Closed(Reason),
 }
 
+/// How it is kept that the hub's keys are lost, and that they couldn't be
+/// read just then, beside the relay's own reasons.
+pub(super) const NO_KEYS: &str = "keysLost";
+pub(super) const KEYS_UNREAD: &str = "keysUnavailable";
+
 impl Over {
     /// What a person is told is wrong with the connection, if anything is.
     fn wrong(self) -> Option<String> {
         match self {
-            Self::NoKeys => Some("noKeys".into()),
+            Self::NoKeys => Some(NO_KEYS.into()),
+            Self::KeysUnread => Some(KEYS_UNREAD.into()),
             Self::Closed(reason) => Some(named(reason)),
             Self::Elsewhere | Self::Slept | Self::Stopping | Self::Unwanted => None,
         }
@@ -103,24 +111,28 @@ impl Over {
 }
 
 /// `reason` as the relay writes it.
-fn named(reason: Reason) -> String {
+pub(super) fn named(reason: Reason) -> String {
     serde_json::to_value(reason)
         .ok()
         .and_then(|name| name.as_str().map(str::to_string))
         .unwrap_or_default()
 }
 
-/// The relay `config` names, if it does and it can be one.
-pub(crate) fn relay_of(config: &DeskPhonesConfig) -> Option<RelayAddress> {
-    match config.relay.as_deref()?.parse() {
-        Ok(relay) => Some(relay),
-        Err(why) => {
-            tracing::error!(
-                "[desk.phones] relay can't be used, so no phone reaches this hub: {why}"
-            );
-            None
-        }
-    }
+/// Why this hub has no relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoRelay {
+    Unset,
+    /// What is set can't be one.
+    Malformed,
+}
+
+/// The relay `config` names.
+pub(crate) fn relay_of(config: &DeskPhonesConfig) -> Result<RelayAddress, NoRelay> {
+    let relay = config.relay.as_deref().ok_or(NoRelay::Unset)?;
+    relay.parse().map_err(|why| {
+        tracing::error!("[desk.phones] relay can't be used, so no phone reaches this hub: {why}");
+        NoRelay::Malformed
+    })
 }
 
 /// Holds the connection to `relay` for as long as there is a phone to come
@@ -155,7 +167,7 @@ impl Link {
                 () = cancel.cancelled() => return,
             }
             let now = passes.borrow_and_update().clone();
-            let sooner = tried_for.is_some_and(|was| was != now);
+            let sooner = tried_for.is_some_and(|was| more(&was, &now));
             let began = Instant::now();
             let over = self.hold(copy, sooner, passes.clone(), &cancel).await;
             match over {
@@ -169,7 +181,7 @@ impl Link {
             let mut awake = Awake::new(self.wall);
             tokio::select! {
                 () = tokio::time::sleep(wait(&self.timing, over, failed)) => {}
-                _ = passes.wait_for(|passes| *passes != now) => {}
+                _ = passes.wait_for(|passes| more(&now, passes)) => {}
                 () = awake.woken() => {}
                 () = cancel.cancelled() => return,
             }
@@ -235,11 +247,11 @@ impl Link {
     }
 
     async fn keys(&self) -> Result<HubKeys, Over> {
-        let vault = self.phones.state.vault.clone();
-        let read = tokio::task::spawn_blocking(move || {
-            vault.as_deref().map_or(Ok(Kept::Nothing), HubKeys::kept)
-        });
-        match read.await.map_err(eyre::Report::from).flatten() {
+        let kept = match self.phones.state.vault.as_ref() {
+            Some(vault) => HubKeys::kept(vault).await,
+            None => Ok(Kept::Nothing),
+        };
+        match kept {
             Ok(Kept::Keys(keys)) => return Ok(keys),
             Ok(Kept::Nothing) => {
                 tracing::error!("phones are paired, but this hub's keys for them are gone from its vault: put the vault back, or pair them again");
@@ -249,6 +261,7 @@ impl Link {
             }
             Err(why) => {
                 tracing::error!(error = %format!("{why:#}"), "this hub's keys for its phones couldn't be read, so none can reach it");
+                return Err(Over::KeysUnread);
             }
         }
         Err(Over::NoKeys)
@@ -276,7 +289,7 @@ fn wait(timing: &Timing, over: Over, failed: u32) -> Duration {
     every_copy_waits(over).unwrap_or_else(|| match over {
         Over::Slept | Over::Stopping | Over::Unwanted => Duration::ZERO,
         Over::Elsewhere => timing.look_every,
-        Over::NoKeys => Duration::from_secs(60),
+        Over::NoKeys | Over::KeysUnread => Duration::from_secs(60),
         Over::Closed(_) => crate::desk_uplink::backoff(failed.saturating_sub(1)),
     })
 }
@@ -309,6 +322,15 @@ fn wanted(passes: &Passes) -> bool {
         waiting,
     } = passes;
     *waiting || !(wanted.is_empty() && over.is_empty() && offers.is_empty())
+}
+
+/// Whether `now` has a reason to be connected that `was` didn't: nothing less
+/// ends a wait, not an offer's time running down.
+fn more(was: &Passes, now: &Passes) -> bool {
+    let offered = |id| was.offers.iter().any(|offer| offer.id == id);
+    now.wanted.iter().any(|pass| !was.wanted.contains(pass))
+        || now.over.iter().any(|id| !was.over.contains(id))
+        || now.offers.iter().any(|offer| !offered(offer.id))
 }
 
 /// Keeps `read` as what the store says of the phones' passes: at once after

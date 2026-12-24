@@ -16,8 +16,11 @@ ALTER TABLE desk_phone_pairings
     ADD COLUMN allowed_at   TIMESTAMPTZ,
     ADD COLUMN may_run      BOOLEAN,
     ADD COLUMN phone        UUID,
+    -- Why it ended, for the person to know what to do.
+    ADD COLUMN why_ended    TEXT,
     ADD CHECK (allowed_at IS NULL OR (claimed_at IS NOT NULL AND may_run IS NOT NULL)),
-    ADD CHECK (phone IS NULL OR allowed_at IS NOT NULL);
+    ADD CHECK (phone IS NULL OR allowed_at IS NOT NULL),
+    ADD CHECK (why_ended IS NULL OR ended_at IS NOT NULL);
 
 -- When a phone's pass was sent to it. One without it never had it, and is
 -- of no use once the connection it was paired on is gone.

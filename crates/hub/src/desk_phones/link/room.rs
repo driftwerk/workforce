@@ -2,18 +2,20 @@
 //! connection on the one socket, and the passes that let them in.
 
 use std::collections::{HashMap, HashSet};
+use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt as _;
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch};
-use tokio::task::{JoinError, JoinSet};
+use tokio::task::JoinSet;
 use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use workforce_desk::phone_store::Passes;
+use workforce_desk::phone_store::{Left, Passes};
 use workforce_phone_link::envelope::{text, ConnectionNo, FromComputer, Reason, ToComputer};
 use workforce_phone_link::{RoomId, Who, LINK_VERSION};
 
@@ -66,7 +68,7 @@ impl Shared {
     /// Keeps what the relay answered, and ends what the connections of `left`
     /// left under way: of those, the ones that are done with. What fails is
     /// tried again at the next look.
-    async fn keep(&self, answers: Vec<Keep>, left: HashSet<Uuid>) -> HashSet<Uuid> {
+    async fn keep(&self, answers: Vec<Keep>, left: Vec<Left>) -> Vec<Left> {
         let store = self.phones.desk.store();
         for answer in answers {
             let kept = match answer {
@@ -83,12 +85,10 @@ impl Shared {
                 tracing::warn!(error = %format!("{why:#}"), "what the relay answered isn't kept yet");
             }
         }
-        let mut done = HashSet::new();
-        for offer in left {
-            match in_time(store.phone_pairings_left(self.copy, Some(offer))).await {
-                Ok(()) => {
-                    done.insert(offer);
-                }
+        let mut done = Vec::new();
+        for left in left {
+            match in_time(store.phone_pairings_left(self.copy, Some(&left))).await {
+                Ok(()) => done.push(left),
                 Err(why) => {
                     tracing::warn!(error = %format!("{why:#}"), "what a phone being paired left isn't ended yet");
                 }
@@ -134,21 +134,23 @@ struct Room {
     unknown: Bucket,
     inboxes: HashMap<ConnectionNo, (Who, Inbox)>,
     lines: JoinSet<Done>,
-    /// Offers whose phone's connection ended, until what it left is.
-    left: HashSet<Uuid>,
-    keeping: JoinSet<HashSet<Uuid>>,
+    /// What connections that ended left of offers, until that is ended too.
+    left: Vec<Left>,
+    keeping: JoinSet<Vec<Left>>,
 }
 
 /// A connection this end is done with.
 struct Done {
     connection: ConnectionNo,
     who: Who,
+    /// Whether its phone claimed the offer it came by, or may have.
+    claimed: bool,
     reason: Reason,
 }
 
 enum Turn {
     Heard(Result<Heard, Reason>),
-    Ended(Result<Done, JoinError>),
+    Ended(Done),
     Look,
 }
 
@@ -190,7 +192,7 @@ pub(super) async fn serve(
         unknown: Bucket::new(UNKNOWN.0, UNKNOWN.1, Instant::now()),
         inboxes: HashMap::new(),
         lines: JoinSet::new(),
-        left: HashSet::new(),
+        left: Vec::new(),
         keeping: JoinSet::new(),
     };
     let left = |over| matches!(over, Over::Stopping | Over::Unwanted);
@@ -235,7 +237,7 @@ impl Room {
         loop {
             let turn = tokio::select! {
                 heard = reader.next() => Turn::Heard(heard),
-                Some(ended) = self.lines.join_next() => Turn::Ended(ended),
+                Some(Ok(done)) = self.lines.join_next() => Turn::Ended(done),
                 Ok(()) = self.passes.changed() => Turn::Look,
                 _ = look.tick() => Turn::Look,
             };
@@ -245,7 +247,7 @@ impl Room {
             let taken = match turn {
                 Turn::Heard(Ok(heard)) => self.take(heard).await,
                 Turn::Heard(Err(reason)) => Err(reason),
-                Turn::Ended(ended) => self.ended(ended).await,
+                Turn::Ended(done) => self.ended(done).await,
                 Turn::Look => self.look().await,
             };
             if let Err(reason) = taken {
@@ -267,7 +269,7 @@ impl Room {
         while !self.lines.is_empty() {
             tokio::select! {
                 heard = reader.next() => self.take(heard?).await?,
-                Some(ended) = self.lines.join_next() => self.ended(ended).await?,
+                Some(Ok(done)) = self.lines.join_next() => self.ended(done).await?,
             }
         }
         Ok(())
@@ -294,7 +296,11 @@ impl Room {
                 version,
             }) => match self.open(connection, who, version) {
                 Ok(()) => Ok(()),
-                Err(reason) => self.close(connection, reason).await,
+                Err(reason) => {
+                    self.leave(who, reason, false);
+                    self.close(connection, reason).await?;
+                    self.look().await
+                }
             },
             Heard::Told(ToComputer::Done { who }) => {
                 self.held.answered(who, Ok(()), Instant::now());
@@ -351,58 +357,68 @@ impl Room {
         if self.lines.len() >= CONNECTIONS {
             return Err(Reason::Full);
         }
-        let (inbox, line) = Line::new(connection, self.out.clone());
+        let (inbox, mut line) = Line::new(connection, self.out.clone());
         if self.inboxes.insert(connection, (who, inbox)).is_some() {
             return Err(Reason::Broke);
         }
-        let answered = line::serve(Arc::clone(&self.shared), who, line);
+        let shared = Arc::clone(&self.shared);
         self.lines.spawn(async move {
+            let served = AssertUnwindSafe(line::serve(&shared, who, &mut line));
+            let reason = served.catch_unwind().await.unwrap_or_else(|_| {
+                tracing::error!("a phone's connection failed");
+                Reason::Unavailable
+            });
             Done {
                 connection,
                 who,
-                reason: answered.await,
+                claimed: line.claimed,
+                reason,
             }
         });
         Ok(())
     }
 
     /// Closes a connection this end is done with, unless it is closed.
-    async fn ended(&mut self, ended: Result<Done, JoinError>) -> Result<(), Reason> {
-        match ended {
-            Ok(Done {
-                connection,
-                who,
-                reason,
-            }) => {
-                tracing::debug!(
-                    connection = connection.0,
-                    ?reason,
-                    "a phone's connection ended"
-                );
-                if self.inboxes.remove(&connection).is_some() {
-                    self.close(connection, reason).await?;
-                }
-                self.leave(who);
-            }
-            Err(why) => {
-                tracing::error!(error = %why, "a phone's connection failed");
-                let failed: Vec<_> = self
-                    .inboxes
-                    .extract_if(|_, (_, inbox)| inbox.to.is_closed())
-                    .map(|(connection, (who, _))| (connection, who))
-                    .collect();
-                for (connection, who) in failed {
-                    self.close(connection, Reason::Unavailable).await?;
-                    self.leave(who);
-                }
-            }
+    async fn ended(&mut self, done: Done) -> Result<(), Reason> {
+        let Done {
+            connection,
+            who,
+            claimed,
+            reason,
+        } = done;
+        tracing::debug!(
+            connection = connection.0,
+            ?reason,
+            "a phone's connection ended"
+        );
+        if self.inboxes.remove(&connection).is_some() {
+            self.close(connection, reason).await?;
         }
+        self.leave(who, reason, claimed);
         self.look().await
     }
 
-    fn leave(&mut self, who: Who) {
-        if let Who::Offer(offer) = who {
-            self.left.insert(offer);
+    /// Notes what a connection of `who` that ended for `reason` leaves: its
+    /// pairing if it `claimed` its offer, and else an offer no phone can come
+    /// by any more, as the relay lets one in by it once.
+    fn leave(&mut self, who: Who, reason: Reason, claimed: bool) {
+        let Who::Offer(offer) = who else {
+            return;
+        };
+        let open = || {
+            let passes = self.passes.borrow();
+            passes.offers.iter().any(|open| open.id == offer)
+        };
+        if claimed || open() {
+            let reason = named(reason);
+            let left = Left {
+                offer,
+                claimed,
+                reason,
+            };
+            if !self.left.contains(&left) {
+                self.left.push(left);
+            }
         }
     }
 
@@ -415,7 +431,7 @@ impl Room {
         }
         while let Some(done) = self.keeping.try_join_next() {
             let ended = done.unwrap_or_default();
-            self.left.retain(|offer| !ended.contains(offer));
+            self.left.retain(|left| !ended.contains(left));
         }
         let keep = self.held.to_keep(&should);
         if self.keeping.is_empty() && !(keep.is_empty() && self.left.is_empty()) {

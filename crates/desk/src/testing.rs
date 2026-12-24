@@ -106,6 +106,28 @@ pub(crate) fn identified(name: &str) -> std::sync::Arc<dyn Authorize> {
     std::sync::Arc::new(Fixed(Ok(Some(name.to_string()))))
 }
 
+/// The person `name`'s own Desk.
+struct AtDesk(String);
+
+#[async_trait]
+impl Authorize for AtDesk {
+    async fn authorize(
+        &self,
+        _: &HeaderMap,
+        _: Option<&str>,
+    ) -> Result<Option<String>, StatusCode> {
+        Ok(Some(self.0.clone()))
+    }
+
+    async fn authorize_desk(&self, _: &HeaderMap) -> Result<String, StatusCode> {
+        Ok(self.0.clone())
+    }
+}
+
+pub(crate) fn at_desk(name: &str) -> std::sync::Arc<dyn Authorize> {
+    std::sync::Arc::new(AtDesk(name.to_string()))
+}
+
 /// A signed-in person who isn't an administrator: refused, as the hub
 /// refuses them (403).
 pub(crate) fn not_an_admin() -> std::sync::Arc<dyn Authorize> {

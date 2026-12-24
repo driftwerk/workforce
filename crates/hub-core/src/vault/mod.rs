@@ -11,6 +11,8 @@ mod open;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod targets;
+#[cfg(all(feature = "postgres", any(test, feature = "test-support")))]
+pub mod testing;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
