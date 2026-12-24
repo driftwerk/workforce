@@ -7,6 +7,8 @@ use crate::frame::{Frame, MAX_FRAME};
 use crate::LinkError;
 
 const TAG: usize = 16;
+/// The largest message one end sends the other, as the relay sees it.
+pub const MAX_MESSAGE: usize = MAX_FRAME + TAG;
 /// How long, and for how many bytes, one direction uses one key.
 const KEY_AGE: Duration = Duration::from_secs(60 * 60);
 const KEY_BYTES: u64 = 1 << 30;
@@ -66,7 +68,7 @@ impl Session {
     }
 
     pub(crate) fn open(&mut self, message: &[u8], now: Instant) -> Result<Frame, LinkError> {
-        if message.len() > MAX_FRAME + TAG {
+        if message.len() > MAX_MESSAGE {
             return Err(LinkError::Protocol("an oversized message"));
         }
         let mut plain = BytesMut::zeroed(message.len());

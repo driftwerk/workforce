@@ -1,0 +1,13 @@
+[package]
+name = "workforce-client-address"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "The real client address of a request that came through reverse proxies"
+
+[dependencies]
+http = "1"
+ipnetwork = { workspace = true }
+thiserror = { workspace = true }

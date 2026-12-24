@@ -30,6 +30,7 @@ cargo build --bin workforce-hub
 |--------|-------|-------------|
 | `workforce` | `crates/cli` | Main CLI — all user commands |
 | `workforce-hub` | `crates/hub` | Standalone hub server |
+| `workforce-phone-relay` | `crates/phone-relay` | Relay between a phone and the person's computer |
 
 ## Testing
 

@@ -211,6 +211,77 @@ impl From<[u8; 32]> for RoomId {
     }
 }
 
+/// What a computer proves it owns its room with: the public half of its
+/// Ed25519 relay key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayKey(pub [u8; 32]);
+
+impl From<[u8; 32]> for RelayKey {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+base64url!(RelayKey, 32);
+
+/// An Ed25519 signature by a [`RelayKey`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelaySignature(pub [u8; 64]);
+
+impl From<[u8; 64]> for RelaySignature {
+    fn from(bytes: [u8; 64]) -> Self {
+        Self(bytes)
+    }
+}
+
+base64url!(RelaySignature, 64);
+
+/// What the relay asks a computer to sign: fresh for each socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nonce(pub [u8; 32]);
+
+impl From<[u8; 32]> for Nonce {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+base64url!(Nonce, 32);
+
+/// What the relay knows a pass by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PassHash([u8; 32]);
+
+impl PassHash {
+    /// Of a paired phone's pass.
+    pub fn of_phone(pass: &Secret) -> Self {
+        Self(pass.hash())
+    }
+
+    /// Of the pass a phone derives from a QR code's one-time secret.
+    pub fn of_offer(secret: &Secret) -> Self {
+        Self(secret.offer_pass().hash())
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl From<[u8; 32]> for PassHash {
+    fn from(hash: [u8; 32]) -> Self {
+        Self(hash)
+    }
+}
+
+impl fmt::Debug for PassHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PassHash(..)")
+    }
+}
+
+base64url!(PassHash, 32);
+
 /// Who a connection is for, as the relay tells the computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
