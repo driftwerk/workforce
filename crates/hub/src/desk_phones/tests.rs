@@ -29,6 +29,7 @@ use workforce_postgres::PostgresPool;
 
 use super::*;
 use crate::agent_registry::AgentRegistry;
+use crate::approvals::grant;
 use crate::approvals::store::{PendingApprovalStore, SqlitePendingApprovalStore};
 use crate::approvals::trust::testing::{Books, EXPLAIN};
 use crate::boss::store::{MemoryBossStore, NoticeKind, PauseWhy};
@@ -990,6 +991,28 @@ async fn a_phones_floor_says_beforehand_which_needs_wait_for_face_id() {
             };
             let undoable = asked(EXPLAIN, Undo::Undoable);
             let payment = asked("books.payment_note", Undo::Payment);
+            let granting = |tool: &str| {
+                let helper = grant::Ask {
+                    skill: "expenses".into(),
+                    contract: "c1".into(),
+                    build: None,
+                    description: "Sums what was spent.".into(),
+                    tools: vec![grant::AskedTool {
+                        tool: tool.into(),
+                        does: "Reads.".into(),
+                        reads: true,
+                    }],
+                    hosts: vec![],
+                    reach: "yours alone".into(),
+                };
+                let reason = helper.reason("Scout");
+                let kept = grant::kept(&scout, store.as_ref(), &hub.person, &helper, reason);
+                let request = kept.unwrap().request_id;
+                store.add_target(&request, &hub.person, "").unwrap();
+                request
+            };
+            let bank = granting("bank.transactions");
+            let tools = granting("github.pulls_list");
 
             let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
             let day = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -1002,13 +1025,34 @@ async fn a_phones_floor_says_beforehand_which_needs_wait_for_face_id() {
                 needs.iter().find(|n| n["id"] == id).unwrap()
             };
             assert_eq!(need(&undoable).get("needsFaceId"), None);
-            assert_eq!(need(&payment)["needsFaceId"], json!(true));
-            let allow = json!({ "at": need(&payment)["answer"]["at"], "choice": "allow" });
-            let (status, said) = ask(&app, "POST", "/api/desk/needs/decide", allow).await;
-            assert_eq!(
-                (status, &said["code"]),
-                (StatusCode::FORBIDDEN, &json!("phone_needs_face_id"))
-            );
+            let decide = async |request: &str, choice: &str| {
+                let body = json!({ "at": need(request)["answer"]["at"], "choice": choice });
+                ask(&app, "POST", "/api/desk/needs/decide", body).await
+            };
+            for request in [&payment, &bank, &tools] {
+                assert_eq!(need(request)["needsFaceId"], json!(true));
+                for choice in ["allow", "allow_for_session"] {
+                    let (status, said) = decide(request, choice).await;
+                    assert_eq!(
+                        (status, &said["code"]),
+                        (StatusCode::FORBIDDEN, &json!("phone_needs_face_id"))
+                    );
+                }
+            }
+            let ticks = format!("/api/approvals/{bank}/bank");
+            let accounts = json!({ "accounts": [{ "connection": "natwest", "account": "1" }] });
+            for (method, body) in [("GET", Value::Null), ("POST", accounts)] {
+                let (status, said) = ask(&app, method, &ticks, body).await;
+                assert_eq!(
+                    (status, &said["code"]),
+                    (StatusCode::FORBIDDEN, &json!("phone_not_allowed")),
+                    "its accounts are ticked in Desk"
+                );
+            }
+            assert!(store.get(&bank).unwrap().unwrap().is_pending());
+            let (status, said) = decide(&bank, "deny").await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
+            assert_eq!(store.get(&bank).unwrap().unwrap().status, "denied");
         })
         .await;
     })
