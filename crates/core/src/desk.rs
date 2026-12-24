@@ -1210,6 +1210,9 @@ pub enum DeskSignal {
     /// One of the person's Slack drafts, or what they let agents send
     /// without asking, changed: their Desks read them again.
     Drafts,
+    /// The theme the person's Desk is drawn in changed: their phones read it
+    /// again.
+    Appearance,
 }
 
 impl DeskSignal {
@@ -1226,6 +1229,7 @@ impl DeskSignal {
             Self::Pipelines => "pipelines_changed",
             Self::Talks => "talks_changed",
             Self::Drafts => "drafts_changed",
+            Self::Appearance => "appearance_changed",
         }
     }
 
@@ -1242,6 +1246,7 @@ impl DeskSignal {
             Self::Pipelines => "desk.pipelines",
             Self::Talks => "desk.talks",
             Self::Drafts => "desk.slack_drafts",
+            Self::Appearance => "desk.appearance",
         }
     }
 
@@ -1279,6 +1284,7 @@ impl DeskSignal {
             Self::Pipelines,
             Self::Talks,
             Self::Drafts,
+            Self::Appearance,
         ]
         .into_iter()
         .find(|s| s.frame() == frame)

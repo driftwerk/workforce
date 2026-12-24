@@ -2325,8 +2325,9 @@ impl Crew for CrewHub {
         &self,
         id: uuid::Uuid,
         act: workforce_desk::crew::NeedsAct,
+        seen: Option<&str>,
     ) -> Result<workforce_desk::needs_you::NeedsItem, workforce_desk::crew::ItemRefused> {
-        self.me().needs_act(id, act).await
+        self.me().needs_act(id, act, seen).await
     }
 
     async fn phone_may_act(

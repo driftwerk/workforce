@@ -18,8 +18,12 @@ use workforce_agent::runner::{InjectedMessage, CURRENT_SESSION_ID};
 use workforce_common::channels::desk::DeskSignal;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::MessageRole;
-use workforce_common::settings::{AccessMode, AgentAccessConfig, WorkforceConfig};
+use workforce_common::settings::{AccessMode, AgentAccessConfig, OwnerType, WorkforceConfig};
+use workforce_desk::crew::{By, Party};
 use workforce_desk::floor::DecideRef;
+use workforce_desk::model::SessionState;
+use workforce_desk::needs_you::NeedsKind;
+use workforce_desk::open_item::{NewItem, OpenKind};
 use workforce_desk::phone_store::{testing, NewPhone};
 use workforce_desk::store::build_pool;
 use workforce_identity::types::{Identity, IdentityRole, IdentityStatus};
@@ -29,15 +33,37 @@ use workforce_postgres::PostgresPool;
 
 use super::*;
 use crate::agent_registry::AgentRegistry;
+use crate::approvals::grant;
 use crate::approvals::store::{PendingApprovalStore, SqlitePendingApprovalStore};
 use crate::approvals::trust::testing::{Books, EXPLAIN};
-use crate::boss::store::{MemoryBossStore, NoticeKind, PauseWhy};
+use crate::boss::store::{BossStore, MemoryBossStore, NoticeKind, PauseWhy};
 use crate::boss::{BossKey, Bosses};
 use crate::broadcast::BroadcastMessage;
 use crate::desk_crew::deliver::theirs_mark;
 use crate::desk_crew::phone_said::Said;
-use crate::desk_crew::tests::{agent, desk, hold_session, hub_with, write_config};
+use crate::desk_crew::tests::{
+    agent, calls_tool_once, desk, desk_at_home, desk_remembering, eventually, hold_session, hook,
+    hook_url, hub_with, new_session, write_config, Anyone,
+};
 use crate::desk_floor::Choice;
+
+/// The hub's holder, asking from their own Desk.
+pub(super) struct Person(pub(super) String);
+
+#[async_trait::async_trait]
+impl Authorize for Person {
+    async fn authorize(
+        &self,
+        _: &HeaderMap,
+        _: Option<&str>,
+    ) -> Result<Option<String>, StatusCode> {
+        Ok(Some(self.0.clone()))
+    }
+
+    async fn authorize_desk(&self, _: &HeaderMap) -> Result<String, StatusCode> {
+        Ok(self.0.clone())
+    }
+}
 
 pub(super) struct Hub {
     pub(super) phones: Arc<DeskPhones>,
@@ -79,6 +105,18 @@ async fn hub_until(
     oversight: &str,
     stop: CancellationToken,
 ) -> Hub {
+    let desk = desk(pool.clone(), dir).await;
+    hub_on(desk, pool, dir, oversight, stop).await
+}
+
+/// [`hub_until`], running `desk`.
+async fn hub_on(
+    desk: Desk,
+    pool: PostgresPool,
+    dir: &std::path::Path,
+    oversight: &str,
+    stop: CancellationToken,
+) -> Hub {
     let (scout, _llm) = agent(dir, "scout", "Shipped.").await;
     let bosses = (!oversight.is_empty()).then(|| {
         write_config(&scout, oversight);
@@ -108,8 +146,7 @@ async fn hub_until(
         .unwrap();
     let elsewhere = dir.join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
-    let other = desk(pool.clone(), &elsewhere).await;
-    let desk = desk(pool, dir).await;
+    let other = crate::desk_crew::tests::desk(pool, &elsewhere).await;
     let mut config = WorkforceConfig::default();
     config.desk.phones.computer = Some(COMPUTER.into());
     let crew = crate::desk_crew::CrewHub::start(
@@ -309,6 +346,13 @@ async fn a_phone_reaches_what_is_marked_for_it_as_its_person_and_nothing_else() 
             .unwrap();
         let (status, said) = ask(&app, "POST", "/api/desk/sessions", start).await;
         assert_eq!(status, StatusCode::OK, "{said}");
+        let session = said["id"].as_str().unwrap();
+        let path = format!("/api/desk/sessions/{session}/conversation");
+        assert_eq!(
+            ask(&app, "GET", &path, Value::Null).await,
+            (StatusCode::OK, json!({ "messages": [], "before": null })),
+            "nothing said yet"
+        );
 
         let removed = hub.other.store().phone_remove(&hub.person, id);
         assert!(removed.await.unwrap());
@@ -325,6 +369,132 @@ async fn a_phone_reaches_what_is_marked_for_it_as_its_person_and_nothing_else() 
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_reads_what_was_said_in_a_session_its_secrets_hidden() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let desk = desk_at_home(pool.clone(), dir.path()).await;
+        crate::desk_driver::install_desk_for_test(desk.clone());
+        let offered = crate::gateway::desk_features(true);
+        assert!(offered.iter().any(|f| f == "desk.conversation"));
+        let hub = hub_on(desk, pool, dir.path(), "", CancellationToken::new()).await;
+        let id = hub.paired(true).await;
+        let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+        let start = json!({ "engine": "claude", "name": "s", "cwd": dir.path(),
+            "prompt": "Fix the login" });
+        let (status, said) = ask(&app, "POST", "/api/desk/sessions", start).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        let session = said["id"].as_str().unwrap();
+
+        let named = json!({ "engine": "claude", "name": "Try --password hunter2",
+            "cwd": dir.path() });
+        let (status, started) = ask(&app, "POST", "/api/desk/sessions", named).await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let (_, listed) = ask(&app, "GET", "/api/desk/sessions", Value::Null).await;
+        let of: Uuid = started["id"].as_str().unwrap().parse().unwrap();
+        let url = hook_url(dir.path(), of).await;
+        let asked = tokio::spawn(async move {
+            let body = json!({ "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                "tool_input": { "command": "ls" } });
+            hook(&url, body).await
+        });
+        let pending = eventually("the request", async || {
+            hub.phones.desk.view(of).unwrap().pending
+        })
+        .await;
+        let at = format!("/api/desk/sessions/{of}/approvals/{}", pending.id);
+        let (status, denied) = ask(&app, "POST", &at, json!({ "decision": "deny" })).await;
+        assert_eq!(status, StatusCode::OK, "{denied}");
+        asked.await.unwrap();
+        for read in [started, listed, denied].map(|read| read.to_string()) {
+            assert!(
+                read.contains("Try --password [hidden]") && !read.contains("hunter2"),
+                "{read}"
+            );
+        }
+
+        let secret = format!("ghp_{}", "Mn4".repeat(12));
+        let now = chrono::Utc::now().to_rfc3339();
+        let lines = [
+            json!({ "type": "user", "uuid": "u1", "timestamp": now,
+                "message": { "role": "user", "content": "Fix the login" } }),
+            json!({ "type": "assistant", "uuid": "a1", "timestamp": now,
+                "message": { "role": "assistant", "stop_reason": "end_turn", "content": [
+                    { "type": "text", "text": format!("The token {secret} had expired.") }] } }),
+        ];
+        let project = dir.path().join(".claude/projects/-s");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join(format!("{session}.jsonl")),
+            lines.map(|l| format!("{l}\n")).concat(),
+        )
+        .unwrap();
+
+        let path = format!("/api/desk/sessions/{session}/conversation");
+        let (status, page) = ask(&app, "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let messages = page["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            (&messages[0]["role"], &messages[0]["text"]),
+            (&json!("person"), &json!("Fix the login"))
+        );
+        assert_eq!(
+            (&messages[1]["role"], &messages[1]["hidden"]),
+            (&json!("engine"), &json!(1))
+        );
+        let told = messages[1]["text"].as_str().unwrap();
+        assert!(told.ends_with("had expired.") && !told.contains(&secret));
+        assert_eq!(page["before"], Value::Null);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_reads_its_needs_you_items_with_secrets_hidden_and_acts_on_them_as_they_are() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let id = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+        let scout = hub.phones.state.registry.get("scout").unwrap();
+        *scout.owner_override.write() = Some((Some(hub.person.clone()), OwnerType::User));
+        let (said, hidden) = ("Run it --password hunter2", "Run it --password [hidden]");
+        let new = NewItem {
+            needs: Some(NeedsKind::Decision),
+            holding_up: Some(said.into()),
+            cant_decide: Some(said.into()),
+            source: Some(said.into()),
+            options: vec![said.into()],
+            ..NewItem::ask("scout", OpenKind::Ask, None, said)
+        };
+        hub.phones.desk.store().item_open(&new).await.unwrap();
+        let raw = hub.phones.crew.needs_listed().await.unwrap().remove(0);
+        assert_eq!(raw.what, said, "Desk's own list is told it as it is");
+
+        let path = "/api/desk/needs-you";
+        let (status, listed) = ask(&app, "GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let at = format!("{path}/{}/snooze", raw.id);
+        let snooze = json!({ "until": "hour", "revision": listed["items"][0]["revision"] });
+        let (status, snoozed) = ask(&app, "POST", &at, snooze).await;
+        assert_eq!(status, StatusCode::OK, "{snoozed}");
+        for item in [&listed["items"][0], &snoozed["item"]] {
+            for text in ["title", "what", "why", "holdingUp", "source"] {
+                assert_eq!(item[text], hidden, "{text}");
+            }
+            assert_eq!(item["id"], json!(raw.id));
+            assert_eq!(item["revision"], raw.revision, "of its words as they are");
+            assert_eq!(item["channel"], raw.channel);
+            assert_eq!(
+                item["choices"][0]["label"], said,
+                "an answer is matched by it"
+            );
+        }
+    })
+    .await;
+}
+
 impl Hub {
     /// The person's messages in their DM with Scout, and Scout's replies.
     fn dm(&self) -> Vec<(MessageRole, String, Option<String>)> {
@@ -335,6 +505,62 @@ impl Hub {
             .into_iter()
             .map(|m| (m.role, m.content, m.external_id))
             .collect()
+    }
+
+    /// The person's DM with Scout, begun as the conversation Scout runs as,
+    /// and where that is kept.
+    async fn conversation(&self) -> (Uuid, Arc<dyn BossStore>) {
+        let state = &self.phones.state;
+        let scout = state.registry.get("scout").unwrap();
+        let dm = scout
+            .sessions
+            .get_or_create(DESK_CHANNEL, &self.person, "scout")
+            .unwrap();
+        scout.sessions.save(&dm).unwrap();
+        let id = dm.id.parse().unwrap();
+        let store = Arc::clone(&state.boss.as_ref().unwrap().store);
+        let key = BossKey::main("scout", &self.person);
+        store.ensure(id, &key).await.unwrap();
+        (id, store)
+    }
+
+    /// Has Scout's calls go through the gate the hub's start installs.
+    async fn gated(&self) {
+        let state = &self.phones.state;
+        let scout = state.registry.get("scout").unwrap();
+        let computer = self.phones.desk.computer();
+        let _routes = crate::desk_browser::install(
+            state,
+            &scout.config,
+            computer.clone(),
+            CancellationToken::new(),
+        );
+        crate::desk_computer::install(computer, Arc::clone(&scout.config));
+        let crew = crate::desk_crew::for_state(state).unwrap();
+        crew.tooled(&scout).await;
+    }
+
+    /// What Scout's model, given `words` said through `app`, is told of the
+    /// call to `tool` with `input` it answers them with.
+    async fn called(&self, app: &Router, words: &str, tool: &str, input: Value) -> String {
+        calls_tool_once(&self._llm, words, tool, input).await;
+        let body = json!({ "id": Uuid::new_v4(), "text": words });
+        let (status, said) = ask(app, "POST", SAY, body).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        let told = |request: &wiremock::Request| -> Option<String> {
+            let body: Value = serde_json::from_slice(&request.body).ok()?;
+            let messages = body["messages"].as_array()?;
+            let said = messages
+                .iter()
+                .position(|m| m["role"] == "user" && m["content"].to_string().contains(words))?;
+            let answer = messages[said..].iter().find(|m| m["role"] == "tool")?;
+            Some(answer["content"].to_string())
+        };
+        eventually("the model told of its call", async || {
+            let sent = self._llm.received_requests().await?;
+            sent.iter().find_map(told)
+        })
+        .await
     }
 }
 
@@ -397,18 +623,7 @@ async fn a_conversing_boss_is_given_a_phones_words_as_that_phones() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let hub = hub_conversing(pool, dir.path()).await;
-        let state = &hub.phones.state;
-        let scout = state.registry.get("scout").unwrap();
-        let dm = scout
-            .sessions
-            .get_or_create(DESK_CHANNEL, &hub.person, "scout")
-            .unwrap();
-        let conversation: Uuid = dm.id.parse().unwrap();
-        let store = Arc::clone(&state.boss.as_ref().unwrap().store);
-        store
-            .ensure(conversation, &BossKey::main("scout", &hub.person))
-            .await
-            .unwrap();
+        let (conversation, store) = hub.conversation().await;
         let phone = hub.paired(false).await;
         let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
         let id = Uuid::new_v4();
@@ -445,18 +660,7 @@ async fn a_phone_that_may_not_run_things_never_lifts_a_boss_s_pause() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let hub = hub_conversing(pool, dir.path()).await;
-        let state = &hub.phones.state;
-        let scout = state.registry.get("scout").unwrap();
-        let dm = scout
-            .sessions
-            .get_or_create(DESK_CHANNEL, &hub.person, "scout")
-            .unwrap();
-        let conversation: Uuid = dm.id.parse().unwrap();
-        let store = Arc::clone(&state.boss.as_ref().unwrap().store);
-        store
-            .ensure(conversation, &BossKey::main("scout", &hub.person))
-            .await
-            .unwrap();
+        let (conversation, store) = hub.conversation().await;
         let phone = hub.paired(false).await;
         let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
         let says = async |text: &str| {
@@ -505,6 +709,105 @@ async fn a_phone_that_may_not_run_things_never_lifts_a_boss_s_pause() {
         assert_eq!(paused().await, Some(PauseWhy::Stop));
         assert_eq!(says("go on").await, None);
         assert_eq!(paused().await, None);
+    })
+    .await;
+}
+
+/// What a boss is told of a call its turn may not make for a phone.
+const WITHHELD: &str = "isn't allowed to start or run work";
+
+/// Asked from a phone that may not run things, a boss, `conversing` or not,
+/// starts nothing, and does once it may.
+async fn starts_only_for_a_phone_that_may_run_things(conversing: bool) {
+    let (tool, runtime) = match conversing {
+        true => ("crew_start", "runtime = \"conversation\"\n"),
+        false => ("crew_start_session", ""),
+    };
+    let oversight = format!("[oversight]\nenabled = true\nlevel = \"full\"\n{runtime}");
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), &oversight).await;
+        hub.gated().await;
+        if conversing {
+            hub.conversation().await;
+        }
+        let folder = dir.path().join("acme-web");
+        std::fs::create_dir_all(&folder).unwrap();
+        let phone = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let start = |goal: &str| json!({ "folder": folder, "goal": goal, "reason": "They asked." });
+        let goals = || -> Vec<String> {
+            let sessions = hub.phones.desk.list();
+            sessions.into_iter().map(|s| s.goal).collect()
+        };
+
+        let words = "Start on the login page";
+        let told = hub.called(&app, words, tool, start("Login page")).await;
+        assert!(told.contains(WITHHELD), "{told}");
+        assert!(goals().is_empty(), "{told}");
+
+        let phones = hub.other.store();
+        phones
+            .phone_change(&hub.person, phone, None, Some(true))
+            .await
+            .unwrap();
+        let words = "Start on the date picker";
+        let told = hub.called(&app, words, tool, start("Date picker")).await;
+        assert!(!told.contains(WITHHELD), "{told}");
+        assert_eq!(goals(), ["Date picker"], "{told}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_classic_boss_starts_nothing_a_limited_phone_asks_for() {
+    starts_only_for_a_phone_that_may_run_things(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversing_boss_starts_nothing_a_limited_phone_asks_for() {
+    starts_only_for_a_phone_that_may_run_things(true).await;
+}
+
+/// A close the person asked for from a phone that may not run things closes
+/// nothing, and does once it may.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_closes_nothing_a_limited_phone_asks_for() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let on = "[oversight]\nenabled = true\nlevel = \"watch\"\nruntime = \"conversation\"\n";
+        let hub = hub_overseen(pool, dir.path(), on).await;
+        hub.gated().await;
+        hub.conversation().await;
+        let s = new_session(&hub.phones.desk, dir.path(), "acme").await;
+        let phone = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        let close = json!({
+            "action": "close",
+            "session_id": s.id,
+            "person_asked": true,
+            "reason": "They asked.",
+        });
+        let desk = &hub.phones.desk;
+        let closed = || {
+            desk.view(s.id)
+                .map_or(true, |v| v.state == SessionState::Closed)
+        };
+
+        let words = "Close acme please";
+        let told = hub.called(&app, words, "crew_control", close.clone()).await;
+        assert!(told.contains(WITHHELD), "{told}");
+        assert!(!closed(), "{told}");
+
+        let phones = hub.other.store();
+        phones
+            .phone_change(&hub.person, phone, None, Some(true))
+            .await
+            .unwrap();
+        let words = "Now close acme";
+        let told = hub.called(&app, words, "crew_control", close).await;
+        assert!(!told.contains(WITHHELD), "{told}");
+        eventually("the close", async || closed().then_some(())).await;
     })
     .await;
 }
@@ -848,7 +1151,9 @@ async fn a_phones_hub_link_is_served_in_memory_says_what_changed_and_ends_with_i
         let mut ws = hub.linked(id).await;
         let mut said = async || heard(&mut ws).await;
         assert_eq!(said().await.unwrap()["type"], "hello");
-        for signal in [DeskSignal::Usage, DeskSignal::Read] {
+        let anothers = BroadcastMessage::desk_signal(DeskSignal::Notices, Some("someone-else"));
+        hub.phones.state.broadcast_tx.send(anothers).unwrap();
+        for signal in [DeskSignal::Usage, DeskSignal::Read, DeskSignal::Notices] {
             let moved = match signal {
                 DeskSignal::Read => {
                     BroadcastMessage::desk_changed_in(signal, &hub.person, "scout", "desk")
@@ -860,14 +1165,362 @@ async fn a_phones_hub_link_is_served_in_memory_says_what_changed_and_ends_with_i
         assert_eq!(
             said().await.unwrap()["type"],
             "read_changed",
-            "nothing of its plans' usage, which a phone may not read"
+            "nothing of its plans' usage, which a phone may not read, nor of another's notices"
         );
+        assert_eq!(
+            said().await,
+            Some(json!({ "type": "notices_changed" })),
+            "its person's Needs you may have moved"
+        );
+        let themed = BroadcastMessage::desk_signal(DeskSignal::Appearance, Some(&hub.person));
+        hub.phones.state.broadcast_tx.send(themed).unwrap();
+        assert_eq!(said().await, Some(json!({ "type": "appearance_changed" })));
         let removed = hub.other.store().phone_remove(&hub.person, id);
         assert!(removed.await.unwrap());
         assert_eq!(said().await, None, "removed elsewhere, its link ends");
         assert!(
             ws.send(Ws::text(r#"{"type":"ping"}"#)).await.is_err() || ws.next().await.is_none()
         );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_reads_the_theme_its_persons_desk_handed_over_and_sets_none() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let id = hub.paired(true).await;
+        let phone = hub.phones.connect(id).await.unwrap();
+        let app = hub.phones.router(&phone);
+        let path = "/api/desk/appearance";
+        let read = async || ask(&app, "GET", path, Value::Null).await;
+        assert_eq!(
+            read().await,
+            (StatusCode::OK, json!({ "appearance": null })),
+            "its app's own until Desk hands one over"
+        );
+
+        let night = json!({ "background": "#111210", "signal": "#C6F24E", "overrides": {} });
+        let day = json!({
+            "background": "#F7F7F2",
+            "signal": "#3F7A12",
+            "text": "#161714",
+            "overrides": { "shadow": "#00000059" },
+        });
+        let system = json!({ "chosen": null, "night": night, "day": day });
+        let chosen = json!({ "chosen": day, "night": night, "day": day });
+        let mut named = chosen.clone();
+        named["chosen"]["name"] = json!("Moss, for Acme");
+        named["chosen"]["fonts"] = json!({ "ui": "Inter" });
+
+        let mut pushed = crate::session_push::subscribe_for_tests();
+        let theirs = hub.phones.desk_routes(Arc::new(Person(hub.person.clone())));
+        for (handed, kept) in [(&system, &system), (&named, &chosen)] {
+            let (status, said) = ask(&theirs, "PUT", path, handed.clone()).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
+            assert_eq!(
+                read().await,
+                (StatusCode::OK, json!({ "appearance": kept })),
+                "its colours and nothing else"
+            );
+        }
+        let (status, _) = ask(&theirs, "PUT", path, chosen.clone()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let mut signals = 0;
+        while let Ok(frame) = pushed.try_recv() {
+            signals += usize::from(frame.msg_type == "appearance_changed");
+        }
+        assert_eq!(signals, 2, "one a change, none for the same again");
+
+        let mut bad = system.clone();
+        bad["night"]["background"] = json!("url(//x.example)");
+        let (status, _) = ask(&theirs, "PUT", path, bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let unsaid = json!({ "night": night, "day": day });
+        let (status, _) = ask(&theirs, "PUT", path, unsaid).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let its_own = crate::desk_appearance::router(hub.phones.desk.clone(), Arc::new(phone));
+        let signed_in = hub.phones.desk_routes(Arc::new(Anyone));
+        for app in [&app, &its_own, &signed_in] {
+            let (status, _) = ask(app, "PUT", path, system.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(
+            read().await,
+            (StatusCode::OK, json!({ "appearance": chosen }))
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phones_floor_says_beforehand_which_needs_wait_for_face_id() {
+    use crate::floor::postgres::PgFloorStore;
+    use workforce_agent::tools::view::Undo;
+    with_test_pool(build_pool, |pool| async move {
+        with_test_pool(PgFloorStore::build_pool, |floor| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let mut hub = hub(pool, dir.path()).await;
+            let id = hub.paired(false).await;
+            let installed =
+                crate::floor::Installed::open(PgFloorStore::with_pool(floor).await.unwrap());
+            Arc::get_mut(&mut hub.phones).unwrap().floor = Some(crate::desk_floor::Sources::new(
+                installed,
+                Arc::new(|| None),
+            ));
+            let scout = hub.phones.state.registry.get("scout").unwrap();
+            let store: Arc<dyn PendingApprovalStore> =
+                Arc::new(SqlitePendingApprovalStore::in_memory().unwrap());
+            scout.set_pending_approval_store(Arc::clone(&store));
+            let asked = |name: &'static str, undo| {
+                scout.tools.register(Arc::new(Books { name, undo }));
+                let core = workforce_agent::runner::PendingApprovalCore {
+                    request_id: Uuid::new_v4().to_string(),
+                    agent_id: "scout".into(),
+                    tool_name: name.into(),
+                    tool_input: json!({ "workspace": "Acme" }),
+                    approver_user_ids: vec![hub.person.clone()],
+                    ..crate::approvals::store::asked_on_its_own()
+                };
+                let until = chrono::Utc::now() + chrono::Duration::hours(1);
+                store.insert_core(&core, None, None, until).unwrap();
+                store.add_target(&core.request_id, &hub.person, "").unwrap();
+                core.request_id
+            };
+            let undoable = asked(EXPLAIN, Undo::Undoable);
+            let payment = asked("books.payment_note", Undo::Payment);
+            let granting = |tool: &str| {
+                let helper = grant::Ask {
+                    skill: "expenses".into(),
+                    contract: "c1".into(),
+                    build: None,
+                    description: "Sums what was spent.".into(),
+                    tools: vec![grant::AskedTool {
+                        tool: tool.into(),
+                        does: "Reads.".into(),
+                        reads: true,
+                    }],
+                    hosts: vec![],
+                    reach: "yours alone".into(),
+                };
+                let reason = helper.reason("Scout");
+                let kept = grant::kept(&scout, store.as_ref(), &hub.person, &helper, reason);
+                let request = kept.unwrap().request_id;
+                store.add_target(&request, &hub.person, "").unwrap();
+                request
+            };
+            let bank = granting("bank.transactions");
+            let tools = granting("github.pulls_list");
+
+            let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+            let day = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let path = format!("/api/desk/floor?day={day}");
+            let (status, floor) = ask(&app, "GET", &path, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{floor}");
+            let need = |request: &str| {
+                let id = json!(format!("routed:{request}"));
+                let needs = floor["needs"].as_array().unwrap();
+                needs.iter().find(|n| n["id"] == id).unwrap()
+            };
+            assert_eq!(need(&undoable).get("needsFaceId"), None);
+            let decide = async |request: &str, choice: &str| {
+                let body = json!({ "at": need(request)["answer"]["at"], "choice": choice });
+                ask(&app, "POST", "/api/desk/needs/decide", body).await
+            };
+            for request in [&payment, &bank, &tools] {
+                assert_eq!(need(request)["needsFaceId"], json!(true));
+                for choice in ["allow", "allow_for_session"] {
+                    let (status, said) = decide(request, choice).await;
+                    assert_eq!(
+                        (status, &said["code"]),
+                        (StatusCode::FORBIDDEN, &json!("phone_needs_face_id"))
+                    );
+                }
+            }
+            let ticks = format!("/api/approvals/{bank}/bank");
+            let accounts = json!({ "accounts": [{ "connection": "natwest", "account": "1" }] });
+            for (method, body) in [("GET", Value::Null), ("POST", accounts)] {
+                let (status, said) = ask(&app, method, &ticks, body).await;
+                assert_eq!(
+                    (status, &said["code"]),
+                    (StatusCode::FORBIDDEN, &json!("phone_not_allowed")),
+                    "its accounts are ticked in Desk"
+                );
+            }
+            assert!(store.get(&bank).unwrap().unwrap().is_pending());
+            let (status, said) = decide(&bank, "deny").await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
+            assert_eq!(store.get(&bank).unwrap().unwrap().status, "denied");
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phones_floor_shows_all_a_session_asks_and_its_allow_says_so() {
+    use crate::floor::postgres::PgFloorStore;
+    with_test_pool(build_pool, |pool| async move {
+        with_test_pool(PgFloorStore::build_pool, |floor| async move {
+            let (dir, own) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let mut hub = hub(pool.clone(), dir.path()).await;
+            let id = hub.paired(false).await;
+            let d = desk_remembering(pool, own.path()).await;
+            let (installed, sessions) = (
+                crate::floor::Installed::open(PgFloorStore::with_pool(floor).await.unwrap()),
+                d.clone(),
+            );
+            Arc::get_mut(&mut hub.phones).unwrap().floor = Some(crate::desk_floor::Sources::new(
+                installed,
+                Arc::new(move || Some(sessions.clone())),
+            ));
+            let s = new_session(&d, own.path(), "acme-web").await;
+            let url = hook_url(own.path(), s.id).await;
+            let asked = tokio::spawn(async move {
+                let input = json!({ "command": "npm test\nrm -rf build" });
+                let body = json!({ "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                    "tool_input": input });
+                hook(&url, body).await
+            });
+            let pending = eventually("the request", async || d.view(s.id).unwrap().pending).await;
+            let at = json!({ "kind": "session", "sessionId": s.id, "approvalId": pending.id });
+            let need: workforce_desk::floor::Need = serde_json::from_value(json!({
+                "id": "wait:1", "kind": "approval", "ask": "Run npm test…?",
+                "who": { "kind": "session", "id": s.id.to_string(), "name": "acme-web" },
+                "since": chrono::Utc::now(), "place": { "kind": "dm" },
+                "answer": { "kind": "decide", "at": at },
+            }))
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(&need).unwrap().get("request"),
+                None,
+                "a browser's floor says nothing of it"
+            );
+            let shown =
+                approvals::foretold(&hub.phones.state.registry, Some(&d), vec![need.clone()]).await;
+            let shown = serde_json::to_value(&shown[0]).unwrap();
+            let request = &shown["request"];
+            assert_eq!(
+                (&request["tool"], &request["whole"], &request["fields"]),
+                (
+                    &json!("Bash"),
+                    &json!(true),
+                    &json!([{ "name": "command", "value": "npm test\nrm -rf build" }])
+                )
+            );
+            assert_eq!(shown["answer"]["at"], at, "its app adds the revision");
+            assert_eq!(shown["needsFaceId"], json!(true));
+
+            let needs = vec![need.clone(); 40];
+            let all = approvals::foretold(&hub.phones.state.registry, Some(&d), needs).await;
+            let whole = |needs: &[workforce_desk::floor::Need]| -> Vec<bool> {
+                let requests = needs.iter().map(|n| n.request.as_ref().unwrap());
+                requests.map(|r| r.whole && !r.fields.is_empty()).collect()
+            };
+            assert_eq!(whole(&all), [true; 40]);
+            let room = all[0].request.as_ref().unwrap().size() * 2;
+            let mut allowable = all.clone();
+            allowable[39].needs_face_id = false;
+            let first = whole(&approvals::within(allowable, room));
+            assert_eq!((first[0], first[1], first[39]), (true, false, true));
+            let capped = approvals::within(all, room);
+            assert_eq!(whole(&capped[..4]), [true, true, false, false]);
+            let last = &capped[39];
+            assert!(!last.needs_face_id);
+            assert!(last
+                .request
+                .as_ref()
+                .is_some_and(|r| !r.whole && r.fields.is_empty()));
+
+            // Codex can ask it again with more between its check and its answer.
+            let me = crate::desk_floor::FloorCaller {
+                id: hub.person.clone(),
+                personal: true,
+            };
+            let mut judged = pending.request.clone().unwrap();
+            judged.input["command"] = json!("npm test");
+            let session = serde_json::from_value(at.clone()).unwrap();
+            let answered = crate::desk_floor::answer(
+                &hub.phones.state,
+                hub.phones.floor.as_ref().unwrap(),
+                &me,
+                &session,
+                Choice::Allow,
+                None,
+                Some(&judged),
+            )
+            .await
+            .unwrap();
+            assert_eq!(answered, Err(crate::desk_floor::Unanswered::AskedAnew));
+            assert!(d.view(s.id).unwrap().pending.is_some(), "still waits");
+
+            let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+            let decide = async |revision: Value, choice: &str| {
+                let mut at = at.clone();
+                at["revision"] = revision;
+                let body = json!({ "at": at, "choice": choice });
+                ask(&app, "POST", "/api/desk/needs/decide", body).await
+            };
+            for (revision, status, code) in [
+                (
+                    Value::Null,
+                    StatusCode::FORBIDDEN,
+                    "phone_request_not_shown",
+                ),
+                (
+                    json!("older"),
+                    StatusCode::CONFLICT,
+                    "phone_request_changed",
+                ),
+                (
+                    request["revision"].clone(),
+                    StatusCode::FORBIDDEN,
+                    "phone_needs_face_id",
+                ),
+            ] {
+                let said = decide(revision, "allow").await;
+                assert_eq!((said.0, &said.1["code"]), (status, &json!(code)));
+            }
+            let (status, said) = decide(Value::Null, "deny").await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
+            let answered = asked.await.unwrap();
+            assert_eq!(
+                answered["hookSpecificOutput"]["decision"]["behavior"],
+                "deny"
+            );
+
+            let new = workforce_desk::NewPlan {
+                draft: workforce_desk::plan::Draft {
+                    goal: "Ship the checkout".into(),
+                    tickets: vec![workforce_desk::plan::DraftTicket {
+                        title: "Build it".into(),
+                        folder: own.path().to_string_lossy().into_owned(),
+                        ..Default::default()
+                    }],
+                },
+                board: None,
+                parallel: None,
+                engine: workforce_desk::model::Engine::Claude,
+                group: None,
+                budget: None,
+                result: None,
+                goal_ticket: None,
+            };
+            let (boss, by) = (
+                Party::manager("scout", "Scout"),
+                By::manager("scout", "Scout", "For the test."),
+            );
+            let plan = d.propose_plan(new, &boss, &by).await.unwrap().summary.plan;
+            let at = json!({ "kind": "plan", "plan": plan.id, "revision": plan.revision });
+            let deny = json!({ "at": at, "choice": "deny" });
+            assert_eq!(
+                ask(&app, "POST", "/api/desk/needs/decide", deny).await,
+                (StatusCode::NO_CONTENT, Value::Null),
+                "a phone isn't sent the whole plan"
+            );
+        })
+        .await;
     })
     .await;
 }
@@ -923,6 +1576,7 @@ async fn a_phone_allows_only_agents_asks_known_to_be_undoable_and_denies_any() {
         approvals::may_decide(&registry, None, at, choice)
             .await
             .unwrap()
+            .map(drop)
     };
     for at in [routed(&undoable), batch(&[&undoable, &undoable])] {
         assert_eq!(allowed(&at, Choice::Allow).await, Ok(()), "{at:?}");
@@ -957,6 +1611,7 @@ async fn a_phone_allows_only_agents_asks_known_to_be_undoable_and_denies_any() {
         DecideRef::Session {
             session_id: Uuid::new_v4(),
             approval_id: Uuid::new_v4(),
+            revision: None,
         },
         DecideRef::Other,
     ] {

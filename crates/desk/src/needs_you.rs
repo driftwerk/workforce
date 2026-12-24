@@ -5,6 +5,8 @@
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 pub mod approvals;
@@ -23,11 +25,13 @@ pub use sources::{
     NeedsFrom, Part, Scope, SourceChange, SourceSetting, EVERY_SOURCE,
 };
 
+use crate::memory::Redactor;
 use crate::model::text_enum;
 use crate::open_item::{
     matching_option, ClosedBy, NewItem, OpenItem, OpenKind, OpenState, DELEGATED_WHY, DONE_WHY,
     DROPPED_WHY, OUTSIDE_WHY, SET_ASIDE_WHY, WAITING_KEY,
 };
+use crate::shown_request::hide_in;
 
 text_enum!(NeedsKind {
     Decision => "decision",
@@ -118,6 +122,9 @@ pub struct NeedsItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>,
     pub channel: String,
+    /// Moves when what it asks or offers does: sent back with what the
+    /// person does with it, so nothing settles words they didn't read.
+    pub revision: String,
     /// The card of grouped asks it is decided on, for an approval's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval: Option<approvals::CardRef>,
@@ -133,6 +140,23 @@ pub struct NeedsItem {
     /// The session it is about, when one waits on it: what its Open shows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<Uuid>,
+}
+
+/// Hides the secrets in what the items of `said`, an answer about the list or
+/// one of its items, say. What an answer is matched by stays: an item's
+/// revision, which is of its words as they are, and its choices.
+pub(crate) fn hide_in_items(said: &mut Value, redactor: Option<&dyn Redactor>) {
+    let hide = |item: &mut Value| {
+        for text in ["title", "what", "why", "holdingUp", "source", "result"] {
+            if let Some(text) = item.get_mut(text) {
+                hide_in(text, redactor);
+            }
+        }
+    };
+    if let Some(items) = said.get_mut("items").and_then(Value::as_array_mut) {
+        items.iter_mut().for_each(hide);
+    }
+    said.get_mut("item").into_iter().for_each(hide);
 }
 
 impl NeedsKind {
@@ -305,6 +329,25 @@ pub fn choices_of(item: &OpenItem, full: bool) -> Vec<Choice> {
         .collect()
 }
 
+fn revision_of(item: &OpenItem, choices: &[Choice]) -> String {
+    let read = serde_json::json!([
+        item.kind.as_str(),
+        item.headline(),
+        item.text,
+        item.cant_decide,
+        item.holding_up,
+        choices,
+    ]);
+    let mut digest = digest(&read);
+    digest.truncate(16);
+    digest
+}
+
+/// What `read` is told apart from any other by.
+pub fn digest(read: &serde_json::Value) -> String {
+    hex::encode(Sha256::digest(read.to_string().as_bytes()))
+}
+
 /// `item` as Needs you shows it at `now`, its boss at `full` (Act fully)
 /// or not; `None` when it isn't in the list.
 pub fn needs_item(item: &OpenItem, full: bool, now: DateTime<Utc>) -> Option<NeedsItem> {
@@ -318,7 +361,9 @@ pub fn needs_item(item: &OpenItem, full: bool, now: DateTime<Utc>) -> Option<Nee
         Some(approvals::Decided::Draft(draft)) => (None, None, None, Some(draft)),
         None => (None, None, None, None),
     };
+    let choices = choices_of(item, full);
     Some(NeedsItem {
+        revision: revision_of(item, &choices),
         id: item.id,
         boss: item.boss.clone(),
         kind,
@@ -329,7 +374,7 @@ pub fn needs_item(item: &OpenItem, full: bool, now: DateTime<Utc>) -> Option<Nee
         holding_up: given(item.holding_up.as_deref()),
         source: item.source.clone(),
         since: item.opened_at,
-        choices: choices_of(item, full),
+        choices,
         for_you: item.kind == OpenKind::Todo,
         snoozed_until: item.snoozed_until.filter(|_| state == NeedsState::Snoozed),
         settled_at: item.closed_at,
@@ -544,6 +589,31 @@ mod tests {
         assert_eq!(v["kind"], "decision");
         assert_eq!(v["holdingUp"], serde_json::Value::Null);
         assert!(v["snoozedUntil"].is_null());
+    }
+
+    #[test]
+    fn an_items_revision_moves_only_with_what_the_person_reads_of_it() {
+        let item = test_item(Some(NeedsKind::Decision));
+        let revision = |i: &OpenItem| needs_item(i, false, Utc::now()).unwrap().revision;
+        let read = revision(&item);
+        let said_again = OpenItem {
+            said_count: item.said_count + 1,
+            changed_at: item.changed_at + Duration::hours(1),
+            anchor: Some("row".into()),
+            ..item.clone()
+        };
+        assert_eq!(revision(&said_again), read);
+        let reworded = OpenItem {
+            text: "May the app erase everything?".into(),
+            ..item.clone()
+        };
+        let offering = OpenItem {
+            options: vec!["Erase all".into()],
+            ..item.clone()
+        };
+        for moved in [reworded, offering] {
+            assert_ne!(revision(&moved), read);
+        }
     }
 
     #[test]

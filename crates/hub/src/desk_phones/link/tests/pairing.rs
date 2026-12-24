@@ -2,41 +2,22 @@
 //! request.
 
 use axum::body::{to_bytes, Body};
-use axum::http::{HeaderMap, Request, StatusCode};
+use axum::http::{Request, StatusCode};
 use axum::Router;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use tower::ServiceExt as _;
 use workforce_common::vault_scope::DESK_PHONE_KEYS;
 use workforce_desk::phone_store::testing::paired;
-use workforce_desk::Authorize;
 use workforce_identity::store::IdentityStore as _;
 use workforce_identity::types::{Identity, IdentityRole};
 use workforce_phone_link::Introduction;
 
 use super::*;
 use crate::desk_phones::pairing::{served, Pairing};
-use crate::desk_phones::tests::ask;
+use crate::desk_phones::tests::{ask, Person};
 use crate::log_testing::{runtime, Lines};
 use crate::remote_mcp::testing::{pair_device, pair_device_as};
-
-/// The hub's holder, asking from their own Desk.
-struct Person(String);
-
-#[async_trait::async_trait]
-impl Authorize for Person {
-    async fn authorize(
-        &self,
-        _: &HeaderMap,
-        _: Option<&str>,
-    ) -> Result<Option<String>, StatusCode> {
-        Ok(Some(self.0.clone()))
-    }
-
-    async fn authorize_desk(&self, _: &HeaderMap) -> Result<String, StatusCode> {
-        Ok(self.0.clone())
-    }
-}
 
 impl World {
     /// The person's Settings, on a copy of the hub whose Desk is `desk`.
@@ -47,7 +28,7 @@ impl World {
     pub(super) fn pairing(&self, desk: Desk) -> Pairing {
         Pairing {
             phones: self.phones(desk),
-            relay: Ok(ADDRESS.parse().unwrap()),
+            configured: configured(),
             auth: Arc::new(Person(self.hub.person.clone())),
             ready_within: Duration::from_secs(20),
         }
@@ -212,7 +193,10 @@ fn a_phone_is_paired_from_a_code_and_comes_back() {
         assert_eq!(
             link.1,
             json!({
+                "choice": "default",
+                "default": ADDRESS,
                 "relay": ADDRESS,
+                "phonesAffected": 0,
                 "connected": true,
                 "problem": null,
                 "retryInSeconds": null
@@ -442,7 +426,11 @@ async fn only_the_holders_own_desk_lets_a_phone_in() {
         let at = format!("{OFFERS}/{}", offer["id"].as_str().unwrap());
         let (allow, decline) = (format!("{at}/allow"), format!("{at}/decline"));
         let all = "/api/desk/phones/may-run";
+        let relay_off = json!({ "choice": "off" });
         let (on, off) = (json!({ "mayRun": true }), json!({ "mayRun": false }));
+        let look = json!({ "background": "#111210", "signal": "#C6F24E" });
+        let theme = json!({ "chosen": null, "night": look, "day": look });
+        let appearance = "/api/desk/appearance";
         for (token, theirs) in [
             (ios.as_str(), true),
             (hub.jwt.as_str(), true),
@@ -461,11 +449,14 @@ async fn only_the_holders_own_desk_lets_a_phone_in() {
                 ("POST", decline.as_str(), &Value::Null),
                 ("PATCH", phone.as_str(), &on),
                 ("PUT", all, &on),
+                ("PUT", "/api/desk/phones/relay", &relay_off),
             ] {
                 let (status, said) = call(&app, token, method, path, body.clone()).await;
                 assert!(matches!(status, 401 | 403), "{method} {path}: {status}");
                 assert_eq!(said["code"], "desk_only", "{method} {path}");
             }
+            let (status, _) = call(&app, token, "PUT", appearance, theme.clone()).await;
+            assert!(matches!(status, 401 | 403), "its theme: {status}");
             for (method, path, body) in [
                 ("GET", "/api/desk/phones", &Value::Null),
                 ("GET", "/api/desk/phones/relay", &Value::Null),
@@ -481,6 +472,8 @@ async fn only_the_holders_own_desk_lets_a_phone_in() {
         let (_, said) = call(&app, &at_desk, "GET", &at, Value::Null).await;
         assert_eq!(said["state"], "ready");
         assert_eq!(call(&app, &at_desk, "PUT", all, on).await.0, 204);
+        let handed = call(&app, &at_desk, "PUT", appearance, theme).await;
+        assert_eq!(handed.0, 204, "{}", handed.1);
         let declined = call(&app, &at_desk, "POST", &decline, Value::Null).await;
         assert_eq!(declined.0, 204);
     })
@@ -575,7 +568,7 @@ async fn a_code_is_refused_for_a_reason_the_person_can_act_on() {
             (NoRelay::Malformed, "bad_relay", json!("badAddress")),
         ] {
             let without = || Pairing {
-                relay: Err(why),
+                configured: Err(why),
                 ..world.pairing(desk())
             };
             assert_eq!(refused(without(), json!({})).await, (409, as_code(code)));

@@ -62,6 +62,8 @@ pub mod folders;
 mod gh_shim;
 pub mod gist;
 pub mod github_sync;
+pub mod given;
+mod given_store;
 pub mod goal;
 pub mod goal_store;
 pub mod grant;
@@ -133,6 +135,7 @@ pub mod said_done_store;
 pub mod scope;
 pub mod sees;
 mod service;
+pub mod shown_request;
 pub mod sight;
 pub mod speech;
 pub mod state;
@@ -201,7 +204,8 @@ pub use service::{EffectView, HandoverView, MoveAsk, MoveCommit, MoveDone, MoveP
 pub use service::{GrantView, GrantWritten, GrantsView, Native, Paused};
 pub use service::{HandedOff, HandoffPreview, Hop, LineageView};
 pub use service::{
-    ProcessRow, ProcessTree, Processes, RecordInfo, Sample, SightOptions, Transcript, TranscriptAsk,
+    ProcessRow, ProcessTree, Processes, RecordInfo, Sample, SightOptions, Transcript,
+    TranscriptAsk, Unshown,
 };
 pub use speech::{Audio, Speak, SpeakError, Speech, SpeechProvider, VoiceKey};
 pub use store::DeskStore;

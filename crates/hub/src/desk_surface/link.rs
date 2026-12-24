@@ -52,22 +52,25 @@ enum LinkFrame<'a> {
     PipelinesChanged,
     TalksChanged,
     DraftsChanged,
+    AppearanceChanged,
     Pong,
 }
 
 impl<'a> LinkFrame<'a> {
     /// Whether a phone hears it: what it says changed is on a route a phone
-    /// may read ([`crate::desk_phones::routes`]).
+    /// may read ([`crate::desk_phones::routes`]), as its person's Needs you is
+    /// of [`Self::NoticesChanged`].
     fn for_phones(&self) -> bool {
         match self {
             Self::Hello { .. }
             | Self::DeskDelivered(_)
             | Self::FloorChanged
             | Self::ReadChanged { .. }
+            | Self::NoticesChanged
             | Self::ChannelsChanged { .. }
+            | Self::AppearanceChanged
             | Self::Pong => true,
             Self::UsageChanged
-            | Self::NoticesChanged
             | Self::LibraryChanged
             | Self::CalendarsChanged
             | Self::PipelinesChanged
@@ -95,6 +98,7 @@ impl<'a> LinkFrame<'a> {
             DeskSignal::Pipelines => Self::PipelinesChanged,
             DeskSignal::Talks => Self::TalksChanged,
             DeskSignal::Drafts => Self::DraftsChanged,
+            DeskSignal::Appearance => Self::AppearanceChanged,
         }
     }
 }
@@ -422,6 +426,16 @@ mod tests {
         );
         assert_eq!(heard(&theirs, &listener("person-2", true)), None);
         assert_eq!(heard(&hubs, &listener("person-1", true)), None);
+    }
+
+    #[test]
+    fn only_the_holders_links_hear_that_desks_theme_changed() {
+        let themed = BroadcastMessage::desk_signal(DeskSignal::Appearance, None);
+        assert_eq!(
+            heard(&themed, &listener("person-1", true)),
+            Some(serde_json::json!({ "type": "appearance_changed" }))
+        );
+        assert_eq!(heard(&themed, &listener("person-2", false)), None);
     }
 
     #[test]

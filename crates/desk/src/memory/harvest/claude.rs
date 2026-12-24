@@ -1,8 +1,9 @@
 //! Claude Code's transcript (`~/.claude/projects/…/<id>.jsonl`) as parts.
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use super::{asker_of, one_line, time};
+use super::{asker_of, one_line, time, Said};
 use crate::memory::record::Part;
 
 /// The parts one transcript line holds, keyed by the line's `uuid`:
@@ -31,29 +32,11 @@ pub fn claude_part(v: &Value) -> Vec<Part> {
     let Some(at) = time(v, "/timestamp") else {
         return Vec::new();
     };
-    let key = || {
-        v.get("uuid")
-            .and_then(Value::as_str)
-            .filter(|k| !k.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                let session = v.get("sessionId").and_then(Value::as_str).unwrap_or("");
-                format!("{session}@{}", at.to_rfc3339())
-            })
-    };
+    let key = || key_of(v, at);
     let content = v.pointer("/message/content");
     match v.get("type").and_then(Value::as_str) {
         Some("user") => {
-            let text = match content {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Array(blocks)) => blocks
-                    .iter()
-                    .filter(|b| b["type"] == "text")
-                    .filter_map(|b| b["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                _ => String::new(),
-            };
+            let text = words_of(content);
             if v.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
                 return vec![Part::Compacted {
                     key: key(),
@@ -80,8 +63,7 @@ pub fn claude_part(v: &Value) -> Vec<Part> {
                 return parts;
             }
             let asker = asker_of(&text);
-            let own = CLAUDE_TAGS.iter().any(|t| text.trim_start().starts_with(t));
-            if !text.trim().is_empty() && !own {
+            if !text.trim().is_empty() && !is_own(&text) {
                 parts.insert(
                     0,
                     Part::Ask {
@@ -126,6 +108,81 @@ pub fn claude_part(v: &Value) -> Vec<Part> {
             parts
         }
         _ => Vec::new(),
+    }
+}
+
+fn key_of(v: &Value, at: DateTime<Utc>) -> String {
+    v.get("uuid")
+        .and_then(Value::as_str)
+        .filter(|k| !k.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let session = v.get("sessionId").and_then(Value::as_str).unwrap_or("");
+            format!("{session}@{}", at.to_rfc3339())
+        })
+}
+
+/// A prompt's words, its images left out.
+fn words_of(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn is_own(text: &str) -> bool {
+    CLAUDE_TAGS.iter().any(|t| text.trim_start().starts_with(t))
+}
+
+/// One transcript line as its conversation reads it: [`claude_part`], and
+/// what was typed while Claude Code worked, which it writes as an attachment
+/// rather than a prompt.
+pub(crate) fn claude_said(v: &Value) -> Said {
+    let is = |v: &Value, k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
+    // Who the line says it is from; the person, when it doesn't.
+    let theirs = |v: &Value| {
+        v.pointer("/origin/kind")
+            .and_then(Value::as_str)
+            .is_none_or(|kind| kind == "human")
+    };
+    let at = time(v, "/timestamp");
+    let queued = v.get("attachment").filter(|a| {
+        v.get("type").and_then(Value::as_str) == Some("attachment")
+            && a["type"] == "queued_command"
+            && a["commandMode"] == "prompt"
+            && ![v, *a].into_iter().any(|x| is(x, "isMeta"))
+            && !is(v, "isSidechain")
+    });
+    let Some(queued) = queued else {
+        let command = v.get("type").and_then(Value::as_str) == Some("user")
+            && is_own(&words_of(v.pointer("/message/content")));
+        return Said {
+            at,
+            parts: claude_part(v),
+            theirs: theirs(v),
+            again: false,
+            command,
+        };
+    };
+    let text = words_of(queued.get("prompt"));
+    let ask = at.filter(|_| !text.trim().is_empty()).map(|at| Part::Ask {
+        key: key_of(v, at),
+        at,
+        asker: asker_of(&text),
+        text,
+    });
+    Said {
+        at,
+        parts: ask.into_iter().collect(),
+        theirs: theirs(queued),
+        again: is(queued, "hostsOwnTurn"),
+        command: false,
     }
 }
 

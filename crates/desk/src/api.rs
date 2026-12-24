@@ -13,6 +13,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
+use futures::stream::SplitSink;
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -21,7 +22,7 @@ use uuid::Uuid;
 
 use crate::crew::By;
 use crate::model::Engine as CliEngine;
-use crate::model::{Decision, NewSession, SessionPatch};
+use crate::model::{Decision, DeskEvent, NewSession, SessionPatch};
 use crate::phone::{gone, Needs, Phone, PhoneRefused};
 use crate::providers::{self, AccountError, Accounts, Catalog, ConnectBody, Entry};
 use crate::pty::Frame;
@@ -30,6 +31,7 @@ use crate::rooms::{Bound, NewMessage, NewRoom, Page, RoomPatch, SearchFilters};
 use crate::service::{
     Clearing, Desk, DeskError, Import, Layout, NewTerminal, Removal, TerminalPatch,
 };
+use crate::shown_request::hide_in;
 use crate::speech::{Speak, SpeakError, Speech};
 
 /// Who [`Authorize::authorize_own`] let in.
@@ -133,6 +135,7 @@ impl IntoResponse for DeskError {
         let status = match &self {
             DeskError::NotFound => StatusCode::NOT_FOUND,
             DeskError::Conflict(_) => StatusCode::CONFLICT,
+            DeskError::AskedAnew => return PhoneRefused::AskedAnew.into_response(),
             DeskError::CrossesBoss => {
                 return (
                     StatusCode::CONFLICT,
@@ -174,6 +177,23 @@ impl IntoResponse for DeskError {
             }
         };
         (status, Json(json!({ "error": self.to_string() }))).into_response()
+    }
+}
+
+impl IntoResponse for crate::Unshown {
+    fn into_response(self) -> Response {
+        let (status, code) = match self {
+            Self::NoSession => (StatusCode::NOT_FOUND, "no_session"),
+            Self::AgentTurn => (StatusCode::CONFLICT, "agents_turn"),
+            Self::NoTranscript(_) => (StatusCode::CONFLICT, "engine_not_readable"),
+            Self::NoRedactor => (StatusCode::CONFLICT, "secrets_not_hidden"),
+            Self::Replaced => (StatusCode::CONFLICT, "transcript_replaced"),
+            Self::Gone => (StatusCode::GONE, "transcript_gone"),
+            Self::Busy => (StatusCode::SERVICE_UNAVAILABLE, "conversations_busy"),
+            Self::Unread => (StatusCode::INTERNAL_SERVER_ERROR, "transcript_unread"),
+        };
+        let body = json!({ "error": self.to_string(), "code": code });
+        (status, Json(body)).into_response()
     }
 }
 
@@ -992,11 +1012,14 @@ async fn create(State(s): S, h: HeaderMap, Query(q): Q, Json(start): Json<Start>
                 )
                 .await
         }
-        (None, None) => {
+        // Only a plan's start says what it carries in, or has dependencies
+        // installed.
+        (None, None) if start.deps || start.outside.is_some() => {
             s.desk
                 .create_chosen_carrying(start.new, start.deps, start.outside.flatten())
                 .await
         }
+        (None, None) => s.desk.create_chosen(start.new, false).await,
         (None, Some(id)) if start.handed => s.desk.create_handed(start.new, id).await,
         (None, Some(_)) => Err(DeskError::Invalid(
             "Only a plan's ticket started for its boss, or work handed on, names its session."
@@ -1182,6 +1205,9 @@ async fn terminal_colors(
 #[derive(Deserialize)]
 struct DecideBody {
     decision: Decision,
+    /// A phone's: the revision of the request it showed.
+    #[serde(default)]
+    revision: Option<String>,
 }
 
 async fn decide(
@@ -1192,15 +1218,23 @@ async fn decide(
     Json(b): Json<DecideBody>,
 ) -> Response {
     guarded!(s, h, q);
-    if s.auth.phone().is_some() {
-        match s.desk.phone_may_decide(id, approval, b.decision).await {
-            Ok(Ok(())) => {}
-            Ok(Err(refused)) => return refused.into_response(),
-            Err(e) => return e.into_response(),
+    let judged = match s.auth.phone() {
+        Some(_) => {
+            let revision = b.revision.as_deref();
+            match s
+                .desk
+                .phone_may_decide(id, approval, b.decision, revision)
+                .await
+            {
+                Ok(Ok(judged)) => judged,
+                Ok(Err(refused)) => return refused.into_response(),
+                Err(e) => return e.into_response(),
+            }
         }
-    }
+        None => None,
+    };
     s.desk
-        .decide(id, approval, b.decision, Some(By::you()))
+        .decide_judged(id, approval, b.decision, Some(By::you()), judged.as_ref())
         .map(Json)
         .into_response()
 }
@@ -1259,21 +1293,53 @@ async fn events(State(s): S, h: HeaderMap, Query(q): Q, ws: WebSocketUpgrade) ->
     })
 }
 
+/// `e` as it is sent: to a phone, only what it may read, with the secrets in
+/// its sessions hidden.
+async fn told(desk: &Desk, to_phone: bool, e: DeskEvent) -> Result<Option<Message>, DeskError> {
+    let e = match to_phone {
+        true => e.for_phone(),
+        false => Some(e),
+    };
+    let Some(e) = e else {
+        return Ok(None);
+    };
+    let of_sessions = matches!(e, DeskEvent::Snapshot { .. } | DeskEvent::Session { .. });
+    let text = match to_phone && of_sessions {
+        true => {
+            desk.told_to_phone(move || serde_json::to_value(e), hide_in)
+                .await?
+        }
+        false => serde_json::to_string(&e).unwrap_or_else(|_| "{}".into()),
+    };
+    Ok(Some(Message::text(text)))
+}
+
+/// Sends `e` over `tx`, if it may be read there; whether to go on. A phone
+/// that can't be told of a session is let go, to start afresh.
+async fn tell(
+    tx: &mut SplitSink<WebSocket, Message>,
+    desk: &Desk,
+    to_phone: bool,
+    e: DeskEvent,
+) -> bool {
+    match told(desk, to_phone, e).await {
+        Ok(None) => true,
+        Ok(Some(m)) => tx.send(m).await.is_ok(),
+        Err(e) => {
+            tracing::warn!(error = %e, "a phone couldn't be told of a session");
+            let _ = tx.send(Message::Close(None)).await;
+            false
+        }
+    }
+}
+
 /// Takes nothing but its close from the client.
 async fn stream_events(socket: WebSocket, desk: Desk, phone: Option<Phone>) {
     let (mut tx, mut rx) = socket.split();
     let (snapshot, mut changes) = desk.subscribe();
-    let send = |e: crate::model::DeskEvent| {
-        match phone {
-            Some(_) => e.for_phone(),
-            None => Some(e),
-        }
-        .map(|e| Message::text(serde_json::to_string(&e).unwrap_or_else(|_| "{}".into())))
-    };
-    if let Some(m) = send(snapshot) {
-        if tx.send(m).await.is_err() {
-            return;
-        }
+    let to_phone = phone.is_some();
+    if !tell(&mut tx, &desk, to_phone, snapshot).await {
+        return;
     }
     loop {
         tokio::select! {
@@ -1282,16 +1348,12 @@ async fn stream_events(socket: WebSocket, desk: Desk, phone: Option<Phone>) {
                 return;
             }
             change = changes.recv() => match change {
-                Ok(e) => if let Some(m) = send(e) {
-                    if tx.send(m).await.is_err() { return }
-                },
+                Ok(e) => if !tell(&mut tx, &desk, to_phone, e).await { return },
                 // Fell behind: start again from a fresh snapshot.
                 Err(RecvError::Lagged(_)) => {
                     let (snapshot, fresh) = desk.subscribe();
                     changes = fresh;
-                    if let Some(m) = send(snapshot) {
-                        if tx.send(m).await.is_err() { return }
-                    }
+                    if !tell(&mut tx, &desk, to_phone, snapshot).await { return }
                 }
                 Err(RecvError::Closed) => return,
             },
@@ -2427,6 +2489,33 @@ async fn session_lineage(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<
     Json(s.desk.session_lineage(id).await).into_response()
 }
 
+/// How many messages of a session's conversation a page holds, unless
+/// asked, and at most.
+const MESSAGES_LISTED: usize = 50;
+const MESSAGES_MOST: usize = 100;
+
+#[derive(Debug, Deserialize)]
+struct MessagesParams {
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn session_conversation(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    Query(p): Query<MessagesParams>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    guarded!(s, h, q);
+    let limit = p.limit.unwrap_or(MESSAGES_LISTED).clamp(1, MESSAGES_MOST);
+    s.desk
+        .session_messages(id, p.before, limit)
+        .await
+        .map(Json)
+        .into_response()
+}
+
 /// The sessions' and rooms' routes and the events socket alone.
 pub fn sessions_router(desk: Desk, auth: Arc<dyn Authorize>) -> Router {
     Router::new()
@@ -2503,6 +2592,10 @@ pub fn sessions_router(desk: Desk, auth: Arc<dyn Authorize>) -> Router {
             get(machine_handoff_preview).post(machine_handoff),
         )
         .route("/api/desk/sessions/{id}/lineage", get(session_lineage))
+        .route(
+            "/api/desk/sessions/{id}/conversation",
+            get(session_conversation),
+        )
         .route("/api/desk/memory/items/{id}", patch(change_memory_item))
         .route(
             "/api/desk/memory/settings",
