@@ -17524,7 +17524,7 @@ mod caller_scope_tests {
     }
 
     #[test]
-    fn wildcard_scope_matches_every_required() {
+    fn wildcard_scope_matches_every_scope_a_device_may_hold() {
         let c = device(&[crate::jwt::SCOPE_WILDCARD]);
         assert!(c.has_scope(crate::jwt::SCOPE_CHAT));
         assert!(c.has_scope(crate::jwt::SCOPE_SESSIONS));

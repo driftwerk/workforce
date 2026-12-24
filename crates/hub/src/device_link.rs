@@ -166,12 +166,10 @@ pub(crate) fn device_owner(store: &dyn IdentityStore, device_id: &str) -> Option
     holder_of(store, device_id)
 }
 
-/// Record `device_id` on `identity` under its own key, dropping any old
-/// single-slot entry for the same device.
+/// Record `device_id` on `identity` under its own key, as `kind` and nothing
+/// else: any other entry for the same device goes.
 fn record_device(identity: &mut Identity, kind: &str, device_id: &str) {
-    identity
-        .linked_ids
-        .retain(|key, id| !(id == device_id && lookup_kinds().any(|k| k == key)));
+    identity.linked_ids.retain(|_, id| id != device_id);
     identity.link_id(device_link_key(kind, device_id), device_id);
 }
 
@@ -961,6 +959,30 @@ mod tests {
             store.get_by_id(kings.id).unwrap().unwrap().linked_ids.len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn a_device_paired_again_is_the_kind_it_now_pairs_as() {
+        let (pairing, store) = (pairing(), SqliteIdentityStore::in_memory().unwrap());
+        let kings = person(&store, "kings@example.com");
+        for (kind, desktop) in [
+            ("desktop_device", true),
+            ("ios_device", false),
+            ("desktop_device", true),
+        ] {
+            let code = request(&pairing, None, Some(kind), Some("client-1")).await;
+            let device =
+                approve_and_link(&pairing, Some(&store), &code, "self", signed_in(kings.id))
+                    .await
+                    .unwrap()
+                    .device;
+            assert!(holds(&store, &kings, kind, &device.id), "{kind}");
+            assert_eq!(is_desktop_device(&store, &device.id), desktop, "{kind}");
+            assert_eq!(
+                store.get_by_id(kings.id).unwrap().unwrap().linked_ids.len(),
+                1
+            );
+        }
     }
 
     #[tokio::test]
