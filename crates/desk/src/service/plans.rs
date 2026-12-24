@@ -3295,7 +3295,7 @@ impl Desk {
         let p = &self.plan_of(p.id).await?;
         if let Some((_, ask)) = self.plan_starts_held(self.live_group(p), p.id) {
             return Err(StartRefused::Skipped(format!(
-                "Desk's breaker holds new sessions: {ask} The person can say Continue in Desk's Needs you."
+                "Desk's breaker holds new sessions: {ask} The person can say Continue on Desk's Unread page."
             )));
         }
         let mut t = self.ticket_of(start.ticket).await?;

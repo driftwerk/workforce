@@ -235,7 +235,7 @@ impl CrewHub {
         let store = self.desk.store();
         let first = store.handed_held(&h.agent).await?.is_empty();
         store.handed_hold(h, service.agent_id.as_str()).await?;
-        // Needs you lists the Floor's ask once, from the first it holds.
+        // Needs you lists Desk's ask once, from the first it holds.
         if first {
             self.desk.hand_asked(h);
         }

@@ -3337,7 +3337,7 @@ impl CrewHub {
                         if let Some((_, ask)) = d.plan_starts_held(d.live_group(&p), p.id) {
                             return Err(format!(
                                 "Desk's breaker holds this plan's new sessions: {ask} The person \
-                                 can say Continue in Desk's Needs you."
+                                 can say Continue on Desk's Unread page."
                             ));
                         }
                     }
