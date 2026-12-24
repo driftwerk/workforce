@@ -317,6 +317,7 @@ mod tests {
                 dedupe: "a".into(),
                 text: "Ticket 1 finished.".into(),
                 at: chrono::Utc::now(),
+                digest: None,
             })
             .await
             .unwrap();

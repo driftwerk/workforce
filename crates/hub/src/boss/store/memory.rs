@@ -10,10 +10,10 @@ use workforce_common::channels::desk::Weight;
 use workforce_common::session::{reassigned_channel, SessionAttachment};
 
 use super::{
-    owned_by, BossStore, ChannelState, Charge, Child, Conversation, Held, HeldKind, Holder,
-    LineWaits, NewNotice, NewSlackLine, Notice, NoticeKind, NoticeState, Opened, Pause, PauseWhy,
-    Pausing, RoundupSlot, RoundupState, SetBy, SlackLine, SlackThread, Tally, Transcript,
-    UpdateSettings, Watch, WorkItem,
+    owned_by, BossStore, ChannelState, Charge, Child, Conversation, Digest, DigestState, Held,
+    HeldKind, Holder, LineWaits, NewDigest, NewNotice, NewSlackLine, Notice, NoticeKind,
+    NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot, RoundupState, SetBy, SlackLine,
+    SlackThread, Tally, Transcript, TurnDigest, UpdateSettings, Watch, WorkItem, DIGEST_ATTEMPTS,
 };
 use crate::boss::channels::MAX_OPEN;
 use crate::boss::BossKey;
@@ -137,6 +137,7 @@ struct Rows {
     owed: HashSet<(Uuid, String)>,
     held: BTreeMap<Uuid, Held>,
     roundups: BTreeMap<Uuid, RoundupSlot>,
+    digests: BTreeMap<Uuid, TurnDigest>,
     /// Who stopped all their conversations, and when.
     stops: HashMap<String, DateTime<Utc>>,
 }
@@ -163,6 +164,9 @@ impl Rows {
 
     fn record(&mut self, notice: &NewNotice) -> Result<Option<i64>> {
         self.conversation(notice.conversation)?;
+        if let Some(digest) = notice.digest.filter(|d| !self.digests.contains_key(d)) {
+            return Err(eyre!("no turn digest {digest}"));
+        }
         if self.inbox.values().any(|n| {
             n.notice.conversation == notice.conversation && n.notice.dedupe == notice.dedupe
         }) {
@@ -360,6 +364,7 @@ impl BossStore for MemoryBossStore {
             state: ChannelState::Open,
             done_at: None,
             archived_at: None,
+            watch: false,
         };
         let mut rows = self.rows.lock();
         rows.conversation(parent.id)?;
@@ -385,9 +390,9 @@ impl BossStore for MemoryBossStore {
             .conversations
             .values()
             .filter(|c| {
-                c.child
-                    .as_ref()
-                    .is_some_and(|c| c.parent == parent.id && c.state == ChannelState::Open)
+                c.child.as_ref().is_some_and(|c| {
+                    c.parent == parent.id && c.state == ChannelState::Open && !c.watch
+                })
             })
             .count();
         if open >= MAX_OPEN {
@@ -415,6 +420,57 @@ impl BossStore for MemoryBossStore {
         Ok(rows.conversation(id)?.clone())
     }
 
+    async fn ensure_watch(
+        &self,
+        id: Uuid,
+        parent: &Conversation,
+        anchor: &str,
+    ) -> Result<Conversation> {
+        if parent.child.is_some() {
+            return Err(eyre!("boss conversation {} is a child itself", parent.id));
+        }
+        let key = parent.key.child(None, anchor);
+        let mut rows = self.rows.lock();
+        rows.conversation(parent.id)?;
+        if let Some(there) = rows.conversations.values().find(|c| {
+            c.child
+                .as_ref()
+                .is_some_and(|c| c.parent == parent.id && c.watch)
+        }) {
+            return Ok(there.clone());
+        }
+        if rows.conversations.contains_key(&id) || rows.of(&key).is_some() {
+            return Err(eyre!("boss conversation {id} is another key's"));
+        }
+        rows.conversations.insert(
+            id,
+            Conversation {
+                id,
+                key: key.clone(),
+                created_at: Utc::now(),
+                turns: 0,
+                pause: None,
+                beneath: None,
+                go_on_until: None,
+                failures: 0,
+                last_failure: None,
+                reseed: false,
+                imported_at: None,
+                child: Some(Child {
+                    parent: parent.id,
+                    item: None,
+                    anchor: anchor.into(),
+                    state: ChannelState::Open,
+                    done_at: None,
+                    archived_at: None,
+                    watch: true,
+                }),
+            },
+        );
+        rows.stop_kept(&key.person);
+        Ok(rows.conversation(id)?.clone())
+    }
+
     async fn children(&self, parent: Uuid, archived: bool) -> Result<Vec<Conversation>> {
         Ok(self.rows.lock().sorted(|c| {
             c.child.as_ref().is_some_and(|child| {
@@ -429,7 +485,7 @@ impl BossStore for MemoryBossStore {
             .conversations
             .get(&thread)
             .and_then(|c| c.child.as_ref())
-            .filter(|c| c.item.is_none() && c.state == ChannelState::Open)
+            .filter(|c| c.is_thread() && c.state == ChannelState::Open)
             .map(|c| c.parent)
         else {
             return Ok(None);
@@ -1128,7 +1184,140 @@ impl BossStore for MemoryBossStore {
         let lines = rows.slack_line.len();
         rows.slack_line.retain(|_, (l, _)| l.taken_in_at >= before);
         let lines = lines - rows.slack_line.len();
-        Ok(count(had - left + pruned + lines))
+        let digests = rows.digests.len();
+        rows.digests
+            .retain(|_, d| d.awaited() || d.recorded_at >= before);
+        let digests = digests - rows.digests.len();
+        let kept: HashSet<Uuid> = rows.digests.keys().copied().collect();
+        for n in rows.inbox.values_mut() {
+            n.notice.digest = n.notice.digest.filter(|d| kept.contains(d));
+        }
+        Ok(count(had - left + pruned + lines + digests))
+    }
+
+    async fn record_digest(&self, digest: &NewDigest) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let there = rows.digests.contains_key(&digest.id)
+            || rows
+                .digests
+                .values()
+                .any(|d| d.turn.session == digest.session && d.turn.ended_at == digest.ended_at);
+        if there {
+            return Ok(false);
+        }
+        rows.digests.insert(
+            digest.id,
+            TurnDigest {
+                turn: digest.clone(),
+                reply_chars: i32::try_from(digest.reply.chars().count()).unwrap_or(i32::MAX),
+                digest: None,
+                state: DigestState::Pending,
+                claimed_at: None,
+                attempts: 0,
+                recorded_at: Utc::now(),
+            },
+        );
+        Ok(true)
+    }
+
+    async fn digests(&self, ids: &[Uuid]) -> Result<Vec<TurnDigest>> {
+        let rows = self.rows.lock();
+        Ok(ids
+            .iter()
+            .filter_map(|id| rows.digests.get(id))
+            .cloned()
+            .collect())
+    }
+
+    async fn digests_of(&self, session: Uuid, limit: usize) -> Result<Vec<TurnDigest>> {
+        let mut of: Vec<TurnDigest> = self
+            .rows
+            .lock()
+            .digests
+            .values()
+            .filter(|d| d.turn.session == session)
+            .cloned()
+            .collect();
+        of.sort_by(|a, b| b.turn.ended_at.cmp(&a.turn.ended_at));
+        of.truncate(limit);
+        Ok(of)
+    }
+
+    async fn latest_digests(&self, sessions: &[Uuid]) -> Result<Vec<TurnDigest>> {
+        let rows = self.rows.lock();
+        Ok(sessions
+            .iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .filter_map(|s| {
+                rows.digests
+                    .values()
+                    .filter(|d| d.turn.session == *s)
+                    .max_by_key(|d| d.turn.ended_at)
+                    .cloned()
+            })
+            .collect())
+    }
+
+    async fn claim_digests(&self, limit: usize, stale: Duration) -> Result<Vec<TurnDigest>> {
+        let now = Utc::now();
+        let lapsed = now - chrono::Duration::from_std(stale)?;
+        let mut rows = self.rows.lock();
+        let mut owed: Vec<&mut TurnDigest> = rows
+            .digests
+            .values_mut()
+            .filter(|d| match d.state {
+                DigestState::Pending => true,
+                DigestState::Digesting => d.claimed_at.is_some_and(|at| at < lapsed),
+                DigestState::Ready | DigestState::Plain => false,
+            })
+            .collect();
+        owed.sort_by_key(|d| d.recorded_at);
+        Ok(owed
+            .into_iter()
+            .take(limit)
+            .map(|d| {
+                d.state = DigestState::Digesting;
+                d.claimed_at = Some(now);
+                d.attempts += 1;
+                d.clone()
+            })
+            .collect())
+    }
+
+    async fn finish_digest(
+        &self,
+        id: Uuid,
+        claimed_at: DateTime<Utc>,
+        card: Option<&Digest>,
+    ) -> Result<Option<DigestState>> {
+        let mut rows = self.rows.lock();
+        let Some(d) = rows
+            .digests
+            .get_mut(&id)
+            .filter(|d| d.state == DigestState::Digesting && d.claimed_at == Some(claimed_at))
+        else {
+            return Ok(None);
+        };
+        d.state = match card {
+            Some(_) => DigestState::Ready,
+            None if d.attempts >= DIGEST_ATTEMPTS => DigestState::Plain,
+            None => DigestState::Pending,
+        };
+        d.digest = card.cloned();
+        d.claimed_at = None;
+        Ok(Some(d.state))
+    }
+
+    async fn digest_notices(&self, id: Uuid) -> Result<Vec<Notice>> {
+        Ok(self
+            .rows
+            .lock()
+            .inbox
+            .values()
+            .filter(|n| n.notice.digest == Some(id))
+            .cloned()
+            .collect())
     }
 
     async fn seen_running(&self, sessions: &[Uuid], holder: &str, holds: Duration) -> Result<()> {

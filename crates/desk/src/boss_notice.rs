@@ -33,6 +33,10 @@ pub struct SessionChange {
     pub reply: Option<String>,
 }
 
+/// What [`Happened::Stopped`] says of a session the person closed in its
+/// terminal.
+pub const CLOSED_IN_TERMINAL: &str = "closed in its terminal";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Happened {
     /// Its turn ended, done.

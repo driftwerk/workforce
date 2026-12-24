@@ -45,6 +45,7 @@ fn notice(conversation: Uuid, kind: NoticeKind, dedupe: &str) -> NewNotice {
         dedupe: dedupe.into(),
         text: format!("notice {dedupe}"),
         at: exact(Utc::now()),
+        digest: None,
     }
 }
 
@@ -2484,6 +2485,7 @@ pub(super) async fn children(store: &dyn BossStore) {
             state: ChannelState::Open,
             done_at: None,
             archived_at: None,
+            watch: false,
         })
     );
     assert_eq!(
@@ -3059,6 +3061,232 @@ pub(super) async fn charges(store: &dyn BossStore) {
     );
 }
 
+fn kept_turn(session: Uuid, ended_at: DateTime<Utc>, reply: &str) -> NewDigest {
+    let ended_at = exact(ended_at);
+    NewDigest {
+        id: NewDigest::id_of(session, ended_at),
+        session,
+        ended_at,
+        outcome: Outcome::Finished,
+        reply: reply.into(),
+        facts: Facts {
+            label: "retry budget".into(),
+            headline: "It shipped.".into(),
+            prs: vec!["#620".into()],
+            ..Facts::default()
+        },
+    }
+}
+
+fn card(headline: &str) -> Digest {
+    Digest {
+        headline: headline.into(),
+        did: vec!["Opened a pull request".into()],
+        ..Digest::default()
+    }
+}
+
+async fn digests(store: &dyn BossStore) {
+    let c = conversation(store, &unique("kingsley"), "main").await;
+    let session = Uuid::new_v4();
+    let now = Utc::now();
+    let first = kept_turn(session, now - minutes(2), "First turn.");
+    let second = kept_turn(session, now - minutes(1), "Second turn, ünïcode.");
+    assert!(store.record_digest(&first).await.unwrap());
+    assert!(!store.record_digest(&first).await.unwrap(), "kept once");
+    assert!(store.record_digest(&second).await.unwrap());
+    let told = NewNotice {
+        digest: Some(first.id),
+        ..notice(c.id, NoticeKind::TurnEnd, &unique("t"))
+    };
+    store.record(&told).await.unwrap();
+    let unkept = NewNotice {
+        digest: Some(Uuid::new_v4()),
+        ..notice(c.id, NoticeKind::TurnEnd, &unique("t"))
+    };
+    assert!(store.record(&unkept).await.is_err(), "a turn not kept");
+
+    let [got] = store
+        .digests(&[first.id])
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(got.turn, first);
+    assert_eq!(got.state, DigestState::Pending);
+    assert_eq!(got.reply_chars, 11);
+    assert_eq!(
+        store.digests(&[second.id]).await.unwrap()[0].reply_chars,
+        21,
+        "characters, not bytes"
+    );
+    let notices = store.digest_notices(first.id).await.unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].notice.digest, Some(first.id));
+    let ids = |ds: Vec<TurnDigest>| ds.into_iter().map(|d| d.turn.id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(store.digests_of(session, 5).await.unwrap()),
+        [second.id, first.id]
+    );
+    assert_eq!(
+        ids(store.digests_of(session, 1).await.unwrap()),
+        [second.id]
+    );
+    let other = kept_turn(Uuid::new_v4(), now, "Other.");
+    store.record_digest(&other).await.unwrap();
+    let mut latest = ids(store
+        .latest_digests(&[session, other.session, Uuid::new_v4()])
+        .await
+        .unwrap());
+    latest.sort();
+    let mut want = vec![second.id, other.id];
+    want.sort();
+    assert_eq!(latest, want, "the newest of each");
+
+    let stale = Duration::from_secs(60);
+    let claimed = store.claim_digests(10, stale).await.unwrap();
+    let mine: Vec<&TurnDigest> = claimed
+        .iter()
+        .filter(|d| [first.id, second.id, other.id].contains(&d.turn.id))
+        .collect();
+    assert_eq!(mine.len(), 3);
+    assert!(mine
+        .iter()
+        .all(|d| d.state == DigestState::Digesting && d.attempts == 1));
+    assert!(
+        store
+            .claim_digests(10, stale)
+            .await
+            .unwrap()
+            .iter()
+            .all(|d| ![first.id, second.id, other.id].contains(&d.turn.id)),
+        "a fresh claim holds"
+    );
+    let claim = |id: Uuid| {
+        mine.iter()
+            .find(|d| d.turn.id == id)
+            .unwrap()
+            .claimed_at
+            .unwrap()
+    };
+    assert_eq!(
+        store
+            .finish_digest(first.id, claim(first.id), Some(&card("It shipped PR 620.")))
+            .await
+            .unwrap(),
+        Some(DigestState::Ready)
+    );
+    assert_eq!(
+        store
+            .finish_digest(first.id, claim(first.id), None)
+            .await
+            .unwrap(),
+        None,
+        "a claim finished is finished"
+    );
+    let [ready] = store
+        .digests(&[first.id])
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(ready.digest, Some(card("It shipped PR 620.")));
+    assert_eq!(
+        store
+            .finish_digest(second.id, claim(second.id), None)
+            .await
+            .unwrap(),
+        Some(DigestState::Pending),
+        "tried again"
+    );
+    let again = store.claim_digests(10, stale).await.unwrap();
+    let [retry] = again
+        .into_iter()
+        .filter(|d| d.turn.id == second.id)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    assert_eq!(retry.attempts, DIGEST_ATTEMPTS);
+    assert_eq!(
+        store
+            .finish_digest(second.id, retry.claimed_at.unwrap(), None)
+            .await
+            .unwrap(),
+        Some(DigestState::Plain),
+        "left plain past its attempts"
+    );
+
+    let lost = store
+        .claim_digests(10, Duration::ZERO)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.turn.id == other.id)
+        .expect("a stale claim is taken again");
+    assert_eq!(lost.attempts, 2);
+    assert_eq!(
+        store
+            .finish_digest(other.id, claim(other.id), Some(&card("Late.")))
+            .await
+            .unwrap(),
+        None,
+        "the lost claim's card is not kept"
+    );
+
+    store.prune(Utc::now() + minutes(1)).await.unwrap();
+    assert!(store
+        .digests(&[first.id, second.id])
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store.digests(&[other.id]).await.unwrap().len(),
+        1,
+        "a turn whose card may still come is kept"
+    );
+}
+
+async fn watch_children(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let id = Uuid::new_v4();
+    let watch = store.ensure_watch(id, &main, "watch-row").await.unwrap();
+    assert_eq!(watch.id, id);
+    let child = watch.child.clone().unwrap();
+    assert!(child.watch && !child.is_thread());
+    assert_eq!((child.parent, child.item), (main.id, None));
+    assert_eq!(
+        store
+            .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+            .await
+            .unwrap(),
+        watch,
+        "one Watch a family"
+    );
+    for n in 0..crate::boss::channels::MAX_OPEN {
+        store
+            .ensure_child(
+                Uuid::new_v4(),
+                &main,
+                Some(Uuid::new_v4()),
+                &format!("row-{n}"),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(
+        store
+            .ensure_child(Uuid::new_v4(), &main, Some(Uuid::new_v4()), "row-over")
+            .await
+            .is_err(),
+        "Watch takes no channel's room, and the cap holds"
+    );
+    assert!(store
+        .children(main.id, false)
+        .await
+        .unwrap()
+        .contains(&watch));
+}
+
 mod memory {
     use super::*;
 
@@ -3098,7 +3326,9 @@ mod memory {
         promotions,
         open_cap,
         archiving,
-        charges
+        charges,
+        digests,
+        watch_children
     );
 
     #[tokio::test]
@@ -3212,8 +3442,44 @@ mod postgres {
         promotions,
         open_cap,
         archiving,
-        charges
+        charges,
+        digests,
+        watch_children
     );
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_replicas_claim_each_turn_once_and_make_one_watch() {
+        on_postgres(|a, b, _, _| async move {
+            let session = Uuid::new_v4();
+            let now = Utc::now();
+            let turns: Vec<NewDigest> = (0..6)
+                .map(|n| kept_turn(session, now - minutes(n), "A turn."))
+                .collect();
+            for t in &turns {
+                a.record_digest(t).await.unwrap();
+            }
+            let stale = Duration::from_secs(60);
+            let (one, two) = tokio::join!(a.claim_digests(6, stale), b.claim_digests(6, stale));
+            let ids: Vec<Uuid> = one
+                .unwrap()
+                .into_iter()
+                .chain(two.unwrap())
+                .map(|d| d.turn.id)
+                .filter(|id| turns.iter().any(|t| t.id == *id))
+                .collect();
+            let once: HashSet<Uuid> = ids.iter().copied().collect();
+            assert_eq!(ids.len(), 6, "every turn claimed");
+            assert_eq!(once.len(), 6, "none twice");
+
+            let main = conversation(&*a, &unique("kingsley"), "main").await;
+            let (x, y) = tokio::join!(
+                a.ensure_watch(Uuid::new_v4(), &main, "watch-row"),
+                b.ensure_watch(Uuid::new_v4(), &main, "watch-row"),
+            );
+            assert_eq!(x.unwrap(), y.unwrap(), "one Watch");
+        })
+        .await;
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn two_replicas_make_one_child_and_charge_one_conversation() {

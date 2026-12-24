@@ -567,6 +567,7 @@ fn notice(conversation: Uuid, words: &Words<'_>, on: Option<&str>) -> NewNotice 
         .collect::<Vec<_>>()
         .join("\n"),
         at: Utc::now(),
+        digest: None,
     }
 }
 
