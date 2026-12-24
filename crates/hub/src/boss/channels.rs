@@ -477,8 +477,8 @@ text_enum!(Event {
 /// `crew.channel tell`, gave its work back with channels off, was written
 /// to by the person meanwhile, or heard a session's turn that is blocked or
 /// that the person follows. Only what main must act on wakes it;
-/// the rest waits for its next round, beside the Channels block
-/// ([`index`]).
+/// the rest waits for its next round, beside the situation board
+/// ([`super::board`]).
 impl Event {
     /// What main is told of it, the channel being `name`, with what of
     /// `text` it shows: all it told main, else the first line.
@@ -613,24 +613,6 @@ const LINE_SHOWN: usize = 200;
 /// The most characters of what a child tells main it is given.
 const SAYS_SHOWN: usize = 2000;
 
-/// The Channels block of a round of `main`: each of its children not
-/// archived, by name, and where it stands, its asks of the person that
-/// `needs` says are still open among them. `None` when it has none.
-pub(crate) async fn index<F, Fut>(
-    store: &dyn BossStore,
-    main: &Conversation,
-    needs: F,
-) -> Result<Option<String>>
-where
-    F: Fn(String) -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    if main.child.is_some() {
-        return Ok(None);
-    }
-    listed(store, main.id, false, needs).await
-}
-
 /// `main`'s children, the archived too when `archived`, a line each: its
 /// name, conversation, work and where it stands, waiting on the person
 /// while one of its asks `needs` says is open. `None` when it has none.
@@ -686,7 +668,11 @@ where
 }
 
 /// How many of the asks `c` made of the person `needs` says are open.
-async fn open_asks<F, Fut>(store: &dyn BossStore, c: &Conversation, needs: &F) -> Result<usize>
+pub(super) async fn open_asks<F, Fut>(
+    store: &dyn BossStore,
+    c: &Conversation,
+    needs: &F,
+) -> Result<usize>
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = bool>,

@@ -48,6 +48,10 @@ pub(crate) enum Via<'a> {
     Slack,
 }
 
+/// Where the person's words said aloud in Desk come from
+/// ([`NewNotice::source`]): their answer is heard, so it is owed sooner.
+pub(crate) const SPOKEN: &str = "desk:spoken";
+
 impl<'a> Via<'a> {
     /// Where in Desk words sent to `place` were said: the DM, or a thread
     /// in it.
@@ -159,6 +163,8 @@ pub(crate) struct Words<'a> {
     pub files: &'a [SessionAttachment],
     /// What the hub says of files it carried that the boss can't see.
     pub unseen: Option<String>,
+    /// Said aloud, its answer heard.
+    pub spoken: bool,
 }
 
 /// Gives the person's DM message to the conversation `session_id` is: the
@@ -553,7 +559,10 @@ fn notice(conversation: Uuid, words: &Words<'_>, on: Option<&str>) -> NewNotice 
     NewNotice {
         conversation,
         kind: NoticeKind::Person,
-        source: words.via.source().into(),
+        source: match words.spoken {
+            true => SPOKEN.into(),
+            false => words.via.source().into(),
+        },
         about: None,
         dedupe: words.via.dedupe(&words.id),
         text: [

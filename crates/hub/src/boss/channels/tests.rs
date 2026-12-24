@@ -108,7 +108,7 @@ async fn a_channel_opens_once_beside_main_with_its_work_its_sessions_and_a_brief
         Weight::Routine,
         "its opening is routine"
     );
-    let block = index(store, &main, |_| async { true })
+    let block = listed(store, main.id, false, |_| async { true })
         .await
         .unwrap()
         .unwrap();
@@ -126,7 +126,7 @@ async fn a_channel_opens_once_beside_main_with_its_work_its_sessions_and_a_brief
         asked(bosses.store.as_ref(), &channel, item).await.unwrap();
     }
     let open = format!("item:{ask}");
-    let block = index(store, &main, |about| {
+    let block = listed(store, main.id, false, |about| {
         let open = about == open;
         async move { open }
     })
@@ -208,16 +208,22 @@ async fn a_thread_is_a_conversation_of_its_own_in_its_session() {
         1,
         "briefed once"
     );
-    let listed = index(bosses.store.as_ref(), &main, |_| async { true })
+    let listed = listed(bosses.store.as_ref(), main.id, false, |_| async { true })
         .await
         .unwrap()
         .unwrap();
     assert!(listed.contains("- a thread of your DM"), "{listed}");
     assert_eq!(
-        index(bosses.store.as_ref(), &thread, |_| async { true })
-            .await
-            .unwrap(),
-        None
+        crate::boss::board::of(
+            bosses.store.as_ref(),
+            &thread,
+            |_| async { true },
+            Utc::now()
+        )
+        .await
+        .unwrap(),
+        None,
+        "a thread is given no board"
     );
 }
 
@@ -1068,6 +1074,7 @@ async fn channels_off_pause_their_work_back_to_main_and_on_again_take_it_back() 
         via: crate::boss::person::Via::Desk,
         files: &[],
         unseen: None,
+        spoken: false,
     };
     crate::boss::person::take(&bosses, &sessions, &at_now(channel.id).await, words)
         .await

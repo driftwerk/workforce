@@ -1040,6 +1040,13 @@ pub trait BossStore: Send + Sync {
     async fn digests_of(&self, session: Uuid, limit: usize) -> Result<Vec<TurnDigest>>;
     /// The newest turn digest of each of `sessions` that has one.
     async fn latest_digests(&self, sessions: &[Uuid]) -> Result<Vec<TurnDigest>>;
+    /// The newest turn digest of each session `conversation` heard of a
+    /// turn of that ended after `since`.
+    async fn heard_digests(
+        &self,
+        conversation: Uuid,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<TurnDigest>>;
     /// Claims up to `limit` turn digests whose card is owed, oldest first:
     /// pending, or claimed longer than `stale` ago and never finished. Each
     /// claim counts an attempt; of every replica claiming at once, each

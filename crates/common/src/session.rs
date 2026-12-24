@@ -945,6 +945,12 @@ pub struct SessionMessage {
 }
 
 const COMPACTION_SUMMARY_PREFIX: &str = "[Compaction Summary";
+
+/// The first words of the situation board a boss's round carries: a board
+/// a later round carries afresh supersedes it (DW-1180).
+pub const BOARD_HEAD: &str = "[The situation now";
+/// What a superseded board is cut to.
+pub const EARLIER_BOARD: &str = "[earlier board]";
 /// The key of a summary's data naming the CLI transcripts that start afresh
 /// from it.
 const RESTARTS: &str = "restarts";
@@ -2379,6 +2385,7 @@ impl Session {
     /// is cut when it and the reserved context alone fill `limit`: no cut
     /// could make room.
     pub fn fit_within(&mut self, limit: u32, reserved: ReservedContext) -> usize {
+        let boards = self.cut_superseded_boards();
         let latest = self
             .messages
             .iter()
@@ -2400,10 +2407,10 @@ impl Session {
             .saturating_sub(sizes.iter().sum());
         let budget = self.message_budget(limit, reserved);
         if whole >= budget {
-            return 0;
+            return boards;
         }
         let Some(level) = clip_level(&sizes, budget - whole) else {
-            return 0;
+            return boards;
         };
         let cut = self
             .messages
@@ -2416,6 +2423,36 @@ impl Session {
             });
         self.total_tokens = self.estimated_total_tokens().into();
         self.updated_at = Utc::now();
+        boards + cut
+    }
+
+    /// Cuts each situation board ([`BOARD_HEAD`]) that a later replayed
+    /// message carries afresh to [`EARLIER_BOARD`], the rest of its message
+    /// kept: how many it cut.
+    pub fn cut_superseded_boards(&mut self) -> usize {
+        let Some(newest) = self
+            .messages
+            .iter()
+            .rposition(|m| m.is_replayed() && m.content.contains(BOARD_HEAD))
+        else {
+            return 0;
+        };
+        let cut = self.messages[..newest]
+            .iter_mut()
+            .filter(|m| m.is_replayed())
+            .filter_map(|m| m.content.find(BOARD_HEAD).map(|at| (m, at)))
+            .fold(0, |cut, (m, at)| {
+                let end = m.content[at..]
+                    .find("\n\n")
+                    .map_or(m.content.len(), |e| at + e);
+                m.content.replace_range(at..end, EARLIER_BOARD);
+                m.tokens = m.tokens.min(estimate_tokens(&m.content));
+                cut + 1
+            });
+        if cut > 0 {
+            self.total_tokens = self.estimated_total_tokens().into();
+            self.updated_at = Utc::now();
+        }
         cut
     }
 
@@ -11376,6 +11413,47 @@ mod tests {
         let settled = session.clone();
         assert_eq!(session.fit_within(50_000, reserved), 0, "it fits now");
         assert_eq!(session.messages, settled.messages);
+    }
+
+    #[test]
+    fn a_board_a_later_round_carries_afresh_is_cut_first_and_the_newest_stays_whole() {
+        let board = |n: usize| format!("{BOARD_HEAD}]\n{}", format!("- work {n}\n").repeat(3_000));
+        let mut session = Session::new("desk", "u", "boss");
+        session.add_user_message(&format!("{}\n\n[notice] CI went green.", board(1)), None);
+        session.add_assistant_message("noted", 1);
+        session.add_user_message(&format!("{}\n\n[notice] PR merged.", board(2)), None);
+        session.add_assistant_message("noted", 1);
+        session.add_user_message(&board(3), None);
+        session.add_user_message("and now?", None);
+        let newest = session.messages[4].clone();
+
+        assert_eq!(session.cut_superseded_boards(), 2);
+        assert_eq!(
+            session.messages[0].content,
+            format!("{EARLIER_BOARD}\n\n[notice] CI went green.")
+        );
+        assert_eq!(
+            session.messages[2].content,
+            format!("{EARLIER_BOARD}\n\n[notice] PR merged.")
+        );
+        assert_eq!(session.messages[4], newest);
+        assert_eq!(
+            session.messages[0].tokens,
+            estimate_tokens(&session.messages[0].content)
+        );
+        assert_eq!(session.cut_superseded_boards(), 0, "cut once");
+
+        let mut fitted = Session::new("desk", "u", "boss");
+        fitted.add_user_message(&board(1), None);
+        fitted.add_user_message(&board(2), None);
+        fitted.add_user_message("and now?", None);
+        let room = fitted.messages[1].tokens + 1_000;
+        assert_eq!(fitted.fit_within(room, ReservedContext::default()), 1);
+        assert_eq!(fitted.messages[0].content, EARLIER_BOARD);
+        assert!(
+            fitted.messages[1].content.starts_with(BOARD_HEAD),
+            "the newest whole"
+        );
     }
 
     #[test]

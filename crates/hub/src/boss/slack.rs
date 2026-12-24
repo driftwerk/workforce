@@ -1301,6 +1301,7 @@ fn words(id: String, text: &str, edited: bool) -> Words<'_> {
         via: Via::Slack,
         files: &[],
         unseen: None,
+        spoken: false,
     }
 }
 

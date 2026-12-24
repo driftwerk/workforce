@@ -57,6 +57,9 @@ pub(crate) struct BossTurn {
     stalled: AtomicBool,
     /// The tools it finished and those it still runs.
     steps: Mutex<TurnSteps>,
+    /// When the person was first sent words of it: its own streamed, or a
+    /// quick reply.
+    first_words: Mutex<Option<DateTime<Utc>>>,
 }
 
 /// The person's words a turn was given, by their notice's key, and the
@@ -66,6 +69,7 @@ struct Heard {
     dedupe: String,
     text: String,
     follow_up: Option<String>,
+    spoken: bool,
 }
 
 /// How many of a boss turn's progress events wait to be heard.
@@ -160,6 +164,7 @@ impl BossTurn {
             liveness: Mutex::new(Liveness::new(Utc::now())),
             stalled: AtomicBool::default(),
             steps: Mutex::default(),
+            first_words: Mutex::default(),
         }
     }
 
@@ -179,6 +184,17 @@ impl BossTurn {
 
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Notes that the person was sent words of it at `at`, the first such
+    /// time kept.
+    pub(crate) fn worded(&self, at: DateTime<Utc>) {
+        self.first_words.lock().get_or_insert(at);
+    }
+
+    /// When the person was first sent words of it.
+    pub(crate) fn first_words(&self) -> Option<DateTime<Utc>> {
+        *self.first_words.lock()
     }
 
     /// The thread of the person's DM it answers them in, if any.
@@ -291,6 +307,15 @@ impl BossTurn {
         (!words.is_empty()).then(|| words.join("\n\n"))
     }
 
+    /// Whether the person said aloud any of their words given to the turn
+    /// in the follow-up known as `external_id`.
+    pub(crate) fn spoken_in(&self, external_id: &str) -> bool {
+        self.heard
+            .lock()
+            .iter()
+            .any(|h| h.follow_up.as_deref() == Some(external_id) && h.spoken)
+    }
+
     /// Notes the person's words in `given`, given to it in the follow-up
     /// `follow_up` names or at its start, where it answers them, and
     /// whether it carries a notice that matters.
@@ -304,6 +329,7 @@ impl BossTurn {
             dedupe: n.notice.dedupe.clone(),
             text: n.notice.text.clone(),
             follow_up: follow_up.map(str::to_string),
+            spoken: n.notice.source == super::person::SPOKEN,
         }));
         if let Some(last) = person.last() {
             *self.thread.lock() = super::person::thread_of(&last.notice.dedupe);
@@ -331,7 +357,10 @@ impl BossTurn {
             _ => {}
         }
         match event {
-            ProgressEvent::StreamDelta { text } => self.saying.lock().push_str(text),
+            ProgressEvent::StreamDelta { text } => {
+                self.worded(Utc::now());
+                self.saying.lock().push_str(text);
+            }
             ProgressEvent::StreamDiscard {
                 reason: StreamDiscardReason::Superseded,
             }

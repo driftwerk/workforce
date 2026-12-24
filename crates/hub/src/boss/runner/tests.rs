@@ -1346,27 +1346,45 @@ pub(super) async fn a_busy_conversation_compacts_between_its_rounds(store: Arc<d
     until(|| async { *fake.compactions.lock() == 2 && r.compacting.lock().is_empty() }).await;
 }
 
-pub(super) async fn the_channels_are_given_again_only_once_they_change(store: Arc<dyn BossStore>) {
+/// A piece of work at the top of `c`'s list, titled `title`.
+async fn on_the_list(store: &dyn BossStore, c: &Conversation, title: &str) -> WorkItem {
+    let now = Utc::now();
+    store
+        .add_item(&WorkItem {
+            title: title.into(),
+            ..work::blank(Uuid::new_v4(), c.id, now, now)
+        })
+        .await
+        .unwrap()
+}
+
+pub(super) async fn the_board_is_given_again_only_once_it_changes(store: Arc<dyn BossStore>) {
     let fleet = Fleet::default();
     let fake = Fake::new(&fleet, true, []);
     let r = runner(&store, &fake);
     let c = conversation(store.as_ref()).await;
-    let thread = store
-        .ensure_child(Uuid::new_v4(), &c, None, "thread-1")
-        .await
-        .unwrap();
+    let item = on_the_list(store.as_ref(), &c, "Billing export").await;
     for n in 1..=2 {
         notice(store.as_ref(), &c, &format!("Ticket {n} finished.")).await;
         r.woken(c.id).await.unwrap();
     }
-    notice(store.as_ref(), &thread, "For the thread.").await;
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Doing,
+            ..item.clone()
+        })
+        .await
+        .unwrap();
     notice(store.as_ref(), &c, "Ticket 3 finished.").await;
     r.woken(c.id).await.unwrap();
-    let elsewhere = Fake::new(&fleet, true, []);
-    runner(&store, &elsewhere).woken(thread.id).await.unwrap();
-    assert!(store.pending(thread.id, 10).await.unwrap().is_empty());
+    let long_ago = Utc::now() - chrono::Duration::days(2);
     store
-        .set_channel_state(thread.id, ChannelState::Archived)
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            done_at: Some(long_ago),
+            updated_at: long_ago,
+            ..item
+        })
         .await
         .unwrap();
     notice(store.as_ref(), &c, "Ticket 4 finished.").await;
@@ -1376,8 +1394,8 @@ pub(super) async fn the_channels_are_given_again_only_once_they_change(store: Ar
         .iter()
         .map(|i| {
             (
-                i.contains("[Your channels, each"),
-                i.contains(CHANNELS_GONE),
+                i.contains("- Billing export ["),
+                i.contains(super::super::board::BOARD_GONE),
             )
         })
         .collect();
@@ -1386,17 +1404,18 @@ pub(super) async fn the_channels_are_given_again_only_once_they_change(store: Ar
         [(true, false), (false, false), (true, false), (false, true)],
         "first, not again unchanged, again once it changed, and said gone"
     );
+    assert!(
+        fake.inputs().iter().all(|i| !i.contains(CHANNELS_GONE)),
+        "a channels block never given is never said gone"
+    );
 }
 
-pub(super) async fn a_context_started_over_is_given_the_channels_whole(store: Arc<dyn BossStore>) {
+pub(super) async fn a_context_started_over_is_given_the_board_whole(store: Arc<dyn BossStore>) {
     let fleet = Fleet::default();
     let fake = Fake::new(&fleet, true, [Turn::Kept, Turn::Compacted]);
     let r = runner(&store, &fake);
     let c = conversation(store.as_ref()).await;
-    store
-        .ensure_child(Uuid::new_v4(), &c, None, "thread-1")
-        .await
-        .unwrap();
+    on_the_list(store.as_ref(), &c, "Billing export").await;
     for n in 1..=4 {
         notice(store.as_ref(), &c, &format!("Ticket {n} finished.")).await;
         r.woken(c.id).await.unwrap();
@@ -1404,7 +1423,7 @@ pub(super) async fn a_context_started_over_is_given_the_channels_whole(store: Ar
     let given: Vec<bool> = fake
         .inputs()
         .iter()
-        .map(|i| i.contains("[Your channels, each"))
+        .map(|i| i.contains("- Billing export ["))
         .collect();
     assert_eq!(
         given,
@@ -1583,8 +1602,8 @@ contract!(
     what_needs_the_boss_or_the_person_never_waits_to_settle,
     a_turn_running_takes_what_settles_at_once,
     a_busy_conversation_compacts_between_its_rounds,
-    the_channels_are_given_again_only_once_they_change,
-    a_context_started_over_is_given_the_channels_whole,
+    the_board_is_given_again_only_once_it_changes,
+    a_context_started_over_is_given_the_board_whole,
     notices_are_given_oldest_first_and_done_once_kept,
     what_arrives_mid_run_goes_into_the_running_turn,
     a_limited_phones_words_have_a_turn_of_their_own,

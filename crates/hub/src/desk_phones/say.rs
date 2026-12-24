@@ -137,6 +137,7 @@ pub(super) async fn say(
         via: Via::desk(&context.turn.place),
         files: &[],
         unseen: None,
+        spoken: false,
     };
     match given(&state, &service, &dm.id, &person, &context, words).await {
         Some(Ok(())) => {

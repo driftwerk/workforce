@@ -1259,6 +1259,35 @@ impl BossStore for MemoryBossStore {
             .collect())
     }
 
+    async fn heard_digests(
+        &self,
+        conversation: Uuid,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<TurnDigest>> {
+        let rows = self.rows.lock();
+        let heard: HashSet<Uuid> = rows
+            .inbox
+            .values()
+            .filter(|n| n.notice.conversation == conversation)
+            .filter_map(|n| n.notice.digest)
+            .collect();
+        let newest = rows
+            .digests
+            .values()
+            .filter(|d| heard.contains(&d.turn.id) && d.turn.ended_at > since)
+            .fold(
+                HashMap::new(),
+                |mut newest: HashMap<Uuid, &TurnDigest>, d| {
+                    let kept = newest.entry(d.turn.session).or_insert(d);
+                    if d.turn.ended_at > kept.turn.ended_at {
+                        *kept = d;
+                    }
+                    newest
+                },
+            );
+        Ok(newest.into_values().cloned().collect())
+    }
+
     async fn claim_digests(&self, limit: usize, stale: Duration) -> Result<Vec<TurnDigest>> {
         let now = Utc::now();
         let lapsed = now - chrono::Duration::from_std(stale)?;

@@ -309,6 +309,15 @@ fn waited_for(
         .min()
 }
 
+/// The card of the turn kept as `d`: the light model's once it is ready,
+/// else its facts'.
+pub(crate) fn card_of(d: &TurnDigest) -> String {
+    card(
+        &d.turn.facts,
+        d.digest.as_ref().filter(|_| d.state == DigestState::Ready),
+    )
+}
+
 /// The card of a turn whose facts are `facts`, from the light model's
 /// `made` when there is one, fenced as the session's.
 fn card(facts: &Facts, made: Option<&Digest>) -> String {

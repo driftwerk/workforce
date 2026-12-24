@@ -438,6 +438,7 @@ impl Hands for HubHands {
             origin: None,
             broadcast: crew.broadcast_tx(),
             free_within: crew.timing().free_within,
+            crew: Some(Arc::downgrade(&crew)),
         };
         let _running = crew.running_turn(c.id, turn);
         self.turns.run(&service, c, input, turn, work, seat).await
@@ -688,6 +689,9 @@ pub(crate) struct Seat {
     pub broadcast: tokio::sync::broadcast::Sender<crate::broadcast::BroadcastMessage>,
     /// How long a turn waits for its session to be free of another.
     pub free_within: std::time::Duration,
+    /// The crew whose asks of the person its quick replies weigh as open,
+    /// when on this hub's own Desk.
+    pub crew: Option<Weak<CrewHub>>,
 }
 
 /// The turns of conversations on this hub: which run here now, so what a
@@ -875,6 +879,26 @@ async fn attempt(
                     .as_deref()
                     .and_then(|id| turn.person_words_in(id))
             }
+        }),
+        after: Arc::new({
+            let (c, turn) = (c.clone(), Arc::clone(turn));
+            move |heard| {
+                let spoken = heard
+                    .external_id
+                    .as_deref()
+                    .is_some_and(|id| turn.spoken_in(id));
+                super::quick::after(&c, spoken)
+            }
+        }),
+        context: super::quick::context(
+            turns.bosses.clone(),
+            Arc::clone(service),
+            c.clone(),
+            seat.crew.clone(),
+        ),
+        delivered: Arc::new({
+            let turn = Arc::clone(turn);
+            move |at| turn.worded(at)
         }),
     };
     let conducted = crate::live_turns::conduct_handing_over(
