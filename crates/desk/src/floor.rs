@@ -690,7 +690,19 @@ pub struct Need {
     /// On a phone's floor alone: allowing it there waits for Face ID.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_face_id: bool,
+    /// What a plan's need asks; none for any other need.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanAsk>,
 }
+
+text_enum!(PlanAsk {
+    // To run it for the first time: Deny leaves it as proposed.
+    New => "new",
+    // To run it as changed since it was approved: Deny turns the change down.
+    Change => "change",
+    // To go on after its tickets kept failing to start: Deny leaves it paused.
+    Paused => "paused",
+});
 
 /// A question to the person its session went ahead without, waiting
 /// to be answered late or set aside.
@@ -966,6 +978,7 @@ pub fn open_needs(turns: &[Turn]) -> Vec<Need> {
                 group: None,
                 boss: None,
                 needs_face_id: false,
+                plan: None,
             })
     });
     let questions = turns.iter().filter(|t| t.asking()).filter_map(|t| {
@@ -984,6 +997,7 @@ pub fn open_needs(turns: &[Turn]) -> Vec<Need> {
             group: None,
             boss: None,
             needs_face_id: false,
+            plan: None,
         })
     });
     longest_waiting(waits.chain(questions).collect())
@@ -1947,6 +1961,7 @@ mod tests {
             group: None,
             boss: None,
             needs_face_id: false,
+            plan: None,
         };
         let nil = Uuid::nil().to_string();
         assert_eq!(

@@ -109,7 +109,7 @@ async fn a_request_to_talk_is_one_item_the_person_alone_decides() {
             ] {
                 assert!(
                     matches!(
-                        crew.needs_act(item.id, act).await,
+                        crew.needs_act(item.id, act, None).await,
                         Err(ItemRefused::Cant(_))
                     ),
                     "only its own decisions settle it"

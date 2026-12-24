@@ -3387,6 +3387,7 @@ impl Desk {
                 group: None,
                 boss: None,
                 needs_face_id: false,
+                plan: None,
             }
         });
         st.lines
@@ -3419,6 +3420,7 @@ impl Desk {
                 group: None,
                 boss: None,
                 needs_face_id: false,
+                plan: None,
             })
             .chain(stalled)
             .collect()

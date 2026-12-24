@@ -39,7 +39,7 @@ use workforce_common::channels::desk::{DeskMark, DeskSpeaker};
 use workforce_common::channels::{ts_instant, ChannelHint, OutboundMessage, SharedFile};
 use workforce_common::session::SessionAttachment;
 use workforce_desk::attachments::MAX_PER_MESSAGE;
-use workforce_desk::crew::{clip, Crew, ItemRefused};
+use workforce_desk::crew::{clip, Crew, ItemRefused, REWORDED};
 use workforce_desk::open_item::{OpenItem, OpenKind};
 use workforce_desk::update_cadence::{self, Roundup, SectionKey};
 use workforce_desk::update_write::capitalised;
@@ -1378,6 +1378,7 @@ pub(crate) async fn pressed(service: &Arc<AgentService>, p: Pressed<'_>) -> Answ
         )),
         Err(ItemRefused::Closed) => refused(ANSWERED),
         Err(ItemRefused::NotFound) => refused(NOT_HERE),
+        Err(ItemRefused::Reworded) => Answered::Refused(REWORDED.into()),
         Err(ItemRefused::Cant(why)) => Answered::Refused(why),
     }
 }

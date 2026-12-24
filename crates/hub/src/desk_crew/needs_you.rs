@@ -241,10 +241,12 @@ impl CrewHub {
 
     /// The person does `act` with item `id` of their Needs you list: every
     /// popup of it settled, every Desk told, and the item as it is now.
+    /// Refused when it waits on them reworded since revision `seen`.
     pub(crate) async fn needs_act(
         &self,
         id: Uuid,
         act: NeedsAct,
+        seen: Option<&str>,
     ) -> Result<NeedsItem, ItemRefused> {
         let store = self.desk.store();
         let read = |id| async move {
@@ -257,6 +259,13 @@ impl CrewHub {
         };
         let item = read(id).await?;
         let now = Utc::now();
+        let reworded = |seen: &str| {
+            self.needs_shown(&item, now)
+                .is_some_and(|shown| shown.revision != seen)
+        };
+        if item.state != OpenState::Closed && seen.is_some_and(reworded) {
+            return Err(ItemRefused::Reworded);
+        }
         let kept = |r: eyre::Result<Option<OpenItem>>| {
             r.map_err(|e| ItemRefused::Cant(Self::item_err(e)))?
                 .map(drop)

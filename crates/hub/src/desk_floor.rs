@@ -441,6 +441,7 @@ fn routed_need(
         group: None,
         boss: None,
         needs_face_id: false,
+        plan: None,
     }
 }
 
@@ -566,6 +567,7 @@ pub(crate) fn config_need(
         group: None,
         boss: None,
         needs_face_id: false,
+        plan: None,
     }
 }
 

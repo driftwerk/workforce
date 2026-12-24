@@ -24,7 +24,7 @@ use crate::board::{self, Board, Link, Ticket, TicketState, RANK_STEP};
 use crate::board_store::TicketWrite;
 use crate::crew::{self, By, Kind, Party, PartyKind};
 use crate::engine::{Engine, View};
-use crate::floor::{Answer, DecideRef, Need, NeedKind, Place, Who};
+use crate::floor::{Answer, DecideRef, Need, NeedKind, Place, PlanAsk, Who};
 use crate::goal::{self, GoalResult, Met};
 use crate::model::{DeskEvent, NewSession, SessionState, SessionView};
 use crate::plan::{
@@ -764,8 +764,9 @@ impl Desk {
         }
         let summary = self.0.store.revision(p.id, p.revision).await.ok().flatten();
         let boss = self.plan_boss_name(p);
-        let (ask, why) = match p.approved_revision {
+        let (plan, ask, why) = match p.approved_revision {
             _ if failing && !p.awaiting() => (
+                PlanAsk::Paused,
                 format!(
                     "{boss}'s plan is paused: {}",
                     p.paused_why
@@ -775,10 +776,12 @@ impl Desk {
                 Some("Continue tries it again; or edit or drop the ticket first.".into()),
             ),
             None => (
+                PlanAsk::New,
                 format!("Approve {boss}'s plan: {}", crew::one_line(&p.goal, 160)),
                 summary.as_ref().map(|r| plan_why(&r.snapshot, p.parallel)),
             ),
             Some(_) => (
+                PlanAsk::Change,
                 format!(
                     "Plan change: {}",
                     summary
@@ -815,6 +818,7 @@ impl Desk {
             group: p.group.clone(),
             boss: None,
             needs_face_id: false,
+            plan: Some(plan),
         };
         self.0.boss_plans.lock().awaiting.insert(p.id, need);
     }

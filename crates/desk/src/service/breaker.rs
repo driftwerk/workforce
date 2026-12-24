@@ -641,6 +641,7 @@ impl Desk {
                     group,
                     boss: None,
                     needs_face_id: false,
+                    plan: None,
                 })
             })
             .collect()

@@ -575,6 +575,7 @@ mod tests {
             group: None,
             boss: None,
             needs_face_id: false,
+            plan: None,
         }
     }
 

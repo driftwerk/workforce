@@ -652,6 +652,7 @@ fn floor_of(whos: &[crate::floor::Who]) -> crate::floor::FloorView {
                 group: None,
                 boss: None,
                 needs_face_id: false,
+                plan: None,
             })
             .collect(),
         went_ahead: vec![],
