@@ -516,7 +516,7 @@ async fn a_request_from_a_link_not_let_hand_is_held_and_asked_once_on_the_floor_
             handed_through(&crew, &d, &knows, &owner(), &first).await;
             let second = asked("desk", "keep the docs green on track please", None);
             handed_through(&crew, &d, &knows, &owner(), &second).await;
-            assert_eq!(saying(&slack, "Your Desk asks you first, on its Floor").len(), 2);
+            assert_eq!(saying(&slack, "Your Desk asks you first, in its Needs you").len(), 2);
             let needs = hand_needs().await;
             assert_eq!(needs.len(), 1, "asked once");
             assert_eq!(

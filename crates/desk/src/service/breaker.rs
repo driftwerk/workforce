@@ -888,7 +888,7 @@ impl Desk {
                     .unwrap_or_default();
                 return Some(format!(
                     "Desk's breaker has paused this session: {ask} Don't try other tools. End \
-                     your turn and tell the person they can say Continue on Desk's Floor."
+                     your turn and tell the person they can say Continue in Desk's Needs you."
                 ));
             }
         }
@@ -1516,8 +1516,8 @@ impl Desk {
                     .and_then(|v| v.ask)
                     .unwrap_or_default();
                 return Err(DeskError::Conflict(format!(
-                    "Desk's breaker holds new sessions: {ask} The person can say Continue on \
-                     Desk's Floor."
+                    "Desk's breaker holds new sessions: {ask} The person can say Continue in \
+                     Desk's Needs you."
                 )));
             }
         }
@@ -1544,7 +1544,7 @@ impl Desk {
                     .unwrap_or_default();
                 Err(DeskError::Conflict(format!(
                     "Desk's breaker has paused this session: {ask} The person can say Continue \
-                     on Desk's Floor."
+                     in Desk's Needs you."
                 )))
             }
             None => Ok(()),

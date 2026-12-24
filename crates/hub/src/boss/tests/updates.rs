@@ -810,7 +810,7 @@ async fn a_card_with_needs_you_off_is_never_posted_and_one_answered_meanwhile_is
         assert_eq!(
             kept.store.held(c.id).await.unwrap(),
             [held],
-            "it waits on the Floor, counted in each roundup"
+            "it waits in Needs you, counted in each roundup"
         );
     })
     .await;
@@ -1003,7 +1003,7 @@ async fn roundup_now_says_nothing_new_or_comes_once_with_what_waits_on_the_perso
         assert!(
             posted
                 .content
-                .contains("1 thing waits on you · on the Floor"),
+                .contains("1 thing waits on you · in Needs you"),
             "with needs-you off it is counted, not put: {}",
             posted.content
         );

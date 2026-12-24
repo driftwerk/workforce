@@ -89,7 +89,7 @@ pub(crate) fn delivering(agent: &str) -> Vec<Uuid> {
 
 /// What the person is told where they asked while `h` waits for their
 /// word in Desk.
-const HELD: &str = "Your Desk asks you first, on its Floor, whether I may hand your boss requests: say yes there within a day and it's passed on; no, and it's dropped.";
+const HELD: &str = "Your Desk asks you first, in its Needs you, whether I may hand your boss requests: say yes there within a day and it's passed on; no, and it's dropped.";
 /// What they are told of a request held a day without their word.
 const HELD_TOO_LONG: &str = "Your Desk held your request a day without your word on whether I may hand your boss requests, so it was dropped. In Desk, open my settings, and under What they see turn on Hand your boss requests. Then ask me again.";
 

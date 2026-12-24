@@ -244,7 +244,7 @@ impl Carded {
         let card = held.card.clone()?;
         serde_json::from_value(card)
             .inspect_err(|e| {
-                tracing::warn!(held = %held.id, error = %e, "a held card couldn't be read: it waits on the Floor only");
+                tracing::warn!(held = %held.id, error = %e, "a held card couldn't be read: it waits in Needs you only");
             })
             .ok()
     }

@@ -221,7 +221,7 @@ impl CrewHub {
         }
         let line = match event.kind {
             Kind::Paused => format!(
-                "Desk's breaker {}: only the person lets it go on, on the Floor. Its ticket waits; \
+                "Desk's breaker {}: only the person lets it go on, in Needs you. Its ticket waits; \
                  start nothing in its place.",
                 event.text
             ),

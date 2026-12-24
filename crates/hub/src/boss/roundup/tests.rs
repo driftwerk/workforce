@@ -309,9 +309,9 @@ fn a_card_goes_with_the_roundup_however_kept_unless_needs_you_is_off() {
     let a = assemble(at(12, 0), &goes, &[], &aside, None, &link);
     assert_eq!(
         a.roundup.sections[0].lines[0].headline,
-        "2 things wait on you · on the Floor"
+        "2 things wait on you · in Needs you"
     );
-    assert!(a.folded.is_empty(), "they stay waiting on the Floor");
+    assert!(a.folded.is_empty(), "they stay waiting in Needs you");
 }
 
 #[test]

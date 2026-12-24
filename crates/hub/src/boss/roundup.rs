@@ -429,8 +429,8 @@ impl Aside {
 /// The line that counts `n` things waiting on the person on the Floor.
 fn on_the_floor(n: usize) -> String {
     match n {
-        1 => "1 thing waits on you · on the Floor".into(),
-        n => format!("{n} things wait on you · on the Floor"),
+        1 => "1 thing waits on you · in Needs you".into(),
+        n => format!("{n} things wait on you · in Needs you"),
     }
 }
 

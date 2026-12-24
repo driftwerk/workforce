@@ -332,7 +332,7 @@ pub fn caps(engine: Engine, view: View) -> Caps {
             window: Some(272_000),
             first_prompt: FirstPrompt::Arg(""),
             notes: vec![
-                "Codex asks its approvals in its terminal; you can answer them from the Floor too.",
+                "Codex asks its approvals in its terminal; you can answer them from Needs you too.",
             ],
         },
         // The person's own `devin` TUI, its hooks reporting to Desk and its
