@@ -40,6 +40,10 @@ use workforce_common::session::{MessageRole, SessionStore};
 const DEFAULT_MAX_CHARS: usize = 6000;
 /// Absolute ceiling regardless of caller-supplied `max_chars`.
 const HARD_MAX_CHARS: usize = 24000;
+/// The most bytes one page's content takes serialised, so a page and its
+/// `next_offset` stay within the inline cap every tool result is held to
+/// (`spill.max_inline_bytes`, 32 KB by default) however its text escapes.
+const PAGE_MAX_BYTES: usize = 24_000;
 
 pub struct RetrieveTool {
     sessions: Arc<dyn SessionStore>,
@@ -262,7 +266,8 @@ fn retrieve_artifact(id: &ArtifactId, slice: &RetrieveInput, duration_ms: u64) -
 
 /// Egress-scrub the recovered original, apply the optional line query, then
 /// return `slice`'s window of it: from its `offset`, at most its character
-/// cap, with the `next_offset` to read on from while any is left. Shared by
+/// cap and [`PAGE_MAX_BYTES`], with the `next_offset` to read on from while
+/// any is left. Shared by
 /// the stash and blob retrieval paths.
 fn render_retrieved(
     tool_name: &str,
@@ -296,23 +301,41 @@ fn render_retrieved(
         None => (safe, 0, "head"),
     };
     let from = slice.offset.unwrap_or(0);
-    let body: String = text.chars().skip(from).take(cap).collect();
-    let read = from + body.chars().count();
+    let body: String = text
+        .chars()
+        .skip(from)
+        .take(cap)
+        .scan(0usize, |bytes, c| {
+            *bytes += escaped_len(c);
+            (*bytes <= PAGE_MAX_BYTES).then_some(c)
+        })
+        .collect();
+    let returned_chars = body.chars().count();
+    let read = from + returned_chars;
     let next_offset = (read < text.chars().count()).then_some(read);
 
     ToolResult::success(
         serde_json::json!({
             "tool": tool_name,
             "total_chars": total_chars,
-            "returned_chars": body.chars().count(),
+            "returned_chars": returned_chars,
             "matched_lines": matched_lines,
-            "truncated": next_offset.is_some() && mode != "query",
+            "truncated": next_offset.is_some(),
             "next_offset": next_offset,
             "mode": mode,
             "content": body,
         }),
         duration_ms,
     )
+}
+
+/// The bytes `c` takes in a JSON string.
+fn escaped_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if u32::from(c) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
 }
 
 #[cfg(test)]
@@ -324,7 +347,8 @@ mod tests {
     use workforce_agent::artifacts::store::{set_global_store, FsArtifactStore};
     use workforce_agent::runner::{CURRENT_SESSION_ID, CURRENT_SESSION_KEY};
     use workforce_agent::security::external_content::wrap_external_content;
-    use workforce_common::session::{InMemorySessionStore, Session};
+    use workforce_agent::spill::{spill_tool_output, RetrievalSurface, RETRIEVE_TOOL_NAME};
+    use workforce_common::session::{InMemorySessionStore, Session, SpillConfig};
 
     /// Install a process-global store backed by a kept-alive TempDir, mirroring
     /// the other hub tests so a `OnceCell` race over the global store is benign:
@@ -578,8 +602,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_blob_past_the_hard_cap_is_read_whole_through_its_offsets() {
-        let text: String = (0..7_000).map(|i| format!("diff line {i:05}\n")).collect();
+    async fn a_blob_past_the_hard_cap_is_read_whole_through_pages_that_enter_whole() {
+        let text: String = (0..8_000).map(|i| format!("→ «é» ✓ {i:05}\n")).collect();
         let handle = stage_scoped(
             "page-agent",
             "page-sess",
@@ -605,6 +629,19 @@ mod tests {
                 .await
                 .unwrap();
             assert!(out.success, "{:?}", out.error);
+            let (_, entered) = spill_tool_output(
+                RETRIEVE_TOOL_NAME,
+                out.output.to_string(),
+                out.output.clone(),
+                false,
+                &SpillConfig::default(),
+                RetrievalSurface::FULL,
+                true,
+            );
+            assert_eq!(
+                entered, out.output,
+                "each page enters whole, its next_offset with it"
+            );
             read.push_str(out.output["content"].as_str().unwrap());
             assert_eq!(
                 out.output["truncated"],
@@ -613,7 +650,7 @@ mod tests {
             );
             offset = out.output["next_offset"].as_u64();
         }
-        assert!(text.len() > 4 * HARD_MAX_CHARS);
+        assert!(text.chars().count() > 4 * HARD_MAX_CHARS);
         assert_eq!(read, text);
     }
 

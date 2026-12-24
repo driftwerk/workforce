@@ -3950,7 +3950,9 @@ pub(crate) async fn process_admitted(
     );
     let archive_base = session.messages.len();
 
-    session.add_user_message_with_trust(message, external_id, attachments.clone(), trust_level);
+    let asked =
+        session.add_user_message_with_trust(message, external_id, attachments.clone(), trust_level);
+    crate::boss::closing::hold_words(&mut session, &asked, None);
     let _phoned = crate::desk_crew::phone_words::picked_up(service, &session, message);
     let request = carry_on::taken(
         service,

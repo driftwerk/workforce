@@ -12,13 +12,17 @@ use workforce_common::text::truncate_str;
 
 use super::store::ArtifactStore;
 use super::types::{value_kind, ArtifactBody, ArtifactDescriptor, ContentType};
-use crate::security::external_content::Fence;
+use crate::security::external_content::{tokenize_for_egress, Fence};
 
 pub const CLIPPED_ARTIFACT_KIND: &str = "clipped_artifact";
 
 /// Bytes of the rendered body kept inline as a preview head. The rest lives in
 /// the store; the agent recovers it with `tool.retrieve`.
 const PREVIEW_MAX_BYTES: usize = 2_048;
+
+/// How far past the preview's cut its text is tokenised, so a credential
+/// the cut goes through is still known for one.
+const PAST_THE_CUT: usize = 1_024;
 
 /// Flatten a stored value to text for the preview and for `tool.retrieve`. A
 /// `String` renders as its inner text; everything else as pretty (multi-line)
@@ -45,7 +49,12 @@ pub fn stage_blob(
     let shape = value_kind(&value);
     let rendered = value_to_text(&value);
     let preview_truncated = rendered.len() > PREVIEW_MAX_BYTES;
-    let preview = fence(truncate_str(&rendered, PREVIEW_MAX_BYTES), producer).wrapped_content;
+    // The body is stored raw, and `tool.retrieve` tokenises what it reads.
+    let head = tokenize_for_egress(
+        truncate_str(&rendered, PREVIEW_MAX_BYTES + PAST_THE_CUT),
+        producer,
+    );
+    let preview = fence(truncate_str(&head, PREVIEW_MAX_BYTES), producer).wrapped_content;
     // The in-context size being staged out: the compact serialised form the
     // spill backstop measured, so the envelope and the trace agree.
     let bytes = serde_json::to_string(&value).map_or(rendered.len(), |s| s.len());
@@ -148,6 +157,30 @@ mod tests {
             !preview.contains("\\n"),
             "string body is inner text, not escaped json: {preview}"
         );
+        let id = ArtifactId::parse(envelope["artifact_id"].as_str().unwrap()).unwrap();
+        match store.read("agent-a", &id).unwrap() {
+            ArtifactBody::Json(Value::String(stored)) => assert_eq!(stored, text),
+            other => panic!("expected json string blob, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_credential_across_the_preview_cut_leaves_none_of_itself() {
+        let (store, _g) = fresh_store();
+        let secret = format!("ghp_{}", "Zq9Wv2Lm8T".repeat(4));
+        let text = format!("{} {secret} tail", "x".repeat(PREVIEW_MAX_BYTES - 10));
+        let envelope = stage_blob(
+            &*store,
+            "agent-a",
+            "github.api",
+            json!(text),
+            wrap_external_content,
+        )
+        .expect("stage");
+
+        let preview = envelope["preview"].as_str().unwrap();
+        assert!(!preview.contains("ghp_"), "{preview}");
+        assert!(!preview.contains("Zq9W"), "{preview}");
         let id = ArtifactId::parse(envelope["artifact_id"].as_str().unwrap()).unwrap();
         match store.read("agent-a", &id).unwrap() {
             ArtifactBody::Json(Value::String(stored)) => assert_eq!(stored, text),

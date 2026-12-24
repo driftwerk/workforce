@@ -257,13 +257,16 @@ impl CallSite {
         if exec.is_error {
             let (text, _) = capped_tool_output(
                 name,
-                (exec.output_text, serde_json::Value::Null),
+                (
+                    tokenize_for_egress(&exec.output_text, name),
+                    serde_json::Value::Null,
+                ),
                 true,
                 &self.spill,
                 RetrievalSurface::NONE,
                 false,
             );
-            return ToolResult::failure(tokenize_for_egress(&text, name), exec.duration_ms);
+            return ToolResult::failure(text, exec.duration_ms);
         }
         let output = staged(
             self.program,
