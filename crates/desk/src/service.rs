@@ -895,14 +895,12 @@ struct State {
     /// Devin sessions' last runs while this hub runs: when each launched
     /// and ended ([`devin_sessions`]).
     devin_runs: HashMap<Uuid, devin_sessions::Run>,
-    /// Held while a Devin session's files are ended or written, by
-    /// session: a quick resume never has its new files ended by the end of
-    /// the run before ([`devin_sessions`]).
-    devin_ending: HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>,
-    /// How long a Devin run's end takes to end its files, in tests: what
-    /// shows a quick resume waiting for it.
+    /// Held while a session's run ends, by session ([`Desk::run_lock`]).
+    run_ending: HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>,
+    /// How long a run's end takes, in tests: what shows a quick resume
+    /// waiting for it.
     #[cfg(test)]
-    devin_end_delay: Option<Duration>,
+    run_end_delay: Option<Duration>,
     /// How long a starting Codex TUI is watched, in tests that watch one
     /// fail to come up: [`CODEX_START_WATCH`] when unsaid.
     #[cfg(test)]
@@ -4742,21 +4740,19 @@ impl Desk {
         carrier: Option<&By>,
         restoring: bool,
     ) -> Result<SessionView, DeskError> {
-        // A Devin session's run before ends whole first ([`Self::on_exit`]),
-        // and it is read after: what that end said is never saved over.
-        let engine = match self.engine_of(id) {
-            Some(e) => e,
-            None => self.load(id).await?.engine,
-        };
-        let lock = (engine == Engine::Devin).then(|| self.devin_lock(id));
-        let _ending = match &lock {
-            Some(lock) => Some(lock.lock().await),
-            None => None,
-        };
+        if self.engine_of(id).is_none() {
+            self.load(id).await?;
+        }
+        // Its run before ends whole first ([`Self::on_exit`]), and it is
+        // read after: what that end said is never saved over.
+        let lock = self.run_lock(id);
+        let ending = lock.lock().await;
         let r = self.load(id).await?;
         if self.0.state.lock().live.contains_key(&id) {
             return Err(DeskError::Conflict("session is already running".into()));
         }
+        // Over by now. A Devin session's files are written under it too.
+        let _writing = (r.engine == Engine::Devin).then_some(ending);
         // Started again and again by anyone but the person, a session that
         // ends the same way each time would only go on ending.
         if by
@@ -5216,11 +5212,13 @@ impl Desk {
         }
         // A Devin session's files go once it has ended: now, when it wasn't
         // running; else as it exits ([`Self::on_exit`]).
-        if devin && live.is_none() {
-            let lock = self.devin_lock(id);
-            let _ending = lock.lock().await;
-            self.devin_ended(id).await;
-            self.devin_forgotten(id);
+        if live.is_none() {
+            if devin {
+                let lock = self.run_lock(id);
+                let _ending = lock.lock().await;
+                self.devin_ended(id).await;
+            }
+            self.run_forgotten(id);
         }
         drop(live);
         // Before its gist goes with it, what it handed on goes too.
@@ -7359,6 +7357,22 @@ impl Desk {
         }
     }
 
+    /// Held while session `id`'s run ends ([`Self::on_exit`]), which a start
+    /// waits for, and while a Devin session's files are ended or written: the
+    /// end of one run never says its state over the next's, nor ends its
+    /// files.
+    pub(super) fn run_lock(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(self.0.state.lock().run_ending.entry(id).or_default())
+    }
+
+    /// Session `id` is forgotten, its run ended: what Desk kept of its runs
+    /// goes.
+    fn run_forgotten(&self, id: Uuid) {
+        let mut st = self.0.state.lock();
+        st.devin_runs.remove(&id);
+        st.run_ending.remove(&id);
+    }
+
     async fn on_exit(
         self,
         id: Uuid,
@@ -7371,14 +7385,8 @@ impl Desk {
             // The hub is stopping: whatever ends now is not the session's doing.
             return;
         }
-        // A Devin session's run ends whole (its files, then its state)
-        // before a resume can start the next: the next's files are never
-        // ended under it, nor its state said over the next's.
-        let lock = (engine == Engine::Devin).then(|| self.devin_lock(id));
-        let _ending = match &lock {
-            Some(lock) => Some(lock.lock().await),
-            None => None,
-        };
+        let lock = self.run_lock(id);
+        let _ending = lock.lock().await;
         let live = {
             let mut st = self.0.state.lock();
             // Started again since: what runs now is another process's.
@@ -7413,23 +7421,25 @@ impl Desk {
         };
         let Some(live) = live else {
             // Forgotten while it ran: its files go now that it has ended.
-            if engine == Engine::Devin && !self.0.state.lock().records.contains_key(&id) {
-                self.devin_ended(id).await;
-                self.devin_forgotten(id);
+            if !self.0.state.lock().records.contains_key(&id) {
+                if engine == Engine::Devin {
+                    self.devin_ended(id).await;
+                }
+                self.run_forgotten(id);
             }
             return;
         };
         tracing::info!(%id, ?code, "desk session exited");
+        #[cfg(test)]
+        {
+            let delay = self.0.state.lock().run_end_delay;
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+        }
         if engine == Engine::Devin {
             if let Some(run) = self.0.state.lock().devin_runs.get_mut(&id) {
                 run.ended = Some(Utc::now());
-            }
-            #[cfg(test)]
-            {
-                let delay = self.0.state.lock().devin_end_delay;
-                if let Some(delay) = delay {
-                    tokio::time::sleep(delay).await;
-                }
             }
             self.devin_ended(id).await;
         }
@@ -12170,6 +12180,39 @@ mod tests {
                 .await,
                 "its turn ended, and what it asked with it"
             );
+        })
+        .await;
+    }
+
+    /// A session's process is gone before Desk has said its run over: one
+    /// started again at once waits for that, or it would run on read as
+    /// stopped, and what Desk types into it would wait for good.
+    #[tokio::test]
+    async fn a_session_started_again_at_once_is_never_said_stopped_by_its_run_before() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let d = desk(pool, dir.path()).await;
+            let s = new_session(&d, dir.path()).await;
+            let up = json!({"hook_event_name": "SessionStart", "session_id": s.id.to_string()});
+            post(&d, s.id, up.clone()).await;
+            d.0.state.lock().run_end_delay = Some(Duration::from_millis(600));
+
+            let mut events = d.events();
+            d.restart(s.id, None, By::you()).await.unwrap();
+            let said: Vec<SessionState> = std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|e| match e {
+                    DeskEvent::Session { session } if session.id == s.id => Some(session.state),
+                    _ => None,
+                })
+                .collect();
+            let stopped = said.iter().rposition(|s| *s == SessionState::Stopped);
+            let starting = said.iter().position(|s| *s == SessionState::Starting);
+            assert!(
+                stopped.zip(starting).is_some_and(|(end, next)| end < next),
+                "{said:?}"
+            );
+            post(&d, s.id, up).await;
+            assert_eq!(d.view(s.id).unwrap().state, SessionState::Idle);
         })
         .await;
     }

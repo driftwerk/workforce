@@ -15,7 +15,7 @@ use crate::store::Holding;
 
 /// Messages waiting to go to a computer, every phone's together. A phone
 /// waits while this is full.
-const TO_COMPUTER: usize = 64;
+const TO_COMPUTER: usize = 16;
 
 /// A computer connected to this copy, and the phones connected to it.
 pub(crate) struct Room {

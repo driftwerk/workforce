@@ -21,6 +21,7 @@ use workforce_agent::tools::{Tool, ToolResult};
 
 use super::model::{Approval, BankError, Transaction, Window};
 use super::provider::BankProvider;
+use super::scope;
 use crate::adapters::utils::{
     coerce_to_u64, instance_choices, unknown_instance, workspaces_answer, LiveInstances,
     LIVE_INSTANCE_DESCRIPTION,
@@ -62,6 +63,7 @@ impl<P: BankProvider> Ctx<P> {
             &clients,
         )
         .map_err(|d| d.message)?;
+        scope::reach(&name).map_err(|e| e.to_string())?;
         clients
             .get(&name)
             .cloned()
@@ -152,6 +154,43 @@ fn date(input: &Value, key: &str) -> Result<Option<NaiveDate>, BankError> {
         .transpose()
 }
 
+/// One account a person may tick for a skill of theirs, as their Allow card
+/// lists it: never its balance.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Choice {
+    pub connection: String,
+    pub account: String,
+    pub name: Option<String>,
+    pub number: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub currency: String,
+}
+
+/// Every account of the caller's bank connections in `clients`, by
+/// connection then as each bank lists them; a connection that can't be
+/// read now is left out.
+pub async fn choices<P: BankProvider>(clients: &LiveInstances<P>) -> Vec<Choice> {
+    let (clients, _) = clients.for_caller();
+    let mut names: Vec<&String> = clients.keys().collect();
+    names.sort_unstable();
+    let mut found = Vec::new();
+    for name in names {
+        match clients[name].accounts().await {
+            Ok(accounts) => found.extend(accounts.into_iter().map(|a| Choice {
+                connection: name.clone(),
+                account: a.id,
+                name: a.name,
+                number: a.number,
+                kind: a.kind,
+                currency: a.currency,
+            })),
+            Err(e) => warn!(connection = %name, error = %e, "a bank's accounts couldn't be listed"),
+        }
+    }
+    found
+}
+
 // ── bank.workspaces ────────────────────────────────────────────────────
 
 pub struct BankWorkspacesTool<P>(pub Ctx<P>);
@@ -173,8 +212,13 @@ impl<P: BankProvider + 'static> Tool for BankWorkspacesTool<P> {
     async fn execute(&self, _input: Value) -> Result<ToolResult> {
         let start = Instant::now();
         let (clients, default) = self.0.clients.for_caller_or(&self.0.default);
+        let reached: std::collections::HashMap<String, ()> = clients
+            .keys()
+            .filter(|name| scope::reach(name).is_ok())
+            .map(|name| (name.clone(), ()))
+            .collect();
         Ok(ToolResult::success(
-            workspaces_answer(&clients, &default),
+            workspaces_answer(&reached, &default),
             elapsed(start),
         ))
     }
@@ -206,7 +250,12 @@ impl<P: BankProvider + 'static> Tool for BankAccountsTool<P> {
         };
         let read = async {
             let bank = client.connection().await?;
-            let accounts = client.accounts().await?;
+            let accounts: Vec<_> = client
+                .accounts()
+                .await?
+                .into_iter()
+                .filter(|a| scope::shown(&name, &a.id))
+                .collect();
             let approval = client
                 .consented_at()
                 .map(|at| Approval::of(at, Utc::now().date_naive()));
@@ -251,8 +300,17 @@ impl<P: BankProvider + 'static> Tool for BankBalancesTool<P> {
                 .map(str::trim)
                 .filter(|a| !a.is_empty())
             {
-                Some(id) => vec![id.to_string()],
-                None => client.accounts().await?.into_iter().map(|a| a.id).collect(),
+                Some(id) => {
+                    scope::read(&name, id)?;
+                    vec![id.to_string()]
+                }
+                None => client
+                    .accounts()
+                    .await?
+                    .into_iter()
+                    .map(|a| a.id)
+                    .filter(|id| scope::shown(&name, id))
+                    .collect(),
             };
             let mut balances = Vec::with_capacity(ids.len());
             let mut partial = false;
@@ -437,6 +495,7 @@ impl<P: BankProvider + 'static> Tool for BankTransactionsTool<P> {
                     }
                 }
             };
+            scope::read(&name, &resume.account)?;
             let search = input["search"]
                 .as_str()
                 .map(|s| s.trim().to_lowercase())

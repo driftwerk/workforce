@@ -14,6 +14,9 @@
 //! - **That grant** is what the Mac says at `GET /api/desk/machine-grants`
 //!   ([`super::machine_grants`]), which Desk's native side carries to each
 //!   machine.
+//! - **A close the person asked for** of a session no grant there holds for
+//!   the boss goes under [`PERSONS_CLOSE`] instead, and only that: the
+//!   machine closes it as their own End does ([`CrewHub::serve_crew`]).
 //!
 //! Every route here is the hub's own token's alone, from the
 //! `Authorization` header alone (`?token=` is refused), as grants are:
@@ -48,6 +51,13 @@ use workforce_desk::sees;
 
 /// The link every relayed call comes on.
 pub const RELAY_LINK: &str = "home-relay";
+/// What a close the person asked for goes under when no grant there holds
+/// its session for the boss: relayed only once the boss's turn here was
+/// given their own words, and never a group's id (no group's has a `:`).
+pub const PERSONS_CLOSE: &str = "person:close";
+/// Why a machine refuses a call for a group no group can be: what one
+/// older than [`PERSONS_CLOSE`] says of it.
+const NOT_A_GROUP: &str = "that can't be a group";
 /// The most calls waiting to be taken at once.
 const MOST_QUEUED: usize = 64;
 /// The most calls waiting for their answers at once, taken or not.
@@ -356,10 +366,14 @@ impl CrewHub {
 }
 
 /// What a machine's refusal of `tool` means when it is one an older Desk
-/// there doesn't serve: that Desk there needs updating.
+/// there doesn't serve, or a close under [`PERSONS_CLOSE`], which it
+/// doesn't know: that Desk there needs updating.
 pub(crate) fn older(machine: &str, tool: &str, answer: &RelayAnswer) -> Option<String> {
+    let persons_close = tool == super::closing::TOOL;
     (answer.status == ServedStatus::Refused
-        && answer.body["error"].as_str() == Some(&super::served::not_served(tool)))
+        && answer.body["error"].as_str().is_some_and(|e| {
+            e == super::served::not_served(tool) || (persons_close && e == NOT_A_GROUP)
+        }))
     .then(|| {
         format!("Desk on {machine} is older and can't do {tool} yet: tell the person to update Desk there.")
     })
@@ -557,8 +571,9 @@ async fn served(State(s): S, h: HeaderMap, Query(q): Query<TokenQuery>, body: By
             r.tool
         ));
     }
-    if !workforce_desk::grant::group_id_ok(&r.group) {
-        return bad("that can't be a group");
+    let persons_close = r.group == PERSONS_CLOSE && r.tool == super::closing::TOOL;
+    if !persons_close && !workforce_desk::grant::group_id_ok(&r.group) {
+        return bad(NOT_A_GROUP);
     }
     let ceiling = super::served::Ceiling::of(level, &r.act);
     // The home taking its boss's decisions at Act fully, and answering

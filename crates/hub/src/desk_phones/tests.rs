@@ -18,9 +18,9 @@ use workforce_agent::runner::{InjectedMessage, CURRENT_SESSION_ID};
 use workforce_common::channels::desk::DeskSignal;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::MessageRole;
-use workforce_common::settings::{AccessMode, AgentAccessConfig};
+use workforce_common::settings::{AccessMode, AgentAccessConfig, WorkforceConfig};
 use workforce_desk::floor::DecideRef;
-use workforce_desk::phone_store::NewPhone;
+use workforce_desk::phone_store::{testing, NewPhone};
 use workforce_desk::store::build_pool;
 use workforce_identity::types::{Identity, IdentityRole, IdentityStatus};
 use workforce_phone_link::{LinkKeys, Secret};
@@ -49,6 +49,9 @@ pub(super) struct Hub {
     /// Scout's model.
     _llm: wiremock::MockServer,
 }
+
+/// What the hub's computer is called.
+pub(super) const COMPUTER: &str = "Studio Mac";
 
 /// A hub running Desk with one agent, Scout, held by one person.
 pub(super) async fn hub(pool: PostgresPool, dir: &std::path::Path) -> Hub {
@@ -118,6 +121,8 @@ async fn hub_on(
     let elsewhere = dir.join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
     let other = crate::desk_crew::tests::desk(pool, &elsewhere).await;
+    let mut config = WorkforceConfig::default();
+    config.desk.phones.computer = Some(COMPUTER.into());
     let crew = crate::desk_crew::CrewHub::start(
         Arc::clone(&state),
         desk.clone(),
@@ -126,11 +131,7 @@ async fn hub_on(
     );
     Hub {
         phones: Arc::new(crate::desk_driver::served_with(
-            &state,
-            &Default::default(),
-            desk,
-            crew,
-            None,
+            &state, &config, desk, crew, None,
         )),
         person: person.id.to_string(),
         other,
@@ -141,17 +142,13 @@ async fn hub_on(
 
 impl Hub {
     async fn paired(&self, may_run: bool) -> Uuid {
-        let keys = LinkKeys::generate().unwrap();
-        self.pair(&keys, Secret::generate(), may_run).await
+        testing::paired(self.other.store(), &self.person, may_run)
+            .await
+            .id
     }
 
     /// Pairs the phone of `keys`, which comes to the relay with `pass`.
     pub(super) async fn pair(&self, keys: &LinkKeys, pass: Secret, may_run: bool) -> Uuid {
-        let store = self.other.store();
-        let secret = Secret::generate();
-        let offer = store.phone_offer_put(&self.person, &secret).await;
-        let offer = offer.unwrap().id;
-        store.phone_offer_claim(offer).await.unwrap();
         let phone = NewPhone {
             name: "Pocket".into(),
             link_key: keys.public(),
@@ -159,14 +156,20 @@ impl Hub {
             pass,
             may_run,
         };
-        let paired = store.phone_pair(&self.person, offer, &phone).await.unwrap();
-        paired.unwrap().id
+        testing::pair(self.other.store(), &self.person, &phone)
+            .await
+            .id
     }
 }
 
 /// `app`'s answer to a request that carries the hub's own token every way
 /// one can be.
-async fn ask(app: &Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+pub(super) async fn ask(
+    app: &Router,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> (StatusCode, Value) {
     let request = Request::builder()
         .method(method)
         .uri(path)
@@ -194,6 +197,25 @@ async fn a_phones_body_is_small_and_comes_in_time() {
     let late = received(Body::from_stream(never)).await.unwrap_err();
     assert_eq!(late.status(), StatusCode::REQUEST_TIMEOUT);
     assert!(begun.elapsed() >= BODY_WITHIN);
+}
+
+#[test]
+fn a_computer_is_called_what_its_settings_say_and_else_what_its_system_does() {
+    let called = |computer: Option<&str>| {
+        computer_name(&DeskPhonesConfig {
+            computer: computer.map(str::to_string),
+            ..Default::default()
+        })
+    };
+    assert_eq!(
+        called(Some(" \u{202e}Studio\nMac ")).as_deref(),
+        Some("StudioMac")
+    );
+    let long = "é".repeat(100);
+    assert_eq!(called(Some(&long)), Some("é".repeat(64)));
+    let system = called(None);
+    assert!(system.is_some());
+    assert_eq!(called(Some("\u{200b} ")), system);
 }
 
 #[tokio::test(flavor = "multi_thread")]

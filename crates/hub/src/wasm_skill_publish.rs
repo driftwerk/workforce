@@ -101,12 +101,14 @@ impl WasmSkillPublishTool {
     }
 
     async fn publish(&self, params: PublishInput) -> Result<serde_json::Value> {
-        let installed = self
-            .ctx
-            .caller()
+        let caller = self.ctx.caller();
+        let installed = caller
             .require(&self.ctx.store, &params.skill, AccessLevel::Manage)
             .map_err(Report::msg)?;
         let name = installed.manifest.name.clone();
+        crate::skill_bank::reach_change(&name, caller.user.as_deref().unwrap_or("admin-token"))
+            .await
+            .map_err(Report::msg)?;
         if installed.sha256.is_empty() {
             bail!(
                 "Skill '{name}' predates build fingerprinting — rebuild it once \

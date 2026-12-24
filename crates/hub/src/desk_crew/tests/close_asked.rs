@@ -314,6 +314,62 @@ async fn below_act_the_persons_own_ask_closes_a_session_and_the_bosss_word_alone
     .await;
 }
 
+/// Acme's sessions are its own boss's, out of the main boss's reach. The
+/// person's ask in their own words closes one all the same; the main
+/// boss's word alone that they asked, its own close, and anything else it
+/// would do to it stay refused, before and after.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_persons_close_reaches_a_session_in_another_bosss_group_and_nothing_else_does() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let b = boss(&base, pool, store).await;
+        let s = new_session(&b.d, &base, "acme-web").await;
+        b.d.change_layout(|l| {
+            l.create("acme", "Acme", &[workforce_desk::session_item(s.id)], None)
+        })
+        .await
+        .unwrap();
+        b.d.bound_groups_now(["acme".to_string()]);
+        let id = s.id.to_string();
+        let others = [
+            ("crew.control", close(&s, false)),
+            (
+                "crew.send",
+                json!({"session_id": id, "message": "Rebase.", "reason": "Behind main."}),
+            ),
+            (
+                "crew.control",
+                json!({"action": "interrupt", "session_id": id, "reason": "Stuck."}),
+            ),
+            (
+                "crew.control",
+                json!({"action": "stop", "session_id": id, "reason": "Done."}),
+            ),
+        ];
+
+        let claimed = b.call("crew.control", close(&s, true)).await;
+        assert!(claimed.is_err(), "{claimed:?}");
+        for (tool, input) in &others {
+            let refused = b.call(tool, input.clone()).await;
+            assert!(refused.is_err(), "{tool}: {refused:?}");
+        }
+        assert!(is_open(&b.d, s.id));
+
+        let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        heard(&b.store, &c, "dm:m1", "Close acme-web.").await;
+        for (tool, input) in &others {
+            let refused = b.call(tool, input.clone()).await;
+            assert!(refused.is_err(), "{tool}: {refused:?}");
+        }
+        assert!(is_open(&b.d, s.id));
+        let asked = b.call("crew.control", close(&s, true)).await;
+        assert!(asked.is_ok(), "{asked:?}");
+        closed(&b.d, s.id).await;
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cleanup_the_person_asked_for_closes_every_session_it_has() {
     with_stores(|pool, store| async move {

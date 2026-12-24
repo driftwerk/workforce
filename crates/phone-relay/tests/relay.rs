@@ -11,6 +11,7 @@ use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::Serialize;
+use socket2::SockRef;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -40,6 +41,10 @@ use workforce_postgres::{PostgresConfig, PostgresPool};
 const SOON: Duration = Duration::from_secs(20);
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// More than may wait between a phone and its computer, on the relay and at
+/// the end that stopped reading. The system alone would hold several times it.
+const MOST_HELD: usize = 1024 * 1024;
 
 async fn soon<T>(what: &str, answer: impl Future<Output = T>) -> T {
     timeout(SOON, answer)
@@ -1280,6 +1285,8 @@ async fn a_phone_is_held_to_its_speed_each_way() {
                 next(&mut phone).await.unwrap();
             }
             let down = started.elapsed();
+            let told = computer.told().await;
+            assert!(matches!(told, Ok(ToComputer::Sent { .. })), "{told:?}");
             let started = Instant::now();
             for _ in 0..12 {
                 phone.send(binary(&message)).await.unwrap();
@@ -1340,7 +1347,7 @@ async fn a_phone_that_stops_reading_holds_up_nobody_else() {
                 }
             }
             assert!(
-                sent < 4096,
+                sent * MAX_MESSAGE < MOST_HELD,
                 "{sent} messages went to a phone that reads none"
             );
 
@@ -1361,6 +1368,41 @@ async fn a_phone_that_stops_reading_holds_up_nobody_else() {
             assert_eq!(next(&mut phone).await.unwrap(), binary(b"still there"));
             phone.close(None).await.unwrap();
             computer.closed(moving_at).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn little_is_held_for_a_computer_that_stops_reading() {
+    with_database(|config, _| async move {
+        let limits = Limits {
+            bytes_per_second: 64 * 1024 * 1024,
+            ..Limits::default()
+        };
+        let here = Running::start(&config, limits.clone(), Timing::default()).await;
+        let there = Running::start(&config, limits, Timing::default()).await;
+        for copy in [&here, &there] {
+            let mut computer = Computer::connect(&here, &Key::generate()).await;
+            let paired = computer.pair().await;
+            let (mut phone, _) = paired.come_back(copy, &mut computer).await;
+            let MaybeTlsStream::Plain(own) = phone.get_ref() else {
+                panic!("a test's sockets are plain");
+            };
+            SockRef::from(own).set_send_buffer_size(16 * 1024).unwrap();
+
+            let message = binary(&[1; MAX_MESSAGE]);
+            let mut sent = 0;
+            while let Ok(went) =
+                timeout(Duration::from_millis(500), phone.send(message.clone())).await
+            {
+                went.unwrap();
+                sent += 1;
+                assert!(
+                    sent * MAX_MESSAGE < MOST_HELD,
+                    "a phone sent {sent} messages to a computer that reads none"
+                );
+            }
         }
     })
     .await;
@@ -1759,6 +1801,8 @@ async fn nothing_the_relay_handles_or_keeps_says_what_was_said() {
             let ready = Welcome::Ready {
                 protocol: 1,
                 features: Vec::new(),
+                computer: None,
+                may_run: false,
                 paired: None,
             };
             answered.welcome(&ready).unwrap();
