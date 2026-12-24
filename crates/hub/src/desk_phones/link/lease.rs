@@ -95,7 +95,7 @@ mod tests {
     #[tokio::test]
     async fn a_try_whose_answer_never_came_keeps_no_copy_out() {
         with_test_pool(build_pool, |pool| async move {
-            let store = DeskStore::with_pool(pool).await.unwrap();
+            let store = DeskStore::with_pool(pool.clone()).await.unwrap();
             let brief = Duration::from_millis(300);
             let timing = Timing {
                 lease: Duration::from_secs(600),
@@ -103,7 +103,7 @@ mod tests {
                 lease_margin: Duration::from_secs(20),
                 look_every: brief,
             };
-            let mut slow = store.pool().get().await.unwrap();
+            let mut slow = pool.get().await.unwrap();
             let slow = slow.transaction().await.unwrap();
             slow.execute("SELECT 1 FROM desk_phone_link FOR UPDATE", &[])
                 .await
