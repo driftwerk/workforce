@@ -31,7 +31,7 @@ async fn activity_of(store: &DeskStore, id: Uuid) -> i64 {
         .get(0)
 }
 
-async fn gone(store: &DeskStore, id: Uuid) {
+pub(super) async fn gone(store: &DeskStore, id: Uuid) {
     for _ in 0..200 {
         if store.get(id).await.unwrap().is_none() {
             return;

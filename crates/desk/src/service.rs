@@ -25,6 +25,7 @@ use crate::crew::{self, By, Event, Kind, Party};
 use crate::engine::{self, Installed, SignIns, View};
 use crate::first_run;
 use crate::floor::{Outcome, Scope, Subject, SubjectKey, Turn, TurnLog, TurnOp};
+use crate::given::{self, Given, Giver};
 use crate::holder::{Held, Holder};
 use crate::model::{
     Approvals, Decision, DeskEvent, Engine, Exited, ListedSession, NewSession, Origin,
@@ -75,6 +76,8 @@ mod devin_tests;
 mod dialogs;
 #[cfg(test)]
 mod dialogs_tests;
+#[cfg(test)]
+mod given_tests;
 mod grants;
 #[cfg(test)]
 mod grants_tests;
@@ -169,7 +172,8 @@ pub use groups::{
 };
 pub(crate) use groups::{put_layout_in, Orphaned};
 pub use sight::{
-    ProcessRow, ProcessTree, Processes, RecordInfo, Sample, SightOptions, Transcript, TranscriptAsk,
+    ProcessRow, ProcessTree, Processes, RecordInfo, Sample, SightOptions, Transcript,
+    TranscriptAsk, Unshown,
 };
 
 pub use breaker::{
@@ -277,6 +281,9 @@ pub enum DeskError {
     NotFound,
     #[error("{0}")]
     Conflict(String),
+    /// A request asks something else by now than what was judged.
+    #[error("it asks something else now: read it again")]
+    AskedAnew,
     /// A change only a move may make: the sidebar's own routes would put a
     /// session in another boss's part of Desk. Answered as a 409 with its
     /// own `code`, so a client asks the person rather than reading the
@@ -1177,7 +1184,7 @@ const STOP_GRACE: Duration = Duration::from_millis(150);
 /// How much of what a session's terminal showed is kept when its process
 /// ends on its own ([`Exited::last_output`]).
 const EXITED_LINES: usize = 20;
-const EXITED_CHARS: usize = 2000;
+pub(crate) const EXITED_CHARS: usize = 2000;
 
 /// How long Desk waits for a Codex session's app-server to take its resume
 /// of the session's thread, before its TUI starts.
@@ -1330,6 +1337,10 @@ enum Persist {
     Unhide(Engine, String),
     Event(Box<Event>),
     Turn(Box<TurnOp>),
+    /// Who gave a session a prompt that was typed into it.
+    Given(Uuid, Box<Given>),
+    /// A session was seen to have a prompt, by its digest.
+    Heard(Uuid, Vec<u8>, DateTime<Utc>),
     /// What a session asks the person now (nothing: it asks nothing).
     Asks(Uuid, Vec<asks::KeptAsk>),
     /// Told once everything sent before it is written: how a test reads
@@ -1638,6 +1649,16 @@ fn background_tasks(count: u32) -> String {
     match count {
         1 => "1 background task".into(),
         n => format!("{n} background tasks"),
+    }
+}
+
+fn still_asks(
+    pending: Option<&PendingApproval>,
+    judged: Option<&crate::model::Request>,
+) -> Result<(), DeskError> {
+    match judged.is_none() || pending.and_then(|p| p.request.as_ref()) == judged {
+        true => Ok(()),
+        false => Err(DeskError::AskedAnew),
     }
 }
 
@@ -4065,11 +4086,12 @@ impl Desk {
         new: NewSession,
         deps: bool,
     ) -> Result<SessionView, DeskError> {
-        self.create_chosen_carrying(new, deps, None).await
+        self.start_session(new, None, None, Some(By::you()), true, deps)
+            .await
     }
 
-    /// [`Self::create_chosen`], its first prompt carrying in `outside`: a
-    /// plan's start another computer handed as the person's.
+    /// [`Self::create_chosen`] for a plan's ticket another computer handed
+    /// as the person's, its first prompt carrying in `outside`.
     pub async fn create_chosen_carrying(
         &self,
         new: NewSession,
@@ -4078,7 +4100,7 @@ impl Desk {
     ) -> Result<SessionView, DeskError> {
         let by = By {
             outside,
-            ..By::you()
+            ..By::you().in_desks_words()
         };
         self.start_session(new, None, None, Some(by), true, deps)
             .await
@@ -4093,7 +4115,8 @@ impl Desk {
                 "the session {id} has started already"
             )));
         }
-        self.start_session(new, Some(id), None, Some(By::you()), true, false)
+        let by = By::you().in_desks_words();
+        self.start_session(new, Some(id), None, Some(by), true, false)
             .await
     }
 
@@ -4327,6 +4350,7 @@ impl Desk {
             }
             false => None,
         };
+        let own = new.prompt.clone().unwrap_or_default();
         let prompt = match (new.prompt, &ready) {
             (Some(p), Some((_, f))) => {
                 Some(format!("{p}\n\n{}", crate::deps::Deps::begun(f).brief()))
@@ -4418,6 +4442,12 @@ impl Desk {
                 .await
                 .map_err(DeskError::Internal);
         }
+        let given = prompt
+            .as_deref()
+            .map(|p| Given::around("", &own, &p[own.len()..], Giver::of(by.as_ref())));
+        if placed.is_ok() {
+            placed = self.give(id, given.as_ref()).await;
+        }
         // A Claude Code session a boss that acts on its own starts opens in
         // auto, kept while it runs it and still acts on its own.
         if let (Ok(()), Some(b), Engine::Claude) = (&placed, boss, new.engine) {
@@ -4441,6 +4471,7 @@ impl Desk {
                 }
             }
             self.0.state.lock().records.remove(&id);
+            self.not_given(id, given.as_ref()).await;
             self.start_unplaced(id, group.is_some(), boss.is_some())
                 .await;
             return Err(e);
@@ -4523,6 +4554,27 @@ impl Desk {
             put?;
         }
         Ok(())
+    }
+
+    /// Keeps who gives `id` the prompt it is about to be started on.
+    async fn give(&self, id: Uuid, given: Option<&Given>) -> Result<(), DeskError> {
+        match given {
+            Some(given) => self
+                .0
+                .store
+                .put_given(id, given)
+                .await
+                .map_err(DeskError::Internal),
+            None => Ok(()),
+        }
+    }
+
+    /// `id` didn't start, so its prompt never went in.
+    async fn not_given(&self, id: Uuid, given: Option<&Given>) {
+        let Some(given) = given else { return };
+        if let Err(e) = self.0.store.drop_given(given.id).await {
+            tracing::warn!(session = %id, error = format!("{e:#}"), "a prompt that never went in stays kept as given");
+        }
     }
 
     /// Undoes [`Self::start_placed`] for a session that didn't run.
@@ -4861,7 +4913,15 @@ impl Desk {
             (Some(n), None) => Some(n.clone()),
             (None, p) => p.clone(),
         };
-        let mut launched = self.launch(&r, afresh.is_none(), told.as_deref()).await;
+        let given = told.is_some().then(|| {
+            let own = prompt.as_deref().unwrap_or_default();
+            let giver = Giver::of(by.as_ref().or(carrier));
+            Given::around(note.as_deref().unwrap_or_default(), own, "", giver)
+        });
+        let mut launched = match self.give(id, given.as_ref()).await {
+            Ok(()) => self.launch(&r, afresh.is_none(), told.as_deref()).await,
+            Err(e) => Err(e),
+        };
         // A Codex thread that never ran a turn has no rollout, and Codex
         // won't resume it: nothing of it is lost, so it starts afresh, in
         // what it runs in now. One that ran a turn keeps Codex's refusal.
@@ -4938,6 +4998,7 @@ impl Desk {
             }
         }
         if let Err(e) = launched {
+            self.not_given(id, given.as_ref()).await;
             self.0.state.lock().acted.remove(&id);
             self.save(SessionRecord {
                 updated_at: Utc::now(),
@@ -4953,7 +5014,7 @@ impl Desk {
             (Some(by), _) => {
                 let text = match &prompt {
                     Some(p) => {
-                        format!("resumed {} with “{}”", view.label(), crew::one_line(p, 100))
+                        format!("resumed {}{}", view.label(), given::with_prompt(p))
                     }
                     None => format!("resumed {}", view.label()),
                 };
@@ -5050,11 +5111,7 @@ impl Desk {
             .resume_checked(id, prompt.clone(), None, Some(&by), false)
             .await?;
         let text = match &prompt {
-            Some(p) => format!(
-                "restarted {} with “{}”",
-                view.label(),
-                crew::one_line(p, 100)
-            ),
+            Some(p) => format!("restarted {}{}", view.label(), given::with_prompt(p)),
             None => format!("restarted {}", view.label()),
         };
         let e = by.event(Kind::Restarted, Some(Party::session(&view)), text);
@@ -5228,8 +5285,21 @@ impl Desk {
         decision: Decision,
         by: Option<By>,
     ) -> Result<SessionView, DeskError> {
+        self.decide_judged(id, approval, decision, by, None)
+    }
+
+    /// [`Self::decide`], refused when `approval` asks something else by now
+    /// than what was `judged`: Codex can ask it again with more to it.
+    pub fn decide_judged(
+        &self,
+        id: Uuid,
+        approval: Uuid,
+        decision: Decision,
+        by: Option<By>,
+        judged: Option<&crate::model::Request>,
+    ) -> Result<SessionView, DeskError> {
         let (closer, why) = answerer(by.as_ref());
-        let view = self.decide_now(id, approval, decision, by)?;
+        let view = self.decide_now(id, approval, decision, by, judged)?;
         let key = crate::open_item::approval_key(&id.to_string(), &approval.to_string());
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let d = self.clone();
@@ -5254,6 +5324,7 @@ impl Desk {
         approval: Uuid,
         decision: Decision,
         by: Option<By>,
+        judged: Option<&crate::model::Request>,
     ) -> Result<SessionView, DeskError> {
         if let Some(boss) = by
             .as_ref()
@@ -5279,7 +5350,7 @@ impl Desk {
             .get(&id)
             .is_some_and(|l| l.codex_asks.iter().any(|a| a.pending.id == approval));
         if codex {
-            return self.decide_codex(id, approval, decision, by);
+            return self.decide_codex(id, approval, decision, by, judged);
         }
         let codex_question = self.0.state.lock().live.get(&id).is_some_and(|l| {
             l.codex_question
@@ -5307,6 +5378,7 @@ impl Desk {
             if live.pending.as_ref().map(|p| p.id) != Some(approval) {
                 return Err(DeskError::Conflict(ALREADY_ANSWERED.into()));
             }
+            still_asks(live.pending.as_ref(), judged)?;
             if matches!(decision, Decision::AllowForSession | Decision::Cancel) {
                 return Err(DeskError::Invalid(
                     "only Codex's requests take that answer".into(),
@@ -5430,6 +5502,7 @@ impl Desk {
         approval: Uuid,
         decision: Decision,
         by: Option<By>,
+        judged: Option<&crate::model::Request>,
     ) -> Result<SessionView, DeskError> {
         // The boss of a session it runs, checked in `decide`; an unbound
         // boss answers Codex too, wherever it asks. A boss served from a
@@ -5465,6 +5538,7 @@ impl Desk {
                 ));
             }
             let asked = &live.codex_asks[at];
+            still_asks(Some(&asked.pending), judged)?;
             // A boss allows only what Desk saw whole: a request whose
             // command or changes it didn't see, or saw only in part, is the
             // person's to allow.
@@ -5669,6 +5743,27 @@ impl Desk {
     /// has its own. The text goes in without its control characters: one
     /// carrying ESC could end the paste and type keys into the terminal.
     pub(super) fn type_prompt(
+        &self,
+        id: Uuid,
+        text: &str,
+        by: Option<&By>,
+    ) -> Result<SessionView, DeskError> {
+        let given = Given::new(text, Giver::of(by));
+        let view = self.type_in(id, text, by)?;
+        // A marked one is kept with its mark.
+        if crate::line::opening_mark(text).is_none() {
+            self.gave(id, given);
+        }
+        Ok(view)
+    }
+
+    /// Keeps that `given` went into `id`, in the order of its other writes.
+    pub(super) fn gave(&self, id: Uuid, given: Given) {
+        let _ = self.0.persist.send(Persist::Given(id, Box::new(given)));
+    }
+
+    /// [`Self::type_prompt`], who gave it kept by its caller.
+    pub(super) fn type_in(
         &self,
         id: Uuid,
         text: &str,
@@ -5905,13 +6000,7 @@ impl Desk {
             Some(input) => format!("{} `{input}`", denied.name()),
             None => denied.name().to_string(),
         };
-        self.prompt(
-            id,
-            &format!(
-                "I allowed {what} for the rest of this session from Desk. Run it again exactly as before, then carry on."
-            ),
-            None,
-        )?;
+        self.prompt(id, &given::allowed(&what), None)?;
         let view = self.view(id)?;
         if let Some(by) = by {
             self.note(by.event(
@@ -9369,6 +9458,7 @@ impl Desk {
                             hop: 0,
                             preference: None,
                             outside: None,
+                            desks_words: false,
                         };
                         if let Err(e) = self.interrupt(id, Some(breaker)) {
                             tracing::warn!(%id, error = %e, "couldn't end a held Codex turn");
@@ -10153,6 +10243,8 @@ async fn persist_loop(
                 }
                 Ok(())
             }
+            Persist::Given(session, given) => store.put_given(session, &given).await,
+            Persist::Heard(session, digest, at) => store.given_heard(session, &digest, at).await,
             Persist::Asks(session, asks) => {
                 let put = store.put_open_asks(session, &asks).await;
                 match put {
@@ -12828,6 +12920,7 @@ mod tests {
                 hop: 0,
                 preference: None,
                 outside: None,
+                desks_words: false,
             };
             d.prompt_for(s.id, "run the deploy", scout.clone())
                 .await

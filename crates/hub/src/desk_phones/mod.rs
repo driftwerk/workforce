@@ -15,12 +15,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use uuid::Uuid;
+use workforce_common::settings::DeskPhonesConfig;
 use workforce_desk::crew::Crew;
 use workforce_desk::phone::{speaking, HoldsHub, Phone, PhoneRefused};
 use workforce_desk::providers::Accounts;
 use workforce_desk::realtime::Realtime;
 use workforce_desk::speech::Speech;
 use workforce_desk::{Authorize, Desk};
+use workforce_phone_link::shown_name;
 
 use crate::desk_floor::Sources;
 use crate::gateway::{resolve_caller_context, AuthFailure, CallerContext, GatewayState};
@@ -29,6 +31,7 @@ pub(crate) mod approvals;
 pub mod keys;
 pub(crate) mod link;
 mod owned;
+pub(crate) mod pairing;
 pub mod routes;
 mod say;
 #[cfg(test)]
@@ -53,6 +56,17 @@ pub struct DeskPhones {
     pub(crate) accounts: Arc<dyn Accounts>,
     pub(crate) crew: Arc<dyn Crew>,
     pub(crate) floor: Option<Sources>,
+    /// What this computer is called, as its phones show it.
+    pub(crate) computer: Option<String>,
+}
+
+/// What this computer is called: what its settings say, else what its system
+/// calls it, as Desk does.
+pub(crate) fn computer_name(config: &DeskPhonesConfig) -> Option<String> {
+    let system = [whoami::devicename, whoami::hostname];
+    let system = system.into_iter().filter_map(|name| name().ok());
+    let mut names = config.computer.clone().into_iter().chain(system);
+    names.find_map(|name| shown_name(&name).ok())
 }
 
 /// Whether a person holds this hub, as a phone of theirs goes by it.
@@ -66,12 +80,13 @@ impl DeskPhones {
     pub(crate) fn desk_routes(&self, auth: Arc<dyn Authorize>) -> Router {
         workforce_desk::router(
             self.desk.clone(),
-            auth,
+            Arc::clone(&auth),
             Arc::clone(&self.realtime),
             Arc::clone(&self.speech),
             Arc::clone(&self.accounts),
             Arc::clone(&self.crew),
         )
+        .merge(crate::desk_appearance::router(self.desk.clone(), auth))
     }
 
     /// The phone `id`, connected now, or why it isn't let in. Drop it, and
@@ -109,7 +124,7 @@ impl DeskPhones {
 
 /// Lets a request through to its route only as [`routes`] says, by what the
 /// phone may do now, without any credential it carries, and as that phone
-/// speaking.
+/// speaking; and its answer back only as the phone reads it.
 async fn checked(State(phone): State<Phone>, mut request: Request, next: Next) -> Response {
     let may = routes::may(request.method(), request.uri().path());
     if let Err(why) = lets(&phone, may).await {
@@ -127,7 +142,9 @@ async fn checked(State(phone): State<Phone>, mut request: Request, next: Next) -
     if let Err(why) = lets(&phone, may).await {
         return why.into_response();
     }
-    speaking(Some(phone.id()), next.run(request)).await
+    let path = request.uri().path().to_owned();
+    let answer = speaking(Some(phone.id()), next.run(request)).await;
+    phone.reads(&path, answer).await
 }
 
 /// Whether `phone` may ask now for what is marked `may`.

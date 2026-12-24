@@ -5,13 +5,14 @@
 use uuid::Uuid;
 use workforce_agent::runner::CURRENT_SESSION_ID;
 use workforce_common::session::{MessageRole, SessionMessage};
-use workforce_desk::phone::speaking;
-use workforce_desk::phone_store::NewPhone;
+use workforce_desk::crew::NeedsAct;
+use workforce_desk::open_item::{approval_key, NewItem, OpenKind};
+use workforce_desk::phone::{speaking, Phone, PhoneRefused};
+use workforce_desk::phone_store::testing::paired;
 use workforce_identity::types::{Identity, IdentityRole};
-use workforce_phone_link::{LinkKeys, Secret};
 
 use super::conversing::{conversing, with_stores, Boss};
-use super::decides_at_once::{asked, behavior};
+use super::decides_at_once::behavior;
 use super::plans::person_says;
 use super::*;
 use crate::approvals::resume::APPROVAL_DIRECTIVE;
@@ -27,19 +28,8 @@ pub(super) async fn phone_of(crew: &CrewHub, d: &Desk, may_run: bool) -> (String
     let people = crew.state.identity_store.as_ref().unwrap();
     people.create(&person).unwrap();
     let person = person.id.to_string();
-    let store = d.store();
-    let secret = Secret::generate();
-    let offer = store.phone_offer_put(&person, &secret).await.unwrap().id;
-    store.phone_offer_claim(offer).await.unwrap();
-    let new = NewPhone {
-        name: "Pocket".into(),
-        link_key: LinkKeys::generate().unwrap().public(),
-        approval_key: None,
-        pass: Secret::generate(),
-        may_run,
-    };
-    let phone = store.phone_pair(&person, offer, &new).await.unwrap();
-    (person, phone.unwrap().id)
+    let phone = paired(d.store(), &person, may_run).await;
+    (person, phone.id)
 }
 
 /// Whether the boss "desk" is kept from calling `tool` in a turn of
@@ -176,14 +166,9 @@ async fn a_classic_bosss_turn_is_held_to_its_phone_and_allows_only_what_the_phon
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
-        let (overseer, crew, d, _llm) = overseeing(
-            &base,
-            pool,
-            "ok",
-            "[oversight]\nenabled = true\nlevel = \"watch\"\n",
-            &[],
-        )
-        .await;
+        let d = desk_remembering(pool, &base).await;
+        let watches = "[oversight]\nenabled = true\nlevel = \"watch\"\n";
+        let (overseer, crew, d, _llm) = overseeing_on(&base, d, "ok", watches, &[], FAST).await;
         let (person, phone) = phone_of(&crew, &d, false).await;
         let mut dm = overseer
             .sessions
@@ -199,29 +184,70 @@ async fn a_classic_bosss_turn_is_held_to_its_phone_and_allows_only_what_the_phon
         assert!(!withheld(&crew, &dm.id, "crew.overview", json!({})));
 
         let s = new_session(&d, &base, "acme-web").await;
-        let waiting = asked(&hook_url(&base, s.id).await, "git push --force origin main");
-        let pending = eventually("the request", async || d.view(s.id).unwrap().pending).await;
-        let ask = json!({ "session_id": s.id, "approval_id": pending.id });
-        assert!(withheld(&crew, &dm.id, "crew.approve", ask.clone()));
-        assert!(!withheld(&crew, &dm.id, "crew.deny", ask.clone()));
-        d.store()
-            .phone_change(&person, phone, None, Some(true))
-            .await
+        d.boss_bounds_with(workforce_desk::charge::Bounds {
+            home: "/home/sam".into(),
+            ..Default::default()
+        });
+        let url = hook_url(&base, s.id).await;
+        let runs = async |may: bool| {
+            let change = d.store().phone_change(&person, phone, None, Some(may));
+            change.await.unwrap();
+        };
+        let holds: workforce_desk::phone::HoldsHub = Arc::new(|_: &str| Ok(true));
+        let connected = Phone::connect(d.clone(), phone, holds).await.unwrap();
+        for (input, refused) in [
+            (json!({ "command": "cargo test" }), None),
+            (
+                json!({ "command": "cargo test", "run_in_background": true }),
+                Some(PhoneRefused::NotShown),
+            ),
+            (
+                json!({ "command": "git push --force origin main" }),
+                Some(PhoneRefused::NeedsFaceId),
+            ),
+        ] {
+            let (url, body) = (
+                url.clone(),
+                json!({ "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                    "tool_input": input }),
+            );
+            let waiting = tokio::spawn(async move { hook(&url, body).await });
+            let pending = eventually("the request", async || d.view(s.id).unwrap().pending).await;
+            let ask = json!({ "session_id": s.id, "approval_id": pending.id });
+            let approve = || withheld(&crew, &dm.id, "crew.approve", ask.clone());
+            let judged = || {
+                CURRENT_SESSION_ID.sync_scope(dm.id.clone(), || {
+                    crew.phone_judged("desk", s.id, pending.id)
+                })
+            };
+            assert_eq!(approve(), refused.is_some(), "{input}");
+            match refused {
+                None => assert_eq!(judged(), Ok(pending.request.clone())),
+                Some(_) => assert!(judged().is_err(), "{input}"),
+            }
+            assert!(!withheld(&crew, &dm.id, "crew.deny", ask.clone()));
+
+            let mut item = NewItem::ask("desk", OpenKind::Ask, Some(s.id), "It waits on a request");
+            item.dedupe_key = approval_key(&s.id.to_string(), &pending.id.to_string());
+            let item = d.store().item_open(&item).await.unwrap().item().id;
+            let yes = NeedsAct::Answer("Yes, allow it".into());
+            let expected = refused.map_or(Ok(()), Err);
+            assert_eq!(crew.phone_may(&connected, item, &yes).await, expected);
+
+            runs(true).await;
+            assert!(!approve(), "{input}");
+            assert_eq!(judged(), Ok(None), "its boss reads it whole itself");
+            assert!(!start(&dm.id));
+            runs(false).await;
+            d.decide(
+                s.id,
+                pending.id,
+                workforce_desk::model::Decision::Deny,
+                Some(By::you()),
+            )
             .unwrap();
-        assert!(!withheld(&crew, &dm.id, "crew.approve", ask));
-        assert!(!start(&dm.id));
-        d.decide(
-            s.id,
-            pending.id,
-            workforce_desk::model::Decision::Deny,
-            Some(By::you()),
-        )
-        .unwrap();
-        assert_eq!(behavior(&waiting.await.unwrap()), "deny");
-        d.store()
-            .phone_change(&person, phone, None, Some(false))
-            .await
-            .unwrap();
+            assert_eq!(behavior(&waiting.await.unwrap()), "deny");
+        }
         crew.phone_turns.lock().clear();
         assert!(!start(&dm.id));
 
@@ -281,7 +307,7 @@ async fn a_classic_bosss_turn_is_held_to_its_phone_and_allows_only_what_the_phon
 /// unread by that turn, it is said in one of its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_from_a_phone_that_may_run_things_joins_the_running_turn() {
-    use workforce_desk::open_item::{ClosedBy, NewItem, OpenItem, OpenKind};
+    use workforce_desk::open_item::{ClosedBy, OpenItem};
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let on = "[oversight]\nenabled = true\n";

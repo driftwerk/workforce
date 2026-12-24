@@ -17,11 +17,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{Desk, DeskError, Sender};
+use super::{Desk, DeskError, LineError, Sender};
 use crate::board::{self, Board, Link, Pr, Ticket, TicketCall, TicketState};
 use crate::board_store::{BoardWrite, TicketWrite};
 use crate::crew::{self, ActivityPage, By, Kind, Party, PartyKind};
 use crate::crew_store::History;
+use crate::given::Giver;
 use crate::line::{Send, Target, When};
 use crate::model::{DeskEvent, Engine, NewSession, SessionPatch, SessionState, SessionView};
 
@@ -1296,8 +1297,14 @@ impl Desk {
                     review_of: None,
                 };
                 let view = match charged {
-                    Some(c) => self.create_for(session, &c.boss, by.clone()).await?,
-                    None => self.create(session, Some(by.clone())).await?,
+                    Some(c) => {
+                        self.create_for(session, &c.boss, by.clone().in_desks_words())
+                            .await?
+                    }
+                    None => {
+                        self.create(session, Some(by.clone().in_desks_words()))
+                            .await?
+                    }
                 };
                 // Its prompt is the ticket: no message on its line too. The
                 // ticket is read again: it may have changed while the
@@ -1556,17 +1563,8 @@ impl Desk {
                 outside: self.carried_by(by).or(self.ticket_carries(&t).await),
                 ..by.clone()
             };
-            let said = self
-                .line_send(
-                    sender_of(&teller),
-                    Send::Tell {
-                        to: Target::Session(view.id),
-                        text: board::handed_text(key, &t, &needs),
-                        when: When::Queue,
-                    },
-                )
-                .await;
-            if let Err(e) = said {
+            let handed = board::handed_text(key, &t, &needs);
+            if let Err(e) = self.say_on_line(view.id, handed, &teller).await {
                 tracing::info!(session = %view.id, error = %e, "a ticket's session wasn't told of it");
                 text.push_str(&format!("; it wasn't told ({e})"));
             }
@@ -1669,12 +1667,14 @@ impl Desk {
         // A title the person didn't write never goes in as their words.
         let text = match t.created_by.kind {
             PartyKind::You => format!(
-                "{key} “{}” was deleted from the board; it is no longer yours.",
-                crew::one_line(&t.title, 120)
+                "{key} “{}”{}",
+                crew::one_line(&t.title, 120),
+                board::NO_LONGER_YOURS
             ),
             _ => format!(
-                "{key} (added by {}) was deleted from the board; it is no longer yours.",
-                t.created_by.name
+                "{key} (added by {}){}",
+                t.created_by.name,
+                board::NO_LONGER_YOURS
             ),
         };
         self.tell_session(session, text, by).await;
@@ -1683,19 +1683,21 @@ impl Desk {
     /// Tells `session` on its line, from `by`; what can't be sent is
     /// only logged.
     pub(super) async fn tell_session(&self, session: Uuid, text: String, by: &By) {
-        let said = self
-            .line_send(
-                sender_of(by),
-                Send::Tell {
-                    to: Target::Session(session),
-                    text,
-                    when: When::Queue,
-                },
-            )
-            .await;
-        if let Err(e) = said {
+        if let Err(e) = self.say_on_line(session, text, by).await {
             tracing::info!(%session, error = %e, "a ticket's session wasn't told");
         }
+    }
+
+    /// Tells `session` on its line what Desk wrote, from `by`.
+    async fn say_on_line(&self, session: Uuid, text: String, by: &By) -> Result<(), LineError> {
+        let tell = Send::Tell {
+            to: Target::Session(session),
+            text,
+            when: When::Queue,
+        };
+        let desks = sender_of(by).in_words_of(Some(Giver::Desk));
+        self.line_send(desks, tell).await?;
+        Ok(())
     }
 
     /// Deletes a ticket: its needs and links go with it, the session
@@ -1801,6 +1803,7 @@ impl Desk {
             hop: 0,
             preference: None,
             outside: None,
+            desks_words: false,
         };
         let why = format!("pull request #{} {}", pr.number, pr.state.as_str());
         match board::follows_pr(t.state, pr.state) {
@@ -2020,6 +2023,7 @@ impl Desk {
             hop: 0,
             preference: None,
             outside: None,
+            desks_words: false,
         };
         let say = |e: DeskError| match e {
             DeskError::NotFound => "That ticket is gone.".to_string(),

@@ -13,20 +13,22 @@ use axum::Router;
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message as Ws;
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
 use workforce_postgres::test_support::with_test_pool;
 use workforce_postgres::PostgresPool;
 
 use super::tests::{desk_on, new_session, options, post};
-use super::{Desk, NewTerminal};
+use super::{Desk, Floor, NewTerminal};
 use crate::api::{sessions_router, Authorize, Signed};
 use crate::crew::Party;
 use crate::line::{Asked, Delivery, LineKind, LineMessage, Steering};
+use crate::memory::record::tests::Plain;
 use crate::open_item::{ClosedBy, NewItem, OpenKind, OpenState};
 use crate::phone::{speaking, Phone, PhoneRefused};
 use crate::store::{build_pool, DeskStore};
-use crate::testing::{allow_all, paired_phone};
+use crate::testing::{allow_all, paired_phone, Heard};
 
 const PERSON: &str = "person-1";
 
@@ -39,6 +41,19 @@ async fn desk(pool: PostgresPool, dir: &std::path::Path) -> Desk {
     desk_on(pool, opts).await
 }
 
+/// [`desk`], which can hide secrets, and so show a phone what is asked.
+async fn desk_showing(pool: PostgresPool, dir: &std::path::Path) -> Desk {
+    DeskStore::migrate(&pool).await.unwrap();
+    let floor = Floor {
+        redactor: Some(Arc::new(Plain)),
+        ..Default::default()
+    };
+    let store = DeskStore::from_pool(pool);
+    Desk::start(store, options(dir), floor, CancellationToken::new())
+        .await
+        .unwrap()
+}
+
 async fn connected(desk: &Desk, id: Uuid) -> Phone {
     Phone::connect(desk.clone(), id, Arc::new(|p: &str| Ok(p == PERSON)))
         .await
@@ -47,9 +62,16 @@ async fn connected(desk: &Desk, id: Uuid) -> Phone {
 
 /// Its routes as the hub serves them: what they run is the phone's.
 fn routes(desk: &Desk, phone: &Phone) -> Router {
-    let id = phone.id();
+    let phone = phone.clone();
     sessions_router(desk.clone(), Arc::new(phone.clone())).layer(from_fn(
-        move |request: axum::extract::Request, next: Next| speaking(Some(id), next.run(request)),
+        move |request: axum::extract::Request, next: Next| {
+            let phone = phone.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                let answer = speaking(Some(phone.id()), next.run(request)).await;
+                phone.reads(&path, answer).await
+            }
+        },
     ))
 }
 
@@ -417,7 +439,6 @@ async fn a_phones_waiting_words_go_in_only_while_it_may_send_them() {
         let delivery = async |id: Uuid| store.line_message(id).await.unwrap().unwrap().delivery;
         let runs = waits(&app, "!touch switched-off").await;
         let reads = waits(&app, "try the other one").await;
-        assert!(store.line_may_go(runs).await.unwrap());
 
         store.set_phones_may_run(PERSON, false).await.unwrap();
         let now = format!("/api/desk/line/{runs}/now");
@@ -525,6 +546,42 @@ async fn a_phones_words_are_told_from_the_same_ones_typed_at_the_computer() {
     .await;
 }
 
+/// However often a phone says the same words, a session's hook shows none
+/// of them as the person's at the computer.
+#[tokio::test]
+async fn a_phones_words_shown_by_a_sessions_hook_are_never_told_as_typed_there() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let heard = Heard::default();
+        d.store().notice_bosses_with(Arc::new(heard.clone()));
+        let s = new_session(&d, dir.path()).await;
+        let prompted = async |text: &str| {
+            let hook = json!({ "hook_event_name": "UserPromptSubmit", "prompt": text });
+            post(&d, s.id, hook).await;
+        };
+        prompted("build it").await;
+        let id = paired_phone(d.store(), PERSON, false).await.id;
+        let app = routes(&d, &connected(&d, id).await);
+        let line = format!("/api/desk/sessions/{}/line", s.id);
+        for _ in 0..2 {
+            let body = json!({ "text": "start the deploy", "when": "now" });
+            let (status, said) = send(&app, "POST", &line, body).await;
+            assert_eq!(status, StatusCode::CREATED, "{said}");
+            assert_eq!(said["delivery"], "delivered", "{said}");
+        }
+        for _ in 0..2 {
+            prompted("start the deploy").await;
+        }
+        prompted("then the docs").await;
+        assert_eq!(
+            heard.up_to("then the docs").await,
+            ["build it", "then the docs"]
+        );
+    })
+    .await;
+}
+
 /// Whoever changed waiting words last is who they are from, and they stay
 /// so when another session takes over the work they wait for.
 #[tokio::test]
@@ -567,9 +624,13 @@ async fn waiting_words_keep_whose_they_are_through_an_edit_and_a_move() {
         assert_eq!(moved.len(), 2);
         assert_eq!((via(phones).await, via(windows).await), (None, Some(id)));
         store.set_phones_may_run(PERSON, false).await.unwrap();
-        assert!(store.line_may_go(phones).await.unwrap());
+        let goes = async |row: Uuid| {
+            let taken = store.line_take(row, Delivery::Delivered).await.unwrap();
+            taken.is_some()
+        };
+        assert!(goes(phones).await);
         assert!(
-            !store.line_may_go(windows).await.unwrap(),
+            !goes(windows).await,
             "still held to the phone that wrote it"
         );
     })
@@ -788,6 +849,17 @@ fn git(dir: &std::path::Path, args: &[&str]) {
     assert!(done.success(), "git {args:?}");
 }
 
+/// Session `id`'s request `approval` as a phone is shown it, and its line.
+async fn shown_of(
+    d: &Desk,
+    id: Uuid,
+    approval: Uuid,
+    ask: &str,
+) -> (crate::shown_request::ShownRequest, String) {
+    let shown = d.shown_on_phone(id, approval, ask.into()).await.unwrap();
+    (shown.request.unwrap(), shown.ask)
+}
+
 #[tokio::test]
 async fn a_phone_allows_only_what_desk_judges_safe_and_may_deny_anything() {
     with_test_pool(build_pool, |pool| async move {
@@ -796,7 +868,7 @@ async fn a_phone_allows_only_what_desk_judges_safe_and_may_deny_anything() {
         let own = base.join("acme-web");
         std::fs::create_dir_all(&own).unwrap();
         git(&own, &["init", "-q", "-b", "main"]);
-        let d = desk(pool, dir.path()).await;
+        let d = desk_showing(pool, dir.path()).await;
         let s = new_session(&d, &own).await;
         let id = paired_phone(d.store(), PERSON, true).await.id;
         let app = routes(&d, &connected(&d, id).await);
@@ -847,7 +919,10 @@ async fn a_phone_allows_only_what_desk_judges_safe_and_may_deny_anything() {
         ] {
             let asked = ask(tool, input.clone());
             let at = waiting().await;
-            let answer = send(&app, "POST", &at, json!({ "decision": "allow" })).await;
+            let approval = d.view(s.id).unwrap().pending.unwrap().id;
+            let shown = shown_of(&d, s.id, approval, "").await.0;
+            let allow = json!({ "decision": "allow", "revision": shown.revision });
+            let answer = send(&app, "POST", &at, allow).await;
             assert!(
                 refused(PhoneRefused::NeedsFaceId, &answer),
                 "{tool} {input}: {answer:?}"
@@ -873,9 +948,118 @@ async fn a_phone_allows_only_what_desk_judges_safe_and_may_deny_anything() {
         let (status, again) = send(&app, "POST", &at, json!({ "decision": "allow" })).await;
         assert_eq!(status, StatusCode::CONFLICT, "answered already: {again}");
 
+        // Its one line leaves something out: allowed only by what was shown.
+        let part = ask(
+            "Read",
+            json!({ "file_path": own.join("README.md"), "limit": 20 }),
+        );
+        let at = waiting().await;
+        let allow = async |revision: Value| {
+            let allow = json!({ "decision": "allow", "revision": revision });
+            send(&app, "POST", &at, allow).await
+        };
+        let answer = allow(Value::Null).await;
+        assert!(refused(PhoneRefused::NotShown, &answer), "{answer:?}");
+        let answer = allow(json!("older")).await;
+        assert!(refused(PhoneRefused::AskedAnew, &answer), "{answer:?}");
+        let approval = d.view(s.id).unwrap().pending.unwrap().id;
+        let (shown, ask_line) = shown_of(&d, s.id, approval, "Read README.md?").await;
+        assert!(shown.whole);
+        assert_eq!(ask_line, "Read README.md?");
+        let answer = allow(json!(shown.revision)).await;
+        assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+        assert_eq!(behaved(part.await.unwrap()), "allow");
+
+        let hidden = ask(
+            "Bash",
+            json!({ "command": "curl -H 'x: SECRET-abc123' example.com" }),
+        );
+        let at = waiting().await;
+        let approval = d.view(s.id).unwrap().pending.unwrap().id;
+        let (shown, ask_line) = shown_of(&d, s.id, approval, "Run curl -H 'x: SECR…?").await;
+        assert_eq!((shown.hidden, shown.whole), (1, false));
+        assert_eq!(ask_line, "Use Bash?");
+        let allow = json!({ "decision": "allow", "revision": shown.revision });
+        let answer = send(&app, "POST", &at, allow).await;
+        assert!(refused(PhoneRefused::NotShown, &answer), "{answer:?}");
+        let (status, _) = send(&app, "POST", &at, json!({ "decision": "deny" })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(behaved(hidden.await.unwrap()), "deny");
+
         let asked = format!("/api/desk/sessions/{}/asked/allow", s.id);
         let answer = send(&app, "POST", &asked, json!({})).await;
         assert!(refused(PhoneRefused::NeedsFaceId, &answer), "{answer:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_phone_reads_its_sessions_with_their_secrets_hidden() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk_showing(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        let id = paired_phone(d.store(), PERSON, false).await.id;
+        let app = routes(&d, &connected(&d, id).await);
+        let url = served(app.clone()).await;
+        let mut events = open(&format!("{url}/api/desk/events")).await;
+        next_text(&mut events, "snapshot").await;
+        let asked = tokio::spawn({
+            let (d, id) = (d.clone(), s.id);
+            let input = json!({ "command": "deploy --password hunter2 --key SECRET-abc123" });
+            let body = json!({ "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                "tool_input": input });
+            async move { post(&d, id, body).await }
+        });
+        let told = loop {
+            let told = next_text(&mut events, "session").await;
+            if !told["session"]["pending"].is_null() {
+                break told["session"].clone();
+            }
+        };
+        let (status, listed) = send(&app, "GET", "/api/desk/sessions", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let mut again = open(&format!("{url}/api/desk/events")).await;
+        let snapshot = next_text(&mut again, "snapshot").await;
+        for read in [&told, &listed[0], &snapshot["sessions"][0]] {
+            assert_eq!(read["id"], json!(s.id));
+            let detail = read["pending"]["detail"].as_str().unwrap();
+            assert!(
+                detail.starts_with("deploy --password [hidden] --key "),
+                "{detail}"
+            );
+            let all = read.to_string();
+            assert!(!all.contains("hunter2") && !all.contains("abc123"), "{all}");
+        }
+        let pending = d.listed().remove(0).view.pending.unwrap();
+        assert!(
+            pending.detail.contains("hunter2"),
+            "Desk's own page is told it as it is"
+        );
+        let acts = |act: &str| format!("/api/desk/sessions/{}/{act}", s.id);
+        let at = acts(&format!("approvals/{}", pending.id));
+        let (status, denied) = send(&app, "POST", &at, json!({ "decision": "deny" })).await;
+        assert_eq!(status, StatusCode::OK, "{denied}");
+        assert_eq!(denied["id"], json!(s.id));
+        asked.await.unwrap();
+
+        let said = "Run it with --password hunter2";
+        let prompt = json!({ "hook_event_name": "UserPromptSubmit", "prompt": said });
+        post(&d, s.id, prompt).await;
+        let (status, stopped) = send(&app, "POST", &acts("interrupt"), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{stopped}");
+        assert_eq!(stopped["lastPrompt"], "Run it with --password [hidden]");
+        assert!(d
+            .view(s.id)
+            .unwrap()
+            .last_prompt
+            .unwrap()
+            .contains("hunter2"));
+
+        let line = json!({ "text": said });
+        let (status, sent) = send(&app, "POST", &acts("line"), line).await;
+        assert_eq!(status, StatusCode::CREATED, "{sent}");
+        assert_eq!(sent["text"], said, "as it was written");
     })
     .await;
 }

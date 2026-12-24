@@ -24,7 +24,7 @@ use crate::board::{self, Board, Link, Ticket, TicketState, RANK_STEP};
 use crate::board_store::TicketWrite;
 use crate::crew::{self, By, Kind, Party, PartyKind};
 use crate::engine::{Engine, View};
-use crate::floor::{Answer, DecideRef, Need, NeedKind, Place, Who};
+use crate::floor::{Answer, DecideRef, Need, NeedKind, Place, PlanAsk, Who};
 use crate::goal::{self, GoalResult, Met};
 use crate::model::{DeskEvent, NewSession, SessionState, SessionView};
 use crate::plan::{
@@ -764,8 +764,9 @@ impl Desk {
         }
         let summary = self.0.store.revision(p.id, p.revision).await.ok().flatten();
         let boss = self.plan_boss_name(p);
-        let (ask, why) = match p.approved_revision {
+        let (plan, ask, why) = match p.approved_revision {
             _ if failing && !p.awaiting() => (
+                PlanAsk::Paused,
                 format!(
                     "{boss}'s plan is paused: {}",
                     p.paused_why
@@ -775,10 +776,12 @@ impl Desk {
                 Some("Continue tries it again; or edit or drop the ticket first.".into()),
             ),
             None => (
+                PlanAsk::New,
                 format!("Approve {boss}'s plan: {}", crew::one_line(&p.goal, 160)),
                 summary.as_ref().map(|r| plan_why(&r.snapshot, p.parallel)),
             ),
             Some(_) => (
+                PlanAsk::Change,
                 format!(
                     "Plan change: {}",
                     summary
@@ -791,29 +794,29 @@ impl Desk {
             ),
         };
         let need = Need {
-            id: format!("plan:{}", p.id),
-            kind: NeedKind::Approval,
-            who: Who {
-                kind: PartyKind::Manager,
-                id: p.boss.clone(),
-                name: boss,
-                engine: None,
-            },
-            ask,
             why,
-            options: None,
-            chose: None,
-            since: summary.map_or(p.updated_at, |r| r.at),
-            place: Place::Dm,
-            answer: Answer::Decide {
-                at: DecideRef::Plan {
-                    plan: p.id,
-                    revision: p.revision,
-                },
-            },
             // Its plan's group, whoever its boss is now.
             group: p.group.clone(),
-            boss: None,
+            plan: Some(plan),
+            ..Need::new(
+                format!("plan:{}", p.id),
+                NeedKind::Approval,
+                Who {
+                    kind: PartyKind::Manager,
+                    id: p.boss.clone(),
+                    name: boss,
+                    engine: None,
+                },
+                ask,
+                summary.map_or(p.updated_at, |r| r.at),
+                Place::Dm,
+                Answer::Decide {
+                    at: DecideRef::Plan {
+                        plan: p.id,
+                        revision: p.revision,
+                    },
+                },
+            )
         };
         self.0.boss_plans.lock().awaiting.insert(p.id, need);
     }
@@ -4106,7 +4109,7 @@ impl Desk {
         };
         let by = By {
             outside: self.carried_by(by).or(self.ticket_carries(t).await),
-            ..by.clone()
+            ..by.clone().in_desks_words()
         };
         self.create_for_as(session, new, boss, by).await
     }

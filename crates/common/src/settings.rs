@@ -904,10 +904,15 @@ pub struct DeskPhonesConfig {
     /// The relay this hub and its phones meet at, as its `https` address
     /// (`https://relay.example.com`). It moves their encrypted messages and
     /// can't read them. A phone keeps the address it was paired with, so one
-    /// paired through another relay is paired again. Unset: no phone reaches
-    /// this hub, and nothing is dialed.
+    /// paired through another relay is paired again. Desk's Settings may name
+    /// another, or none. Unset there and here: no phone reaches this hub, and
+    /// nothing is dialed.
     #[serde(default)]
     pub relay: Option<String>,
+    /// What this computer is called, as its phones show it. Unset: what its
+    /// system calls it, which for a hub in a container says nothing.
+    #[serde(default)]
+    pub computer: Option<String>,
 }
 
 /// `[desk.knows]`: how Desk sends each agent what its rule covers.

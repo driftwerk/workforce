@@ -1203,6 +1203,9 @@ pub enum DeskSignal {
     /// One of the person's talks between agents, or their OKs for them,
     /// changed: their Desks read their talks again.
     Talks,
+    /// The theme the person's Desk is drawn in changed: their phones read it
+    /// again.
+    Appearance,
 }
 
 impl DeskSignal {
@@ -1218,6 +1221,7 @@ impl DeskSignal {
             Self::Calendars => "calendars_changed",
             Self::Pipelines => "pipelines_changed",
             Self::Talks => "talks_changed",
+            Self::Appearance => "appearance_changed",
         }
     }
 
@@ -1233,6 +1237,7 @@ impl DeskSignal {
             Self::Calendars => "desk.calendars",
             Self::Pipelines => "desk.pipelines",
             Self::Talks => "desk.talks",
+            Self::Appearance => "desk.appearance",
         }
     }
 
@@ -1268,6 +1273,7 @@ impl DeskSignal {
             Self::Calendars,
             Self::Pipelines,
             Self::Talks,
+            Self::Appearance,
         ]
         .into_iter()
         .find(|s| s.frame() == frame)

@@ -14,7 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use workforce_common::channels::desk::{DeskPlace, DeskSpeaker, DeskTurnContext};
@@ -27,15 +27,18 @@ use workforce_desk::engine::{Engine, SignIns};
 use workforce_desk::floor::{
     self, Answer, DecideRef, Need, NeedKind, Place, Scope, Subject, Turn, Who,
 };
+use workforce_desk::memory::Redactor;
 use workforce_desk::model::Decision;
-use workforce_desk::phone::Phone;
+use workforce_desk::phone::{Phone, PhoneRefused};
+use workforce_desk::shown_request::{hide_in, hide_in_detail};
 use workforce_desk::{Desk, DeskError};
 use workforce_identity::store::IdentityStore;
 
 use crate::approvals::resume::APPROVAL_DIRECTIVE;
 use crate::approvals::{PendingApproval, PendingApprovalStore};
 use crate::desk_crew::CHECK_IN;
-use crate::desk_phones::{approvals::may_decide, caller_of};
+use crate::desk_phones::approvals::{foretold, may_decide};
+use crate::desk_phones::caller_of;
 use crate::floor::plan_reads::{PlanReads, Readings};
 use crate::floor::Installed;
 use crate::gateway::{owns_session, AuthFailure, CallerContext, GatewayState};
@@ -422,23 +425,21 @@ fn routed_need(
         ),
     };
     Need {
-        id,
-        kind: NeedKind::Approval,
-        who: Who {
-            kind: PartyKind::Agent,
-            id: row.agent_id.clone(),
-            name,
-            engine: None,
-        },
-        ask,
         why: on_its_own_why(store, row),
-        options: None,
-        chose: None,
-        since: row.created_at,
-        place,
-        answer: Answer::Decide { at },
-        group: None,
-        boss: None,
+        ..Need::new(
+            id,
+            NeedKind::Approval,
+            Who {
+                kind: PartyKind::Agent,
+                id: row.agent_id.clone(),
+                name,
+                engine: None,
+            },
+            ask,
+            row.created_at,
+            place,
+            Answer::Decide { at },
+        )
     }
 }
 
@@ -540,30 +541,25 @@ pub(crate) fn config_need(
              {changed} Deny keeps the saved one.{wait}"
         )
     };
-    Need {
-        id: format!("config:{agent_id}:{}", elsewhere.hash),
-        kind: NeedKind::Approval,
-        who: Who {
+    Need::new(
+        format!("config:{agent_id}:{}", elsewhere.hash),
+        NeedKind::Approval,
+        Who {
             kind: PartyKind::Agent,
             id: agent_id.to_string(),
             name,
             engine: None,
         },
         ask,
-        why: None,
-        options: None,
-        chose: None,
         since,
-        place: Place::Dm,
-        answer: Answer::Decide {
+        Place::Dm,
+        Answer::Decide {
             at: DecideRef::Config {
                 agent_id: agent_id.to_string(),
                 hash: elsewhere.hash.clone(),
             },
         },
-        group: None,
-        boss: None,
-    }
+    )
 }
 
 /// The changes made to agents' settings files outside the hub, for the
@@ -861,6 +857,27 @@ impl<'a> PersonFloor<'a> {
     pub(crate) async fn usage(&self, now: DateTime<Utc>) -> eyre::Result<UsageView> {
         usage_for(self.state, &self.sources, &self.caller, now).await
     }
+
+    /// Each lane of their work since the earliest midnight anywhere, as the
+    /// Floor's Today reads it.
+    pub(crate) async fn lanes(&self, now: DateTime<Utc>) -> eyre::Result<Vec<floor::Lane>> {
+        Ok(view_of(
+            self.state,
+            &self.sources,
+            &self.caller,
+            now - DAY_REACH,
+            now,
+        )
+        .await?
+        .lanes)
+    }
+
+    /// The hub's Desk, when this is the person who holds it: what its
+    /// Activity log is read through, as `/api/desk/activity` admits only
+    /// them.
+    pub(crate) fn desk(&self) -> Option<Desk> {
+        (self.sources.desk)().filter(|_| self.caller.personal)
+    }
 }
 
 #[derive(Deserialize)]
@@ -871,7 +888,7 @@ struct FloorQuery {
 
 /// How far before now the person's day may start: a midnight in any
 /// timezone, an hour longer on a day DST ends.
-const DAY_REACH: Duration = Duration::hours(25);
+pub(crate) const DAY_REACH: Duration = Duration::hours(25);
 
 /// How far the clock of the Desk that names the day may be from the hub's.
 const CLOCK_SKEW: Duration = Duration::minutes(5);
@@ -899,11 +916,50 @@ async fn floor_view(State(r): S, headers: HeaderMap, Query(q): Query<FloorQuery>
             .gists
             .summary(&caller.scope(), happening, now)
             .await;
-        eyre::Ok(view)
+        if r.phone.is_none() {
+            return Ok(Json(view).into_response());
+        }
+        let desk = (sources.desk)();
+        view.needs = foretold(&r.state.registry, desk.as_ref(), view.needs).await;
+        let told = tokio::task::spawn_blocking(move || {
+            let mut view = serde_json::to_value(view)?;
+            hide_in_floor(&mut view, desk.as_ref().and_then(Desk::redactor));
+            eyre::Ok(Json(view).into_response())
+        });
+        told.await?
     };
-    match read.await {
-        Ok(view) => Json(view).into_response(),
-        Err(e) => failed(e),
+    let read: eyre::Result<Response> = read.await;
+    read.unwrap_or_else(failed)
+}
+
+/// Hides the secrets in a floor's `view`: in what its sessions are called and
+/// say, in its summary, and in its plans. What an agent asks stays as its own
+/// approvals show it.
+fn hide_in_floor(view: &mut Value, redactor: Option<&dyn Redactor>) {
+    let hide = |of: &mut Value, said: &[&str]| {
+        for said in said {
+            if let Some(said) = of.pointer_mut(said) {
+                hide_in(said, redactor);
+            }
+        }
+    };
+    hide(view, &["/summary/text"]);
+    for list in ["needs", "wentAhead", "working", "done", "lanes", "plans"] {
+        let items = view.get_mut(list).and_then(Value::as_array_mut);
+        for item in items.into_iter().flatten() {
+            if list == "plans" {
+                hide(item, &["/goal", "/pausedWhy"]);
+            } else if item["who"]["kind"] == "session" {
+                // What a session needs may be a request's detail.
+                match item.get_mut("ask") {
+                    Some(ask) if list == "needs" => hide_in_detail(ask, redactor),
+                    Some(ask) => hide_in(ask, redactor),
+                    None => {}
+                }
+                let said = ["/who/name", "/why", "/options", "/chose", "/what", "/gist"];
+                hide(item, &said);
+            }
+        }
     }
 }
 
@@ -998,10 +1054,47 @@ pub(crate) enum Unanswered {
     Unloadable(crate::workspace_admission::ConfigRefusal),
     /// Not an answer it takes.
     NotOffered,
+    /// It asks something else now than what was judged.
+    AskedAnew,
+}
+
+/// Answers the request of a session `at` names with `choice`, while it still
+/// asks what was `judged`.
+fn answer_session(
+    sources: &Sources,
+    caller: &FloorCaller,
+    at: &DecideRef,
+    choice: Choice,
+    judged: Option<&workforce_desk::model::Request>,
+) -> eyre::Result<Result<(), Unanswered>> {
+    if !caller.personal {
+        return Ok(Err(Unanswered::NotYours));
+    }
+    if matches!(at, DecideRef::Session { .. }) && choice.permission().is_none() {
+        return Ok(Err(Unanswered::NotOffered));
+    }
+    let Some(((session, approval, _), desk)) = at.of_session().zip((sources.desk)()) else {
+        return Ok(Err(Unanswered::Unknown));
+    };
+    match desk.decide_judged(
+        session,
+        approval,
+        choice.decision(),
+        Some(By::you()),
+        judged,
+    ) {
+        Ok(_) => Ok(Ok(())),
+        Err(DeskError::NotFound) => Ok(Err(Unanswered::Unknown)),
+        Err(DeskError::AskedAnew) => Ok(Err(Unanswered::AskedAnew)),
+        Err(DeskError::Conflict(_)) => Ok(Err(Unanswered::AlreadyAnswered)),
+        Err(DeskError::Invalid(_)) => Ok(Err(Unanswered::NotOffered)),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Answers the need `at` points to with `choice`, as `caller`, through the
-/// function that answers it everywhere else.
+/// function that answers it everywhere else; a session's request only while
+/// it still asks what was `judged`, when that is said.
 pub(crate) async fn answer(
     state: &GatewayState,
     sources: &Sources,
@@ -1009,6 +1102,7 @@ pub(crate) async fn answer(
     at: &DecideRef,
     choice: Choice,
     budget: Option<Option<workforce_desk::plan::PlanBudget>>,
+    judged: Option<&workforce_desk::model::Request>,
 ) -> eyre::Result<Result<(), Unanswered>> {
     // Only a plan's approval takes a budget.
     if budget.is_some() && !(matches!(at, DecideRef::Plan { .. }) && choice == Choice::Allow) {
@@ -1094,36 +1188,8 @@ pub(crate) async fn answer(
             }
         }
         DecideRef::Other => Ok(Err(Unanswered::Unknown)),
-        DecideRef::Session {
-            session_id,
-            approval_id,
-        }
-        | DecideRef::Codex {
-            session_id,
-            approval_id,
-            ..
-        } => {
-            if !caller.personal {
-                return Ok(Err(Unanswered::NotYours));
-            }
-            if matches!(at, DecideRef::Session { .. }) && choice.permission().is_none() {
-                return Ok(Err(Unanswered::NotOffered));
-            }
-            let Some(desk) = (sources.desk)() else {
-                return Ok(Err(Unanswered::Unknown));
-            };
-            match desk.decide(
-                *session_id,
-                *approval_id,
-                choice.decision(),
-                Some(By::you()),
-            ) {
-                Ok(_) => Ok(Ok(())),
-                Err(DeskError::NotFound) => Ok(Err(Unanswered::Unknown)),
-                Err(DeskError::Conflict(_)) => Ok(Err(Unanswered::AlreadyAnswered)),
-                Err(DeskError::Invalid(_)) => Ok(Err(Unanswered::NotOffered)),
-                Err(e) => Err(e.into()),
-            }
+        DecideRef::Session { .. } | DecideRef::Codex { .. } => {
+            answer_session(sources, caller, at, choice, judged)
         }
         DecideRef::Breaker { subject } => {
             // The person's alone: no agent or overseer path reaches here.
@@ -1229,33 +1295,39 @@ async fn decide(
         Ok(found) => found,
         Err(refused) => return refused,
     };
-    if r.phone.is_some() {
+    let judged = if r.phone.is_some() {
         let desk = (sources.desk)();
         match may_decide(&r.state.registry, desk.as_ref(), &body.at, body.choice).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(judged)) => judged,
             Ok(Err(refused)) => return refused.into_response(),
             Err(_) => return refusal(StatusCode::CONFLICT, "already_answered"),
         }
-    }
-    match answer(
+    } else {
+        None
+    };
+    let answered = answer(
         &r.state,
         &sources,
         &caller,
         &body.at,
         body.choice,
         body.budget,
+        judged.as_ref(),
     )
-    .await
-    {
-        // A plan's card reads the plan as it is now.
+    .await;
+    match answered {
+        // A plan's card reads the plan as it is now; a phone isn't sent it.
         Ok(Ok(())) => match (&body.at, (sources.desk)()) {
-            (DecideRef::Plan { plan, .. }, Some(desk)) => match desk.plan(*plan).await {
-                Ok(detail) => Json(detail).into_response(),
-                Err(e) => failed(e.into()),
-            },
+            (DecideRef::Plan { plan, .. }, Some(desk)) if r.phone.is_none() => {
+                match desk.plan(*plan).await {
+                    Ok(detail) => Json(detail).into_response(),
+                    Err(e) => failed(e.into()),
+                }
+            }
             _ => StatusCode::NO_CONTENT.into_response(),
         },
         Ok(Err(Unanswered::AlreadyAnswered)) => refusal(StatusCode::CONFLICT, "already_answered"),
+        Ok(Err(Unanswered::AskedAnew)) => PhoneRefused::AskedAnew.into_response(),
         Ok(Err(Unanswered::NotYours)) => refusal(StatusCode::FORBIDDEN, "not_yours"),
         Ok(Err(Unanswered::Unknown)) => refusal(StatusCode::NOT_FOUND, "unknown"),
         Ok(Err(Unanswered::Unloadable(why))) => {
@@ -2258,5 +2330,49 @@ mod tests {
         };
         let ask = config_need("allan", "Allan".into(), &removed, since).ask;
         assert!(ask.contains("removed"), "{ask}");
+    }
+
+    #[test]
+    fn a_phones_floor_hides_its_secrets_and_leaves_agents_asks() {
+        let said = "deploy --password hunter2";
+        let of = |kind: &str| {
+            json!({
+                "id": said, "who": { "kind": kind, "id": said, "name": said }, "ask": said,
+                "why": said, "options": [said], "what": said, "gist": { "now": said },
+            })
+        };
+        let floor = json!({
+            "needs": [of("session"), of("agent")],
+            "working": [of("session")],
+            "lanes": [{ "who": { "kind": "session", "id": said, "name": said }, "spans": [] }],
+            "plans": [{ "id": said, "goal": said, "pausedWhy": said }],
+            "summary": { "text": said },
+        });
+        let mut told = floor.clone();
+        hide_in_floor(&mut told, None);
+        let hidden = "deploy --password [hidden]";
+        for of_session in [&told["needs"][0], &told["working"][0]] {
+            for text in ["ask", "why", "what"] {
+                assert_eq!(of_session[text], hidden);
+            }
+            assert_eq!(of_session["options"], json!([hidden]));
+            assert_eq!(of_session["gist"]["now"], hidden);
+            assert_eq!(of_session["who"]["name"], hidden);
+            for id in [&of_session["id"], &of_session["who"]["id"]] {
+                assert_eq!(id, said, "what it is told apart by");
+            }
+        }
+        assert_eq!(told["lanes"][0]["who"]["name"], hidden);
+        assert_eq!(told["summary"]["text"], hidden);
+        let plan = json!({ "id": said, "goal": hidden, "pausedWhy": hidden });
+        assert_eq!(told["plans"][0], plan);
+        assert_eq!(told["needs"][1], floor["needs"][1]);
+        assert!(told.get("done").is_none());
+
+        let asks = json!([{ "who": { "kind": "session" }, "ask": "Token: a b" }]);
+        let mut told = json!({ "needs": asks, "wentAhead": asks });
+        hide_in_floor(&mut told, None);
+        assert_eq!(told["needs"][0]["ask"], "Token: [hidden]");
+        assert_eq!(told["wentAhead"][0]["ask"], "Token: a b");
     }
 }
