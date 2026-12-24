@@ -80,6 +80,7 @@ mod needs_nudge;
 mod needs_phone;
 mod needs_roundup;
 mod needs_sources;
+mod needs_talks;
 mod needs_you;
 mod notifications;
 mod observe;

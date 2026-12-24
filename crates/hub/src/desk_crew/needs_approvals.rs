@@ -2,8 +2,9 @@
 //! card of an agent's grouped asks that waits on them, and each plan
 //! revision that waits on their go-ahead, is an item, kept in step with
 //! what waits from Postgres alone, so it holds however many replicas look
-//! and however the thing moved. The person's answer to one is its
-//! decision, given as theirs.
+//! and however the thing moved. Requests to talk join them
+//! ([`super::needs_talks`]). The person's answer to one is its decision,
+//! given as theirs.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use workforce_desk::crew::{By, ItemRefused};
 use workforce_desk::floor::{Answer, DecideRef};
 use workforce_desk::needs_you::approvals::{
     card_item, card_settled, decided_only, plan_item, plan_settled, Asked, CardAsks, CardRef,
-    Decided, PlanRef, Verdict, CARD_KEY, GRANT_REFUSAL, PLAN_KEY,
+    Decided, PlanRef, Verdict, CARD_KEY, GRANT_REFUSAL, PLAN_KEY, TALK_KEY,
 };
 use workforce_desk::needs_you::{default_setting, NeedsFrom};
 use workforce_desk::open_item::{ClosedBy, OpenItem};
@@ -148,13 +149,15 @@ impl CrewHub {
         let open: Vec<OpenItem> = match (
             store.items_keyed_from(CARD_KEY).await,
             store.items_keyed_from(PLAN_KEY).await,
+            store.items_keyed_from(TALK_KEY).await,
         ) {
-            (Ok(cards), Ok(plans)) => cards
+            (Ok(cards), Ok(plans), Ok(talks)) => cards
                 .into_iter()
                 .chain(plans)
+                .chain(talks)
                 .filter(|i| decided_only(&i.dedupe_key))
                 .collect(),
-            (Err(e), _) | (_, Err(e)) => {
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                 tracing::warn!(error = %format!("{e:#}"), "the approval items couldn't be read: the next look syncs them");
                 return 0;
             }
@@ -192,7 +195,7 @@ impl CrewHub {
                     .filter(|(_, waiting)| !waiting.iter().any(|w| w.at == at))
                     .map(|(approvals, _)| card_closing(approvals.as_ref(), &person, &at)),
                 Some(Decided::Plan(at)) => plan_settled(plans.iter().find(|p| p.id == at.id), at),
-                None => None,
+                Some(Decided::Talk(_)) | None => None,
             };
             let Some((by, why)) = closing else {
                 continue;
@@ -223,6 +226,16 @@ impl CrewHub {
         }) {
             opened += usize::from(self.open_plan(p).await);
         }
+        let talks: Vec<&OpenItem> = open
+            .iter()
+            .filter(|i| matches!(Decided::of(&i.dedupe_key), Some(Decided::Talk(_))))
+            .collect();
+        let (talks_opened, talks_closed) = match crate::agent_talks::installed() {
+            Some(store) => self.sync_talks(&store, &person, &talks).await,
+            None => (0, 0),
+        };
+        opened += talks_opened;
+        closed += talks_closed;
         if opened + closed > 0 {
             self.needs_moved().await;
         }
@@ -407,6 +420,7 @@ impl CrewHub {
                 self.decide_plan_item(*at, verdict == Verdict::Approve)
                     .await
             }
+            Decided::Talk(at) => self.decide_talk(*at, verdict).await,
         };
         self.sync_approvals().await;
         given.map(|()| "Sent.".into())

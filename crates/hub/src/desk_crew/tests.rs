@@ -2499,6 +2499,7 @@ mod logins;
 mod needs_approvals;
 mod needs_collect;
 mod needs_follow;
+mod needs_talks;
 mod needs_you;
 mod one_mind;
 mod one_picture;
