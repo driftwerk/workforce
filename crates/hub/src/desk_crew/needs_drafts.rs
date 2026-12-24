@@ -79,7 +79,7 @@ impl CrewHub {
         person: &str,
         open: &[&OpenItem],
     ) -> (usize, usize) {
-        let held = match reader.store().held(person).await {
+        let held = match reader.store().waiting_drafts(person).await {
             Ok(held) => held,
             Err(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "the person's Slack drafts couldn't be read: the next look syncs them");

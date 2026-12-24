@@ -134,7 +134,7 @@ impl PgSlackRules {
     }
 
     /// The drafts waiting on `person` now, oldest first.
-    pub async fn held(&self, person: &str) -> Result<Vec<Draft>> {
+    pub async fn waiting_drafts(&self, person: &str) -> Result<Vec<Draft>> {
         let conn = self.pool.get().await?;
         conn.query(
             &format!(

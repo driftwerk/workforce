@@ -840,7 +840,7 @@ async fn a_draft_is_its_persons_alone_bounded_and_forgotten_with_them() {
         assert_eq!(store.draft("bo", draft.id).await.unwrap(), None);
         assert_eq!(
             store
-                .held("ann")
+                .waiting_drafts("ann")
                 .await
                 .unwrap()
                 .iter()
@@ -848,7 +848,7 @@ async fn a_draft_is_its_persons_alone_bounded_and_forgotten_with_them() {
                 .collect::<Vec<_>>(),
             vec![draft.id]
         );
-        assert!(store.held("bo").await.unwrap().is_empty());
+        assert!(store.waiting_drafts("bo").await.unwrap().is_empty());
         assert_eq!(store.claim("bo", draft.id, None).await.unwrap(), None);
         assert_eq!(store.discard("bo", draft.id).await.unwrap(), None);
         let gone = store.discard("ann", draft.id).await.unwrap().unwrap();
