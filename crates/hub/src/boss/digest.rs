@@ -182,7 +182,7 @@ pub(crate) fn bounded(card: Digest) -> Digest {
             .collect()
     };
     Digest {
-        headline: clip(&card.headline, CARD_HEADLINE_CHARS),
+        headline: clip(&one_line(&card.headline), CARD_HEADLINE_CHARS),
         did: listed(card.did, DID),
         changed: listed(card.changed, CHANGED),
         asks: listed(card.asks, LISTED),
@@ -193,6 +193,11 @@ pub(crate) fn bounded(card: Digest) -> Digest {
             .map(|n| clip(&n, ITEM_CHARS))
             .filter(|n| !n.is_empty()),
     }
+}
+
+/// `text` on one line, its runs of whitespace one space each.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// A notice's text for a turn kept as `d`, its own first lines `head`: the
@@ -388,7 +393,10 @@ pub(crate) fn escalation(d: &TurnDigest, heed: Heed) -> Option<Event> {
     let made = d.digest.as_ref().filter(|_| d.state == DigestState::Ready);
     let of = |list: fn(&Digest) -> &Vec<String>| made.map_or(&[][..], |m| list(m).as_slice());
     let outcome = d.turn.outcome;
+    let plain_question =
+        d.state == DigestState::Plain && facts.persons && !facts.questions.is_empty();
     let needs = (outcome == Outcome::Asked && facts.persons)
+        || plain_question
         || of(|m| &m.asks).iter().any(|a| PERSON.is_match(a));
     let failing = !of(|m| &m.failures).is_empty()
         || outcome == Outcome::Failed
@@ -405,8 +413,10 @@ pub(crate) fn escalation(d: &TurnDigest, heed: Heed) -> Option<Event> {
     .find_map(|(holds, event)| holds.then_some(event))
 }
 
-/// The line main is told of a turn kept as `d`, as `event`.
-pub(crate) fn escalated(d: &TurnDigest, event: Event) -> String {
+/// What main is told of a turn kept as `d`, as `event`, by the child named
+/// `name` that heard of it: the way to its whole reply, and its headline
+/// fenced as the session's words.
+pub(crate) fn escalated(d: &TurnDigest, event: Event, name: &str) -> String {
     let did = match event {
         Event::Needs => "needs the person",
         Event::Failing => "failed",
@@ -414,10 +424,10 @@ pub(crate) fn escalated(d: &TurnDigest, event: Event) -> String {
         Event::Closed => "finished its work",
         _ => "has news the person asked to hear",
     };
+    let label = &d.turn.facts.label;
     format!(
-        "Session {} {did}: {} (crew.read {{\"digest_id\":\"{}\"}} for the whole)",
-        d.turn.facts.label,
-        headline_of(d),
-        d.turn.id
+        "{name}, beside you, heard that session “{label}” {did} (crew.read {{\"digest_id\":\"{}\"}} for the whole):\n{}",
+        d.turn.id,
+        reported(headline_of(d), &format!("session {label}"))
     )
 }

@@ -262,7 +262,11 @@ async fn shown_channel(
         item: item.map(|i| i.id),
         handle: item.map(|i| work::handle(i.id)),
         anchor: child.anchor.clone(),
-        title: item.map_or_else(String::new, |i| i.title.clone()),
+        title: match (item, child.watch) {
+            (Some(i), _) => i.title.clone(),
+            (None, true) => channels::WATCH_TITLE.into(),
+            (None, false) => String::new(),
+        },
         ticket: item.and_then(|i| i.ticket.clone()),
         ticket_title: ticket_title(r, item.and_then(|i| i.ticket.as_deref())).await,
         pr: item.and_then(|i| i.pr.clone()),

@@ -174,7 +174,7 @@ The route in `desk_crew/conversing/route.rs` gains two inputs, both served by a 
 - **Routing.** In `channels::routed`, when `acting_on` returns `main` for a notice whose `about` is a session (`session:`), the notice goes to the family's Watch instead. Asks charged to main, the person's words, `limit`, `preference` and `due` stay in main. This is the one routing change. Notices for sessions charged to a channel go there, as today.
 - **Its brief** (`begun`) is a fixed paragraph in B/prompt.rs: it watches sessions that no work channel holds. It drives and answers them as a channel does, under the person's level. It opens a channel with `crew.channel` once one becomes a piece of work (`spread` already does that for work items). It tells main only through `crew.channel tell` and the escalations below.
 - **`tell_main`** today returns early for a child with no item. It accepts Watch too: the guard becomes "a thread tells main nothing".
-- **Desk.** Watch shows as a thread on its anchor row in main's DM, titled "Watching the sessions outside your channels". The anchor row is made by `anchor_row` as for channels, so A needs no change to show it.
+- **Desk.** Watch shows as a thread on its anchor row in main's DM, titled "Watching the sessions outside your channels". The anchor row is made by `anchor_row` as for channels, so A needs no change to show it. The channel listing gives it that title too. With no work item it is a thread to A, so it stays out of the Work list, and its unread count shows on its thread chip like any thread's.
 
 ### 4.2 Escalation: the only routine-to-person path
 
@@ -189,8 +189,8 @@ The route in `desk_crew/conversing/route.rs` gains two inputs, both served by a 
 | the person follows this session or item (`updates::following`, open promises) | new `Followed` | yes |
 | anything else | none: it stays in its channel or Watch, and shows on the board | — |
 
-- **When it fires.** The escalation is computed when the digest finishes (`Digester`), or at `DIGEST_WAIT` from facts. It is told once per digest: the key is the digest id, and `tell_main`'s dedupe already makes it once.
-- **What main sees.** The line is `Event::told`, with the channel's name and the digest headline (`LINE_SHOWN = 200`), plus "crew.read digest_id … for the whole".
+- **When it fires.** What the facts alone decide (asked of the person, failed, stopped not by the person) is told as soon as a replica claims the turn, before the light model is called, so a slow or failing model never delays it. Everything else is decided once the card is settled; a turn told early is not told again. It is told once per digest: the key is the digest id, and `tell_main`'s dedupe already makes it once. A plain card (the light model failed twice) whose facts hold a question in a session the person has been in escalates as `Needs`.
+- **What main sees.** The line names the channel or Watch and the session, says what happened, and gives `crew.read {"digest_id": …}` for the whole, on its first line. The digest headline follows on its own, inside a `reported()` fence, because it is the session's words: it arms the turn's outside-content guard exactly as the quoted reply did before.
 - **The channel still runs.** It may answer the session itself first (Act fully answers sessions). Main is told *that* it needs the person, not asked to act for the channel. A channel that resolves it closes the ask, and main's next board shows that.
 
 ### 4.3 Each notice stored once
@@ -307,6 +307,9 @@ Net: roughly 4–5M tokens an hour, most of it cached child context, against 14M
 - **Rolling deploy with an old replica:** the old replica renders the stub `text`, which is true and shorter. It ignores `digest` and `role`, and routes Watch-bound notices to main, so the old behaviour lasts minutes, never worse than today.
 - **Person follows nothing and a channel never escalates:** the board still shows each item's state every round, so Desk can answer "how is X going" from it.
 - **Group bosses (DM_ALONE, no channels):** with channels off, Watch is off too. Routing is today's, the digest render replaces the reply quote, and the board lists sessions.
+- **Several bosses hear one turn:** the digest is shared, so its `persons` fact is true when it is for any of them. A round therefore never waits on a card that one of them needs answered at once, and an ask is escalated, never missed.
+- **Remote bosses (a boss on another hub, through boss links):** they keep the quoted reply (`Telling::Quoted`, the last `REPLY_MAX` characters). A remote boss's `crew.read` reaches this hub only through calls an engine serves under the link's grant (`crew.history` and its facets). `turn_digests` is not among them, so a stub pointing at a `digest_id` would point at something that boss cannot open. Making them consistent means serving `crew.digest` over boss links: a new served call, its grant scoping, and version gating for older engines. That is its own change to the link protocol, not part of this one. Until then a remote boss is no worse off than today, and it is not the case DW-1163 measured, which was the local boss's main conversation.
+- **The person's words in ordinary agent sessions** are not held the way a boss round's are. In a boss conversation, the rows that carry the person's words are bounded: their words are capped at `OWN_MAX` and a round at `ROUND_CHARS`. Holding them from every cut is therefore always safe. An ordinary session's person rows have no bound, since pastes, logs and attachments go there. If every one of them were held, the held rows alone could fill the window, and then no cut could bring the session back under it. `fit_within` cuts by water-fill, so only rows larger than the cut level shrink. The person's ordinary messages stay whole unless they are among the largest in the session.
 
 ## 11. Migration path
 

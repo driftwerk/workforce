@@ -268,12 +268,8 @@ impl Listening for Listeners {
         let mut digests: Vec<NewDigest> = Vec::new();
         for l in &self.listeners {
             for d in drafts(&self.crew, noticed, &l.agent, &l.oversight).await {
-                if let Some(digest) = d
-                    .digest
-                    .as_ref()
-                    .filter(|k| digests.iter().all(|kept| kept.id != k.id))
-                {
-                    digests.push(digest.clone());
+                if let Some(digest) = &d.digest {
+                    kept_once(&mut digests, digest);
                 }
                 inbox
                     .push(super::channels::routed(self.store.as_ref(), d.to(l.conversation)).await);
@@ -297,6 +293,15 @@ impl Listening for Listeners {
                 phone,
             }) as Box<dyn Addressed>
         })
+    }
+}
+
+/// Keeps `digest` among `digests` once: a turn heard by more than one boss
+/// is the person's to answer when it is so for any of them.
+fn kept_once(digests: &mut Vec<NewDigest>, digest: &NewDigest) {
+    match digests.iter_mut().find(|kept| kept.id == digest.id) {
+        Some(kept) => kept.facts.persons |= digest.facts.persons,
+        None => digests.push(digest.clone()),
     }
 }
 
