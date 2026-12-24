@@ -554,6 +554,17 @@ pub(crate) async fn tell_main(
     key: &str,
     text: &str,
 ) -> Result<()> {
+    tell_main_as(bosses, child, event, key, |name| event.told(name, text)).await
+}
+
+/// [`tell_main`], main told what `told` says of `child` by its name.
+pub(crate) async fn tell_main_as(
+    bosses: &Bosses,
+    child: &Conversation,
+    event: Event,
+    key: &str,
+    told: impl FnOnce(&str) -> String,
+) -> Result<()> {
     if child.child.as_ref().is_none_or(Child::is_thread) {
         return Ok(());
     }
@@ -565,7 +576,7 @@ pub(crate) async fn tell_main(
         source: "hub".into(),
         about: Some(about(child.id)),
         dedupe: format!("channel:{}:{}:{key}", child.id, event.as_str()),
-        text: event.told(&name, text),
+        text: told(&name),
         at: store.now().await?,
         digest: None,
     };

@@ -4,6 +4,7 @@
 //! card is one call of the boss's light model, in the background, billed as
 //! the boss's. A finished turn tells main of itself when it must.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
@@ -20,10 +21,11 @@ use workforce_common::cost::{CostEntry, TokenCounts};
 use workforce_common::subscription::Origin;
 
 use super::{bounded, escalated, escalation, Heed};
+use crate::boss::channels::{self, Event};
 use crate::boss::store::{
     Child, Conversation, Digest, DigestState, Holder, TurnDigest, DIGEST_ATTEMPTS,
 };
-use crate::boss::{channels, BossKey, Bosses};
+use crate::boss::{BossKey, Bosses};
 use crate::desk_crew::{reported, CrewHub};
 use crate::serve::Route;
 
@@ -236,15 +238,25 @@ impl Digester {
 
     /// Makes the card of `d`, claimed, on the light model of a boss that
     /// heard of it: none past its attempts, or with no boss to make it for,
-    /// so it is tried again or left plain. Once it is settled, each that
-    /// heard of it is woken for the round that waited on it, and main told
-    /// of it where it must be.
+    /// so it is tried again or left plain. What its facts alone say needs
+    /// the person or failed is told main at once, never waiting on the
+    /// model; once it is settled, each that heard of it is woken for the
+    /// round that waited on it, and main told of what the card adds.
     async fn carded(&self, d: &TurnDigest) -> Result<()> {
         let store = self.bosses.store.as_ref();
         let Some(claimed_at) = d.claimed_at else {
             return Ok(());
         };
         let notices = store.digest_notices(d.turn.id).await?;
+        let heard: BTreeSet<Uuid> = notices.iter().map(|n| n.notice.conversation).collect();
+        let early = escalation(d, Heed::default());
+        if let Some(event) = early {
+            for conversation in &heard {
+                if let Some(c) = self.child(*conversation).await? {
+                    self.tell(d, &c, event).await?;
+                }
+            }
+        }
         let boss = match notices.first() {
             Some(n) if d.attempts <= DIGEST_ATTEMPTS => store
                 .conversation(n.notice.conversation)
@@ -268,11 +280,11 @@ impl Digester {
             claimed_at: None,
             ..d.clone()
         };
-        let heard: std::collections::BTreeSet<Uuid> =
-            notices.iter().map(|n| n.notice.conversation).collect();
         for conversation in heard {
             self.bosses.bus.kick(conversation).await;
-            self.escalate(&settled, conversation).await?;
+            if early.is_none() {
+                self.escalate(&settled, conversation).await?;
+            }
         }
         Ok(())
     }
@@ -280,24 +292,30 @@ impl Digester {
     /// Tells main of `d` when `conversation`, the channel or Watch that
     /// heard of it, must: once per turn, however often it is settled.
     async fn escalate(&self, d: &TurnDigest, conversation: Uuid) -> Result<()> {
-        let store = self.bosses.store.as_ref();
-        let Some(c) = store
+        let Some(c) = self.child(conversation).await? else {
+            return Ok(());
+        };
+        match escalation(d, self.heed(&c, d).await?) {
+            Some(event) => self.tell(d, &c, event).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The channel or Watch `conversation` is, when it is one.
+    async fn child(&self, conversation: Uuid) -> Result<Option<Conversation>> {
+        Ok(self
+            .bosses
+            .store
             .conversation(conversation)
             .await?
-            .filter(|c| c.child.as_ref().is_some_and(|k| !Child::is_thread(k)))
-        else {
-            return Ok(());
-        };
-        let Some(event) = escalation(d, self.heed(&c, d).await?) else {
-            return Ok(());
-        };
-        channels::tell_main(
-            &self.bosses,
-            &c,
-            event,
-            &d.turn.id.to_string(),
-            &escalated(d, event),
-        )
+            .filter(|c| c.child.as_ref().is_some_and(|k| !Child::is_thread(k))))
+    }
+
+    /// Tells `c`'s main of `d` as `event`, once per turn and event.
+    async fn tell(&self, d: &TurnDigest, c: &Conversation, event: Event) -> Result<()> {
+        channels::tell_main_as(&self.bosses, c, event, &d.turn.id.to_string(), |name| {
+            escalated(d, event, name)
+        })
         .await
     }
 

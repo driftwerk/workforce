@@ -5577,12 +5577,13 @@ pub(crate) async fn stream_admitted(
         .and_then(|id| unanswered_question(&session, id));
     let archive_base = held.unwrap_or(archive_base);
     if held.is_none() {
-        session.add_user_message_with_trust(
+        let asked = session.add_user_message_with_trust(
             store_content,
             external_id.or(room_message.as_deref()),
             attachments.clone(),
             trust_level,
         );
+        crate::boss::closing::hold_words(&mut session, &asked, None);
     }
     let phoned = crate::desk_crew::phone_words::picked_up(service, &session, message);
     let mut started = None;
