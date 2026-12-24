@@ -5019,8 +5019,12 @@ mod apps {
                 assert!(url.contains("slack%2Fforward%2F1"), "{url}");
                 assert!(url.contains("user_scope=im%3Ahistory%2Cim%3Aread"), "{url}");
                 assert!(
-                    !url.contains("chat%3Awrite"),
-                    "reading asks for nothing that writes: {url}"
+                    url.contains("chat%3Awrite%2Cim%3Awrite"),
+                    "sending is asked as the person: {url}"
+                );
+                assert!(
+                    !url.contains("&scope="),
+                    "no bot is asked for with the person's sign-in: {url}"
                 );
                 assert!(
                     !url.contains("code_challenge"),

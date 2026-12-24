@@ -612,6 +612,10 @@ async fn a_draft_waits_for_the_person_and_is_sent_once_with_their_token_marked_a
 async fn a_send_rule_posts_at_once_only_in_a_clean_turn_and_never_refuses() {
     with_reader(|slack, store| async move {
         let reader = Reader::new(slack.clone(), store.clone());
+        store
+            .keep_reading("ann", "T1", &rules(false, false))
+            .await
+            .unwrap();
         posted_ok(&slack);
         let bots = FakeBots::with("lattice", "acme-bot", "T1");
         let rule = |voice, rule| SendRule {
