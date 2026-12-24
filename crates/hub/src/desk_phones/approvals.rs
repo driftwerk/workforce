@@ -3,7 +3,7 @@
 //! signed for with Face ID, or is allowed at the computer. It may turn
 //! anything down.
 
-use workforce_desk::floor::DecideRef;
+use workforce_desk::floor::{Answer, DecideRef, Need};
 use workforce_desk::phone::PhoneRefused;
 use workforce_desk::{Desk, DeskError};
 
@@ -56,6 +56,29 @@ pub(crate) async fn may_decide(
             _,
         ) => Err(PhoneRefused::NeedsFaceId),
     })
+}
+
+/// `needs` as a phone's floor shows them: each says beforehand whether
+/// [`may_decide`] keeps its Allow for Face ID.
+pub(crate) async fn foretold(
+    registry: &AgentRegistry,
+    desk: Option<&Desk>,
+    needs: Vec<Need>,
+) -> Vec<Need> {
+    futures::future::join_all(needs.into_iter().map(|need| async move {
+        let needs_face_id = match &need.answer {
+            Answer::Decide { at } => matches!(
+                may_decide(registry, desk, at, Choice::Allow).await,
+                Ok(Err(PhoneRefused::NeedsFaceId))
+            ),
+            Answer::Terminal | Answer::Reply => false,
+        };
+        Need {
+            needs_face_id,
+            ..need
+        }
+    }))
+    .await
 }
 
 /// Whether every one of the agents' requests `ids` is known to be undoable.

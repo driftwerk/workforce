@@ -55,17 +55,18 @@ enum LinkFrame<'a> {
 
 impl<'a> LinkFrame<'a> {
     /// Whether a phone hears it: what it says changed is on a route a phone
-    /// may read ([`crate::desk_phones::routes`]).
+    /// may read ([`crate::desk_phones::routes`]), as its person's Needs you is
+    /// of [`Self::NoticesChanged`].
     fn for_phones(&self) -> bool {
         match self {
             Self::Hello { .. }
             | Self::DeskDelivered(_)
             | Self::FloorChanged
             | Self::ReadChanged { .. }
+            | Self::NoticesChanged
             | Self::ChannelsChanged { .. }
             | Self::Pong => true,
             Self::UsageChanged
-            | Self::NoticesChanged
             | Self::LibraryChanged
             | Self::CalendarsChanged
             | Self::PipelinesChanged

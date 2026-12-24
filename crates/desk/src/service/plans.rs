@@ -814,6 +814,7 @@ impl Desk {
             // Its plan's group, whoever its boss is now.
             group: p.group.clone(),
             boss: None,
+            needs_face_id: false,
         };
         self.0.boss_plans.lock().awaiting.insert(p.id, need);
     }

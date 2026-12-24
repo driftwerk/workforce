@@ -574,6 +574,7 @@ mod tests {
             answer: Answer::Reply,
             group: None,
             boss: None,
+            needs_face_id: false,
         }
     }
 

@@ -687,6 +687,9 @@ pub struct Need {
     /// are the main boss's, and one of a sealed group, which is no one's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boss: Option<String>,
+    /// On a phone's floor alone: allowing it there waits for Face ID.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_face_id: bool,
 }
 
 /// A question to the person its session went ahead without, waiting
@@ -962,6 +965,7 @@ pub fn open_needs(turns: &[Turn]) -> Vec<Need> {
                 answer: w.answer.clone(),
                 group: None,
                 boss: None,
+                needs_face_id: false,
             })
     });
     let questions = turns.iter().filter(|t| t.asking()).filter_map(|t| {
@@ -979,6 +983,7 @@ pub fn open_needs(turns: &[Turn]) -> Vec<Need> {
             answer: Answer::Reply,
             group: None,
             boss: None,
+            needs_face_id: false,
         })
     });
     longest_waiting(waits.chain(questions).collect())
@@ -1941,6 +1946,7 @@ mod tests {
             answer: decide(),
             group: None,
             boss: None,
+            needs_face_id: false,
         };
         let nil = Uuid::nil().to_string();
         assert_eq!(

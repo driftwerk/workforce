@@ -3386,6 +3386,7 @@ impl Desk {
                 answer: crate::floor::Answer::Reply,
                 group: None,
                 boss: None,
+                needs_face_id: false,
             }
         });
         st.lines
@@ -3417,6 +3418,7 @@ impl Desk {
                 answer: crate::floor::Answer::Reply,
                 group: None,
                 boss: None,
+                needs_face_id: false,
             })
             .chain(stalled)
             .collect()

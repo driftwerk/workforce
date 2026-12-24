@@ -35,7 +35,8 @@ use workforce_identity::store::IdentityStore;
 use crate::approvals::resume::APPROVAL_DIRECTIVE;
 use crate::approvals::{PendingApproval, PendingApprovalStore};
 use crate::desk_crew::CHECK_IN;
-use crate::desk_phones::{approvals::may_decide, caller_of};
+use crate::desk_phones::approvals::{foretold, may_decide};
+use crate::desk_phones::caller_of;
 use crate::floor::plan_reads::{PlanReads, Readings};
 use crate::floor::Installed;
 use crate::gateway::{owns_session, AuthFailure, CallerContext, GatewayState};
@@ -439,6 +440,7 @@ fn routed_need(
         answer: Answer::Decide { at },
         group: None,
         boss: None,
+        needs_face_id: false,
     }
 }
 
@@ -563,6 +565,7 @@ pub(crate) fn config_need(
         },
         group: None,
         boss: None,
+        needs_face_id: false,
     }
 }
 
@@ -899,6 +902,10 @@ async fn floor_view(State(r): S, headers: HeaderMap, Query(q): Query<FloorQuery>
             .gists
             .summary(&caller.scope(), happening, now)
             .await;
+        if r.phone.is_some() {
+            let desk = (sources.desk)();
+            view.needs = foretold(&r.state.registry, desk.as_ref(), view.needs).await;
+        }
         eyre::Ok(view)
     };
     match read.await {

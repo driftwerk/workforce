@@ -920,7 +920,9 @@ async fn a_phones_hub_link_is_served_in_memory_says_what_changed_and_ends_with_i
         let mut ws = hub.linked(id).await;
         let mut said = async || heard(&mut ws).await;
         assert_eq!(said().await.unwrap()["type"], "hello");
-        for signal in [DeskSignal::Usage, DeskSignal::Read] {
+        let anothers = BroadcastMessage::desk_signal(DeskSignal::Notices, Some("someone-else"));
+        hub.phones.state.broadcast_tx.send(anothers).unwrap();
+        for signal in [DeskSignal::Usage, DeskSignal::Read, DeskSignal::Notices] {
             let moved = match signal {
                 DeskSignal::Read => {
                     BroadcastMessage::desk_changed_in(signal, &hub.person, "scout", "desk")
@@ -932,7 +934,12 @@ async fn a_phones_hub_link_is_served_in_memory_says_what_changed_and_ends_with_i
         assert_eq!(
             said().await.unwrap()["type"],
             "read_changed",
-            "nothing of its plans' usage, which a phone may not read"
+            "nothing of its plans' usage, which a phone may not read, nor of another's notices"
+        );
+        assert_eq!(
+            said().await,
+            Some(json!({ "type": "notices_changed" })),
+            "its person's Needs you may have moved"
         );
         let removed = hub.other.store().phone_remove(&hub.person, id);
         assert!(removed.await.unwrap());
@@ -940,6 +947,67 @@ async fn a_phones_hub_link_is_served_in_memory_says_what_changed_and_ends_with_i
         assert!(
             ws.send(Ws::text(r#"{"type":"ping"}"#)).await.is_err() || ws.next().await.is_none()
         );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phones_floor_says_beforehand_which_needs_wait_for_face_id() {
+    use crate::floor::postgres::PgFloorStore;
+    use workforce_agent::tools::view::Undo;
+    with_test_pool(build_pool, |pool| async move {
+        with_test_pool(PgFloorStore::build_pool, |floor| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let mut hub = hub(pool, dir.path()).await;
+            let id = hub.paired(false).await;
+            let installed =
+                crate::floor::Installed::open(PgFloorStore::with_pool(floor).await.unwrap());
+            hub.phones.floor = Some(crate::desk_floor::Sources::new(
+                installed,
+                Arc::new(|| None),
+            ));
+            let scout = hub.phones.state.registry.get("scout").unwrap();
+            let store: Arc<dyn PendingApprovalStore> =
+                Arc::new(SqlitePendingApprovalStore::in_memory().unwrap());
+            scout.set_pending_approval_store(Arc::clone(&store));
+            let asked = |name: &'static str, undo| {
+                scout.tools.register(Arc::new(Books { name, undo }));
+                let core = workforce_agent::runner::PendingApprovalCore {
+                    request_id: Uuid::new_v4().to_string(),
+                    agent_id: "scout".into(),
+                    tool_name: name.into(),
+                    tool_input: json!({ "workspace": "Acme" }),
+                    approver_user_ids: vec![hub.person.clone()],
+                    ..crate::approvals::store::asked_on_its_own()
+                };
+                let until = chrono::Utc::now() + chrono::Duration::hours(1);
+                store.insert_core(&core, None, None, until).unwrap();
+                store.add_target(&core.request_id, &hub.person, "").unwrap();
+                core.request_id
+            };
+            let undoable = asked(EXPLAIN, Undo::Undoable);
+            let payment = asked("books.payment_note", Undo::Payment);
+
+            let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+            let day = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let path = format!("/api/desk/floor?day={day}");
+            let (status, floor) = ask(&app, "GET", &path, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{floor}");
+            let need = |request: &str| {
+                let id = json!(format!("routed:{request}"));
+                let needs = floor["needs"].as_array().unwrap();
+                needs.iter().find(|n| n["id"] == id).unwrap()
+            };
+            assert_eq!(need(&undoable).get("needsFaceId"), None);
+            assert_eq!(need(&payment)["needsFaceId"], json!(true));
+            let allow = json!({ "at": need(&payment)["answer"]["at"], "choice": "allow" });
+            let (status, said) = ask(&app, "POST", "/api/desk/needs/decide", allow).await;
+            assert_eq!(
+                (status, &said["code"]),
+                (StatusCode::FORBIDDEN, &json!("phone_needs_face_id"))
+            );
+        })
+        .await;
     })
     .await;
 }

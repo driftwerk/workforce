@@ -722,6 +722,7 @@ fn desk_memory_need(id: &str, ask: &str, since: DateTime<Utc>) -> Need {
         answer: Answer::Reply,
         group: None,
         boss: None,
+        needs_face_id: false,
     }
 }
 
