@@ -552,7 +552,10 @@ mod tests {
             .iter()
             .find(|b| b.contains("The situation now"))
             .expect("the quick reply read the board");
-        assert!(read.contains("Session 7 shipped part 7."), "{read}");
+        assert!(
+            read.contains("[What their words name") && read.contains("Session 7 shipped part 7."),
+            "{read}"
+        );
         assert!(read.len() < 40_000, "{}", read.len());
         let told: Vec<String> = std::iter::from_fn(|| inbox.rx.try_recv().ok())
             .filter_map(|m| match m {
