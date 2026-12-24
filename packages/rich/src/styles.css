@@ -756,6 +756,31 @@ select.wf-form-select { appearance: none; cursor: pointer; }
   border: 1px solid color-mix(in srgb, var(--wf-tone) 40%, transparent);
 }
 
+/* An agenda: a day's events under its name, each dot its calendar's slot of
+   the categorical palette, ended ones faded. */
+.wf-agenda { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.wf-agenda-next { margin: 0; font-size: 13px; font-weight: 600; line-height: 1.45; }
+.wf-agenda-day { display: flex; flex-direction: column; gap: 4px; }
+.wf-agenda-day-name { font-size: 12px; color: var(--rich-muted); }
+.wf-agenda-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.wf-agenda-row {
+  display: grid; grid-template-columns: 8px 92px minmax(0, 1fr) auto; gap: 8px; align-items: center;
+  font-size: 13px; line-height: 1.4;
+}
+.wf-agenda-row.is-past { opacity: 0.5; }
+.wf-agenda-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--wf-dot, var(--rich-accent)); }
+.wf-agenda-dot.series-1 { --wf-dot: var(--rich-series-1); }
+.wf-agenda-dot.series-2 { --wf-dot: var(--rich-series-2); }
+.wf-agenda-dot.series-3 { --wf-dot: var(--rich-series-3); }
+.wf-agenda-dot.series-4 { --wf-dot: var(--rich-series-4); }
+.wf-agenda-dot.series-5 { --wf-dot: var(--rich-series-5); }
+.wf-agenda-dot.series-6 { --wf-dot: var(--rich-series-6); }
+.wf-agenda-dot.series-7 { --wf-dot: var(--rich-series-7); }
+.wf-agenda-dot.series-8 { --wf-dot: var(--rich-series-8); }
+.wf-agenda-time { color: var(--rich-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.wf-agenda-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wf-agenda-label { color: var(--rich-muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 140px; }
+
 /* A custom part: the agent's own code, sandboxed in a frame as tall as it
    says it is. */
 .wf-custom { display: block; width: 100%; border: 0; background: transparent; color-scheme: normal; }

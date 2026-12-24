@@ -146,6 +146,9 @@ pub struct Happened {
     /// The line message it is (what a session wrote its boss): where it
     /// is read whole when its row is cut short.
     pub message: Option<Uuid>,
+    /// The phone the person said it from, if one.
+    #[serde(skip)]
+    pub via: Option<Uuid>,
 }
 
 /// The most of a row's text said on its line to a boss.
@@ -221,12 +224,15 @@ pub struct Note {
     pub text: String,
     pub turn: Option<String>,
     pub message: Option<Uuid>,
+    pub via: Option<Uuid>,
 }
 
 impl Note {
     pub fn new(what: What, text: impl Into<String>) -> Self {
+        let persons = matches!(what, What::PersonSaid | What::PersonAnswered);
         Self {
             what: Some(what),
+            via: persons.then(crate::phone::speaker).flatten(),
             text: text.into(),
             ..Default::default()
         }
@@ -288,6 +294,7 @@ impl Picture {
             text: crate::crew::clip(note.text.trim(), TEXT_MAX),
             turn: note.turn,
             message: note.message,
+            via: note.via,
         };
         self.rows.push_back(row.clone());
         self.trim(at);
@@ -541,6 +548,7 @@ mod tests {
             text: format!("fact {seq}"),
             turn: None,
             message: None,
+            via: None,
         };
         let mut p = Picture::default();
         assert!(!p.loaded());

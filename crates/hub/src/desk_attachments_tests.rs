@@ -671,7 +671,7 @@ async fn reads(state: &Arc<GatewayState>, token: &str) -> workforce_desk::Page {
     use workforce_desk::Conversations as _;
     let mut headers = HeaderMap::new();
     headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
-    crate::desk_conversations::HubConversations(Arc::clone(state))
+    crate::desk_conversations::HubConversations::new(Arc::clone(state))
         .page(
             &headers,
             None,
@@ -1895,7 +1895,7 @@ async fn a_desk_dms_files_ride_on_its_messages_and_are_served_to_their_reader_al
         assert_eq!(live["attachments"][0]["artifact_id"], pdf.as_str());
         assert_eq!(live["attachments"][0]["size"], pdf_bytes.len());
         until(&mut socket, "stream_end").await;
-        let conversations = crate::desk_conversations::HubConversations(Arc::clone(&state));
+        let conversations = crate::desk_conversations::HubConversations::new(Arc::clone(&state));
         let mut headers = HeaderMap::new();
         headers.insert("authorization", format!("Bearer {alice}").parse().unwrap());
         let read = || {

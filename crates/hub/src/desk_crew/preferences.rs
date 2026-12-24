@@ -118,6 +118,18 @@ fn capitalised(word: &str) -> String {
 /// before the action is read or kept as a suggestion.
 pub const ACT_FIELDS: [&str; 3] = ["preference", "match", "over"];
 
+/// `input` without the person's preferences it cites ([`ACT_FIELDS`]):
+/// they are this hub's, and a machine never weighs one it doesn't keep.
+pub(crate) fn unpreferred(input: &Value) -> Value {
+    let mut sent = input.clone();
+    if let Some(o) = sent.as_object_mut() {
+        for f in ACT_FIELDS {
+            o.remove(f);
+        }
+    }
+    sent
+}
+
 /// What an action said it applies, checked.
 #[derive(Debug, Clone)]
 pub(crate) struct Applied {
@@ -833,25 +845,18 @@ impl CrewHub {
         }
     }
 
-    /// The person answered `closed`, when it asked whether to change an
-    /// overruled preference: kept or forgotten here, and said; `None` for
-    /// any other item, or "Change it", which goes on to the boss for the
-    /// new words.
-    pub(crate) async fn overrule_answered(
-        &self,
-        closed: &OpenItem,
-        answer: &str,
-    ) -> Option<String> {
-        let (pref, state) = overrule_of(closed, answer)?;
+    /// The person kept or forgot the overruled preference `pref`, as its
+    /// ask offered ([`overrule_of`]): done, and said.
+    pub(super) async fn overrule_answered(&self, pref: Uuid, state: PrefState) -> String {
         match self.desk.store().preference_set_state(pref, state).await {
-            Ok(Some(p)) => Some(match state {
+            Ok(Some(p)) => match state {
                 PrefState::Active => format!("Kept: when {}, {}.", p.when_text, p.then_text),
                 _ => format!("Forgot: when {}, {}.", p.when_text, p.then_text),
-            }),
-            Ok(None) => Some("That preference isn't there any more.".into()),
+            },
+            Ok(None) => "That preference isn't there any more.".into(),
             Err(e) => {
                 tracing::warn!(error = %e, "an overruled preference's answer wasn't kept");
-                Some("Desk couldn't keep that just now: say it in the chat.".into())
+                "Desk couldn't keep that just now: say it in the chat.".into()
             }
         }
     }

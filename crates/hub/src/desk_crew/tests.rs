@@ -2503,6 +2503,7 @@ mod needs_talks;
 mod needs_you;
 mod one_mind;
 mod one_picture;
+mod phone_words;
 mod preferences;
 mod promises;
 mod quiet_turns;
@@ -2529,6 +2530,7 @@ mod unbound;
 mod uplink_client;
 mod uplink_notices;
 
+mod machine_close;
 mod relay;
 mod relayed_decide;
 mod relayed_plans;

@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_agent::runner::InjectedMessage;
 use workforce_agent::tools::approval::SelfServe;
-use workforce_common::channels::desk::DeskScope;
+use workforce_common::channels::desk::{DeskScope, DeskTarget};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Cadence, Oversight, COMPACT_PERCENT};
 use workforce_common::session::{
@@ -33,7 +33,6 @@ use workforce_nats::chat::ChatProgress;
 use super::closing::BossTurn;
 use super::deliver::{Carded, Word};
 use super::limit::Round;
-use super::liveness::Cut;
 use super::roundup::Beside;
 use super::runner::{Ended, Hands};
 use super::store::{Conversation, Notice};
@@ -47,6 +46,7 @@ use crate::desk_crew::CrewHub;
 use crate::hub_core::live_turns::{Applied, Control};
 use crate::hub_core::subscriptions::CliKind;
 use crate::live_turns::{Ending, Shown, Unfreed};
+use crate::quick_reply::QuickTo;
 use crate::serve::AgentService;
 use crate::session_turn_claim::{held, SessionTurnClaim};
 use crate::turn_loop::{Compactor, Pass};
@@ -401,6 +401,13 @@ impl Hands for HubHands {
         }
     }
 
+    async fn limited(&self, phones: HashSet<Uuid>) -> HashSet<Uuid> {
+        match self.crew.upgrade() {
+            Some(crew) => crew.limited(phones).await,
+            None => phones,
+        }
+    }
+
     async fn show(&self, c: &Conversation, given: &[Notice]) -> Result<()> {
         let (_, service, _) = self
             .boss(c)
@@ -418,6 +425,7 @@ impl Hands for HubHands {
         };
         let seat = Seat {
             channel: DESK_CHANNEL.to_string(),
+            told: super::person::told_in,
             desk: Some(DeskScope {
                 target: super::person::told_in(c, None),
                 owner: c.key.person.clone(),
@@ -431,6 +439,7 @@ impl Hands for HubHands {
             broadcast: crew.broadcast_tx(),
             free_within: crew.timing().free_within,
         };
+        let _running = crew.running_turn(c.id, turn);
         self.turns.run(&service, c, input, turn, work, seat).await
     }
 
@@ -670,6 +679,8 @@ pub(crate) struct Seat {
     pub channel: String,
     /// The Desk its turns are had on, when on this hub's own.
     pub desk: Option<DeskScope>,
+    /// Where its words to the person go, in a thread of theirs or not.
+    pub told: fn(&Conversation, Option<String>) -> DeskTarget,
     pub system: String,
     pub trust: Option<TrustLevel>,
     /// The automated origin its turns run under, when nobody is there.
@@ -849,11 +860,32 @@ async fn attempt(
     });
     let watching = watch(c.id, Arc::clone(turn), live.cancel_token());
     let forward = shown.forward(&session_id);
-    let conducted =
-        crate::live_turns::conduct_handing_over(&mut live, service, progress, forward, || {
-            turn.handover()
-        })
-        .await;
+    let quick = QuickTo {
+        service: Arc::clone(service),
+        person: c.key.person.clone(),
+        target: Arc::new({
+            let (c, turn, told) = (c.clone(), Arc::clone(turn), seat.told);
+            move || told(&c, turn.thread())
+        }),
+        words: Arc::new({
+            let turn = Arc::clone(turn);
+            move |heard| {
+                heard
+                    .external_id
+                    .as_deref()
+                    .and_then(|id| turn.person_words_in(id))
+            }
+        }),
+    };
+    let conducted = crate::live_turns::conduct_handing_over(
+        &mut live,
+        service,
+        progress,
+        forward,
+        Some(quick),
+        || turn.handover(),
+    )
+    .await;
     drop(watching);
     alive.abort();
     let _ = alive.await;
@@ -876,7 +908,7 @@ async fn attempt(
         ),
         _ if crate::shutdown::in_progress() => (Ended::Cut, None),
         Ending::Finished(Err(e)) => (Ended::Failed(format!("{e:#}")), None),
-        Ending::Stopped => (stopped(turn.cut()), None),
+        Ending::Stopped => (stopped(turn.stalled()), None),
         Ending::Failed(e) => (Ended::Failed(e.clone()), None),
     };
     drop(ours);
@@ -891,7 +923,7 @@ async fn attempt(
 const WATCH: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Watches `turn`, a live turn of conversation `conversation`, every
-/// [`WATCH`] until dropped, and cuts it through `token` once it is silent.
+/// [`WATCH`] until dropped, and cuts it through `token` once it stalls.
 fn watch(
     conversation: Uuid,
     turn: Arc<BossTurn>,
@@ -902,34 +934,35 @@ fn watch(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            if let Some(why) = watched(&turn, &token, Utc::now()) {
-                tracing::warn!(%conversation, turn = turn.id(), ?why, "a boss turn went silent and was cut");
+            if watched(&turn, &token, Utc::now()) {
+                tracing::warn!(%conversation, turn = turn.id(), "a boss turn stalled and was cut");
                 return;
             }
         }
     }))
 }
 
-/// Cuts `turn` through `token` when it is silent at `now`: why, when it
+/// Cuts `turn` through `token` when it has stalled at `now`: whether it
 /// did. A turn already stopped, as by the person's Stop, is left as it is.
 fn watched(
     turn: &BossTurn,
     token: &tokio_util::sync::CancellationToken,
     now: DateTime<Utc>,
-) -> Option<Cut> {
-    let why = turn.silent(now).filter(|_| !token.is_cancelled())?;
-    turn.cut_for(why);
-    token.cancel();
-    Some(why)
+) -> bool {
+    let stalls = !token.is_cancelled() && turn.silent(now);
+    if stalls {
+        turn.cut_stalled();
+        token.cancel();
+    }
+    stalls
 }
 
-/// How a turn that was stopped ended: cut for going silent when it was
-/// (`cut`), else stopped by the person.
-fn stopped(cut: Option<Cut>) -> Ended {
-    match cut {
-        Some(Cut::ToAnswer) => Ended::Interrupted,
-        Some(Cut::Stalled) => Ended::Stalled,
-        None => Ended::Stopped,
+/// How a turn that was stopped ended: cut for stalling when it was, else
+/// stopped by the person.
+fn stopped(stalled: bool) -> Ended {
+    match stalled {
+        true => Ended::Stalled,
+        false => Ended::Stopped,
     }
 }
 
@@ -995,37 +1028,32 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_turn_ends_as_the_cut_that_stopped_it_or_as_the_person_s_stop() {
-        assert_eq!(stopped(Some(Cut::ToAnswer)), Ended::Interrupted);
-        assert_eq!(stopped(Some(Cut::Stalled)), Ended::Stalled);
-        assert_eq!(stopped(None), Ended::Stopped);
+    fn a_stopped_turn_ends_as_stalled_when_cut_for_it_else_as_the_person_s_stop() {
+        assert_eq!(stopped(true), Ended::Stalled);
+        assert_eq!(stopped(false), Ended::Stopped);
     }
 
     #[test]
-    fn a_silent_turn_is_cut_once_and_a_lively_or_stopped_one_is_left_alone() {
-        use crate::boss::liveness::{ANSWER_QUIET, STALL};
+    fn the_person_s_words_never_cut_a_turn_and_only_a_stall_does() {
+        use crate::boss::liveness::STALL;
         let start = Utc::now();
         let after = |d: std::time::Duration| start + chrono::TimeDelta::from_std(d).unwrap();
         let turn = BossTurn::new("c:1".into(), &[]);
         turn.live(start);
-        let token = tokio_util::sync::CancellationToken::new();
-        assert_eq!(watched(&turn, &token, after(ANSWER_QUIET)), None);
-        assert!(!token.is_cancelled(), "a minute of quiet alone is no stall");
-
         turn.followed_up("f-1", &[said_in("dm:m2")]);
+        let token = tokio_util::sync::CancellationToken::new();
+        let short_of_a_stall = STALL - std::time::Duration::from_secs(1);
+        assert!(!watched(&turn, &token, after(short_of_a_stall)));
+        assert!(!token.is_cancelled(), "words waiting on it never cut it");
+
         let stopped_by_person = tokio_util::sync::CancellationToken::new();
         stopped_by_person.cancel();
-        assert_eq!(watched(&turn, &stopped_by_person, after(STALL)), None);
-        assert_eq!(turn.cut(), None, "the person's Stop stands");
+        assert!(!watched(&turn, &stopped_by_person, after(STALL)));
+        assert!(!turn.stalled(), "the person's Stop stands");
 
-        assert_eq!(
-            watched(&turn, &token, after(ANSWER_QUIET)),
-            Some(Cut::ToAnswer)
-        );
+        assert!(watched(&turn, &token, after(STALL)));
         assert!(token.is_cancelled());
-        assert_eq!(turn.cut(), Some(Cut::ToAnswer));
-        turn.cut_for(Cut::Stalled);
-        assert_eq!(turn.cut(), Some(Cut::ToAnswer), "the first cut stands");
+        assert!(turn.stalled());
     }
 
     #[tokio::test(start_paused = true)]

@@ -174,7 +174,7 @@ impl Carrying {
 
 /// Whether `message` is a pass the hub asks of a request in progress, or
 /// the re-run of one a restart cut.
-fn continues(message: &str) -> bool {
+pub(crate) fn continues(message: &str) -> bool {
     message.starts_with(CARRY_ON_PROMPT) || message.starts_with(RESUME_PROMPT)
 }
 

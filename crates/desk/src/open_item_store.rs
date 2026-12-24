@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::goal::{GoalAsk, Proposal};
 use crate::needs_you::{NeedsFrom, NeedsKind};
 use crate::open_item::{AskLayout, ClosedBy, NewItem, OpenItem, OpenKind, OpenState};
+use crate::phone::speaker;
 use crate::store::DeskStore;
 
 pub(crate) const COLUMNS: &str = "id, boss, owner, kind, session, line_message, text, holding_up, \
@@ -20,6 +21,18 @@ pub(crate) const COLUMNS: &str = "id, boss, owner, kind, session, line_message, 
      said_count, changed_at, state, closed_at, closed_by, closed_why, raised_at, sessions, \
      prefer_scope, question, points, recommended, not_blocking, cant_decide, due_at, chased_at, \
      delivered_at, needs, source, option_notes, snoozed_until, anchor, nudges, next_nudge_at";
+
+/// Opens closed items again, where it is said which. Which phone they were
+/// closed from stays until they are closed anew
+/// ([`DeskStore::item_close_again`]).
+pub(crate) const REOPEN: &str = "UPDATE boss_open_items SET state = 'open', closed_at = NULL, \
+     closed_by = NULL, closed_why = NULL, delivered_at = NULL, snoozed_until = NULL, nudges = 0, \
+     next_nudge_at = NULL, nudge_lease = NULL, changed_at = now()";
+
+/// No other item of its key is open.
+pub(crate) const ALONE: &str = "NOT EXISTS (SELECT 1 FROM boss_open_items o \
+     WHERE o.boss = boss_open_items.boss AND o.dedupe_key = boss_open_items.dedupe_key \
+     AND o.state <> 'closed')";
 
 pub(crate) fn item(r: &Row) -> Result<OpenItem> {
     Ok(OpenItem {
@@ -146,12 +159,17 @@ impl DeskStore {
     /// The boss's questions about plan `plan`'s goal whose proposal isn't
     /// applied yet, open or closed, newest proposed first: the person may
     /// answer one on its buttons, which closes it, or the boss close it with
-    /// their answer before it applies it.
+    /// their answer before it applies it. An answer from a phone counts only
+    /// while that phone may run things.
     pub async fn goal_asks(&self, plan: Uuid) -> Result<Vec<GoalAsk>> {
         let client = self.pool().get().await?;
         client
             .query(
-                "SELECT id, proposal, proposed_at, closed_at, closed_by, closed_why \
+                "SELECT id, proposal, proposed_at, closed_at, closed_by, closed_why, \
+                 closed_via IS NULL OR EXISTS (\
+                   SELECT 1 FROM desk_phones p LEFT JOIN desk_phone_switches s USING (person) \
+                   WHERE p.id = closed_via AND p.removed_at IS NULL \
+                   AND p.may_run AND coalesce(s.may_run, true)) AS stands \
                  FROM boss_open_items WHERE plan = $1 AND proposal IS NOT NULL \
                  AND proposed_at IS NOT NULL AND applied_at IS NULL \
                  ORDER BY proposed_at DESC, id",
@@ -164,7 +182,7 @@ impl DeskStore {
                 let why: Option<String> = r.try_get("closed_why")?;
                 let at: Option<DateTime<Utc>> = r.try_get("closed_at")?;
                 let answered = match (by.as_deref(), why, at) {
-                    (Some("person"), Some(why), Some(at)) => why
+                    (Some("person"), Some(why), Some(at)) if r.try_get("stands")? => why
                         .strip_prefix(crate::goal::YOU_ANSWERED)
                         .map(|a| (at, a.to_string())),
                     _ => None,
@@ -708,15 +726,29 @@ impl DeskStore {
             .query_opt(
                 &format!(
                     "UPDATE boss_open_items SET state = 'closed', closed_at = now(), changed_at = now(), \
-                     closed_by = $2, closed_why = $3 WHERE id = $1 AND state <> 'closed' \
-                     RETURNING {COLUMNS}"
+                     closed_by = $2, closed_why = $3, closed_via = $4 \
+                     WHERE id = $1 AND state <> 'closed' RETURNING {COLUMNS}"
                 ),
-                &[&id, &by.as_str(), &why],
+                &[&id, &by.as_str(), &why, &speaker()],
             )
             .await?
             .as_ref()
             .map(item)
             .transpose()
+    }
+
+    /// Closes item `id` as it was before it was opened again, from the same
+    /// phone if one closed it then: what opened it didn't take.
+    pub async fn item_close_again(&self, id: Uuid, by: ClosedBy, why: &str) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE boss_open_items SET state = 'closed', closed_at = now(), changed_at = now(), \
+                 closed_by = $2, closed_why = $3 WHERE id = $1 AND state <> 'closed'",
+                &[&id, &by.as_str(), &why],
+            )
+            .await?;
+        Ok(())
     }
 
     /// Says what came of the person's answer to closed item `id`, closed
@@ -747,10 +779,10 @@ impl DeskStore {
             .query_opt(
                 &format!(
                     "UPDATE boss_open_items SET state = 'closed', closed_at = now(), changed_at = now(), \
-                     closed_by = $2, closed_why = $3 \
+                     closed_by = $2, closed_why = $3, closed_via = $4 \
                      WHERE line_message = $1 AND state <> 'closed' RETURNING {COLUMNS}"
                 ),
-                &[&message, &by.as_str(), &why],
+                &[&message, &by.as_str(), &why, &speaker()],
             )
             .await?
             .as_ref()
@@ -771,10 +803,10 @@ impl DeskStore {
             .query(
                 &format!(
                     "UPDATE boss_open_items SET state = 'closed', closed_at = now(), changed_at = now(), \
-                     closed_by = $2, closed_why = $3 \
+                     closed_by = $2, closed_why = $3, closed_via = $4 \
                      WHERE dedupe_key = $1 AND state <> 'closed' RETURNING {COLUMNS}"
                 ),
-                &[&key, &by.as_str(), &why],
+                &[&key, &by.as_str(), &why, &speaker()],
             )
             .await?
             .iter()
@@ -854,12 +886,7 @@ impl DeskStore {
         let client = self.pool().get().await?;
         let n = client
             .execute(
-                "UPDATE boss_open_items SET state = 'open', closed_at = NULL, closed_by = NULL, \
-                 closed_why = NULL, delivered_at = NULL, snoozed_until = NULL, nudges = 0, \
-                 next_nudge_at = NULL, nudge_lease = NULL, changed_at = now() \
-                 WHERE id = $1 AND state = 'closed' \
-                 AND NOT EXISTS (SELECT 1 FROM boss_open_items o WHERE o.boss = boss_open_items.boss \
-                 AND o.dedupe_key = boss_open_items.dedupe_key AND o.state <> 'closed')",
+                &format!("{REOPEN} WHERE id = $1 AND state = 'closed' AND {ALONE}"),
                 &[&id],
             )
             .await?;

@@ -26,7 +26,7 @@
 //! watcher runs is not news). One that holds the session for the boss's
 //! answer never stands against the answer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -90,6 +90,9 @@ pub(crate) fn stale(refused: &str) -> bool {
 /// The most boss turns whose instructions are kept as having read outside
 /// content: past it, they are forgotten all at once.
 const ARMED_KEPT: usize = 1024;
+
+/// What stands for words said from a phone that may not run work.
+const SAID_FROM_PHONE: &str = "(said from their phone, which may not run work: nothing to act on)";
 
 impl CrewHub {
     /// The person's own words to `boss` in its DM, as they reach it:
@@ -449,6 +452,22 @@ impl CrewHub {
         (!out.is_empty()).then_some(out)
     }
 
+    /// `rows` with what was said from a phone that may not run things now
+    /// left out: the turn that reads them isn't held to that phone's say.
+    fn said_as_heard(&self, rows: Vec<Happened>) -> Vec<Happened> {
+        let phones: HashSet<Uuid> = rows.iter().filter_map(|r| r.via).collect();
+        let limited = self.limited_now(phones);
+        rows.into_iter()
+            .map(|r| match r.via {
+                Some(phone) if limited.contains(&phone) => Happened {
+                    text: SAID_FROM_PHONE.into(),
+                    ..r
+                },
+                _ => r,
+            })
+            .collect()
+    }
+
     /// [`Self::picture_block`] part by part, each saying whether it may
     /// carry outside content: a session's own words (what it wrote or
     /// asked) and the facts its bosses kept (from what sessions said) may;
@@ -487,7 +506,7 @@ impl CrewHub {
                 }
             }
         };
-        let mine = self.desk.picture_recent_for(boss, SAID_ROWS);
+        let mine = self.said_as_heard(self.desk.picture_recent_for(boss, SAID_ROWS));
         rows_of(
             "What the person told you lately, your messages that never reached the crew, and the facts and standing orders that hold, oldest first:",
             &mine,
@@ -500,6 +519,7 @@ impl CrewHub {
                 .into_iter()
                 .filter(|r| r.session.is_some())
                 .collect();
+            let rows = self.said_as_heard(rows);
             rows_of(
                 "What happened for the session this turn is about, oldest first (the person's words in it, your instructions from every turn, what it said):",
                 &rows,

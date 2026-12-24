@@ -19,13 +19,15 @@ use workforce_common::session::{
     MessageRole, Session, SessionAttachment, SessionStore, TranscriptEntry, UnknownCursor,
 };
 use workforce_desk::attachments::{Attachment, MAX_PER_MESSAGE};
+use workforce_desk::phone::Phone;
 use workforce_desk::{
     Active, Author, Close, Closed, ConversationError, ConversationRead, Conversations, Copied,
     CopyToChat, Cursor, Match, Matches, Page, PutRead, Said, Speaker, Thread, Threads,
 };
 
+use crate::desk_phones::caller_of;
 use crate::desk_surface::shown;
-use crate::gateway::{resolve_caller_context, AuthFailure, CallerContext, GatewayState};
+use crate::gateway::{AuthFailure, CallerContext, GatewayState};
 
 /// How many transcript entries one read of the store asks for: dialogue is
 /// interleaved with tool rows, so a page of messages takes several.
@@ -612,7 +614,13 @@ pub(crate) async fn with_authors(desk: &workforce_desk::Desk, page: &mut Page) {
 
 /// The Desk conversation routes on `state`'s agents.
 pub fn router(state: Arc<GatewayState>) -> axum::Router {
-    workforce_desk::conversations::router(Arc::new(HubConversations(state)))
+    workforce_desk::conversations::router(Arc::new(HubConversations::new(state)))
+}
+
+/// [`router`] for `phone`: its person's conversations, whatever a request
+/// carries.
+pub(crate) fn phone_router(state: Arc<GatewayState>, phone: Phone) -> axum::Router {
+    workforce_desk::conversations::router(Arc::new(HubConversations(state, Some(phone))))
 }
 
 /// The most threads one listing holds: the ones with the newest replies.
@@ -930,9 +938,15 @@ pub(crate) fn desk_person(
 /// Reads a person's Desk conversations for the person a request carries: a
 /// paired device (or a signed-in person) reads their own. The gateway's
 /// admin token names no person, so it reads none.
-pub(crate) struct HubConversations(pub(crate) Arc<GatewayState>);
+///
+/// On the routes built for a phone, every request is that phone's person's.
+pub(crate) struct HubConversations(Arc<GatewayState>, Option<Phone>);
 
 impl HubConversations {
+    pub(crate) fn new(state: Arc<GatewayState>) -> Self {
+        Self(state, None)
+    }
+
     /// The person a request is from, when they may read their
     /// conversations.
     pub(crate) async fn person(
@@ -942,7 +956,7 @@ impl HubConversations {
     ) -> Result<String, ConversationError> {
         desk_person(
             &self.0,
-            &resolve_caller_context(&self.0, headers, token).await,
+            &caller_of(&self.0, self.1.as_ref(), headers, token).await,
         )
     }
 

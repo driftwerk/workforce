@@ -405,6 +405,45 @@ async fn a_conversing_remote_boss_hears_only_what_its_grant_shows_until_its_hub_
     .await;
 }
 
+/// A boss on another hub can't be held to what a phone may do, so what one
+/// that may not run things said is told to it without its words; anyone
+/// else's is told whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_elsewhere_isnt_shown_what_a_limited_phone_said() {
+    use workforce_desk::crew::Party;
+    use workforce_desk::line::{LineKind, LineMessage};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let state = with_vault(dir.path());
+        let d = desk(pool, dir.path()).await;
+        let stop = CancellationToken::new();
+        let crew = CrewHub::start(state, d.clone(), FAST, stop);
+        let s = new_session(&d, dir.path(), "acme-api").await;
+        let item = workforce_desk::session_item(s.id);
+        d.change_layout(|l| l.create("acme", "Acme", std::slice::from_ref(&item), None))
+            .await
+            .unwrap();
+        grant(&d, "acme", 1, "replies", &[s.id]).await;
+        let boss = workforce_desk::grant::BossRef::parse("remote:driftwerk/allan").unwrap();
+        let (person, phone) = super::phone_words::phone_of(&crew, &d, false).await;
+        let shown = async |phone: Option<uuid::Uuid>| {
+            let m = workforce_desk::phone::speaking(phone, async {
+                let (you, to) = (Party::you(), Party::session(&s));
+                LineMessage::new(you, to, LineKind::Tell, "ship it".into(), 0)
+            });
+            crate::boss::notices::remote::shows_words(&crew, "acme", &boss, &m.await).await
+        };
+        assert!(shown(None).await, "said at the computer");
+        assert!(!shown(Some(phone)).await);
+        d.store()
+            .phone_change(&person, phone, None, Some(true))
+            .await
+            .unwrap();
+        assert!(shown(Some(phone)).await);
+    })
+    .await;
+}
+
 /// One socket carrying a link whose boss runs as one conversation and a
 /// classic one: the first hears notices alone, the second `event` frames
 /// alone, as it always has.

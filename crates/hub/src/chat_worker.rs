@@ -286,9 +286,16 @@ async fn run_chat_turn(
     };
     let (nats, subject) = (nats.clone(), progress_subject.to_string());
     let desk = request.desk.is_some();
-    let conducted = crate::live_turns::conduct(&mut live, service, progress, move |rx| {
-        forward_progress(rx, nats, subject, desk)
-    })
+    let quick = request.desk.as_ref().map(|desk| {
+        crate::quick_reply::QuickTo::at(Arc::clone(service), &request.user, desk.target.clone())
+    });
+    let conducted = crate::live_turns::conduct(
+        &mut live,
+        service,
+        progress,
+        move |rx| forward_progress(rx, nats, subject, desk),
+        quick,
+    )
     .await;
     let session_id = conducted.session_id.clone();
     (session_id, conducted.closing(service), Some(live))

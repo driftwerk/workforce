@@ -1041,7 +1041,7 @@ impl CrewHub {
 /// What a local overseer may ask of its group's or its plans' sessions on
 /// a machine, through the relay: by a session id of the machine's
 /// (`devbox/<id>`).
-const RELAYED: [&str; 12] = [
+const RELAYED: [&str; 13] = [
     "crew.history",
     super::inside::NAME,
     "crew.take_on",
@@ -1054,6 +1054,7 @@ const RELAYED: [&str; 12] = [
     "crew.resume",
     "crew.restart",
     "crew.release",
+    super::closing::TOOL,
 ];
 
 impl CrewTool {
@@ -1186,11 +1187,7 @@ impl CrewTool {
             .is_some_and(|p| !p.trim().is_empty());
         // The person's preferences are this hub's: the machine never
         // weighs one it doesn't keep, and its decision doesn't cite it.
-        if let Some(o) = sent.as_object_mut() {
-            for f in super::preferences::ACT_FIELDS {
-                o.remove(f);
-            }
-        }
+        let sent = super::preferences::unpreferred(&sent);
         let agent = b.service.agent_id.as_str();
         // Who holds which job is kept here, the boss's home, for its
         // sessions here and on machines alike: reserved before it goes.
@@ -1244,6 +1241,7 @@ impl CrewTool {
                 _ => None,
             }
         };
+        let closing = (name == super::closing::TOOL).then(|| sent.clone());
         let (relayed, inside) =
             futures::join!(crew.relay(machine, &g, name, sent, agent, &ceiling), inside);
         if let Some(a) = &assigned {
@@ -1254,6 +1252,9 @@ impl CrewTool {
         }
         let answered = match relayed {
             Ok(a) => {
+                if let (Some(sent), super::served::ServedStatus::Ok) = (&closing, &a.status) {
+                    crew.follow_machine_close(machine, agent, sent, &a.body);
+                }
                 let said = reported(
                     &workforce_desk::sees::capped(
                         &a.body.to_string(),
@@ -1401,7 +1402,7 @@ pub(crate) fn describe(name: &str) -> &'static str {
             "crew.approve" => "Allow a session's pending request (session_id, approval_id from crew.overview).",
             "crew.deny" => "Deny a session's pending request (session_id, approval_id from crew.overview). Never one that only reads (CI status, PR checks, logs, git status or diff), even while you hold the session: a hold stops new work, never reading.",
             "crew.stop" => "Stop a running Desk session; its conversation is kept and it stays on the grid. A session the person started in a Desk terminal can't be stopped (the shell is theirs): interrupt it instead. To close a session whose work is done, use crew.close_session instead.",
-            super::closing::TOOL => "Close a session whose work is done and remove it from Desk (off the grid, the sidebar and the closed list), as the person's Remove does: its conversation and folder stay on this Mac, and the Undo on your decision brings it back. Use it, not crew.stop or crew.release, when the person asks you to close finished sessions. On your own judgement, only one you started or were handed (another is a one-click suggestion to the person), and only at rest: never one working, asking, waiting on the person, that the person is in now, or with uncommitted files or unpushed commits in its folder (you're told why it stays open). When the person asked you to close it, set person_asked: it closes whoever runs it and whatever would hold it, with what it waited on them for, or by itself once its turn ends if it is mid-turn; work in its folder only keeps it among the closed sessions. Only one open in a terminal they may be typing into stays open, and you're told so. Never ask the person to close it themselves.",
+            super::closing::TOOL => "Close a session whose work is done and remove it from Desk (off the grid, the sidebar and the closed list), as the person's Remove does, on this Mac or on one of the person's machines (machine/<id>): its conversation and folder stay where it ran, and on this Mac the Undo on your decision brings it back. Use it, not crew.stop or crew.release, when the person asks you to close finished sessions. On your own judgement, only one you started or were handed (another is a one-click suggestion to the person), and only at rest: never one working, asking, waiting on the person, that the person is in now, or with uncommitted files or unpushed commits in its folder (you're told why it stays open). When the person asked you to close it, set person_asked: it closes whoever runs it and whatever would hold it, with what it waited on them for, at once, or by itself once a tool call under way ends (within minutes at most); work in its folder only keeps it among the closed sessions. Only one open in a terminal they may be typing into stays open, and you're told so. Never ask the person to close it themselves.",
             "crew.interrupt" => "End the turn a working session is on, as Esc in its terminal: it, and the terminal it runs in, keep running, and the shell stays the person's. Works for sessions started in a Desk terminal too.",
             "crew.resume" => "Resume a stopped session, optionally with a prompt. A session in another terminal can only be resumed once it has ended there.",
             "crew.restart" => "Stop a session and resume it with a new prompt, e.g. to get it unstuck.",
@@ -1410,7 +1411,7 @@ pub(crate) fn describe(name: &str) -> &'static str {
             "crew.assign_ticket" => "Hand a ticket on the board (ticket, its key like ACM-12) to a session (to: { \"session\": id }), an agent (to: { \"agent\": id }) or a new session started for it, which you run (to: { \"newSession\": { \"folder\": path, \"engine\": optional } }). The ticket moves to Doing and its holder is told. Only a ready ticket can be handed out (crew.board); a new session counts against your limit of sessions at once. Handing out work is for what the person has let you hand out.",
             "crew.move_ticket" => "Move a ticket on the board (ticket, its key like ACM-12) to a column (state): backlog, todo, doing, review or done. Dropping a ticket is always the person's call, so it becomes a suggestion for them. Read a ticket in full with crew.ticket; change its words with crew.edit_ticket, comment with crew.comment_ticket.",
             "crew.take_on" => "Run a session for the person (session_id): it wakes you each time its turn ends, so you can tell it the next step. You take it on yourself only when the person lets you take on every session; otherwise this offers it to them. The person can take over any time by typing in it; it is theirs while they are active there (a couple of minutes after their last input, unless they pin it), and your messages wait until then. A session on one of the person's machines is named <machine>/<id>, as crew.overview lists it.",
-            "crew.release" => "Let a session you run go (session_id): the person runs it on their own, and its turn ends no longer wake you. Say why in reason. Pass done: true only when the session's work is finished: that release alone keeps your right to close it with crew.close_session (a session on one of the person's machines is always theirs to close); any other release leaves closing it to the person.",
+            "crew.release" => "Let a session you run go (session_id): the person runs it on their own, and its turn ends no longer wake you. Say why in reason. Pass done: true only when the session's work is finished: that release alone keeps your right to close it with crew.close_session; any other release leaves closing it to the person, unless they ask you to.",
             LOGINS => "The person's logins for each engine (their Claude accounts, as Desk keeps them): each one's name, provider, id, whether it is the default, whether its sign-in can be used, how far into its plan's windows it was last read and when they reset, whether it is at its limit or turned away by the provider (and why, and until when), and which sessions run on it. Name a login by its name or id in crew.switch_login and crew.handoff.",
             SWITCH_LOGIN => "Move a Desk session (session_id) to another of the person's logins of the same provider (login: its name or id from crew.logins), its conversation kept: Desk checks first that the login serves, then starts the session again in place on it (one whose turn stopped on its old login's limit is told why and carries on; one working moves once its turn and the work it left running end). Use it when a session's login is at its limit or turned away and Desk hasn't moved it already; Desk never moves a session to another provider's login. Say why in reason.",
             "crew.set_mode" => "Change a Desk session's permission mode (session_id, mode): default (manual: it asks), acceptEdits, plan, auto (it decides what is safe) or bypassPermissions (it asks for nothing). Desk starts it again in place in that mode, its conversation kept, and says the mode it now runs in. Set it between turns, never while it works or waits on an answer: auto before routine work, default before work that will need your judgement. auto is for an overseer that acts on its own or is unbound, bypassPermissions for an unbound one only, on a session it runs (take it on first); a Claude Code session you start while you act on your own opens in auto, a Codex one with Approve for me. Either ends with that: once you don't act on your own (auto), aren't unbound (bypass) or don't run it, it starts in its own mode again, as it does when the person resumes it. Otherwise only default, acceptEdits and plan, where the person switched it on.",
@@ -1557,7 +1558,7 @@ pub(crate) fn schema(name: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
         super::closing::TOOL => act(
             props(json!({
                 "session_id": session_schema(),
-                "person_asked": { "type": "boolean", "description": "true when the person asked you to close it, or to clean up their sessions: it closes, now or once its turn ends" }
+                "person_asked": { "type": "boolean", "description": "true when the person asked you to close it, or to clean up their sessions: it closes, now or once a tool call under way ends" }
             })),
             &["session_id"],
         ),
@@ -1794,9 +1795,10 @@ mod tests {
     use workforce_desk::model::{Engine, Origin};
 
     #[test]
-    fn a_boss_is_never_told_it_may_close_a_machine_session_it_cant() {
-        assert!(!RELAYED.contains(&"crew.close_session"));
-        assert!(describe("crew.release").contains("machines is always theirs to close"));
+    fn a_boss_closes_a_machine_session_the_person_asks_it_to_close() {
+        assert!(RELAYED.contains(&super::super::closing::TOOL));
+        assert!(describe(super::super::closing::TOOL).contains("machine/<id>"));
+        assert!(!describe("crew.release").contains("always theirs to close"));
     }
 
     #[test]

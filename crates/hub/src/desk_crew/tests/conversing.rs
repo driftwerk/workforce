@@ -1004,7 +1004,7 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
 
 /// The person's words, keyed `dedupe`, recorded for `c`, given to its
 /// latest turn and on its work list as an ask.
-async fn heard(
+pub(super) async fn heard(
     store: &Arc<dyn BossStore>,
     c: &crate::boss::store::Conversation,
     dedupe: &str,
@@ -1656,7 +1656,7 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
 }
 
 /// The item id in what `crew.ask_person` said.
-fn item_of(said: &Value) -> Uuid {
+pub(super) fn item_of(said: &Value) -> Uuid {
     let said = said["said"].as_str().unwrap();
     let id = said
         .split("item ")

@@ -407,6 +407,16 @@ export const WIDGET_GOLDEN_CASES: { name: string; input: unknown }[] = [
     name: "twelve-parts",
     input: { parts: Array.from({ length: 12 }, (_, i) => ({ feed: FEED, view: { kind: "text", text: `t${i}` } })) },
   },
+  {
+    name: "agenda",
+    input: {
+      title: "Agenda",
+      parts: [
+        { feed: FEED, view: { kind: "agenda", start: "start", end: "end", title: "title", all_day: "all_day", label: "calendar", colour: "colour" } },
+        { feed: FEED, view: { kind: "agenda", start: "start", title: "title", end: null, location: "location" } },
+      ],
+    },
+  },
   { name: "error-not-an-object", input: ["parts"] },
   { name: "error-no-parts", input: { title: "Empty", parts: [] } },
   { name: "error-parts-not-a-list", input: { parts: { feed: FEED } } },
@@ -454,6 +464,8 @@ export const WIDGET_GOLDEN_CASES: { name: string; input: unknown }[] = [
   { name: "error-bars-no-label", input: { parts: [{ feed: FEED, view: { kind: "bars", value: "v" } }] } },
   { name: "error-flow-no-to", input: { parts: [{ feed: FEED, view: { kind: "flow", from: "a" } }] } },
   { name: "error-stages-no-state", input: { parts: [{ feed: FEED, view: { kind: "stages", name: "a" } }] } },
+  { name: "error-agenda-no-start", input: { parts: [{ feed: FEED, view: { kind: "agenda", title: "title", end: "end" } }] } },
+  { name: "error-agenda-colour-not-a-key", input: { parts: [{ feed: FEED, view: { kind: "agenda", start: "start", title: "title", colour: "slot 1" } }] } },
   { name: "error-custom-no-html", input: { parts: [{ feed: FEED, view: { kind: "custom", html: "  " } }] } },
   { name: "error-custom-only-a-bom", input: { parts: [{ feed: FEED, view: { kind: "custom", html: "\u{FEFF} " } }] } },
   {

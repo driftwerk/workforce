@@ -37,7 +37,7 @@ use workforce_desk::crew::By;
 use workforce_desk::crew::{self, Card, Extras, ItemRefused, MentionedApproval};
 use workforce_desk::line::{Asked, Delivery, LineKind, LineMessage};
 use workforce_desk::model::{DeskEvent, SessionState};
-use workforce_desk::needs_you::approvals::{decided_only, Decided, DECIDED_ONLY};
+use workforce_desk::needs_you::approvals::{decided_only, DECIDED_ONLY};
 use workforce_desk::needs_you::{follows, NeedsKind, SourceSetting};
 use workforce_desk::open_item::{
     self, ClosedBy, NewItem, OpenItem, OpenKind, OpenState, DONE_WHY, DROPPED_WHY, FIRST_RESTATE,
@@ -45,9 +45,12 @@ use workforce_desk::open_item::{
 };
 
 use super::actions::{Action, Handout, Target, STATUS_QUESTION};
+use super::answers::{does, goes_to_boss, Does};
 use super::conversing::Untold;
 use super::decisions::Done;
+use super::deliver::{phone_of, theirs_mark};
 use workforce_desk::open_item_store::Opened;
+use workforce_desk::phone::{speaker, speaking};
 use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::EventKind;
 use workforce_desk::Speaker;
@@ -56,6 +59,7 @@ use super::tools::Bound;
 use super::waiting;
 use super::CrewHub;
 use crate::boss::deliver::{card_said, unsent_answer, Delivered, CARD_SHOWN};
+use crate::hub_core::live_turns::TurnBusy;
 
 pub const ASK: &str = "crew.ask_person";
 pub const CLOSE: &str = "crew.close_item";
@@ -254,7 +258,7 @@ fn session_of_key(key: &str) -> Option<Uuid> {
 }
 
 /// The request an approval key (`approval:{session}:{approval}`) names.
-fn approval_of_key(key: &str) -> Option<(Uuid, Uuid)> {
+pub(super) fn approval_of_key(key: &str) -> Option<(Uuid, Uuid)> {
     let mut parts = key.splitn(3, ':');
     (parts.next()? == "approval").then_some(())?;
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
@@ -1615,27 +1619,35 @@ impl CrewHub {
         if item.state == OpenState::Closed {
             return Err(ItemRefused::Closed);
         }
-        if let Some(decided) = Decided::of(&item.dedupe_key) {
-            return self.decide_item(&decided, answer).await;
-        }
-        // What a session waits on: the answer goes to it, and closes it.
-        if waiting::is_waiting(&item.dedupe_key) {
-            self.answer_wait(&item, answer)
-                .await
-                .map_err(ItemRefused::Cant)?;
-            return Ok("Sent.".into());
-        }
-        if let Some(ask) = item.line_message {
-            self.desk
-                .line_answer(ask, workforce_desk::LineSender::Person, answer.to_string())
-                .await
-                .map_err(|e| match e {
-                    workforce_desk::LineError::Refused(r) => ItemRefused::Cant(r.to_string()),
-                    workforce_desk::LineError::Desk(e) => {
-                        ItemRefused::Cant(Self::item_err(eyre::eyre!("{e}")))
-                    }
-                })?;
-            return Ok("Sent.".into());
+        let does = does(&item, answer);
+        match &does {
+            Does::Decides(decided) => return self.decide_item(decided, answer).await,
+            // The answer goes to it, and closes it.
+            Does::AnswersWait => {
+                self.answer_wait(&item, answer)
+                    .await
+                    .map_err(ItemRefused::Cant)?;
+                return Ok("Sent.".into());
+            }
+            Does::AnswersAsk(ask) => {
+                self.desk
+                    .line_answer(*ask, workforce_desk::LineSender::Person, answer.to_string())
+                    .await
+                    .map_err(|e| match e {
+                        workforce_desk::LineError::Refused(r) => ItemRefused::Cant(r.to_string()),
+                        workforce_desk::LineError::Desk(e) => {
+                            ItemRefused::Cant(Self::item_err(eyre::eyre!("{e}")))
+                        }
+                    })?;
+                return Ok("Sent.".into());
+            }
+            Does::Limits { .. }
+            | Does::GoesOn
+            | Does::Moves
+            | Does::Runaway { .. }
+            | Does::Ends { .. }
+            | Does::Prefers(..)
+            | Does::TellsBoss => {}
         }
         let closed = store
             .item_close(
@@ -1647,30 +1659,24 @@ impl CrewHub {
             .map_err(|e| ItemRefused::Cant(Self::item_err(e)))?
             .ok_or(ItemRefused::Closed)?;
         let conversing = !self.runs_classic(&closed.boss);
-        if conversing && goes_to_boss(&closed, answer) {
+        if conversing && does == Does::TellsBoss {
             let said = answer_said(&closed, answer);
             self.closed_noticed(&closed, &format!("answered:{answer}"), said)
                 .await?;
         }
-        if let Some(said) = self.plan_limit_answer(&closed, answer).await {
+        let done = match does {
+            Does::Limits { .. } => self.plan_limit_answer(&closed, answer).await,
+            Does::GoesOn => self.go_on_answer(&closed, answer).await,
+            Does::Moves => self.move_answer(&closed, answer).await,
+            Does::Runaway { .. } => self.runaway_answer(&closed, answer).map(Ok),
+            Does::Ends { .. } => self.ending_answer(&closed, answer).await,
+            // "You undid … Should I change that preference?": keeping or
+            // forgetting it is done here; changing it goes to the boss.
+            Does::Prefers(pref, state) => Some(Ok(self.overrule_answered(pref, state).await)),
+            Does::Decides(_) | Does::AnswersWait | Does::AnswersAsk(_) | Does::TellsBoss => None,
+        };
+        if let Some(said) = done {
             return said.map_err(ItemRefused::Cant);
-        }
-        if let Some(said) = self.go_on_answer(&closed, answer).await {
-            return said.map_err(ItemRefused::Cant);
-        }
-        if let Some(said) = self.move_answer(&closed, answer).await {
-            return said.map_err(ItemRefused::Cant);
-        }
-        if let Some(said) = self.runaway_answer(&closed, answer) {
-            return Ok(said);
-        }
-        if let Some(said) = self.ending_answer(&closed, answer).await {
-            return said.map_err(ItemRefused::Cant);
-        }
-        // "You undid … Should I change that preference?": keeping or
-        // forgetting it is done here; changing it goes to the boss.
-        if let Some(done) = self.overrule_answered(&closed, answer).await {
-            return Ok(done);
         }
         if conversing {
             return Ok("Answered.".into());
@@ -1687,18 +1693,20 @@ impl CrewHub {
             crate::shutdown::Settling::begin(),
             Delivering::begin(&closed),
         );
-        tokio::spawn(async move {
+        tokio::spawn(speaking(speaker(), async move {
             let _held = held;
             crew.answer_delivered(&service, &owner, &closed, &answer)
                 .await;
-        });
+        }));
         Ok("Answered.".into())
     }
 
     /// Tells the conversation of `closed`'s boss `text`, what the person did
     /// with it (`how`, once for each different thing they do). Closed first,
     /// so of two at once only one is told; when it doesn't reach the boss,
-    /// `closed` opens again and the person is told why.
+    /// `closed` opens again and the person is told why. Desk's own words of
+    /// it (dropped, done) are no phone's; what the person answered from one
+    /// is.
     pub(super) async fn closed_noticed(
         &self,
         closed: &OpenItem,
@@ -1764,7 +1772,28 @@ impl CrewHub {
                     return Ok(false);
                 }
                 let held = || reached(service, owner, closed, answer).unwrap_or(false);
-                if held() || me.offered(service, owner, closed, message).await || held() {
+                if held() {
+                    return Ok(true);
+                }
+                // The words of a phone that may not run things get a turn of
+                // their own: the turn is what holds a boss to what they may
+                // have done.
+                let phone = speaker();
+                let steers = match phone {
+                    Some(phone) => me.phone_runs(phone).await == Ok(true),
+                    None => true,
+                };
+                let id = answer_id(closed).to_string();
+                let id = phone.map_or_else(|| id.clone(), |p| theirs_mark(Some(p), &id));
+                if steers && me.offered(service, owner, &id, message).await {
+                    // Left unread by that turn, a phone's words are said
+                    // again here, never by a turn that isn't held to them.
+                    return match phone {
+                        Some(_) => Err(TurnBusy.into()),
+                        None => Ok(true),
+                    };
+                }
+                if held() {
                     return Ok(true);
                 }
                 let (asked, kept) = tokio::sync::oneshot::channel();
@@ -1797,14 +1826,14 @@ impl CrewHub {
         }
     }
 
-    /// Offers `message`, the person's answer to `closed`, to the turn running
-    /// in `service`'s DM with `owner`, as a follow-up they type there is,
-    /// under the answer's own id: whether it took it in.
-    async fn offered(
+    /// Offers `message`, the person's own, to the turn running in
+    /// `service`'s DM with `owner`, as a follow-up they type there is, under
+    /// `id`: whether it took it in.
+    pub(super) async fn offered(
         &self,
         service: &crate::serve::AgentService,
         owner: &str,
-        closed: &OpenItem,
+        id: &str,
         message: &str,
     ) -> bool {
         let Some(dm) = service.sessions.find(DESK_CHANNEL, owner).ok().flatten() else {
@@ -1815,7 +1844,7 @@ impl CrewHub {
             user: owner.to_string(),
             place: Some(DeskPlace::Dm { thread: None }),
             queue: false,
-            id: Some(answer_id(closed).to_string()),
+            id: Some(id.to_string()),
         };
         let taken = crate::gateway::steer(service.nats().as_ref(), service, &dm.id, follow_up)
             .await
@@ -1956,7 +1985,7 @@ impl CrewHub {
                 "The person dropped what you asked them, unanswered: {}",
                 crate::boss::notices::quoted_item(&closed, &closed.text, "your question")
             );
-            self.closed_noticed(&closed, "dropped", said).await?;
+            speaking(None, self.closed_noticed(&closed, "dropped", said)).await?;
         }
         Ok("Dropped.".into())
     }
@@ -1989,7 +2018,7 @@ impl CrewHub {
                 "The person did what you left to them: {}",
                 crate::boss::notices::quoted_item(&closed, &closed.text, "your note")
             );
-            self.closed_noticed(&closed, "done", said).await?;
+            speaking(None, self.closed_noticed(&closed, "done", said)).await?;
         }
         Ok("Done.".into())
     }
@@ -2683,19 +2712,6 @@ pub(super) fn persons_own(key: &str) -> bool {
         || workforce_desk::plan::ending_of(key).is_some()
 }
 
-/// Whether the person's `answer` to `item` is for its boss: not a session's
-/// wait or question it goes to, nor a preference it keeps or forgets.
-pub(crate) fn goes_to_boss(item: &OpenItem, answer: &str) -> bool {
-    !waiting::is_waiting(&item.dedupe_key)
-        && item.line_message.is_none()
-        && super::preferences::overrule_of(item, answer).is_none()
-        && !super::plan_limit::answers(item, answer)
-        && !super::runaway::answers(item, answer)
-        && crate::boss::limit::go_on_of(&item.dedupe_key, &item.options, answer).is_none()
-        && crate::boss::channels::move_card_of(&item.dedupe_key).is_none()
-        && super::plan::ending_answered(item, answer).is_none()
-}
-
 /// The id the person's answer to `item` is said to its boss under: the
 /// same for each try at it, and new each time the item is answered.
 pub(super) fn answer_id(item: &OpenItem) -> Uuid {
@@ -2712,13 +2728,16 @@ fn reached(
     answer: &str,
 ) -> eyre::Result<bool> {
     let (id, said) = (answer_id(item).to_string(), answer_message(item, answer));
+    let under = |mark: &str| {
+        mark == id || phone_of(mark).is_some_and(|p| mark == theirs_mark(Some(p), &id))
+    };
     Ok(service
         .sessions
         .find(DESK_CHANNEL, owner)?
         .is_some_and(|dm| {
             dm.messages.iter().any(|m| {
                 m.role == workforce_common::session::MessageRole::User
-                    && (m.external_id.as_deref() == Some(id.as_str())
+                    && (m.external_id.as_deref().is_some_and(under)
                         || (item.closed_at.is_none_or(|at| m.timestamp >= at)
                             && m.content.contains(&said)))
             })

@@ -9,6 +9,7 @@ use workforce_agent::tools::{Tool, ToolResult};
 use super::*;
 use crate::boss::store::{MemoryBossStore, Notice, NoticeState, PauseWhy};
 use crate::boss::BossKey;
+use crate::desk_crew::deliver::theirs_mark;
 
 async fn conversation(store: &dyn BossStore) -> Conversation {
     store
@@ -674,6 +675,25 @@ pub(super) async fn an_ask_left_open_comes_back_until_the_person_is_told(
         told_carried(&store).await.len(),
         1,
         "it comes back once the pause is lifted"
+    );
+
+    let phone = Uuid::new_v4();
+    let mark = theirs_mark(Some(phone), "m9");
+    let theirs = asked(store.as_ref(), &c, &mark, "and the docs?").await;
+    let due = Utc::now().trunc_subsecs(6) - Duration::seconds(1);
+    store.carry(theirs.id, due).await.unwrap();
+    let told = told_carried(&store).await;
+    let seqs: Vec<i64> = told.iter().map(|(_, seq)| *seq).collect();
+    let pending = store.pending(c.id, 40).await.unwrap();
+    let back: Vec<_> = pending
+        .iter()
+        .filter(|n| seqs.contains(&n.seq))
+        .map(|n| (n.notice.about.clone(), n.phone))
+        .collect();
+    assert_eq!(
+        back,
+        [(Some(format!("item:{}", theirs.id)), Some(phone))],
+        "what a phone asked comes back as that phone's"
     );
 
     let thanks = asked(store.as_ref(), &c, "m2", "thanks").await;

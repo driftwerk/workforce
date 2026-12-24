@@ -16,8 +16,8 @@ pub const MAX_PARTS: usize = 12;
 pub const MAX_KEY: usize = 64;
 pub const MAX_HTML: usize = 65536;
 const MAX_SERIES: usize = 8;
-pub const VIEW_KINDS: [&str; 9] = [
-    "stat", "chart", "table", "bars", "chips", "text", "stages", "flow", "custom",
+pub const VIEW_KINDS: [&str; 10] = [
+    "stat", "chart", "table", "bars", "chips", "text", "stages", "flow", "agenda", "custom",
 ];
 const CHART_KINDS: [&str; 5] = ["pie", "bar", "line", "area", "scatter"];
 const COLUMN_FORMATS: [&str; 6] = ["number", "currency", "integer", "percent", "id", "text"];
@@ -102,6 +102,18 @@ pub enum View {
         #[serde(skip_serializing_if = "Option::is_none")]
         tone: Option<String>,
     },
+    Agenda {
+        start: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        end: Option<String>,
+        title: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        all_day: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        colour: Option<String>,
+    },
     Custom {
         html: String,
     },
@@ -134,6 +146,14 @@ impl View {
                 label,
                 tone,
             } => named(&[from, to], &[label, tone]),
+            Self::Agenda {
+                start,
+                end,
+                title,
+                all_day,
+                label,
+                colour,
+            } => named(&[start, title], &[end, all_day, label, colour]),
             Self::Custom { .. } => Vec::new(),
         }
     }
@@ -201,9 +221,13 @@ struct Fields<'a> {
 
 impl Fields<'_> {
     fn column(&self, field: &str) -> Result<String, String> {
+        let article = match self.kind.starts_with(['a', 'e', 'i', 'o', 'u']) {
+            true => "an",
+            false => "a",
+        };
         self.view.get(field).and_then(key).ok_or_else(|| {
             format!(
-                "{}: a {} view needs \"{field}\", the key of a column",
+                "{}: {article} {} view needs \"{field}\", the key of a column",
                 self.at, self.kind
             )
         })
@@ -269,6 +293,14 @@ fn view(at: &str, given: Option<&Value>) -> Result<View, String> {
             to: f.column("to")?,
             label: f.maybe_column("label")?,
             tone: f.maybe_column("tone")?,
+        },
+        "agenda" => View::Agenda {
+            start: f.column("start")?,
+            end: f.maybe_column("end")?,
+            title: f.column("title")?,
+            all_day: f.maybe_column("all_day")?,
+            label: f.maybe_column("label")?,
+            colour: f.maybe_column("colour")?,
         },
         _ => custom(at, view.get("html"))?,
     })

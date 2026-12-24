@@ -12,11 +12,20 @@ use uuid::Uuid;
 use crate::boss_notice::{Addressed, Listening, Noticed};
 use crate::crew::Party;
 use crate::line::{Asked, Delivery, LineKind, LineMessage, Urgency};
+use crate::open_item_store::{ALONE, REOPEN};
 use crate::store::{record_notices, DeskStore};
 
 const COLUMNS: &str = "id, at, sender, recipient, kind, text, in_reply_to, hop, delivery, \
     asked, escalation, group_id, delivered_at, handed_at, updated_at, chose, about, why, details, \
-    urgency, outside";
+    urgency, outside, via";
+
+/// Whether a row's words may go in now: a phone's only while it is paired,
+/// and those its session would act on only while it may run things
+/// ([`LineMessage::acts`]).
+const MAY_GO: &str = "(line_messages.via IS NULL OR EXISTS (\
+    SELECT 1 FROM desk_phones p LEFT JOIN desk_phone_switches s USING (person) \
+    WHERE p.id = line_messages.via AND p.removed_at IS NULL \
+    AND (NOT line_messages.acts OR (p.may_run AND coalesce(s.may_run, true)))))";
 
 /// A question waiting on the person: asked of them, or given to them by
 /// the overseer (as [`crate::service`]'s `needs_you` reads a row).
@@ -59,6 +68,7 @@ fn message(row: &Row) -> Result<LineMessage> {
         actions: Vec::new(),
         late: false,
         outside: row.try_get("outside")?,
+        via: row.try_get("via")?,
     };
     m.shape();
     Ok(m)
@@ -80,13 +90,13 @@ async fn put_line_on(client: &(impl GenericClient + Sync), m: &LineMessage) -> R
     client
         .execute(
             &format!(
-                "INSERT INTO line_messages ({COLUMNS}) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) \
+                "INSERT INTO line_messages ({COLUMNS}, acts) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23) \
                  ON CONFLICT (id) DO UPDATE SET recipient = EXCLUDED.recipient, \
                  text = EXCLUDED.text, delivery = EXCLUDED.delivery, \
                  asked = EXCLUDED.asked, escalation = EXCLUDED.escalation, \
                  delivered_at = EXCLUDED.delivered_at, handed_at = EXCLUDED.handed_at, \
-                 updated_at = EXCLUDED.updated_at"
+                 updated_at = EXCLUDED.updated_at, acts = EXCLUDED.acts"
             ),
             &[
                 &m.id,
@@ -113,6 +123,8 @@ async fn put_line_on(client: &(impl GenericClient + Sync), m: &LineMessage) -> R
                 &m.details,
                 &m.urgency.map(Urgency::as_str),
                 &m.outside,
+                &m.via,
+                &(m.via.is_some() && m.acts()),
             ],
         )
         .await?;
@@ -356,12 +368,80 @@ impl DeskStore {
         Ok(Some((withdrawn, reopened)))
     }
 
+    /// Withdraws what phones sent sessions that waits and they may no longer
+    /// send, and asks again each question an answer of theirs didn't reach,
+    /// its item in the person's Needs you with it: every row changed.
+    pub async fn line_withdraw_phones(&self) -> Result<Vec<LineMessage>> {
+        let listening = self.listening().await;
+        let mut client = self.pool().get().await?;
+        let mut tx = client.transaction().await?;
+        let mut changed = tx
+            .query(
+                &format!(
+                    "UPDATE line_messages SET delivery = 'withdrawn', updated_at = now() \
+                     WHERE via IS NOT NULL AND delivery IN ('queued', 'held') AND NOT {MAY_GO} \
+                     RETURNING {COLUMNS}"
+                ),
+                &[],
+            )
+            .await?
+            .iter()
+            .map(message)
+            .collect::<Result<Vec<_>>>()?;
+        let asks: Vec<Uuid> = changed
+            .iter()
+            .filter(|m| m.kind == LineKind::Answer)
+            .filter_map(|m| m.in_reply_to)
+            .collect();
+        if !asks.is_empty() {
+            let reopened = tx
+                .query(
+                    &format!(
+                        "UPDATE line_messages SET updated_at = now(), \
+                         asked = CASE WHEN escalation IS NULL THEN 'open' ELSE 'escalated' END \
+                         WHERE id = ANY($1) AND kind = 'ask' AND asked = 'answered' \
+                         RETURNING {COLUMNS}"
+                    ),
+                    &[&asks],
+                )
+                .await?;
+            for row in &reopened {
+                changed.push(message(row)?);
+            }
+            tx.execute(
+                &format!(
+                    "{REOPEN} WHERE line_message = ANY($1) AND state = 'closed' \
+                     AND closed_by = 'person' AND {ALONE}"
+                ),
+                &[&asks],
+            )
+            .await?;
+        }
+        let notices = notice_lines(&mut tx, listening.as_deref(), &changed).await?;
+        tx.commit().await?;
+        committed(&notices).await;
+        Ok(changed)
+    }
+
+    /// Whether row `id`'s words may go in now, by the phone they came from.
+    pub async fn line_may_go(&self, id: Uuid) -> Result<bool> {
+        let client = self.pool().get().await?;
+        let row = client
+            .query_opt(
+                &format!("SELECT {MAY_GO} FROM line_messages WHERE id = $1"),
+                &[&id],
+            )
+            .await?;
+        Ok(row.map(|r| r.try_get(0)).transpose()?.unwrap_or(false))
+    }
+
     /// Gives what waits for the session `from` (queued, or held while it
     /// isn't running) to `to`, whose work it now is. The rows as they now
     /// are; what Desk's plugin already took stays.
     pub async fn line_readdress(&self, from: &str, to: &Party) -> Result<Vec<LineMessage>> {
-        let client = self.pool().get().await?;
-        client
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        let moved = tx
             .query(
                 &format!(
                     "UPDATE line_messages SET recipient = $2, updated_at = now() \
@@ -373,7 +453,13 @@ impl DeskStore {
             .await?
             .iter()
             .map(message)
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        // Another engine may act on what this one only read.
+        for m in moved.iter().filter(|m| m.via.is_some()) {
+            put_line_on(&*tx, m).await?;
+        }
+        tx.commit().await?;
+        Ok(moved)
     }
 
     /// Everything waiting to go to a session, by session: what the pump
@@ -396,7 +482,8 @@ impl DeskStore {
     }
 
     /// Hands a waiting row on: `Handed` to Desk's plugin, or `Delivered`.
-    /// Whether this caller moved it (another may have first).
+    /// The row, when this caller moved it: another may have first, or it is
+    /// a phone's that may not send it now.
     pub async fn line_take(&self, id: Uuid, to: Delivery) -> Result<Option<LineMessage>> {
         let client = self.pool().get().await?;
         let delivered = (to == Delivery::Delivered).then(Utc::now);
@@ -406,7 +493,8 @@ impl DeskStore {
                     "UPDATE line_messages SET delivery = $2, \
                      handed_at = CASE WHEN $2 = 'handed' THEN now() ELSE handed_at END, \
                      delivered_at = COALESCE($3, delivered_at), updated_at = now() \
-                     WHERE id = $1 AND delivery IN ('queued', 'held') RETURNING {COLUMNS}"
+                     WHERE id = $1 AND delivery IN ('queued', 'held') AND {MAY_GO} \
+                     RETURNING {COLUMNS}"
                 ),
                 &[&id, &to.as_str(), &delivered],
             )
@@ -921,40 +1009,7 @@ impl DeskStore {
         ) {
             return Ok(Err(NotAnswered::Already));
         }
-        tx.execute(
-            &format!(
-                "INSERT INTO line_messages ({COLUMNS}) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)"
-            ),
-            &[
-                &answer.id,
-                &answer.at,
-                &serde_json::to_value(&answer.from)?,
-                &serde_json::to_value(&answer.to)?,
-                &answer.kind.as_str(),
-                &workforce_common::financial::masked_text(&answer.text),
-                &answer.in_reply_to,
-                &answer.hop,
-                &answer.delivery.as_str(),
-                &answer.asked.map(|a| a.as_str()),
-                &answer
-                    .escalation
-                    .as_ref()
-                    .map(serde_json::to_value)
-                    .transpose()?,
-                &answer.group,
-                &answer.delivered_at,
-                &answer.handed_at,
-                &answer.updated_at,
-                &answer.chose,
-                &answer.about,
-                &answer.why,
-                &answer.details,
-                &answer.urgency.map(Urgency::as_str),
-                &answer.outside,
-            ],
-        )
-        .await?;
+        put_line_on(&*tx, answer).await?;
         tx.execute(
             "UPDATE line_messages SET asked = 'answered', updated_at = now() WHERE id = $1",
             &[&ask],
@@ -967,36 +1022,47 @@ impl DeskStore {
     }
 
     /// The person changes (`Some`) or removes (`None`) a row of theirs that
-    /// hasn't gone out. The row as it now is, or `None` once it was handed
-    /// or delivered.
-    pub async fn line_edit(&self, id: Uuid, text: Option<&str>) -> Result<Option<LineMessage>> {
-        let client = self.pool().get().await?;
-        let row = match text {
-            Some(text) => {
-                client
-                    .query_opt(
-                        &format!(
-                            "UPDATE line_messages SET text = $2, updated_at = now() \
-                             WHERE id = $1 AND sender ->> 'kind' = 'you' \
-                             AND delivery IN ('queued', 'held') RETURNING {COLUMNS}"
-                        ),
-                        &[&id, &workforce_common::financial::masked_text(text)],
-                    )
-                    .await?
-            }
-            None => {
-                client
-                    .query_opt(
-                        &format!(
-                            "DELETE FROM line_messages WHERE id = $1 AND sender ->> 'kind' = 'you' \
-                             AND delivery IN ('queued', 'held') RETURNING {COLUMNS}"
-                        ),
-                        &[&id],
-                    )
-                    .await?
-            }
+    /// hasn't gone out: changed words are from the phone `via`, or none. The
+    /// row as it now is, or `None` once it was handed or delivered.
+    pub async fn line_edit(
+        &self,
+        id: Uuid,
+        text: Option<&str>,
+        via: Option<Uuid>,
+    ) -> Result<Option<LineMessage>> {
+        let mut client = self.pool().get().await?;
+        let Some(text) = text else {
+            return client
+                .query_opt(
+                    &format!(
+                        "DELETE FROM line_messages WHERE id = $1 AND sender ->> 'kind' = 'you' \
+                         AND delivery IN ('queued', 'held') RETURNING {COLUMNS}"
+                    ),
+                    &[&id],
+                )
+                .await?
+                .as_ref()
+                .map(message)
+                .transpose();
         };
-        row.as_ref().map(message).transpose()
+        let tx = client.transaction().await?;
+        let Some(row) = tx
+            .query_opt(
+                &format!(
+                    "UPDATE line_messages SET text = $2, via = $3, updated_at = now() \
+                     WHERE id = $1 AND sender ->> 'kind' = 'you' \
+                     AND delivery IN ('queued', 'held') RETURNING {COLUMNS}"
+                ),
+                &[&id, &workforce_common::financial::masked_text(text), &via],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let edited = message(&row)?;
+        put_line_on(&*tx, &edited).await?;
+        tx.commit().await?;
+        Ok(Some(edited))
     }
 
     /// When each session last had a message for the person on its line,
@@ -1267,20 +1333,24 @@ mod tests {
             );
             s.put_line(&theirs).await.unwrap();
             assert_eq!(
-                s.line_edit(mine.id, Some("run the e2e tests"))
+                s.line_edit(mine.id, Some("run the e2e tests"), None)
                     .await
                     .unwrap()
                     .unwrap()
                     .text,
                 "run the e2e tests"
             );
-            assert!(s.line_edit(theirs.id, Some("x")).await.unwrap().is_none());
+            assert!(s
+                .line_edit(theirs.id, Some("x"), None)
+                .await
+                .unwrap()
+                .is_none());
             s.line_take(mine.id, Delivery::Handed)
                 .await
                 .unwrap()
                 .unwrap();
             assert!(
-                s.line_edit(mine.id, None).await.unwrap().is_none(),
+                s.line_edit(mine.id, None, None).await.unwrap().is_none(),
                 "on its way"
             );
             let thread = s

@@ -138,7 +138,7 @@ async fn drafts(crew: &CrewHub, noticed: Noticed<'_>, l: &Linked) -> Vec<Draft> 
         }
         Noticed::Line(m) => {
             let m = hidden_line(m);
-            line_draft(&m, &l.party, &line_standing(crew, &m, l))
+            line_draft(&m, &l.party, &line_standing(crew, &m, l).await)
                 .into_iter()
                 .collect()
         }
@@ -230,8 +230,13 @@ async fn standing(crew: &CrewHub, change: &SessionChange, l: &Linked) -> Standin
 }
 
 /// Where a line message stands toward the boss of `l`: seen when a
-/// session of its grant sent or got it.
-fn line_standing(crew: &CrewHub, m: &LineMessage, l: &Linked) -> LineStanding {
+/// session of its grant sent or got it. What a phone that may not run things
+/// said isn't shown it: its own hub can't hold it to what that phone may do.
+async fn line_standing(crew: &CrewHub, m: &LineMessage, l: &Linked) -> LineStanding {
+    let kept_back = match m.via {
+        Some(phone) => crew.phone_runs(phone).await != Ok(true),
+        None => false,
+    };
     let ours = |s: Option<Uuid>| s.is_some_and(|s| crew.in_served(&l.grant, s, m.group.as_deref()));
     LineStanding {
         seen: ours(m.from_session()) || ours(m.to_session()),
@@ -240,8 +245,25 @@ fn line_standing(crew: &CrewHub, m: &LineMessage, l: &Linked) -> LineStanding {
             .from_session()
             .and_then(|s| crew.desk().view(s).ok())
             .is_some_and(|v| crew.person_has_questions(&v, &l.party)),
-        status_only: status_only(l),
+        status_only: kept_back || status_only(l),
     }
+}
+
+/// Whether the boss `boss` of `group` elsewhere is shown the words of `m`.
+#[cfg(test)]
+pub(crate) async fn shows_words(
+    crew: &CrewHub,
+    group: &str,
+    boss: &workforce_desk::grant::BossRef,
+    m: &LineMessage,
+) -> bool {
+    let l = Linked {
+        link: Uuid::nil(),
+        party: boss.party_id(),
+        grant: crew.serving(group, boss).unwrap(),
+        cards: false,
+    };
+    !line_standing(crew, m, &l).await.status_only
 }
 
 /// The notice for the boss of `link`, served by `g`, that `view` waits on

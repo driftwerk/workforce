@@ -1963,7 +1963,11 @@ impl Desk {
 
     /// `id`'s open request `approval`: the one it waits on, or another of
     /// Codex's.
-    fn pending_of(&self, id: Uuid, approval: Uuid) -> Option<crate::model::PendingApproval> {
+    pub(crate) fn pending_of(
+        &self,
+        id: Uuid,
+        approval: Uuid,
+    ) -> Option<crate::model::PendingApproval> {
         let st = self.0.state.lock();
         let l = st.live.get(&id)?;
         l.pending

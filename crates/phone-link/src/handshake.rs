@@ -97,6 +97,12 @@ fn check_name(name: &str) -> Result<(), LinkError> {
 /// Unseen, but part of how emoji and some languages are written.
 const JOINERS: [char; 3] = ['\u{200c}', '\u{200d}', '\u{fe0f}'];
 
+/// Whether `c` is a character a reader doesn't see, or one that turns or
+/// breaks the line it is in.
+pub fn unseen(c: char) -> bool {
+    misleads(c) || JOINERS.contains(&c)
+}
+
 /// Whether a character could make a name on the approval screen read as
 /// something else: one that isn't seen, or that turns or breaks the line.
 fn misleads(c: char) -> bool {

@@ -27,6 +27,7 @@ fn notice(conversation: Uuid, seq: i64, kind: NoticeKind, text: &str) -> Notice 
         waited_at: None,
         wait_claimed_at: None,
         ended_well: None,
+        phone: None,
     }
 }
 

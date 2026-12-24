@@ -10,6 +10,7 @@
 //!   gets a single-use relay ticket; the hub dials the fixed OpenAI endpoint
 //!   with the key read at that moment and passes frames through unchanged.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -119,7 +120,36 @@ pub struct Realtime {
     keys: Arc<dyn KeySource>,
     endpoints: Endpoints,
     http: reqwest::Client,
-    tickets: Mutex<HashMap<String, DateTime<Utc>>>,
+    tickets: Mutex<HashMap<String, Ticket>>,
+    /// How many calls each phone has open.
+    calls: Mutex<HashMap<Uuid, usize>>,
+}
+
+struct Ticket {
+    until: DateTime<Utc>,
+    /// The phone it was given to, which alone may spend it.
+    phone: Option<Uuid>,
+}
+
+/// The most calls one phone has open at once: one, and the one that takes
+/// its place as it reconnects.
+const CALLS_MAX: usize = 2;
+
+/// A phone's open call, counted until it is dropped.
+pub struct Call {
+    realtime: Arc<Realtime>,
+    phone: Uuid,
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        if let Entry::Occupied(mut open) = self.realtime.calls.lock().entry(self.phone) {
+            *open.get_mut() -= 1;
+            if *open.get() == 0 {
+                open.remove();
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -137,7 +167,8 @@ impl Realtime {
             keys,
             endpoints,
             http: reqwest::Client::new(),
-            tickets: Mutex::new(HashMap::new()),
+            tickets: Mutex::default(),
+            calls: Mutex::default(),
         }
     }
 
@@ -147,23 +178,29 @@ impl Realtime {
             .ok_or_else(|| RealtimeError::NoKey(self.keys.how_to_add(provider)))
     }
 
-    /// A short-lived way in for `engine`. `host` is how the app reached this
-    /// hub, for the relay's address.
-    pub async fn grant(&self, engine: Engine, host: &str) -> Result<Grant, RealtimeError> {
+    /// A short-lived way in for `engine`, for `phone` when one asks. `host`
+    /// is how the app reached this hub, for the relay's address.
+    pub async fn grant(
+        &self,
+        engine: Engine,
+        host: &str,
+        phone: Option<Uuid>,
+    ) -> Result<Grant, RealtimeError> {
         let key = self.key(engine.provider())?;
         match engine {
-            Engine::GptLive => Ok(self.ticket(host)),
+            Engine::GptLive => Ok(self.ticket(host, phone)),
             Engine::GeminiLive => self.gemini_token(&key).await,
         }
     }
 
-    fn ticket(&self, host: &str) -> Grant {
+    fn ticket(&self, host: &str, phone: Option<Uuid>) -> Grant {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let expires_at = Utc::now() + TICKET_LIFETIME;
         let mut tickets = self.tickets.lock();
         let now = Utc::now();
-        tickets.retain(|_, until| *until > now);
-        tickets.insert(token.clone(), expires_at);
+        tickets.retain(|_, t| t.until > now);
+        let until = expires_at;
+        tickets.insert(token.clone(), Ticket { until, phone });
         Grant {
             url: format!("ws://{host}/api/desk/voice/relay?ticket={token}"),
             token,
@@ -203,12 +240,26 @@ impl Realtime {
         })
     }
 
-    /// Spends a relay ticket: true once, while it is fresh.
-    pub fn redeem(&self, ticket: &str) -> bool {
+    /// Spends a relay ticket: true once, while it is fresh, for whom it was
+    /// given to.
+    pub fn redeem(&self, ticket: &str, phone: Option<Uuid>) -> bool {
         self.tickets
             .lock()
             .remove(ticket)
-            .is_some_and(|until| until > Utc::now())
+            .is_some_and(|t| t.until > Utc::now() && t.phone == phone)
+    }
+
+    /// Opens a call for `phone`; None when it has [`CALLS_MAX`] already.
+    pub fn call(self: &Arc<Self>, phone: Uuid) -> Option<Call> {
+        let mut calls = self.calls.lock();
+        let open = calls.entry(phone).or_default();
+        (*open < CALLS_MAX).then(|| {
+            *open += 1;
+            Call {
+                realtime: Arc::clone(self),
+                phone,
+            }
+        })
     }
 
     /// Joins the app's socket to a GPT-Live session dialled with the vault
@@ -367,9 +418,9 @@ mod tests {
                 .unwrap()
                 > Utc::now()
         );
-        assert!(realtime.redeem(token));
-        assert!(!realtime.redeem(token), "a ticket works once");
-        assert!(!realtime.redeem("guessed"));
+        assert!(realtime.redeem(token, None));
+        assert!(!realtime.redeem(token, None), "a ticket works once");
+        assert!(!realtime.redeem("guessed", None));
     }
 
     #[tokio::test]
@@ -432,6 +483,30 @@ mod tests {
         assert_eq!(key.as_deref(), Some("gm-vault"));
         assert_eq!(body["uses"], 1);
         assert!(body["expireTime"].is_string() && body["newSessionExpireTime"].is_string());
+    }
+
+    #[test]
+    fn a_phones_ticket_is_its_own_and_it_has_a_few_calls_at_once() {
+        let realtime = Arc::new(Realtime::new(Arc::new(Keys(Some("sk-vault")))));
+        let (one, other) = (Uuid::new_v4(), Uuid::new_v4());
+        for spends in [None, Some(other)] {
+            let ticket = realtime.ticket("hub", Some(one)).token;
+            assert!(!realtime.redeem(&ticket, spends), "{spends:?}");
+        }
+        let ticket = realtime.ticket("hub", None).token;
+        assert!(!realtime.redeem(&ticket, Some(one)));
+        let ticket = realtime.ticket("hub", Some(one)).token;
+        assert!(realtime.redeem(&ticket, Some(one)));
+
+        let mut open: Vec<Call> = (0..CALLS_MAX)
+            .map(|_| realtime.call(one).expect("room for it"))
+            .collect();
+        assert!(realtime.call(one).is_none());
+        assert!(realtime.call(other).is_some(), "each phone has its own");
+        open.pop();
+        assert!(realtime.call(one).is_some(), "an ended call leaves room");
+        drop(open);
+        assert!(realtime.calls.lock().is_empty());
     }
 
     #[tokio::test]
@@ -497,7 +572,7 @@ mod tests {
             Arc::new(Mute),
         ))
         .await;
-        let grant = realtime.grant(Engine::GptLive, &hub).await.unwrap();
+        let grant = realtime.grant(Engine::GptLive, &hub, None).await.unwrap();
 
         let (mut app, _) = tokio_tungstenite::connect_async(grant.url.as_str())
             .await
@@ -530,7 +605,7 @@ mod tests {
     #[ignore = "reaches generativelanguage.googleapis.com"]
     async fn gemini_refuses_to_mint_with_a_bad_key() {
         let realtime = Realtime::new(Arc::new(Keys(Some("not-a-real-key"))));
-        match realtime.grant(Engine::GeminiLive, "localhost").await {
+        match realtime.grant(Engine::GeminiLive, "localhost", None).await {
             Err(RealtimeError::Upstream(e)) => {
                 assert!(e.contains("400") || e.contains("403"), "{e}")
             }
