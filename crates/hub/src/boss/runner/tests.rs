@@ -7,9 +7,7 @@ use super::*;
 use crate::boss::bus::LocalBus;
 use crate::boss::limit::tests::{read, Install};
 use crate::boss::limit::Limits;
-use crate::boss::store::{
-    ChannelState, Holder, ItemState, MemoryBossStore, NewNotice, NoticeKind, WorkItem,
-};
+use crate::boss::store::{Holder, ItemState, MemoryBossStore, NewNotice, NoticeKind, WorkItem};
 use crate::boss::{BossKey, BossStore};
 use workforce_common::work_use::WorkClass;
 

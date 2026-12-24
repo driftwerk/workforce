@@ -350,11 +350,17 @@ mod tests {
             _ => Duration::from_secs(3),
         };
         let at = |ms: i64| t0 + chrono::TimeDelta::milliseconds(ms);
-        assert!(owed(&[spoken.clone()], &[], at(1_499), &after).is_empty());
-        assert_eq!(owed(&[spoken.clone()], &[], at(1_500), &after), [spoken]);
+        assert!(owed(std::slice::from_ref(&spoken), &[], at(1_499), &after).is_empty());
+        assert_eq!(
+            owed(std::slice::from_ref(&spoken), &[], at(1_500), &after),
+            [spoken]
+        );
         let typed = heard("and the tests?", t0);
-        assert!(owed(&[typed.clone()], &[], at(2_999), &after).is_empty());
-        assert_eq!(owed(&[typed.clone()], &[], at(3_000), &after), [typed]);
+        assert!(owed(std::slice::from_ref(&typed), &[], at(2_999), &after).is_empty());
+        assert_eq!(
+            owed(std::slice::from_ref(&typed), &[], at(3_000), &after),
+            [typed]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
