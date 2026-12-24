@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use workforce_common::session::InMemorySessionStore;
+use workforce_common::channels::DESK_CHANNEL;
+use workforce_common::session::{InMemorySessionStore, SessionStore};
 
 use super::*;
 use crate::boss::store::{Facts, MemoryBossStore, NewDigest, NewNotice, NoticeKind};
@@ -114,8 +115,11 @@ async fn the_board_shows_each_channel_each_session_watch_heard_and_work_main_hol
     let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
     let sessions = InMemorySessionStore::new();
     let store = bosses.store.as_ref();
+    let dm = sessions
+        .get_or_create(DESK_CHANNEL, "kingsley", "desk")
+        .unwrap();
     let main = store
-        .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
+        .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", "kingsley"))
         .await
         .unwrap();
     let now = Utc::now();

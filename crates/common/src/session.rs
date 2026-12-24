@@ -11468,7 +11468,12 @@ mod tests {
 
     #[test]
     fn a_board_a_later_round_carries_afresh_is_cut_first_and_the_newest_stays_whole() {
-        let board = |n: usize| format!("{BOARD_HEAD}]\n{}", format!("- work {n}\n").repeat(3_000));
+        let board = |n: usize| {
+            format!(
+                "{BOARD_HEAD}]\n{}",
+                vec![format!("- work {n}"); 3_000].join("\n")
+            )
+        };
         let mut session = Session::new("desk", "u", "boss");
         session.add_user_message(&format!("{}\n\n[notice] CI went green.", board(1)), None);
         session.add_assistant_message("noted", 1);
