@@ -13,8 +13,12 @@
 //! handshake carries early data. The relay says which phone or offer is
 //! connecting, and the prologue holds the same, so a wrong name fails the
 //! handshake.
+//!
+//! What each end and the relay say to each other around those messages is in
+//! [`envelope`].
 
 mod connection;
+pub mod envelope;
 mod frame;
 mod handshake;
 mod keys;
@@ -26,6 +30,7 @@ pub use connection::{Connection, Event, Hello, Paired, Welcome};
 pub use frame::{Priority, ResetReason, StreamId, MAX_CHUNK};
 pub use handshake::{phone_name, Access, Admission, Introduction};
 pub use keys::{ApprovalKey, LinkKeys, OfferKey, PublicKey, RoomId, Secret, Who};
+pub use session::MAX_MESSAGE;
 pub use streams::{MAX_STREAMS, WINDOW};
 pub use words::Words;
 

@@ -32,7 +32,7 @@ async fn hub_with(config: PairingConfig) -> Hub {
 /// A hub behind a proxy on loopback, so each request names its own client
 /// address in `X-Forwarded-For`, with `limits` on pairing.
 async fn hub_behind_proxy(config: PairingConfig, limits: PairingLimits) -> Hub {
-    let trusted_proxies = TrustedProxyConfig::from_gateway(&GatewayConfig {
+    let trusted_proxies = TrustedProxyConfig::try_from(&GatewayConfig {
         trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
         ..GatewayConfig::default()
     })
