@@ -5,10 +5,10 @@
 //!
 //! Nothing a person kept is ever lost: a memory or a notes file is changed
 //! only after every identifier the change removes is sealed, with the words
-//! around it, to the person it belongs to. One that belongs to no one (an agent's own notes, a memory kept for no person),
-//! or that can't be sealed here, is left as it is and counted. The floor's
-//! and Desk's shared places' rows are copies shown to others, masked in
-//! place.
+//! around it, to the person it belongs to. One that belongs to no one (an
+//! agent's own notes, a memory kept for no person), or that can't be sealed
+//! here, is left as it is and counted. The floor's and Desk's shared places'
+//! rows are copies shown to others, masked in place.
 //!
 //! It runs once a boot on the leader (one instance of a fleet at a time),
 //! per agent for its memories and notes, and once for the floor and
@@ -229,11 +229,12 @@ impl Sealer<'_> {
 }
 
 /// Moves each person's memories that hold an identifier into their sealed
-/// memory: one whose content holds it is sealed, with each of its tags that
-/// holds one, and its plain copy purged; one whose tags alone hold it has those tags sealed, then masked. Nothing
-/// is changed before it is sealed, so a crash in between leaves it twice,
-/// never lost. Memories kept for no person are left: they are no one's to
-/// seal. How many it sealed, and how many it left.
+/// memory: what one says is sealed with each of its tags that holds an
+/// identifier, as one item; then its plain copy is purged, or, when its tags
+/// alone hold one, those are masked. Nothing is changed before it is sealed,
+/// so a crash in between leaves it twice, never lost. Memories kept for no
+/// person are left: they are no one's to seal. How many it sealed, and how
+/// many it left.
 async fn memories(memory: &dyn MemoryStore, sealer: &mut Sealer<'_>) -> Result<(usize, usize)> {
     let agent = sealer.agent.clone();
     let mut counts = (0, 0);
@@ -256,37 +257,37 @@ async fn memories(memory: &dyn MemoryStore, sealer: &mut Sealer<'_>) -> Result<(
             );
         }
         for plain in listed {
-            let tags: Vec<String> = plain
+            let in_content = financial::contains(&plain.content);
+            let tags: Vec<&str> = plain
                 .tags
                 .iter()
+                .map(String::as_str)
                 .filter(|t| financial::contains(t))
-                .cloned()
                 .collect();
-            let sealed = match financial::contains(&plain.content) {
-                true => {
-                    sealer.seal(&identity, &plain.content).await?
-                        && sealer.seal_all(&identity, &tags).await?
-                        && memory
-                            .purge_memories(std::slice::from_ref(&plain.id))
-                            .await
-                            .map(|_| true)?
+            if !in_content && tags.is_empty() {
+                continue;
+            }
+            let whole = std::iter::once(plain.content.as_str())
+                .chain(tags)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let sealed = sealer.seal(&identity, &whole).await?;
+            match (sealed, in_content) {
+                (false, _) => {}
+                (true, true) => {
+                    memory
+                        .purge_memories(std::slice::from_ref(&plain.id))
+                        .await?;
                 }
-                false if !tags.is_empty() => {
-                    sealer.seal_all(&identity, &tags).await?
-                        && memory
-                            .update_tags(
-                                &plain.id,
-                                plain
-                                    .tags
-                                    .iter()
-                                    .map(|t| financial::masked_text(t))
-                                    .collect(),
-                            )
-                            .await
-                            .map(|()| true)?
+                (true, false) => {
+                    let masked = plain
+                        .tags
+                        .iter()
+                        .map(|t| financial::masked_text(t))
+                        .collect();
+                    memory.update_tags(&plain.id, masked).await?;
                 }
-                false => continue,
-            };
+            }
             match sealed {
                 true => counts.0 += 1,
                 false => counts.1 += 1,
@@ -328,9 +329,10 @@ async fn notes(workspace: &Path, sealer: &mut Sealer<'_>) -> Result<(usize, usiz
 /// out: every line masking changed, from the line its label is on. A label
 /// and its number may be on two lines, so a passage starts as low as
 /// masking it alone still changes its last line as masking the whole text
-/// did; a line that opens with an identifier found without a label starts at
-/// the words above it. Passages that share a line are one. `None` when a
-/// changed line is in no such passage.
+/// did; a line with no words before an identifier found without a label
+/// starts at the words above it. Passages that touch are one, so a sort code
+/// stays with the account number under it. `None` when a changed line is in
+/// no such passage.
 fn passages(text: &str, masked: &str) -> Option<Vec<String>> {
     let lines: Vec<&str> = text.split('\n').collect();
     let after: Vec<&str> = masked.split('\n').collect();
@@ -343,14 +345,14 @@ fn passages(text: &str, masked: &str) -> Option<Vec<String>> {
             let alone = lines[from..=at].join("\n");
             financial::mask(&alone).rsplit('\n').next() == Some(after[at])
         })?;
-        let mut from = match labelled == at && opens_masked(after[at]) {
+        let mut from = match labelled == at && unnamed(after[at]) {
             true => (0..at)
                 .rev()
-                .find(|&i| !lines[i].trim().is_empty())
+                .find(|&i| lines[i].contains(char::is_alphanumeric))
                 .unwrap_or(at),
             false => labelled,
         };
-        while let Some((start, _)) = found.pop_if(|(_, to)| *to >= from) {
+        while let Some((start, _)) = found.pop_if(|(_, to)| *to + 1 >= from) {
             from = from.min(start);
         }
         found.push((from, at));
@@ -363,10 +365,10 @@ fn passages(text: &str, masked: &str) -> Option<Vec<String>> {
     )
 }
 
-/// Whether `line`, masked, says nothing before its first masked identifier.
-fn opens_masked(line: &str) -> bool {
-    line.trim_start_matches(|c: char| c != '•' && !c.is_alphanumeric())
-        .starts_with('•')
+/// Whether `line`, masked, has no words before its first masked identifier.
+fn unnamed(line: &str) -> bool {
+    line.split_once("••")
+        .is_some_and(|(before, _)| !before.contains(char::is_alphabetic))
 }
 
 /// The notes files under `workspace` that hold an identifier, with what
@@ -536,7 +538,7 @@ mod tests {
         assert_eq!(kept.tags, ["to •••• 5432"]);
         assert_eq!(
             sealed.items(&sam()).await.unwrap()[0].content,
-            format!("to {IBAN}")
+            format!("rent is due\nto {IBAN}")
         );
     }
 
@@ -656,10 +658,9 @@ mod tests {
             sealed,
             [
                 "Account number\n12345678".to_string(),
-                "Acct\n87654321".to_string(),
+                "Acct\n87654321\na/c 11223344\nSort code 12-34-56, account no. 55667788"
+                    .to_string(),
                 format!("Paid {IBAN} in May"),
-                "Sort code 12-34-56, account no. 55667788".to_string(),
-                "a/c 11223344".to_string(),
             ]
         );
     }
@@ -693,6 +694,57 @@ mod tests {
             sealed,
             [format!("Savings IBAN:\n\n{IBAN}\n- 4111 1111 1111 1111")]
         );
+    }
+
+    #[tokio::test]
+    async fn the_words_above_a_number_are_the_nearest_ones() {
+        const CARD: &str = "4111 1111 1111 1111";
+        for (text, kept) in [
+            (
+                format!("Mum's card\n---\n{CARD}\n"),
+                format!("Mum's card\n---\n{CARD}"),
+            ),
+            (
+                format!("Mum's card\n1. {CARD}\n"),
+                format!("Mum's card\n1. {CARD}"),
+            ),
+            (
+                format!("Errands\n• Mum's card {CARD}\n"),
+                format!("• Mum's card {CARD}"),
+            ),
+        ] {
+            assert_eq!(noted(&text).await.2, [kept]);
+        }
+    }
+
+    #[test]
+    fn a_change_no_passage_accounts_for_has_none() {
+        assert_eq!(passages("one\ntwo", "one"), None);
+        assert_eq!(passages("one\ntwo", "one\n2"), None);
+    }
+
+    /// Sealed memory in which sam keeps all but `free` of what one may.
+    async fn nearly_full(free: usize) -> Arc<SealedMemory> {
+        let (sealed, _) = crate::sealed::memory_rows::sealed();
+        let private = [workforce_common::seal::PRIVATE.to_string()].into();
+        for n in free..crate::sealed::SEALED_MAX {
+            let content = format!("kept {n}");
+            sealed.keep(&sam(), &private, &content).await.unwrap();
+        }
+        sealed
+    }
+
+    #[tokio::test]
+    async fn a_file_only_part_of_which_can_be_sealed_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users/sam.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = "Account number\n12345678\n\nAcct\n87654321\n";
+        std::fs::write(&path, text).unwrap();
+        let sealed = nearly_full(1).await;
+        let report = backfilled(&InMemoryStore::new(), Some(&sealed), dir.path()).await;
+        assert_eq!((report.notes_sealed, report.notes_left), (0, 1));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
     #[tokio::test]
@@ -740,22 +792,14 @@ mod tests {
         assert!(contents(&store).await.is_empty());
         assert_eq!(
             sealed_to_sam(&sealed).await,
-            [
-                "from acct 12345678".to_string(),
-                format!("pay rent to {IBAN}")
-            ]
+            [format!("pay rent to {IBAN}\nfrom acct 12345678")]
         );
     }
 
     #[tokio::test]
-    async fn a_memory_whose_tag_can_t_be_sealed_is_not_purged() {
+    async fn a_memory_with_a_tag_that_can_t_be_sealed_is_not_purged() {
         let store = InMemoryStore::new();
-        let (sealed, _) = crate::sealed::memory_rows::sealed();
-        let private = [workforce_common::seal::PRIVATE.to_string()].into();
-        for n in 1..crate::sealed::SEALED_MAX {
-            let content = format!("kept {n}");
-            sealed.keep(&sam(), &private, &content).await.unwrap();
-        }
+        let sealed = nearly_full(0).await;
         kept_with_a_tag(&store).await;
         let dir = tempfile::tempdir().unwrap();
         let report = backfilled(&store, Some(&sealed), dir.path()).await;
