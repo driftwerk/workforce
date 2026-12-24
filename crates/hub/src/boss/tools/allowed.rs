@@ -24,6 +24,9 @@ pub enum Acting {
         from: bool,
     },
     Control(Control),
+    /// A close of a session the person asked for in the words this turn
+    /// was given: their own, done at every level as their own End is.
+    PersonsClose,
     /// A session's permission request answered.
     Decide {
         allow: bool,
@@ -118,7 +121,7 @@ pub fn allowed(level: Level, act: &Act, style: WorkStyle, acting: &Acting) -> Al
         Acting::Preference | Acting::Updates { theirs: false } => {
             return Allowed::Suggest(Cow::Borrowed(PREFERENCE))
         }
-        Acting::Updates { theirs: true } => return Allowed::Run,
+        Acting::Updates { theirs: true } | Acting::PersonsClose => return Allowed::Run,
         Acting::Plan if level != Level::Watch => return Allowed::Run,
         _ => {}
     }
@@ -176,7 +179,7 @@ fn at_act(act: &Act, acting: &Acting) -> Allowed {
         Acting::Start { from: false } => by(act.hand_out_work, switch::HAND_OUT_WORK),
         Acting::Start { from: true } if act.hand_off => Allowed::Suggest(Cow::Borrowed(HAND_OFF)),
         Acting::Start { from: true } => Allowed::Refuse(Cow::Borrowed(HAND_OFF_OFF)),
-        Acting::Control(Control::End { charge: true }) => Allowed::Run,
+        Acting::Control(Control::End { charge: true }) | Acting::PersonsClose => Allowed::Run,
         Acting::Control(Control::End { charge: false }) => {
             Allowed::Suggest(Cow::Borrowed(NOT_YOURS))
         }

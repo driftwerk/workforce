@@ -9,7 +9,9 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use workforce_phone_link::envelope::Reason;
-use workforce_phone_link::{Connection, Event, Priority, ResetReason, StreamId, Welcome};
+use workforce_phone_link::{
+    Connection, Event, Priority, ResetReason, StreamId, Welcome, MAX_CHUNK,
+};
 
 pub(super) async fn soon<T>(what: &str, answer: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), answer)
@@ -149,9 +151,8 @@ async fn pump(
             }
             !over
         });
-        if let Err(reason) = way.send_all(&mut link).await {
-            return reason;
-        }
+        // One that can't be sent to may still have said something.
+        let _ = way.send_all(&mut link).await;
         tokio::select! {
             came = way.next() => {
                 let message = match came {
@@ -210,13 +211,12 @@ async fn say(
     mut reads: tokio::io::ReadHalf<DuplexStream>,
     does: mpsc::Sender<(StreamId, Did)>,
 ) {
-    let mut piece = BytesMut::new();
-    while matches!(reads.read_buf(&mut piece).await, Ok(1..)) {
-        if does
-            .send((id, Did::Say(piece.split().freeze())))
-            .await
-            .is_err()
-        {
+    loop {
+        let mut piece = BytesMut::with_capacity(MAX_CHUNK);
+        if !matches!(reads.read_buf(&mut piece).await, Ok(1..)) {
+            break;
+        }
+        if does.send((id, Did::Say(piece.freeze()))).await.is_err() {
             return;
         }
     }
@@ -224,7 +224,8 @@ async fn say(
 }
 
 /// Gives the test what came, and says it was taken only once it was: a test
-/// that stops reading is a phone that does.
+/// that stops reading is a phone that does. What came before the connection
+/// ended is given all the same.
 async fn hear_all(
     id: StreamId,
     mut writes: tokio::io::WriteHalf<DuplexStream>,
@@ -232,13 +233,11 @@ async fn hear_all(
     does: mpsc::Sender<(StreamId, Did)>,
 ) {
     while let Some(data) = heard.recv().await {
-        let did = match writes.write_all(&data).await {
-            Ok(()) => Did::Took(data.len()),
-            Err(_) => Did::Leave,
-        };
-        if does.send((id, did)).await.is_err() {
+        if writes.write_all(&data).await.is_err() {
+            let _ = does.send((id, Did::Leave)).await;
             return;
         }
+        let _ = does.send((id, Did::Took(data.len()))).await;
     }
     let _ = writes.shutdown().await;
 }

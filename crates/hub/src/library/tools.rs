@@ -149,7 +149,8 @@ chart: pie|bar|line|area|scatter, x, y: [columns], series_labels?, stacked?, hor
 unit?}]}; {kind: bars, label, value, max?} (a bar per row); {kind: chips, label, tone?}; {kind: \
 text, text} (markdown from the first row); {kind: stages, name, state, order?} (a pipeline's \
 steps left to right; state passed, running, failed or waiting); {kind: flow, from, to, label?, \
-tone?} (a graph, one edge per row); {kind: custom, html} (your own HTML and script, drawn in a \
+tone?} (a graph, one edge per row); {kind: agenda, start, end?, title, all_day?, label?, colour?} (events by day in the viewer's time zone; \
+start and end are date columns, all_day a yes/no one, colour a calendar colour 1-8); {kind: custom, html} (your own HTML and script, drawn in a \
 sandbox with no network: it is sent {frames, theme} by postMessage, frames by feed id and theme as \
 the person's colours by CSS variable, and posts {height} back to size itself). Every column must \
 be one its feed gives: library.get on a feed shows them. Colours come from the person's theme. Pass `id` to save a new version of one of \

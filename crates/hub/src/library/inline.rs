@@ -23,7 +23,7 @@ pub const COPIED_BY: &str = "desk";
 const OWNED_SCAN: usize = 1000;
 
 /// `name` as a directive's label: on one line, its brackets escaped.
-fn label(name: &str) -> String {
+pub(crate) fn label(name: &str) -> String {
     name.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")

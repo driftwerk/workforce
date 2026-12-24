@@ -193,7 +193,7 @@ fn with(input: &Value, key: &str, value: Value) -> Value {
 }
 
 /// Whether `tool`'s `input` closes several sessions at once: named in
-/// `session_ids`, or none named, every one whose turn is over.
+/// `session_ids`, or none named, every one its boss still has.
 pub(crate) fn cleans_up(tool: &str, input: &Value) -> bool {
     tool == closing::TOOL && text(input, "session_id").is_none()
 }
@@ -547,7 +547,7 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
             picked(&CONTROL, "what to do"),
             (
                 "session_ids",
-                json!({ "type": "array", "items": { "type": "string" }, "description": "close: several sessions at once. With neither this nor session_id, and person_asked, every session you run whose turn is over" }),
+                json!({ "type": "array", "items": { "type": "string" }, "description": "close: several sessions at once. With neither this nor session_id, and person_asked, every session you run but those asking the person something, here and on the person's machines" }),
             ),
         ],
         "crew.ask_person" => vec![(
