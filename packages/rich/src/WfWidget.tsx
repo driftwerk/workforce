@@ -15,7 +15,7 @@ import { MAX_ROWS } from "./spec";
 import type { FeedFrame, WidgetPart, WidgetSpec } from "./widget";
 import { WfCustom } from "./WfCustom";
 import type { Picking } from "./WfPickTable";
-import { showPart, viewerZone, type AgendaDay, type BarShown, type ChipShown, type Shown, type StatShown } from "./widgetViews";
+import { MINUTE_MS, showPart, viewerZone, type AgendaDay, type BarShown, type ChipShown, type Shown, type StatShown } from "./widgetViews";
 
 const WfChart = lazy(() => retryImport(() => import("./WfChart")));
 const WfTable = lazy(() => retryImport(() => import("./WfTable")));
@@ -104,8 +104,6 @@ export function WfAgenda({ days, next }: { days: readonly AgendaDay[]; next?: st
     </div>
   );
 }
-
-const MINUTE_MS = 60_000;
 
 /** The time now, moving on each minute while `ticking`. */
 function useMinute(ticking: boolean): number {

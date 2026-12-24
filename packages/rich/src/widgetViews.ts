@@ -252,7 +252,7 @@ function flow(view: Extract<WidgetView, { kind: "flow" }>, rows: readonly Row[])
 }
 
 const DAY_MS = 86_400_000;
-const MINUTE_MS = 60_000;
+export const MINUTE_MS = 60_000;
 
 /** A date cell as an instant: an ISO string, or seconds or milliseconds
  *  since 1970 as the hub reads them. */
@@ -288,7 +288,7 @@ interface Happening {
   start: number;
   end: number;
   allDay: boolean;
-  /** Its first and last days, YYYY-MM-DD; an all-day event's floating. */
+  /** Its first day, YYYY-MM-DD; an all-day event's floating. */
   first: string;
   title: string;
   label?: string;

@@ -52,6 +52,9 @@ fn teammates_are_addresses_each_once_and_twenty_at_most() {
         "sam@localhost",
         "@example.com",
         "sam smith@example.com",
+        "sam\"@example.com",
+        "sam,lee@example.com",
+        "sam@lee@example.com",
     ] {
         assert!(
             matches!(checked(&[wrong]), Err(Refusal::Invalid(said)) if said.contains("isn't an email address")),
@@ -147,6 +150,18 @@ async fn a_free_time_card_is_a_line_desk_draws_and_elsewhere_the_free_times_in_w
     let store = parts.store.as_ref();
     let desk = added(store, new_calendar(ANN, Source::Desk, "Personal")).await;
     let work = added(store, new_calendar(ANN, google("work", "primary"), "Work")).await;
+    let home = added(
+        store,
+        new_calendar(
+            ANN,
+            Source::Mac {
+                source: "iCloud".into(),
+                calendar: "cal-home".into(),
+            },
+            "Home",
+        ),
+    )
+    .await;
     let feed = added(
         store,
         new_calendar(ANN, link("https://example.com/f.ics"), "Rota"),
@@ -273,6 +288,18 @@ async fn a_hold_or_invite_from_the_card_is_made_as_the_tool_makes_it() {
     let store = parts.store.as_ref();
     let desk = added(store, new_calendar(ANN, Source::Desk, "Personal")).await;
     let work = added(store, new_calendar(ANN, google("work", "primary"), "Work")).await;
+    let home = added(
+        store,
+        new_calendar(
+            ANN,
+            Source::Mac {
+                source: "iCloud".into(),
+                calendar: "cal-home".into(),
+            },
+            "Home",
+        ),
+    )
+    .await;
     let create = |calendar: Uuid, invite: &[&str], hold: bool| Act::Create {
         calendar,
         fields: Fields {
@@ -319,6 +346,14 @@ async fn a_hold_or_invite_from_the_card_is_made_as_the_tool_makes_it() {
         (
             create(desk.id, &["sam@example.com"], false),
             "can't send invitations",
+        ),
+        (
+            create(home.id, &["sam@example.com"], false),
+            "Invitations go out from Google calendars",
+        ),
+        (
+            create(work.id, &["sam\"@example.com"], false),
+            "isn't an email address",
         ),
     ] {
         assert!(

@@ -95,12 +95,15 @@ impl Act {
                 fields,
                 invite,
                 hold,
-            } => Ok(Self::Create {
-                calendar,
-                fields: held_fields(fields, hold, &invite).map_err(Refusal::Invalid)?,
-                invite,
-                hold: false,
-            }),
+            } => {
+                let invite = ops::addresses(&invite)?;
+                Ok(Self::Create {
+                    calendar,
+                    fields: held_fields(fields, hold, &invite).map_err(Refusal::Invalid)?,
+                    invite,
+                    hold: false,
+                })
+            }
             other => Ok(other),
         }
     }

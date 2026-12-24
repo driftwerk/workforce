@@ -656,24 +656,37 @@ pub struct Teammates {
     pub account: Option<String>,
 }
 
+/// What an email address never holds here: it is written into a card's
+/// quoted, comma-separated attribute.
+const NOT_IN_ADDRESS: &[char] = &['"', ',', ';', '<', '>', '(', ')', '[', ']', '{', '}', '\\'];
+
+/// `people` as email addresses, each once in the order given, lower-cased.
+pub fn addresses(people: &[String]) -> Done<Vec<String>> {
+    people
+        .iter()
+        .map(|p| p.trim().to_lowercase())
+        .try_fold(Vec::<String>::new(), |mut kept, p| {
+            let (name, domain) = p.split_once('@').unwrap_or_default();
+            let address = !name.is_empty()
+                && domain.contains('.')
+                && !domain.contains('@')
+                && !p
+                    .chars()
+                    .any(|c| c.is_whitespace() || NOT_IN_ADDRESS.contains(&c));
+            if !address {
+                return Err(Refusal::Invalid(format!("\"{p}\" isn't an email address.")));
+            }
+            if !kept.contains(&p) {
+                kept.push(p);
+            }
+            Ok(kept)
+        })
+}
+
 impl Teammates {
-    /// Each address once, in the order given: at most [`MAX_TEAMMATES`],
-    /// every one an address.
+    /// Each address once, in the order given: at most [`MAX_TEAMMATES`].
     pub fn checked(self) -> Done<Self> {
-        let people = self
-            .people
-            .iter()
-            .map(|p| p.trim().to_lowercase())
-            .try_fold(Vec::<String>::new(), |mut kept, p| {
-                let (name, domain) = p.split_once('@').unwrap_or_default();
-                if name.is_empty() || !domain.contains('.') || p.chars().any(char::is_whitespace) {
-                    return Err(Refusal::Invalid(format!("\"{p}\" isn't an email address.")));
-                }
-                if !kept.contains(&p) {
-                    kept.push(p);
-                }
-                Ok(kept)
-            })?;
+        let people = addresses(&self.people)?;
         if people.len() > MAX_TEAMMATES {
             return Err(Refusal::Invalid(format!(
                 "Find free time with at most {MAX_TEAMMATES} people at once."
