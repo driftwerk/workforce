@@ -21,6 +21,13 @@ impl Awake {
         }
     }
 
+    /// Waits until it has slept and woken.
+    pub(super) async fn woken(&mut self) {
+        while !self.slept() {
+            tokio::time::sleep(NOTICED).await;
+        }
+    }
+
     /// Whether it slept since this was last asked.
     pub(super) fn slept(&mut self) -> bool {
         let now = ((self.wall)(), Instant::now());

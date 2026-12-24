@@ -24,7 +24,7 @@ pub(super) struct Way {
 }
 
 impl Way {
-    async fn send_all(&self, link: &mut Connection) -> Result<(), Reason> {
+    pub(super) async fn send_all(&self, link: &mut Connection) -> Result<(), Reason> {
         while let Some(message) = link.outgoing(Instant::now()).unwrap() {
             self.goes
                 .send(message.into())
@@ -34,7 +34,7 @@ impl Way {
         Ok(())
     }
 
-    async fn next(&mut self) -> Result<Bytes, Reason> {
+    pub(super) async fn next(&mut self) -> Result<Bytes, Reason> {
         self.comes.recv().await.unwrap_or(Err(Reason::Lost))
     }
 }

@@ -11,12 +11,12 @@ use uuid::Uuid;
 use workforce_phone_link::envelope::{
     challenge_message, ConnectionNo, FromComputer, Nonce, PassHash, Reason, ToComputer,
 };
-use workforce_phone_link::{RoomId, Who, MAX_MESSAGE};
+use workforce_phone_link::{RoomId, Who};
 
 use crate::limits::{Entered, Subject};
 use crate::room::Room;
 use crate::store::Holding;
-use crate::wire::{read, text, Reader, Wire, Writer};
+use crate::wire::{read, Reader, Wire, Writer};
 use crate::{tag, Relay};
 
 /// Passes a computer may register or remove before it waits for the answers.
@@ -91,7 +91,7 @@ async fn claim(
 async fn prove(relay: &Relay, wire: &mut Wire<WebSocket>) -> Result<RoomId, Reason> {
     let nonce = Nonce(nonce());
     wire.writer
-        .write(text(&ToComputer::Challenge { nonce })?)
+        .write(Message::text(text(&ToComputer::Challenge { nonce })?))
         .await?;
     let proof = relay.in_time(wire.reader.json()).await?;
     let FromComputer::Prove { key, signature } = proof else {
@@ -178,9 +178,7 @@ async fn listen(
     loop {
         let said = match reader.next().await? {
             Message::Binary(message) => {
-                let (connection, message) = ConnectionNo::unwrap(&message)
-                    .filter(|(_, message)| !message.is_empty() && message.len() <= MAX_MESSAGE)
-                    .ok_or(Reason::Broke)?;
+                let (connection, message) = ConnectionNo::unwrap(&message).ok_or(Reason::Broke)?;
                 room.deliver(connection, message);
                 continue;
             }

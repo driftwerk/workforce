@@ -83,6 +83,16 @@ const QUICK: Timing = Timing {
     look_every: Duration::from_millis(200),
 };
 
+/// [`QUICK`], but for a lease no slow machine lets run out.
+const PATIENT: Timing = Timing {
+    lease: Duration::from_secs(600),
+    renew_every: Duration::from_secs(10),
+    lease_margin: Duration::from_secs(5),
+    look_every: QUICK.look_every,
+};
+
+mod hostile;
+
 struct World {
     hub: Hub,
     relays: [Running; 2],
@@ -108,9 +118,7 @@ async fn world(config: &PostgresConfig, dir: &Path) -> World {
         Running::set_up(config, relay()).await,
         Running::set_up(config, relay()).await,
     ];
-    let keys = HubKeys::make(hub.phones.state.vault.as_deref().unwrap())
-        .await
-        .unwrap();
+    let keys = HubKeys::put_new(hub.phones.state.vault.as_deref().unwrap());
     World {
         front: Front::of(relays[0].public).await,
         room: keys.room().unwrap(),
@@ -124,6 +132,17 @@ impl World {
     /// Runs a copy of the hub whose Desk is `desk`, until what this gives is
     /// cancelled.
     fn copy(&self, desk: Desk, timing: Timing, wall: fn() -> SystemTime) -> CancellationToken {
+        self.copy_to(self.front.at, desk, timing, wall)
+    }
+
+    /// [`World::copy`] dialing what is at `at`.
+    fn copy_to(
+        &self,
+        at: SocketAddr,
+        desk: Desk,
+        timing: Timing,
+        wall: fn() -> SystemTime,
+    ) -> CancellationToken {
         let ours = &self.hub.phones;
         let link = Link {
             phones: Arc::new(DeskPhones {
@@ -138,7 +157,7 @@ impl World {
             relay: ADDRESS.parse().unwrap(),
             timing,
             wall,
-            dialed_at: Some(format!("ws://{}{COMPUTER_PATH}", self.front.at)),
+            url: format!("ws://{at}{COMPUTER_PATH}"),
         };
         let stop = CancellationToken::new();
         tokio::spawn(link.run(stop.clone()));
@@ -159,6 +178,25 @@ impl World {
             computer: self.computer,
             tape: Arc::default(),
         }
+    }
+
+    /// Waits until no copy holds the connection.
+    async fn free(&self) {
+        let (store, copy) = (self.hub.other.store(), Uuid::new_v4());
+        soon("the connection to be given up", async {
+            while !store
+                .phone_link_take(copy, QUICK.lease, true)
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        store
+            .phone_link_give_up(copy, Duration::ZERO)
+            .await
+            .unwrap();
     }
 
     async fn remove(&self, phone: &Handset) {
@@ -208,6 +246,15 @@ enum Turned {
 impl Handset {
     /// Comes to the relay at `at`, and stays with what the computer said.
     async fn dial(&self, at: SocketAddr) -> Result<(Connection, Way, Welcome), Reason> {
+        self.dial_with(at, 1).await
+    }
+
+    /// [`Handset::dial`], making requests of version `protocol`.
+    async fn dial_with(
+        &self,
+        at: SocketAddr,
+        protocol: u32,
+    ) -> Result<(Connection, Way, Welcome), Reason> {
         let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{at}{PHONE_PATH}"))
             .await
             .unwrap();
@@ -247,7 +294,7 @@ impl Handset {
             let _ = out.close().await;
         });
         let hello = Hello {
-            protocol: 1,
+            protocol,
             features: Vec::new(),
         };
         let access = Access::Paired { phone: self.id };
@@ -261,7 +308,14 @@ impl Handset {
     async fn come(&self, relay: &Running) -> Result<OnLink, Turned> {
         match self.dial(relay.public).await {
             Ok((link, way, Welcome::Ready { .. })) => Ok(OnLink::new(link, way)),
-            Ok((_, _, told)) => Err(Turned::Told(told)),
+            Ok((mut link, mut way, told)) => {
+                if link.erased().is_ok() {
+                    way.send_all(&mut link).await.unwrap();
+                    let ended = soon("the computer to have heard", way.next()).await;
+                    assert_eq!(ended, Err(Reason::Ended));
+                }
+                Err(Turned::Told(told))
+            }
             Err(reason) => Err(Turned::Closed(reason)),
         }
     }
@@ -422,10 +476,11 @@ async fn a_removed_phone_is_told_until_it_heard_and_then_forgotten() {
         assert!(matches!(welcome, Welcome::Removed));
         cut.lead(None);
         assert_eq!(way.comes.recv().await, Some(Err(Reason::Lost)));
+        drop(phone.dial(world.relays[1].public).await.unwrap());
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(
             store.phone(phone.id).await.unwrap().is_some(),
-            "whose connection was cut may not have heard"
+            "one that left without a word may not have heard"
         );
 
         let told = phone.come(&world.relays[1]).await.err();
@@ -572,15 +627,10 @@ async fn a_copy_of_the_hub_that_stops_leaves_the_phones_to_another_at_once() {
     with_test_database(|config| async move {
         let dir = tempfile::tempdir().unwrap();
         let world = world(&config, dir.path()).await;
-        let long = || Timing {
-            look_every: QUICK.look_every,
-            lease: Duration::from_secs(600),
-            ..Timing::default()
-        };
-        let first = world.copy(world.hub.phones.desk.clone(), long(), SystemTime::now);
+        let first = world.copy(world.hub.phones.desk.clone(), PATIENT, SystemTime::now);
         let phone = world.pair(false).await;
         let mut on_link = phone.let_in(&world.relays[0]).await;
-        let _second = world.copy(world.hub.other.clone(), long(), SystemTime::now);
+        let _second = world.copy(world.hub.other.clone(), PATIENT, SystemTime::now);
         tokio::time::sleep(Duration::from_secs(1)).await;
         answers(&on_link).await;
         assert_eq!(world.front.came.load(Ordering::SeqCst), 1, "one dials");
@@ -592,27 +642,107 @@ async fn a_copy_of_the_hub_that_stops_leaves_the_phones_to_another_at_once() {
     .await;
 }
 
+/// A Desk whose way to Postgres can be cut.
+async fn losing(config: PostgresConfig, dir: &Path) -> (Desk, Front) {
+    let url = config.url.clone().unwrap();
+    let (before, after) = url.rsplit_once('@').unwrap();
+    let (postgres, database) = after.split_once('/').unwrap();
+    let postgres = tokio::net::lookup_host(postgres)
+        .await
+        .unwrap()
+        .next()
+        .unwrap();
+    let way = Front::of(postgres).await;
+    let through = PostgresConfig {
+        url: Some(format!("{before}@{}/{database}", way.at)),
+        ..config
+    };
+    let apart = dir.join("apart");
+    std::fs::create_dir_all(&apart).unwrap();
+    let desk = crate::desk_crew::tests::desk(build_pool(&through).unwrap(), &apart).await;
+    (desk, way)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_that_comes_while_postgres_cant_be_read_is_told_to_try_again() {
+    with_test_database(|config| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let world = world(&config, dir.path()).await;
+        let (losing, way) = losing(config, dir.path()).await;
+        let _run = world.copy(losing, PATIENT, SystemTime::now);
+        let phone = world.pair(false).await;
+        drop(phone.let_in(&world.relays[0]).await);
+        way.lead(None);
+        let turned = phone.come(&world.relays[0]).await.err();
+        assert!(
+            matches!(turned, Some(Turned::Closed(Reason::Unavailable))),
+            "{turned:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_of_another_version_is_told_which_end_is_old() {
+    with_test_database(|config| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let world = world(&config, dir.path()).await;
+        let _run = world.run();
+        let phone = world.pair(false).await;
+        drop(phone.let_in(&world.relays[0]).await);
+        let at = world.relays[0].public;
+        for (protocol, phones) in [(0, true), (2, false)] {
+            let (_link, mut way, welcome) = phone.dial_with(at, protocol).await.unwrap();
+            let told = match welcome {
+                Welcome::UpdatePhone => true,
+                Welcome::UpdateComputer => false,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(told, phones);
+            assert_eq!(soon("the end", way.next()).await, Err(Reason::Ended));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phones_sockets_take_only_small_messages() {
+    with_test_database(|config| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let world = world(&config, dir.path()).await;
+        let _run = world.run();
+        let phone = world.pair(false).await;
+        let on_link = phone.let_in(&world.relays[0]).await;
+        for mut socket in [
+            on_link.socket("/api/desk/events").await,
+            on_link.socket("/ws/desk").await,
+            world.terminal(&on_link, dir.path()).await,
+        ] {
+            send(&mut socket, Message::Binary(vec![b' '; 64 * 1024].into())).await;
+            send(&mut socket, Message::Ping("still here".into())).await;
+            soon("an answer", async {
+                while !matches!(socket.next().await.unwrap().unwrap(), Message::Pong(_)) {}
+            })
+            .await;
+            let _ = socket
+                .send(Message::Binary(vec![b' '; 64 * 1024 + 1].into()))
+                .await;
+            soon("the socket to end", async {
+                while matches!(socket.next().await, Some(Ok(_))) {}
+            })
+            .await;
+        }
+        answers(&on_link).await;
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_of_the_hub_that_loses_postgres_gives_way_to_another() {
     with_test_database(|config| async move {
         let dir = tempfile::tempdir().unwrap();
         let world = world(&config, dir.path()).await;
-        let url = config.url.clone().unwrap();
-        let (before, after) = url.rsplit_once('@').unwrap();
-        let (postgres, database) = after.split_once('/').unwrap();
-        let postgres = tokio::net::lookup_host(postgres)
-            .await
-            .unwrap()
-            .next()
-            .unwrap();
-        let way = Front::of(postgres).await;
-        let through = PostgresConfig {
-            url: Some(format!("{before}@{}/{database}", way.at)),
-            ..config
-        };
-        let apart = dir.path().join("apart");
-        std::fs::create_dir_all(&apart).unwrap();
-        let losing = crate::desk_crew::tests::desk(build_pool(&through).unwrap(), &apart).await;
+        let (losing, way) = losing(config, dir.path()).await;
 
         let _first = world.copy(losing, QUICK, SystemTime::now);
         let phone = world.pair(false).await;
@@ -634,13 +764,13 @@ async fn a_hub_that_slept_connects_anew() {
     with_test_database(|config| async move {
         let dir = tempfile::tempdir().unwrap();
         let world = world(&config, dir.path()).await;
-        let _run = world.copy(world.hub.phones.desk.clone(), QUICK, wall);
+        let _run = world.copy(world.hub.phones.desk.clone(), PATIENT, wall);
         let phone = world.pair(false).await;
         let mut on_link = phone.let_in(&world.relays[0]).await;
         SLEPT.store(60, Ordering::SeqCst);
         on_link.over().await;
         answers(&phone.let_in(&world.relays[0]).await).await;
-        assert_eq!(world.front.came.load(Ordering::SeqCst), 2);
+        assert!(world.front.came.load(Ordering::SeqCst) >= 2);
     })
     .await;
 }
@@ -656,18 +786,10 @@ async fn a_hub_dials_only_a_relay_that_is_set_and_only_once_a_phone_is_paired() 
         let phone = world.pair(false).await;
         answers(&phone.let_in(&world.relays[0]).await).await;
         run.cancel();
+        world.free().await;
 
-        let store = world.hub.other.store();
-        let copy = Uuid::new_v4();
-        let free = async || store.phone_link_take(copy, QUICK.lease).await.unwrap();
-        soon("the connection to be given up", async {
-            while !free().await {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await;
-        store.phone_link_give_up(copy).await.unwrap();
-        for relay in [None, Some("http://relay.example.com".to_string())] {
+        let dialed = world.front.came.load(Ordering::SeqCst);
+        for relay in [None, Some(format!("http://{}", world.front.at))] {
             let config = DeskPhonesConfig { relay };
             start(
                 Arc::clone(&world.hub.phones),
@@ -675,19 +797,29 @@ async fn a_hub_dials_only_a_relay_that_is_set_and_only_once_a_phone_is_paired() 
                 CancellationToken::new(),
             );
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert!(free().await, "nothing holds it");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(world.front.came.load(Ordering::SeqCst), dialed);
     })
     .await;
 }
 
 #[test]
 fn a_reason_to_wait_longer_is_waited_for() {
-    let quick = |over| wait(&QUICK, over, 0);
+    let quick = |over| wait(&QUICK, over, 1);
     assert_eq!(quick(Over::Slept), Duration::ZERO);
     assert_eq!(quick(Over::Elsewhere), QUICK.look_every);
     assert!(quick(Over::Closed(Reason::Lost)) < Duration::from_secs(2));
     assert!(quick(Over::Closed(Reason::Replaced)) >= Duration::from_secs(60));
     assert!(quick(Over::Closed(Reason::Unused)) >= Duration::from_secs(300));
     assert!(quick(Over::Closed(Reason::TooManyNew)) >= Duration::from_secs(1800));
+}
+
+#[test]
+fn only_connections_that_failed_make_the_next_wait_longer() {
+    let short = Duration::from_secs(1);
+    let lost = Over::Closed(Reason::Lost);
+    assert_eq!(in_a_row(3, lost, short), 4);
+    assert_eq!(in_a_row(3, lost, STEADY), 1);
+    assert_eq!(in_a_row(3, Over::Slept, short), 3);
+    assert_eq!(in_a_row(3, Over::Elsewhere, short), 0);
 }

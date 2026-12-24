@@ -5,16 +5,13 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt as _, StreamExt as _};
-use serde::Serialize;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{timeout, timeout_at, Instant};
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
-use workforce_phone_link::envelope::{
-    ConnectionNo, FromComputer, Reason, RelayAddress, ToComputer,
-};
+use workforce_phone_link::envelope::{text, ConnectionNo, Reason, RelayAddress, ToComputer};
 use workforce_phone_link::Who;
 
 use crate::desk_phones::keys::HubKeys;
@@ -65,7 +62,7 @@ pub(super) async fn enter(
         tracing::error!(error = %format!("{why:#}"), "this hub couldn't prove itself to the relay");
         Reason::Refused
     })?;
-    wire.writer.write(text(&proof)?).await?;
+    wire.writer.write(Message::text(text(&proof)?)).await?;
     match wire.answer().await? {
         ToComputer::Ready { passes } => Ok((wire, passes)),
         _ => Err(Reason::Broke),
@@ -98,12 +95,18 @@ async fn dial(url: &str) -> Result<Wire, Reason> {
 
 impl Wire {
     async fn answer(&mut self) -> Result<ToComputer, Reason> {
-        match timeout(ANSWER_WITHIN, self.reader.next()).await {
-            Ok(Ok(Heard::Told(told))) => Ok(told),
-            Ok(Ok(Heard::From(..))) => Err(Reason::Broke),
-            Ok(Err(reason)) => Err(reason),
-            Err(_) => Err(Reason::Quiet),
-        }
+        let answer = async {
+            loop {
+                match self.reader.next().await? {
+                    Heard::Told(ToComputer::Unknown) => {}
+                    Heard::Told(told) => return Ok(told),
+                    Heard::From(..) => return Err(Reason::Broke),
+                }
+            }
+        };
+        timeout(ANSWER_WITHIN, answer)
+            .await
+            .unwrap_or(Err(Reason::Quiet))
     }
 }
 
@@ -158,7 +161,6 @@ impl Writer {
             .map_err(|_| Reason::Lost)
     }
 
-    /// Closes the socket, so the relay needn't find out that it went.
     pub(super) async fn farewell(&mut self) {
         let close = Message::Close(Some(CloseFrame {
             code: Reason::Ended.code().into(),
@@ -166,14 +168,4 @@ impl Writer {
         }));
         let _ = timeout(FAREWELL_WITHIN, self.0.send(close)).await;
     }
-}
-
-pub(super) fn text(message: &impl Serialize) -> Result<Message, Reason> {
-    serde_json::to_string(message)
-        .map(|json| Message::Text(json.into()))
-        .map_err(|_| Reason::Broke)
-}
-
-pub(super) fn closing(connection: ConnectionNo, reason: Reason) -> FromComputer {
-    FromComputer::Close { connection, reason }
 }

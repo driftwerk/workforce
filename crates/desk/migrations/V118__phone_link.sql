@@ -6,6 +6,8 @@ CREATE TABLE desk_phone_link (
     one        BOOLEAN     PRIMARY KEY DEFAULT true CHECK (one),
     holder     UUID,
     held_until TIMESTAMPTZ,
+    -- Before it no copy dials, as the relay asked, unless a phone changed.
+    next_try   TIMESTAMPTZ,
     CHECK (num_nonnulls(holder, held_until) IN (0, 2))
 );
 INSERT INTO desk_phone_link DEFAULT VALUES;

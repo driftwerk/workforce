@@ -600,6 +600,33 @@ impl PgStore {
         Ok(())
     }
 
+    /// The value at `path` as the database has it: an error for a row that
+    /// doesn't decrypt.
+    async fn stored(&self, scope: &str, path: &str) -> Result<Option<String>> {
+        for _ in 0..2 {
+            let keyring = self.keyring();
+            let row = self
+                .pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT k.active_key_id, e.path_mac, e.key_id, e.nonce, e.ciphertext
+                     FROM vault_keyring k
+                     LEFT JOIN vault_entries e ON e.scope = $1 AND e.path_mac = $2",
+                    &[&scope, &keyring.active.path_mac(scope, path)],
+                )
+                .await?;
+            if row.try_get::<_, Uuid>("active_key_id")? == keyring.active.id() {
+                return row
+                    .try_get::<_, Option<Uuid>>("key_id")?
+                    .map(|_| keyring.open_row(scope, &row).map(|(_, entry)| entry.value))
+                    .transpose();
+            }
+            self.refresh_keyring().await?;
+        }
+        bail!("the vault key changed twice during one read")
+    }
+
     async fn sync_live(&self) -> Result<()> {
         let caches = self.live_caches();
         if caches.is_empty() {
@@ -1375,6 +1402,10 @@ impl PgScope {
         self.store.block_on(self.store.sync_scope(&self.cache))
     }
 
+    pub fn stored(&self, path: &str) -> Result<Option<String>> {
+        self.store.block_on(self.store.stored(self.scope(), path))
+    }
+
     pub fn refresh_lock(&self) -> Arc<dyn RefreshLock> {
         Arc::new(PgRefreshLock {
             pool: self.store.pool.clone(),
@@ -1535,6 +1566,29 @@ mod tests {
 
             va.set("slack/bot_token", "xoxb-2").unwrap();
             eventually(|| vb.get("slack/bot_token").as_deref() == Some("xoxb-2")).await;
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_is_stored_and_cant_be_read_isnt_taken_for_nothing() {
+        with_test_pool(build_pool, |pool| async move {
+            let (a, b) = (connect(&pool).await, connect(&pool).await);
+            let (va, vb) = (open(&a, "global").await, open(&b, "global").await);
+            assert_eq!(vb.stored("desk/links/phones").unwrap(), None);
+            va.set("desk/links/phones", "kept").unwrap();
+            assert_eq!(
+                vb.stored("desk/links/phones").unwrap().as_deref(),
+                Some("kept"),
+                "a peer's write is there at once"
+            );
+
+            sql(&pool, "UPDATE vault_entries SET ciphertext = '\\x00'").await;
+            let row = "SELECT count(*) FROM vault_entries WHERE ciphertext = '\\x00'";
+            let restarted = open(&connect(&pool).await, "global").await;
+            assert_eq!(restarted.get("desk/links/phones"), None);
+            assert!(restarted.stored("desk/links/phones").is_err());
+            assert_eq!(count(&pool, row).await, 1, "it is left as it was");
         })
         .await;
     }

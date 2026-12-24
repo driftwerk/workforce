@@ -2,13 +2,11 @@
 //! it proves its room on the relay with. Both are one entry of the vault
 //! ([`DESK_PHONE_KEYS`]), which no agent can read, and are never logged or
 //! answered. With them gone no paired phone can reach this hub again, so
-//! they are never made in place of ones that can't be read.
+//! ones that can't be read are never taken for none.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use rand::RngCore as _;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
-use workforce_common::settings::{SecretStore as _, VaultActor};
 use workforce_common::vault_scope::DESK_PHONE_KEYS;
 use workforce_phone_link::envelope::{
     challenge_message, FromComputer, Nonce, RelayAddress, RelayKey, RelaySignature,
@@ -18,7 +16,6 @@ use zeroize::Zeroizing;
 
 use crate::vault::Vault;
 
-const ACTOR: VaultActor<'static> = VaultActor::System("desk_phones");
 const KEY: usize = 32;
 
 pub struct HubKeys {
@@ -27,31 +24,23 @@ pub struct HubKeys {
 }
 
 impl HubKeys {
-    /// The keys kept, if there are any.
+    /// The keys kept, if there are any: an error if they can't be read.
     pub fn kept(vault: &Vault) -> eyre::Result<Option<Self>> {
-        vault.sync()?;
         vault
-            .get(DESK_PHONE_KEYS)
+            .stored(DESK_PHONE_KEYS)?
             .map(Zeroizing::new)
             .map(|kept| Self::read(&kept))
             .transpose()
     }
 
-    /// The keys kept, or new ones, the same on every copy of the hub.
-    pub async fn make(vault: &Vault) -> eyre::Result<Self> {
-        let _one = vault
-            .refresh_lock()
-            .lock(&vault.write_location(DESK_PHONE_KEYS))
-            .await?;
-        if let Some(kept) = Self::kept(vault)? {
-            return Ok(kept);
-        }
-        let mut private = Zeroizing::new([0_u8; 2 * KEY]);
-        rand::rngs::OsRng.fill_bytes(private.as_mut_slice());
-        let kept = Zeroizing::new(STANDARD.encode(private.as_slice()));
-        let keys = Self::read(&kept)?;
-        vault.set_with_actor(DESK_PHONE_KEYS, &kept, ACTOR)?;
-        Ok(keys)
+    #[cfg(test)]
+    pub(super) fn put_new(vault: &Vault) -> Self {
+        use rand::RngCore as _;
+        let mut private = [0_u8; 2 * KEY];
+        rand::rngs::OsRng.fill_bytes(&mut private);
+        let kept = STANDARD.encode(private);
+        vault.set(DESK_PHONE_KEYS, &kept).unwrap();
+        Self::read(&kept).unwrap()
     }
 
     fn read(kept: &str) -> eyre::Result<Self> {
@@ -98,29 +87,25 @@ mod tests {
         Vault::open(&dir.join("vault"), "test-key").unwrap()
     }
 
-    #[tokio::test]
-    async fn the_keys_are_made_once_and_stay_the_same() {
+    #[test]
+    fn the_keys_kept_are_the_keys_put_there() {
         let dir = tempfile::tempdir().unwrap();
         let vault = vault(dir.path());
         assert!(HubKeys::kept(&vault).unwrap().is_none());
-        let (a, b) = tokio::join!(HubKeys::make(&vault), HubKeys::make(&vault));
+        let keys = HubKeys::put_new(&vault);
         let kept = HubKeys::kept(&vault).unwrap().unwrap();
-        for keys in [a.unwrap(), b.unwrap()] {
-            assert_eq!(keys.link.public(), kept.link.public());
-            assert_eq!(keys.room().unwrap(), kept.room().unwrap());
-        }
+        assert_eq!(keys.link.public(), kept.link.public());
+        assert_eq!(keys.room().unwrap(), kept.room().unwrap());
     }
 
-    #[tokio::test]
-    async fn keys_that_cant_be_read_are_never_replaced() {
+    #[test]
+    fn keys_that_cant_be_read_are_an_error_that_doesnt_show_them() {
         let dir = tempfile::tempdir().unwrap();
         let vault = vault(dir.path());
         for unreadable in ["", "not base64!", "c2hvcnQ="] {
             vault.set(DESK_PHONE_KEYS, unreadable).unwrap();
-            assert!(HubKeys::kept(&vault).is_err());
-            let why = HubKeys::make(&vault).await.err().unwrap();
-            assert!(!format!("{why:?}").contains("short"), "{why:?}");
-            assert_eq!(vault.get(DESK_PHONE_KEYS).as_deref(), Some(unreadable));
+            let why = HubKeys::kept(&vault).err().unwrap();
+            assert!(!format!("{why:?}").contains("c2hvcnQ="), "{why:?}");
         }
     }
 }
