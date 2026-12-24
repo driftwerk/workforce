@@ -218,6 +218,13 @@ async fn a_phone_reaches_what_is_marked_for_it_as_its_person_and_nothing_else() 
             .unwrap();
         let (status, said) = ask(&app, "POST", "/api/desk/sessions", start).await;
         assert_eq!(status, StatusCode::OK, "{said}");
+        let session = said["id"].as_str().unwrap();
+        let path = format!("/api/desk/sessions/{session}/conversation");
+        assert_eq!(
+            ask(&app, "GET", &path, Value::Null).await,
+            (StatusCode::OK, json!({ "messages": [], "before": null })),
+            "nothing said yet"
+        );
 
         let removed = hub.other.store().phone_remove(&hub.person, id);
         assert!(removed.await.unwrap());

@@ -168,6 +168,21 @@ impl IntoResponse for DeskError {
     }
 }
 
+impl IntoResponse for crate::Unshown {
+    fn into_response(self) -> Response {
+        let (status, code) = match self {
+            Self::NoSession => (StatusCode::NOT_FOUND, "no_session"),
+            Self::AgentTurn => (StatusCode::CONFLICT, "agents_turn"),
+            Self::NoTranscript(_) => (StatusCode::CONFLICT, "engine_not_readable"),
+            Self::NoRedactor => (StatusCode::CONFLICT, "secrets_not_hidden"),
+            Self::Replaced => (StatusCode::CONFLICT, "transcript_replaced"),
+            Self::Unread => (StatusCode::INTERNAL_SERVER_ERROR, "transcript_unread"),
+        };
+        let body = json!({ "error": self.to_string(), "code": code });
+        (status, Json(body)).into_response()
+    }
+}
+
 async fn guard(auth: &dyn Authorize, headers: &HeaderMap, q: &TokenQuery) -> Result<(), Response> {
     auth.authorize(headers, q.token.as_deref())
         .await
@@ -2378,6 +2393,34 @@ async fn session_lineage(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<
     Json(s.desk.session_lineage(id).await).into_response()
 }
 
+/// How many messages of a session's conversation a page holds, unless
+/// asked, and at most.
+const MESSAGES_LISTED: usize = 50;
+const MESSAGES_MOST: usize = 100;
+
+#[derive(Debug, Deserialize)]
+struct MessagesParams {
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+/// What was said in a session, a page at a time from the newest.
+async fn session_conversation(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    Query(p): Query<MessagesParams>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    guarded!(s, h, q);
+    let limit = p.limit.unwrap_or(MESSAGES_LISTED).clamp(1, MESSAGES_MOST);
+    s.desk
+        .session_messages(id, p.before, limit)
+        .await
+        .map(Json)
+        .into_response()
+}
+
 /// The sessions' and rooms' routes and the events socket alone.
 pub fn sessions_router(desk: Desk, auth: Arc<dyn Authorize>) -> Router {
     Router::new()
@@ -2454,6 +2497,10 @@ pub fn sessions_router(desk: Desk, auth: Arc<dyn Authorize>) -> Router {
             get(machine_handoff_preview).post(machine_handoff),
         )
         .route("/api/desk/sessions/{id}/lineage", get(session_lineage))
+        .route(
+            "/api/desk/sessions/{id}/conversation",
+            get(session_conversation),
+        )
         .route("/api/desk/memory/items/{id}", patch(change_memory_item))
         .route(
             "/api/desk/memory/settings",

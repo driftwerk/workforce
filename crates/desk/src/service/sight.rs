@@ -25,7 +25,7 @@ use crate::model::{Engine, SessionRecord, SessionState, WaitsView};
 use crate::procs::{self, Stat};
 use crate::sight::logs::{self, Logs};
 use crate::sight::procs::{self as sight_procs, Evidence, Said};
-use crate::sight::transcript::{self, Budget, Call, Hit, Ranges};
+use crate::sight::transcript::{self, Budget, Call, Hit, Messages, Ranges};
 use crate::sight::{self, Glance, Growth, Kind, OpenCall, Reading};
 
 /// The most lines of output a sample keeps from each place it reads.
@@ -1285,33 +1285,92 @@ fn record_name(i: usize, path: &Path) -> String {
     }
 }
 
-/// What `ask` reads of the record at `path`, an `engine` one.
+/// Why a session's conversation can't be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Unshown {
+    #[error("There's no such session.")]
+    NoSession,
+    #[error("{}", AGENT_TURN)]
+    AgentTurn,
+    #[error("{} keeps no transcript Desk can read.", .0.title())]
+    NoTranscript(Engine),
+    #[error("{}", NO_REDACTOR)]
+    NoRedactor,
+    #[error("{}", REPLACED)]
+    Replaced,
+    #[error("{}", UNREAD)]
+    Unread,
+}
+
+impl From<Unshown> for String {
+    fn from(why: Unshown) -> Self {
+        why.to_string()
+    }
+}
+
+/// A session's own transcript.
+struct Own {
+    r: SessionRecord,
+    records: Vec<PathBuf>,
+    /// The folder its engine keeps transcripts in.
+    root: Option<PathBuf>,
+    redactor: Arc<dyn Redactor>,
+}
+
+/// A record opened to be read back from `end`, and what tells it from a
+/// file that took its place.
+struct Opened {
+    id: String,
+    end: u64,
+    ranges: FileRanges,
+}
+
+impl Own {
+    /// Its record at `path`, to be read back from `before`, else its end.
+    fn open(&self, path: &Path, before: Option<&str>) -> Result<Opened, Unshown> {
+        let path = self
+            .root
+            .as_deref()
+            .and_then(|root| own_record(root, path))
+            .ok_or(Unshown::Unread)?;
+        let mut file = std::fs::File::open(path).map_err(|_| Unshown::Unread)?;
+        let id = file_id(&mut file).map_err(|_| Unshown::Unread)?;
+        let len = file.metadata().map_err(|_| Unshown::Unread)?.len();
+        let end = match before {
+            None => len,
+            Some(c) => transcript::read_cursor(c)
+                .filter(|(of, at)| *of == id && *at <= len)
+                .map(|(_, at)| at)
+                .ok_or(Unshown::Replaced)?,
+        };
+        Ok(Opened {
+            id,
+            end,
+            ranges: FileRanges {
+                file: std::cell::RefCell::new(file),
+                len,
+            },
+        })
+    }
+}
+
+fn scan_budget() -> Budget {
+    Budget {
+        bytes: transcript::SCAN_BYTES,
+        until: Some(std::time::Instant::now() + SCAN_FOR),
+    }
+}
+
+/// What `ask` reads of `record`, an `engine` one.
 fn read_transcript(
-    path: &Path,
+    record: &Opened,
     engine: Engine,
     ask: &TranscriptAsk,
     redactor: &dyn Redactor,
 ) -> Result<Transcript, String> {
-    let mut file = std::fs::File::open(path).map_err(|_| UNREAD.to_string())?;
-    let id = file_id(&mut file).map_err(|_| UNREAD.to_string())?;
-    let len = file.metadata().map_err(|_| UNREAD.to_string())?.len();
-    let end = match &ask.before {
-        None => len,
-        Some(c) => transcript::read_cursor(c)
-            .filter(|(of, at)| *of == id && *at <= len)
-            .map(|(_, at)| at)
-            .ok_or_else(|| REPLACED.to_string())?,
-    };
-    let r = FileRanges {
-        file: std::cell::RefCell::new(file),
-        len,
-    };
-    let budget = Budget {
-        bytes: transcript::SCAN_BYTES,
-        until: Some(std::time::Instant::now() + SCAN_FOR),
-    };
+    let (r, end, budget) = (&record.ranges, record.end, scan_budget());
     let unread = |_| UNREAD.to_string();
-    let cursor = |at: Option<u64>| at.map(|at| transcript::cursor(&id, at));
+    let cursor = |at: Option<u64>| at.map(|at| transcript::cursor(&record.id, at));
     let empty = Transcript {
         records: Vec::new(),
         exchanges: Vec::new(),
@@ -1321,7 +1380,7 @@ fn read_transcript(
         open_call: None,
     };
     match (&ask.step, &ask.query) {
-        (Some(step), _) => transcript::step(&r, engine, end, redactor, step, budget)
+        (Some(step), _) => transcript::step(r, engine, end, redactor, step, budget)
             .map_err(unread)?
             .map(|call| Transcript {
                 step: Some(call),
@@ -1330,7 +1389,7 @@ fn read_transcript(
             .ok_or_else(|| STEP_UNSEEN.to_string()),
         (None, Some(query)) => {
             let found =
-                transcript::search(&r, engine, end, redactor, query, budget).map_err(unread)?;
+                transcript::search(r, engine, end, redactor, query, budget).map_err(unread)?;
             Ok(Transcript {
                 hits: Some(found.hits),
                 before: cursor(found.before),
@@ -1338,7 +1397,7 @@ fn read_transcript(
             })
         }
         (None, None) => {
-            let page = transcript::page(&r, engine, end, redactor, budget).map_err(unread)?;
+            let page = transcript::page(r, engine, end, redactor, budget).map_err(unread)?;
             Ok(Transcript {
                 exchanges: page.exchanges,
                 before: cursor(page.before),
@@ -1357,26 +1416,9 @@ impl Desk {
         id: Uuid,
         ask: TranscriptAsk,
     ) -> Result<Transcript, String> {
-        let r = self
-            .session_record(id)
-            .await
-            .ok_or_else(|| "There's no such session.".to_string())?;
-        if self.0.opts.hub_internal.holds(Path::new(&r.cwd))
-            || crate::ledger::agent_turn(&r.cwd, &r.name)
-        {
-            return Err(AGENT_TURN.into());
-        }
-        let records = self.records_blocking(&r).await;
-        if records.is_empty() {
-            return Err(format!(
-                "{} keeps no transcript Desk can read.",
-                r.engine.title()
-            ));
-        }
-        let Some(redactor) = self.0.ledger.redactor.clone() else {
-            return Err(NO_REDACTOR.into());
-        };
-        self.readable(&r, &records).await?;
+        let own = self.own_transcript(id).await?;
+        let records = &own.records;
+        self.readable(&own.r, records).await?;
         let path = match ask.record.as_deref() {
             None | Some("main") => records[0].clone(),
             Some(name) => records
@@ -1387,19 +1429,11 @@ impl Desk {
                 .map(|(_, p)| p.clone())
                 .ok_or_else(|| NO_SUCH_RECORD.to_string())?,
         };
-        let root = self
-            .0
-            .env
-            .get("HOME")
-            .and_then(|h| super::lifecycle::transcript_root(Path::new(h), r.engine))
-            .and_then(|root| root.canonicalize().ok());
         let open_call = self.sample(id).and_then(|s| s.open_call);
-        let engine = r.engine;
         tokio::task::spawn_blocking(move || {
-            let path = root
-                .and_then(|root| own_record(&root, &path))
-                .ok_or_else(|| UNREAD.to_string())?;
-            let infos = records
+            let record = own.open(&path, ask.before.as_deref())?;
+            let infos = own
+                .records
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
@@ -1411,14 +1445,76 @@ impl Desk {
                     }
                 })
                 .collect();
-            read_transcript(&path, engine, &ask, redactor.as_ref()).map(|t| Transcript {
-                records: infos,
-                open_call,
-                ..t
+            read_transcript(&record, own.r.engine, &ask, own.redactor.as_ref()).map(|t| {
+                Transcript {
+                    records: infos,
+                    open_call,
+                    ..t
+                }
             })
         })
         .await
         .unwrap_or_else(|_| Err(UNREAD.into()))
+    }
+
+    /// A page of what was said in session `id`, live or closed, for the
+    /// person themselves: before the cursor `before`, else the newest. What
+    /// Desk may remember of it doesn't matter here, and nothing is kept of
+    /// the read. One that has said nothing yet is empty.
+    pub async fn session_messages(
+        &self,
+        id: Uuid,
+        before: Option<String>,
+        limit: usize,
+    ) -> Result<Messages, Unshown> {
+        let own = match self.own_transcript(id).await {
+            Err(Unshown::NoTranscript(Engine::Claude | Engine::Codex)) => {
+                return Ok(Messages::default())
+            }
+            own => own?,
+        };
+        tokio::task::spawn_blocking(move || {
+            let record = own.open(&own.records[0], before.as_deref())?;
+            transcript::messages(
+                &record.ranges,
+                own.r.engine,
+                &record.id,
+                record.end,
+                limit,
+                own.redactor.as_ref(),
+                scan_budget(),
+            )
+            .map_err(|_| Unshown::Unread)
+        })
+        .await
+        .unwrap_or(Err(Unshown::Unread))
+    }
+
+    /// `id`'s own transcript, where secrets can be hidden.
+    async fn own_transcript(&self, id: Uuid) -> Result<Own, Unshown> {
+        let r = self.session_record(id).await.ok_or(Unshown::NoSession)?;
+        if self.0.opts.hub_internal.holds(Path::new(&r.cwd))
+            || crate::ledger::agent_turn(&r.cwd, &r.name)
+        {
+            return Err(Unshown::AgentTurn);
+        }
+        let records = self.records_blocking(&r).await;
+        if records.is_empty() {
+            return Err(Unshown::NoTranscript(r.engine));
+        }
+        let redactor = self.0.ledger.redactor.clone().ok_or(Unshown::NoRedactor)?;
+        let root = self
+            .0
+            .env
+            .get("HOME")
+            .and_then(|h| super::lifecycle::transcript_root(Path::new(h), r.engine))
+            .and_then(|root| root.canonicalize().ok());
+        Ok(Own {
+            r,
+            records,
+            root,
+            redactor,
+        })
     }
 
     /// `r`'s records, read off the runtime.

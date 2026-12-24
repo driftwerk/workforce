@@ -1418,6 +1418,15 @@ pub fn submitted(prompt: &str) -> &str {
     prompt.strip_prefix(PLUGIN_SENT).map_or(prompt, submitted)
 }
 
+/// A message on Desk's line as its conversation shows it: without its
+/// marker, and without what Claude Code says before it.
+pub fn unmarked(prompt: &str) -> &str {
+    let said = submitted(prompt);
+    said.strip_prefix(MARK_OPEN)
+        .and_then(|rest| rest.split_once("] "))
+        .map_or(said, |(_, words)| words)
+}
+
 /// Which question a reply answers: its whole id, or the mark its message
 /// opens with (the first characters of its id), as the session read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2166,7 +2175,17 @@ fn short_question(question: String) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{holds_for_person, holds_session};
+    use super::{holds_for_person, holds_session, marker, unmarked};
+
+    #[test]
+    fn a_message_on_the_line_is_shown_without_its_marker() {
+        let sent = format!("{} acme-web tells you: [1] done", marker(uuid::Uuid::nil()));
+        let said = "acme-web tells you: [1] done";
+        assert_eq!(unmarked(&sent), said);
+        let by_plugin = format!("The desk plugin sent a message: {sent}");
+        assert_eq!(unmarked(&by_plugin), said);
+        assert_eq!(unmarked(said), said);
+    }
 
     #[test]
     fn words_that_hold_a_session_are_told_from_the_work() {

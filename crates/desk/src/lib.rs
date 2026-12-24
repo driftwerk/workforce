@@ -201,7 +201,8 @@ pub use service::{EffectView, HandoverView, MoveAsk, MoveCommit, MoveDone, MoveP
 pub use service::{GrantView, GrantWritten, GrantsView, Native, Paused};
 pub use service::{HandedOff, HandoffPreview, Hop, LineageView};
 pub use service::{
-    ProcessRow, ProcessTree, Processes, RecordInfo, Sample, SightOptions, Transcript, TranscriptAsk,
+    ProcessRow, ProcessTree, Processes, RecordInfo, Sample, SightOptions, Transcript,
+    TranscriptAsk, Unshown,
 };
 pub use speech::{Audio, Speak, SpeakError, Speech, SpeechProvider, VoiceKey};
 pub use store::DeskStore;

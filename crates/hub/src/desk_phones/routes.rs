@@ -85,6 +85,7 @@ const ROUTES: &[Route] = &[
     always("POST", "/api/desk/sessions/{id}/approvals/{approval}"),
     always("POST", "/api/desk/sessions/{id}/asked/allow"),
     always("POST", "/api/desk/sessions/{id}/asked/dismiss"),
+    always("GET", "/api/desk/sessions/{id}/conversation"),
     always("POST", "/api/desk/sessions/{id}/interrupt"),
     always("GET", "/api/desk/sessions/{id}/line"),
     always("POST", "/api/desk/sessions/{id}/line"),

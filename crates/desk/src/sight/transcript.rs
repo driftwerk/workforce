@@ -1,9 +1,10 @@
 //! A session's own record, read backwards from its end by byte offset: a
 //! page of its newest exchanges, a search through them, or one call's whole
 //! output. Each exchange is folded by session memory's [`fold`], redacted
-//! before anything of it is cut. Pure over a record's byte ranges.
+//! before anything of it is cut. The person reads its [`messages`] instead,
+//! each as it was said. Pure over a record's byte ranges.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::time::Instant;
 
@@ -14,7 +15,7 @@ use serde_json::{json, Value};
 
 use crate::ledger;
 use crate::memory::harvest::CodexParts;
-use crate::memory::record::{elide_middle, fold, Asker, Exchange, Part};
+use crate::memory::record::{cleaned, clip, elide_middle, fold, Asker, Exchange, Part};
 use crate::memory::Redactor;
 use crate::model::Engine;
 
@@ -30,6 +31,13 @@ const HITS_MAX: usize = 20;
 const SNIPPET: usize = 150;
 /// The most of one call's output a step lookup gives.
 pub const STEP_MAX: usize = 12_000;
+
+/// The most characters of one message's text, and of all a page's messages.
+pub const MESSAGE_CHARS: usize = 16_000;
+pub const MESSAGES_CHARS: usize = 64_000;
+/// The most tools a message names, and the most of each name.
+const TOOLS_MAX: usize = 20;
+const TOOL_CHARS: usize = 64;
 
 /// A record's bytes, read by range.
 pub trait Ranges {
@@ -345,6 +353,229 @@ pub fn page<R: Ranges + ?Sized>(
     })
 }
 
+/// Who said a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Person,
+    Desk,
+    /// Another session, on Desk's line.
+    Session,
+    Engine,
+}
+
+impl Role {
+    /// Whose words a prompt from `asker` is; no one's when its engine
+    /// prompted itself.
+    fn of(asker: Asker) -> Option<Self> {
+        match asker {
+            Asker::Person => Some(Self::Person),
+            Asker::Desk => Some(Self::Desk),
+            Asker::Session => Some(Self::Session),
+            Asker::Unknown => None,
+        }
+    }
+}
+
+/// One message of a conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Message {
+    /// The record and where in it the message starts: the same however often
+    /// it is read, and a cursor for the page before it.
+    pub id: String,
+    pub role: Role,
+    /// Empty when the engine went to work without a word.
+    pub text: String,
+    pub at: DateTime<Utc>,
+    /// The names of the tools the engine used after it, each once, in order.
+    /// The newest message's may still grow.
+    pub tools: Vec<String>,
+    /// How many secrets were hidden in it.
+    pub hidden: u32,
+}
+
+/// A page of a conversation, oldest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Messages {
+    pub messages: Vec<Message>,
+    /// The cursor of the page before this one; none at the record's start. A
+    /// page may have it and no message, when what was read of the record
+    /// held none.
+    pub before: Option<String>,
+}
+
+/// A message as its record has it, and where it starts.
+struct Saying {
+    start: u64,
+    role: Role,
+    text: String,
+    at: DateTime<Utc>,
+    tools: Vec<String>,
+}
+
+/// A record's messages, newest first.
+struct Sayings<'a, R: ?Sized> {
+    lines: Spans<'a, R>,
+    /// The tools used since the message still to be found, newest first,
+    /// and the earliest line that used one.
+    tools: Vec<String>,
+    used_from: Option<(u64, Vec<u8>)>,
+    found: VecDeque<Saying>,
+    /// Where the last line read starts.
+    reached: Option<u64>,
+}
+
+fn said_at(line: &[u8]) -> Option<DateTime<Utc>> {
+    serde_json::from_slice::<Value>(line)
+        .ok()
+        .and_then(|v| crate::memory::harvest::time(&v, "/timestamp"))
+}
+
+impl<R: Ranges + ?Sized> Sayings<'_, R> {
+    fn next_saying(&mut self) -> io::Result<Option<Saying>> {
+        while self.found.is_empty() {
+            let Some((start, line)) = self.lines.line()? else {
+                return Ok(match self.lines.cut {
+                    true => None,
+                    false => self.wordless(),
+                });
+            };
+            self.reached = Some(start);
+            self.take(start, line);
+        }
+        Ok(self.found.pop_front())
+    }
+
+    fn take(&mut self, start: u64, line: Vec<u8>) {
+        let mut words: Vec<String> = Vec::new();
+        let mut tools: Vec<String> = Vec::new();
+        for part in self.lines.parts_of(&line) {
+            match part {
+                Part::Ask {
+                    at, asker, text, ..
+                } => {
+                    let wordless = self.wordless();
+                    self.found.extend(wordless);
+                    self.found.extend(Role::of(asker).map(|role| Saying {
+                        start,
+                        role,
+                        text: match role {
+                            Role::Desk | Role::Session => crate::line::unmarked(&text).to_string(),
+                            Role::Person | Role::Engine => text,
+                        },
+                        at,
+                        tools: Vec::new(),
+                    }));
+                }
+                Part::Compacted { .. } => {
+                    let wordless = self.wordless();
+                    self.found.extend(wordless);
+                }
+                Part::Text(text) if !text.trim().is_empty() => words.push(text),
+                Part::Call { tool, .. } => tools.push(tool),
+                Part::Text(_) | Part::Result { .. } | Part::End { .. } => {}
+            }
+        }
+        let used = !tools.is_empty();
+        self.tools.extend(tools.into_iter().rev());
+        if !words.is_empty() {
+            self.used_from = None;
+            let tools = self.tools_used();
+            self.found.extend(said_at(&line).map(|at| Saying {
+                start,
+                role: Role::Engine,
+                text: words.join("\n\n"),
+                at,
+                tools,
+            }));
+        } else if used {
+            self.used_from = Some((start, line));
+        }
+    }
+
+    /// The work the engine did before it said anything, as a message.
+    fn wordless(&mut self) -> Option<Saying> {
+        let (start, line) = self.used_from.take()?;
+        let tools = self.tools_used();
+        said_at(&line).map(|at| Saying {
+            start,
+            role: Role::Engine,
+            text: String::new(),
+            at,
+            tools,
+        })
+    }
+
+    fn tools_used(&mut self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        std::mem::take(&mut self.tools)
+            .into_iter()
+            .rev()
+            .filter(|tool| seen.insert(tool.clone()))
+            .take(TOOLS_MAX)
+            .map(|tool| clip(&tool, TOOL_CHARS))
+            .collect()
+    }
+}
+
+/// The messages of the record `file` that end at `end`: the newest `limit`
+/// that fit [`MESSAGES_CHARS`] within `budget`, oldest first. A message the
+/// budget runs out inside is left whole to the page before, unless it alone
+/// outlasts a budget: then the tools read so far go unnamed.
+pub fn messages<R: Ranges + ?Sized>(
+    r: &R,
+    engine: Engine,
+    file: &str,
+    end: u64,
+    limit: usize,
+    redactor: &dyn Redactor,
+    budget: Budget,
+) -> io::Result<Messages> {
+    let mut sayings = Sayings {
+        lines: Spans::new(r, engine, end, budget),
+        tools: Vec::new(),
+        used_from: None,
+        found: VecDeque::new(),
+        reached: None,
+    };
+    let mut messages = VecDeque::new();
+    let mut before = None;
+    let mut chars = 0;
+    while messages.len() < limit {
+        let Some(saying) = sayings.next_saying()? else {
+            before = match (sayings.lines.cut, messages.is_empty()) {
+                (false, _) => None,
+                (true, true) => Some(sayings.reached.unwrap_or(sayings.lines.pos)),
+                (true, false) => before,
+            };
+            break;
+        };
+        let mut hidden = 0;
+        let text = cleaned(redactor, &saying.text, &mut hidden, None);
+        let text = elide_middle(text.trim(), MESSAGE_CHARS);
+        chars += std::iter::once(&text)
+            .chain(&saying.tools)
+            .map(|t| t.chars().count())
+            .sum::<usize>();
+        if !messages.is_empty() && chars > MESSAGES_CHARS {
+            break;
+        }
+        before = Some(saying.start);
+        messages.push_front(Message {
+            id: cursor(file, saying.start),
+            role: saying.role,
+            text,
+            at: saying.at,
+            tools: saying.tools,
+            hidden,
+        });
+    }
+    Ok(Messages {
+        messages: messages.into(),
+        before: before.filter(|b| *b > 0).map(|b| cursor(file, b)),
+    })
+}
+
 /// Where a search found its words.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Hit {
@@ -570,6 +801,12 @@ mod tests {
     fn result(n: u32, id: &str, text: &str) -> String {
         json!({"type": "user", "timestamp": ts(n),
             "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": text}]}})
+        .to_string()
+    }
+
+    fn codex_said(n: u32, role: &str, kind: &str, text: &str) -> String {
+        json!({"timestamp": ts(n), "type": "response_item", "payload": {"type": "message",
+            "role": role, "content": [{"type": kind, "text": text}]}})
         .to_string()
     }
 
@@ -842,17 +1079,196 @@ mod tests {
 
     #[test]
     fn a_codex_rollout_pages_through_its_own_reader() {
-        let said = |n: u32, role: &str, kind: &str, text: &str| {
-            json!({"timestamp": ts(n), "type": "response_item", "payload": {"type": "message",
-                "role": role, "content": [{"type": kind, "text": text}]}})
-            .to_string()
-        };
         let r = record(&[
-            said(0, "user", "input_text", "fix the build"),
-            said(1, "assistant", "output_text", "fixed"),
-            said(2, "user", "input_text", "now test it"),
+            codex_said(0, "user", "input_text", "fix the build"),
+            codex_said(1, "assistant", "output_text", "fixed"),
+            codex_said(2, "user", "input_text", "now test it"),
         ]);
         let p = page(r.as_slice(), Engine::Codex, r.len() as u64, &Hides, ALL).unwrap();
         assert_eq!(asks(&p), ["now test it", "fix the build"]);
+    }
+
+    fn told(r: &[u8], engine: Engine, end: u64, limit: usize, budget: Budget) -> Messages {
+        messages(r, engine, "f", end, limit, &Hides, budget).unwrap()
+    }
+
+    fn all_told(r: &[u8], engine: Engine) -> Vec<Message> {
+        let all = told(r, engine, r.len() as u64, usize::MAX, ALL);
+        assert_eq!(all.before, None);
+        all.messages
+    }
+
+    fn end_of(before: &str) -> u64 {
+        read_cursor(before).unwrap().1
+    }
+
+    /// Every message of `r`, read `limit` at a time from its newest.
+    fn walked(r: &[u8], limit: usize, budget: Budget) -> Vec<Message> {
+        let mut end = r.len() as u64;
+        let mut all = Vec::new();
+        loop {
+            let page = told(r, Engine::Claude, end, limit, budget);
+            assert!(page.messages.len() <= limit);
+            all.splice(0..0, page.messages);
+            let Some(before) = page.before else {
+                return all;
+            };
+            assert!(end_of(&before) < end, "each page goes on");
+            end = end_of(&before);
+        }
+    }
+
+    fn worked() -> Vec<String> {
+        vec![
+            ask(0, "Fix the login"),
+            call(1, "t1", "cat .env"),
+            result(1, "t1", "KEY=private"),
+            reply(2, "Found it."),
+            call(3, "t2", "cargo test"),
+            result(3, "t2", "ok"),
+            call(4, "t3", "cargo fmt"),
+            reply(5, "Fixed."),
+            ask(6, "<task-notification>a build ended</task-notification>"),
+            call(7, "t4", "git log"),
+            ask(
+                8,
+                "[Desk m:7f3a09bc] acme-web (a Codex session, hop 1) tells you: merged",
+            ),
+            ask(
+                9,
+                "[Desk m:0a1b2c3d] Ada, the person's overseer on Desk asks you: done?",
+            ),
+            reply(10, "Yes."),
+        ]
+    }
+
+    #[test]
+    fn a_conversation_is_what_each_said_with_the_names_of_the_tools_used_after_it() {
+        let r = record(&worked());
+        let all = all_told(&r, Engine::Claude);
+        let said: Vec<(Role, &str, Vec<&str>)> = all
+            .iter()
+            .map(|m| {
+                let tools = m.tools.iter().map(String::as_str).collect();
+                (m.role, m.text.as_str(), tools)
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (Role::Person, "Fix the login", vec![]),
+                (Role::Engine, "", vec!["Bash"]),
+                (Role::Engine, "Found it.", vec!["Bash"]),
+                (Role::Engine, "Fixed.", vec![]),
+                (Role::Engine, "", vec!["Bash"]),
+                (
+                    Role::Session,
+                    "acme-web (a Codex session, hop 1) tells you: merged",
+                    vec![]
+                ),
+                (
+                    Role::Desk,
+                    "Ada, the person's overseer on Desk asks you: done?",
+                    vec![]
+                ),
+                (Role::Engine, "Yes.", vec![]),
+            ]
+        );
+        assert_eq!(json!(all[1].at), json!(ts(1)));
+        let sent = serde_json::to_string(&all).unwrap();
+        for inside in ["private", ".env", "cargo", "build ended"] {
+            assert!(!sent.contains(inside), "{inside}");
+        }
+    }
+
+    #[test]
+    fn a_conversation_reads_the_same_however_it_is_paged_and_however_much_follows() {
+        let mut lines = worked();
+        lines.extend(exchanges(30));
+        let r = record(&lines);
+        let whole = all_told(&r, Engine::Claude);
+        let ids: HashSet<&str> = whole.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids.len(), whole.len());
+        for limit in 1..=whole.len() {
+            assert_eq!(walked(&r, limit, ALL), whole, "{limit} at a time");
+        }
+        let grown = record(&[lines, exchanges(3)].concat());
+        assert_eq!(all_told(&grown, Engine::Claude)[..whole.len()], whole);
+    }
+
+    #[test]
+    fn a_codex_conversation_tells_its_messages_apart() {
+        let r = record(&[
+            codex_said(0, "user", "input_text", "fix the build"),
+            json!({"timestamp": ts(1), "type": "response_item", "payload": {
+                "type": "function_call", "name": "shell", "call_id": "c1",
+                "arguments": "{\"command\":[\"cat\",\"notes\"]}"}})
+            .to_string(),
+            codex_said(2, "assistant", "output_text", "fixed"),
+            codex_said(3, "user", "input_text", "now test it"),
+        ]);
+        let all = all_told(&r, Engine::Codex);
+        assert_eq!(
+            all.iter()
+                .map(|m| (m.role, m.text.as_str(), m.tools.len()))
+                .collect::<Vec<_>>(),
+            [
+                (Role::Person, "fix the build", 0),
+                (Role::Engine, "", 1),
+                (Role::Engine, "fixed", 0),
+                (Role::Person, "now test it", 0),
+            ]
+        );
+        assert_eq!(all.iter().map(|m| &m.id).collect::<HashSet<_>>().len(), 4);
+    }
+
+    #[test]
+    fn a_long_message_is_cut_only_once_its_secrets_are_hidden_and_says_how_many() {
+        let half = "x".repeat(MESSAGE_CHARS / 2 - ELIDED.chars().count() / 2 - 5);
+        let long = format!("{half}SECRET-abc{}", "y".repeat(MESSAGE_CHARS));
+        let r = record(&[ask(0, &long), reply(1, "ok")]);
+        let all = all_told(&r, Engine::Claude);
+        assert_eq!(all[0].text.chars().count(), MESSAGE_CHARS);
+        assert!(all[0].text.contains(ELIDED) && !all[0].text.contains("SECRET"));
+        assert_eq!((all[0].hidden, all[1].hidden), (1, 0));
+    }
+
+    #[test]
+    fn a_page_of_long_messages_holds_what_fits_and_the_next_goes_on() {
+        let lines: Vec<String> = (0..12)
+            .map(|i| reply(i, &"w".repeat(MESSAGE_CHARS)))
+            .collect();
+        let r = record(&lines);
+        let page = told(&r, Engine::Claude, r.len() as u64, 100, ALL);
+        assert_eq!(page.messages.len(), MESSAGES_CHARS / MESSAGE_CHARS);
+        assert_eq!(walked(&r, 100, ALL).len(), lines.len());
+    }
+
+    #[test]
+    fn a_read_that_runs_out_goes_on_and_loses_or_repeats_no_message() {
+        let out = "o".repeat(400_000);
+        let lines: Vec<String> = [ask(0, "first"), reply(1, "on it")]
+            .into_iter()
+            .chain((0..9).flat_map(|i| {
+                let id = format!("t{i}");
+                [call(2 + i, &id, "make"), result(2 + i, &id, &out)]
+            }))
+            .chain([reply(20, "finished"), ask(21, "thanks")])
+            .collect();
+        let r = record(&lines);
+        let budget = Budget {
+            bytes: CHUNK,
+            until: None,
+        };
+        let newest = told(&r, Engine::Claude, r.len() as u64, 50, budget);
+        assert_eq!(newest.messages.len(), 2);
+        let before = end_of(newest.before.as_deref().unwrap());
+        let between = told(&r, Engine::Claude, before, 50, budget);
+        assert!(between.messages.is_empty() && between.before.is_some());
+        let ids = |all: Vec<Message>| all.into_iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(walked(&r, 50, budget)),
+            ids(all_told(&r, Engine::Claude))
+        );
     }
 }

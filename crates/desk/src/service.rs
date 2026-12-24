@@ -169,7 +169,8 @@ pub use groups::{
 };
 pub(crate) use groups::{put_layout_in, Orphaned};
 pub use sight::{
-    ProcessRow, ProcessTree, Processes, RecordInfo, Sample, SightOptions, Transcript, TranscriptAsk,
+    ProcessRow, ProcessTree, Processes, RecordInfo, Sample, SightOptions, Transcript,
+    TranscriptAsk, Unshown,
 };
 
 pub use breaker::{
