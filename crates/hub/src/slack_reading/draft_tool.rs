@@ -323,9 +323,9 @@ pub(super) mod tests {
         asks_nothing_before(&tool, &json!({ "channel": "C0OPS", "text": "ship it" }));
     }
 
-    /// Neither the content guard, in a turn Slack was read in, nor the
-    /// surface gate asks before `tool` is called with `input`: its card is
-    /// the one ask.
+    /// Neither the content guard, in a Desk turn Slack was read in, nor the
+    /// surface gate asks before `tool` is called with `input`: its card, in
+    /// the conversation the turn is in, is the one ask.
     pub(crate) fn asks_nothing_before(tool: &dyn Tool, input: &Value) {
         use workforce_agent::security::monitor::{Call, ContentGuard, ContentScope};
         use workforce_agent::tools::dispatch::{apply_surface_gate, Kept};
@@ -337,10 +337,13 @@ pub(super) mod tests {
         guard.on_untrusted_content("slack.history");
         assert!(guard.armed().is_some());
         for (fully, own) in [(false, false), (true, false), (false, true)] {
-            let call = Call::new(tool.name(), input, effect.as_ref())
-                .told_by(tool)
-                .acting_fully(fully)
-                .acting_on_its_own(own);
+            let call = Call {
+                here: Some("D0DESK"),
+                ..Call::new(tool.name(), input, effect.as_ref())
+            }
+            .told_by(tool)
+            .acting_fully(fully)
+            .acting_on_its_own(own);
             assert_eq!(guard.check_call(&call), None, "fully {fully}, own {own}");
         }
         let allowed = || PolicyResponse {
