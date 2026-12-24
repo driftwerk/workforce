@@ -330,3 +330,174 @@ describe("an agenda", () => {
     expect(shown.note).toBe(`Showing the first ${MAX_LIST} events.`);
   });
 });
+
+describe("a timeline", () => {
+  const view: WidgetView = { kind: "timeline", lane: "lane", from: "from", to: "to", label: "who", state: "state", tone: "tone", link: "link" };
+  const columns: [string, FeedFrame["columns"][number]["type"]][] = [
+    ["lane", "text"],
+    ["who", "text"],
+    ["state", "text"],
+    ["tone", "text"],
+    ["from", "date"],
+    ["to", "date"],
+    ["link", "text"],
+  ];
+  const at = { now: Date.parse("2026-12-24T14:30:00Z"), zone: "Europe/London" };
+  const spans = frame(columns, [
+    ["agent:atlas", "Atlas", "Done", "good", "2026-12-24T09:10:00Z", "2026-12-24T10:00:00Z", "desk://agent/atlas"],
+    ["session:s1", "Fix the login", "Working", "accent", "2026-12-24T13:00:00Z", null, "desk://session/s1"],
+    ["agent:atlas", "Atlas", "Waiting on you", "warn", "2026-12-24T11:00:00Z", "2026-12-24T12:00:00Z", "desk://agent/atlas"],
+    ["agent:old", "Yesterday's", "Done", "good", "2026-12-23T20:00:00Z", "2026-12-23T21:00:00Z", "javascript:alert(1)"],
+    ["agent:late", "Late", "Done", "good", "2026-12-23T23:00:00Z", "2026-12-24T08:00:00Z", "javascript:alert(1)"],
+  ]);
+
+  it("draws today from its first stretch's hour to now, running lanes first, then the latest", () => {
+    const shown = showPart(view, spans, at);
+    if (shown.kind !== "timeline") throw new Error(shown.kind);
+    expect(shown.lanes.map((l) => [l.key, l.label, l.link])).toEqual([
+      ["session:s1", "Fix the login", "desk://session/s1"],
+      ["agent:atlas", "Atlas", "desk://agent/atlas"],
+      ["agent:late", "Late", undefined],
+    ]);
+    expect(shown.now).toBe("14:30");
+    expect(shown.ticks.map((t) => t.time)).toEqual(["00:00", "02:00", "04:00", "06:00", "08:00", "10:00", "12:00", "14:00"]);
+    expect(shown.ticks[1].left).toBeCloseTo((2 / 14.5) * 100);
+    expect(shown.lanes[1].spans.map((s) => [s.said, s.tone])).toEqual([
+      ["Done 09:10–10:00", "good"],
+      ["Waiting on you 11:00–12:00", "warn"],
+    ]);
+    expect(shown.lanes[0].spans[0]).toMatchObject({ said: "Working 13:00–now", left: (13 / 14.5) * 100, width: (1.5 / 14.5) * 100 });
+    expect(shown.lanes[2].spans[0]).toMatchObject({ said: "Done 00:00–08:00", left: 0 });
+    expect(shown.legend).toEqual([
+      { state: "Working", tone: "accent" },
+      { state: "Done", tone: "good" },
+      { state: "Waiting on you", tone: "warn" },
+    ]);
+  });
+
+  it("keeps to the viewer's own midnight", () => {
+    const shown = showPart(view, spans, { ...at, zone: "America/New_York" });
+    if (shown.kind !== "timeline") throw new Error(shown.kind);
+    expect(shown.lanes.map((l) => l.key)).toEqual(["session:s1", "agent:atlas", "agent:late"]);
+    expect(shown.lanes[2].spans[0].said).toBe("Done 00:00–03:00");
+    expect(shown.now).toBe("09:30");
+  });
+
+  it("finds midnight on the day the clocks go forward", () => {
+    const spring = { now: Date.parse("2026-03-29T12:00:00Z"), zone: "Europe/London" };
+    const shown = showPart(view, frame(columns, [["agent:atlas", "Atlas", "Done", "good", "2026-03-28T23:00:00Z", "2026-03-29T02:00:00Z", null]]), spring);
+    if (shown.kind !== "timeline") throw new Error(shown.kind);
+    expect(shown.lanes[0].spans[0]).toMatchObject({ said: "Done 00:00–03:00", left: 0 });
+    expect(shown.ticks.map((t) => t.time)).toEqual(["00:00", "02:00", "04:00", "06:00", "08:00", "10:00", "12:00"]);
+  });
+
+  it("draws a stretch begun just now wide enough to see, and names a lane by its key alone", () => {
+    const bare: WidgetView = { kind: "timeline", lane: "lane", from: "from" };
+    const shown = showPart(bare, frame(columns, [["agent:atlas", null, null, null, "2026-12-24T14:29:50Z", null, null]]), at);
+    if (shown.kind !== "timeline") throw new Error(shown.kind);
+    expect(shown.lanes).toEqual([{ key: "agent:atlas", label: "agent:atlas", spans: [expect.objectContaining({ tone: "default", said: "14:29–now" })] }]);
+    expect(shown.lanes[0].spans[0].width).toBeGreaterThanOrEqual(0.6);
+    expect(shown.legend).toEqual([]);
+  });
+
+  it("has nothing to draw when nothing happened today", () => {
+    expect(showPart(view, frame(columns, [spans.rows[3]]), at)).toEqual({ kind: "empty" });
+  });
+
+  it(`shows the first ${MAX_LIST} lanes`, () => {
+    const many = frame(
+      columns,
+      Array.from({ length: MAX_LIST + 2 }, (_, i) => [`agent:a${i}`, `A${i}`, null, null, "2026-12-24T12:00:00Z", "2026-12-24T13:00:00Z", null]),
+    );
+    const shown = showPart(view, many, at);
+    if (shown.kind !== "timeline") throw new Error(shown.kind);
+    expect(shown.lanes).toHaveLength(MAX_LIST);
+    expect(shown.note).toBe(`Showing the first ${MAX_LIST} lanes.`);
+  });
+});
+
+describe("a log", () => {
+  const view: WidgetView = {
+    kind: "log",
+    at: "at",
+    text: "text",
+    who: "who",
+    detail: "reason",
+    tone: "tone",
+    link: "link",
+    filter: "filter",
+    filters: ["Needs you", "Boss"],
+  };
+  const columns: [string, FeedFrame["columns"][number]["type"]][] = [
+    ["at", "date"],
+    ["who", "text"],
+    ["text", "text"],
+    ["reason", "text"],
+    ["tone", "text"],
+    ["filter", "text"],
+    ["link", "text"],
+  ];
+  const at = { now: Date.parse("2026-12-24T14:30:00Z"), zone: "Europe/London" };
+  const entries = frame(columns, [
+    ["2026-12-24T09:00:00Z", "Atlas", "asked to run the migration", null, "warn", "Needs you", "desk://agent/atlas"],
+    ["2026-12-24T13:15:00Z", "Desk", "allowed it", "It only reads.", "accent", "Boss", null],
+    ["2026-12-23T18:05:00Z", "Fix the login", "finished", null, "good", null, "desk://session/s1"],
+    ["2026-12-21T08:00:00Z", null, "Summary of the week", null, null, null, "ftp://x"],
+    [null, "Nobody", "never happened", null, null, null, null],
+  ]);
+
+  it("lists entries newest first under each day's name", () => {
+    const shown = showPart(view, entries, at);
+    if (shown.kind !== "log") throw new Error(shown.kind);
+    expect(shown.filters).toEqual(["Needs you", "Boss"]);
+    expect(shown.days).toEqual([
+      {
+        day: "2026-12-24",
+        name: "Today",
+        entries: [
+          { time: "13:15", who: "Desk", text: "allowed it", detail: "It only reads.", tone: "accent" },
+          { time: "09:00", who: "Atlas", text: "asked to run the migration", tone: "warn", link: "desk://agent/atlas" },
+        ],
+      },
+      { day: "2026-12-23", name: "Yesterday", entries: [{ time: "18:05", who: "Fix the login", text: "finished", tone: "good", link: "desk://session/s1" }] },
+      { day: "2026-12-21", name: "Mon 21 Dec", entries: [{ time: "08:00", text: "Summary of the week", tone: "default" }] },
+    ]);
+  });
+
+  it("shows only what's under the filter picked, and everything for one it doesn't offer", () => {
+    const boss = showPart(view, entries, at, "Boss");
+    if (boss.kind !== "log") throw new Error(boss.kind);
+    expect(boss.days.flatMap((d) => d.entries.map((e) => e.text))).toEqual(["allowed it"]);
+    const none = showPart(view, frame(columns, [entries.rows[2]]), at, "Needs you");
+    expect(none).toEqual({ kind: "log", days: [], filters: ["Needs you", "Boss"] });
+    const unknown = showPart(view, entries, at, "Nobody's");
+    if (unknown.kind !== "log") throw new Error(unknown.kind);
+    expect(unknown.days.flatMap((d) => d.entries)).toHaveLength(4);
+  });
+
+  it("draws with only its time and text, offering no filters", () => {
+    const shown = showPart({ kind: "log", at: "at", text: "text" }, entries, { ...at, zone: "America/New_York" });
+    if (shown.kind !== "log") throw new Error(shown.kind);
+    expect(shown.filters).toBeUndefined();
+    expect(shown.days[0]).toEqual({
+      day: "2026-12-24",
+      name: "Today",
+      entries: [
+        { time: "08:15", text: "allowed it", tone: "default" },
+        { time: "04:00", text: "asked to run the migration", tone: "default" },
+      ],
+    });
+  });
+
+  it(`shows the first ${MAX_LIST} entries`, () => {
+    const many = frame(
+      columns,
+      Array.from({ length: MAX_LIST + 1 }, (_, i) => [new Date(Date.parse("2026-12-24T12:00:00Z") + i * 60_000).toISOString(), null, `E${i}`, null, null, null, null]),
+    );
+    const shown = showPart(view, many, at);
+    if (shown.kind !== "log") throw new Error(shown.kind);
+    expect(shown.days[0].entries).toHaveLength(MAX_LIST);
+    expect(shown.days[0].entries[0].text).toBe(`E${MAX_LIST}`);
+    expect(shown.note).toBe(`Showing the first ${MAX_LIST} entries.`);
+  });
+});
