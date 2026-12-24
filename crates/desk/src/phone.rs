@@ -319,9 +319,9 @@ async fn follow(
 
 impl Phone {
     /// `answer`, Desk's to a request of this phone's at `path`, as the phone
-    /// reads it: whatever says something of a session, with the secrets in
-    /// it hidden. Every answer goes through here, so a route added later is
-    /// hidden too unless [`AS_IT_IS`] names it.
+    /// reads it: under [`SESSIONS`], with the secrets in it hidden. Every
+    /// answer goes through here, so a route added there later is hidden too
+    /// unless [`AS_IT_IS`] names it; what others say is left as it is.
     pub async fn reads(&self, path: &str, answer: Response) -> Response {
         let json = answer
             .headers()
@@ -338,14 +338,13 @@ impl Phone {
             let body = to_bytes(body, usize::MAX)
                 .await
                 .map_err(eyre::Report::from)?;
-            let said: serde_json::Value =
-                serde_json::from_slice(&body).map_err(eyre::Report::from)?;
+            let said = move || serde_json::from_slice(&body);
             self.desk.told_to_phone(said).await
         };
         match hidden.await {
             Ok(said) => {
                 parts.headers.remove(header::CONTENT_LENGTH);
-                Response::from_parts(parts, said.to_string().into())
+                Response::from_parts(parts, said.into())
             }
             Err(e) => e.into_response(),
         }

@@ -1988,17 +1988,17 @@ impl Desk {
         self.0.ledger.redactor.as_deref()
     }
 
-    /// `said`, which is of its sessions, as a phone reads it: with the
-    /// secrets in it hidden, off the async threads.
+    /// The JSON that `said` gives, which is of its sessions, as a phone reads
+    /// it: with the secrets in it hidden, off the async threads.
     pub(crate) async fn told_to_phone(
         &self,
-        said: impl serde::Serialize + Send + 'static,
-    ) -> Result<serde_json::Value, DeskError> {
+        said: impl FnOnce() -> serde_json::Result<serde_json::Value> + Send + 'static,
+    ) -> Result<String, DeskError> {
         let desk = self.clone();
         let told = tokio::task::spawn_blocking(move || {
-            let mut said = serde_json::to_value(said)?;
+            let mut said = said()?;
             crate::shown_request::hide_in(&mut said, desk.redactor());
-            eyre::Ok(said)
+            eyre::Ok(said.to_string())
         });
         Ok(told.await.map_err(eyre::Report::from)??)
     }

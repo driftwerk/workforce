@@ -30,7 +30,7 @@ use workforce_desk::floor::{
 use workforce_desk::memory::Redactor;
 use workforce_desk::model::Decision;
 use workforce_desk::phone::{Phone, PhoneRefused};
-use workforce_desk::shown_request::hide_in;
+use workforce_desk::shown_request::{hide_in, hide_in_detail};
 use workforce_desk::{Desk, DeskError};
 use workforce_identity::store::IdentityStore;
 
@@ -902,7 +902,7 @@ async fn floor_view(State(r): S, headers: HeaderMap, Query(q): Query<FloorQuery>
         view.needs = foretold(&r.state.registry, desk.as_ref(), view.needs).await;
         let told = tokio::task::spawn_blocking(move || {
             let mut view = serde_json::to_value(view)?;
-            hide_in_sessions(&mut view, desk.as_ref().and_then(Desk::redactor));
+            hide_in_floor(&mut view, desk.as_ref().and_then(Desk::redactor));
             eyre::Ok(Json(view).into_response())
         });
         told.await?
@@ -911,19 +911,32 @@ async fn floor_view(State(r): S, headers: HeaderMap, Query(q): Query<FloorQuery>
     read.unwrap_or_else(failed)
 }
 
-/// Hides the secrets in what the sessions of a floor's `view` say; what an
-/// agent asks stays as its own approvals show it.
-fn hide_in_sessions(view: &mut Value, redactor: Option<&dyn Redactor>) {
-    for list in ["needs", "wentAhead", "working", "done"] {
+/// Hides the secrets in a floor's `view`: in what its sessions are called and
+/// say, in its summary, and in its plans. What an agent asks stays as its own
+/// approvals show it.
+fn hide_in_floor(view: &mut Value, redactor: Option<&dyn Redactor>) {
+    let hide = |of: &mut Value, said: &[&str]| {
+        for said in said {
+            if let Some(said) = of.pointer_mut(said) {
+                hide_in(said, redactor);
+            }
+        }
+    };
+    hide(view, &["/summary/text"]);
+    for list in ["needs", "wentAhead", "working", "done", "lanes", "plans"] {
         let items = view.get_mut(list).and_then(Value::as_array_mut);
         for item in items.into_iter().flatten() {
-            if item["who"]["kind"] != "session" {
-                continue;
-            }
-            for said in ["ask", "why", "options", "chose", "what", "gist"] {
-                if let Some(said) = item.get_mut(said) {
-                    hide_in(said, redactor);
+            if list == "plans" {
+                hide(item, &["/goal", "/pausedWhy"]);
+            } else if item["who"]["kind"] == "session" {
+                // What a session needs may be a request's detail.
+                match item.get_mut("ask") {
+                    Some(ask) if list == "needs" => hide_in_detail(ask, redactor),
+                    Some(ask) => hide_in(ask, redactor),
+                    None => {}
                 }
+                let said = ["/who/name", "/why", "/options", "/chose", "/what", "/gist"];
+                hide(item, &said);
             }
         }
     }
@@ -2297,17 +2310,23 @@ mod tests {
     }
 
     #[test]
-    fn a_phones_floor_hides_the_secrets_sessions_say_and_leaves_agents_asks() {
+    fn a_phones_floor_hides_its_secrets_and_leaves_agents_asks() {
         let said = "deploy --password hunter2";
         let of = |kind: &str| {
             json!({
-                "id": said, "who": { "kind": kind, "name": said }, "ask": said, "why": said,
-                "options": [said], "what": said, "gist": { "now": said },
+                "id": said, "who": { "kind": kind, "id": said, "name": said }, "ask": said,
+                "why": said, "options": [said], "what": said, "gist": { "now": said },
             })
         };
-        let floor = json!({ "needs": [of("session"), of("agent")], "working": [of("session")] });
+        let floor = json!({
+            "needs": [of("session"), of("agent")],
+            "working": [of("session")],
+            "lanes": [{ "who": { "kind": "session", "id": said, "name": said }, "spans": [] }],
+            "plans": [{ "id": said, "goal": said, "pausedWhy": said }],
+            "summary": { "text": said },
+        });
         let mut told = floor.clone();
-        hide_in_sessions(&mut told, None);
+        hide_in_floor(&mut told, None);
         let hidden = "deploy --password [hidden]";
         for of_session in [&told["needs"][0], &told["working"][0]] {
             for text in ["ask", "why", "what"] {
@@ -2315,9 +2334,22 @@ mod tests {
             }
             assert_eq!(of_session["options"], json!([hidden]));
             assert_eq!(of_session["gist"]["now"], hidden);
-            assert_eq!(of_session["id"], said, "what it is told apart by");
+            assert_eq!(of_session["who"]["name"], hidden);
+            for id in [&of_session["id"], &of_session["who"]["id"]] {
+                assert_eq!(id, said, "what it is told apart by");
+            }
         }
+        assert_eq!(told["lanes"][0]["who"]["name"], hidden);
+        assert_eq!(told["summary"]["text"], hidden);
+        let plan = json!({ "id": said, "goal": hidden, "pausedWhy": hidden });
+        assert_eq!(told["plans"][0], plan);
         assert_eq!(told["needs"][1], floor["needs"][1]);
         assert!(told.get("done").is_none());
+
+        let asks = json!([{ "who": { "kind": "session" }, "ask": "Token: a b" }]);
+        let mut told = json!({ "needs": asks, "wentAhead": asks });
+        hide_in_floor(&mut told, None);
+        assert_eq!(told["needs"][0]["ask"], "Token: [hidden]");
+        assert_eq!(told["wentAhead"][0]["ask"], "Token: a b");
     }
 }

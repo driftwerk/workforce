@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -16,6 +16,9 @@ use crate::boss_ask::unshown;
 use crate::memory::record::cleaned;
 use crate::memory::Redactor;
 use crate::model::{Engine, PendingApproval};
+use crate::service::EXITED_CHARS;
+
+use secrets::Reading;
 
 /// How much of a request is shown, in bytes.
 const SHOWN_MAX: usize = 16 * 1024;
@@ -162,36 +165,83 @@ impl ShownRequest {
 pub(crate) fn has_no_secret(redactor: Option<&dyn Redactor>, text: &str) -> bool {
     redactor.is_some_and(|r| {
         let mut hidden = 0;
-        without_secrets(r, text, &mut hidden);
+        without_secrets(r, text, Reading::Exactly, &mut hidden);
         hidden == 0
     })
 }
 
-/// `text` with its secrets hidden, counted in `hidden`: by their pattern
-/// first, which may reach past where the value of a name ends.
-fn without_secrets(redactor: &dyn Redactor, text: &str, hidden: &mut u32) -> String {
+/// `text`, read as `reading`, with its secrets hidden, counted in `hidden`:
+/// by their pattern first, which may reach past where the value of a name
+/// ends.
+fn without_secrets(
+    redactor: &dyn Redactor,
+    text: &str,
+    reading: Reading,
+    hidden: &mut u32,
+) -> String {
     let cleaned = cleaned(redactor, text, hidden, None);
-    secrets::hidden_in(&cleaned, hidden)
+    secrets::hidden_in(&cleaned, reading, hidden)
 }
 
-/// A long word that a text was cut in. It may be the start of a secret, which
-/// nothing knows it for; the few letters of a shorter one give nothing away.
+/// A long word that a text was cut in.
 static CUT_IN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[^\s…]{12,}…").expect("a valid pattern"));
+    LazyLock::new(|| Regex::new(r"([^\s…]{12,})…").expect("a valid pattern"));
+
+/// Whether `word` could be the start of a token, which nothing knows for one
+/// once it is cut: it has a digit, or upper and lower case mixed inside it.
+fn may_be_a_token(word: &str) -> bool {
+    let mut inside = word.chars().filter(|c| c.is_alphabetic()).skip(1);
+    word.contains(|c: char| c.is_ascii_digit())
+        || (word.contains(char::is_lowercase) && inside.any(char::is_uppercase))
+}
 
 /// Every text in `said` with its secrets hidden, by name alone without a
-/// `redactor`, and without a long word it was cut in.
+/// `redactor`, and without the start of a token it was cut in.
 pub fn hide_in(said: &mut Value, redactor: Option<&dyn Redactor>) {
+    hide_as(said, Reading::Prose, redactor);
+}
+
+/// [`hide_in`], for the detail of a request: read as strictly as what may be
+/// allowed.
+pub fn hide_in_detail(detail: &mut Value, redactor: Option<&dyn Redactor>) {
+    hide_as(detail, Reading::Exactly, redactor);
+}
+
+fn hide_as(said: &mut Value, reading: Reading, redactor: Option<&dyn Redactor>) {
     match said {
         Value::String(text) => {
             let shown = match redactor {
-                Some(redactor) => without_secrets(redactor, text, &mut 0),
-                None => secrets::hidden_in(text, &mut 0),
+                Some(redactor) => without_secrets(redactor, text, reading, &mut 0),
+                None => secrets::hidden_in(text, reading, &mut 0),
             };
-            *text = CUT_IN.replace_all(&shown, "…").into_owned();
+            let uncut = |cut: &Captures<'_>| match may_be_a_token(&cut[1]) {
+                true => "…".to_string(),
+                false => cut[0].to_string(),
+            };
+            *text = CUT_IN.replace_all(&shown, uncut).into_owned();
         }
-        Value::Array(items) => items.iter_mut().for_each(|i| hide_in(i, redactor)),
-        Value::Object(map) => map.values_mut().for_each(|i| hide_in(i, redactor)),
+        Value::Array(items) => {
+            for item in items {
+                hide_as(item, reading, redactor);
+            }
+        }
+        Value::Object(map) => {
+            for (name, value) in map {
+                match (name.as_str(), &mut *value) {
+                    // The end of a session's output, cut where its first
+                    // line may be the rest of a secret.
+                    ("lastOutput", Value::String(end)) if end.chars().count() >= EXITED_CHARS => {
+                        *end = end
+                            .split_once('\n')
+                            .map_or("", |(_, rest)| rest)
+                            .to_string();
+                        hide_as(value, reading, redactor);
+                    }
+                    ("detail", _) => hide_in_detail(value, redactor),
+                    _ => hide_as(value, reading, redactor),
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -214,7 +264,7 @@ impl Showing<'_> {
         };
         let read = &raw[..raw.floor_char_boundary(self.left + PAST_THE_CUT)];
         let lines = read.replace("\r\n", "\n");
-        let mut shown = without_secrets(redactor, &lines, &mut self.hidden);
+        let mut shown = without_secrets(redactor, &lines, Reading::Exactly, &mut self.hidden);
         shown.truncate(shown.floor_char_boundary(self.left));
         self.left -= shown.len();
         self.whole &= read.len() == raw.len() && shown == lines && !lines.contains(unshown);
@@ -279,7 +329,7 @@ fn values_of<'a>(name: String, value: &'a Value, secret: bool, out: &mut Vec<Giv
                 if option.starts_with('-') {
                     let (command, item) = (curl.unwrap_or_default(), start_of(item));
                     let given = format!("{command} {} {item}", start_of(option));
-                    secrets::hidden_in(&given, &mut hidden);
+                    secrets::hidden_in(&given, Reading::Exactly, &mut hidden);
                 }
                 hidden > 0
             };
@@ -574,7 +624,7 @@ mod tests {
                 "detail": "curl -H 'x: SECRET-abc123' example.com",
                 "options": ["Use postgres://app:hunter2@db", "npm test…"],
             },
-            "goal": "Log in with averylongtokencut… (1 of 2)",
+            "goal": "Log in with ab12cd34ef56gh… (1 of 2)",
         });
         let mut hidden = said.clone();
         hide_in(&mut hidden, Some(&Plain));
@@ -585,6 +635,31 @@ mod tests {
         let options = json!(["Use postgres://app:[hidden]@db", "npm test…"]);
         assert_eq!(hidden["pending"]["options"], options);
         assert!(!hidden.to_string().contains("abc123"));
+
+        for (text, shown) in [
+            ("Installing dependencies…", "Installing dependencies…"),
+            ("Reviewing (Authentication…", "Reviewing (Authentication…"),
+            ("Reading the documentation…", "Reading the documentation…"),
+            ("Use aBcDeFgHiJkLmNoP…", "Use …"),
+        ] {
+            let mut said = json!(text);
+            hide_in(&mut said, None);
+            assert_eq!(said, shown);
+        }
+
+        let mut strict = json!({ "detail": "Token: a b", "why": "Token: a b" });
+        hide_in(&mut strict, None);
+        assert_eq!(
+            strict,
+            json!({ "detail": "Token: [hidden]", "why": "Token: a b" })
+        );
+
+        let whole = "f0e1\nerror: no model";
+        let cut = format!("f0e1{}\nerror: no model", "x".repeat(EXITED_CHARS));
+        let mut ends = json!([{ "lastOutput": whole }, { "lastOutput": cut }]);
+        hide_in(&mut ends, None);
+        assert_eq!(ends[0]["lastOutput"], whole);
+        assert_eq!(ends[1]["lastOutput"], "error: no model");
 
         let mut by_name = said;
         hide_in(&mut by_name, None);

@@ -369,7 +369,22 @@ async fn a_phone_reads_what_was_said_in_a_session_its_secrets_hidden() {
         let (status, started) = ask(&app, "POST", "/api/desk/sessions", named).await;
         assert_eq!(status, StatusCode::OK, "{started}");
         let (_, listed) = ask(&app, "GET", "/api/desk/sessions", Value::Null).await;
-        for read in [started, listed].map(|read| read.to_string()) {
+        let of: Uuid = started["id"].as_str().unwrap().parse().unwrap();
+        let url = hook_url(dir.path(), of).await;
+        let asked = tokio::spawn(async move {
+            let body = json!({ "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                "tool_input": { "command": "ls" } });
+            hook(&url, body).await
+        });
+        let pending = eventually("the request", async || {
+            hub.phones.desk.view(of).unwrap().pending
+        })
+        .await;
+        let at = format!("/api/desk/sessions/{of}/approvals/{}", pending.id);
+        let (status, denied) = ask(&app, "POST", &at, json!({ "decision": "deny" })).await;
+        assert_eq!(status, StatusCode::OK, "{denied}");
+        asked.await.unwrap();
+        for read in [started, listed, denied].map(|read| read.to_string()) {
             assert!(
                 read.contains("Try --password [hidden]") && !read.contains("hunter2"),
                 "{read}"

@@ -13,6 +13,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
+use futures::stream::SplitSink;
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -1293,22 +1294,39 @@ async fn events(State(s): S, h: HeaderMap, Query(q): Q, ws: WebSocketUpgrade) ->
 
 /// `e` as it is sent: to a phone, only what it may read, with the secrets in
 /// its sessions hidden.
-async fn told(desk: &Desk, to_phone: bool, e: DeskEvent) -> Option<Message> {
+async fn told(desk: &Desk, to_phone: bool, e: DeskEvent) -> Result<Option<Message>, DeskError> {
     let e = match to_phone {
-        true => e.for_phone()?,
-        false => e,
+        true => e.for_phone(),
+        false => Some(e),
+    };
+    let Some(e) = e else {
+        return Ok(None);
     };
     let of_sessions = matches!(e, DeskEvent::Snapshot { .. } | DeskEvent::Session { .. });
     let text = match to_phone && of_sessions {
-        true => desk
-            .told_to_phone(e)
-            .await
-            .inspect_err(|e| tracing::warn!(error = %e, "a phone wasn't told of a session"))
-            .ok()?
-            .to_string(),
+        true => desk.told_to_phone(move || serde_json::to_value(e)).await?,
         false => serde_json::to_string(&e).unwrap_or_else(|_| "{}".into()),
     };
-    Some(Message::text(text))
+    Ok(Some(Message::text(text)))
+}
+
+/// Sends `e` over `tx`, if it may be read there; whether to go on. A phone
+/// that can't be told of a session is let go, to start afresh.
+async fn tell(
+    tx: &mut SplitSink<WebSocket, Message>,
+    desk: &Desk,
+    to_phone: bool,
+    e: DeskEvent,
+) -> bool {
+    match told(desk, to_phone, e).await {
+        Ok(None) => true,
+        Ok(Some(m)) => tx.send(m).await.is_ok(),
+        Err(e) => {
+            tracing::warn!(error = %e, "a phone couldn't be told of a session");
+            let _ = tx.send(Message::Close(None)).await;
+            false
+        }
+    }
 }
 
 /// Takes nothing but its close from the client.
@@ -1316,10 +1334,8 @@ async fn stream_events(socket: WebSocket, desk: Desk, phone: Option<Phone>) {
     let (mut tx, mut rx) = socket.split();
     let (snapshot, mut changes) = desk.subscribe();
     let to_phone = phone.is_some();
-    if let Some(m) = told(&desk, to_phone, snapshot).await {
-        if tx.send(m).await.is_err() {
-            return;
-        }
+    if !tell(&mut tx, &desk, to_phone, snapshot).await {
+        return;
     }
     loop {
         tokio::select! {
@@ -1328,16 +1344,12 @@ async fn stream_events(socket: WebSocket, desk: Desk, phone: Option<Phone>) {
                 return;
             }
             change = changes.recv() => match change {
-                Ok(e) => if let Some(m) = told(&desk, to_phone, e).await {
-                    if tx.send(m).await.is_err() { return }
-                },
+                Ok(e) => if !tell(&mut tx, &desk, to_phone, e).await { return },
                 // Fell behind: start again from a fresh snapshot.
                 Err(RecvError::Lagged(_)) => {
                     let (snapshot, fresh) = desk.subscribe();
                     changes = fresh;
-                    if let Some(m) = told(&desk, to_phone, snapshot).await {
-                        if tx.send(m).await.is_err() { return }
-                    }
+                    if !tell(&mut tx, &desk, to_phone, snapshot).await { return }
                 }
                 Err(RecvError::Closed) => return,
             },

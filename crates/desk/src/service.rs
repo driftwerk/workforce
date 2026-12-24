@@ -1184,7 +1184,7 @@ const STOP_GRACE: Duration = Duration::from_millis(150);
 /// How much of what a session's terminal showed is kept when its process
 /// ends on its own ([`Exited::last_output`]).
 const EXITED_LINES: usize = 20;
-const EXITED_CHARS: usize = 2000;
+pub(crate) const EXITED_CHARS: usize = 2000;
 
 /// How long Desk waits for a Codex session's app-server to take its resume
 /// of the session's thread, before its TUI starts.

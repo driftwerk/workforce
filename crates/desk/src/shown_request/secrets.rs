@@ -93,6 +93,16 @@ static SETTING: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
+/// How a text is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reading {
+    /// As what may be allowed: nothing that could be a secret is shown.
+    Exactly,
+    /// As words, whose `Token: refreshed on every call` is a sentence: a
+    /// line's value is a secret only when it is one word.
+    Prose,
+}
+
 fn words(name: &str) -> String {
     let split = ACRONYM.replace_all(name, "${1}_${2}");
     WORD.replace_all(&split, "${1}_${2}").into_owned()
@@ -112,8 +122,9 @@ pub(super) fn holds(name: &str) -> bool {
     is_secret(name) || TABLE.is_match(&words(name))
 }
 
-/// `text` with each secret it gives by name hidden, counted in `count`.
-pub(super) fn hidden_in(text: &str, count: &mut u32) -> String {
+/// `text`, read as `reading`, with each secret it gives by name hidden,
+/// counted in `count`.
+pub(super) fn hidden_in(text: &str, reading: Reading, count: &mut u32) -> String {
     let mut shown = String::with_capacity(text.len());
     let (mut kept, mut from, mut curl) = (0, 0, false);
     while let Some(named) = NAMED.captures_at(text, from) {
@@ -129,7 +140,7 @@ pub(super) fn hidden_in(text: &str, count: &mut u32) -> String {
             "curl" => curl = true,
             "ends" => curl &= name.as_str().starts_with('\\'),
             _ => {
-                if let Some(secret) = secret_of(text, kind, &named, curl) {
+                if let Some(secret) = secret_of(text, reading, kind, &named, curl) {
                     shown.push_str(&text[kept..secret.start]);
                     shown.push_str(HIDDEN);
                     *count += 1;
@@ -145,7 +156,13 @@ pub(super) fn hidden_in(text: &str, count: &mut u32) -> String {
 /// Where in `text` the secret is that `named` gives as a `kind`, in a `curl`
 /// or not. Its value is read only when its name is a secret's, so a long
 /// text is read through once.
-fn secret_of(text: &str, kind: &str, named: &Captures<'_>, curl: bool) -> Option<Range<usize>> {
+fn secret_of(
+    text: &str,
+    reading: Reading,
+    kind: &str,
+    named: &Captures<'_>,
+    curl: bool,
+) -> Option<Range<usize>> {
     let name = &named[kind];
     let (before, given) = text.split_at(named.get(0)?.end());
     let begins = named.name(kind)?.start();
@@ -202,8 +219,12 @@ fn secret_of(text: &str, kind: &str, named: &Captures<'_>, curl: bool) -> Option
                 .trim_end()
                 .ends_with([',', ';', '(', ')', '{', '[', '>'])
     };
+    let sentence = || {
+        let words = held.trim_start_matches(['|', '>', '+', '-']);
+        reading == Reading::Prose && !sent && words.split_whitespace().nth(1).is_some()
+    };
     let ordinary = match kind {
-        "field" => SETTING.is_match(held.trim_end()) || (!quoted && code()),
+        "field" => SETTING.is_match(held.trim_end()) || (!quoted && (code() || sentence())),
         _ => login && !(held.contains(':') && held.contains(|c: char| c.is_ascii_alphabetic())),
     };
     let start = before.len();
@@ -215,7 +236,7 @@ mod tests {
     use super::*;
 
     fn hides(text: &str) -> String {
-        hidden_in(text, &mut 0)
+        hidden_in(text, Reading::Exactly, &mut 0)
     }
 
     #[test]
@@ -333,6 +354,29 @@ mod tests {
             "api_key=[REDACTED KEY]",
         ] {
             assert_eq!(hides(text), text);
+        }
+    }
+
+    #[test]
+    fn a_sentence_after_a_secrets_name_is_left_in_prose() {
+        let prose = |text: &str| hidden_in(text, Reading::Prose, &mut 0);
+        for text in [
+            "auth: fix the login page",
+            "Pass: 42 tests",
+            "- Auth: add the login page",
+            "Secrets: none found",
+            "Token: refreshed on every call",
+        ] {
+            assert_eq!(prose(text), text);
+            assert_ne!(hides(text), text);
+        }
+        for (text, shown) in [
+            ("password: hunter2", "password: [hidden]"),
+            ("password: |\n  hunter2", "password: [hidden]"),
+            ("password: 'a b'", "password: [hidden]"),
+            ("Authorization: Bearer x", "Authorization: [hidden]"),
+        ] {
+            assert_eq!(prose(text), shown);
         }
     }
 
