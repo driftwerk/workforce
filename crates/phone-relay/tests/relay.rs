@@ -31,7 +31,7 @@ use workforce_phone_link::{
     Access, Admission, Connection, Event, Hello, LinkKeys, Priority, RoomId, Secret, Welcome, Who,
     LINK_VERSION, MAX_MESSAGE,
 };
-use workforce_phone_relay::testing::{Running, Setup, ADDRESS, SECRET};
+use workforce_phone_relay::testing::{Running, Setup, ADDRESS};
 use workforce_phone_relay::{without_contents, Limits, Timing};
 use workforce_postgres::test_support::with_test_database;
 use workforce_postgres::{PostgresConfig, PostgresPool};
