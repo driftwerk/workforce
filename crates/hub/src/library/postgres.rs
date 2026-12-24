@@ -887,7 +887,7 @@ impl LibraryStore for PostgresLibrary {
                 &[&owner],
             )
             .await?;
-        let theirs = dashboards_of(&tx, &rows).await?;
+        let theirs = dashboards_of(&*tx, &rows).await?;
         let renewed = match renew(&theirs, had.get::<_, i32>("overview")) {
             Some(r) => keep_dashboard(&tx, owner, Some((r.id, r.revision)), &r.plan, at)
                 .await?
