@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axum::http::{HeaderMap, StatusCode};
+use axum::body::to_bytes;
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
@@ -169,6 +170,13 @@ pub struct Phone {
     views: Arc<Semaphore>,
 }
 
+/// Where Desk's sessions are read and acted on.
+const SESSIONS: &str = "/api/desk/sessions";
+
+/// What of a session's is given as it is: its line's messages, as they were
+/// written, and its conversation, which hides its own secrets.
+const AS_IT_IS: [&str; 2] = ["/line", "/conversation"];
+
 impl Phone {
     /// Phone `id`, for as long as it is connected; why not, when it isn't
     /// paired or its person no longer holds the hub.
@@ -305,6 +313,41 @@ async fn follow(
         tx.send_if_modified(|was| std::mem::replace(was, now) != now);
         if looked == Err(PhoneRefused::Removed) {
             return;
+        }
+    }
+}
+
+impl Phone {
+    /// `answer`, Desk's to a request of this phone's at `path`, as the phone
+    /// reads it: whatever says something of a session, with the secrets in
+    /// it hidden. Every answer goes through here, so a route added later is
+    /// hidden too unless [`AS_IT_IS`] names it.
+    pub async fn reads(&self, path: &str, answer: Response) -> Response {
+        let json = answer
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|of| of.as_bytes().starts_with(b"application/json"));
+        let of_sessions = path
+            .strip_prefix(SESSIONS)
+            .is_some_and(|rest| !AS_IT_IS.iter().any(|end| rest.ends_with(end)));
+        if !json || !of_sessions {
+            return answer;
+        }
+        let (mut parts, body) = answer.into_parts();
+        let hidden = async {
+            let body = to_bytes(body, usize::MAX)
+                .await
+                .map_err(eyre::Report::from)?;
+            let said: serde_json::Value =
+                serde_json::from_slice(&body).map_err(eyre::Report::from)?;
+            self.desk.told_to_phone(said).await
+        };
+        match hidden.await {
+            Ok(said) => {
+                parts.headers.remove(header::CONTENT_LENGTH);
+                Response::from_parts(parts, said.to_string().into())
+            }
+            Err(e) => e.into_response(),
         }
     }
 }

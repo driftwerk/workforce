@@ -364,6 +364,18 @@ async fn a_phone_reads_what_was_said_in_a_session_its_secrets_hidden() {
         assert_eq!(status, StatusCode::OK, "{said}");
         let session = said["id"].as_str().unwrap();
 
+        let named = json!({ "engine": "claude", "name": "Try --password hunter2",
+            "cwd": dir.path() });
+        let (status, started) = ask(&app, "POST", "/api/desk/sessions", named).await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let (_, listed) = ask(&app, "GET", "/api/desk/sessions", Value::Null).await;
+        for read in [started, listed].map(|read| read.to_string()) {
+            assert!(
+                read.contains("Try --password [hidden]") && !read.contains("hunter2"),
+                "{read}"
+            );
+        }
+
         let secret = format!("ghp_{}", "Mn4".repeat(12));
         let now = chrono::Utc::now().to_rfc3339();
         let lines = [

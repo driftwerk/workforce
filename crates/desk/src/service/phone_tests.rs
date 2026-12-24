@@ -62,9 +62,16 @@ async fn connected(desk: &Desk, id: Uuid) -> Phone {
 
 /// Its routes as the hub serves them: what they run is the phone's.
 fn routes(desk: &Desk, phone: &Phone) -> Router {
-    let id = phone.id();
+    let phone = phone.clone();
     sessions_router(desk.clone(), Arc::new(phone.clone())).layer(from_fn(
-        move |request: axum::extract::Request, next: Next| speaking(Some(id), next.run(request)),
+        move |request: axum::extract::Request, next: Next| {
+            let phone = phone.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                let answer = speaking(Some(phone.id()), next.run(request)).await;
+                phone.reads(&path, answer).await
+            }
+        },
     ))
 }
 
@@ -993,9 +1000,30 @@ async fn a_phone_reads_its_sessions_with_their_secrets_hidden() {
             pending.detail.contains("hunter2"),
             "Desk's own page is told it as it is"
         );
-        d.decide(s.id, pending.id, crate::model::Decision::Deny, None)
-            .unwrap();
+        let acts = |act: &str| format!("/api/desk/sessions/{}/{act}", s.id);
+        let at = acts(&format!("approvals/{}", pending.id));
+        let (status, denied) = send(&app, "POST", &at, json!({ "decision": "deny" })).await;
+        assert_eq!(status, StatusCode::OK, "{denied}");
+        assert_eq!(denied["id"], json!(s.id));
         asked.await.unwrap();
+
+        let said = "Run it with --password hunter2";
+        let prompt = json!({ "hook_event_name": "UserPromptSubmit", "prompt": said });
+        post(&d, s.id, prompt).await;
+        let (status, stopped) = send(&app, "POST", &acts("interrupt"), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{stopped}");
+        assert_eq!(stopped["lastPrompt"], "Run it with --password [hidden]");
+        assert!(d
+            .view(s.id)
+            .unwrap()
+            .last_prompt
+            .unwrap()
+            .contains("hunter2"));
+
+        let line = json!({ "text": said });
+        let (status, sent) = send(&app, "POST", &acts("line"), line).await;
+        assert_eq!(status, StatusCode::CREATED, "{sent}");
+        assert_eq!(sent["text"], said, "as it was written");
     })
     .await;
 }

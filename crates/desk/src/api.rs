@@ -276,19 +276,7 @@ type Q = Query<TokenQuery>;
 
 async fn list(State(s): S, h: HeaderMap, Query(q): Q) -> Response {
     guarded!(s, h, q);
-    sessions(&s, s.desk.listed()).await.into_response()
-}
-
-/// `listed`, some of Desk's sessions, as whoever asks reads them: a phone
-/// with the secrets in them hidden.
-async fn sessions(
-    s: &ApiState,
-    listed: impl Serialize + Send + 'static,
-) -> Result<Response, DeskError> {
-    Ok(match s.auth.phone() {
-        Some(_) => Json(s.desk.told_to_phone(listed).await?).into_response(),
-        None => Json(listed).into_response(),
-    })
+    Json(s.desk.listed()).into_response()
 }
 
 /// Which spend a route asks for: a period (`day`, `week`, `month`,
@@ -1093,10 +1081,7 @@ async fn closing(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid>) -
 
 async fn closed(State(s): S, h: HeaderMap, Query(q): Q) -> Response {
     guarded!(s, h, q);
-    match s.desk.closed_sessions().await {
-        Ok(closed) => sessions(&s, closed).await.into_response(),
-        Err(e) => e.into_response(),
-    }
+    s.desk.closed_sessions().await.map(Json).into_response()
 }
 
 async fn hidden(State(s): S, h: HeaderMap, Query(q): Q) -> Response {

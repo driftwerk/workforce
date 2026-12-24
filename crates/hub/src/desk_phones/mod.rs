@@ -124,7 +124,7 @@ impl DeskPhones {
 
 /// Lets a request through to its route only as [`routes`] says, by what the
 /// phone may do now, without any credential it carries, and as that phone
-/// speaking.
+/// speaking; and its answer back only as the phone reads it.
 async fn checked(State(phone): State<Phone>, mut request: Request, next: Next) -> Response {
     let may = routes::may(request.method(), request.uri().path());
     if let Err(why) = lets(&phone, may).await {
@@ -142,7 +142,9 @@ async fn checked(State(phone): State<Phone>, mut request: Request, next: Next) -
     if let Err(why) = lets(&phone, may).await {
         return why.into_response();
     }
-    speaking(Some(phone.id()), next.run(request)).await
+    let path = request.uri().path().to_owned();
+    let answer = speaking(Some(phone.id()), next.run(request)).await;
+    phone.reads(&path, answer).await
 }
 
 /// Whether `phone` may ask now for what is marked `may`.
