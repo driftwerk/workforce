@@ -364,11 +364,87 @@ The Google reads use `library::refresh::Runner`'s production `HubRunner` path, g
 - Recurring edits ask "This event / This and following / All events".
 - The quick-create popover offers every writable calendar.
 
-## Phase 5: chat, the dashboard agenda and Needs you
+## Phase 5: the free-time card in chat, the agenda widget and Needs you
 
-- `calendar.show` and a `calendar` directive (`::calendar{from to minutes people}`) render the Chat artboard's day strip in the message host, with Hold and Send invite running `calendar.create_event` through the normal path (the real card), and Open in Calendars.
-- **The agenda feed and widget.** DW-980 phase 2 (widgets) has no open PR yet; this phase waits on it and is re-checked before it starts. The design then is: a built-in `calendar.agenda` read tool that `library.define_feed` accepts (it only reads), returning a frame (time, title, calendar, colour slot) for today, and the Today agenda widget using the `table`-like `agenda` view the widget phase provides.
-- **Needs you.** Invitations that need an answer become Needs you items in Needs you part 3, where the calendar source's stored settings (from part 2) are read. They are left out of this ticket's phases because part 3 owns the item kinds and their answers.
+Re-checked before it started: the widgets (DW-980 phase 2), widgets in chat (phase 5) and the built-in feeds (phase 6a: `library::builtin`, a `Stream` the hub serves live as the reader) are on main. So the agenda is a built-in stream, not the `calendar.agenda` tool first planned: a tool-backed feed is fetched on a schedule by the feed runner as its owner and kept, which would keep a copy of the person's calendar in `library.snapshots`; a stream is read live as whoever looks, keeps nothing, and is identical on every replica. Agents already read the same events with `calendar.events`.
+
+The approved mockup's Chat artboard is the reference: the boss's answer to "When am I free Thursday for an hour with the team?" with the day strip under it, and the Home dashboard's "Today" agenda beside it. The mockup's amber "Needs your OK" card is replaced by Desk's real `BatchCard`, as in phase 4. The mockup's "leave by 10:40" is left out: no source knows travel time.
+
+### The free-time card
+
+**The tool.** `calendar.show` (`Op::Show`) takes what `calendar.free_time` takes (`from`, `to`, `zone`, `minutes`, `day_start`, `day_end`, `weekends`, `view`, `calendars`, `people`, `account`) plus `calendar` (the ref Hold and Send invite write to) and `title` (what a hold or invite is called). It checks them as `free_time` does, with the same `window()`, `Wanted::checked` and `Teammates::checked`, and refuses more than 7 days ("Show at most 7 days at a time; calendar.free_time reads longer.") and a `calendar` that isn't the person's or can't be written to. Then:
+- in Desk (`workforce_agent::runner::current_desk()`), it answers `{ line, said }` where `line` is the directive, with every value quoted:
+  `::calendar[Free time, Thursday 24 December]{from="2026-12-24T00:00:00Z" to="2026-12-25T00:00:00Z" zone="Europe/London" minutes="60" day_start="09:00" day_end="17:00" people="sam@example.com,lee@example.com" calendar="google:<uuid>" title="Team time"}`,
+  and `said` tells the agent to put it on a line of its own, as `library.show` does. It reads nothing: the card reads live.
+- anywhere else (Slack, email), the line is the slots in words, found with `ops::free` ("Free for everyone on Thu 24 Dec: 10:00–11:00, 14:00–15:00."), so no channel shows a raw directive.
+
+The label is the window's days in the zone ("Free time, Thursday 24 December", "Free time, Mon 21 – Fri 25 December"). A title loses `"` and line breaks and is cut to 200 characters, so it always fits in a quoted attribute. `reach()` is `Reads`, `effect()` is `Effect::None`, and like `free_time` it reads outside content.
+
+**Teammates, checked once.** `Teammates::checked` (in `ops`, used by `free_time`, `show` and the route) refuses more than 20 people and anything that isn't an address ("\"sam\" isn't an email address."), and drops repeats.
+
+**One free-time read.** `ops::free` returns `Free { slots, read, teammates }`, where each `Teammate { email, busy: Vec<Slot>, problem: Option<String> }` is in the order asked. Google's free/busy answer names an error for a calendar it can't see (`errors: [{ reason: "notFound" }]`); that person's `problem` says "Google can't see when sam@example.com is busy, so they aren't counted.", rather than counting them free without saying so. `combined::busy` is rewritten over `combined::busy_occurrences(&Combined, &Window) -> impl Iterator<Item = (&Occurrence, Slot)>`, so the person's own busy spans and their titles come from the one rule (busy only, all-day as whole days in the zone). `free::find` is unchanged and stays the one function that finds slots.
+
+**The route.** `POST /api/desk/calendars/free` gains `people` and `account` in its body, and answers
+```json
+{ "slots": [{ "start", "end" }], "day_start": "09:00", "day_end": "17:00",
+  "busy": [{ "start", "end", "title", "calendar" }],
+  "teammates": [{ "email", "busy": [{ "start", "end" }], "problem"? }],
+  "problems": [{ "calendar", "said" }] }
+```
+`slots` keeps its shape, so Find a free time is unchanged; `day_start` and `day_end` are the hours the hub used, so Desk never keeps its own defaults. The route reads teammates with the boss agent, as `calendar.free_time` does with the turn's agent.
+
+**Hold and Send invite go through phase 4's path.** `acts::Act::Create` gains `hold: bool` and `invite: Vec<String>` (both `serde(default)`, left out when empty, so changes already kept still read). `acts::act` applies them before anything else:
+- `hold` turns the fields into a hold with the same function the tool uses: `tools::held` is split so its pure part, `hold(Fields) -> Fields` (busy, "… (hold)", "Hold" when untitled), serves both. A hold with guests is refused in the tool's words.
+- `invite` on a Desk calendar is refused in the tool's words (one `const`), before anything is made; on a Mac or iCloud calendar the tool's own check refuses it before the person is asked. On Google, `Act::call` passes it as the tool's `invite`, so the card lists the guests and Google sends the invitations.
+Desk calendars save at once with Undo; every other calendar is asked on the real card, with Undo on Google as in phase 4.
+
+**Desk.**
+- `rooms/Message.tsx` composes one host directive from Library's and Calendars': `calendar` goes to `calendars/FreeCard`, `widget` and `app` to `libraryDirective` as now (`directiveNames` both lists).
+- `calendars/freeTime.ts`, pure and tested (`freeCard.ts` would differ from `FreeCard.tsx` only in case):
+  - `cardAsk(attributes)` reads the directive's attributes strictly: instants that parse, `to` after `from`, at most 7 days; a zone `Intl` knows; whole minutes 5–1440; `HH:MM` hours; at most 20 addresses; a `kind:<uuid>` calendar; a title of at most 200 characters. Anything else is said in words ("This free-time card can't be drawn: …"). The attributes are the agent's words, so nothing else is believed, and the hub checks them all again.
+  - `scopeOf(ask, calendars, views)` is the calendars the card reads, chosen as the hub chooses them: the ones it names, else its saved view's shown ones, else every shown one.
+  - `strips(ask, answer, scope, now)` lays out one strip per day shown (weekdays unless `weekends`): hour ticks over `day_start`–`day_end` in the card's zone, a row for you (busy spans coloured by their calendar's `--series{n}`, titled) and one per teammate (busy spans in `--faint`, "Busy"), and the day's slots as buttons placed as `left`/`width` percentages, using `layout.ts`'s `wall`, `instantOf`, `minutesOf` and `freeOn`. A span is clipped to the day; one outside it isn't drawn.
+  - `pickedSpan(slot, minutes)`: what Hold and Send invite make, `minutes` from the slot's start.
+  - `targetOf(calendars, wanted)`: the calendar written to: the directive's if it is writable, else the first writable shown Google calendar, else the first writable one.
+- `calendars/FreeCard.tsx` draws it as the artboard does, on the theme's tokens, in a `section` named for its day: the header ("Thursday 24 December · 09:00–17:00", and "times in Europe/London" when that isn't the viewer's zone), the strips, a legend of the calendars and "Teammates' busy time" and "Free for everyone", then Hold, Send invite (only with teammates; enabled on a Google calendar, otherwise "Invitations go from a Google calendar"), "on" a select of writable calendars, and Open in Calendars (that day's week with Find a free time on).
+  - It reads `calendarsOf(calendarsHub).free(...)` when shown, again on `calendars_changed` (a `seen` count the store bumps in `calendarsMoved`), and every 60 s while mounted. A card whose days are over says "This was for Thursday 24 December, which has passed." and reads nothing. Without Desk's own hub, or one that keeps no calendars, it says so.
+  - Calm chat: the strip area's height is fixed by the rows the directive names (you plus each teammate, per day), so the card is the same height while it reads, when it's drawn, and when it fails.
+  - Hold and Send invite post `act` through one `useCardAct` hook in `calendars/cardAct.ts`: made at once says "Held Thursday 14:00–15:00 on Personal." with Undo; asked shows the real `BatchCard` under the card, and on `calendars_changed` the hook reads `acts/{id}` and says how it ended, with Undo while it can be taken back. The card holds its own act state, so it never touches the Calendars view's notice.
+  - Old messages re-read whenever they're drawn: the card always shows the calendar as it is now.
+
+### The agenda widget
+
+**The stream.** `library::builtin::Stream` gains `Agenda`, with its own fixed feed and widget ids (`…0005`, `…0105`), feed "Your calendars", widget "Agenda" ("Today and the next few days, from every calendar you show."), and `signals() = [DeskSignal::Calendars]`.
+- `HubStreams::frame(Agenda)` reads `calendars::ops::agenda(parts, person, now)`, with `Parts::of_hub()` and the caller's person, as the calendar routes use them. It covers today and the next 3 days in the hub's zone (`hub_zone()`: Desk's own hub is the person's computer, so its zone is theirs), the shown calendars, through the one combined read.
+- Columns: `start` and `end` (dates), `all_day` (yes/no), `title`, `calendar` (its name), `colour` (its slot, 1–8), `location`. An all-day event's dates are its floating dates at midnight UTC; the view reads them back as dates, so they never shift.
+- A hub that keeps no calendars answers "This hub keeps no calendars." A read where every calendar failed answers their problems in words; otherwise the events that did read show.
+- Not added to the Overview: people already have theirs, and a person adds the agenda from the Library or asks Desk to pin it ("Pin today's agenda to my Home dashboard.").
+
+**The `agenda` view.** Widgets have no view that draws an agenda (a `table` loses the colours and what's past), so `@workforce/rich` and `library::widget` gain one, for any feed:
+```json
+{ "kind": "agenda", "start": "start", "end": "end", "title": "title",
+  "all_day": "all_day", "label": "calendar", "colour": "colour" }
+```
+`start` and `title` are required; the rest are optional columns, checked like every view's. `validateWidget` and `widget::validate` accept and refuse the same documents (new goldens: one agenda, one without `start`).
+
+`widgetViews.ts` decides what it shows, pure and given `now` and the viewer's zone:
+- Rows grouped by day, "Today", "Tomorrow", else "Thu 24 Dec". All-day rows first in each day, saying "All day". An event that began before today and is still on shows under today.
+- Times in the viewer's zone. Rows that have ended are faded. A `colour` of 1–8 colours its dot `--rich-series-n` (Desk sets these from `--series1..8`, so it matches the calendar); any other value uses the accent.
+- The next event that hasn't started gives the "Next" line: "Next: Dentist at 11:00." with ", in 25 minutes" within the hour, and "It overlaps Design review by 30 minutes." when it overlaps another timed event.
+- The first 50 events, saying so when there are more. A frame with none, or none with a start and a title, shows the empty state every view has.
+- A part with an agenda moves on each minute while it's drawn, so what's past fades and the Next line counts down without a re-read.
+
+`WfWidget` draws it as `WfAgenda`, in `styles.css` with the `--rich-*` tokens.
+
+**Desk.** `library/builtins.ts` knows the agenda stream. Its rows come from Desk's own hub only, since calendars are kept there, so `composed` adds no other hub's rows to it. `hubs/follow.ts` reads the feeds `calendars_changed` moves (`readMoved`) beside `calendarsMoved`. The minute's re-read of watched feeds already rolls the agenda over at midnight and catches Google and iCloud changes, which push nothing. `hub.ref` moves to the hub commit with the new view.
+
+### Needs you
+
+Invitations that need an answer become Needs you items in Needs you part 3, where the calendar source's stored settings (from part 2) are read. They are left out of this ticket's phases because part 3 owns the item kinds and their answers.
+
+### Replicas
+
+Nothing in this phase is held in a process. The card's reads and the agenda are computed per request from Postgres and the sources; a change asked on the card is the phase 4 act, kept in `calendars.undo` and claimed by whichever replica wins the go-ahead; `calendars_changed` reaches every replica's links through `session_push` over NATS. No migration is needed.
 
 ## Edge cases
 
@@ -415,7 +491,21 @@ The Google reads use `library::refresh::Runner`'s production `HubRunner` path, g
 
 **Phase 4:** drag and resize maths; act as a click-go-ahead; the `BatchCard` when it asks; Undo within and after the window; "this / following / all".
 
-**Phase 5:** the directive renders and its buttons go through the normal path; the agenda feed's frame; the widget.
+**Phase 5, hub:**
+- `calendar.show`: the directive line in Desk (quoted values, the label in the zone, a title with quotes and line breaks taken out and cut), the slots in words elsewhere, and its refusals (over 7 days, a calendar that isn't the person's or is read-only, bad people); `reach()` and `effect()`.
+- `Teammates::checked`: the 20 bound, addresses only, repeats dropped.
+- `ops::free`: teammates in the order asked, each with their busy spans; one Google can't see has a problem and isn't counted; the person's busy spans carry title and calendar; free events and hidden calendars stay out.
+- The `free` route: `people` read through the boss agent with the fake registry, the answer's shape with `day_start`/`day_end`, and Find a free time's `slots` unchanged.
+- `act` with `hold` on a Desk calendar makes "Team time (hold)", busy, with Undo; `hold` with guests and `invite` on a Desk calendar are refused in words and make nothing; `invite` on Google reaches the card's Invites and, after the go-ahead, Google's `attendees`; an act kept before this reads.
+- `Stream::Agenda`: its frame from a memory store with a Desk calendar and a fake Google one (timed, all-day as floating dates, a hidden calendar left out, colour and name), no calendars in words, every calendar failing in words; its ids and signals; its widget validates and names only its stream's columns.
+- `widget::validate` and the goldens: the agenda view accepted, and refused without `start`.
+
+**Phase 5, Desk and rich:**
+- `freeCard.ts`: `cardAsk` for good attributes and each refusal; `strips` (ticks, clipping, spans outside the day, teammates in grey, slots placed, weekends left out); `pickedSpan`; `targetOf`.
+- `FreeCard`: draws the strip from a fake hub answer, picks a slot, Hold on a Desk calendar says it's done with Undo, Hold on Google shows the real `BatchCard` and says how it ended on `calendars_changed`, Send invite only with teammates and only on Google, a card for past days reads nothing, no calendars hub in words, and the same height loading and drawn.
+- The composed host draws `calendar`, `widget` and `app` directives.
+- `widgetViews.ts`' agenda: grouping and day names, all-day first and floating, ongoing from yesterday under today, faded past rows, colours, the Next line with "in N minutes" and the overlap, the 50-row cap; `WfAgenda` draws it.
+- `builtins.ts`: the agenda's rows only from Desk's own hub; `calendars_changed` reads the agenda again.
 
 ## Phases (stacked PRs, each shippable)
 
@@ -423,4 +513,4 @@ The Google reads use `library::refresh::Runner`'s production `HubRunner` path, g
 2. **Every calendar on the Mac.** EventKit in Desk.app, the native link, the mirror (V002), dedup, the This Mac pane.
 3. **iCloud by CalDAV.** The login, the source (V003), the iCloud pane.
 4. **Editing and moving with ask-first and Undo** (V004), recurring edit choices, quick-create on every writable calendar.
-5. **Inline chat free time, the agenda feed and widget** (after DW-980 phase 2 lands).
+5. **The free-time card in chat, and the agenda widget**: `calendar.show`, the `calendar` directive's card with Hold and Send invite through `act`, the richer `free` route, `Stream::Agenda`, and the `agenda` widget view.
