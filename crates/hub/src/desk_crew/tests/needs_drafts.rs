@@ -137,7 +137,10 @@ async fn a_draft_is_one_item_the_person_alone_sends_or_not() {
                 NeedsAct::Answer(APPROVE_ALL.into()),
             ] {
                 assert!(
-                    matches!(crew.needs_act(item, act).await, Err(ItemRefused::Cant(_))),
+                    matches!(
+                        crew.needs_act(item, act, None).await,
+                        Err(ItemRefused::Cant(_))
+                    ),
                     "only its own decisions settle it"
                 );
             }
