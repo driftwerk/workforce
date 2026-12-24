@@ -195,6 +195,24 @@ pub fn named(name: &str, id: &str) -> String {
     }
 }
 
+impl Draft {
+    /// Where it goes, as an agent is told: a person by their Slack id and a
+    /// channel by the characters Slack allows in a channel's name, never by
+    /// what anyone in the workspace may write as their name.
+    pub fn spoken_place(&self) -> String {
+        match (self.direct, self.target_name.strip_prefix('#')) {
+            (true, _) => format!("<@{}>", self.target),
+            (false, Some(name)) => std::iter::once('#')
+                .chain(
+                    name.chars()
+                        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.')),
+                )
+                .collect(),
+            (false, None) => self.target_name.clone(),
+        }
+    }
+}
+
 /// `text` as a message is posted, or why it can't be.
 pub fn checked_text(text: &str) -> Result<String, String> {
     let text = text.trim();

@@ -381,15 +381,15 @@ impl SlackControl {
         })
     }
 
-    /// The connected workspaces of `agent_id`'s own bot, each with who the
-    /// bot is there.
+    /// The connected workspaces `agent_id` posts in as itself, each with
+    /// who its bot is there: its own bot's, and a bot every agent shares.
     pub async fn bots(&self, agent_id: &str) -> Vec<(String, BotIdentity)> {
         let manager = self.manager.lock().await;
         let Ok(config) = current_config(&manager) else {
             return Vec::new();
         };
         let identities = manager.bot_identities();
-        bound_workspaces(&config, agent_id)
+        served_workspaces(&config, agent_id)
             .into_iter()
             .filter_map(|workspace| {
                 identities
@@ -400,8 +400,9 @@ impl SlackControl {
             .collect()
     }
 
-    /// Posts `message` with `agent_id`'s own bot in `workspace`: the
-    /// message's `ts`. Never with another agent's bot.
+    /// Posts `message` with `agent_id`'s bot in `workspace`, its own or one
+    /// every agent shares: the message's `ts`. Never with another agent's
+    /// own bot.
     pub async fn bot_post(
         &self,
         agent_id: &str,
@@ -411,7 +412,7 @@ impl SlackControl {
         let surface = {
             let manager = self.manager.lock().await;
             let config = current_config(&manager)?;
-            if !bound_workspaces(&config, agent_id)
+            if !served_workspaces(&config, agent_id)
                 .iter()
                 .any(|w| w == workspace)
             {
@@ -630,6 +631,25 @@ fn bound_workspaces(config: &SlackSkillConfig, agent_id: &str) -> Vec<String> {
     bound
 }
 
+/// The workspaces `agent_id` posts in as itself: those bound to it, and
+/// those bound to no agent, which every agent shares, as
+/// [`crate::slack_manager::SlackManager::attach`] serves them.
+fn served_workspaces(config: &SlackSkillConfig, agent_id: &str) -> Vec<String> {
+    let mut served: Vec<String> = config
+        .workspaces
+        .iter()
+        .filter(|ws| {
+            config
+                .agent_bindings
+                .get(&ws.id)
+                .is_none_or(|bound| bound == agent_id)
+        })
+        .map(|ws| ws.id.clone())
+        .collect();
+    served.sort();
+    served
+}
+
 fn read_document(file: &Path) -> eyre::Result<DocumentMut> {
     match std::fs::read_to_string(file) {
         Ok(text) => Ok(text.parse()?),
@@ -756,6 +776,17 @@ mod tests {
              [agent_bindings]\nallan = \"allan\"\nMinny = \"Minny\"\n",
         );
         assert_eq!(choose_workspace(None, "Minny", &prod).unwrap(), "Minny");
+    }
+
+    #[test]
+    fn an_agent_posts_as_itself_with_its_own_bot_or_one_every_agent_shares() {
+        let hub = config(
+            "[[workspaces]]\nid = \"allan\"\n[[workspaces]]\nid = \"minny\"\n[[workspaces]]\nid = \"default\"\n\
+             [agent_bindings]\nallan = \"allan\"\nminny = \"minny\"\n",
+        );
+        assert_eq!(served_workspaces(&hub, "allan"), ["allan", "default"]);
+        assert_eq!(served_workspaces(&hub, "lattice"), ["default"]);
+        assert_eq!(bound_workspaces(&hub, "lattice"), Vec::<String>::new());
     }
 
     #[test]

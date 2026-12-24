@@ -80,11 +80,13 @@ fn line(draft: &Draft) -> String {
     match draft.state {
         DraftState::Sent => format!(
             "Posted to {} in {}, {voice}: you let Desk post there without asking.",
-            draft.target_name, draft.workspace
+            draft.spoken_place(),
+            draft.workspace
         ),
         _ => format!(
             "A message to {} in {}, {voice}, waits for your OK.",
-            draft.target_name, draft.workspace
+            draft.spoken_place(),
+            draft.workspace
         ),
     }
 }
@@ -94,7 +96,7 @@ fn told(draft: &Draft) -> Value {
     match draft.state {
         DraftState::Sent => json!({
             "state": "sent",
-            "to": draft.target_name,
+            "to": draft.spoken_place(),
             "workspace": draft.workspace,
             "permalink": draft.permalink,
         }),
@@ -106,7 +108,7 @@ fn told(draft: &Draft) -> Value {
         _ => json!({
             "state": "held",
             "draft": draft.id,
-            "to": draft.target_name,
+            "to": draft.spoken_place(),
             "workspace": draft.workspace,
             "why": draft.why,
             "next": "It waits on its card in Desk, where the person sends, edits or discards it. Tell them it's there; don't post it another way or draft it again.",
@@ -249,7 +251,7 @@ impl Tool for DraftTool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn draft(state: DraftState) -> Draft {
@@ -315,22 +317,28 @@ mod tests {
 
     #[test]
     fn neither_gate_asks_before_a_draft_even_once_slack_was_read() {
+        let tool = DraftTool {
+            agent: "lattice".into(),
+        };
+        asks_nothing_before(&tool, &json!({ "channel": "C0OPS", "text": "ship it" }));
+    }
+
+    /// Neither the content guard, in a turn Slack was read in, nor the
+    /// surface gate asks before `tool` is called with `input`: its card is
+    /// the one ask.
+    pub(crate) fn asks_nothing_before(tool: &dyn Tool, input: &Value) {
         use workforce_agent::security::monitor::{Call, ContentGuard, ContentScope};
         use workforce_agent::tools::dispatch::{apply_surface_gate, Kept};
         use workforce_common::channels::desk::DeskScope;
         use workforce_core::policy::{PolicyDecision, PolicyResponse};
 
-        let tool = DraftTool {
-            agent: "lattice".into(),
-        };
-        let input = json!({ "channel": "C0OPS", "text": "ship it" });
-        let effect = tool.surface_effect(&input);
+        let effect = tool.surface_effect(input);
         let guard = ContentGuard::new(ContentScope::delivering_to(Some("D0DESK")));
         guard.on_untrusted_content("slack.history");
         assert!(guard.armed().is_some());
         for (fully, own) in [(false, false), (true, false), (false, true)] {
-            let call = Call::new(NAME, &input, effect.as_ref())
-                .told_by(&tool)
+            let call = Call::new(tool.name(), input, effect.as_ref())
+                .told_by(tool)
                 .acting_fully(fully)
                 .acting_on_its_own(own);
             assert_eq!(guard.check_call(&call), None, "fully {fully}, own {own}");
@@ -353,7 +361,7 @@ mod tests {
                     allowed(),
                     effect.as_ref(),
                     scope.as_ref(),
-                    &input,
+                    input,
                     asks_nothing,
                     || Kept::NotYet,
                 );

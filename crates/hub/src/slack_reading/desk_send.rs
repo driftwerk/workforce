@@ -21,6 +21,8 @@ const SLACK: &str = "slack";
 struct Drafting {
     agent: String,
     inner: Arc<dyn Tool>,
+    /// Whether this hub keeps drafts now.
+    kept: fn() -> bool,
 }
 
 /// `inner`, `agent`'s `messaging.send`, asking to post when it goes to
@@ -29,6 +31,7 @@ pub fn drafting(agent: &str, inner: Arc<dyn Tool>) -> Arc<dyn Tool> {
     Arc::new(Drafting {
         agent: agent.to_string(),
         inner,
+        kept: || super::installed().is_some(),
     })
 }
 
@@ -52,12 +55,13 @@ fn slack_post(input: &Value) -> Option<Asked> {
     })
 }
 
-/// What `input` asks to post, when it goes to Slack from a Desk turn on a
-/// hub that keeps drafts.
-fn asked(input: &Value) -> Option<Asked> {
-    workforce_agent::runner::current_desk()?;
-    super::installed()?;
-    slack_post(input)
+impl Drafting {
+    /// What `input` asks to post, when it goes to Slack from a Desk turn on
+    /// a hub that keeps drafts.
+    fn asked(&self, input: &Value) -> Option<Asked> {
+        workforce_agent::runner::current_desk()?;
+        (self.kept)().then(|| slack_post(input)).flatten()
+    }
 }
 
 #[async_trait]
@@ -75,7 +79,7 @@ impl Tool for Drafting {
     }
 
     async fn execute(&self, input: Value) -> eyre::Result<ToolResult> {
-        match asked(&input) {
+        match self.asked(&input) {
             Some(asked) => Ok(ask_to_post(&self.agent, asked, Instant::now()).await),
             None => self.inner.execute(input).await,
         }
@@ -104,14 +108,14 @@ impl Tool for Drafting {
     workforce_agent::delegate_call_facts_but_surface!(inner);
 
     fn surface_effect(&self, input: &Value) -> Option<SurfaceEffect> {
-        match asked(input) {
+        match self.asked(input) {
             Some(_) => Some(kept_in_desk()),
             None => self.inner.surface_effect(input),
         }
     }
 
     fn reach(&self, input: &Value) -> Option<Reach> {
-        match asked(input) {
+        match self.asked(input) {
             Some(_) => Some(Reach::Stays),
             None => self.inner.reach(input),
         }
@@ -210,10 +214,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_post_off_a_desk_turn_is_the_tools_own() {
-        let tool = drafting("lattice", Arc::new(Posts));
+        let tool = Drafting {
+            agent: "lattice".into(),
+            inner: Arc::new(Posts),
+            kept: || true,
+        };
         let to_slack = serde_json::json!({ "platform": "slack", "channel": "C0OPS", "text": "hi" });
         assert_eq!(tool.name(), "messaging.send");
-        assert_eq!(asked(&to_slack), None, "no Desk turn");
+        assert_eq!(tool.asked(&to_slack), None, "no Desk turn");
         assert_eq!(
             tool.surface_effect(&to_slack)
                 .and_then(|e| e.destination())
@@ -225,5 +233,46 @@ mod tests {
             tool.execute(to_slack).await.unwrap().success,
             "posted as before"
         );
+    }
+
+    #[tokio::test]
+    async fn from_a_desk_turn_a_post_to_slack_is_asked_on_its_card_alone() {
+        let desk = workforce_common::channels::desk::DeskScope {
+            target: workforce_common::channels::desk::DeskTarget::of_turn(
+                &workforce_common::channels::desk::DeskPlace::Dm { thread: None },
+                workforce_common::channels::desk::DESK_CHANNEL,
+                None,
+                false,
+            ),
+            owner: "ann".into(),
+            attended: true,
+            relayed: false,
+            relayed_by: None,
+        };
+        let tool = Drafting {
+            agent: "lattice".into(),
+            inner: Arc::new(Posts),
+            kept: || true,
+        };
+        let to_slack =
+            serde_json::json!({ "platform": "slack", "channel": "C0OPS", "text": "ship it" });
+        let to_desk = serde_json::json!({ "channel": "dm", "text": "hi" });
+        let off = Drafting {
+            agent: "lattice".into(),
+            inner: Arc::new(Posts),
+            kept: || false,
+        };
+        let (asked, to_desk, kept_none) = workforce_agent::runner::with_desk(Some(desk), async {
+            super::super::draft_tool::tests::asks_nothing_before(&tool, &to_slack);
+            (
+                tool.asked(&to_slack),
+                tool.asked(&to_desk),
+                off.asked(&to_slack),
+            )
+        })
+        .await;
+        assert_eq!(asked.map(|a| a.voice), Some(Voice::Agent));
+        assert_eq!(to_desk, None, "a post to Desk is the tool's own");
+        assert_eq!(kept_none, None, "a hub that keeps no drafts");
     }
 }
