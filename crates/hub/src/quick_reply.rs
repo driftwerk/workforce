@@ -194,7 +194,7 @@ fn conversed(service: Arc<AgentService>) -> Context {
             service
                 .sessions
                 .get(&session_id)
-                .inspect_err(|e| tracing::warn!(session_id, error = %format!("{e:#}"), "a quick reply couldn't read its conversation"))
+                .inspect_err(|e| tracing::warn!(session_id = %session_id, error = %format!("{e:#}"), "a quick reply couldn't read its conversation"))
                 .ok()
                 .map(|session| asked(&session.map(|s| s.messages).unwrap_or_default(), &words))
         })
