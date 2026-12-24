@@ -12139,6 +12139,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "workforce-client-address"
+version = "0.1.7"
+dependencies = [
+ "http 1.4.0",
+ "ipnetwork",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "workforce-codebase-knowledge"
 version = "0.1.7"
 dependencies = [
@@ -12234,6 +12243,7 @@ dependencies = [
  "url",
  "uuid",
  "workforce-build-support",
+ "workforce-client-address",
  "workforce-core",
  "workforce-pairing",
  "workforce-postgres",
@@ -12436,7 +12446,6 @@ dependencies = [
  "hmac 0.12.1",
  "icalendar",
  "ignore",
- "ipnetwork",
  "jsonwebtoken",
  "libc",
  "lru 0.18.5",
@@ -12489,6 +12498,7 @@ dependencies = [
  "wiremock",
  "workforce-agent",
  "workforce-build-support",
+ "workforce-client-address",
  "workforce-codebase-knowledge",
  "workforce-common",
  "workforce-core",
@@ -12908,8 +12918,40 @@ dependencies = [
  "serde_json",
  "snow",
  "thiserror 2.0.18",
+ "url",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "workforce-phone-relay"
+version = "0.1.7"
+dependencies = [
+ "async-trait",
+ "axum",
+ "blake3",
+ "bytes",
+ "clap",
+ "eyre",
+ "futures",
+ "ipnetwork",
+ "parking_lot",
+ "rand 0.8.6",
+ "refinery",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "workforce-build-support",
+ "workforce-client-address",
+ "workforce-phone-link",
+ "workforce-postgres",
 ]
 
 [[package]]

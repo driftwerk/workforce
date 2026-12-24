@@ -1,0 +1,57 @@
+{
+  "input": {
+    "title": "Agenda",
+    "parts": [
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "agenda",
+          "start": "start",
+          "end": "end",
+          "title": "title",
+          "all_day": "all_day",
+          "label": "calendar",
+          "colour": "colour"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "agenda",
+          "start": "start",
+          "title": "title",
+          "end": null,
+          "location": "location"
+        }
+      }
+    ]
+  },
+  "result": {
+    "ok": true,
+    "spec": {
+      "title": "Agenda",
+      "parts": [
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "agenda",
+            "start": "start",
+            "end": "end",
+            "title": "title",
+            "all_day": "all_day",
+            "label": "calendar",
+            "colour": "colour"
+          }
+        },
+        {
+          "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+          "view": {
+            "kind": "agenda",
+            "start": "start",
+            "title": "title"
+          }
+        }
+      ]
+    }
+  }
+}

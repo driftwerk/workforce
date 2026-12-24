@@ -536,6 +536,7 @@ fn delivered(kind: DeliveryKind) -> &'static str {
         DeliveryKind::Away => "caught you up",
         DeliveryKind::Monitor => "told you what a monitor saw",
         DeliveryKind::Notification => "notified you",
+        DeliveryKind::QuickReply => "replied quickly",
         DeliveryKind::Notice | DeliveryKind::Other => "sent a note",
     }
 }

@@ -1,0 +1,646 @@
+//! What a boss may have done in a turn that holds words from the person's
+//! phone (DW-1074): nothing that runs work while that phone may not, all of
+//! it once it may, by what the phone may do as each call is made.
+
+use uuid::Uuid;
+use workforce_agent::runner::CURRENT_SESSION_ID;
+use workforce_common::session::{MessageRole, SessionMessage};
+use workforce_desk::phone::speaking;
+use workforce_desk::phone_store::NewPhone;
+use workforce_identity::types::{Identity, IdentityRole};
+use workforce_phone_link::{LinkKeys, Secret};
+
+use super::conversing::{conversing, with_stores, Boss};
+use super::decides_at_once::{asked, behavior};
+use super::plans::person_says;
+use super::*;
+use crate::approvals::resume::APPROVAL_DIRECTIVE;
+use crate::boss::store::{NewNotice, NoticeKind};
+use crate::desk_crew::deliver::{sent_on_mark, theirs_mark, Phoned};
+use crate::desk_crew::phone_words::{phone_asked, picked_up};
+use crate::slack_manager::RESUME_PROMPT;
+
+/// A phone of a person who holds `crew`'s hub, and that person.
+pub(super) async fn phone_of(crew: &CrewHub, d: &Desk, may_run: bool) -> (String, Uuid) {
+    let person = Identity::new("Sam", IdentityRole::SystemAdmin);
+    let people = crew.state.identity_store.as_ref().unwrap();
+    people.create(&person).unwrap();
+    let person = person.id.to_string();
+    let store = d.store();
+    let secret = Secret::generate();
+    let offer = store.phone_offer_put(&person, &secret).await.unwrap().id;
+    store.phone_offer_claim(offer).await.unwrap();
+    let new = NewPhone {
+        name: "Pocket".into(),
+        link_key: LinkKeys::generate().unwrap().public(),
+        approval_key: None,
+        pass: Secret::generate(),
+        may_run,
+    };
+    let phone = store.phone_pair(&person, offer, &new).await.unwrap();
+    (person, phone.unwrap().id)
+}
+
+/// Whether the boss "desk" is kept from calling `tool` in a turn of
+/// `session`'s.
+fn withheld(crew: &CrewHub, session: &str, tool: &str, input: Value) -> bool {
+    CURRENT_SESSION_ID.sync_scope(session.to_string(), || {
+        crew.phone_withholds("desk", tool, &input).is_some()
+    })
+}
+
+fn notice(conversation: Uuid, dedupe: &str) -> NewNotice {
+    NewNotice {
+        conversation,
+        kind: NoticeKind::PersonElsewhere,
+        source: "desk".into(),
+        about: None,
+        dedupe: dedupe.into(),
+        text: "They answered: yes, go on".into(),
+        at: chrono::Utc::now(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversations_turn_runs_nothing_on_a_phones_words_until_the_phone_may() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let level = conversing("act", "start_sessions = true, approve = true");
+        let b = Boss::new(dir.path(), pool, store, &level).await;
+        let (person, phone) = phone_of(&b.crew, &b.d, false).await;
+        let turn = b.conversation.to_string();
+        let start = || json!({ "folder": "/x", "goal": "g", "reason": "r" });
+        let starts = |session: &str| !withheld(&b.crew, session, "crew.start", start());
+
+        let theirs = notice(b.conversation, "theirs");
+        let seq = b.store.record(&theirs).await.unwrap().unwrap();
+        b.store.give(b.conversation, &[seq], "t:0").await.unwrap();
+        assert!(
+            starts(&turn),
+            "words from their computer hold it to nothing"
+        );
+
+        let said = notice(b.conversation, "phone");
+        let seq = speaking(Some(phone), b.store.record(&said)).await;
+        let seq = seq.unwrap().unwrap();
+        assert!(starts(&turn), "not in a turn yet");
+        b.store.give(b.conversation, &[seq], "t:1").await.unwrap();
+        for (tool, input) in [
+            ("crew.start", start()),
+            ("crew_start", start()),
+            ("exec.run", json!({ "command": "ls" })),
+            (
+                "crew.control",
+                json!({ "action": "resume", "session_id": Uuid::new_v4() }),
+            ),
+        ] {
+            assert!(withheld(&b.crew, &turn, tool, input), "{tool}");
+        }
+        for (tool, input) in [
+            ("crew.sessions", json!({})),
+            (
+                "crew.tell_person",
+                json!({ "text": "Not from your phone." }),
+            ),
+            (
+                "crew.send",
+                json!({ "session_id": Uuid::new_v4(), "message": "carry on" }),
+            ),
+        ] {
+            assert!(!withheld(&b.crew, &turn, tool, input), "{tool}");
+        }
+        assert!(starts(&Uuid::new_v4().to_string()), "that turn's alone");
+
+        // Judged as each call is made: turned on, off for all, then removed.
+        let phones = b.d.store();
+        phones
+            .phone_change(&person, phone, None, Some(true))
+            .await
+            .unwrap();
+        assert!(starts(&turn), "a phone that may run work limits nothing");
+        phones.set_phones_may_run(&person, false).await.unwrap();
+        assert!(!starts(&turn));
+        phones.set_phones_may_run(&person, true).await.unwrap();
+        assert!(starts(&turn));
+        phones.phone_remove(&person, phone).await.unwrap();
+        assert!(!starts(&turn));
+
+        b.store.settle(b.conversation, "t:1").await.unwrap();
+        assert!(starts(&turn), "its next turn doesn't hold them");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_classic_bosss_turn_is_held_to_its_phone_and_allows_only_what_the_phone_could() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (overseer, crew, d, _llm) = overseeing(
+            &base,
+            pool,
+            "ok",
+            "[oversight]\nenabled = true\nlevel = \"watch\"\n",
+            &[],
+        )
+        .await;
+        let (person, phone) = phone_of(&crew, &d, false).await;
+        let mut dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        let start = |session: &str| withheld(&crew, session, "crew.start_session", json!({}));
+        assert!(!start(&dm.id));
+
+        crew.phone_turns
+            .lock()
+            .insert(dm.id.clone(), (phone, Uuid::new_v4()));
+        assert!(start(&dm.id));
+        assert!(!withheld(&crew, &dm.id, "crew.overview", json!({})));
+
+        let s = new_session(&d, &base, "acme-web").await;
+        let waiting = asked(&hook_url(&base, s.id).await, "git push --force origin main");
+        let pending = eventually("the request", async || d.view(s.id).unwrap().pending).await;
+        let ask = json!({ "session_id": s.id, "approval_id": pending.id });
+        assert!(withheld(&crew, &dm.id, "crew.approve", ask.clone()));
+        assert!(!withheld(&crew, &dm.id, "crew.deny", ask.clone()));
+        d.store()
+            .phone_change(&person, phone, None, Some(true))
+            .await
+            .unwrap();
+        assert!(!withheld(&crew, &dm.id, "crew.approve", ask));
+        assert!(!start(&dm.id));
+        d.decide(
+            s.id,
+            pending.id,
+            workforce_desk::model::Decision::Deny,
+            Some(By::you()),
+        )
+        .unwrap();
+        assert_eq!(behavior(&waiting.await.unwrap()), "deny");
+        d.store()
+            .phone_change(&person, phone, None, Some(false))
+            .await
+            .unwrap();
+        crew.phone_turns.lock().clear();
+        assert!(!start(&dm.id));
+
+        // Picked up again after a restart, or once a request was decided:
+        // held to the phone whose words it goes on with.
+        let picked = |dm: &workforce_common::session::Session, message: &str| {
+            let picked = picked_up(&overseer, dm, message);
+            (picked.is_some(), start(&dm.id))
+        };
+        let directive = format!("{APPROVAL_DIRECTIVE}r1 was allowed");
+        let mark = theirs_mark(Some(phone), "m1");
+        dm.messages.push(SessionMessage::user(
+            "Go on with it",
+            Some(&mark),
+            None,
+            None,
+        ));
+        assert_eq!(picked(&dm, RESUME_PROMPT), (true, true));
+        assert_eq!(picked(&dm, "Go on with it"), (false, false), "a new turn");
+        let quoted = theirs_mark(Some(phone), "m2");
+        let quoted = SessionMessage::user(RESUME_PROMPT, Some(&quoted), None, None);
+        let written = [
+            SessionMessage::user("From my desk", None, None, None),
+            quoted,
+            SessionMessage::user(RESUME_PROMPT, None, None, None),
+        ];
+        dm.messages.extend(written);
+        assert_eq!(
+            picked(&dm, RESUME_PROMPT),
+            (true, true),
+            "the hub's own words, said by a phone, are still its words"
+        );
+        let other = Uuid::new_v4();
+        let begun = Phoned::mark(&crew.phone_turns, &dm.id, other);
+        assert!(picked_up(&overseer, &dm, RESUME_PROMPT).is_none());
+        let held_to = crew.phone_turns.lock().get(&dm.id).map(|(p, _)| *p);
+        assert_eq!(held_to, Some(other), "a turn keeps the phone it began on");
+        drop(begun);
+        assert!(!start(&dm.id));
+        dm.messages
+            .push(SessionMessage::user("Now from my desk", None, None, None));
+        assert_eq!(picked(&dm, RESUME_PROMPT), (false, false));
+        for (asked_from, held) in [(None, false), (Some(phone), true)] {
+            let mark = asked_from.map(|p| sent_on_mark(Some(p), "r1"));
+            let said = SessionMessage::user(&directive, mark.as_deref(), None, None);
+            dm.messages.push(said);
+            assert_eq!(picked(&dm, &directive), (held, held));
+        }
+        assert!(!start(&dm.id), "let go once the turn is over");
+    })
+    .await;
+}
+
+/// What the person answers in Needs you from a phone that may run things
+/// reaches the turn running in the boss's DM, which is held to that phone
+/// from then on; from one that may not, it waits for its own turn. Left
+/// unread by that turn, it is said in one of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_from_a_phone_that_may_run_things_joins_the_running_turn() {
+    use workforce_desk::open_item::{ClosedBy, NewItem, OpenItem, OpenKind};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let on = "[oversight]\nenabled = true\n";
+        let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", on, &[]).await;
+        let (person, phone) = phone_of(&crew, &d, false).await;
+        let dm = overseer.sessions.find(DESK_CHANNEL, PERSON).unwrap();
+        let dm = dm.unwrap().id;
+        let answered = async |text: &str| {
+            let new = NewItem::ask("desk", OpenKind::Ask, None, text);
+            let id = d.store().item_open(&new).await.unwrap().item().id;
+            let why = format!("{}Not yet", workforce_desk::goal::YOU_ANSWERED);
+            let closed = d.store().item_close(id, ClosedBy::Person, &why).await;
+            closed.unwrap().unwrap()
+        };
+        let delivers = |closed: OpenItem| {
+            let (crew, overseer) = (Arc::clone(&crew), Arc::clone(&overseer));
+            tokio::spawn(speaking(Some(phone), async move {
+                crew.answer_delivered(&overseer, PERSON, &closed, "Not yet")
+                    .await;
+            }))
+        };
+        let start = || withheld(&crew, &dm, "crew.start_session", json!({}));
+
+        let (turn, mut inbox) = hold_session(&overseer, &dm).await;
+        let waits = delivers(answered("Merge the docs?").await);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(inbox.rx.try_recv().is_err(), "waits for its own turn");
+        assert!(!start());
+
+        let runs = async |may: bool| {
+            let change = d.store().phone_change(&person, phone, None, Some(may));
+            change.await.unwrap();
+        };
+        runs(true).await;
+        let joins = delivers(answered("Merge the fix?").await);
+        let given = tokio::time::timeout(Duration::from_secs(10), inbox.rx.recv()).await;
+        let workforce_agent::runner::InjectedMessage::UserMessage {
+            text, external_id, ..
+        } = given.expect("given to the running turn").unwrap()
+        else {
+            panic!("a message of the person's");
+        };
+        assert!(text.contains("Merge the fix?"), "{text}");
+        let mark = external_id.expect("marked");
+        assert_eq!(crate::desk_crew::deliver::phone_of(&mark), Some(phone));
+        assert!(!start(), "that phone may");
+        runs(false).await;
+        assert!(start(), "switched off, it holds the turn its words joined");
+        runs(true).await;
+
+        drop((turn, inbox));
+        waits.await.unwrap();
+        joins.await.unwrap();
+        let said = overseer.sessions.find(DESK_CHANNEL, PERSON).unwrap();
+        let said = said.unwrap().messages;
+        for text in ["Merge the docs?", "Merge the fix?"] {
+            let count = said
+                .iter()
+                .filter(|m| m.role == MessageRole::User && m.content.contains(text))
+                .count();
+            assert_eq!(count, 1, "{text}: {said:?}");
+        }
+        assert!(!start());
+    })
+    .await;
+}
+
+/// The person's word lets a classic boss message its crew again; a phone's
+/// does only while that phone may run things.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_phone_that_may_run_things_renews_what_a_boss_may_send() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let on = "[oversight]\nenabled = true\n";
+        let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", on, &[]).await;
+        let (person, phone) = phone_of(&crew, &d, false).await;
+        let says = async |text: &str| {
+            let you = Some(workforce_desk::Speaker::you());
+            let turn = crew.run_dm_turn(&overseer, PERSON, text, 0, None, you);
+            speaking(Some(phone), turn).await.unwrap();
+        };
+        crew.sent.lock().push(chrono::Utc::now());
+        says("carry on").await;
+        assert_eq!(crew.sent.lock().len(), 1);
+        d.store()
+            .phone_change(&person, phone, None, Some(true))
+            .await
+            .unwrap();
+        says("carry on then").await;
+        assert!(crew.sent.lock().is_empty());
+    })
+    .await;
+}
+
+/// A turn on a phone's words is marked as one for as long as it runs, by
+/// the message kept in the boss's DM too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_run_on_a_phones_words_is_marked_with_it_until_it_ends() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, _d, _llm) =
+            overseeing(dir.path(), pool, "ok", "[oversight]\nenabled = true\n", &[]).await;
+        let phone = Uuid::new_v4();
+        let you = Some(workforce_desk::Speaker::you());
+        speaking(
+            Some(phone),
+            crew.run_dm_turn(&overseer, PERSON, "Yes, go on", 0, None, you),
+        )
+        .await
+        .unwrap();
+        assert!(crew.phone_turns.lock().is_empty());
+        let dm = overseer.sessions.find(DESK_CHANNEL, PERSON).unwrap();
+        let marks: Vec<Uuid> = dm
+            .unwrap()
+            .messages
+            .iter()
+            .filter_map(|m| crate::desk_crew::deliver::phone_of(m.external_id.as_deref()?))
+            .collect();
+        assert_eq!(marks, [phone]);
+    })
+    .await;
+}
+
+/// What a request was asked on is what was said before it: a phone that
+/// speaks after it was asked at the computer doesn't hold it, nor does the
+/// computer let go what a phone asked.
+#[test]
+fn a_request_is_the_phones_that_was_answered_when_it_was_asked() {
+    let phone = Uuid::new_v4();
+    let mark = theirs_mark(Some(phone), "m1");
+    let mut session = workforce_common::session::Session::new(DESK_CHANNEL, PERSON, "desk");
+    let start = chrono::Utc::now();
+    let at = |minutes: i64| start + chrono::Duration::minutes(minutes);
+    for (minutes, text, id) in [
+        (0, "Ship it", None),
+        (10, "And the docs", Some(mark.as_str())),
+        (20, RESUME_PROMPT, None),
+        (30, "Thanks", None),
+    ] {
+        session.messages.push(SessionMessage {
+            timestamp: at(minutes),
+            ..SessionMessage::user(text, id, None, None)
+        });
+    }
+    assert_eq!(phone_asked(&session, at(5)), None);
+    for asked in [15, 25] {
+        assert_eq!(phone_asked(&session, at(asked)), Some(phone));
+    }
+    assert_eq!(phone_asked(&session, at(35)), None);
+}
+
+/// A call no phone could be behind is judged without a look at anything:
+/// on this one thread, one at the database would hold it.
+#[tokio::test]
+async fn calls_no_phone_spoke_to_are_judged_without_reading_anything() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (web, _llm) = agent(dir.path(), "web", "ok").await;
+        let (_overseer, crew, _d, _boss_llm) = overseeing(
+            dir.path(),
+            pool,
+            "ok",
+            "[oversight]\nenabled = true\n",
+            &[web],
+        )
+        .await;
+        let withheld = |agent: &str, tool: &str| {
+            CURRENT_SESSION_ID.sync_scope("s1".to_string(), || {
+                crew.phone_withholds(agent, tool, &json!({ "command": "ls" }))
+                    .is_some()
+            })
+        };
+        assert!(!withheld("web", "exec.run"));
+        assert!(!withheld("web", "crew.overview"));
+        assert!(!withheld("desk", "exec.run"));
+        crew.phone_turns
+            .lock()
+            .insert("s1".into(), (Uuid::new_v4(), Uuid::new_v4()));
+        assert!(withheld("desk", "exec.run"), "a phone's can't be read here");
+        assert!(!withheld("desk", "crew.overview"));
+        assert!(!withheld("web", "exec.run"), "no boss of the person's");
+    })
+    .await;
+}
+
+/// The gate every call of an agent goes through holds a boss's to the phone
+/// its turn answers, once Desk is installed as it is at its start.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gate_agents_calls_go_through_withholds_what_a_phone_may_not_have_done() {
+    use workforce_agent::tools::computer::ComputerGate;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DeskStore::with_pool(pool.clone()).await.unwrap());
+        let on = "[oversight]\nenabled = true\n";
+        let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", on, &[]).await;
+        let (person, phone) = phone_of(&crew, &d, false).await;
+        let computer = workforce_desk::computer::Computer::new(store);
+        let _routes = crate::desk_browser::install(
+            &crew.state,
+            &overseer.config,
+            computer.clone(),
+            CancellationToken::new(),
+        );
+        let gate = crate::desk_computer::HubComputerGate::for_agent(
+            computer,
+            &overseer.config,
+            &crate::serve::ComputerSubject {
+                agent: "desk".into(),
+                name: None,
+                workspace: overseer.workspace.clone(),
+            },
+        );
+        let _running = Phoned::mark(&crew.phone_turns, "s1", phone);
+        let withholds = |tool: &str| {
+            CURRENT_SESSION_ID
+                .sync_scope("s1".to_string(), || gate.withholds(tool, &json!({})))
+                .is_some()
+        };
+        assert!(withholds("crew.start_session"));
+        assert!(!withholds("crew.overview"));
+        d.store()
+            .phone_change(&person, phone, None, Some(true))
+            .await
+            .unwrap();
+        assert!(!withholds("crew.start_session"));
+    })
+    .await;
+}
+
+/// What the person answers from their phone in Needs you holds the boss's
+/// turn on it to that phone; what they put away there is Desk's to say, and
+/// holds nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_given_by_phone_in_needs_you_starts_nothing_until_that_phone_may() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let level = conversing("full", "start_sessions = true, nudge = true");
+        let b = Boss::new(dir.path(), pool, store, &level).await;
+        b.open_dm();
+        let (person, phone) = phone_of(&b.crew, &b.d, false).await;
+        let turn = b.conversation.to_string();
+        let starts = || {
+            let start = json!({ "folder": "/x", "goal": "g", "reason": "r" });
+            !withheld(&b.crew, &turn, "crew.start", start)
+        };
+        let ask = async |text: &str| {
+            let input = json!({ "text": text, "kind": "ask" });
+            let said = b.call("crew.ask_person", input).await.unwrap();
+            super::conversing::item_of(&said)
+        };
+        let given = async |turn: &str| -> Vec<Option<Uuid>> {
+            let pending = b.store.pending(b.conversation, 10).await.unwrap();
+            let seqs: Vec<i64> = pending.iter().map(|n| n.seq).collect();
+            b.store.give(b.conversation, &seqs, turn).await.unwrap();
+            pending.iter().map(|n| n.phone).collect()
+        };
+
+        let asked = ask("Start on the billing fix?").await;
+        b.crew.answer_item(asked, "Yes, start it").await.unwrap();
+        assert_eq!(given("t:1").await, [None]);
+        assert!(starts(), "answered at the computer");
+        b.store.settle(b.conversation, "t:1").await.unwrap();
+
+        let dropped = ask("Rename the staging bucket?").await;
+        speaking(Some(phone), b.crew.drop_item(dropped))
+            .await
+            .unwrap();
+        assert_eq!(given("t:2").await, [None]);
+        assert!(starts(), "Desk's own words of it");
+        b.store.settle(b.conversation, "t:2").await.unwrap();
+
+        let asked = ask("Start on the docs?").await;
+        speaking(Some(phone), b.crew.answer_item(asked, "Yes, start them"))
+            .await
+            .unwrap();
+        assert_eq!(given("t:3").await, [Some(phone)]);
+        assert!(!starts());
+        b.d.store()
+            .phone_change(&person, phone, None, Some(true))
+            .await
+            .unwrap();
+        assert!(starts());
+    })
+    .await;
+}
+
+/// Words of a limited phone's never cut into a turn on the computer's: they
+/// wait for their own. Those of one that may run work are read at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limited_phones_newer_words_wait_for_their_own_turn() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let level = conversing("act", "nudge = true");
+        let b = Boss::new(dir.path(), pool, store, &level).await;
+        let (person, phone) = phone_of(&b.crew, &b.d, false).await;
+        let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let since = b.store.now().await.unwrap();
+        let said = NewNotice {
+            kind: NoticeKind::Person,
+            ..notice(b.conversation, "dm:m1")
+        };
+        speaking(Some(phone), b.store.record(&said)).await.unwrap();
+        let newer = async || {
+            let words = b.crew.newer_words(b.store.as_ref(), &c, since, &[]).await;
+            words.unwrap().map(|w| w.len())
+        };
+        assert_eq!(newer().await, None);
+        assert_eq!(b.notices().await.len(), 1, "left for its own turn");
+        b.d.store()
+            .phone_change(&person, phone, None, Some(true))
+            .await
+            .unwrap();
+        assert_eq!(newer().await, Some(1));
+        assert!(b.notices().await.is_empty());
+    })
+    .await;
+}
+
+/// A yes from a phone that may not run work agrees to nothing in any later
+/// turn, whether written in the DM or given on a question's buttons; once
+/// the phone may, or from the computer, it counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limited_phones_yes_is_no_go_ahead_to_quote() {
+    use workforce_desk::open_item::ClosedBy;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let on = "[oversight]\nenabled = true\n";
+        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", on, &[]).await;
+        let (person, phone) = phone_of(&crew, &d, false).await;
+        const GOAL: &str = "Keep the docs build green";
+        let quote = "keep the docs build green";
+        let agreed = || crew.agreed_at(&overseer, quote, GOAL).is_ok();
+        let runs = async |may: bool| {
+            let change = d.store().phone_change(&person, phone, None, Some(may));
+            change.await.unwrap();
+        };
+
+        let mut dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        let mark = theirs_mark(Some(phone), "m1");
+        let yes = SessionMessage::user("Yes, keep the docs build green", Some(&mark), None, None);
+        dm.messages.push(yes.clone());
+        overseer.sessions.save(&dm).unwrap();
+        overseer.sessions.append_to_archive(&dm.id, &yes).unwrap();
+        assert!(!agreed());
+        runs(true).await;
+        assert!(agreed());
+        runs(false).await;
+        assert!(!agreed());
+        person_says(&overseer, "Yes, keep the docs build green");
+        assert!(agreed(), "said at the computer");
+
+        let store = d.store();
+        let plan = super::plans::proposed(&d, &base, 1).await.summary.plan.id;
+        let asked = super::goals::goal_asked(store, plan, "Shall it be this?", GOAL).await;
+        let close = store.item_close(asked, ClosedBy::Person, "You answered: Yes");
+        speaking(Some(phone), close).await.unwrap().unwrap();
+        let answered = async || {
+            let asks = store.goal_asks(plan).await.unwrap();
+            asks[0].answered.is_some()
+        };
+        assert!(!answered().await);
+        runs(true).await;
+        assert!(answered().await);
+        let asked = super::goals::goal_asked(store, plan, "Or this?", "Ship the docs").await;
+        let close = store.item_close(asked, ClosedBy::Person, "You answered: Yes");
+        close.await.unwrap().unwrap();
+        runs(false).await;
+        assert!(answered().await, "answered at the computer");
+    })
+    .await;
+}
+
+/// The picture other turns read says a limited phone spoke, never what.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bosss_picture_leaves_out_what_a_limited_phone_said() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let on = "[oversight]\nenabled = true\n";
+        let (_overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", on, &[]).await;
+        let (person, phone) = phone_of(&crew, &d, false).await;
+        crew.picture_person_told("desk", "Leave the docs alone");
+        speaking(Some(phone), async {
+            crew.picture_person_told("desk", "Restart the billing service")
+        })
+        .await;
+        let picture = || crew.picture_block("desk", None, &[]).unwrap();
+        let limited = picture();
+        assert!(limited.contains("Leave the docs alone"), "{limited}");
+        assert!(limited.contains("said from their phone"), "{limited}");
+        assert!(!limited.contains("Restart the billing"), "{limited}");
+        d.store()
+            .phone_change(&person, phone, None, Some(true))
+            .await
+            .unwrap();
+        assert!(picture().contains("Restart the billing service"));
+    })
+    .await;
+}

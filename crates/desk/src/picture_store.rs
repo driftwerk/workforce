@@ -12,7 +12,7 @@ use crate::store::DeskStore;
 /// How long a row is kept in Postgres at all.
 const KEPT_IN_STORE: chrono::TimeDelta = chrono::TimeDelta::days(30);
 
-const COLUMNS: &str = "seq, at, what, boss, session, sessions, text, turn, message";
+const COLUMNS: &str = "seq, at, what, boss, session, sessions, text, turn, message, via";
 
 fn happened(r: &Row) -> Result<Happened> {
     let what: String = r.try_get(2)?;
@@ -27,6 +27,7 @@ fn happened(r: &Row) -> Result<Happened> {
         text: r.try_get(6)?,
         turn: r.try_get(7)?,
         message: r.try_get(8)?,
+        via: r.try_get(9)?,
     })
 }
 
@@ -37,7 +38,7 @@ impl DeskStore {
         client
             .execute(
                 &format!(
-                    "INSERT INTO picture_events ({COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                    "INSERT INTO picture_events ({COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
                      ON CONFLICT (seq) DO NOTHING"
                 ),
                 &[
@@ -50,6 +51,7 @@ impl DeskStore {
                     &h.text,
                     &h.turn,
                     &h.message,
+                    &h.via,
                 ],
             )
             .await?;
@@ -126,6 +128,7 @@ mod tests {
                 text: "an old word".into(),
                 turn: None,
                 message: None,
+                via: Some(uuid::Uuid::new_v4()),
             };
             for h in [&a, &b, &old, &a] {
                 store.picture_put(h).await.unwrap();

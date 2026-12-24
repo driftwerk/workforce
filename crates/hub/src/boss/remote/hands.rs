@@ -3,6 +3,7 @@
 //! conversation, nobody is there as it runs, and what it says to the person
 //! is posted where their Desk shows that conversation.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -191,6 +192,12 @@ impl Hands for RemoteHands {
         Vec::new()
     }
 
+    /// No phone speaks to a boss through its link: one that did would be
+    /// held to nothing here.
+    async fn limited(&self, phones: HashSet<Uuid>) -> HashSet<Uuid> {
+        phones
+    }
+
     async fn show(&self, c: &Conversation, given: &[Notice]) -> Result<()> {
         crate::boss::dm::show(self.session(c)?.0.sessions.as_ref(), c.id, given)
     }
@@ -202,6 +209,7 @@ impl Hands for RemoteHands {
         let seat = Seat {
             channel: session.channel.clone(),
             desk: None,
+            told: |c, _| crate::boss::remote::target(c),
             system: super::system(&group_name(&session)),
             trust: None,
             origin: Some(crate::boss_links::wake::ORIGIN),

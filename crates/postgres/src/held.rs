@@ -88,7 +88,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::test_support::with_test_pool;
+    use crate::test_support::with_test_database;
     use crate::PostgresPool;
 
     /// A pool of one connection, so whoever borrows next has the one the
@@ -98,23 +98,15 @@ mod tests {
         F: FnOnce(PostgresPool, PostgresPool) -> Fut,
         Fut: Future<Output = ()>,
     {
-        let config = std::sync::Arc::new(std::sync::OnceLock::new());
-        let set = config.clone();
-        with_test_pool(
-            move |c| {
-                set.set(c.clone()).unwrap();
-                PostgresPool::from_config(c)
-            },
-            |other| async move {
-                let mut config = config.get().unwrap().clone();
-                config.pool_size = 1;
-                let one = PostgresPool::from_config(&config).unwrap();
-                let conn = other.get().await.unwrap();
-                conn.batch_execute("CREATE TABLE t (v text)").await.unwrap();
-                drop(conn);
-                test(one, other).await;
-            },
-        )
+        with_test_database(|mut config| async move {
+            let other = PostgresPool::from_config(&config).unwrap();
+            config.pool_size = 1;
+            let one = PostgresPool::from_config(&config).unwrap();
+            let conn = other.get().await.unwrap();
+            conn.batch_execute("CREATE TABLE t (v text)").await.unwrap();
+            drop(conn);
+            test(one, other).await;
+        })
         .await;
     }
 

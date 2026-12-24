@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::crew::{Party, PartyKind, Turn};
-use crate::engine::{Deliver, Steer};
+use crate::engine::{Deliver, Engine, Steer};
 use crate::model::{text_enum, Origin, SessionState, SessionView};
 use crate::rooms::{BOSS_RUN_CEILING, MAX_HOPS, TURN_BUDGET};
 use crate::scope::scope_of;
@@ -396,6 +396,10 @@ pub struct LineMessage {
     /// sent it had read, or a ticket others wrote that it hands out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outside: Option<String>,
+    /// The person's phone its words came from, if one: they go in only as
+    /// that phone may send them then.
+    #[serde(skip)]
+    pub via: Option<Uuid>,
 }
 
 impl LineMessage {
@@ -405,6 +409,9 @@ impl LineMessage {
         Self {
             id: Uuid::new_v4(),
             at,
+            via: (from.kind == PartyKind::You)
+                .then(crate::phone::speaker)
+                .flatten(),
             from,
             to,
             asked: (kind == LineKind::Ask).then_some(Asked::Open),
@@ -479,6 +486,21 @@ impl LineMessage {
     /// ([`Send::Answer`]), not an ask of its own.
     pub fn answers_turn(&self) -> bool {
         self.kind == LineKind::Answer && self.in_reply_to.is_none()
+    }
+
+    /// Whether its session would do more with it than read it
+    /// ([`crate::engine::acts_on`]): only the person's own words go in as
+    /// they wrote them. Their answer to an ask is what its call returns, or
+    /// is told after Desk's words, so nothing it opens with is acted on; a
+    /// file it names is.
+    pub fn acts(&self) -> bool {
+        if marked(self) || self.to.kind != PartyKind::Session {
+            return false;
+        }
+        match (self.kind, self.in_reply_to) {
+            (LineKind::Answer, Some(_)) => crate::engine::attaches(&self.text),
+            _ => crate::engine::acts_on(self.to.engine.unwrap_or(Engine::Custom), &self.text),
+        }
     }
 
     /// Whether it still waits to go out.
@@ -1386,6 +1408,16 @@ pub fn is_delivery(prompt: &str) -> Option<String> {
         .then(|| mark.to_string())
 }
 
+/// What Claude Code says before a prompt Desk's plugin submitted.
+const PLUGIN_SENT: &str = "The desk plugin sent a message:";
+
+/// What was submitted as `prompt`, without what Claude Code says before one
+/// of Desk's plugin's, however often it is said there.
+pub fn submitted(prompt: &str) -> &str {
+    let prompt = prompt.trim();
+    prompt.strip_prefix(PLUGIN_SENT).map_or(prompt, submitted)
+}
+
 /// Which question a reply answers: its whole id, or the mark its message
 /// opens with (the first characters of its id), as the session read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1635,6 +1667,9 @@ fn render_raw(msg: &LineMessage, question: Option<&str>) -> String {
                 crate::crew::one_line(q, 160),
                 msg.text
             ),
+            (LineKind::Answer, None) if msg.in_reply_to.is_some() => {
+                format!("My answer to what you asked me earlier: {}", msg.text)
+            }
             _ => msg.text.clone(),
         };
     }

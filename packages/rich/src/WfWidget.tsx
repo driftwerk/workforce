@@ -5,7 +5,7 @@
 // sandbox. An app's table parts can have their rows picked or acted on. The
 // widget's header is the host's to draw.
 
-import { lazy, Suspense, useMemo, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
 
 import type { RichFeatures } from "./fence";
 import { RemoteImagesAsLinks } from "./host";
@@ -15,7 +15,7 @@ import { MAX_ROWS } from "./spec";
 import type { FeedFrame, WidgetPart, WidgetSpec } from "./widget";
 import { WfCustom } from "./WfCustom";
 import type { Picking } from "./WfPickTable";
-import { showPart, type BarShown, type ChipShown, type Shown, type StatShown } from "./widgetViews";
+import { MINUTE_MS, showPart, viewerZone, type AgendaDay, type BarShown, type ChipShown, type Shown, type StatShown } from "./widgetViews";
 
 const WfChart = lazy(() => retryImport(() => import("./WfChart")));
 const WfTable = lazy(() => retryImport(() => import("./WfTable")));
@@ -82,6 +82,40 @@ export function WfChips({ chips }: { chips: readonly ChipShown[] }) {
   );
 }
 
+export function WfAgenda({ days, next }: { days: readonly AgendaDay[]; next?: string }) {
+  return (
+    <div className="wf-agenda">
+      {next && <p className="wf-agenda-next">{next}</p>}
+      {days.map((day) => (
+        <section key={day.day} className="wf-agenda-day" aria-label={day.name}>
+          <div className="wf-agenda-day-name">{day.name}</div>
+          <ul className="wf-agenda-rows">
+            {day.rows.map((row, i) => (
+              <li key={i} className={row.past ? "wf-agenda-row is-past" : "wf-agenda-row"}>
+                <span className={row.colour === null ? "wf-agenda-dot" : `wf-agenda-dot series-${row.colour}`} aria-hidden="true" />
+                <span className="wf-agenda-time">{row.time}</span>
+                <span className="wf-agenda-title">{row.title}</span>
+                {row.label !== undefined && <span className="wf-agenda-label">{row.label}</span>}
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </div>
+  );
+}
+
+/** The time now, moving on each minute while `ticking`. */
+function useMinute(ticking: boolean): number {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!ticking) return;
+    const timer = setInterval(() => setNow(Date.now()), MINUTE_MS);
+    return () => clearInterval(timer);
+  }, [ticking]);
+  return now;
+}
+
 interface Around {
   part: WidgetPart;
   frames: Readonly<Record<string, FeedFrame | undefined>>;
@@ -106,6 +140,8 @@ function Drawn({ shown, around }: { shown: Shown; around: Around }) {
       return <WfBars bars={shown.bars} />;
     case "chips":
       return <WfChips chips={shown.chips} />;
+    case "agenda":
+      return <WfAgenda days={shown.days} next={shown.next} />;
     case "text":
       return (
         <div className="wf-widget-text">
@@ -144,7 +180,8 @@ const noteOf = (shown: Shown): string | undefined => ("note" in shown ? shown.no
 function Part(around: Around) {
   const { part, frames } = around;
   const frame = frames[part.feed];
-  const shown = useMemo(() => showPart(part.view, frame), [part.view, frame]);
+  const now = useMinute(part.view.kind === "agenda");
+  const shown = useMemo(() => showPart(part.view, frame, { now, zone: viewerZone() }), [part.view, frame, now]);
   const note = noteOf(shown);
   return (
     <section className={`wf-widget-part wf-widget-${part.view.kind}`} aria-label={part.title}>

@@ -151,6 +151,15 @@ impl PostgresPool {
         Ok(self.inner.get().await?)
     }
 
+    /// Closes a connection whose server didn't answer in time, and the idle
+    /// ones with it: they go to the same server, and one that went without a
+    /// word looks as good as any until it is asked something. What is in use
+    /// is left to whoever is using it.
+    pub fn abandon(&self, connection: deadpool_postgres::Object) {
+        drop(deadpool_postgres::Object::take(connection));
+        self.inner.retain(|_, _| false);
+    }
+
     /// Quick liveness check (`SELECT 1`). Used at hub startup to fail
     /// fast on a misconfigured connection rather than discovering it on
     /// the first store query.

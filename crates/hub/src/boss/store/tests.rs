@@ -260,6 +260,29 @@ pub(super) async fn conversations(store: &dyn BossStore) {
     assert!(store.rescope(Uuid::new_v4(), "main").await.is_err());
 }
 
+pub(super) async fn phones_in(store: &dyn BossStore) {
+    let c = conversation(store, &unique("the-person"), "main").await.id;
+    let phone = Uuid::new_v4();
+    let record = async |dedupe: &str, phone| {
+        let n = notice(c, NoticeKind::PersonElsewhere, dedupe);
+        let kept = workforce_desk::phone::speaking(phone, store.record(&n)).await;
+        kept.unwrap().unwrap()
+    };
+    let (theirs, said) = (
+        record("theirs", None).await,
+        record("said", Some(phone)).await,
+    );
+    let again = record("again", Some(phone)).await;
+    store.give(c, &[theirs], "c:1").await.unwrap();
+    assert!(store.phones_in(c).await.unwrap().is_empty());
+    store.give(c, &[said, again], "c:1").await.unwrap();
+    assert_eq!(store.phones_in(c).await.unwrap(), [phone], "once each");
+    store.settle(c, "c:1").await.unwrap();
+    assert!(store.phones_in(c).await.unwrap().is_empty(), "it is over");
+    store.release(c, None).await.unwrap();
+    assert!(store.phones_in(c).await.unwrap().is_empty());
+}
+
 pub(super) async fn heard(store: &dyn BossStore) {
     let person = unique("the-person");
     let c = conversation(store, &person, "main").await.id;
@@ -3066,6 +3089,7 @@ mod memory {
         slack_line,
         update_settings,
         heard,
+        phones_in,
         holds,
         roundups,
         owing_roundups,
@@ -3179,6 +3203,7 @@ mod postgres {
         slack_line,
         update_settings,
         heard,
+        phones_in,
         holds,
         roundups,
         owing_roundups,

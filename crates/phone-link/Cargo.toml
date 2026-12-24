@@ -21,6 +21,7 @@ snow = { version = "=0.10.3", default-features = false, features = [
     "use-getrandom",
 ] }
 thiserror = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true }
 zeroize = "1"
 

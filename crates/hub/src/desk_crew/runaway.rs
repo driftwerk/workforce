@@ -61,10 +61,11 @@ fn answer_of(item: &OpenItem, answer: &str) -> Option<Answer> {
         .map(|(_, a)| a)
 }
 
-/// Whether `answer` to `item` is the person's word on a runaway, which Desk
-/// acts on, never the boss.
-pub(super) fn answers(item: &OpenItem, answer: &str) -> bool {
-    answer_of(item, answer).is_some()
+/// Whether `answer` to `item`, the person's word on a runaway, resumes what
+/// was stopped; none when it is no such word, which Desk acts on and never
+/// the boss.
+pub(super) fn resumes(item: &OpenItem, answer: &str) -> Option<bool> {
+    answer_of(item, answer).map(|a| a == Answer::Resume)
 }
 
 /// The one line the person is asked when `work` is stopped.
@@ -204,7 +205,9 @@ mod tests {
         assert_eq!(answer_of(&item, " Leave it "), Some(Answer::Leave));
         assert_eq!(answer_of(&item, "Resume"), None);
         assert_eq!(answer_of(&ask(&key, &[RESUME]), LEAVE), None);
-        assert!(!answers(&ask("other", &[RESUME, LEAVE]), RESUME));
+        assert_eq!(resumes(&ask("other", &[RESUME, LEAVE]), RESUME), None);
+        assert_eq!(resumes(&item, RESUME), Some(true));
+        assert_eq!(resumes(&item, LEAVE), Some(false));
     }
 
     #[test]

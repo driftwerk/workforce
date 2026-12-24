@@ -54,6 +54,7 @@ export type WidgetView =
   | { kind: "text"; text: string }
   | { kind: "stages"; name: string; state: string; order?: string }
   | { kind: "flow"; from: string; to: string; label?: string; tone?: string }
+  | { kind: "agenda"; start: string; end?: string; title: string; all_day?: string; label?: string; colour?: string }
   | { kind: "custom"; html: string };
 
 export type WidgetViewKind = WidgetView["kind"];
@@ -67,6 +68,7 @@ export const WIDGET_VIEW_KINDS: readonly WidgetViewKind[] = [
   "text",
   "stages",
   "flow",
+  "agenda",
   "custom",
 ];
 
@@ -128,8 +130,9 @@ function readView(at: string, view: unknown): WidgetView {
     return refuse(`${at}: its view's kind must be one of ${WIDGET_VIEW_KINDS.join(", ")}`);
   }
   const kind = view.kind as WidgetViewKind;
+  const article = /^[aeiou]/.test(kind) ? "an" : "a";
   const column = (field: string): string =>
-    isKey(view[field]) ? (view[field] as string) : refuse(`${at}: a ${kind} view needs "${field}", the key of a column`);
+    isKey(view[field]) ? (view[field] as string) : refuse(`${at}: ${article} ${kind} view needs "${field}", the key of a column`);
   const maybeColumn = (field: string): string | undefined => {
     const v = view[field];
     if (v === undefined || v === null) return undefined;
@@ -154,6 +157,16 @@ function readView(at: string, view: unknown): WidgetView {
       return shaped({ kind, name: column("name"), state: column("state"), order: maybeColumn("order") });
     case "flow":
       return shaped({ kind, from: column("from"), to: column("to"), label: maybeColumn("label"), tone: maybeColumn("tone") });
+    case "agenda":
+      return shaped({
+        kind,
+        start: column("start"),
+        end: maybeColumn("end"),
+        title: column("title"),
+        all_day: maybeColumn("all_day"),
+        label: maybeColumn("label"),
+        colour: maybeColumn("colour"),
+      });
     case "custom": {
       const html = view.html;
       if (typeof html !== "string" || !html.trim()) return refuse(`${at}: a custom view needs its "html"`);
@@ -260,6 +273,8 @@ export function viewColumns(view: WidgetView): string[] {
       return named(view.name, view.state, view.order);
     case "flow":
       return named(view.from, view.to, view.label, view.tone);
+    case "agenda":
+      return named(view.start, view.title, view.end, view.all_day, view.label, view.colour);
     case "custom":
       return [];
   }

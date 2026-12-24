@@ -37,6 +37,9 @@ pub struct DeskStore {
     /// What the bosses that run as one conversation hear of what is
     /// recorded ([`crate::boss_notice`]), once the hub says.
     notices: OnceLock<Arc<dyn BossNotices>>,
+    /// Said to by every change here to a phone or what it may do, for the
+    /// phones connected through this copy of the hub.
+    pub(crate) phones: tokio::sync::watch::Sender<()>,
 }
 
 impl DeskStore {
@@ -49,6 +52,7 @@ impl DeskStore {
             pool,
             access_version: Default::default(),
             notices: OnceLock::new(),
+            phones: Default::default(),
         })
     }
 
@@ -66,6 +70,7 @@ impl DeskStore {
             pool,
             access_version: Default::default(),
             notices: OnceLock::new(),
+            phones: Default::default(),
         })
     }
 
@@ -79,6 +84,7 @@ impl DeskStore {
             pool,
             access_version: Default::default(),
             notices: OnceLock::new(),
+            phones: Default::default(),
         }
     }
 

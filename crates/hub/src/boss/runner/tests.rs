@@ -31,8 +31,6 @@ enum Turn {
     Stopped,
     Cut,
     Unrun,
-    /// Cut for going silent while the person's words waited on it.
-    Interrupted,
     /// Cut for going silent too long.
     Stalled,
 }
@@ -85,6 +83,8 @@ struct Fake {
     idle_compacts: Mutex<bool>,
     /// How long its sessions' turn ends settle.
     settle: Mutex<Duration>,
+    /// The phones that may not run things.
+    limited_phones: Mutex<HashSet<Uuid>>,
 }
 
 impl Fake {
@@ -113,6 +113,7 @@ impl Fake {
             compaction_gate: Notify::new(),
             idle_compacts: Mutex::new(false),
             settle: Mutex::new(Duration::ZERO),
+            limited_phones: Mutex::default(),
         })
     }
 
@@ -194,6 +195,11 @@ impl Hands for Fake {
         }
     }
 
+    async fn limited(&self, phones: HashSet<Uuid>) -> HashSet<Uuid> {
+        let limited = self.limited_phones.lock();
+        phones.intersection(&limited).copied().collect()
+    }
+
     async fn show(&self, _: &Conversation, given: &[Notice]) -> Result<()> {
         if *self.unshowable.lock() {
             return Err(eyre::eyre!("the DM is away"));
@@ -234,10 +240,6 @@ impl Hands for Fake {
             Turn::Stopped => Ended::Stopped,
             Turn::Cut => Ended::Cut,
             Turn::Unrun => Ended::Unrun,
-            Turn::Interrupted => {
-                self.follow_ups.lock().clear();
-                Ended::Interrupted
-            }
             Turn::Stalled => {
                 self.follow_ups.lock().clear();
                 Ended::Stalled
@@ -418,6 +420,45 @@ pub(super) async fn what_arrives_mid_run_goes_into_the_running_turn(store: Arc<d
         "no second turn: it was taken mid-run"
     );
     assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+}
+
+pub(super) async fn a_limited_phones_words_have_a_turn_of_their_own(store: Arc<dyn BossStore>) {
+    let phone = Uuid::new_v4();
+    for limited in [true, false] {
+        let fleet = Fleet::default();
+        let fake = Fake::new(&fleet, true, []);
+        if limited {
+            fake.limited_phones.lock().insert(phone);
+        }
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        let phoned = |text: &'static str| {
+            workforce_desk::phone::speaking(Some(phone), notice(store.as_ref(), &c, text))
+        };
+        notice(store.as_ref(), &c, "alpha at the computer").await;
+        phoned("bravo by phone").await;
+        notice(store.as_ref(), &c, "charlie at the computer").await;
+        fake.hold();
+        let task = begun(&r, &fake, &c).await;
+        phoned("delta by phone").await;
+        r.woken(c.id).await.unwrap();
+        let followed = fake.followed.lock().len();
+        fake.open();
+        task.await.unwrap();
+
+        let inputs = fake.inputs();
+        let holds = |input: &str, words: &[&str]| words.iter().all(|w| input.contains(w));
+        let computers = ["alpha at", "charlie at"];
+        assert!(holds(&inputs[0], &computers), "{inputs:?}");
+        assert_eq!(inputs[0].contains("bravo by"), !limited, "{inputs:?}");
+        assert_eq!(followed, usize::from(!limited));
+        assert_eq!(inputs.len(), 1 + usize::from(limited), "{inputs:?}");
+        if limited {
+            assert!(holds(&inputs[1], &["bravo by", "delta by"]), "{inputs:?}");
+            assert!(!computers.iter().any(|w| inputs[1].contains(w)));
+        }
+        assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+    }
 }
 
 pub(super) async fn a_codex_boss_is_given_what_came_mid_run_once_its_run_ends(
@@ -679,62 +720,32 @@ pub(super) async fn stop_pauses_and_keeps_the_notices_until_the_person_speaks(
         .is_none());
 }
 
-/// DW-979: a turn cut for going silent while the person's words waited
-/// tells them so where it answers them, and a fresh turn answers at once
-/// what the cut one was given, theirs among it: nothing is dropped or
-/// paused.
-pub(super) async fn a_silent_turn_cut_to_answer_says_so_and_a_fresh_turn_answers(
+/// DW-979: the person's words given to a turn mid-run, which it never got
+/// to before it stalled and was cut, are answered by the fresh turn.
+pub(super) async fn words_given_mid_run_to_a_stalled_turn_are_answered_by_the_next(
     store: Arc<dyn BossStore>,
 ) {
     let fleet = Fleet::default();
-    let fake = Fake::new(&fleet, true, [Turn::Interrupted]);
+    let fake = Fake::new(&fleet, true, [Turn::Stalled]);
     let r = runner(&store, &fake);
     let c = conversation(store.as_ref()).await;
     notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
     person(store.as_ref(), &c, "dm:m1", "are you there?").await;
     r.woken(c.id).await.unwrap();
+    assert_eq!(fake.followed.lock().len(), 1, "given mid-run");
+    fake.open();
+    task.await.unwrap();
 
     let inputs = fake.inputs();
-    assert_eq!(inputs.len(), 2, "a fresh turn ran at once");
-    assert!(inputs[1].contains("Ticket 1") && inputs[1].contains("are you there?"));
-    assert_eq!(
-        fake.said.lock().first().map(String::as_str),
-        Some(INTERRUPTED)
+    assert_eq!(inputs.len(), 2, "{inputs:?}");
+    assert!(
+        inputs[1].contains("are you there?") && inputs[1].contains("Ticket 1"),
+        "{}",
+        inputs[1]
     );
-    let now = store.conversation(c.id).await.unwrap().unwrap();
-    assert!(now.pause.is_none(), "{:?}", now.pause);
-    assert_eq!(now.failures, 0, "being cut to answer is no failure");
     assert!(store.pending(c.id, 10).await.unwrap().is_empty());
-}
-
-/// DW-979: the person's words given to a turn mid-run, which it never got
-/// to before it was cut for going silent, are answered by the fresh turn.
-pub(super) async fn words_given_mid_run_to_a_cut_turn_are_answered_by_the_next(
-    store: Arc<dyn BossStore>,
-) {
-    for cut in [Turn::Interrupted, Turn::Stalled] {
-        let fleet = Fleet::default();
-        let fake = Fake::new(&fleet, true, [cut]);
-        let r = runner(&store, &fake);
-        let c = conversation(store.as_ref()).await;
-        notice(store.as_ref(), &c, "Ticket 1 finished.").await;
-        fake.hold();
-        let task = begun(&r, &fake, &c).await;
-        person(store.as_ref(), &c, "dm:m1", "are you there?").await;
-        r.woken(c.id).await.unwrap();
-        assert_eq!(fake.followed.lock().len(), 1, "given mid-run");
-        fake.open();
-        task.await.unwrap();
-
-        let inputs = fake.inputs();
-        assert_eq!(inputs.len(), 2, "{inputs:?}");
-        assert!(
-            inputs[1].contains("are you there?") && inputs[1].contains("Ticket 1"),
-            "{}",
-            inputs[1]
-        );
-        assert!(store.pending(c.id, 10).await.unwrap().is_empty());
-    }
 }
 
 /// DW-979: a stalled turn is started again at once the first time, saying
@@ -1573,6 +1584,7 @@ contract!(
     a_context_started_over_is_given_the_channels_whole,
     notices_are_given_oldest_first_and_done_once_kept,
     what_arrives_mid_run_goes_into_the_running_turn,
+    a_limited_phones_words_have_a_turn_of_their_own,
     a_codex_boss_is_given_what_came_mid_run_once_its_run_ends,
     a_cancelled_runner_begins_no_turn_and_leaves_its_notices_to_the_next,
     two_replicas_run_one_turn_and_give_no_notice_twice,
@@ -1581,8 +1593,7 @@ contract!(
     a_reply_before_a_follow_up_was_taken_is_none_to_it,
     each_round_shows_what_it_gives_before_the_boss_has_it,
     stop_pauses_and_keeps_the_notices_until_the_person_speaks,
-    a_silent_turn_cut_to_answer_says_so_and_a_fresh_turn_answers,
-    words_given_mid_run_to_a_cut_turn_are_answered_by_the_next,
+    words_given_mid_run_to_a_stalled_turn_are_answered_by_the_next,
     a_stalled_turn_starts_again_then_backs_off_and_nothing_is_dropped,
     writing_to_a_failing_conversation_tries_again_now,
     the_list_is_given_again_after_a_compaction_only,

@@ -20,6 +20,7 @@ use workforce_common::session::{
 };
 use workforce_common::trust::TrustLevel;
 use workforce_desk::attachments::MAX_PER_MESSAGE;
+use workforce_desk::phone::speaker;
 
 use super::store::{Conversation, NewNotice, NoticeKind, PauseWhy};
 use super::{conversation, notices, Bosses};
@@ -412,11 +413,20 @@ pub(crate) async fn spoke_after(
         crew.dm_sent(&c.key.agent);
     }
     let said = words.text;
-    let new = take_after(bosses, sessions, c, words, waited).await.map_err(|e| {
+    // Lifting what holds a boss back runs work: a phone's word does only
+    // while that phone may.
+    let lets = match (speaker(), crew) {
+        (None, _) => true,
+        (Some(phone), Some(crew)) => crew.phone_runs(phone).await == Ok(true),
+        (Some(_), None) => false,
+    };
+    let new = take_after(bosses, sessions, c, words, waited, lets).await.map_err(|e| {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's message to their boss wasn't kept");
         UNKEPT.to_string()
     })?;
-    let limits = crew.and_then(CrewHub::conversation_limits).filter(|_| new);
+    let limits = crew
+        .and_then(CrewHub::conversation_limits)
+        .filter(|_| new && lets);
     if let Some(limits) = limits {
         match limits.person_wrote(&c.key, said).await {
             Ok(Some(id)) => bosses.bus.kick(id).await,
@@ -437,21 +447,22 @@ pub(crate) async fn take(
     c: &Conversation,
     words: Words<'_>,
 ) -> Result<bool> {
-    take_after(bosses, sessions, c, words, Waited::default()).await
+    take_after(bosses, sessions, c, words, Waited::default(), true).await
 }
 
 /// Gives `words` to `c`: their message kept in its DM and its archive
 /// unless there already, so the files a running turn hears of can be
 /// opened, then its `person` notice recorded, and `c` woken; the
-/// first time either is new, their Stop is lifted. Given again, nothing is
-/// kept twice, and a Stop put on since stays. Whether they were
-/// new, or were being given before (`waited`).
+/// first time either is new, their Stop is lifted when they may let work go
+/// on (`lets`). Given again, nothing is kept twice, and a Stop put on since
+/// stays. Whether they were new, or were being given before (`waited`).
 async fn take_after(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
     c: &Conversation,
     words: Words<'_>,
     waited: Waited,
+    lets: bool,
 ) -> Result<bool> {
     let on = match words.via {
         Via::Thread(parent) if parent != words.id => {
@@ -473,7 +484,7 @@ async fn take_after(
     }
     let noticed = bosses.store.record(&heard).await?.is_some();
     let new = noticed || shown || waited.again;
-    match new {
+    match new && lets {
         true => match waited.since {
             Some(at) => conversation::person_spoke_at(bosses, c, at).await?,
             None => conversation::person_spoke(bosses, c).await?,

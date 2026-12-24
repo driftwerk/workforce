@@ -35,6 +35,9 @@ const MAX_LINE: usize = 32 * 1024 * 1024;
 const WHILE_WORKING: Duration = Duration::from_secs(60);
 /// How long new spend waits to be announced, so a burst is one event.
 const TELL_EVERY: Duration = Duration::from_secs(2);
+/// How often what phones may no longer send is withdrawn, for a change made
+/// through another copy of the hub.
+const PHONES_EVERY: Duration = Duration::from_secs(60);
 
 /// What the worker does next.
 pub(super) enum Job {
@@ -475,6 +478,8 @@ impl Desk {
         }
         let mut tell = tokio::time::interval(TELL_EVERY);
         let mut sweep = tokio::time::interval(super::memory::SWEEP_EVERY);
+        let mut phones = tokio::time::interval(PHONES_EVERY);
+        phones.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut measure = tokio::time::interval(super::memory_index::MEASURE_EVERY);
         loop {
             tokio::select! {
@@ -486,6 +491,11 @@ impl Desk {
                     self.sweep_memory().await;
                     if let Err(e) = self.0.store.phone_offers_sweep().await {
                         tracing::warn!(error = format!("{e:#}"), "couldn't clear expired offers to pair a phone");
+                    }
+                }
+                _ = phones.tick() => {
+                    if let Err(e) = self.line_phones_changed().await {
+                        tracing::warn!(error = format!("{e:#}"), "couldn't withdraw what phones may no longer send");
                     }
                 }
                 _ = measure.tick() => self.measure_memory().await,

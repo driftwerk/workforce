@@ -24,7 +24,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde_json::json;
+use serde_json::{json, Value};
 use tracing::warn;
 use workforce_agent::runner::{CURRENT_SESSION_KEY, CURRENT_USER_ID};
 use workforce_agent::tools::computer::Decision;
@@ -139,6 +139,17 @@ pub fn judge_acts_fully_with(judge: UnboundJudge) -> bool {
 /// installed. With none installed, it doesn't.
 fn acts_fully_now(agent: &str) -> bool {
     ACTS_FULLY.get().is_some_and(|judge| judge(agent))
+}
+
+/// Why an agent's call of a tool isn't made in the turn in scope, whatever
+/// its settings let it.
+pub type Withholder = Box<dyn Fn(&str, &str, &Value) -> Option<String> + Send + Sync>;
+
+static WITHHOLDER: std::sync::OnceLock<Withholder> = std::sync::OnceLock::new();
+
+/// Installs what withholds calls, once, when Desk starts.
+pub fn withhold_with(withholder: Withholder) -> bool {
+    WITHHOLDER.set(withholder).is_ok()
 }
 
 /// Whether an identity is the person whose Desk this is: the only one whose
@@ -815,6 +826,12 @@ fn books_connector(tool: &str) -> Option<&str> {
 }
 
 impl ComputerGate for HubComputerGate {
+    fn withholds(&self, tool: &str, input: &Value) -> Option<String> {
+        WITHHOLDER
+            .get()
+            .and_then(|withholds| withholds(&self.policy.agent, tool, input))
+    }
+
     fn decides(&self, tool: &str) -> bool {
         match namespace(tool) {
             Some(Namespace::Computer) => true,

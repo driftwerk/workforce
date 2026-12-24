@@ -185,15 +185,16 @@ impl PostgresBossStore {
 }
 
 /// Records `notice` on `client`, inside the caller's transaction when it is
-/// one, so a notice commits with the change it reports.
+/// one, so a notice commits with the change it reports. It is from the phone
+/// speaking ([`workforce_desk::phone::speaker`]), when one is.
 pub async fn record_in(
     client: &(impl GenericClient + Sync),
     notice: &NewNotice,
 ) -> Result<Option<i64>> {
     Ok(client
         .query_opt(
-            "INSERT INTO boss.inbox (conversation, kind, source, about, dedupe, text, at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+            "INSERT INTO boss.inbox (conversation, kind, source, about, dedupe, text, at, phone) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
              ON CONFLICT (conversation, dedupe) DO NOTHING RETURNING seq",
             &[
                 &notice.conversation,
@@ -203,6 +204,7 @@ pub async fn record_in(
                 &notice.dedupe,
                 &workforce_common::financial::masked_text(&notice.text),
                 &notice.at,
+                &workforce_desk::phone::speaker(),
             ],
         )
         .await?
@@ -322,6 +324,7 @@ fn notice_of(row: &Row) -> Result<Notice> {
         waited_at: row.try_get("waited_at")?,
         wait_claimed_at: row.try_get("wait_claimed_at")?,
         ended_well: row.try_get("ended_well")?,
+        phone: row.try_get("phone")?,
     })
 }
 
@@ -1091,6 +1094,17 @@ impl BossStore for PostgresBossStore {
             .await?;
         given.sort_unstable();
         Ok(given)
+    }
+
+    async fn phones_in(&self, conversation: Uuid) -> Result<Vec<Uuid>> {
+        self.many(
+            "SELECT DISTINCT phone FROM inbox \
+             WHERE conversation = $1 AND phone IS NOT NULL AND given_turn IN \
+             (SELECT given_turn FROM inbox WHERE conversation = $1 AND state = 'given')",
+            &[&conversation],
+            |row| Ok(row.try_get(0)?),
+        )
+        .await
     }
 
     async fn settle(&self, conversation: Uuid, turn: &str) -> Result<u64> {

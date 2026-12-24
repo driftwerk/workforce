@@ -3775,6 +3775,13 @@ async fn handle_ws(
                                         let service = Arc::clone(&service);
                                         let (desk, stamp) = (desk.clone(), stamp.clone());
                                         let ran = content.clone();
+                                        let quick = desk.as_ref().map(|desk| {
+                                            crate::quick_reply::QuickTo::at(
+                                                Arc::clone(&service),
+                                                session_owner,
+                                                desk.target.clone(),
+                                            )
+                                        });
                                         tokio::spawn(async move {
                                             let forward = {
                                                 let (tx, sid) = (tx.clone(), sid.clone());
@@ -3792,7 +3799,7 @@ async fn handle_ws(
                                                 }
                                             };
                                             let conducted = crate::live_turns::conduct(
-                                                &mut live, &service, progress, forward,
+                                                &mut live, &service, progress, forward, quick,
                                             )
                                             .await;
                                             let end = desk.as_ref().map(|desk| {
@@ -5344,11 +5351,7 @@ async fn chat_handler(
     if let Some(refusal) =
         rest_chat_refusal(&state, agent_id, &service, &caller, &req.message).await
     {
-        let (status, said) = match refusal {
-            RestChatRefusal::Denied(said) => (StatusCode::FORBIDDEN, said),
-            RestChatRefusal::OutOfScope(said) => (StatusCode::UNPROCESSABLE_ENTITY, said),
-        };
-        return Err((status, Json(serde_json::json!({ "error": said }))).into_response());
+        return Err(refusal.into_response());
     }
     let channel = req.channel.as_deref().unwrap_or("rest");
     // A Desk group's boss conversation is talked in only once its link
@@ -5480,17 +5483,27 @@ fn rest_chat_trust(state: &GatewayState, caller: &CallerContext) -> TrustLevel {
 
 /// Why a REST chat message is turned away before it reaches the agent, and
 /// what its sender is told.
-enum RestChatRefusal {
+pub(crate) enum RestChatRefusal {
     /// The agent's access policy does not admit the sender.
     Denied(String),
     /// The agent's scope filter turned this message away.
     OutOfScope(String),
 }
 
+impl IntoResponse for RestChatRefusal {
+    fn into_response(self) -> axum::response::Response {
+        let (status, said) = match self {
+            Self::Denied(said) => (StatusCode::FORBIDDEN, said),
+            Self::OutOfScope(said) => (StatusCode::UNPROCESSABLE_ENTITY, said),
+        };
+        (status, Json(serde_json::json!({ "error": said }))).into_response()
+    }
+}
+
 /// Why `caller` may not put `message` to the agent `agent_id` over REST, if
 /// they may not: the agent's access policy and its scope filter, as the
 /// WebSocket path applies them.
-async fn rest_chat_refusal(
+pub(crate) async fn rest_chat_refusal(
     state: &GatewayState,
     agent_id: &str,
     service: &Arc<crate::serve::AgentService>,
@@ -5668,7 +5681,23 @@ async fn list_agents(
     // filter hid every agent. `resolve_caller_context` is the same resolver
     // the chat ingress and session endpoints use, and it populates `device_id`.
     let caller = resolve_caller_context(&state, &headers, query.token.as_deref()).await;
+    agents_seen_by(&state, caller).await
+}
 
+/// [`list_agents`] on the routes built for a phone: those its person sees,
+/// whatever the request carries.
+#[cfg(feature = "postgres")]
+pub(crate) async fn list_phone_agents(
+    State((state, phone)): State<(Arc<GatewayState>, workforce_desk::phone::Phone)>,
+) -> Result<Json<workforce_gateway_client::AgentsResponse>, StatusCode> {
+    let caller = crate::desk_phones::phone_caller(&phone).await;
+    agents_seen_by(&state, caller).await
+}
+
+async fn agents_seen_by(
+    state: &Arc<GatewayState>,
+    caller: CallerContext,
+) -> Result<Json<workforce_gateway_client::AgentsResponse>, StatusCode> {
     // A rejected or uncheckable credential must not degrade to the anonymous
     // empty roster — HTTP 200 `{"agents": []}` is indistinguishable from
     // "connected, nothing configured" to the iOS app, which is exactly how a
@@ -5681,8 +5710,8 @@ async fn list_agents(
     }
 
     let person = caller_person(&caller);
-    let viewer = AgentViewer::new(&state, caller);
-    let faces = picture_faces(&state).await;
+    let viewer = AgentViewer::new(state, caller);
+    let faces = picture_faces(state).await;
 
     let mut agents = Vec::new();
     for id in state.registry.agent_ids() {
