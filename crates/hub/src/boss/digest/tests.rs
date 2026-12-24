@@ -359,9 +359,12 @@ impl Carding for Silent {
 async fn what_its_facts_say_fails_reaches_main_without_waiting_on_the_light_model() {
     let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
     let sessions = InMemorySessionStore::new();
+    let dm = sessions
+        .get_or_create(DESK_CHANNEL, "kingsley", "desk")
+        .unwrap();
     let store = Arc::clone(&bosses.store);
     let main = store
-        .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
+        .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", "kingsley"))
         .await
         .unwrap();
     let watch = channels::keep_watch(&bosses, &sessions, &main)
