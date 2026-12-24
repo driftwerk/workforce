@@ -609,7 +609,7 @@ pub(crate) async fn link_existing_device(
         if !held_as(&target, &kind, device_id) {
             return Err(format!(
                 "device '{device_id}' is already linked to identity {owner} as another kind \
-                 of device; revoke it and pair it again to connect it as {kind}"
+                 of device; pair it again to connect it as {kind}"
             ));
         }
         if target
@@ -983,6 +983,29 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_device_held_as_two_kinds_is_one_once_paired_again() {
+        let (pairing, store) = (pairing(), SqliteIdentityStore::in_memory().unwrap());
+        let kings = person(&store, "kings@example.com");
+        let pair = async || {
+            let code = request(&pairing, None, Some("ios_device"), Some("client-1")).await;
+            approve_and_link(&pairing, Some(&store), &code, "self", signed_in(kings.id))
+                .await
+                .unwrap()
+                .device
+                .id
+        };
+        let device = pair().await;
+        let mut both = store.get_by_id(kings.id).unwrap().unwrap();
+        both.link_id(device_link_key("desktop_device", &device), device.as_str());
+        store.update(&both).unwrap();
+
+        assert_eq!(pair().await, device, "a re-pair keeps the device id");
+        assert!(holds(&store, &kings, "ios_device", &device));
+        assert!(!holds(&store, &kings, "desktop_device", &device));
+        assert!(!is_desktop_device(&store, &device));
     }
 
     #[tokio::test]
