@@ -543,7 +543,7 @@ mod tests {
         assert_eq!(cards().len(), 3, "another action is another batch");
         let elsewhere = asked("r6", "ledger.entry_update");
         assert!(!ask(&service, &store, &elsewhere, Some("p1"), Place::Floor).await);
-        assert_eq!(cards().len(), 3, "the Floor alone posts nothing");
+        assert_eq!(cards().len(), 3, "Desk's needs alone post nothing");
         let floored = store.get("r6").unwrap().unwrap();
         assert!(floored.batch.is_some_and(|b| b != batch.id));
         assert_eq!(floored.card, None);
@@ -555,7 +555,7 @@ mod tests {
                 .map(|t| t.approver_id)
                 .collect::<Vec<_>>(),
             ["p1"],
-            "asked on the Floor alone, it is still theirs to answer"
+            "asked in Desk's needs alone, it is still theirs to answer"
         );
         let unasked = asked("r7", "ledger.entry_update");
         assert!(!ask(&service, &store, &unasked, None, place()).await);

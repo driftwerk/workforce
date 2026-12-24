@@ -1406,7 +1406,7 @@ async fn what_happens_together_is_one_check_in_and_the_day_has_a_cap() {
         assert!(first.prompt.contains("acme-web") && first.prompt.contains("workforce-e7"), "{}", first.prompt);
         let s = session_party("dw-676");
         d.note(Event::new(Kind::Finished, s.clone(), Some(s), "finished · merged"));
-        let told = eventually("the pause on the Floor", async || {
+        let told = eventually("the pause in the activity", async || {
             let page = d.activity(Filter::Manager, None, 10).await.unwrap();
             page.events.into_iter().find(|e| e.kind == Kind::Quiet)
         })
@@ -1454,7 +1454,7 @@ async fn past_the_hours_check_ins_what_happens_waits_for_the_next() {
         .await;
         let dw = session_party("dw-676");
         d.note(Event::new(Kind::Finished, dw.clone(), Some(dw), "finished · merged"));
-        let told = eventually("the pause on the Floor", async || {
+        let told = eventually("the pause in the activity", async || {
             let page = d.activity(Filter::Manager, None, 10).await.unwrap();
             page.events.into_iter().find(|e| e.kind == Kind::Quiet)
         })
@@ -3750,7 +3750,7 @@ async fn the_overseer_answers_a_sessions_routine_question_and_gives_the_person_t
             .await
             .unwrap();
         let ask: uuid::Uuid = serde_json::from_value(pushing["id"].clone()).unwrap();
-        let need = eventually("the Floor's need", async || {
+        let need = eventually("the line's need", async || {
             d.line_needs().into_iter().find(|n| n.id == format!("line:{ask}"))
         })
         .await;
@@ -7323,7 +7323,7 @@ async fn a_wedged_mind_is_waited_for_only_so_long() {
         assert_eq!(out, 3, "it went on without the mind");
         assert!(started.elapsed() >= Duration::from_millis(300));
         // Said where the person looks, not only in the log, by the boss.
-        let told = eventually("the bound on the Floor", async || {
+        let told = eventually("the bound in the activity", async || {
             let page = d.activity(Filter::Manager, None, 10).await.unwrap();
             page.events.into_iter().find(|e| e.kind == Kind::Quiet)
         })

@@ -359,7 +359,7 @@ async fn a_spent_metered_day_is_raised_from_its_card_and_held_at_once() {
                 })
                 .count()
         };
-        eventually("the spent day on the Floor", async || {
+        eventually("the spent day in the activity", async || {
             let page = d
                 .activity(workforce_desk::crew::Filter::All, None, 50)
                 .await

@@ -711,7 +711,7 @@ impl Signals {
         let mut tally = Tally::default();
         for name in &who.names {
             let (turns, readings) = crate::floor::held(name).await?;
-            for (what, count) in [("turns on the floor", turns), ("plan readings", readings)] {
+            for (what, count) in [("turns in Desk's log", turns), ("plan readings", readings)] {
                 if count > 0 {
                     tally.absorb(Tally {
                         count: usize::try_from(count).unwrap_or_default(),

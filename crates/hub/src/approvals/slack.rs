@@ -1070,7 +1070,7 @@ mod tests {
         );
         assert!(
             store.get("r2").unwrap().unwrap().batch.is_some(),
-            "asked outside Desk, it is still batched for the Floor"
+            "asked outside Desk, it is still batched for Needs you"
         );
     }
 
@@ -1256,7 +1256,7 @@ mod tests {
                 .map(|t| t.approver_id)
                 .collect::<Vec<_>>(),
             std::slice::from_ref(&person),
-            "it waits on their Floor"
+            "it waits in their Needs you"
         );
     }
 

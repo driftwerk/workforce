@@ -482,7 +482,7 @@ pub enum Whose {
     Plan,
 }
 
-/// What the Floor says of a hold: the ask, and what each answer does.
+/// What the Unread page says of a hold: the ask, and what each answer does.
 pub fn need_text(name: &str, whose: Whose, level: &Level) -> Option<(String, String)> {
     need_text_for(name, whose, level, None)
 }

@@ -3132,7 +3132,7 @@ async fn a_stopped_session_is_one_need_of_the_persons_until_they_speak_to_it() {
                 }
             }
         }
-        assert_eq!(resumed, 2, "each lift is said, so the Floor reads it gone");
+        assert_eq!(resumed, 2, "each lift is said, so Needs you reads it gone");
         tell_you(&d, s.id, "going on").await.unwrap();
     })
     .await;

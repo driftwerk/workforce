@@ -130,7 +130,7 @@ Owned by the local hub (`[desk] enabled` kill switch, off by default), not by th
   and in-flight tool calls; scrollback comes back from the transcript, not the PTY.
 - **Adopt sessions Desk didn't start**: `claude agents --json` (verified 10/27, CLI 2.1.310) lists
   every live CC session on the machine, interactive in any terminal and `--bg`, with `pid`,
-  `cwd`, `sessionId`, `name`, `status` busy/idle. Desk polls it, shows them on the Floor
+  `cwd`, `sessionId`, `name`, `status` busy/idle. Desk polls it, shows them in the sidebar
   read-only (state from transcript tail), and records them in the registry, so iTerm sessions
   are restorable too (restored into Desk). Codex: `~/.codex/sessions` rollouts.
 - **"What is each one doing"**: per session card = goal note (user-set at start, editable),
@@ -390,7 +390,7 @@ Repo: new `driftwerk/workforce-desk`, depending on workforce-public via pinned g
 - **CC replies**: the Stop hook fires before the transcript holds the reply; the card uses
   the hook's `last_assistant_message`.
 - **Approvals**: default `desk` (hook held up to `approval_timeout_secs`, answered from the
-  card/Floor/tools; on timeout the TUI asks); per session `terminal` answers at once.
+  card/Needs you/tools; on timeout the TUI asks); per session `terminal` answers at once.
 - **Agent tools**: `desk.sessions/start/prompt/read/wait/approve/stop`, `ShellExec` class.
   `desk.prompt` types into the live TUI (bracketed paste + Enter).
 - **Rooms routing** runs in the app (it holds every hub's device token): each member gets its
