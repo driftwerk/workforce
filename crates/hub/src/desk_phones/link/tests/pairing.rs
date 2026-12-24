@@ -396,6 +396,7 @@ async fn a_code_is_refused_for_a_reason_the_person_can_act_on() {
                 refused(world.pairing(desk()), json!({})).await,
                 (409, as_code("keys_lost"))
             );
+            assert_eq!(vault.get(DESK_PHONE_KEYS).as_deref(), lost, "left as it is");
             let settings = world.settings(desk());
             let again = json!({ "startAgain": true });
             let (status, offer) = ask(&settings, "POST", OFFERS, again).await;
