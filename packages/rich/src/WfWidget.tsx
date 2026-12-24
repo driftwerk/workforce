@@ -1,8 +1,9 @@
 // A Library widget's parts, each its feed's frame drawn by its view in the
 // host's theme. Stats, bars, chips and text are drawn here, a remote image in
 // a feed's text only ever as a link; charts, tables and diagrams by the rich
-// blocks' own renderers, loaded as they are needed. The widget's header is
-// the host's to draw.
+// blocks' own renderers, loaded as they are needed, and custom code in its
+// sandbox. An app's table parts can have their rows picked or acted on. The
+// widget's header is the host's to draw.
 
 import { lazy, Suspense, useMemo, type ReactNode } from "react";
 
@@ -12,11 +13,14 @@ import { retryImport } from "./lazyRetry";
 import { RichMarkdown } from "./RichMarkdown";
 import { MAX_ROWS } from "./spec";
 import type { FeedFrame, WidgetPart, WidgetSpec } from "./widget";
+import { WfCustom } from "./WfCustom";
+import type { Picking } from "./WfPickTable";
 import { showPart, type BarShown, type ChipShown, type Shown, type StatShown } from "./widgetViews";
 
 const WfChart = lazy(() => retryImport(() => import("./WfChart")));
 const WfTable = lazy(() => retryImport(() => import("./WfTable")));
 const WfDiagram = lazy(() => retryImport(() => import("./WfDiagram")));
+const WfPickTable = lazy(() => retryImport(() => import("./WfPickTable")));
 
 const NO_BLOCKS: RichFeatures = {
   tables: false,
@@ -78,7 +82,13 @@ export function WfChips({ chips }: { chips: readonly ChipShown[] }) {
   );
 }
 
-function Drawn({ shown }: { shown: Shown }) {
+interface Around {
+  part: WidgetPart;
+  frames: Readonly<Record<string, FeedFrame | undefined>>;
+  picking?: Picking;
+}
+
+function Drawn({ shown, around }: { shown: Shown; around: Around }) {
   switch (shown.kind) {
     case "waiting":
       return <Loading label="Waiting for its data…" />;
@@ -87,7 +97,7 @@ function Drawn({ shown }: { shown: Shown }) {
     case "empty":
       return <Note>Its feed has nothing to show right now.</Note>;
     case "custom":
-      return <Note>This part is made with custom code, which this version of Desk doesn’t draw yet.</Note>;
+      return <WfCustom html={shown.html} frames={around.frames} title={around.part.title} />;
     case "broken":
       return <Note>This part can’t be drawn: {shown.error}.</Note>;
     case "stat":
@@ -113,7 +123,11 @@ function Drawn({ shown }: { shown: Shown }) {
     case "table":
       return (
         <Suspense fallback={<Loading label="Preparing table…" />}>
-          <WfTable spec={shown.spec} />
+          {around.picking ? (
+            <WfPickTable spec={shown.spec} picking={around.picking} />
+          ) : (
+            <WfTable spec={shown.spec} />
+          )}
         </Suspense>
       );
     case "diagram":
@@ -127,13 +141,15 @@ function Drawn({ shown }: { shown: Shown }) {
 
 const noteOf = (shown: Shown): string | undefined => ("note" in shown ? shown.note : undefined);
 
-function Part({ part, frame }: { part: WidgetPart; frame: FeedFrame | undefined }) {
+function Part(around: Around) {
+  const { part, frames } = around;
+  const frame = frames[part.feed];
   const shown = useMemo(() => showPart(part.view, frame), [part.view, frame]);
   const note = noteOf(shown);
   return (
     <section className={`wf-widget-part wf-widget-${part.view.kind}`} aria-label={part.title}>
       {part.title && <div className="wf-widget-part-title">{part.title}</div>}
-      <Drawn shown={shown} />
+      <Drawn shown={shown} around={around} />
       {note && <Note>{note}</Note>}
       {frame?.cut && <Note>Showing the first {MAX_ROWS.toLocaleString("en-GB")} rows.</Note>}
     </section>
@@ -141,18 +157,21 @@ function Part({ part, frame }: { part: WidgetPart; frame: FeedFrame | undefined 
 }
 
 /** `spec`'s parts, each drawn from its feed's frame in `frames` (by feed id),
- *  or saying why it can't be yet. */
+ *  or saying why it can't be yet; a table part in `picks` (by its place,
+ *  counted from 0) with its rows to pick or act on. */
 export function WfWidget({
   spec,
   frames,
+  picks,
 }: {
   spec: WidgetSpec;
   frames: Readonly<Record<string, FeedFrame | undefined>>;
+  picks?: Readonly<Record<number, Picking | undefined>>;
 }) {
   return (
     <div className="wf-widget">
       {spec.parts.map((part, i) => (
-        <Part key={i} part={part} frame={frames[part.feed]} />
+        <Part key={i} part={part} frames={frames} picking={picks?.[i]} />
       ))}
     </div>
   );

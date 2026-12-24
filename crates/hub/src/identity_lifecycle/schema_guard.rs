@@ -353,6 +353,9 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     // A sign-in to one of those connections, under way: it goes with them.
     ("desk", "connection_flows", "person", By(C::Vault)),
     ("desk", "sync_hubs", "person", By(C::Vault)),
+    ("desk", "desk_phones", "person", By(C::DeskPhones)),
+    ("desk", "desk_phone_pairings", "person", By(C::DeskPhones)),
+    ("desk", "desk_phone_switches", "person", By(C::DeskPhones)),
     (
         "desk",
         "engine_account_identities",
@@ -566,6 +569,7 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     ("hub", "items", "identity_id", By(C::Memories)),
     ("hub", "entries", "owner", By(C::Library)),
     ("hub", "feed_watches", "person", By(C::Library)),
+    ("hub", "action_log", "owner", By(C::Library)),
     ("hub", "dashboards", "owner", By(C::Library)),
     ("hub", "dashboards_started", "owner", By(C::Library)),
     ("hub", "calendars", "owner", By(C::Calendars)),

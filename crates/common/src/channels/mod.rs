@@ -396,6 +396,18 @@ pub struct ChannelCapabilities {
     pub channel_info: bool,
 }
 
+/// A file attached to a message, as its platform describes it: enough for
+/// any hub connected to that platform to fetch it, never its content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedFile {
+    pub id: String,
+    pub name: String,
+    pub mimetype: String,
+    pub size: u64,
+    /// Where it downloads from, when the platform gave it a copy to.
+    pub url: Option<String>,
+}
+
 /// Trait for messaging platform channel surfaces.
 ///
 /// Each platform integration implements this trait to provide
@@ -424,6 +436,21 @@ pub trait ChannelSurface: Send + Sync {
     async fn send_message(&self, _message: &OutboundMessage) -> Result<SentMessage> {
         Err(eyre::eyre!(
             "send_message not supported on {}",
+            self.platform()
+        ))
+    }
+
+    /// Fetches `file`, sent to the agent `agent_id` by the person `user_id`:
+    /// it, or what to say in its place.
+    async fn fetch_shared(
+        &self,
+        file: &SharedFile,
+        _agent_id: &str,
+        _user_id: &str,
+    ) -> std::result::Result<crate::session::SessionAttachment, String> {
+        Err(format!(
+            "The person attached {:?}, which can't be fetched from {}.",
+            file.name,
             self.platform()
         ))
     }

@@ -177,6 +177,7 @@ All are the person's own and merged in `desk_driver::mount` through `hardened`. 
 - `POST /api/desk/agent-talks/{id}/stop` and `/resume`.
 - `GET /api/desk/agent-grants`: the person's pairs, each with what they talked about (the purposes of its last three talks) and when they last talked.
 - `DELETE /api/desk/agent-grants/{id}`: revoke, or remove a once grant. Stops that pair's open talks.
+- `POST /api/desk/agent-grants/{id}/restore`: Settings' Undo, within 10 minutes of a revoke (`RESTORE_WITHIN`). The grant is active again as it was, unless its date has passed or the pair has been allowed anew since (422, in words). The talks the revoke stopped stay stopped.
 - `GET|PUT /api/desk/agent-talks/settings`.
 
 Every change sends `DeskSignal::Talks` ("talks_changed", feature `desk.talks`, personal) to the person's links on every replica. The hello declares `desk.talks` when the store is installed.
@@ -232,6 +233,7 @@ When a reply is kept:
   - `asking`: "<agent> wants to talk to <peer> on <hub>", with the purpose, what it will share (the shares), what it won't share (fixed text: other chats, files and memory; keys and sign-ins; other workspaces), and Allow once / Allow for this pair / No.
   - When the hub isn't linked yet, Allow first links it through the existing native mint-and-keep (`hub_io` `MINT_PATH`, `PUT /api/desk/sync-hubs/{id}`), then decides. A hub Desk isn't paired to offers only No, and says why.
   - After a choice the card folds to one line (screen A, right).
+- **Needs you.** Each `asking` talk is also a hub Needs you item (key `agent-talk:_<id>`, source Agents), decided only by Allow once / Allow for this pair / No as the person, like approvals and plans (DW-972 §6). `sync_approvals` keeps it in step from Postgres on every look and whenever the person decides, so 2+ replicas open it once; it closes saying what came of the request. While Needs you carries Agents the request's DM line is posted quiet, so the item's popup is the one alert. A boss's own request is the item's anchor; another agent's gets the item's card in its boss's DM. Allowing from Needs you needs the hub linked already; otherwise it says to allow it on the card, which links first. Desk draws the item with the talk's card.
 - **The thread card** (screen B) is the same row once the talk is open: a fold-out with the last three messages, the working line, Open full view and Stop.
 - **The full view** shows both sides, every message, what was shared, the live working line, Stop / Let them carry on, and a box to step in ("What you write here goes to both Desk and <peer>, marked as from you").
 - **Settings → Agents** (screen C): "Agents Desk may talk to" from `GET /api/desk/agent-grants`, with each pair's scope, what they talk about and when they last talked, plus Revoke / Remove / Undo. Below it are the settings (§1.3). Desk keeps `own_hubs` as the person's machines' hubs.
