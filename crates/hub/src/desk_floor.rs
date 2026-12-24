@@ -819,7 +819,7 @@ fn floor_caller(
 }
 
 /// The floor as one person reads it, for what the Library's built-in feeds
-/// show of it: the same reads, and the same scope, as the Floor's own.
+/// show of it: the same reads, and the same scope, as `/api/desk/floor`'s.
 pub(crate) struct PersonFloor<'a> {
     state: &'a GatewayState,
     sources: Sources,
@@ -843,7 +843,7 @@ impl<'a> PersonFloor<'a> {
         })
     }
 
-    /// What runs now, as the Floor shows it.
+    /// What runs now, for the Sessions feed.
     pub(crate) async fn working(&self, now: DateTime<Utc>) -> eyre::Result<Vec<floor::Work>> {
         Ok(
             view_of(self.state, &self.sources, &self.caller, now - RECENT, now)
@@ -857,13 +857,13 @@ impl<'a> PersonFloor<'a> {
         open_needs(self.state, &self.sources, &self.caller).await
     }
 
-    /// Their plans' usage, as the Floor's plan cards read it.
+    /// Their plans' usage, for the Plans feed.
     pub(crate) async fn usage(&self, now: DateTime<Utc>) -> eyre::Result<UsageView> {
         usage_for(self.state, &self.sources, &self.caller, now).await
     }
 
-    /// Each lane of their work since the earliest midnight anywhere, as the
-    /// Floor's Today reads it.
+    /// Each lane of their work since the earliest midnight anywhere, for
+    /// Today's timeline.
     pub(crate) async fn lanes(&self, now: DateTime<Utc>) -> eyre::Result<Vec<floor::Lane>> {
         Ok(view_of(
             self.state,
