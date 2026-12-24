@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_agent::runner::InjectedMessage;
 use workforce_agent::tools::approval::SelfServe;
-use workforce_common::channels::desk::DeskScope;
+use workforce_common::channels::desk::{DeskScope, DeskTarget};
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::{Cadence, Oversight, COMPACT_PERCENT};
 use workforce_common::session::{
@@ -417,6 +417,7 @@ impl Hands for HubHands {
         };
         let seat = Seat {
             channel: DESK_CHANNEL.to_string(),
+            told: super::person::told_in,
             desk: Some(DeskScope {
                 target: super::person::told_in(c, None),
                 owner: c.key.person.clone(),
@@ -669,6 +670,8 @@ pub(crate) struct Seat {
     pub channel: String,
     /// The Desk its turns are had on, when on this hub's own.
     pub desk: Option<DeskScope>,
+    /// Where its words to the person go, in a thread of theirs or not.
+    pub told: fn(&Conversation, Option<String>) -> DeskTarget,
     pub system: String,
     pub trust: Option<TrustLevel>,
     /// The automated origin its turns run under, when nobody is there.
@@ -852,8 +855,8 @@ async fn attempt(
         service: Arc::clone(service),
         person: c.key.person.clone(),
         target: Arc::new({
-            let (c, turn) = (c.clone(), Arc::clone(turn));
-            move || super::person::told_in(&c, turn.thread())
+            let (c, turn, told) = (c.clone(), Arc::clone(turn), seat.told);
+            move || told(&c, turn.thread())
         }),
         words: Arc::new({
             let turn = Arc::clone(turn);

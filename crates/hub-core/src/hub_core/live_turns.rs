@@ -220,7 +220,7 @@ impl Untaken {
     fn took(&self, count: usize) {
         let mut waiting = self.0.lock();
         let taken = count.min(waiting.len());
-        *waiting = waiting.split_off(taken);
+        waiting.drain(..taken);
     }
 
     /// The person's words waiting on the turn now, oldest first.
@@ -388,17 +388,19 @@ impl Entry {
 
     /// Hand `message` to the turn. A turn whose answer is already out is
     /// wound up instead, so the message starts the next turn once this one
-    /// has saved.
+    /// has saved; the hub's own note never winds it up.
     async fn inject(&self, message: InjectedMessage) -> Applied {
         if self.cancel.is_cancelled() {
             return Applied::NotLive;
         }
-        if self.answered.load(Ordering::Acquire) {
-            self.stop().await;
-            return Applied::NotLive;
-        }
         let said = matches!(message, InjectedMessage::UserMessage { .. });
         let heard = Heard::of(&message);
+        if self.answered.load(Ordering::Acquire) {
+            if !said || heard.is_some() {
+                self.stop().await;
+            }
+            return Applied::NotLive;
+        }
         match self.inject.try_send(message) {
             Ok(()) => {
                 if let Some(heard) = &heard {
@@ -1082,6 +1084,20 @@ mod tests {
         );
         drop(turn);
         assert_eq!(offered.await.unwrap(), Applied::NotLive);
+    }
+
+    #[tokio::test]
+    async fn the_hub_s_own_note_after_the_answer_never_winds_the_turn_up() {
+        let turns = LiveTurns::new("allan");
+        let (turn, _inbox) = begin(&turns, "s1").await;
+        turn.watch().note(&ProgressEvent::AnswerSettled);
+        let note = Control::Inject(InjectedMessage::UserMessage {
+            text: "replied quickly".into(),
+            user: "system".into(),
+            external_id: None,
+        });
+        assert_eq!(turns.apply("s1", note).await, Applied::NotLive);
+        assert!(!turn.is_cancelled());
     }
 
     #[tokio::test]

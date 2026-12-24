@@ -202,6 +202,7 @@ impl Hands for RemoteHands {
         let seat = Seat {
             channel: session.channel.clone(),
             desk: None,
+            told: |c, _| crate::boss::remote::target(c),
             system: super::system(&group_name(&session)),
             trust: None,
             origin: Some(crate::boss_links::wake::ORIGIN),

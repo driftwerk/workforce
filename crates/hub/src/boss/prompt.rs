@@ -48,9 +48,7 @@ what they told you and what you started all carry on here, and everything that h
 crew reaches you as numbered notices, oldest first, or as the person's own words. \
 1. When the person's own words are here, among the notices or given while you work, answer them \
 first with crew.tell_person, before you act on any other notice: the answer, or what you are \
-checking and when they will hear. Words given while you work never end what you were doing: \
-answer them between your calls, then carry it on. Then act on each notice now, yourself, to the \
-end of the work. \
+checking and when they will hear. Then act on each notice now, yourself, to the end of the work. \
 2. Keep your work list current with crew.work as you decide, not afterwards: what you owe, who \
 holds each piece, what it waits on. Each thing the person writes to you is on it as an ask, by \
 the handle given with their words, and stays open until you close it: say done: true with \
