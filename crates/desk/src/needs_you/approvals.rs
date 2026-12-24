@@ -1,7 +1,8 @@
-//! Approvals, plans and requests to talk in the person's Needs you list
-//! (DW-972 §6, DW-1020): one item a card of an agent's grouped asks, one a
-//! plan's revision waiting on their go-ahead, one an agent's request to
-//! talk to an agent on another hub. Each is decided only by its own
+//! Approvals, plans, requests to talk and Slack drafts in the person's
+//! Needs you list (DW-972 §6, DW-1020): one item a card of an agent's
+//! grouped asks, one a plan's revision waiting on their go-ahead, one an
+//! agent's request to talk to an agent on another hub, one a message an
+//! agent drafted for them to post in Slack. Each is decided only by its own
 //! decisions: answered with them, never dismissed, left to Desk or taken
 //! back, and settled once nothing of it waits.
 
@@ -19,6 +20,8 @@ pub const CARD_KEY: &str = "approval-card:";
 pub const PLAN_KEY: &str = "plan:";
 /// What the key of a request to talk's item starts with.
 pub const TALK_KEY: &str = "agent-talk:";
+/// What the key of a Slack draft's item starts with.
+pub const DRAFT_KEY: &str = "slack-draft:";
 
 pub const APPROVE_ALL: &str = "Approve all";
 pub const DENY_ALL: &str = "Deny all";
@@ -30,6 +33,8 @@ pub const NO: &str = "No";
 pub const ALLOW_EVERYONE: &str = "Allow for everyone";
 pub const ALLOW_ONCE: &str = "Allow once";
 pub const ALLOW_PAIR: &str = "Allow for this pair";
+pub const SEND: &str = "Send";
+pub const DONT_SEND: &str = "Don't send";
 
 /// Why its boss never decides one, even at Act fully: so its answers are
 /// always offered.
@@ -109,6 +114,17 @@ const TALK_OFFERS: &[Offer] = &[
     },
 ];
 
+const DRAFT_OFFERS: &[Offer] = &[
+    Offer {
+        label: SEND,
+        then: "Desk posts it as it is. To change it first, edit it on its card.",
+    },
+    Offer {
+        label: DONT_SEND,
+        then: "It isn't posted, and the agent is told.",
+    },
+];
+
 /// One card of grouped asks: its batch, its message, and when it began.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -143,10 +159,17 @@ pub struct TalkRef {
     pub id: Uuid,
 }
 
+/// A Slack draft waiting on the person: its draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftRef {
+    pub id: Uuid,
+}
+
 /// What the person's answer to an item decided only by its own decisions
 /// says: its requests or plan approved or turned down, a skill's grant
-/// allowed, for everyone too, or not, or a request to talk allowed once,
-/// for its pair, or not.
+/// allowed, for everyone too, or not, a request to talk allowed once, for
+/// its pair, or not, or a Slack draft sent or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Approve,
@@ -166,6 +189,7 @@ pub enum Decided {
     Card(CardRef),
     Plan(PlanRef),
     Talk(TalkRef),
+    Draft(DraftRef),
 }
 
 impl CardRef {
@@ -205,6 +229,13 @@ impl TalkRef {
     }
 }
 
+impl DraftRef {
+    /// Its item's key, one word after its family as a card's is.
+    pub fn key(&self) -> String {
+        format!("{DRAFT_KEY}_{}", self.id.simple())
+    }
+}
+
 impl Decided {
     /// What the item keyed `key` is about, when it is decided only by its
     /// own decisions.
@@ -213,7 +244,10 @@ impl Decided {
             return card_of(rest).map(Self::Card);
         }
         if let Some(rest) = key.strip_prefix(TALK_KEY) {
-            return talk_of(rest).map(Self::Talk);
+            return talk_of(rest).map(|id| Self::Talk(TalkRef { id }));
+        }
+        if let Some(rest) = key.strip_prefix(DRAFT_KEY) {
+            return talk_of(rest).map(|id| Self::Draft(DraftRef { id }));
         }
         plan_of(key.strip_prefix(PLAN_KEY)?).map(Self::Plan)
     }
@@ -233,6 +267,8 @@ impl Decided {
             Self::Talk(_) if said(ALLOW_ONCE) => Some(Verdict::Allow),
             Self::Talk(_) if said(ALLOW_PAIR) => Some(Verdict::ForThePair),
             Self::Talk(_) if said(NO) => Some(Verdict::No),
+            Self::Draft(_) if said(SEND) => Some(Verdict::Approve),
+            Self::Draft(_) if said(DONT_SEND) => Some(Verdict::No),
             _ => None,
         }
     }
@@ -243,6 +279,7 @@ impl Decided {
             Self::Card(_) => "Approve all or deny all here, or pick some on the card.",
             Self::Plan(_) => "Approve it here, or open the plan to change it.",
             Self::Talk(_) => "Allow it once, for this pair, or say no.",
+            Self::Draft(_) => "Send it or don't here, or edit it on its card.",
         }
     }
 }
@@ -268,10 +305,9 @@ fn plan_of(rest: &str) -> Option<PlanRef> {
     })
 }
 
-fn talk_of(rest: &str) -> Option<TalkRef> {
-    Some(TalkRef {
-        id: Uuid::try_parse(rest.strip_prefix('_')?).ok()?,
-    })
+/// The id one word after a family's key, as a talk's and a draft's are.
+fn talk_of(rest: &str) -> Option<Uuid> {
+    Uuid::try_parse(rest.strip_prefix('_')?).ok()
 }
 
 /// Whether the item keyed `key` is settled only by its own decisions.
@@ -338,6 +374,34 @@ pub fn plan_item(plan: &Plan, asked: &Asked<'_>) -> NewItem {
 /// The item of the request to talk `talk`, kept by `boss`.
 pub fn talk_item(boss: &str, talk: TalkRef, asked: &Asked<'_>) -> NewItem {
     item(boss, talk.key(), asked, TALK_OFFERS)
+}
+
+/// The item of the Slack draft `draft`, kept by `boss`.
+pub fn draft_item(boss: &str, draft: DraftRef, asked: &Asked<'_>) -> NewItem {
+    item(boss, draft.key(), asked, DRAFT_OFFERS)
+}
+
+/// Where a Slack draft that no longer waits went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftSettled {
+    Sent,
+    Discarded,
+    Unsure,
+    Gone,
+}
+
+/// How a Slack draft's item closes, settled as `settled` says.
+pub fn draft_settled(settled: DraftSettled) -> (ClosedBy, String) {
+    let (by, why) = match settled {
+        DraftSettled::Sent => (ClosedBy::Person, "You sent it."),
+        DraftSettled::Discarded => (ClosedBy::Person, "You didn't send it."),
+        DraftSettled::Unsure => (
+            ClosedBy::Person,
+            "It may have been sent: check Slack before sending it again.",
+        ),
+        DraftSettled::Gone => (ClosedBy::Lapsed, "The draft is gone."),
+    };
+    (by, why.into())
 }
 
 /// Where a request to talk that no longer waits went.
@@ -620,6 +684,50 @@ mod tests {
         assert!(n.approval.is_none() && n.plan.is_none());
         let v = serde_json::to_value(&n).unwrap();
         assert_eq!(v["talk"]["id"], at.id.to_string());
+    }
+
+    #[test]
+    fn a_slack_draft_is_sent_or_not() {
+        let at = DraftRef { id: Uuid::new_v4() };
+        assert_eq!(Decided::of(&at.key()), Some(Decided::Draft(at)));
+        assert_eq!(Decided::of("slack-draft:_nope"), None);
+        assert_eq!(Decided::of("slack-draft:"), None);
+        assert_eq!(
+            workforce_common::financial::masked_text(&at.key()),
+            at.key()
+        );
+        assert_eq!(NeedsFrom::of(&at.key()), NeedsFrom::Agents);
+        let d = Decided::Draft(at);
+        assert_eq!(d.verdict(" send"), Some(Verdict::Approve));
+        assert_eq!(d.verdict(DONT_SEND), Some(Verdict::No));
+        assert_eq!(d.verdict(NO), None);
+        assert_eq!(d.verdict(APPROVE_ALL), None);
+        assert_eq!(Decided::Talk(TalkRef { id: at.id }).verdict(SEND), None);
+
+        let new = draft_item("desk", at, &asked());
+        assert_eq!(NeedsKind::of(&new), Some(NeedsKind::Approval));
+        assert_eq!(new.options, [SEND, DONT_SEND]);
+        assert!(new.cant_decide.is_some(), "only the person decides it");
+        let mut i = crate::needs_you::test_item(Some(NeedsKind::Approval));
+        i.dedupe_key = new.dedupe_key.clone();
+        let n = needs_item(&i, true, Utc::now()).unwrap();
+        assert_eq!(n.draft, Some(at));
+        assert!(n.talk.is_none() && n.approval.is_none() && n.plan.is_none());
+        let v = serde_json::to_value(&n).unwrap();
+        assert_eq!(v["draft"]["id"], at.id.to_string());
+
+        assert_eq!(
+            draft_settled(DraftSettled::Sent),
+            (ClosedBy::Person, "You sent it.".into())
+        );
+        assert_eq!(
+            draft_settled(DraftSettled::Discarded),
+            (ClosedBy::Person, "You didn't send it.".into())
+        );
+        assert!(draft_settled(DraftSettled::Unsure)
+            .1
+            .contains("check Slack"));
+        assert_eq!(draft_settled(DraftSettled::Gone).0, ClosedBy::Lapsed);
     }
 
     #[test]

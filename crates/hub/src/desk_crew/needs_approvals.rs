@@ -19,7 +19,7 @@ use workforce_desk::crew::{By, ItemRefused};
 use workforce_desk::floor::{Answer, DecideRef};
 use workforce_desk::needs_you::approvals::{
     card_item, card_settled, decided_only, plan_item, plan_settled, Asked, CardAsks, CardRef,
-    Decided, PlanRef, Verdict, CARD_KEY, GRANT_REFUSAL, PLAN_KEY, TALK_KEY,
+    Decided, PlanRef, Verdict, CARD_KEY, DRAFT_KEY, GRANT_REFUSAL, PLAN_KEY, TALK_KEY,
 };
 use workforce_desk::needs_you::{default_setting, NeedsFrom};
 use workforce_desk::open_item::{ClosedBy, OpenItem};
@@ -137,9 +137,9 @@ impl CrewHub {
         kept_in(&self.state.registry).ok().map(|(_, store)| store)
     }
 
-    /// Keeps the person's approval and plan items in step with what waits
-    /// on them: an item for each card and plan revision that waits and has
-    /// none, and each whose card or revision no longer waits closed, its
+    /// Keeps the person's approval, plan, request-to-talk and Slack draft
+    /// items in step with what waits on them: an item for each that waits
+    /// and has none, and each whose thing no longer waits closed, its
     /// popups settled. How many it opened.
     pub(crate) async fn sync_approvals(&self) -> usize {
         let Some(person) = self.person(None) else {
@@ -150,14 +150,16 @@ impl CrewHub {
             store.items_keyed_from(CARD_KEY).await,
             store.items_keyed_from(PLAN_KEY).await,
             store.items_keyed_from(TALK_KEY).await,
+            store.items_keyed_from(DRAFT_KEY).await,
         ) {
-            (Ok(cards), Ok(plans), Ok(talks)) => cards
+            (Ok(cards), Ok(plans), Ok(talks), Ok(drafts)) => cards
                 .into_iter()
                 .chain(plans)
                 .chain(talks)
+                .chain(drafts)
                 .filter(|i| decided_only(&i.dedupe_key))
                 .collect(),
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+            (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
                 tracing::warn!(error = %format!("{e:#}"), "the approval items couldn't be read: the next look syncs them");
                 return 0;
             }
@@ -195,7 +197,7 @@ impl CrewHub {
                     .filter(|(_, waiting)| !waiting.iter().any(|w| w.at == at))
                     .map(|(approvals, _)| card_closing(approvals.as_ref(), &person, &at)),
                 Some(Decided::Plan(at)) => plan_settled(plans.iter().find(|p| p.id == at.id), at),
-                Some(Decided::Talk(_)) | None => None,
+                Some(Decided::Talk(_) | Decided::Draft(_)) | None => None,
             };
             let Some((by, why)) = closing else {
                 continue;
@@ -234,8 +236,16 @@ impl CrewHub {
             Some(store) => self.sync_talks(&store, &person, &talks).await,
             None => (0, 0),
         };
-        opened += talks_opened;
-        closed += talks_closed;
+        let drafts: Vec<&OpenItem> = open
+            .iter()
+            .filter(|i| matches!(Decided::of(&i.dedupe_key), Some(Decided::Draft(_))))
+            .collect();
+        let (drafts_opened, drafts_closed) = match crate::slack_reading::installed() {
+            Some(reader) => self.sync_drafts(&reader, &person, &drafts).await,
+            None => (0, 0),
+        };
+        opened += talks_opened + drafts_opened;
+        closed += talks_closed + drafts_closed;
         if opened + closed > 0 {
             self.needs_moved().await;
         }
@@ -422,6 +432,7 @@ impl CrewHub {
                     .await
             }
             Decided::Talk(at) => self.decide_talk(*at, verdict).await,
+            Decided::Draft(at) => self.decide_draft(*at, verdict).await,
         };
         self.sync_approvals().await;
         given.map(|()| "Sent.".into())

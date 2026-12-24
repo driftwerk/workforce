@@ -434,13 +434,22 @@ macro_rules! delegate_call_facts {
 #[macro_export]
 macro_rules! delegate_call_facts_but_where {
     ($($inner:tt)+) => {
+        $crate::delegate_call_facts_but_surface!($($inner)+);
+
         fn surface_effect(
             &self,
             input: &serde_json::Value,
         ) -> Option<$crate::tools::SurfaceEffect> {
             self.$($inner)+.surface_effect(input)
         }
+    };
+}
 
+/// [`delegate_call_facts_but_where`] for a wrapper that also says itself
+/// what a call does to a messaging surface.
+#[macro_export]
+macro_rules! delegate_call_facts_but_surface {
+    ($($inner:tt)+) => {
         fn reads_outside_content(&self) -> bool {
             self.$($inner)+.reads_outside_content()
         }

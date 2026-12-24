@@ -157,6 +157,9 @@ pub struct Draft {
     /// The agent's bot's workspace, as its Slack setup names it.
     #[serde(skip)]
     pub bot: Option<String>,
+    /// The boss conversation it was drafted in, told what came of it.
+    #[serde(skip)]
+    pub boss: Option<Uuid>,
     /// The conversation it goes to; none for a direct message not yet
     /// opened.
     pub channel: Option<String>,
@@ -296,9 +299,21 @@ pub fn posts_now(rule: Rule, clean: bool, place: &str, workspace: &str) -> Resul
     }
 }
 
+/// The errors Slack answers with when part of a call may have gone through.
+const MAYBE_DONE: [&str; 4] = [
+    "internal_error",
+    "fatal_error",
+    "service_unavailable",
+    "request_timeout",
+];
+
 /// Whether Slack's refusal `failed` leaves the message surely unposted.
 pub fn surely_unposted(failed: &Failed) -> bool {
-    !matches!(failed, Failed::Unreachable)
+    match failed {
+        Failed::Unreachable => false,
+        Failed::Said(error) => !MAYBE_DONE.contains(&error.as_str()),
+        Failed::Limited(_) => true,
+    }
 }
 
 /// Why Slack didn't take a post in `workspace` from `voice` (its bot
@@ -309,10 +324,7 @@ pub fn refused(failed: &Failed, voice: Voice, workspace: &str, bot: &str) -> Str
             "Slack asked Desk to slow down in {workspace}: send it again in {} seconds.",
             wait.as_secs().max(1)
         ),
-        (Failed::Unreachable, _) => format!(
-            "Slack didn't answer for {workspace}, so Desk can't tell whether it went. Check Slack before sending it again."
-        ),
-        (Failed::Said(error), voice) => match (error.as_str(), voice) {
+        (Failed::Said(error), voice) if surely_unposted(failed) => match (error.as_str(), voice) {
             (
                 "invalid_auth" | "not_authed" | "token_revoked" | "token_expired"
                 | "account_inactive",
@@ -352,6 +364,9 @@ pub fn refused(failed: &Failed, voice: Voice, workspace: &str, bot: &str) -> Str
             }
             (other, _) => format!("Slack refused the message in {workspace} ({other})."),
         },
+        (Failed::Unreachable | Failed::Said(_), _) => format!(
+            "Slack didn't answer for {workspace}, so Desk can't tell whether it went. Check Slack before sending it again."
+        ),
     }
 }
 
@@ -447,8 +462,15 @@ mod tests {
         assert!(said("missing_scope", Voice::Person).contains("Let Desk send"));
         assert!(said("token_revoked", Voice::Agent).contains("Lattice's Slack bot"));
         assert!(refused(&Failed::Unreachable, Voice::Person, "Acme", "").contains("Check Slack"));
+        assert!(said("internal_error", Voice::Person).contains("Check Slack"));
         assert!(surely_unposted(&Failed::Said("x".into())));
+        assert!(surely_unposted(&Failed::Limited(
+            super::super::api::DEFAULT_WAIT
+        )));
         assert!(!surely_unposted(&Failed::Unreachable));
+        for maybe in MAYBE_DONE {
+            assert!(!surely_unposted(&Failed::Said(maybe.into())), "{maybe}");
+        }
     }
 
     #[test]

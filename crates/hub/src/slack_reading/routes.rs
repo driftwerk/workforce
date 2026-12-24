@@ -21,10 +21,10 @@ use serde_json::json;
 use tracing::warn;
 use uuid::Uuid;
 
-use super::bots::HubBots;
+use super::answers::{Answer, Answered};
 use super::rules::Reading;
-use super::sending::{checked_text, Draft, DraftState, Rule, SendRule};
-use super::{after, installed, Reader};
+use super::sending::{checked_text, SendRule};
+use super::{installed, Reader};
 use crate::desk_connections::slack::Workspace;
 use crate::gateway::GatewayState;
 
@@ -228,30 +228,28 @@ fn no_draft() -> Response {
     refusal(StatusCode::NOT_FOUND, "That draft isn't there any more")
 }
 
-/// `done`, the person's draft `id` once moved; or, when it couldn't move,
-/// where it stands.
-async fn moved(
+/// The person's `answer` to their draft `id`: the draft once it moved; or,
+/// when it had moved on already, where it stands.
+async fn answered(
     state: &GatewayState,
-    reader: &Reader,
-    person: &str,
+    h: &HeaderMap,
+    token: Option<&str>,
     id: Uuid,
-    done: eyre::Result<Option<Draft>>,
+    answer: Answer,
 ) -> Response {
-    match done {
-        Ok(Some(draft)) => {
-            after(state, &draft).await;
-            Json(json!({ "draft": draft })).into_response()
-        }
-        Ok(None) => match reader.store().draft(person, id).await {
-            Ok(Some(draft)) => (
-                StatusCode::CONFLICT,
-                Json(json!({ "error": "settled", "state": draft.state, "draft": draft })),
-            )
-                .into_response(),
-            Ok(None) => no_draft(),
-            Err(e) => unavailable(e, "a Slack draft couldn't be read"),
-        },
-        Err(e) => unavailable(e, "a Slack draft couldn't be moved"),
+    let (person, reader) = match asking(state, h, token).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+    match reader.answer(state, &person, id, answer).await {
+        Ok(Answered::Moved(draft)) => Json(json!({ "draft": draft })).into_response(),
+        Ok(Answered::Settled(draft)) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "settled", "state": draft.state, "draft": draft })),
+        )
+            .into_response(),
+        Ok(Answered::Gone) => no_draft(),
+        Err(e) => unavailable(e, "a Slack draft couldn't be answered"),
     }
 }
 
@@ -279,43 +277,15 @@ async fn send(
     Path(id): Path<Uuid>,
     Json(body): Json<Send>,
 ) -> Response {
-    let (person, reader) = match asking(&state, &h, q.token.as_deref()).await {
-        Ok(found) => found,
-        Err(refused) => return refused,
-    };
     let text = match body.text.as_deref().map(checked_text).transpose() {
         Ok(text) => text,
         Err(why) => return refusal(StatusCode::BAD_REQUEST, &why),
     };
-    let claimed = match reader.store().claim(&person, id, text.as_deref()).await {
-        Ok(Some(claimed)) => claimed,
-        other => return moved(&state, &reader, &person, id, other).await,
+    let answer = Answer::Send {
+        text,
+        always: body.always,
     };
-    let all = crate::desk_connections::installed()
-        .map(|c| c.slack_workspaces(&person, Some(&claimed.agent)))
-        .unwrap_or_default();
-    let name = crate::desk_surface::person_name(state.identity_store.as_ref(), &person);
-    let done = reader
-        .send(
-            &HubBots(state.slack.get().cloned()),
-            &all,
-            claimed,
-            name.as_deref(),
-        )
-        .await;
-    if body.always && done.state == DraftState::Sent {
-        let rule = SendRule {
-            team: done.team.clone(),
-            target: done.target.clone(),
-            target_name: done.target_name.clone(),
-            voice: done.voice,
-            rule: Rule::Send,
-        };
-        if let Err(e) = reader.store().keep_rule(&person, &rule).await {
-            warn!(error = %format!("{e:#}"), "a rule to post without asking wasn't kept");
-        }
-    }
-    moved(&state, &reader, &person, id, Ok(Some(done))).await
+    answered(&state, &h, q.token.as_deref(), id, answer).await
 }
 
 async fn discard(
@@ -324,12 +294,7 @@ async fn discard(
     Query(q): Query<TokenQuery>,
     Path(id): Path<Uuid>,
 ) -> Response {
-    let (person, reader) = match asking(&state, &h, q.token.as_deref()).await {
-        Ok(found) => found,
-        Err(refused) => return refused,
-    };
-    let done = reader.store().discard(&person, id).await;
-    moved(&state, &reader, &person, id, done).await
+    answered(&state, &h, q.token.as_deref(), id, Answer::Discard).await
 }
 
 async fn restore(
@@ -338,12 +303,7 @@ async fn restore(
     Query(q): Query<TokenQuery>,
     Path(id): Path<Uuid>,
 ) -> Response {
-    let (person, reader) = match asking(&state, &h, q.token.as_deref()).await {
-        Ok(found) => found,
-        Err(refused) => return refused,
-    };
-    let done = reader.store().restore(&person, id).await;
-    moved(&state, &reader, &person, id, done).await
+    answered(&state, &h, q.token.as_deref(), id, Answer::Restore).await
 }
 
 async fn rules(State(state): S, h: HeaderMap, Query(q): Query<TokenQuery>) -> Response {

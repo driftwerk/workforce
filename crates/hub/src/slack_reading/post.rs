@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use serde_json::{json, Value};
 use tracing::warn;
 use uuid::Uuid;
+use workforce_common::admin::AuditOutcome;
 use workforce_common::channels::OutboundMessage;
 use workforce_common::redact::redact_secrets;
 
@@ -34,6 +35,8 @@ pub struct Asked {
     pub to: Option<String>,
     pub thread_ts: Option<String>,
     pub text: String,
+    /// The boss conversation it is asked in, told what came of it.
+    pub boss: Option<Uuid>,
 }
 
 /// Where a draft goes: what its rule is kept by, and how the person knows
@@ -297,6 +300,7 @@ impl Reader {
             team: from.team,
             workspace: from.workspace,
             bot: from.bot.map(|b| b.workspace),
+            boss: asked.boss,
             channel: place.channel,
             target: place.target.clone(),
             target_name: named(&place.name, &place.target),
@@ -465,11 +469,17 @@ impl Reader {
     }
 }
 
-/// What follows a change to `draft`: a post is audited (who, which voice,
-/// where and how long; never the text), and its person's Desks read their
-/// drafts again.
+/// What follows a change to `draft`: a post, or one that may have gone, is
+/// audited (who, which voice, where and how long; never the text), its
+/// person's Desks read their drafts again and their Needs you list follows
+/// it.
 pub async fn after(state: &crate::gateway::GatewayState, draft: &Draft) {
-    if draft.state == DraftState::Sent {
+    let outcome = match draft.state {
+        DraftState::Sent => Some(AuditOutcome::Success),
+        DraftState::Unsure => Some(AuditOutcome::Error),
+        DraftState::Held | DraftState::Sending | DraftState::Discarded => None,
+    };
+    if let Some(outcome) = outcome {
         if let Some(telemetry) = state.telemetry_store.clone() {
             let detail = json!({
                 "person": draft.person,
@@ -481,13 +491,7 @@ pub async fn after(state: &crate::gateway::GatewayState, draft: &Draft) {
             .to_string();
             let agent = draft.agent.clone();
             let recorded = tokio::task::spawn_blocking(move || {
-                telemetry.record_audit(
-                    &agent,
-                    "slack.sent",
-                    "slack",
-                    Some(&detail),
-                    workforce_common::admin::AuditOutcome::Success,
-                )
+                telemetry.record_audit(&agent, "slack.sent", "slack", Some(&detail), outcome)
             })
             .await;
             match recorded {
@@ -498,6 +502,7 @@ pub async fn after(state: &crate::gateway::GatewayState, draft: &Draft) {
         }
     }
     changed(&draft.person).await;
+    crate::desk_crew::approvals_moved();
 }
 
 /// `person`'s Desks read their drafts and sending rules again, on every

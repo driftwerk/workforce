@@ -17,10 +17,10 @@ use workforce_common::channels::desk::{
 };
 
 use super::bots::HubBots;
+use super::installed;
 use super::post::{after, Asked};
 use super::sending::{Draft, DraftState, Voice};
-use super::{installed, Reader};
-use crate::desk_surface::{deliver, Delivery};
+use crate::desk_surface::{deliver, Delivery, Stamp};
 use crate::gateway::GatewayState;
 
 pub const NAME: &str = "slack.draft";
@@ -55,6 +55,15 @@ struct Input {
 
 fn person() -> Voice {
     Voice::Person
+}
+
+/// What asking to post does to a surface: it keeps a draft in Desk, so no
+/// gate asks before it and its card is the one ask.
+pub(super) fn kept_in_desk() -> SurfaceEffect {
+    SurfaceEffect::Writes {
+        platform: DESK_PLATFORM.to_string(),
+        destination: String::new(),
+    }
 }
 
 /// Whether the turn running here has a guard that no outside content armed.
@@ -105,50 +114,76 @@ fn told(draft: &Draft) -> Value {
     }
 }
 
-/// Puts `draft`'s card in its agent's Desk DM with its person.
+/// Puts `draft`'s card in its agent's Desk DM with its person: quiet while
+/// it waits and the person's Needs you list carries it, its item's popup
+/// being the one alert.
 async fn card(state: &GatewayState, draft: &Draft) {
     let Some(agent) = state.registry.get(&draft.agent) else {
         return;
     };
     let dm = DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
     let delivery = Delivery::draft(DeliveryKind::Notice, line(draft), draft.id);
+    let delivery = match draft.state == DraftState::Held && crate::desk_crew::carried(&agent).await
+    {
+        true => delivery.stamped(Stamp::QUIET),
+        false => delivery,
+    };
     if let Err(e) = deliver(&agent, &draft.person, &dm, delivery).await {
         tracing::warn!(draft = %draft.id, error = %e, "a Slack draft's card wasn't put in Desk");
     }
 }
 
-impl DraftTool {
-    async fn run(
-        &self,
-        reader: &Reader,
-        state: &GatewayState,
-        person: &str,
-        input: Input,
-    ) -> Result<Draft, String> {
-        let all = crate::desk_connections::installed()
-            .map(|c| c.slack_workspaces(person, Some(&self.agent)))
-            .unwrap_or_default();
-        let bots = HubBots(state.slack.get().cloned());
-        let name = crate::desk_surface::person_name(state.identity_store.as_ref(), person);
-        let asked = Asked {
-            voice: input.voice,
-            workspace: input.workspace,
-            channel: input.channel,
-            to: input.to,
-            thread_ts: input.thread_ts,
-            text: input.text,
-        };
-        reader
-            .drafted(
-                &bots,
-                person,
-                &self.agent,
-                all,
-                asked,
-                clean_turn(),
-                name.as_deref(),
-            )
-            .await
+/// The boss conversation the turn running here is, when it is one.
+async fn boss_turn(state: &GatewayState) -> Option<uuid::Uuid> {
+    let bosses = state.boss.as_ref()?;
+    crate::boss::this_turns(bosses.store.as_ref())
+        .await
+        .ok()
+        .flatten()
+        .map(|c| c.id)
+}
+
+/// `agent` asks to post `asked` for the person its turn runs for: kept as
+/// a draft on its card, or posted at once where their rule lets it. What
+/// the agent is told, timed from `started`.
+pub(super) async fn ask_to_post(agent: &str, asked: Asked, started: Instant) -> ToolResult {
+    let ms = || started.elapsed().as_millis() as u64;
+    let Some(person) = crate::desk_jobs::current_person() else {
+        return ToolResult::failure(
+            "Slack is posted to for the person you work for, in their conversation or job.",
+            ms(),
+        );
+    };
+    let (Some(reader), Some(state)) = (installed(), crate::boss_links::tools::hub()) else {
+        return ToolResult::failure("Posting to Slack needs Desk and this hub's Postgres.", ms());
+    };
+    let all = crate::desk_connections::installed()
+        .map(|c| c.slack_workspaces(&person, Some(agent)))
+        .unwrap_or_default();
+    let bots = HubBots(state.slack.get().cloned());
+    let name = crate::desk_surface::person_name(state.identity_store.as_ref(), &person);
+    let asked = Asked {
+        boss: boss_turn(&state).await,
+        ..asked
+    };
+    match reader
+        .drafted(
+            &bots,
+            &person,
+            agent,
+            all,
+            asked,
+            clean_turn(),
+            name.as_deref(),
+        )
+        .await
+    {
+        Ok(draft) => {
+            card(&state, &draft).await;
+            after(&state, &draft).await;
+            ToolResult::success(told(&draft), ms())
+        }
+        Err(why) => ToolResult::failure(why, ms()),
     }
 }
 
@@ -182,10 +217,7 @@ impl Tool for DraftTool {
     }
 
     fn surface_effect(&self, _input: &Value) -> Option<SurfaceEffect> {
-        Some(SurfaceEffect::Writes {
-            platform: DESK_PLATFORM.to_string(),
-            destination: String::new(),
-        })
+        Some(kept_in_desk())
     }
 
     fn reach(&self, _input: &Value) -> Option<Reach> {
@@ -194,31 +226,25 @@ impl Tool for DraftTool {
 
     async fn execute(&self, input: Value) -> eyre::Result<ToolResult> {
         let started = Instant::now();
-        let ms = || started.elapsed().as_millis() as u64;
         let input: Input = match serde_json::from_value(input) {
             Ok(input) => input,
-            Err(e) => return Ok(ToolResult::failure(format!("invalid arguments: {e}"), ms())),
-        };
-        let Some(person) = crate::desk_jobs::current_person() else {
-            return Ok(ToolResult::failure(
-                "Slack is posted to for the person you work for, in their conversation or job.",
-                ms(),
-            ));
-        };
-        let (Some(reader), Some(state)) = (installed(), crate::boss_links::tools::hub()) else {
-            return Ok(ToolResult::failure(
-                "Posting to Slack needs Desk and this hub's Postgres.",
-                ms(),
-            ));
-        };
-        Ok(match self.run(&reader, &state, &person, input).await {
-            Ok(draft) => {
-                card(&state, &draft).await;
-                after(&state, &draft).await;
-                ToolResult::success(told(&draft), ms())
+            Err(e) => {
+                return Ok(ToolResult::failure(
+                    format!("invalid arguments: {e}"),
+                    started.elapsed().as_millis() as u64,
+                ))
             }
-            Err(why) => ToolResult::failure(why, ms()),
-        })
+        };
+        let asked = Asked {
+            voice: input.voice,
+            workspace: input.workspace,
+            channel: input.channel,
+            to: input.to,
+            thread_ts: input.thread_ts,
+            text: input.text,
+            boss: None,
+        };
+        Ok(ask_to_post(&self.agent, asked, started).await)
     }
 }
 
@@ -236,6 +262,7 @@ mod tests {
             team: "T1".into(),
             workspace: "Acme".into(),
             bot: None,
+            boss: None,
             channel: Some("C0OPS".into()),
             target: "C0OPS".into(),
             target_name: "#ops".into(),

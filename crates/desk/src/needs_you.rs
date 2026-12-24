@@ -127,6 +127,9 @@ pub struct NeedsItem {
     /// The request to talk it is decided on, for one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub talk: Option<approvals::TalkRef>,
+    /// The Slack draft it is decided on, for one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<approvals::DraftRef>,
     /// The session it is about, when one waits on it: what its Open shows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<Uuid>,
@@ -308,11 +311,12 @@ pub fn needs_item(item: &OpenItem, full: bool, now: DateTime<Utc>) -> Option<Nee
     let kind = item.needs?;
     let state = state_of(item, now);
     let title = item.headline();
-    let (approval, plan, talk) = match approvals::Decided::of(&item.dedupe_key) {
-        Some(approvals::Decided::Card(card)) => (Some(card), None, None),
-        Some(approvals::Decided::Plan(plan)) => (None, Some(plan), None),
-        Some(approvals::Decided::Talk(talk)) => (None, None, Some(talk)),
-        None => (None, None, None),
+    let (approval, plan, talk, draft) = match approvals::Decided::of(&item.dedupe_key) {
+        Some(approvals::Decided::Card(card)) => (Some(card), None, None, None),
+        Some(approvals::Decided::Plan(plan)) => (None, Some(plan), None, None),
+        Some(approvals::Decided::Talk(talk)) => (None, None, Some(talk), None),
+        Some(approvals::Decided::Draft(draft)) => (None, None, None, Some(draft)),
+        None => (None, None, None, None),
     };
     Some(NeedsItem {
         id: item.id,
@@ -337,6 +341,7 @@ pub fn needs_item(item: &OpenItem, full: bool, now: DateTime<Utc>) -> Option<Nee
         approval,
         plan,
         talk,
+        draft,
         session: item.session,
     })
 }

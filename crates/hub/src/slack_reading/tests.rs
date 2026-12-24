@@ -442,8 +442,8 @@ fn a_card_names_whom_and_where_with_nothing_that_breaks_it() {
 }
 
 use super::bots::{Bot, Bots};
+use super::post::Asked as Ask;
 use super::sending::{Draft, DraftState, Rule, SendRule, Voice, HELD_MAX};
-use super::Asked as Ask;
 use workforce_common::channels::OutboundMessage;
 
 /// The agents' bots as a test has them: each agent's, and every post.
@@ -497,6 +497,7 @@ fn asked(voice: Voice, channel: Option<&str>, to: Option<&str>, text: &str) -> A
         to: to.map(str::to_string),
         thread_ts: None,
         text: text.into(),
+        boss: None,
     }
 }
 
@@ -535,11 +536,13 @@ async fn a_draft_waits_for_the_person_and_is_sent_once_with_their_token_marked_a
             .await
             .unwrap();
         let bots = FakeBots::default();
+        let boss = uuid::Uuid::new_v4();
         let draft = held(
             &reader,
             &bots,
             Ask {
                 thread_ts: Some("1700000001.000100".into()),
+                boss: Some(boss),
                 ..asked(
                     Voice::Person,
                     Some("#OPS"),
@@ -565,8 +568,8 @@ async fn a_draft_waits_for_the_person_and_is_sent_once_with_their_token_marked_a
         );
         let kept = store.draft("ann", draft.id).await.unwrap().unwrap();
         assert_eq!(
-            (kept.text, kept.state, kept.quote),
-            (draft.text.clone(), DraftState::Held, None)
+            (kept.text, kept.state, kept.quote, kept.boss),
+            (draft.text.clone(), DraftState::Held, None, Some(boss))
         );
 
         let first = store.claim("ann", draft.id, None).await.unwrap().unwrap();
@@ -835,6 +838,17 @@ async fn a_draft_is_its_persons_alone_bounded_and_forgotten_with_them() {
         )
         .await;
         assert_eq!(store.draft("bo", draft.id).await.unwrap(), None);
+        assert_eq!(
+            store
+                .held("ann")
+                .await
+                .unwrap()
+                .iter()
+                .map(|d| d.id)
+                .collect::<Vec<_>>(),
+            vec![draft.id]
+        );
+        assert!(store.held("bo").await.unwrap().is_empty());
         assert_eq!(store.claim("bo", draft.id, None).await.unwrap(), None);
         assert_eq!(store.discard("bo", draft.id).await.unwrap(), None);
         let gone = store.discard("ann", draft.id).await.unwrap().unwrap();

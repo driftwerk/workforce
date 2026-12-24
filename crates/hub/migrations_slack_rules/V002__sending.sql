@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS slackrules.drafts (
     team        TEXT        NOT NULL,
     workspace   TEXT        NOT NULL,
     bot         TEXT,
+    boss        UUID,
     channel     TEXT,
     target      TEXT        NOT NULL,
     target_name TEXT        NOT NULL,

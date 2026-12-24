@@ -6,8 +6,10 @@
 //! method Slack limited in a workspace waits on every replica. Posting for
 //! the person goes through drafts they send ([`sending`], [`post`]).
 
+mod answers;
 pub mod api;
 pub mod bots;
+mod desk_send;
 mod draft_tool;
 mod drafts;
 mod post;
@@ -15,6 +17,7 @@ mod routes;
 pub mod rules;
 pub mod sending;
 pub mod store;
+mod tell;
 mod tools;
 
 use std::collections::{HashMap, HashSet};
@@ -37,7 +40,8 @@ use api::{Failed, HttpSlack, SlackApi, DEFAULT_WAIT};
 use rules::{is_channel_id, readable, Place, Read, Reading};
 use store::{PgSlackRules, Quote};
 
-pub use post::{after, Asked};
+pub use answers::{Answer, Answered};
+pub use desk_send::drafting;
 pub use routes::routes;
 
 /// Gives `service`'s agent the reads of its person's Slack, and drafting

@@ -13,7 +13,7 @@ use super::store::PgSlackRules;
 
 /// The columns a draft is read with, a send that outlived its time read as
 /// unsure.
-const DRAFT: &str = "id, person, agent, voice, team, workspace, bot, channel, target, \
+const DRAFT: &str = "id, person, agent, voice, team, workspace, bot, boss, channel, target, \
      target_name, direct, thread_ts, quote, text, why, sent_ts, permalink, created_at, \
      updated_at, CASE WHEN state = 'sending' AND updated_at < now() - make_interval(secs => $1) \
      THEN 'unsure' ELSE state END AS state";
@@ -29,6 +29,7 @@ fn draft_of(row: &Row) -> Result<Draft> {
         team: row.try_get("team")?,
         workspace: row.try_get("workspace")?,
         bot: row.try_get("bot")?,
+        boss: row.try_get("boss")?,
         channel: row.try_get("channel")?,
         target: row.try_get("target")?,
         target_name: row.try_get("target_name")?,
@@ -132,15 +133,31 @@ impl PgSlackRules {
             .try_get(0)?)
     }
 
+    /// The drafts waiting on `person` now, oldest first.
+    pub async fn held(&self, person: &str) -> Result<Vec<Draft>> {
+        let conn = self.pool.get().await?;
+        conn.query(
+            &format!(
+                "SELECT {DRAFT} FROM drafts WHERE person = $2 AND state = 'held' \
+                 ORDER BY created_at"
+            ),
+            &[&SENDING_FOR_SECS, &person],
+        )
+        .await?
+        .iter()
+        .map(draft_of)
+        .collect()
+    }
+
     /// Keeps `draft`, as it stands.
     pub async fn keep_draft(&self, draft: &Draft) -> Result<()> {
         let conn = self.pool.get().await?;
         conn.execute(
-            "INSERT INTO drafts (id, person, agent, voice, team, workspace, bot, channel, target, \
-                 target_name, direct, thread_ts, quote, text, state, why, sent_ts, permalink, \
-                 created_at, updated_at) \
+            "INSERT INTO drafts (id, person, agent, voice, team, workspace, bot, boss, channel, \
+                 target, target_name, direct, thread_ts, quote, text, state, why, sent_ts, \
+                 permalink, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
-                 $18, now(), now())",
+                 $18, $19, now(), now())",
             &[
                 &draft.id,
                 &draft.person,
@@ -149,6 +166,7 @@ impl PgSlackRules {
                 &draft.team,
                 &draft.workspace,
                 &draft.bot,
+                &draft.boss,
                 &draft.channel,
                 &draft.target,
                 &draft.target_name,
