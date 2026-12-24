@@ -17,7 +17,6 @@ use uuid::Uuid;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::SessionStore;
 use workforce_desk::phone::speaking;
-use workforce_desk::Speaker;
 
 use super::deliver::{theirs_mark, told_when_asked};
 use super::CrewHub;
