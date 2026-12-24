@@ -30,6 +30,8 @@ mod limits;
 mod phone;
 mod room;
 mod store;
+#[cfg(feature = "test-support")]
+pub mod testing;
 mod wire;
 
 use std::future::Future;

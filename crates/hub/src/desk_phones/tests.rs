@@ -39,11 +39,11 @@ use crate::desk_crew::phone_said::Said;
 use crate::desk_crew::tests::{agent, desk, hold_session, hub_with, write_config};
 use crate::desk_floor::Choice;
 
-struct Hub {
-    phones: DeskPhones,
-    person: String,
+pub(super) struct Hub {
+    pub(super) phones: Arc<DeskPhones>,
+    pub(super) person: String,
     /// Another copy of the hub's, on the same database.
-    other: Desk,
+    pub(super) other: Desk,
     /// How many of its next looks at who a person is fail.
     unknown: Arc<AtomicUsize>,
     /// Scout's model.
@@ -51,7 +51,7 @@ struct Hub {
 }
 
 /// A hub running Desk with one agent, Scout, held by one person.
-async fn hub(pool: PostgresPool, dir: &std::path::Path) -> Hub {
+pub(super) async fn hub(pool: PostgresPool, dir: &std::path::Path) -> Hub {
     hub_overseen(pool, dir, "").await
 }
 
@@ -71,8 +71,10 @@ async fn hub_overseen(pool: PostgresPool, dir: &std::path::Path, oversight: &str
         fail: Arc::default(),
         fails_by_id: Arc::clone(&unknown),
     };
+    let vault = crate::vault::Vault::open(&dir.join("vault"), "test-key").unwrap();
     let state = Arc::new(GatewayState {
         identity_store: Some(Arc::new(people)),
+        vault: Some(Arc::new(vault)),
         ..state
     });
     let person = Identity::new("Sam", IdentityRole::SystemAdmin);
@@ -93,7 +95,13 @@ async fn hub_overseen(pool: PostgresPool, dir: &std::path::Path, oversight: &str
         CancellationToken::new(),
     );
     Hub {
-        phones: crate::desk_driver::served_with(&state, &Default::default(), desk, crew, None),
+        phones: Arc::new(crate::desk_driver::served_with(
+            &state,
+            &Default::default(),
+            desk,
+            crew,
+            None,
+        )),
         person: person.id.to_string(),
         other,
         unknown,
@@ -103,6 +111,12 @@ async fn hub_overseen(pool: PostgresPool, dir: &std::path::Path, oversight: &str
 
 impl Hub {
     async fn paired(&self, may_run: bool) -> Uuid {
+        let keys = LinkKeys::generate().unwrap();
+        self.pair(&keys, Secret::generate(), may_run).await
+    }
+
+    /// Pairs the phone of `keys`, which comes to the relay with `pass`.
+    pub(super) async fn pair(&self, keys: &LinkKeys, pass: Secret, may_run: bool) -> Uuid {
         let store = self.other.store();
         let secret = Secret::generate();
         let offer = store.phone_offer_put(&self.person, &secret).await;
@@ -110,9 +124,9 @@ impl Hub {
         store.phone_offer_claim(offer).await.unwrap();
         let phone = NewPhone {
             name: "Pocket".into(),
-            link_key: LinkKeys::generate().unwrap().public(),
+            link_key: keys.public(),
             approval_key: None,
-            pass: Secret::generate(),
+            pass,
             may_run,
         };
         let paired = store.phone_pair(&self.person, offer, &phone).await.unwrap();

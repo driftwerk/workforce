@@ -113,6 +113,10 @@ impl Streams {
             .map_or(0, |stream| stream.credit)
     }
 
+    pub(crate) fn queued(&self, id: StreamId) -> usize {
+        self.open.get(&id).map_or(0, |stream| stream.queued_bytes)
+    }
+
     pub(crate) fn send(&mut self, id: StreamId, data: Bytes) -> Result<(), LinkError> {
         let stream = self.sending(id)?;
         if data.len() > stream.credit {

@@ -4,7 +4,7 @@
 //! makes a request a phone's or a phone someone else. What it asks is
 //! checked against [`routes`] before any route sees it.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap};
@@ -24,6 +24,8 @@ use crate::desk_floor::Sources;
 use crate::gateway::{resolve_caller_context, AuthFailure, CallerContext, GatewayState};
 
 pub(crate) mod approvals;
+pub mod keys;
+pub(crate) mod link;
 mod owned;
 pub mod routes;
 mod say;
@@ -44,21 +46,6 @@ pub struct DeskPhones {
     pub(crate) accounts: Arc<dyn Accounts>,
     pub(crate) crew: Arc<dyn Crew>,
     pub(crate) floor: Option<Sources>,
-}
-
-static INSTALLED: OnceLock<DeskPhones> = OnceLock::new();
-
-/// Keeps `phones` as what this hub serves its phones with; none are served
-/// until a link asks for one's routes.
-pub(crate) fn install(phones: DeskPhones) {
-    if INSTALLED.set(phones).is_err() {
-        tracing::warn!("what phones are served with was installed twice: the first stands");
-    }
-}
-
-/// What this hub serves its phones with; none on a hub running no Desk.
-pub fn installed() -> Option<&'static DeskPhones> {
-    INSTALLED.get()
 }
 
 /// Whether a person holds this hub, as a phone of theirs goes by it.

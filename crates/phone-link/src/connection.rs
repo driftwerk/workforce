@@ -45,7 +45,9 @@ pub enum Welcome {
     },
     /// The person didn't allow this phone.
     Declined,
-    /// The person removed this phone: it deletes what it saved.
+    /// The person removed this phone: it deletes what it saved, and then
+    /// closes its socket. Until it does, the computer tells it again each
+    /// time it comes.
     Removed,
     /// Too old for this computer.
     UpdatePhone,
@@ -311,6 +313,16 @@ impl Connection {
     pub fn capacity(&self, stream: StreamId) -> usize {
         match &self.stage {
             Stage::Live(live) if live.progress == Progress::Ready => live.streams.capacity(stream),
+            _ => 0,
+        }
+    }
+
+    /// How much of what [`Self::send`] took hasn't been given out by
+    /// [`Self::outgoing`]. A caller that keeps this small lets what is more
+    /// urgent overtake it.
+    pub fn queued(&self, stream: StreamId) -> usize {
+        match &self.stage {
+            Stage::Live(live) => live.streams.queued(stream),
             _ => 0,
         }
     }
