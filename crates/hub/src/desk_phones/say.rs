@@ -51,16 +51,14 @@ fn refused(status: StatusCode, why: &str) -> Response {
 }
 
 /// The boss `agent` of this hub's Desk, with its crew.
-fn boss(
-    state: &Arc<GatewayState>,
-    agent: &str,
-) -> Result<(Arc<CrewHub>, Arc<AgentService>), Response> {
-    crate::desk_crew::for_state(state)
-        .and_then(|crew| {
-            crew.overseer_named(agent)
-                .map(|(service, _)| (crew, service))
-        })
-        .ok_or_else(|| refused(StatusCode::NOT_FOUND, "There is no such boss on this Desk."))
+fn boss(state: &Arc<GatewayState>, agent: &str) -> Option<(Arc<CrewHub>, Arc<AgentService>)> {
+    let crew = crate::desk_crew::for_state(state)?;
+    let (service, _) = crew.overseer_named(agent)?;
+    Some((crew, service))
+}
+
+fn no_boss() -> Response {
+    refused(StatusCode::NOT_FOUND, "There is no such boss on this Desk.")
 }
 
 /// Says the message to the boss `agent`: 200 with `kept` true once their DM
@@ -87,9 +85,8 @@ pub(super) async fn say(
     if crate::commands::command_of(text, false).is_some() {
         return PhoneRefused::NotAllowed.into_response();
     }
-    let (crew, service) = match boss(&state, &agent) {
-        Ok(found) => found,
-        Err(none) => return none,
+    let Some((crew, service)) = boss(&state, &agent) else {
+        return no_boss();
     };
     let caller = super::phone_caller(&phone).await;
     if let Some(turned_away) = rest_chat_refusal(&state, &agent, &service, &caller, text).await {
@@ -181,9 +178,8 @@ pub(super) async fn stop(
         Ok(allowed) => allowed.person,
         Err(why) => return why.into_response(),
     };
-    let service = match boss(&state, &agent) {
-        Ok((_, service)) => service,
-        Err(none) => return none,
+    let Some((_, service)) = boss(&state, &agent) else {
+        return no_boss();
     };
     let stopped = match service.sessions.find(DESK_CHANNEL, &person) {
         Ok(Some(dm)) => crate::session_handlers::stop_turn(&state, &service, &dm.id).await,

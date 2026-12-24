@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
+use axum::middleware::{from_fn, Next};
 use axum::Router;
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -44,8 +45,12 @@ async fn connected(desk: &Desk, id: Uuid) -> Phone {
         .unwrap()
 }
 
+/// Its routes as the hub serves them: what they run is the phone's.
 fn routes(desk: &Desk, phone: &Phone) -> Router {
-    sessions_router(desk.clone(), Arc::new(phone.clone()))
+    let id = phone.id();
+    sessions_router(desk.clone(), Arc::new(phone.clone())).layer(from_fn(
+        move |request: axum::extract::Request, next: Next| speaking(Some(id), next.run(request)),
+    ))
 }
 
 async fn send(app: &Router, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
