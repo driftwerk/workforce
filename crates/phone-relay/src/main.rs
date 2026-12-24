@@ -78,12 +78,13 @@ struct Args {
     #[arg(long, env = "PHONE_RELAY_ROOMS_PER_ADDRESS", default_value_t = Limits::default().rooms_per_address)]
     rooms_per_address: u32,
 
-    /// Sockets this copy holds open at once. The system's limit on open files
-    /// has to be higher.
+    /// Connections this copy holds open at once. The memory it needs grows with
+    /// them. With several copies each can take three open files, and the
+    /// system's limit on those has to be higher.
     #[arg(long, env = "PHONE_RELAY_SOCKETS", default_value_t = Limits::default().sockets)]
     sockets: usize,
 
-    /// Sockets this copy holds open at once from one address.
+    /// Connections this copy holds open at once from one address.
     #[arg(long, env = "PHONE_RELAY_SOCKETS_PER_ADDRESS", default_value_t = Limits::default().sockets_per_address)]
     sockets_per_address: u32,
 }

@@ -295,6 +295,7 @@ async fn a_grant_ask_raised_in_a_conversation_lands_in_needs_you_with_its_answer
         let ask = grant::Ask {
             skill: "pr-board".into(),
             contract: "c1".into(),
+            build: None,
             description: "Reads pull requests from GitHub.".into(),
             tools: vec![grant::AskedTool {
                 tool: "github.pulls_list".into(),

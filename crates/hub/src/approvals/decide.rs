@@ -155,14 +155,7 @@ fn claim_decision(
     decider: Decider<'_>,
     choice: PermissionChoice,
 ) -> Result<Decided, DecideError> {
-    let row = store
-        .get(request_id)
-        .map_err(DecideError::Failed)?
-        .ok_or(DecideError::Unknown)?;
-    let targets = store.targets(request_id).map_err(DecideError::Failed)?;
-    if !decider.eligible(&targets) {
-        return Err(DecideError::NotAnApprover);
-    }
+    let (row, targets) = approvable(store.as_ref(), request_id, decider)?;
     // A linked engine's ask: only the answers it offers.
     if row.tool_name == crate::boss_links::asks::TOOL {
         if let Some(why) = crate::boss_links::asks::refuses(&row, choice) {
@@ -182,17 +175,51 @@ fn claim_decision(
         }
         false => None,
     };
+    let decided = claimed(svc, store.as_ref(), row, &targets, decider, choice)?;
+    if let Decided::Resolved(_) = &decided {
+        granting
+            .as_ref()
+            .map_or(Ok(()), super::grant::Granting::make)?;
+    }
+    Ok(decided)
+}
+
+/// The request `request_id` and its approvers, when `decider` is one.
+pub(super) fn approvable(
+    store: &dyn PendingApprovalStore,
+    request_id: &str,
+    decider: Decider<'_>,
+) -> Result<(PendingApproval, Vec<Target>), DecideError> {
+    let row = store
+        .get(request_id)
+        .map_err(DecideError::Failed)?
+        .ok_or(DecideError::Unknown)?;
+    let targets = store.targets(request_id).map_err(DecideError::Failed)?;
+    match decider.eligible(&targets) {
+        true => Ok((row, targets)),
+        false => Err(DecideError::NotAnApprover),
+    }
+}
+
+/// Claims `row`, asking `targets`, for `decider`'s `choice`, first-wins
+/// across replicas: whether this decision resolved it.
+pub(super) fn claimed(
+    svc: &AgentService,
+    store: &dyn PendingApprovalStore,
+    row: PendingApproval,
+    targets: &[Target],
+    decider: Decider<'_>,
+    choice: PermissionChoice,
+) -> Result<Decided, DecideError> {
+    let request_id = row.request_id.clone();
     let won = store
-        .claim(request_id, outcome_of(choice), &decider.resolver_id(svc))
+        .claim(&request_id, outcome_of(choice), &decider.resolver_id(svc))
         .map_err(DecideError::Failed)?;
-    let row = store.get(request_id).ok().flatten().unwrap_or(row);
+    let row = store.get(&request_id).ok().flatten().unwrap_or(row);
     if !won {
         return Ok(Decided::AlreadyResolved(row));
     }
     super::approvers_changed(targets.iter().map(|t| t.approver_id.as_str()));
-    granting
-        .as_ref()
-        .map_or(Ok(()), super::grant::Granting::make)?;
     Ok(Decided::Resolved(row))
 }
 
@@ -207,7 +234,7 @@ fn outcome_of(choice: PermissionChoice) -> ApprovalOutcome {
 /// it) by `decider`: a linked engine's ask is answered down its link; the
 /// rest have their approvers' Slack cards rewritten, and the runs that
 /// asked them resume, once a run, in a task no caller hanging up stops.
-fn settle(
+pub(super) fn settle(
     registry: &Arc<AgentRegistry>,
     svc: Arc<AgentService>,
     store: Arc<dyn PendingApprovalStore>,
@@ -257,7 +284,13 @@ pub(crate) struct DecisionQuery {
     token: Option<String>,
 }
 
-fn refused(status: StatusCode, error: &str) -> Response {
+impl DecisionQuery {
+    pub(super) fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+}
+
+pub(super) fn refused(status: StatusCode, error: &str) -> Response {
     (status, Json(json!({ "error": error }))).into_response()
 }
 
@@ -269,6 +302,17 @@ async fn person_of(
     headers: &HeaderMap,
     token: Option<&str>,
 ) -> Result<String, Response> {
+    person_on(state, headers, token)
+        .await
+        .map(|(person, _)| person)
+}
+
+/// [`person_of`], and the paired device they ask from, if they do.
+pub(super) async fn person_on(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    token: Option<&str>,
+) -> Result<(String, Option<String>), Response> {
     let caller = resolve_caller_context(state, headers, token).await;
     match caller.auth_failure {
         Some(AuthFailure::InvalidCredentials) => {
@@ -291,7 +335,7 @@ async fn person_of(
     if crate::standing::suspended(state.identity_store.as_ref(), &person).is_some() {
         return Err(refused(StatusCode::FORBIDDEN, "this person is suspended"));
     }
-    Ok(person)
+    Ok((person, caller.device_id))
 }
 
 /// `POST /api/approvals/{request_id}/decision {choice}`: the signed-in
@@ -618,7 +662,7 @@ fn batch_json(
         "grant": (first.tool_name == super::grant::TOOL)
             .then(|| super::resume::resume_service(registry, first))
             .flatten()
-            .map(|service| super::grant::offered(&service, person)),
+            .map(|service| super::grant::offered(&service, person, first)),
         "trustable": trust.is_some(),
         "trusted_until": trusted_until,
         "place": rows.iter().find_map(|row| row.card.as_ref()).map(|card| json!({

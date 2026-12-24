@@ -584,10 +584,11 @@ impl WasmSkillStore {
                 }
                 None => 1,
             };
-            let (owner, visibility, shares) = match previous.filter(|p| p.owner.is_some()) {
-                Some(kept) => (kept.owner, kept.visibility, kept.shares),
-                None => (ownership.owner, ownership.visibility, Vec::new()),
-            };
+            let (owner, visibility, shares, transferred) =
+                match previous.filter(|p| p.owner.is_some()) {
+                    Some(kept) => (kept.owner, kept.visibility, kept.shares, kept.transferred),
+                    None => (ownership.owner, ownership.visibility, Vec::new(), false),
+                };
 
             let installed = InstalledWasmSkill {
                 manifest: manifest.clone(),
@@ -600,6 +601,7 @@ impl WasmSkillStore {
                 owner,
                 visibility,
                 shares,
+                transferred,
             };
             self.store_binary(&manifest.name, wasm_bytes, &manifest, &installed)?;
             Ok(installed)
@@ -653,7 +655,9 @@ impl WasmSkillStore {
         let mut installed = self
             .get_installed(name)
             .ok_or_else(|| eyre::eyre!("Skill '{name}' is not installed"))?;
-        installed.owner = write.owner_after(installed.owner.as_deref());
+        let owner = write.owner_after(installed.owner.as_deref());
+        installed.transferred |= owner != installed.owner;
+        installed.owner = owner;
         installed.visibility = write.visibility;
         installed.shares = write.grants;
         self.update_metadata(name, &installed)?;
@@ -773,6 +777,7 @@ mod tests {
             owner: None,
             visibility: Visibility::Private,
             shares: Vec::new(),
+            transferred: false,
         }
     }
 
@@ -1587,6 +1592,51 @@ mod tests {
         assert!(reopened
             .set_access("missing", AccessWrite::kept(Visibility::Global, Vec::new()))
             .is_err());
+    }
+
+    #[test]
+    fn a_skill_whose_owner_changed_stays_marked_through_rebuilds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = WasmSkillStore::open(tmp.path()).unwrap();
+        let install = |bytes: &[u8]| {
+            store
+                .install_prebuilt(
+                    test_manifest(),
+                    bytes,
+                    None,
+                    "test".into(),
+                    HashMap::new(),
+                    SkillOwnership::owned("alice", Visibility::Private),
+                )
+                .unwrap()
+        };
+        assert!(!install(b"v1").transferred);
+        let kept = store
+            .set_access(
+                "test-skill",
+                AccessWrite::kept(Visibility::Private, Vec::new()),
+            )
+            .unwrap();
+        assert!(
+            !kept.transferred,
+            "a change that keeps the owner marks nothing"
+        );
+        let given = store
+            .set_access(
+                "test-skill",
+                AccessWrite {
+                    owner: workforce_core::access::OwnerWrite::To("bob".into()),
+                    visibility: Visibility::Private,
+                    grants: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert!(given.transferred);
+        let rebuilt = install(b"v2");
+        assert_eq!(rebuilt.owner.as_deref(), Some("bob"));
+        assert!(rebuilt.transferred);
+        let reopened = WasmSkillStore::open(tmp.path()).unwrap();
+        assert!(reopened.get_installed("test-skill").unwrap().transferred);
     }
 
     #[test]

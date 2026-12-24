@@ -270,11 +270,12 @@ impl CrewHub {
             source: &name,
             waits: waits_of(&name, row),
         };
-        let asks = match row.tool_name == crate::approvals::grant::TOOL {
-            true => CardAsks::Grant {
+        let asks = match crate::approvals::grant::Ask::of_row(row) {
+            Some(ask) if ask.reads_bank() => CardAsks::Bank,
+            Some(_) => CardAsks::Grant {
                 everyone: crate::authz::is_admin(&boss, person),
             },
-            false => CardAsks::Requests,
+            None => CardAsks::Requests,
         };
         match self
             .desk

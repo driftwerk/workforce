@@ -16,6 +16,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use bytes::Bytes;
 use futures::{Sink, SinkExt, Stream, TryStreamExt};
 use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite;
 use workforce_phone_link::envelope::Reason;
@@ -26,7 +27,7 @@ use crate::connection::{attach, Visitor};
 use crate::limits::Entered;
 use crate::store::Holding;
 use crate::wire::{Reader, Wire, Writer};
-use crate::{socket_config, Relay};
+use crate::{bound_buffers, socket_config, Relay};
 
 pub(crate) const COPY_PATH: &str = "/v1/copy";
 
@@ -212,11 +213,13 @@ async fn dial(
         visitor,
     })
     .map_err(|_| Reason::Unavailable)?;
-    let dialing = tokio_tungstenite::connect_async_with_config(
-        format!("ws://{address}{COPY_PATH}"),
-        Some(socket_config()),
-        true,
-    );
+    let dialing = async {
+        let socket = TcpStream::connect(address).await?;
+        socket.set_nodelay(true)?;
+        bound_buffers(&socket)?;
+        let url = format!("ws://{address}{COPY_PATH}");
+        tokio_tungstenite::client_async_with_config(url, socket, Some(socket_config())).await
+    };
     let (socket, _) = relay
         .in_time(async { dialing.await.map_err(|_| Reason::Away) })
         .await

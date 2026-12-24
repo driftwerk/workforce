@@ -71,7 +71,7 @@ pub const COMPUTER_PATH: &str = "/v1/computer";
 pub const PHONE_PATH: &str = "/v1/phone";
 /// How many messages of one connection a computer may send before the relay
 /// says the phone was sent them.
-pub const CONNECTION_WINDOW: usize = 32;
+pub const CONNECTION_WINDOW: usize = 16;
 
 const CHALLENGE_CONTEXT: &[u8] = b"desk phone relay room challenge v1\0";
 const MAX_ADDRESS: usize = 255;
