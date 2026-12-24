@@ -447,7 +447,7 @@ mod tests {
         use workforce_common::channels::DESK_CHANNEL;
 
         use crate::boss::store::{
-            BossStore, Facts, MemoryBossStore, NewDigest, NewNotice, NoticeKind, Outcome,
+            Facts, MemoryBossStore, NewDigest, NewNotice, NoticeKind, Outcome,
         };
         use crate::boss::{quick, BossKey, Bosses};
 
