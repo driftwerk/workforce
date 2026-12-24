@@ -482,7 +482,12 @@ impl Desk {
                 _ = self.0.cancel.cancelled() => return,
                 Some(id) = soon.recv() => self.read_spend(id).await,
                 _ = tell.tick() => self.tell_spend(),
-                _ = sweep.tick() => self.sweep_memory().await,
+                _ = sweep.tick() => {
+                    self.sweep_memory().await;
+                    if let Err(e) = self.0.store.phone_offers_sweep().await {
+                        tracing::warn!(error = format!("{e:#}"), "couldn't clear expired offers to pair a phone");
+                    }
+                }
                 _ = measure.tick() => self.measure_memory().await,
                 job = jobs.recv() => match job {
                     None => return,

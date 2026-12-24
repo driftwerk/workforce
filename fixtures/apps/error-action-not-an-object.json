@@ -1,0 +1,32 @@
+{
+  "input": {
+    "title": "Bank lines",
+    "parts": [
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "stat",
+          "value": "count"
+        }
+      },
+      {
+        "feed": "6f1c2a9e-3b4d-4e5f-8a7b-1c2d3e4f5a6b",
+        "view": {
+          "kind": "table",
+          "columns": [
+            "date",
+            "amount",
+            "id"
+          ]
+        }
+      }
+    ],
+    "actions": [
+      "explain"
+    ]
+  },
+  "result": {
+    "ok": false,
+    "error": "action 1 must be an object"
+  }
+}

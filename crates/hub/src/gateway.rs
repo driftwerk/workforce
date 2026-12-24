@@ -1042,6 +1042,16 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             "/api/auth/spotify/callback",
             get(crate::spotify_oauth_callback::spotify_oauth_callback),
         )
+        // Slack's sign-in, sent on from the forwarding page any hub serves
+        // over `https` to the person's own hub's loopback.
+        .route(
+            "/api/auth/slack/forward/{port}",
+            get(crate::slack_sign_in::forward),
+        )
+        .route(
+            crate::slack_sign_in::CALLBACK,
+            get(crate::slack_sign_in::callback),
+        )
         // Identity & Team management (DW-472, DW-473)
         .route("/api/identities", get(crate::api_handlers::identity::list_identities).post(crate::api_handlers::identity::create_identity))
         .route("/api/identities/{id}", get(crate::api_handlers::identity::get_identity).put(crate::api_handlers::identity::update_identity).delete(crate::api_handlers::identity_lifecycle::delete_with_defaults))
@@ -1882,13 +1892,15 @@ pub(crate) fn desk_features(of_a_person: bool) -> Vec<String> {
         .chain((deliveries && crate::sealed::installed().is_some()).then_some(crate::sealed::FEATURE))
         .chain(
             (deliveries && crate::library::installed().is_some())
-                .then_some(
+                .then(|| {
                     [
                         workforce_common::channels::desk::DeskSignal::Library,
                         workforce_common::channels::desk::DeskSignal::Pipelines,
                     ]
-                    .map(workforce_common::channels::desk::DeskSignal::feature),
-                )
+                    .map(workforce_common::channels::desk::DeskSignal::feature)
+                    .into_iter()
+                    .chain([crate::library::APPS_FEATURE])
+                })
                 .into_iter()
                 .flatten(),
         )

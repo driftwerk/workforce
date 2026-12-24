@@ -55,23 +55,14 @@ impl Introduction {
     /// Introduces a phone by the name its owner gave it, less anything that
     /// couldn't be shown.
     pub fn new(name: &str, approval_key: Option<ApprovalKey>) -> Self {
-        let shown: String = name.chars().filter(|c| !misleads(*c)).collect();
-        let shown: String = shown.trim().chars().take(MAX_NAME).collect();
-        let named = Self {
-            name: shown,
+        Self {
+            name: phone_name(name).unwrap_or_else(|_| "Phone".into()),
             approval_key,
-        };
-        match named.check() {
-            Ok(()) => named,
-            Err(_) => Self {
-                name: "Phone".into(),
-                ..named
-            },
         }
     }
 
     fn encode(&self) -> Result<Vec<u8>, LinkError> {
-        self.check()?;
+        check_name(&self.name)?;
         serde_json::to_vec(self)
             .ok()
             .filter(|json| json.len() <= MAX_INTRODUCTION)
@@ -81,18 +72,26 @@ impl Introduction {
     fn decode(json: &[u8]) -> Result<Self, LinkError> {
         serde_json::from_slice(json)
             .map_err(|_| LinkError::Protocol("an unreadable introduction"))
-            .and_then(|introduction: Self| introduction.check().map(|()| introduction))
+            .and_then(|introduction: Self| check_name(&introduction.name).map(|()| introduction))
     }
+}
 
-    fn check(&self) -> Result<(), LinkError> {
-        let shown = self.name.chars().count() <= MAX_NAME
-            && !self.name.chars().any(misleads)
-            && self
-                .name
-                .chars()
-                .any(|c| !c.is_whitespace() && !JOINERS.contains(&c));
-        shown.then_some(()).ok_or(LinkError::Name)
-    }
+/// `name` as a phone may be called, when it is paired and when it is
+/// renamed: less anything that couldn't be shown, and no longer than it may
+/// be. One with nothing left to see is refused.
+pub fn phone_name(name: &str) -> Result<String, LinkError> {
+    let shown: String = name.chars().filter(|c| !misleads(*c)).collect();
+    let shown: String = shown.trim().chars().take(MAX_NAME).collect();
+    check_name(&shown).map(|()| shown)
+}
+
+fn check_name(name: &str) -> Result<(), LinkError> {
+    let shown = name.chars().count() <= MAX_NAME
+        && !name.chars().any(misleads)
+        && name
+            .chars()
+            .any(|c| !c.is_whitespace() && !JOINERS.contains(&c));
+    shown.then_some(()).ok_or(LinkError::Name)
 }
 
 /// Unseen, but part of how emoji and some languages are written.
@@ -474,6 +473,10 @@ mod tests {
         ] {
             let introduction = Introduction::new(given, None);
             assert_eq!(introduction.name, shown);
+            match phone_name(given) {
+                Ok(renamed) => assert_eq!(renamed, shown),
+                Err(why) => assert_eq!((why, shown), (LinkError::Name, "Phone")),
+            }
             assert!(introduction.encode().is_ok());
         }
     }

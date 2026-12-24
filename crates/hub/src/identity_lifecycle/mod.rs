@@ -69,6 +69,8 @@ pub enum Category {
     IdentityRecord,
     RemoteMcpTokens,
     Devices,
+    /// The phones paired with the person's Desk, and offers to pair one.
+    DeskPhones,
     ChannelAllowlist,
     Teams,
     RoleGrants,
@@ -118,10 +120,11 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 39] = [
+    pub const ALL: [Category; 40] = [
         Self::IdentityRecord,
         Self::RemoteMcpTokens,
         Self::Devices,
+        Self::DeskPhones,
         Self::ChannelAllowlist,
         Self::Teams,
         Self::RoleGrants,
@@ -168,7 +171,7 @@ impl Category {
         let (merge, delete) = match self {
             Self::IdentityRecord => (M::Move, D::Erase),
             Self::RemoteMcpTokens => (M::Revoke, D::Erase),
-            Self::Devices => (M::Move, D::Erase),
+            Self::Devices | Self::DeskPhones => (M::Move, D::Erase),
             Self::ChannelAllowlist => (M::Keep, D::Erase),
             Self::Teams => (M::Move, D::Erase),
             Self::RoleGrants
@@ -227,6 +230,7 @@ impl Category {
             Self::IdentityRecord
             | Self::RemoteMcpTokens
             | Self::Devices
+            | Self::DeskPhones
             | Self::ChannelAllowlist
             | Self::Teams
             | Self::RoleGrants
@@ -253,6 +257,7 @@ impl Category {
             Self::Sessions | Self::SubagentJobs => SuspendRule::Stop,
             Self::RemoteMcpTokens
             | Self::Devices
+            | Self::DeskPhones
             | Self::Approvals
             | Self::HeartbeatChecks
             | Self::LearningPlans => SuspendRule::Refuse,
@@ -299,6 +304,7 @@ impl Category {
             Self::IdentityRecord => "identity_record",
             Self::RemoteMcpTokens => "remote_mcp_tokens",
             Self::Devices => "devices",
+            Self::DeskPhones => "desk_phones",
             Self::ChannelAllowlist => "channel_allowlist",
             Self::Teams => "teams",
             Self::RoleGrants => "role_grants",
@@ -694,6 +700,9 @@ pub struct Lifecycle {
     /// What Desk keeps of agents' work on the person's computer, on a hub
     /// that runs Desk.
     pub desk_activity: Option<Arc<dyn DeskActivityStore>>,
+    /// The phones people paired with this hub's Desk, on a hub that runs
+    /// Desk.
+    pub desk_phones: Option<Arc<dyn OwnedRows>>,
     /// What agents notified people of, and their settings for it.
     pub notices: Option<Arc<dyn crate::notices::NoticeStore>>,
     pub external_skills: Arc<crate::external_skills::ExternalSkills>,
@@ -908,6 +917,7 @@ pub fn pausable(category: Category) -> Option<&'static dyn Pausable> {
         Category::IdentityRecord
         | Category::RemoteMcpTokens
         | Category::Devices
+        | Category::DeskPhones
         | Category::ChannelAllowlist
         | Category::Teams
         | Category::RoleGrants
@@ -949,6 +959,7 @@ pub fn holding(category: Category) -> &'static dyn Holding {
         Category::IdentityRecord => &access::IdentityRecord,
         Category::RemoteMcpTokens => &access::RemoteMcpTokens,
         Category::Devices => &access::Devices,
+        Category::DeskPhones => &records::DESK_PHONES,
         Category::ChannelAllowlist => &access::ChannelAllowlist,
         Category::Teams => &access::Teams,
         Category::RoleGrants => &access::RoleGrants,

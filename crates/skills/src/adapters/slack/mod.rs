@@ -19,7 +19,7 @@ pub mod transport;
 use std::sync::Arc;
 
 use eyre::Result;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -63,6 +63,9 @@ pub struct SlackStartResult {
     /// JoinHandles for all spawned workspace tasks.
     /// Abort these to tear down the connection.
     pub task_handles: Vec<JoinHandle<()>>,
+    /// Sent `true`, the sockets close between two events and the tasks end
+    /// once every event received is in `action_rx`.
+    pub stop: watch::Sender<bool>,
 }
 
 /// Outbound surfaces + bot identities + bindings built without opening a
@@ -88,6 +91,9 @@ pub struct SlackTransportHandles {
     pub action_rx: mpsc::Receiver<SlackAction>,
     pub action_tx: mpsc::Sender<SlackAction>,
     pub task_handles: Vec<JoinHandle<()>>,
+    /// Sent `true`, the sockets close between two events and the tasks end
+    /// once every event received is in `action_rx`.
+    pub stop: watch::Sender<bool>,
 }
 
 /// A running workspace connection.
@@ -207,6 +213,7 @@ impl SlackSkill {
             bindings: s.bindings,
             team_bindings: s.team_bindings,
             task_handles: t.task_handles,
+            stop: t.stop,
         })
     }
 
@@ -336,11 +343,13 @@ impl SlackSkill {
 
     /// Open the transport sockets and spawn the per-workspace event-handler
     /// tasks for the surfaces built by [`build_surfaces`](Self::build_surfaces).
-    /// Leader-only — this is where inbound Slack events are received. Abort the
-    /// returned handles to tear the connection down.
+    /// Leader-only — this is where inbound Slack events are received. Send the
+    /// returned `stop` to close the sockets losing nothing they received, or
+    /// abort the handles to tear the connection down at once.
     pub fn start_transport(&mut self) -> SlackTransportHandles {
         let (action_tx, action_rx) = mpsc::channel(256);
         let mut task_handles: Vec<JoinHandle<()>> = Vec::new();
+        let (stop, stopping) = watch::channel(false);
 
         for runtime in &self.runtimes {
             let action_tx = action_tx.clone();
@@ -350,9 +359,7 @@ impl SlackSkill {
             }
             let (event_tx, mut event_rx) = mpsc::channel(256);
 
-            let transport_handle = tokio::spawn(async move {
-                transport.run(event_tx).await;
-            });
+            let transport_handle = tokio::spawn(transport.run(event_tx, stopping.clone()));
             task_handles.push(transport_handle);
 
             let handler = Arc::clone(&runtime.event_handler);
@@ -377,6 +384,7 @@ impl SlackSkill {
             action_rx,
             action_tx,
             task_handles,
+            stop,
         }
     }
 

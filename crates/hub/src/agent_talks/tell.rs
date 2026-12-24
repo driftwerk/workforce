@@ -8,8 +8,9 @@ use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget, DESK
 
 use super::{fenced, Message, Speaker, Talk, TalkState};
 use crate::boss::store::{NewNotice, NoticeKind};
-use crate::desk_surface::{deliver, Delivery};
+use crate::desk_surface::{deliver, Delivery, Stamp};
 use crate::gateway::GatewayState;
+use crate::serve::AgentService;
 
 /// What a boss's inbox says of `message`, kept in `talk`: none for the
 /// agent's own words.
@@ -100,14 +101,31 @@ pub async fn told(state: &GatewayState, talk: &Talk, message: &Message) {
 }
 
 /// Puts `line` in `talk`'s agent's Desk DM with its person, marked with the
-/// talk so Desk shows it live.
+/// talk so Desk shows it live. A request's line is quiet while the
+/// person's Needs you list carries it: its item's popup is the one alert.
 pub async fn in_dm(state: &GatewayState, talk: &Talk, line: String) {
     let Some(agent) = state.registry.get(&talk.agent) else {
         return;
     };
     let dm = DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
     let delivery = Delivery::talk(DeliveryKind::Notice, line, talk.id);
+    let delivery = match talk.state == TalkState::Asking && carried(&agent).await {
+        true => delivery.stamped(Stamp::QUIET),
+        false => delivery,
+    };
     if let Err(e) = deliver(&agent, &talk.person, &dm, delivery).await {
         tracing::warn!(talk = %talk.id, error = %e, "telling an agent's DM of its talk");
+    }
+    if talk.state == TalkState::Asking {
+        crate::desk_crew::approvals_moved();
+    }
+}
+
+/// Whether `agent`'s person's Needs you list carries what waits on them
+/// from agents.
+async fn carried(agent: &AgentService) -> bool {
+    match crate::desk_crew::for_agent(agent) {
+        Some((crew, _)) => crew.carries_approvals().await,
+        None => false,
     }
 }

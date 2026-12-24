@@ -21,7 +21,7 @@ pub use engine::{
     ActionOutcome, ActionSink, ChannelProbe, MonitorEngine, MonitorEngineConfig, PollReport, Probe,
     WorkflowNotifySink,
 };
-pub use invoke::{GovernedInvoker, InvokeError, ToolCall, ToolInvoke};
+pub use invoke::{Clicked, GovernedInvoker, InvokeError, ToolCall, ToolInvoke};
 pub use runtime::{
     EngineAgent, KnownAgents, MonitorRuntime, MonitorStatus, MonitorSummary, OwnedMonitor,
 };

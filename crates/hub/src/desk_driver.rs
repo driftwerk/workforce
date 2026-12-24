@@ -162,6 +162,8 @@ pub fn register_tools(service: &AgentService) {
     }
     // Setting a connection up itself, in Desk's own browser.
     crate::desk_connections::setup::register(service);
+    // Reading the person's signed-in Slack workspaces, as they allow.
+    crate::slack_reading::register(service);
     // Talking to agents on the hubs the person linked.
     crate::agent_talks::register(service);
 }
@@ -1191,11 +1193,13 @@ pub async fn mount(
     cancel: CancellationToken,
 ) -> Result<Router> {
     let app = app.merge(crate::gateway::hardened(
-        crate::surface_allows::routes(Arc::clone(state)).merge(crate::desk_floor::router(
-            Arc::clone(state),
-            crate::desk_floor::Sources::installed()
-                .map(|sources| sources.reading_plans(state, cancel.clone())),
-        )),
+        crate::surface_allows::routes(Arc::clone(state))
+            .merge(crate::slack_reading::routes(Arc::clone(state)))
+            .merge(crate::desk_floor::router(
+                Arc::clone(state),
+                crate::desk_floor::Sources::installed()
+                    .map(|sources| sources.reading_plans(state, cancel.clone())),
+            )),
     ));
     if let Some(floor) = crate::floor::installed() {
         floor.gists.serve(Arc::new(crate::floor::gists::HubModel {

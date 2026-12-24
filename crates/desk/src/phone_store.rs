@@ -1,0 +1,1218 @@
+//! The phones paired with this computer, and the offers they are paired
+//! from, in Postgres: any copy of the hub may make an offer, take a claim
+//! on it, or remove a phone another copy holds the link of.
+//!
+//! A link finds its phone or offer by the id the relay names, whoever's it
+//! is, and is told the person. Everything a person does is theirs alone:
+//! those calls take the person, and another's phone isn't there for them.
+
+use chrono::{DateTime, Utc};
+use eyre::{eyre, Context, Result};
+use tokio_postgres::Row;
+use uuid::Uuid;
+use workforce_phone_link::{phone_name, ApprovalKey, OfferKey, PublicKey, Secret};
+
+use crate::store::DeskStore;
+
+/// How long an offer may be claimed.
+pub const OFFER_SECS: i32 = 120;
+/// How long a claimed offer waits on the person to allow the phone.
+pub const ALLOW_SECS: i32 = 600;
+/// How long an offer's row is kept, to say why a late scan is refused.
+const OFFER_KEPT_DAYS: i32 = 1;
+/// How long a removed phone that hasn't come back may still be told.
+const UNTOLD_DAYS: i32 = 30;
+
+/// A phone the person allows: what it said of itself, and the pass it is
+/// given to the computer's room on the relay.
+#[derive(Debug, Clone)]
+pub struct NewPhone {
+    /// As its introduction gave it.
+    pub name: String,
+    pub link_key: PublicKey,
+    /// None on a phone with no passcode.
+    pub approval_key: Option<ApprovalKey>,
+    /// Kept as [`Secret::hash`], which is what the relay knows it by.
+    pub pass: Secret,
+    pub may_run: bool,
+}
+
+/// A phone paired now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Phone {
+    pub id: Uuid,
+    pub person: String,
+    pub name: String,
+    pub link_key: PublicKey,
+    /// None on a phone with no passcode.
+    pub approval_key: Option<ApprovalKey>,
+    pub pass_hash: [u8; 32],
+    /// Its own switch, whatever its person's over all their phones says.
+    pub may_run: bool,
+    pub paired_at: DateTime<Utc>,
+    pub last_seen_at: Option<DateTime<Utc>>,
+}
+
+/// Whom a link finds by a phone's id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Known {
+    Paired(Phone),
+    /// Removed and not yet told: it finishes its handshake with its key, is
+    /// told, and gets nothing else.
+    Removed {
+        person: String,
+        link_key: PublicKey,
+    },
+}
+
+/// What a phone may do now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    /// Paired: `may_run` is its own switch and its person's over all of
+    /// theirs.
+    Paired {
+        person: String,
+        may_run: bool,
+    },
+    Removed,
+}
+
+/// An offer to pair that may still be claimed.
+#[derive(Debug, Clone)]
+pub struct Offer {
+    pub id: Uuid,
+    pub person: String,
+    /// What the handshake of a phone that scanned it is made with.
+    pub key: OfferKey,
+    /// The hash of [`Secret::offer_pass`], which the relay knows the phone
+    /// by until it is paired.
+    pub pass_hash: [u8; 32],
+    pub expires_at: DateTime<Utc>,
+}
+
+/// What came of a claim on an offer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Claimed {
+    /// This claim took it: the phone waits on `person` to allow it.
+    Taken {
+        person: String,
+    },
+    Used,
+    /// The person turned it down, or made another in its place.
+    Ended,
+    Expired,
+    Unknown,
+}
+
+const PHONE: &str = "id, person, name, link_key, approval_key, pass_hash, may_run, paired_at, \
+     last_seen_at";
+
+const OFFER: &str = "id, person, offer_key, pass_hash, expires_at";
+
+fn bytes<const N: usize>(kept: &[u8]) -> Result<[u8; N]> {
+    kept.try_into()
+        .with_context(|| format!("{} bytes kept where {N} belong", kept.len()))
+}
+
+fn link_key_of(r: &Row) -> Result<PublicKey> {
+    Ok(bytes::<32>(r.try_get("link_key")?)?.try_into()?)
+}
+
+fn phone_of(r: &Row) -> Result<Phone> {
+    Ok(Phone {
+        id: r.try_get("id")?,
+        person: r.try_get("person")?,
+        name: r.try_get("name")?,
+        link_key: link_key_of(r)?,
+        approval_key: r
+            .try_get::<_, Option<&[u8]>>("approval_key")?
+            .map(|kept| ApprovalKey::try_from(bytes::<65>(kept)?).map_err(|why| eyre!(why)))
+            .transpose()?,
+        pass_hash: bytes(r.try_get("pass_hash")?)?,
+        may_run: r.try_get("may_run")?,
+        paired_at: r.try_get("paired_at")?,
+        last_seen_at: r.try_get("last_seen_at")?,
+    })
+}
+
+fn offer_of(r: &Row) -> Result<Offer> {
+    Ok(Offer {
+        id: r.try_get("id")?,
+        person: r.try_get("person")?,
+        key: bytes::<32>(r.try_get("offer_key")?)?.into(),
+        pass_hash: bytes(r.try_get("pass_hash")?)?,
+        expires_at: r.try_get("expires_at")?,
+    })
+}
+
+impl DeskStore {
+    /// Offers to pair a phone with `person` for [`OFFER_SECS`], by the QR
+    /// code that holds `secret`. It ends any offer of theirs not yet
+    /// claimed.
+    pub async fn phone_offer_put(&self, person: &str, secret: &Secret) -> Result<Offer> {
+        self.phone_offers_sweep().await?;
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        // Of two offers made at once, one ends the other.
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('desk_phone_pairings:' || $1))",
+            &[&person],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE desk_phone_pairings SET ended_at = now(), offer_key = NULL \
+             WHERE person = $1 AND num_nonnulls(claimed_at, declined_at, ended_at) = 0",
+            &[&person],
+        )
+        .await
+        .context("ending a person's earlier offers")?;
+        let row = tx
+            .query_one(
+                &format!(
+                    "INSERT INTO desk_phone_pairings (id, person, offer_key, pass_hash, expires_at) \
+                     VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5::int)) \
+                     RETURNING {OFFER}"
+                ),
+                &[
+                    &Uuid::new_v4(),
+                    &person,
+                    &secret.offer_key().as_bytes().as_slice(),
+                    &secret.offer_pass().hash().as_slice(),
+                    &OFFER_SECS,
+                ],
+            )
+            .await
+            .context("keeping an offer to pair")?;
+        let offer = offer_of(&row)?;
+        tx.commit().await?;
+        Ok(offer)
+    }
+
+    /// Offer `id`, while it may still be claimed.
+    pub async fn phone_offer(&self, id: Uuid) -> Result<Option<Offer>> {
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                &format!(
+                    "SELECT {OFFER} FROM desk_phone_pairings \
+                     WHERE id = $1 AND offer_key IS NOT NULL AND expires_at > now()"
+                ),
+                &[&id],
+            )
+            .await
+            .context("reading an offer to pair")?
+            .as_ref()
+            .map(offer_of)
+            .transpose()
+    }
+
+    /// Claims offer `id` for the phone that has just introduced itself with
+    /// it, which its handshake proved. Of claims at once, on any copies of
+    /// the hub, one takes it; its key is gone from then on.
+    pub async fn phone_offer_claim(&self, id: Uuid) -> Result<Claimed> {
+        let client = self.pool().get().await?;
+        let taken = client
+            .query_opt(
+                "UPDATE desk_phone_pairings SET claimed_at = now(), offer_key = NULL \
+                 WHERE id = $1 AND offer_key IS NOT NULL AND expires_at > now() \
+                 RETURNING person",
+                &[&id],
+            )
+            .await
+            .context("claiming an offer to pair")?;
+        if let Some(row) = taken {
+            return Ok(Claimed::Taken {
+                person: row.try_get(0)?,
+            });
+        }
+        let Some(row) = client
+            .query_opt(
+                "SELECT claimed_at IS NOT NULL, num_nonnulls(declined_at, ended_at) > 0 \
+                 FROM desk_phone_pairings WHERE id = $1",
+                &[&id],
+            )
+            .await
+            .context("reading why an offer wasn't claimed")?
+        else {
+            return Ok(Claimed::Unknown);
+        };
+        Ok(match (row.try_get(0)?, row.try_get(1)?) {
+            (true, _) => Claimed::Used,
+            (false, true) => Claimed::Ended,
+            (false, false) => Claimed::Expired,
+        })
+    }
+
+    /// Turns down offer `id` of `person`, claimed or not, for good: whether
+    /// it still could be.
+    pub async fn phone_offer_decline(&self, person: &str, id: Uuid) -> Result<bool> {
+        let client = self.pool().get().await?;
+        let declined = client
+            .execute(
+                "UPDATE desk_phone_pairings SET declined_at = now(), offer_key = NULL \
+                 WHERE id = $1 AND person = $2 \
+                   AND num_nonnulls(paired_at, declined_at, ended_at) = 0",
+                &[&id, &person],
+            )
+            .await
+            .context("declining a phone")?;
+        Ok(declined == 1)
+    }
+
+    /// Keeps `new` as a phone of `person`, whose claimed offer `offer` is,
+    /// once and within [`ALLOW_SECS`] of the claim. None when no claim on it
+    /// waits on them. A link key is one phone, and whoever pairs it last has
+    /// it: an earlier pairing of it ends, another person's too, and is never
+    /// told it was removed, as the phone is paired.
+    pub async fn phone_pair(
+        &self,
+        person: &str,
+        offer: Uuid,
+        new: &NewPhone,
+    ) -> Result<Option<Phone>> {
+        let name = phone_name(&new.name)?;
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        // Of two pairings of one key at once, the second ends the first.
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('desk_phones:' || encode($1, 'hex')))",
+            &[&new.link_key.as_bytes().as_slice()],
+        )
+        .await?;
+        let settled = tx
+            .execute(
+                "UPDATE desk_phone_pairings SET paired_at = now() \
+                 WHERE id = $1 AND person = $2 \
+                   AND num_nonnulls(paired_at, declined_at, ended_at) = 0 \
+                   AND claimed_at > now() - make_interval(secs => $3::int)",
+                &[&offer, &person, &ALLOW_SECS],
+            )
+            .await
+            .context("settling an offer to pair")?;
+        if settled == 0 {
+            return Ok(None);
+        }
+        tx.execute(
+            "UPDATE desk_phones \
+             SET removed_at = coalesce(removed_at, now()), told_at = now(), \
+               approval_key = NULL, may_run = false \
+             WHERE link_key = $1 AND told_at IS NULL",
+            &[&new.link_key.as_bytes().as_slice()],
+        )
+        .await
+        .context("ending a phone's earlier pairing")?;
+        let row = tx
+            .query_one(
+                &format!(
+                    "INSERT INTO desk_phones \
+                       (id, person, name, link_key, approval_key, pass_hash, may_run, paired_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, now()) RETURNING {PHONE}"
+                ),
+                &[
+                    &Uuid::new_v4(),
+                    &person,
+                    &name,
+                    &new.link_key.as_bytes().as_slice(),
+                    &new.approval_key.as_ref().map(|k| k.as_bytes().as_slice()),
+                    &new.pass.hash().as_slice(),
+                    &new.may_run,
+                ],
+            )
+            .await
+            .context("keeping a phone")?;
+        let phone = phone_of(&row)?;
+        tx.commit().await?;
+        Ok(Some(phone))
+    }
+
+    /// Phone `id`, whoever's it is. None for one never paired, removed and
+    /// told, or paired anew as another.
+    pub async fn phone(&self, id: Uuid) -> Result<Option<Known>> {
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                &format!(
+                    "SELECT {PHONE}, removed_at IS NOT NULL AS removed FROM desk_phones \
+                     WHERE id = $1 AND told_at IS NULL"
+                ),
+                &[&id],
+            )
+            .await
+            .context("reading a phone")?
+            .map(|r| {
+                Ok(match r.try_get("removed")? {
+                    true => Known::Removed {
+                        person: r.try_get("person")?,
+                        link_key: link_key_of(&r)?,
+                    },
+                    false => Known::Paired(phone_of(&r)?),
+                })
+            })
+            .transpose()
+    }
+
+    /// The phones paired with `person` now, oldest first.
+    pub async fn phones(&self, person: &str) -> Result<Vec<Phone>> {
+        let client = self.pool().get().await?;
+        client
+            .query(
+                &format!(
+                    "SELECT {PHONE} FROM desk_phones \
+                     WHERE person = $1 AND removed_at IS NULL ORDER BY paired_at, id"
+                ),
+                &[&person],
+            )
+            .await
+            .context("reading a person's phones")?
+            .iter()
+            .map(phone_of)
+            .collect()
+    }
+
+    /// What phone `id` may do now; None as [`Self::phone`] says it.
+    pub async fn phone_standing(&self, id: Uuid) -> Result<Option<Standing>> {
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                "SELECT p.person, p.removed_at IS NOT NULL, \
+                   p.may_run AND coalesce(s.may_run, true) \
+                 FROM desk_phones p LEFT JOIN desk_phone_switches s USING (person) \
+                 WHERE p.id = $1 AND p.told_at IS NULL",
+                &[&id],
+            )
+            .await
+            .context("reading what a phone may do")?
+            .map(|r| {
+                Ok(match r.try_get(1)? {
+                    true => Standing::Removed,
+                    false => Standing::Paired {
+                        person: r.try_get(0)?,
+                        may_run: r.try_get(2)?,
+                    },
+                })
+            })
+            .transpose()
+    }
+
+    /// Keeps that phone `id` is connected now, unless it was removed.
+    pub async fn phone_seen(&self, id: Uuid) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE desk_phones SET last_seen_at = now() \
+                 WHERE id = $1 AND removed_at IS NULL",
+                &[&id],
+            )
+            .await
+            .context("keeping when a phone was last seen")?;
+        Ok(())
+    }
+
+    /// Changes the name of `person`'s phone `id`, its `may_run`, or both,
+    /// and leaves what isn't given; None for one that isn't paired with
+    /// them.
+    pub async fn phone_change(
+        &self,
+        person: &str,
+        id: Uuid,
+        name: Option<&str>,
+        may_run: Option<bool>,
+    ) -> Result<Option<Phone>> {
+        let name = name.map(phone_name).transpose()?;
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                &format!(
+                    "UPDATE desk_phones SET name = coalesce($3, name), \
+                       may_run = coalesce($4, may_run) \
+                     WHERE id = $1 AND person = $2 AND removed_at IS NULL RETURNING {PHONE}"
+                ),
+                &[&id, &person, &name, &may_run],
+            )
+            .await
+            .context("changing a phone")?
+            .as_ref()
+            .map(phone_of)
+            .transpose()
+    }
+
+    /// Removes `person`'s phone `id`, and with it its approval key and all it
+    /// may do: whether it was paired with them.
+    pub async fn phone_remove(&self, person: &str, id: Uuid) -> Result<bool> {
+        let client = self.pool().get().await?;
+        let removed = client
+            .execute(
+                "UPDATE desk_phones \
+                 SET removed_at = now(), approval_key = NULL, may_run = false \
+                 WHERE id = $1 AND person = $2 AND removed_at IS NULL",
+                &[&id, &person],
+            )
+            .await
+            .context("removing a phone")?;
+        Ok(removed == 1)
+    }
+
+    /// Keeps that removed phone `id` has been told it was.
+    pub async fn phone_told(&self, id: Uuid) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE desk_phones SET told_at = now() \
+                 WHERE id = $1 AND removed_at IS NOT NULL AND told_at IS NULL",
+                &[&id],
+            )
+            .await
+            .context("keeping that a phone was told it was removed")?;
+        Ok(())
+    }
+
+    /// The passes the relay may forget now, by phone: of those removed and
+    /// told, and of those that weren't back to be told in [`UNTOLD_DAYS`].
+    pub async fn phone_passes_over(&self) -> Result<Vec<(Uuid, [u8; 32])>> {
+        let client = self.pool().get().await?;
+        client
+            .query(
+                "SELECT id, pass_hash FROM desk_phones \
+                 WHERE pass_hash IS NOT NULL \
+                   AND (told_at IS NOT NULL OR removed_at < now() - make_interval(days => $1)) \
+                 ORDER BY removed_at, id",
+                &[&UNTOLD_DAYS],
+            )
+            .await
+            .context("reading the passes of phones removed")?
+            .iter()
+            .map(|r| Ok((r.try_get(0)?, bytes(r.try_get(1)?)?)))
+            .collect()
+    }
+
+    /// Clears the pass of removed phone `id`, once the relay has forgotten
+    /// it.
+    pub async fn phone_pass_forgotten(&self, id: Uuid) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE desk_phones SET pass_hash = NULL WHERE id = $1 AND removed_at IS NOT NULL",
+                &[&id],
+            )
+            .await
+            .context("forgetting a removed phone's pass")?;
+        Ok(())
+    }
+
+    /// Whether any phone of `person` may run things, by their one switch
+    /// over them all.
+    pub async fn phones_may_run(&self, person: &str) -> Result<bool> {
+        let client = self.pool().get().await?;
+        Ok(client
+            .query_opt(
+                "SELECT may_run FROM desk_phone_switches WHERE person = $1",
+                &[&person],
+            )
+            .await
+            .context("reading whether a person's phones may run things")?
+            .map(|r| r.try_get(0))
+            .transpose()?
+            .unwrap_or(true))
+    }
+
+    pub async fn set_phones_may_run(&self, person: &str, on: bool) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "INSERT INTO desk_phone_switches (person, may_run) VALUES ($1, $2) \
+                 ON CONFLICT (person) DO UPDATE SET may_run = excluded.may_run",
+                &[&person, &on],
+            )
+            .await
+            .context("keeping whether a person's phones may run things")?;
+        Ok(())
+    }
+
+    /// Clears the keys of offers nobody claimed in time, and forgets old
+    /// offers.
+    pub(crate) async fn phone_offers_sweep(&self) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE desk_phone_pairings SET offer_key = NULL \
+                 WHERE offer_key IS NOT NULL AND expires_at <= now()",
+                &[],
+            )
+            .await
+            .context("clearing the keys of expired offers")?;
+        client
+            .execute(
+                "DELETE FROM desk_phone_pairings \
+                 WHERE expires_at < now() - make_interval(days => $1)",
+                &[&OFFER_KEPT_DAYS],
+            )
+            .await
+            .context("forgetting old offers to pair")?;
+        Ok(())
+    }
+
+    /// How many phones `person` has paired now.
+    pub async fn phones_held(&self, person: &str) -> Result<u64> {
+        let client = self.pool().get().await?;
+        let held: i64 = client
+            .query_one(
+                "SELECT count(*) FROM desk_phones WHERE person = $1 AND removed_at IS NULL",
+                &[&person],
+            )
+            .await
+            .context("counting a person's phones")?
+            .try_get(0)?;
+        Ok(u64::try_from(held)?)
+    }
+
+    /// Everyone anything is kept of here, and how many phones each has: one
+    /// at least, so that who has only a removed phone or an offer is found
+    /// too.
+    pub async fn phone_people(&self) -> Result<Vec<(String, u64)>> {
+        let client = self.pool().get().await?;
+        client
+            .query(
+                "SELECT person, greatest(count(*) FILTER (WHERE paired), 1) FROM ( \
+                   SELECT person, removed_at IS NULL AS paired FROM desk_phones \
+                   UNION ALL SELECT person, false FROM desk_phone_pairings \
+                   UNION ALL SELECT person, false FROM desk_phone_switches) kept \
+                 GROUP BY person ORDER BY person",
+                &[],
+            )
+            .await
+            .context("counting people's phones")?
+            .iter()
+            .map(|r| Ok((r.try_get(0)?, u64::try_from(r.try_get::<_, i64>(1)?)?)))
+            .collect()
+    }
+
+    /// Hands every phone and offer of `from` to `into`, whose phones may run
+    /// things only if both had it so. Offers go first, here and in
+    /// [`Self::phones_forget`]: a pairing under way holds its offer, so it
+    /// is waited for, and the phone it made is there for the next statement.
+    pub async fn phones_reassign(&self, from: &str, into: &str) -> Result<()> {
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        for hand_on in [
+            "UPDATE desk_phone_pairings SET person = $2 WHERE person = $1",
+            "UPDATE desk_phones SET person = $2 WHERE person = $1",
+            "WITH theirs AS ( \
+               DELETE FROM desk_phone_switches WHERE person = $1 RETURNING may_run) \
+             INSERT INTO desk_phone_switches AS s (person, may_run) \
+             SELECT $2::text, may_run FROM theirs \
+             ON CONFLICT (person) DO UPDATE SET may_run = s.may_run AND excluded.may_run",
+        ] {
+            tx.execute(hand_on, &[&from, &into])
+                .await
+                .context("handing on a person's phones")?;
+        }
+        Ok(tx.commit().await?)
+    }
+
+    /// Erases every phone and offer of `person`, removed ones too, and their
+    /// switch.
+    pub async fn phones_forget(&self, person: &str) -> Result<()> {
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        for erase in [
+            "DELETE FROM desk_phone_pairings WHERE person = $1",
+            "DELETE FROM desk_phones WHERE person = $1",
+            "DELETE FROM desk_phone_switches WHERE person = $1",
+        ] {
+            tx.execute(erase, &[&person])
+                .await
+                .context("erasing a person's phones")?;
+        }
+        Ok(tx.commit().await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use workforce_phone_link::LinkKeys;
+    use workforce_postgres::test_support::with_test_pool;
+
+    const PERSON: &str = "person-1";
+    const OTHER: &str = "person-2";
+
+    fn new_phone(may_run: bool) -> NewPhone {
+        let mut point = [7; 65];
+        point[0] = 4;
+        NewPhone {
+            name: "Pocket".into(),
+            link_key: LinkKeys::generate().unwrap().public(),
+            approval_key: Some(point.try_into().unwrap()),
+            pass: Secret::generate(),
+            may_run,
+        }
+    }
+
+    async fn offered(store: &DeskStore, person: &str) -> Uuid {
+        let offer = store.phone_offer_put(person, &Secret::generate()).await;
+        offer.unwrap().id
+    }
+
+    async fn claimed(store: &DeskStore, person: &str) -> Uuid {
+        let offer = offered(store, person).await;
+        assert_eq!(
+            store.phone_offer_claim(offer).await.unwrap(),
+            Claimed::Taken {
+                person: person.into()
+            }
+        );
+        offer
+    }
+
+    async fn paired(store: &DeskStore, person: &str, new: &NewPhone) -> Phone {
+        let offer = claimed(store, person).await;
+        store.phone_pair(person, offer, new).await.unwrap().unwrap()
+    }
+
+    async fn known(store: &DeskStore, id: Uuid) -> Option<Phone> {
+        match store.phone(id).await.unwrap() {
+            Some(Known::Paired(phone)) => Some(phone),
+            _ => None,
+        }
+    }
+
+    fn standing(may_run: bool) -> Option<Standing> {
+        Some(Standing::Paired {
+            person: PERSON.into(),
+            may_run,
+        })
+    }
+
+    async fn run(store: &DeskStore, sql: &str) -> Result<u64, tokio_postgres::Error> {
+        store.pool().get().await.unwrap().execute(sql, &[]).await
+    }
+
+    async fn keys_kept(store: &DeskStore) -> i64 {
+        let client = store.pool().get().await.unwrap();
+        let kept = client
+            .query_one("SELECT count(offer_key) FROM desk_phone_pairings", &[])
+            .await
+            .unwrap();
+        kept.get(0)
+    }
+
+    /// Waits until `n` connections wait on another's lock.
+    async fn waiting(client: &tokio_postgres::Client, n: i64) {
+        let mut waits = 0;
+        for _ in 0..500 {
+            waits = client
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waits == n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{waits} connections wait, not {n}");
+    }
+
+    #[tokio::test]
+    async fn an_offer_is_claimed_once_in_time_and_keeps_no_key_after() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool.clone()).await.unwrap();
+            let other = DeskStore::from_pool(pool);
+            let secret = Secret::generate();
+            let offer = store.phone_offer_put(PERSON, &secret).await.unwrap();
+            let left = offer.expires_at - Utc::now();
+            assert!(left <= chrono::Duration::seconds(i64::from(OFFER_SECS) + 5));
+            assert!(left > chrono::Duration::seconds(i64::from(OFFER_SECS) - 30));
+            let read = other.phone_offer(offer.id).await.unwrap().unwrap();
+            assert_eq!(
+                (read.person.as_str(), read.key.as_bytes(), read.pass_hash),
+                (
+                    PERSON,
+                    secret.offer_key().as_bytes(),
+                    secret.offer_pass().hash()
+                ),
+                "any copy of the hub can make the handshake and register the pass"
+            );
+            assert_eq!(
+                store.phone_offer_claim(Uuid::new_v4()).await.unwrap(),
+                Claimed::Unknown
+            );
+
+            let claims = futures::future::join_all((0..8).map(|n| {
+                let copy = if n % 2 == 0 { &store } else { &other };
+                copy.phone_offer_claim(offer.id)
+            }))
+            .await;
+            let count = |want: fn(&Claimed) -> bool| {
+                let of = claims.iter().flatten().filter(|c| want(c));
+                of.count()
+            };
+            assert_eq!(count(|c| matches!(c, Claimed::Taken { .. })), 1);
+            assert_eq!(count(|c| *c == Claimed::Used), 7, "{claims:?}");
+            assert!(store.phone_offer(offer.id).await.unwrap().is_none());
+            assert_eq!(keys_kept(&store).await, 0);
+            assert!(
+                run(
+                    &store,
+                    "UPDATE desk_phone_pairings SET offer_key = pass_hash"
+                )
+                .await
+                .is_err(),
+                "a claimed offer never holds a key"
+            );
+
+            let late = offered(&store, PERSON).await;
+            run(
+                &store,
+                "UPDATE desk_phone_pairings SET expires_at = now() - interval '1 second' \
+                 WHERE claimed_at IS NULL",
+            )
+            .await
+            .unwrap();
+            assert!(store.phone_offer(late).await.unwrap().is_none());
+            assert_eq!(
+                store.phone_offer_claim(late).await.unwrap(),
+                Claimed::Expired
+            );
+            assert_eq!(keys_kept(&store).await, 1);
+            store.phone_offers_sweep().await.unwrap();
+            assert_eq!(keys_kept(&store).await, 0);
+            assert_eq!(
+                store.phone_offer_claim(late).await.unwrap(),
+                Claimed::Expired
+            );
+
+            run(
+                &store,
+                "UPDATE desk_phone_pairings SET expires_at = now() - interval '2 days'",
+            )
+            .await
+            .unwrap();
+            offered(&store, OTHER).await;
+            assert_eq!(
+                store.phone_offer_claim(late).await.unwrap(),
+                Claimed::Unknown,
+                "an old offer is forgotten when the next is made"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_new_offer_ends_the_persons_unclaimed_ones_alone() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let waits = claimed(&store, PERSON).await;
+            let theirs = offered(&store, OTHER).await;
+            let first = offered(&store, PERSON).await;
+            let (a, b) = tokio::join!(offered(&store, PERSON), offered(&store, PERSON));
+            assert_eq!(
+                store.phone_offer_claim(first).await.unwrap(),
+                Claimed::Ended
+            );
+            let open = [
+                store.phone_offer(a).await.unwrap(),
+                store.phone_offer(b).await.unwrap(),
+            ];
+            assert_eq!(open.iter().flatten().count(), 1, "of two at once, one");
+            assert!(store.phone_offer(theirs).await.unwrap().is_some());
+            assert!(
+                store
+                    .phone_pair(PERSON, waits, &new_phone(false))
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "a phone already waiting to be allowed still can be"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_declined_phone_can_never_be_allowed() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let offer = claimed(&store, PERSON).await;
+            assert!(!store.phone_offer_decline(OTHER, offer).await.unwrap());
+            assert!(store.phone_offer_decline(PERSON, offer).await.unwrap());
+            assert!(!store.phone_offer_decline(PERSON, offer).await.unwrap());
+            let new = new_phone(true);
+            assert_eq!(store.phone_pair(PERSON, offer, &new).await.unwrap(), None);
+            assert!(store.phones(PERSON).await.unwrap().is_empty());
+
+            let unscanned = offered(&store, PERSON).await;
+            assert!(store.phone_offer_decline(PERSON, unscanned).await.unwrap());
+            assert_eq!(
+                store.phone_offer_claim(unscanned).await.unwrap(),
+                Claimed::Ended
+            );
+            assert_eq!(keys_kept(&store).await, 0);
+
+            let allowed = claimed(&store, PERSON).await;
+            store.phone_pair(PERSON, allowed, &new).await.unwrap();
+            assert!(!store.phone_offer_decline(PERSON, allowed).await.unwrap());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_phone_is_paired_once_from_its_persons_claimed_offer() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let new = new_phone(true);
+            for none in [offered(&store, PERSON).await, Uuid::new_v4()] {
+                assert_eq!(store.phone_pair(PERSON, none, &new).await.unwrap(), None);
+            }
+
+            let offer = claimed(&store, PERSON).await;
+            assert_eq!(store.phone_pair(OTHER, offer, &new).await.unwrap(), None);
+            let (a, b) = tokio::join!(
+                store.phone_pair(PERSON, offer, &new),
+                store.phone_pair(PERSON, offer, &new)
+            );
+            let made: Vec<Phone> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
+            let [phone] = made.as_slice() else {
+                panic!("one phone from one offer: {made:?}");
+            };
+            assert_eq!(
+                (phone.person.as_str(), phone.name.as_str(), phone.may_run),
+                (PERSON, "Pocket", true)
+            );
+            assert_eq!(
+                (phone.link_key, phone.approval_key, phone.pass_hash),
+                (new.link_key, new.approval_key, new.pass.hash())
+            );
+            assert_eq!(known(&store, phone.id).await.as_ref(), Some(phone));
+
+            let stale = claimed(&store, PERSON).await;
+            run(
+                &store,
+                "UPDATE desk_phone_pairings SET claimed_at = now() - interval '11 minutes' \
+                 WHERE paired_at IS NULL",
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                store
+                    .phone_pair(PERSON, stale, &new_phone(true))
+                    .await
+                    .unwrap(),
+                None,
+                "nobody allowed it in time"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn one_key_is_one_phone_of_whoever_paired_it_last() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let new = new_phone(true);
+            let bystander = paired(&store, PERSON, &new_phone(true)).await;
+            let first = paired(&store, PERSON, &new).await;
+            let again = paired(&store, PERSON, &new).await;
+            assert_eq!(store.phone_standing(first.id).await.unwrap(), None);
+            let theirs = paired(&store, OTHER, &new).await;
+            assert_eq!(
+                store.phone(again.id).await.unwrap(),
+                None,
+                "paired by a second person, it is the first one's no more"
+            );
+            let over = store.phone_passes_over().await.unwrap();
+            assert_eq!(
+                over.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                [first.id, again.id],
+                "its earlier passes go"
+            );
+            assert_eq!(
+                store.phones(PERSON).await.unwrap(),
+                std::slice::from_ref(&bystander)
+            );
+            assert_eq!(store.phones(OTHER).await.unwrap(), [theirs]);
+
+            let (mine, others) = (claimed(&store, PERSON).await, claimed(&store, OTHER).await);
+            let (a, b) = tokio::join!(
+                store.phone_pair(PERSON, mine, &new),
+                store.phone_pair(OTHER, others, &new)
+            );
+            let made = [a.unwrap().unwrap(), b.unwrap().unwrap()];
+            let mut standings = Vec::new();
+            for phone in &made {
+                standings.push(store.phone_standing(phone.id).await.unwrap());
+            }
+            assert_eq!(
+                standings.iter().filter(|s| s.is_none()).count(),
+                1,
+                "paired twice at once, the second ends the first: {standings:?}"
+            );
+            assert!(store.phones(PERSON).await.unwrap().contains(&bystander));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_phone_runs_things_only_while_its_switch_and_its_persons_are_on() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let on = paired(&store, PERSON, &new_phone(true)).await.id;
+            let off = paired(&store, PERSON, &new_phone(false)).await.id;
+            let theirs = paired(&store, OTHER, &new_phone(true)).await.id;
+            assert!(store.phones_may_run(PERSON).await.unwrap());
+            assert_eq!(store.phone_standing(on).await.unwrap(), standing(true));
+            assert_eq!(store.phone_standing(off).await.unwrap(), standing(false));
+
+            store.set_phones_may_run(PERSON, false).await.unwrap();
+            assert!(!store.phones_may_run(PERSON).await.unwrap());
+            assert_eq!(store.phone_standing(on).await.unwrap(), standing(false));
+            assert!(
+                known(&store, on).await.unwrap().may_run,
+                "its own switch stays as it was set"
+            );
+            assert!(store.phones_may_run(OTHER).await.unwrap());
+            assert_eq!(
+                store.phone_standing(theirs).await.unwrap(),
+                Some(Standing::Paired {
+                    person: OTHER.into(),
+                    may_run: true
+                })
+            );
+            store.set_phones_may_run(PERSON, true).await.unwrap();
+            assert_eq!(store.phone_standing(on).await.unwrap(), standing(true));
+            assert_eq!(store.phone_standing(off).await.unwrap(), standing(false));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_person_changes_and_removes_only_their_own_phone() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let phone = paired(&store, PERSON, &new_phone(true)).await;
+            let second = paired(&store, PERSON, &new_phone(true)).await;
+            let theirs = paired(&store, OTHER, &new_phone(true)).await;
+            assert_eq!(phone.last_seen_at, None);
+            store.phone_seen(phone.id).await.unwrap();
+
+            let change = async |name, may_run| {
+                let changed = store.phone_change(PERSON, phone.id, name, may_run).await;
+                changed.unwrap().unwrap()
+            };
+            let renamed = change(Some(" Sp\u{202e}are\n"), None).await;
+            assert_eq!((renamed.name.as_str(), renamed.may_run), ("Spare", true));
+            assert!(renamed.last_seen_at.is_some());
+            let held = change(None, Some(false)).await;
+            assert_eq!((held.name.as_str(), held.may_run), ("Spare", false));
+            assert!(store
+                .phone_change(PERSON, phone.id, Some("\u{200b}"), None)
+                .await
+                .is_err());
+
+            let refused = store.phone_change(OTHER, phone.id, Some("Mine"), Some(true));
+            assert_eq!(refused.await.unwrap(), None);
+            assert!(!store.phone_remove(OTHER, phone.id).await.unwrap());
+            assert_eq!(known(&store, phone.id).await, Some(held));
+
+            assert!(store.phone_remove(PERSON, phone.id).await.unwrap());
+            assert!(!store.phone_remove(PERSON, phone.id).await.unwrap());
+            let kept = Some(Known::Removed {
+                person: PERSON.into(),
+                link_key: phone.link_key,
+            });
+            assert_eq!(store.phone(phone.id).await.unwrap(), kept);
+            assert_eq!(
+                store.phone_standing(phone.id).await.unwrap(),
+                Some(Standing::Removed)
+            );
+            let back = store.phone_change(PERSON, phone.id, Some("Back"), Some(true));
+            assert_eq!(back.await.unwrap(), None);
+            store.phone_seen(phone.id).await.unwrap();
+            assert_eq!(store.phone(phone.id).await.unwrap(), kept);
+            for given_back in [
+                "approval_key = '\\x04'::bytea || decode(repeat('07', 64), 'hex')",
+                "may_run = true",
+            ] {
+                let sql =
+                    format!("UPDATE desk_phones SET {given_back} WHERE removed_at IS NOT NULL");
+                assert!(run(&store, &sql).await.is_err(), "{given_back}");
+            }
+            assert_eq!(store.phones(PERSON).await.unwrap(), [second]);
+            assert_eq!(store.phones(OTHER).await.unwrap(), [theirs]);
+            assert_eq!(store.phone_standing(Uuid::new_v4()).await.unwrap(), None);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_removed_phone_keeps_its_pass_until_it_is_told_or_a_month_goes_by() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let paired_still = paired(&store, PERSON, &new_phone(true)).await;
+            let told = paired(&store, PERSON, &new_phone(true)).await;
+            let lost = paired(&store, PERSON, &new_phone(true)).await;
+            let over = async || {
+                let over = store.phone_passes_over().await.unwrap();
+                over.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+            };
+            for phone in [&told, &lost] {
+                assert!(store.phone_remove(PERSON, phone.id).await.unwrap());
+            }
+            for id in [paired_still.id, Uuid::new_v4()] {
+                store.phone_told(id).await.unwrap();
+                store.phone_pass_forgotten(id).await.unwrap();
+            }
+            assert_eq!(
+                known(&store, paired_still.id).await.as_ref(),
+                Some(&paired_still),
+                "one still paired is neither told nor forgotten"
+            );
+            assert!(over().await.is_empty(), "both may still be told");
+
+            store.phone_told(told.id).await.unwrap();
+            assert_eq!(store.phone(told.id).await.unwrap(), None);
+            assert_eq!(
+                store.phone_passes_over().await.unwrap(),
+                [(told.id, told.pass_hash)]
+            );
+            store.phone_pass_forgotten(told.id).await.unwrap();
+            assert!(over().await.is_empty());
+
+            run(
+                &store,
+                "UPDATE desk_phones SET removed_at = now() - interval '31 days' \
+                 WHERE told_at IS NULL AND removed_at IS NOT NULL",
+            )
+            .await
+            .unwrap();
+            assert_eq!(over().await, [lost.id]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_removed_phone_paired_again_is_never_told_it_was_removed() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let new = new_phone(true);
+            let old = paired(&store, PERSON, &new).await;
+            assert!(store.phone_remove(PERSON, old.id).await.unwrap());
+            let back = paired(&store, PERSON, &new).await;
+            assert_eq!(store.phone(old.id).await.unwrap(), None);
+            assert_eq!(store.phone_standing(old.id).await.unwrap(), None);
+            assert_eq!(known(&store, back.id).await, Some(back));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_phone_with_no_passcode_has_no_approval_key() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let new = NewPhone {
+                approval_key: None,
+                ..new_phone(false)
+            };
+            assert_eq!(paired(&store, PERSON, &new).await.approval_key, None);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_persons_phones_are_handed_on_or_erased_whole_and_nobody_elses() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let gone = paired(&store, PERSON, &new_phone(true)).await;
+            assert!(store.phone_remove(PERSON, gone.id).await.unwrap());
+            assert_eq!(store.phones_held(PERSON).await.unwrap(), 0);
+            assert_eq!(
+                store.phone_people().await.unwrap(),
+                [(PERSON.to_string(), 1)],
+                "found by a removed phone alone"
+            );
+            let phone = paired(&store, PERSON, &new_phone(true)).await;
+            let theirs = paired(&store, OTHER, &new_phone(true)).await;
+            assert_eq!(store.phones_held(PERSON).await.unwrap(), 1);
+
+            store.set_phones_may_run(PERSON, false).await.unwrap();
+            store.set_phones_may_run("person-3", true).await.unwrap();
+            store.phones_reassign(PERSON, "person-3").await.unwrap();
+            assert!(
+                !store.phones_may_run("person-3").await.unwrap(),
+                "off for either is off for both"
+            );
+            assert!(store.phones_may_run(PERSON).await.unwrap());
+            let moved = store.phones("person-3").await.unwrap();
+            assert_eq!(moved.iter().map(|p| p.id).collect::<Vec<_>>(), [phone.id]);
+            assert_eq!(moved[0].approval_key, phone.approval_key);
+            assert_eq!(
+                store.phone(gone.id).await.unwrap(),
+                Some(Known::Removed {
+                    person: "person-3".into(),
+                    link_key: gone.link_key
+                })
+            );
+
+            store.phones_forget("person-3").await.unwrap();
+            for erased in [phone.id, gone.id] {
+                assert_eq!(store.phone(erased).await.unwrap(), None);
+            }
+            assert_eq!(
+                store.phone_people().await.unwrap(),
+                [(OTHER.to_string(), 1)]
+            );
+            assert_eq!(store.phones(OTHER).await.unwrap(), [theirs]);
+        })
+        .await;
+    }
+
+    /// A pairing stopped halfway, holding its offer, when its person is
+    /// erased or merged: the phone it makes goes the same way.
+    #[tokio::test]
+    async fn a_pairing_under_way_is_erased_or_handed_on_with_its_person() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            for merged in [false, true] {
+                let new = new_phone(true);
+                let earlier = paired(&store, OTHER, &new).await;
+                let offer = claimed(&store, PERSON).await;
+                let watch = store.pool().get().await.unwrap();
+                let mut holder = store.pool().get().await.unwrap();
+                let held = holder.transaction().await.unwrap();
+                held.execute(
+                    "SELECT 1 FROM desk_phones WHERE id = $1 FOR UPDATE",
+                    &[&earlier.id],
+                )
+                .await
+                .unwrap();
+                let end = async {
+                    waiting(&watch, 1).await;
+                    match merged {
+                        true => store.phones_reassign(PERSON, "person-3").await,
+                        false => store.phones_forget(PERSON).await,
+                    }
+                };
+                let let_go = async {
+                    waiting(&watch, 2).await;
+                    held.commit().await.unwrap();
+                };
+                let (made, ended, ()) =
+                    tokio::join!(store.phone_pair(PERSON, offer, &new), end, let_go);
+                ended.unwrap();
+                drop((watch, holder));
+                let made = made.unwrap().unwrap();
+                assert!(store.phones(PERSON).await.unwrap().is_empty());
+                assert_eq!(
+                    known(&store, made.id).await.map(|p| p.person),
+                    merged.then(|| "person-3".to_string())
+                );
+            }
+        })
+        .await;
+    }
+}
