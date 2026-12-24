@@ -6643,7 +6643,7 @@ mod turn_stream_tests {
     /// it cut again; a tool of the hub's is reported by the hub alone.
     #[test]
     fn the_cli_s_own_tool_runs_from_its_call_to_its_result() {
-        use crate::boss::liveness::{Cut, Liveness, STALL};
+        use crate::boss::liveness::{Liveness, STALL};
         let start = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
         let at = |secs: i64| start + chrono::TimeDelta::seconds(secs);
         let called = turn_of(&[
@@ -6672,9 +6672,8 @@ mod turn_stream_tests {
             .iter()
             .for_each(|e| liveness.hear(e, at(0)));
         let five_minutes = 5 * 60;
-        assert_eq!(
-            liveness.cut(at(five_minutes)),
-            None,
+        assert!(
+            !liveness.stalled(at(five_minutes)),
             "five minutes of a build is no silence"
         );
         let result = json!({ "type": "user", "message": { "role": "user", "content": [
@@ -6685,8 +6684,8 @@ mod turn_stream_tests {
             .iter()
             .for_each(|e| liveness.hear(e, at(five_minutes)));
         let stall = i64::try_from(STALL.as_secs()).unwrap();
-        assert_eq!(liveness.cut(at(five_minutes + stall - 1)), None);
-        assert_eq!(liveness.cut(at(five_minutes + stall)), Some(Cut::Stalled));
+        assert!(!liveness.stalled(at(five_minutes + stall - 1)));
+        assert!(liveness.stalled(at(five_minutes + stall)));
     }
 
     #[test]

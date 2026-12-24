@@ -51,8 +51,6 @@ const MOST_BACKOFF: Duration = Duration::from_secs(15 * 60);
 /// How much of each open watch's note is given again; crew.watches reads
 /// it whole.
 const NOTE_SHOWN: usize = 300;
-/// What the person is told when a silent turn is cut to answer them.
-pub(crate) const INTERRUPTED: &str = "Stopped what I was doing to answer you.";
 /// What a stalled turn is logged and counted as failing with.
 const STALLED: &str = "it went silent too long, so it was cut";
 
@@ -166,9 +164,6 @@ pub(crate) enum Ended {
     /// conversation was paused, or the hub began shutting down first. What
     /// it was given is as never given.
     Unrun,
-    /// Cut for going silent while the person's words waited on it: a fresh
-    /// turn answers them at once.
-    Interrupted,
     /// Cut for going silent too long: started again.
     Stalled,
     Failed(String),
@@ -669,10 +664,6 @@ impl Runner {
                 false
             }
             Ended::Cut | Ended::Unrun => false,
-            Ended::Interrupted => {
-                self.interrupted(c, &turn).await;
-                true
-            }
             Ended::Stalled => self.stalled(c, &turn).await?,
             // A turn refused for a spent plan pauses until its reset, said as
             // that, never as failing.
@@ -684,23 +675,6 @@ impl Runner {
                 false
             }
         })
-    }
-
-    /// Tells `c`'s person, where its `turn` answers them, that it was cut to
-    /// answer their words.
-    async fn interrupted(&self, c: &Conversation, turn: &BossTurn) {
-        tracing::info!(conversation = %c.id, turn = turn.id(), "a silent boss turn was cut to answer the person");
-        self.hands
-            .say(
-                c,
-                Word {
-                    text: INTERRUPTED.into(),
-                    thread: turn.thread(),
-                    saying: deliver::answering(turn.heard_at(), Utc::now()),
-                    event: format!("interrupted:{}", turn.id()),
-                },
-            )
-            .await;
     }
 
     /// `c`'s `turn` stalled: counted as failing, started again at once the
@@ -758,11 +732,9 @@ impl Runner {
                     work::asks::untaken(store, c, &turn.given_in(&given_as(id))).await?;
                     store.withdraw(c.id, id).await?
                 }
-                Ended::Stopped
-                | Ended::Cut
-                | Ended::Interrupted
-                | Ended::Stalled
-                | Ended::Failed(_) => store.release(c.id, Some(id)).await?,
+                Ended::Stopped | Ended::Cut | Ended::Stalled | Ended::Failed(_) => {
+                    store.release(c.id, Some(id)).await?
+                }
             };
         }
         Ok(ended)
@@ -801,7 +773,7 @@ impl Runner {
                 closing: Closing::Unanswered(_),
                 ..
             } => self.unfinished(c, &again).await,
-            Ended::Kept { .. } | Ended::Cut | Ended::Unrun | Ended::Interrupted => {}
+            Ended::Kept { .. } | Ended::Cut | Ended::Unrun => {}
             Ended::Stalled => self.unfinished(c, &again).await,
             Ended::Stopped => {
                 store.pause(c.id, PauseWhy::Stop, None).await?;
@@ -1016,7 +988,6 @@ fn timed(c: &Conversation, batch: &[Notice], begun: DateTime<Utc>, ended: &Ended
         Ended::Stopped => "stopped",
         Ended::Cut => "cut",
         Ended::Unrun => "unrun",
-        Ended::Interrupted => "interrupted",
         Ended::Stalled => "stalled",
         Ended::Failed(_) => "failed",
     };

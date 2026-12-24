@@ -399,7 +399,8 @@ impl CrewHub {
             let mentions = crate::gateway::mentions_for(service, &sid);
             move |rx| crate::gateway::forward_local_progress(rx, tx, sid, false, mentions, None)
         };
-        let conducted = crate::live_turns::conduct(&mut live, service, progress, forward).await;
+        let conducted =
+            crate::live_turns::conduct(&mut live, service, progress, forward, None).await;
         self.tell_if_stopped(service, work.as_ref()).await;
         let acted = match &conducted.ending {
             Ending::Finished(Ok(result)) => result

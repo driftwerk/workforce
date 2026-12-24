@@ -229,7 +229,7 @@ async fn a_classic_bosss_turn_is_held_to_its_phone_and_allows_only_what_the_phon
 /// unread by that turn, it is said in one of its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_from_a_phone_that_may_run_things_joins_the_running_turn() {
-    use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind};
+    use workforce_desk::open_item::{ClosedBy, NewItem, OpenItem, OpenKind};
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let on = "[oversight]\nenabled = true\n";
@@ -237,12 +237,14 @@ async fn an_answer_from_a_phone_that_may_run_things_joins_the_running_turn() {
         let (person, phone) = phone_of(&crew, &d, false).await;
         let dm = overseer.sessions.find(DESK_CHANNEL, PERSON).unwrap();
         let dm = dm.unwrap().id;
-        let answers = async |text: &str| {
+        let answered = async |text: &str| {
             let new = NewItem::ask("desk", OpenKind::Ask, None, text);
             let id = d.store().item_open(&new).await.unwrap().item().id;
             let why = format!("{}Not yet", workforce_desk::goal::YOU_ANSWERED);
             let closed = d.store().item_close(id, ClosedBy::Person, &why).await;
-            let closed = closed.unwrap().unwrap();
+            closed.unwrap().unwrap()
+        };
+        let delivers = |closed: OpenItem| {
             let (crew, overseer) = (Arc::clone(&crew), Arc::clone(&overseer));
             tokio::spawn(speaking(Some(phone), async move {
                 crew.answer_delivered(&overseer, PERSON, &closed, "Not yet")
@@ -252,7 +254,7 @@ async fn an_answer_from_a_phone_that_may_run_things_joins_the_running_turn() {
         let start = || withheld(&crew, &dm, "crew.start_session", json!({}));
 
         let (turn, mut inbox) = hold_session(&overseer, &dm).await;
-        let waits = answers("Merge the docs?").await;
+        let waits = delivers(answered("Merge the docs?").await);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(inbox.rx.try_recv().is_err(), "waits for its own turn");
         assert!(!start());
@@ -262,7 +264,7 @@ async fn an_answer_from_a_phone_that_may_run_things_joins_the_running_turn() {
             change.await.unwrap();
         };
         runs(true).await;
-        let joins = answers("Merge the fix?").await;
+        let joins = delivers(answered("Merge the fix?").await);
         let given = tokio::time::timeout(Duration::from_secs(10), inbox.rx.recv()).await;
         let workforce_agent::runner::InjectedMessage::UserMessage {
             text, external_id, ..

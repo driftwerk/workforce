@@ -688,6 +688,10 @@ pub enum DeliveryKind {
     /// What an agent's `notify` pops up for the person, now
     /// ([`DeskMark::notification`]).
     Notification,
+    /// An agent's quick reply to what the person wrote while it works,
+    /// from the conversation so far: its turn carries on and still takes
+    /// their words in.
+    QuickReply,
     /// One a newer hub or Desk names, read by one that doesn't know it.
     #[serde(other)]
     Other,

@@ -13,7 +13,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use workforce_agent::llm::provider::thinking_budget_override;
 use workforce_agent::llm::types::{ContentBlock, ImageSource, LlmMessage, Role, TokenUsage};
-use workforce_agent::runner::{InjectedMessage, InjectedUserMessage, ProgressEvent};
+use workforce_agent::runner::{InjectedMessage, InjectedUserMessage, ProgressEvent, FOLLOW_UP};
 
 use super::cli::{raster_extension, CliTurn, Instructions, Placed};
 use super::conversation::{Reading, Transcript};
@@ -570,7 +570,8 @@ pub(super) fn drain(
 fn follow_up_block(follow_ups: &[InjectedUserMessage]) -> Option<ContentBlock> {
     (!follow_ups.is_empty()).then(|| ContentBlock::Text {
         text: format!(
-            "[FOLLOW-UP from the user — incorporate this into your current task]\n\n{}",
+            "{}\n\n{}",
+            FOLLOW_UP,
             follow_ups
                 .iter()
                 .map(|f| f.text.as_str())
