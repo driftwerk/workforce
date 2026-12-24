@@ -20,7 +20,7 @@ use workforce_agent::security::monitor::keeps_its_own;
 use workforce_common::channels::desk::{DeskMark, Weight};
 use workforce_common::session::{estimate_tokens, MessageRole, Session, SessionMessage};
 
-use super::liveness::{Cut, Liveness};
+use super::liveness::Liveness;
 use super::store::{BossStore, Conversation, Notice, NoticeKind};
 use super::work::asks;
 use crate::desk_crew::conversing::{route, Call};
@@ -51,10 +51,10 @@ pub(crate) struct BossTurn {
     saying: Mutex<String>,
     /// The words it said between its calls, each run of them as it ended.
     said: Mutex<Vec<Said>>,
-    /// How alive it is, from its progress and the words given it mid-run.
+    /// How alive it is, from its progress.
     liveness: Mutex<Liveness>,
-    /// Why it was cut for going silent, once it was.
-    cut: Mutex<Option<Cut>>,
+    /// Whether it was cut for stalling.
+    stalled: AtomicBool,
     /// The tools it finished and those it still runs.
     steps: Mutex<TurnSteps>,
 }
@@ -64,6 +64,7 @@ pub(crate) struct BossTurn {
 #[derive(Debug, Clone)]
 struct Heard {
     dedupe: String,
+    text: String,
     follow_up: Option<String>,
 }
 
@@ -157,7 +158,7 @@ impl BossTurn {
             saying: Mutex::default(),
             said: Mutex::default(),
             liveness: Mutex::new(Liveness::new(Utc::now())),
-            cut: Mutex::default(),
+            stalled: AtomicBool::default(),
             steps: Mutex::default(),
         }
     }
@@ -217,29 +218,27 @@ impl BossTurn {
         self.liveness.lock().begin(now);
     }
 
-    /// Why the turn is cut at `now` for going silent, if it is
-    /// ([`Liveness::cut`]).
-    pub(crate) fn silent(&self, now: DateTime<Utc>) -> Option<Cut> {
-        self.liveness.lock().cut(now)
+    /// Whether the turn has stalled at `now` ([`Liveness::stalled`]).
+    pub(crate) fn silent(&self, now: DateTime<Utc>) -> bool {
+        self.liveness.lock().stalled(now)
     }
 
-    /// Notes that the turn was cut for `why`: the first cut stands.
-    pub(crate) fn cut_for(&self, why: Cut) {
-        self.cut.lock().get_or_insert(why);
+    /// Notes that the turn was cut for stalling.
+    pub(crate) fn cut_stalled(&self) {
+        self.stalled.store(true, Ordering::Relaxed);
     }
 
-    /// Why the turn was cut for going silent, if it was.
-    pub(crate) fn cut(&self) -> Option<Cut> {
-        *self.cut.lock()
+    /// Whether the turn was cut for stalling.
+    pub(crate) fn stalled(&self) -> bool {
+        self.stalled.load(Ordering::Relaxed)
     }
 
     /// What the next turn is told of this one once it was stopped: why,
     /// the tools it got through, and the words it had said.
     pub(crate) fn handover(&self) -> Handover {
-        let directive = match self.cut() {
-            Some(Cut::ToAnswer) => crate::slack_manager::CUT_TO_ANSWER_DIRECTIVE,
-            Some(Cut::Stalled) => crate::slack_manager::STALLED_DIRECTIVE,
-            None => crate::slack_manager::INTERRUPTED_DIRECTIVE,
+        let directive = match self.stalled() {
+            true => crate::slack_manager::STALLED_DIRECTIVE,
+            false => crate::slack_manager::INTERRUPTED_DIRECTIVE,
         };
         let said = self
             .cut_notes()
@@ -279,6 +278,19 @@ impl BossTurn {
             .collect()
     }
 
+    /// What the person wrote among what was given to the turn in the
+    /// follow-up known as `external_id`, if anything.
+    pub(crate) fn person_words_in(&self, external_id: &str) -> Option<String> {
+        let words: Vec<String> = self
+            .heard
+            .lock()
+            .iter()
+            .filter(|h| h.follow_up.as_deref() == Some(external_id))
+            .map(|h| h.text.trim().to_string())
+            .collect();
+        (!words.is_empty()).then(|| words.join("\n\n"))
+    }
+
     /// Notes the person's words in `given`, given to it in the follow-up
     /// `follow_up` names or at its start, where it answers them, and
     /// whether it carries a notice that matters.
@@ -290,14 +302,12 @@ impl BossTurn {
             .collect();
         self.heard.lock().extend(person.iter().map(|n| Heard {
             dedupe: n.notice.dedupe.clone(),
+            text: n.notice.text.clone(),
             follow_up: follow_up.map(str::to_string),
         }));
         if let Some(last) = person.last() {
             *self.thread.lock() = super::person::thread_of(&last.notice.dedupe);
             *self.heard_at.lock() = Some(last.notice.at);
-            if follow_up.is_some() {
-                self.liveness.lock().given(Utc::now());
-            }
         }
         if given
             .iter()
@@ -747,6 +757,19 @@ pub(crate) mod tests {
     /// What a cut turn said between its calls, and what it was saying, are
     /// kept as its notes; what it took back is not.
     #[test]
+    fn what_the_person_wrote_is_told_apart_from_the_rest_of_a_follow_up() {
+        let turn = BossTurn::new("c:1".into(), &[]);
+        turn.followed_up("c:1:1", &[notice(NoticeKind::TurnEnd), said_in("dm:m2")]);
+        turn.followed_up("c:1:2", &[notice(NoticeKind::TurnEnd)]);
+        assert_eq!(
+            turn.person_words_in("c:1:1").as_deref(),
+            Some("can you summarise the board?")
+        );
+        assert_eq!(turn.person_words_in("c:1:2"), None);
+        assert_eq!(turn.person_words_in("c:1:3"), None);
+    }
+
+    #[test]
     fn a_cut_turn_keeps_what_it_said_between_its_calls_as_its_notes() {
         let turn = BossTurn::new("c:1".into(), &[said_in("dm:m1")]);
         let delta = |text: &str| ProgressEvent::StreamDelta { text: text.into() };
@@ -814,7 +837,7 @@ pub(crate) mod tests {
             turn.handover().directive,
             crate::slack_manager::INTERRUPTED_DIRECTIVE
         );
-        turn.cut_for(Cut::Stalled);
+        turn.cut_stalled();
         let handover = turn.handover();
         assert_eq!(handover.directive, crate::slack_manager::STALLED_DIRECTIVE);
         let [steps, said] = handover.notes.as_slice() else {

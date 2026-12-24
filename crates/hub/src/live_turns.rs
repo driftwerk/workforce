@@ -15,6 +15,7 @@ use workforce_nats::chat::ChatProgress;
 
 use crate::hub_core::live_turns::{relay, FORWARD_DRAIN, RELAY_BUFFER};
 pub(crate) use crate::hub_core::live_turns::{Ending, LiveTurn, LiveTurns};
+use crate::quick_reply::QuickTo;
 use crate::serve::{AgentService, MessageProgress};
 
 /// What a conducted turn came to.
@@ -66,19 +67,22 @@ impl Default for Handover {
 
 /// Run a started turn to its end and settle it: its progress goes to
 /// `forward` until a stop silences it, a stop before the answer aborts
-/// the run, and the claim is released before this returns. The caller
-/// sends the closing events, then drops the turn — which is what
-/// acknowledges a stop.
+/// the run, and the claim is released before this returns. What the person
+/// writes meanwhile joins the turn and, when it waits too long, is replied
+/// to quickly through `quick` ([`crate::quick_reply`]). The caller sends
+/// the closing events, then drops the turn — which is what acknowledges a
+/// stop.
 pub(crate) async fn conduct<Fut>(
     turn: &mut LiveTurn,
     svc: &AgentService,
     progress: MessageProgress,
     forward: impl FnOnce(mpsc::Receiver<ProgressEvent>) -> Fut,
+    quick: Option<QuickTo>,
 ) -> Conducted
 where
     Fut: Future<Output = ()> + Send + 'static,
 {
-    conduct_handing_over(turn, svc, progress, forward, Handover::default).await
+    conduct_handing_over(turn, svc, progress, forward, quick, Handover::default).await
 }
 
 /// [`conduct`], a stopped turn handed over to the next as `handover` says
@@ -88,6 +92,7 @@ pub(crate) async fn conduct_handing_over<Fut>(
     svc: &AgentService,
     progress: MessageProgress,
     forward: impl FnOnce(mpsc::Receiver<ProgressEvent>) -> Fut,
+    quick: Option<QuickTo>,
     handover: impl FnOnce() -> Handover,
 ) -> Conducted
 where
@@ -107,7 +112,9 @@ where
     let (relay_tx, relay_rx) = mpsc::channel(RELAY_BUFFER);
     let relay = tokio::spawn(relay(progress_rx, relay_tx, turn.watch()));
     let forwarder = tokio::spawn(forward(relay_rx));
+    let quickly = quick.map(|to| crate::quick_reply::watch(to, session_id.clone(), turn.untaken()));
     let ending = turn.drive(handle).await;
+    drop(quickly);
     if matches!(ending, Ending::Stopped) {
         forwarder.abort();
     } else if tokio::time::timeout(FORWARD_DRAIN, forwarder)

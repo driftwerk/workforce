@@ -7391,11 +7391,6 @@ pub(crate) async fn cancel_scoped_work(
 pub const INTERRUPTED_DIRECTIVE: &str =
     "[The assistant's previous response was interrupted by the user. Do not continue \
      that response — address the user's next message instead.]";
-/// A boss turn its hub cut for going silent while the person's words waited.
-pub const CUT_TO_ANSWER_DIRECTIVE: &str =
-    "[The assistant's previous response made no progress for a minute while the user \
-     waited, so it was stopped. Do not continue that response — answer the user's \
-     waiting message, given again next, once, then carry on with what still matters.]";
 /// A boss turn its hub cut for going silent too long.
 pub const STALLED_DIRECTIVE: &str = "[The assistant's previous response made no progress \
      for three minutes, so it was stopped and a fresh turn begun. Pick the work up from \
@@ -7488,7 +7483,6 @@ pub(crate) fn already_handed_over(session: &workforce_common::session::Session) 
         .any(|m| {
             [
                 INTERRUPTED_DIRECTIVE,
-                CUT_TO_ANSWER_DIRECTIVE,
                 STALLED_DIRECTIVE,
                 STOPPED_DIRECTIVE,
                 PAUSED_DIRECTIVE,
@@ -12277,7 +12271,8 @@ async fn resume_in_session(
         .await;
     let alive = shown.alive(&session_id, crate::live_turns::Beat::default);
     let conducted =
-        crate::live_turns::conduct(&mut live, svc, progress, shown.forward(&session_id)).await;
+        crate::live_turns::conduct(&mut live, svc, progress, shown.forward(&session_id), None)
+            .await;
     drop(alive);
     let reply_id = matches!(
         conducted.ending,
