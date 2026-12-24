@@ -1728,6 +1728,16 @@ mod tests {
             ),
             None
         );
+        let close = super::super::closing::TOOL;
+        assert_eq!(
+            super::super::relay::older("devbox", close, &refused("that can't be a group")),
+            Some("Desk on devbox is older and can't do crew.close_session yet: tell the person to update Desk there.".into()),
+            "an older Desk there doesn't know the person's own close"
+        );
+        assert_eq!(
+            super::super::relay::older("devbox", "crew.stop", &refused("that can't be a group")),
+            None
+        );
     }
 
     #[test]

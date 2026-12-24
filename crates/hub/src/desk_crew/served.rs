@@ -559,12 +559,9 @@ impl CrewHub {
         group: &str,
     ) -> Option<(ServedStatus, Value)> {
         let approval = call.input["approval_id"].as_str()?.parse().ok()?;
-        let Some(reason) = call.input["reason"]
-            .as_str()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-        else {
-            return Some(refused("Give the reason: the person reads it in Activity."));
+        let reason = match reason_of(&call.input) {
+            Ok(r) => r,
+            Err(why) => return Some(refused(why)),
         };
         self.relayed_decided_in_turn(&call.boss, group, approval, tool == "crew.approve", reason)
     }
@@ -575,6 +572,12 @@ impl CrewHub {
         call: &ServedCall,
         group: &str,
     ) -> (ServedStatus, Value) {
+        if group == super::relay::PERSONS_CLOSE {
+            return self
+                .served_persons_close(tool, call)
+                .await
+                .unwrap_or_else(refused);
+        }
         let grant = match self.desk.grant_live(group) {
             Ok(g) => g,
             Err(why) => return refused(why),
@@ -1241,11 +1244,7 @@ impl CrewHub {
         // A call the home relayed is kept as an assignment at the home; one
         // of a boss served from its own hub, here.
         order.unrecorded = link == Some(super::relay::RELAY_LINK);
-        let reason = input["reason"]
-            .as_str()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .ok_or("Give the reason: the person reads it in Activity.")?;
+        let reason = reason_of(input)?;
         let mut kept = input.clone();
         if let Some(o) = kept.as_object_mut() {
             o.remove("ticket_id");
@@ -1345,10 +1344,7 @@ impl CrewHub {
         };
         // What it says to a session carries in what its carrier says its
         // turn had read.
-        let by = By {
-            outside,
-            ..By::manager(boss, &boss_name(g), reason).in_turn(Turn::Elsewhere)
-        };
+        let by = served_by(boss, &boss_name(g), reason, outside);
         let left = Left {
             tool,
             input: &kept,
@@ -1416,6 +1412,47 @@ impl CrewHub {
                 Ok((ServedStatus::Ok, json!({ "done": done })))
             }
         }
+    }
+
+    /// The person's close of one of this engine's sessions, carried by
+    /// their own Desk's relay under [`super::relay::PERSONS_CLOSE`] once its
+    /// boss there was given their words: it closes as their End does,
+    /// whatever grant holds it, or none, at every level. Nothing else goes
+    /// this way.
+    async fn served_persons_close(
+        self: &Arc<Self>,
+        tool: &'static str,
+        call: &ServedCall,
+    ) -> Result<(ServedStatus, Value), String> {
+        let relayed = call.link_id.as_deref() == Some(super::relay::RELAY_LINK)
+            && matches!(call.boss, BossRef::Local { .. });
+        if !relayed || tool != super::closing::TOOL {
+            return Err(workforce_desk::scope::not_ours(None));
+        }
+        let action = Action::parse(tool, &call.input)?;
+        let Action::Close {
+            session,
+            asked: true,
+        } = action
+        else {
+            return Err(workforce_desk::scope::not_ours(None));
+        };
+        self.desk
+            .view(session)
+            .map_err(|_| workforce_desk::scope::not_ours(None))?;
+        let boss = call.boss.party_id();
+        let by = served_by(
+            &boss,
+            &named_boss(&call.boss),
+            reason_of(&call.input)?,
+            call.outside.clone(),
+        );
+        let order = super::assignments::Order {
+            unrecorded: true,
+            ..super::assignments::Order::of(&call.input)
+        };
+        let done = Box::pin(self.perform_with(&action, by, &order)).await?;
+        Ok((ServedStatus::Ok, json!({ "done": done })))
     }
 
     /// A cleanup the person asked the home's boss for with no names: every
@@ -1719,10 +1756,32 @@ struct Left<'a> {
 
 /// What a served boss is called here: its agent, of its hub.
 pub(crate) fn boss_name(g: &Grant) -> String {
-    match &g.boss {
-        Some(BossRef::Remote { hub, agent }) => format!("{agent} ({hub})"),
-        Some(BossRef::Local { agent }) => agent.clone(),
-        None => "a boss".into(),
+    g.boss.as_ref().map_or_else(|| "a boss".into(), named_boss)
+}
+
+/// What `b` is called here: its agent, of its hub.
+fn named_boss(b: &BossRef) -> String {
+    match b {
+        BossRef::Remote { hub, agent } => format!("{agent} ({hub})"),
+        BossRef::Local { agent } => agent.clone(),
+    }
+}
+
+/// The reason a served call gives, which the person reads in Activity.
+fn reason_of(input: &Value) -> Result<&str, String> {
+    input["reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .ok_or_else(|| "Give the reason: the person reads it in Activity.".into())
+}
+
+/// Who acts for the served boss `boss`, called `name`, and why: in a turn
+/// elsewhere, carrying in what its carrier says it read (`outside`).
+fn served_by(boss: &str, name: &str, reason: &str, outside: Option<String>) -> By {
+    By {
+        outside,
+        ..By::manager(boss, name, reason).in_turn(Turn::Elsewhere)
     }
 }
 
