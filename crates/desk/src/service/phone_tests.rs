@@ -488,6 +488,22 @@ async fn a_phones_words_are_told_from_the_same_ones_typed_at_the_computer() {
         says(None, "now").await;
         assert!(!d.line_phoned(s.id, "now"), "sent from the computer");
 
+        // Two that went in as one prompt.
+        for text in ["run the tests", "run the tests again"] {
+            says(Some(id), text).await;
+        }
+        let both = "run the tests again\nrun the tests";
+        for typed in [
+            format!("{both} and push"),
+            format!("please {both}"),
+            "run the".into(),
+            String::new(),
+        ] {
+            assert!(!d.line_phoned(s.id, &typed), "typed with them: {typed}");
+        }
+        assert!(d.line_phoned(s.id, both));
+        assert!(!d.line_phoned(s.id, "run the tests"), "each once");
+
         // Turned off as it went: what would run stays out and its words are
         // no phone's, while plain ones go in.
         d.store().set_phones_may_run(PERSON, false).await.unwrap();

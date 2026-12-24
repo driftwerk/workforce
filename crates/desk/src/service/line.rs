@@ -97,7 +97,9 @@ struct Phoned {
 }
 
 /// How long a session's prompt may take to show a phone's words that went
-/// in: past it, the same words are the person's own at the computer.
+/// in. Past it, once Desk restarted meanwhile, or in one prompt with what
+/// was typed at the computer, they read as the person's own there: nothing
+/// typed there is ever taken for a phone's.
 const PHONED_FOR: Duration = Duration::from_secs(10 * 60);
 
 /// Words of the person's on a line, before they go.
@@ -968,17 +970,31 @@ impl Desk {
         }
     }
 
-    /// Whether the prompt `p` in session `id` is what a phone said, sent in
-    /// by Desk: its bosses were told of it as the phone's when it went.
+    /// Whether the prompt `p` in session `id` is what phones said, sent in
+    /// by Desk, and nothing else: one message, or several that went in as
+    /// one. Its bosses were told of each as the phone's when it went.
     pub(super) fn line_phoned(&self, id: Uuid, p: &str) -> bool {
-        let p = line::submitted(p);
+        let mut left = line::submitted(p);
         let mut st = self.0.state.lock();
         let Some(said) = st.lines.phoned.get_mut(&id) else {
             return false;
         };
         said.retain(|s| s.at.elapsed() < PHONED_FOR);
-        let at = said.iter().position(|s| s.text == p);
-        at.map(|at| said.remove(at)).is_some()
+        let mut shown: Vec<Uuid> = Vec::new();
+        while !left.is_empty() {
+            let next = said
+                .iter()
+                .filter(|s| !s.text.is_empty() && !shown.contains(&s.row))
+                .filter_map(|s| Some((s.row, left.strip_prefix(s.text.as_str())?)))
+                .min_by_key(|(_, after)| after.len());
+            let Some((row, after)) = next else {
+                return false;
+            };
+            shown.push(row);
+            left = after.trim_start();
+        }
+        said.retain(|s| !shown.contains(&s.row));
+        !shown.is_empty()
     }
 
     /// `m` goes into its session as `text`: a phone's words are kept to know
