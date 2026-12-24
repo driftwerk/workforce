@@ -1733,6 +1733,11 @@ pub enum SessionEvent {
     Planned(Vec<(String, workforce_common::channels::desk::PlanState)>),
 }
 
+/// What heads the follow-ups a run takes in mid-way: they never end its
+/// work, and what the person asks in them is answered between its calls.
+pub const FOLLOW_UP: &str = "[FOLLOW-UP, sent while you work: answer what the person asks in it \
+before your next call, then carry on with your current task, taking it into account]";
+
 /// A follow-up user message absorbed into a run, reported on [`RunResult`]
 /// so the hub can persist it into the session transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7477,10 +7482,7 @@ impl AgentRunner {
             // What joins the turn mid-run is read as what started it is.
             guard.saw(&combined);
             guard.arm_if_fenced(&combined, "a follow-up");
-            messages.push(LlmMessage::user(format!(
-                "[FOLLOW-UP from the user — incorporate this into your current task]\n\n{}",
-                combined
-            )));
+            messages.push(LlmMessage::user(format!("{FOLLOW_UP}\n\n{combined}")));
             info!(
                 agent = %self.config.agent_id,
                 count = injected.len(),
@@ -14058,6 +14060,10 @@ mod tests {
         assert!(
             draft_pos < follow_pos,
             "follow-up must read as a reply to the draft"
+        );
+        assert!(
+            round2_texts[follow_pos].1.starts_with(FOLLOW_UP),
+            "it is answered between calls and the work carries on"
         );
     }
 
