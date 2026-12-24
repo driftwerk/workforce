@@ -310,13 +310,15 @@ impl Hub {
             .await;
     }
 
-    /// What the boss's model was sent, in order.
+    /// What the boss's model was sent in its rounds, in order: the light
+    /// model's calls, made whole and unstreamed, are none of them.
     async fn sent(&self) -> Vec<String> {
         self.llm
             .received_requests()
             .await
             .unwrap_or_default()
             .iter()
+            .filter(|r| serde_json::from_slice::<Value>(&r.body).is_ok_and(|b| b["stream"] == true))
             .map(|r| String::from_utf8_lossy(&r.body).into_owned())
             .collect()
     }

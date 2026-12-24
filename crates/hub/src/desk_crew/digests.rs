@@ -32,7 +32,11 @@ pub(super) fn schema() -> Value {
 
 impl CrewHub {
     pub(super) async fn digest_tool(&self, b: &Bound, input: &Value) -> Result<Value, String> {
-        let store = &self.bosses().ok_or("Desk keeps no turns here.")?.store;
+        let store = || {
+            self.bosses()
+                .map(|bosses| &bosses.store)
+                .ok_or("Desk keeps no turns here.".to_string())
+        };
         let unread = |e: eyre::Report| {
             tracing::warn!(error = %format!("{e:#}"), "a session's kept turns couldn't be read");
             "The turn couldn't be read just now.".to_string()
@@ -41,7 +45,7 @@ impl CrewHub {
             let id: Uuid = id
                 .parse()
                 .map_err(|_| "That isn't a digest_id from a turn's notice.".to_string())?;
-            let kept = store
+            let kept = store()?
                 .digests(&[id])
                 .await
                 .map_err(unread)?
@@ -61,7 +65,7 @@ impl CrewHub {
             .map_err(|_| "That isn't a session id from crew.overview.".to_string())?;
         self.session_seen(session, &b.seen)?;
         let turns = input["turns"].as_u64().map_or(1, |t| t.clamp(1, TURNS_MAX));
-        let kept = store
+        let kept = store()?
             .digests_of(session, usize::try_from(turns).unwrap_or(1))
             .await
             .map_err(unread)?;

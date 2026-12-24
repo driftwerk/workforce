@@ -2,7 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
-use workforce_common::session::InMemorySessionStore;
+use workforce_common::channels::DESK_CHANNEL;
+use workforce_common::session::{InMemorySessionStore, SessionStore};
 use workforce_desk::crew::ItemQuestion;
 
 use super::digester::Carding;
@@ -270,8 +271,11 @@ async fn the_digester_makes_each_card_once_and_watch_tells_main_what_needs_the_p
     let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
     let sessions = InMemorySessionStore::new();
     let store = bosses.store.as_ref();
+    let dm = sessions
+        .get_or_create(DESK_CHANNEL, "kingsley", "desk")
+        .unwrap();
     let main = store
-        .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
+        .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", "kingsley"))
         .await
         .unwrap();
     let watch = channels::keep_watch(&bosses, &sessions, &main)
