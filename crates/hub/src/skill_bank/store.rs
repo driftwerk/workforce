@@ -22,7 +22,7 @@ pub struct TickedAccount {
 pub struct Grant {
     pub skill: String,
     #[serde(skip)]
-    pub contract: String,
+    pub build: String,
     pub accounts: Vec<TickedAccount>,
     pub granted_at: DateTime<Utc>,
     pub last_read_at: Option<DateTime<Utc>>,
@@ -30,13 +30,13 @@ pub struct Grant {
 
 #[async_trait]
 pub trait BankGrants: Send + Sync {
-    /// `person` lets `skill`, as its contract `contract` says, read
+    /// `person` lets `skill`, as built and declared at `build`, read
     /// `accounts`, in place of what they let it read before.
     async fn grant(
         &self,
         person: &str,
         skill: &str,
-        contract: &str,
+        build: &str,
         accounts: &[TickedAccount],
     ) -> Result<()>;
     /// `person`'s grant for `skill`, if they hold one.
@@ -75,14 +75,14 @@ impl BankGrants for MemoryBankGrants {
         &self,
         person: &str,
         skill: &str,
-        contract: &str,
+        build: &str,
         accounts: &[TickedAccount],
     ) -> Result<()> {
         self.grants.lock().insert(
             (person.to_string(), skill.to_string()),
             Grant {
                 skill: skill.to_string(),
-                contract: contract.to_string(),
+                build: build.to_string(),
                 accounts: accounts.to_vec(),
                 granted_at: Utc::now(),
                 last_read_at: None,
@@ -236,7 +236,7 @@ mod pg {
         }
     }
 
-    const GRANTS: &str = "SELECT g.skill, g.contract, g.accounts, g.granted_at, \
+    const GRANTS: &str = "SELECT g.skill, g.build, g.accounts, g.granted_at, \
          (SELECT max(r.read_at) FROM reads r WHERE r.person = g.person AND r.skill = g.skill) \
            AS last_read_at \
          FROM grants g WHERE g.person = $1";
@@ -245,7 +245,7 @@ mod pg {
         let accounts: serde_json::Value = row.try_get("accounts")?;
         Ok(Grant {
             skill: row.try_get("skill")?,
-            contract: row.try_get("contract")?,
+            build: row.try_get("build")?,
             accounts: serde_json::from_value(accounts).context("a grant's accounts")?,
             granted_at: row.try_get("granted_at")?,
             last_read_at: row.try_get("last_read_at")?,
@@ -258,7 +258,7 @@ mod pg {
             &self,
             person: &str,
             skill: &str,
-            contract: &str,
+            build: &str,
             accounts: &[TickedAccount],
         ) -> Result<()> {
             let accounts = serde_json::to_value(accounts)?;
@@ -266,12 +266,12 @@ mod pg {
                 .get()
                 .await?
                 .execute(
-                    "INSERT INTO grants (person, skill, contract, accounts, granted_at) \
+                    "INSERT INTO grants (person, skill, build, accounts, granted_at) \
                      VALUES ($1, $2, $3, $4, now()) \
                      ON CONFLICT (person, skill) DO UPDATE SET \
-                       contract = EXCLUDED.contract, accounts = EXCLUDED.accounts, \
+                       build = EXCLUDED.build, accounts = EXCLUDED.accounts, \
                        granted_at = EXCLUDED.granted_at",
-                    &[&person, &skill, &contract, &accounts],
+                    &[&person, &skill, &build, &accounts],
                 )
                 .await?;
             Ok(())
@@ -422,7 +422,7 @@ mod pg {
                     .await
                     .unwrap();
                 let held = store.held("alice", "expenses").await.unwrap().unwrap();
-                assert_eq!(held.contract, "c2", "a new grant replaces the old");
+                assert_eq!(held.build, "c2", "a new grant replaces the old");
                 assert_eq!(held.accounts, [ticked("1"), ticked("2")]);
                 assert_eq!(held.last_read_at, None);
                 store

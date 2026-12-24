@@ -196,6 +196,14 @@ pub trait SkillToolInvoker: Send + Sync {
             .map(|(permission, args)| self.invoke(ctx, &permission, &args))
             .collect()
     }
+
+    /// What the run a skill's call is part of has read of a person's private
+    /// connector that the call must keep: it starts sealed to it, so nothing
+    /// it was handed leaves through it. Read where the call starts, before
+    /// it moves to a blocking thread.
+    fn carried_seal(&self) -> workforce_common::seal::Scopes {
+        workforce_common::seal::Scopes::new()
+    }
 }
 
 /// A tool definition declared in a WASM skill's manifest.

@@ -183,7 +183,7 @@ impl SkillBank {
                 "The skill's bank grant couldn't be read. Try again shortly.".to_string()
             })?
             .ok_or_else(ask)?;
-        if held.contract != installed.contract_fingerprint() {
+        if installed.grant_fingerprint().ok().as_deref() != Some(held.build.as_str()) {
             return Err(format!(
                 "`{skill}` changed since the person let it read their bank. {}",
                 ask()
@@ -215,15 +215,15 @@ impl SkillBank {
 }
 
 /// Whether `person` holds a bank grant for `skill` as it is installed now,
-/// its contract `contract`.
-pub async fn held_now(person: &str, skill: &str, contract: &str) -> bool {
+/// its build `build`.
+pub async fn held_now(person: &str, skill: &str, build: &str) -> bool {
     match installed() {
         Some(grants) => grants
             .held(person, skill)
             .await
             .ok()
             .flatten()
-            .is_some_and(|held| held.contract == contract),
+            .is_some_and(|held| held.build == build),
         None => false,
     }
 }

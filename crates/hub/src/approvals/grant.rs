@@ -70,6 +70,10 @@ pub struct AskedTool {
 pub struct Ask {
     pub skill: String,
     pub contract: String,
+    /// The build a bank ask is of: only that build, binary and manifest,
+    /// reads the person's bank once they allow it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
     pub description: String,
     pub tools: Vec<AskedTool>,
     pub hosts: Vec<String>,
@@ -79,9 +83,10 @@ pub struct Ask {
 impl Ask {
     /// `asked` in the card's terms, `reads` saying whether a tool only reads.
     pub fn of(asked: &ToolsAsk, reads: impl Fn(&str) -> bool) -> Self {
-        Self {
+        let ask = Self {
             skill: asked.skill.clone(),
             contract: asked.contract.clone(),
+            build: None,
             description: asked.description.clone(),
             tools: asked
                 .permissions
@@ -94,6 +99,10 @@ impl Ask {
                 .collect(),
             hosts: asked.hosts.clone(),
             reach: asked.reach.clone(),
+        };
+        Self {
+            build: ask.reads_bank().then(|| asked.build.clone()).flatten(),
+            ..ask
         }
     }
 
@@ -351,8 +360,10 @@ pub async fn raise(
     if ask.reads_bank() {
         bank_standing(person, skill)?;
     }
-    let bank_held =
-        !ask.reads_bank() || crate::skill_bank::held_now(person, skill, &asked.contract).await;
+    let bank_held = match ask.build.as_deref() {
+        Some(build) => crate::skill_bank::held_now(person, skill, build).await,
+        None => !ask.reads_bank(),
+    };
     if asked.standing.held() && bank_held {
         return Ok(Raised::Held);
     }
@@ -387,6 +398,11 @@ pub(crate) fn bank_standing(person: &str, skill: &str) -> Result<(), Refusal> {
     let installed = crate::wasm_skill_tools::global_skill_store()
         .and_then(|store| store.get_installed(skill))
         .ok_or_else(|| Refusal::Denied(format!("No skill named `{skill}` is installed.")))?;
+    if installed.sha256.is_empty() {
+        return Err(Refusal::Denied(format!(
+            "`{skill}` predates build fingerprinting, so it can't read the person's bank: rebuild it once, then ask again."
+        )));
+    }
     crate::skill_bank::standing(&installed, person)
         .map_err(|unfit| Refusal::Denied(unfit.words(skill)))
 }
@@ -536,6 +552,7 @@ mod tests {
             skill: "pr-board".into(),
             description: "Reads pull requests from GitHub.".into(),
             contract: "c1".into(),
+            build: Some("b1".into()),
             permissions: vec![
                 GrantedPermission {
                     tool: "github.pulls_list".into(),
@@ -720,7 +737,18 @@ mod tests {
     fn a_bank_skills_card_says_it_reads_only_the_ticked_accounts() {
         let ask = bank_ask();
         assert!(ask.reads_bank());
-        assert!(!Ask::of(&asked(), |_| true).reads_bank());
+        assert_eq!(
+            ask.build.as_deref(),
+            Some("b1"),
+            "a bank ask pins its build"
+        );
+        let tools_only = Ask::of(&asked(), |_| true);
+        assert!(!tools_only.reads_bank());
+        assert_eq!(tools_only.build, None);
+        assert!(serde_json::to_value(&tools_only)
+            .unwrap()
+            .get("build")
+            .is_none());
         let lines = ask.lines();
         assert!(lines.contains(
             &"• bank.transactions (reads your bank: only the accounts you tick)".to_string()

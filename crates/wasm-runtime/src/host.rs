@@ -89,7 +89,8 @@ pub struct HostState {
     /// regardless of how the guest reports the failure.
     pub policy_notice: Option<String>,
     /// The scopes of what this call read from a person's private connector
-    /// (their bank). Once any, nothing the skill does sends or keeps it:
+    /// (their bank), from its own reads or carried in by the run it is part
+    /// of. Once any, the skill sends, keeps and looks up nothing more:
     /// [`HostState::refuses_after_private`]. The engine copies them onto the
     /// response, where they seal what the skill hands back.
     pub sealed: Scopes,
@@ -98,11 +99,12 @@ pub struct HostState {
     pub store_limits: wasmtime::StoreLimits,
 }
 
-/// What a skill is told when it tries to send or keep something after
-/// reading the person's bank in the same call.
-pub const AFTER_PRIVATE: &str = "After reading the person's bank a skill sends and keeps \
-    nothing for the rest of its call: read other services first, then the bank, and hand back \
-    what it found.";
+/// What a skill is told when it tries to send, keep or look anything up
+/// after reading the person's bank in the same call, or in a call made by
+/// unattended work that read it.
+pub const AFTER_PRIVATE: &str = "After reading the person's bank a skill sends, keeps and \
+    looks up nothing for the rest of its call: read other services and credentials first, then \
+    the bank, and hand back what it found.";
 
 /// Why a per-user vault path could not be constructed. Distinguished
 /// from generic errors so the host can return a specific error code
@@ -860,6 +862,9 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
                 if !caller.data().require_capability(Capability::Vault) {
                     return -2; // permission denied
                 }
+                if caller.data_mut().refuses_after_private("wf_vault_get") {
+                    return -4;
+                }
                 if !valid_guest_len(key_len) {
                     return -1;
                 }
@@ -944,6 +949,12 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
             |mut caller: Caller<'_, HostState>, key_ptr: i32, key_len: i32| -> i32 {
                 if !caller.data().require_capability(Capability::Vault) {
                     return -2;
+                }
+                if caller
+                    .data_mut()
+                    .refuses_after_private("wf_vault_get_redacted")
+                {
+                    return -4;
                 }
                 if !valid_guest_len(key_len) {
                     return -1;
@@ -1731,6 +1742,9 @@ pub fn register_host_functions(linker: &mut Linker<HostState>) -> Result<()> {
             "env",
             "wf_read_artifact",
             |mut caller: Caller<'_, HostState>, id_ptr: i32, id_len: i32| -> i32 {
+                if caller.data_mut().refuses_after_private("wf_read_artifact") {
+                    return -4;
+                }
                 let Some(artifact_id) = read_guest_string(&mut caller, id_ptr, id_len) else {
                     return -1;
                 };

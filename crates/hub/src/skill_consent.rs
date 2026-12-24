@@ -192,6 +192,9 @@ pub struct ToolsAsk {
     pub skill: String,
     pub description: String,
     pub contract: String,
+    /// Its build fingerprint, binary and manifest: none for a skill that
+    /// predates build fingerprinting.
+    pub build: Option<String>,
     pub permissions: Vec<GrantedPermission>,
     pub hosts: Vec<String>,
     pub standing: ToolsStatus,
@@ -553,6 +556,9 @@ impl Consent {
             skill: skill.manifest.name.clone(),
             description: skill.manifest.description.clone(),
             contract: skill.contract_fingerprint(),
+            build: (!skill.sha256.is_empty())
+                .then(|| skill.grant_fingerprint().ok())
+                .flatten(),
             permissions: permissions_of(&skill),
             hosts: skill.manifest.allowed_hosts.clone(),
             standing,

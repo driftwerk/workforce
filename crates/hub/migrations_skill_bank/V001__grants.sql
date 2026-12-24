@@ -3,7 +3,7 @@ CREATE SCHEMA IF NOT EXISTS skill_bank;
 CREATE TABLE IF NOT EXISTS skill_bank.grants (
     person     TEXT        NOT NULL,
     skill      TEXT        NOT NULL,
-    contract   TEXT        NOT NULL,
+    build      TEXT        NOT NULL,
     accounts   JSONB       NOT NULL,
     granted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (person, skill)

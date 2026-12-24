@@ -80,13 +80,14 @@ async fn bank_of(accounts: &[&str]) -> (tempfile::TempDir, SkillBank, Arc<Memory
     )]);
     let grants = Arc::new(MemoryBankGrants::default());
     if !accounts.is_empty() {
-        let contract = skills
+        let build = skills
             .get_installed("expenses")
             .unwrap()
-            .contract_fingerprint();
+            .grant_fingerprint()
+            .unwrap();
         let ticked: Vec<_> = accounts.iter().map(|a| ticked(a)).collect();
         grants
-            .grant("alice", "expenses", &contract, &ticked)
+            .grant("alice", "expenses", &build, &ticked)
             .await
             .unwrap();
     }
@@ -135,13 +136,45 @@ async fn no_grant_or_a_changed_skill_asks_again() {
     let refused = with_desk(in_dm(), bank.authorize("expenses", Some("alice"))).await;
     assert!(refused.unwrap_err().contains("wasm_skill.ask_grant"));
     grants
-        .grant("alice", "expenses", "an older contract", &[ticked("1")])
+        .grant("alice", "expenses", "an older build", &[ticked("1")])
         .await
         .unwrap();
     let stale = with_desk(in_dm(), bank.authorize("expenses", Some("alice"))).await;
     let said = stale.unwrap_err();
     assert!(said.contains("changed since"), "{said}");
     assert!(said.contains("wasm_skill.ask_grant"), "{said}");
+}
+
+/// A rebuild that changes only the skill's code, its consent contract the
+/// same, reads nothing under the grant the build before it was given.
+#[tokio::test]
+async fn a_grant_is_of_one_build_alone() {
+    let (_dir, bank, _) = bank_of(&["1"]).await;
+    assert!(
+        with_desk(in_dm(), bank.authorize("expenses", Some("alice")))
+            .await
+            .is_ok()
+    );
+    let skills = bank.skills.as_ref().unwrap();
+    let before = skills.get_installed("expenses").unwrap();
+    let rebuilt = skills
+        .install_prebuilt(
+            before.manifest.clone(),
+            b"other bytes",
+            None,
+            "test".into(),
+            Default::default(),
+            SkillOwnership::owned("alice", Visibility::Private),
+        )
+        .unwrap();
+    assert_eq!(
+        rebuilt.contract_fingerprint(),
+        before.contract_fingerprint()
+    );
+    let said = with_desk(in_dm(), bank.authorize("expenses", Some("alice")))
+        .await
+        .unwrap_err();
+    assert!(said.contains("changed since"), "{said}");
 }
 
 #[tokio::test]

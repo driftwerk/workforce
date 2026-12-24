@@ -163,7 +163,7 @@ mod tests {
         assert_eq!(grants.of("alice").await.unwrap().len(), 1);
         let listed = serde_json::to_value(&kept[0]).unwrap();
         assert_eq!(listed["accounts"][0]["label"], "Current •••• 1234");
-        assert!(listed.get("contract").is_none());
+        assert!(listed.get("build").is_none());
         assert_eq!(
             standing_grants(&grants, Some(&skills), "bob")
                 .await

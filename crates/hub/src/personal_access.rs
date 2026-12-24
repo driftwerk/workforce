@@ -120,6 +120,17 @@ pub fn skill_refusal(skill: &str) -> Option<&'static str> {
     }
 }
 
+/// What the run in hand has read of the person's private connectors that a
+/// skill it calls must keep: all of it in work nobody watches, where the
+/// skill is the one thing that could carry it on; none where the person
+/// watches, as there the agent's own tools are theirs to direct.
+pub fn kept_from_skills() -> Scopes {
+    match workforce_agent::runner::current_desk().is_some_and(|desk| watched(&desk)) {
+        true => Scopes::new(),
+        false => workforce_agent::personal::scopes(),
+    }
+}
+
 /// Whether the person is there to watch the Desk conversation `desk`: a
 /// turn they started, not the overseer's relay of one, nor work descending
 /// from automation.
@@ -288,6 +299,23 @@ mod tests {
         let mut names: Vec<String> = snap.blocked_names().map(str::to_string).collect();
         names.sort();
         names
+    }
+
+    /// A skill called by unattended work that read the bank starts sealed
+    /// to it; one the person watches, or a run that read nothing, doesn't.
+    #[tokio::test]
+    async fn a_skill_keeps_what_unattended_work_read() {
+        let bank = Scopes::from([PERSONAL[0].to_string()]);
+        let read = |desk: Option<DeskScope>| {
+            workforce_agent::personal::scoped(true, with_desk(desk, async { kept_from_skills() }))
+        };
+        assert_eq!(read(desk(false)).await, bank);
+        assert_eq!(read(None).await, bank, "a workflow step or a feed");
+        assert_eq!(read(desk(true)).await, Scopes::new());
+        assert_eq!(
+            with_desk(desk(false), async { kept_from_skills() }).await,
+            Scopes::new()
+        );
     }
 
     #[tokio::test]

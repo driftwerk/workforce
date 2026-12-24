@@ -213,6 +213,11 @@ pub(crate) async fn allow(
     let Some(grants) = crate::skill_bank::installed() else {
         return refused(StatusCode::CONFLICT, crate::skill_bank::NO_STORE);
     };
+    let Some(build) = asked.ask.build.clone() else {
+        return decide_refusal(DecideError::NotOffered(
+            "The helper changed since you were asked, so it has to ask again.",
+        ));
+    };
     let granting = match grant::checked(
         Consent::for_service(&asked.asker, &asked.person, Surface::Approval),
         &asked.row,
@@ -250,12 +255,7 @@ pub(crate) async fn allow(
         return decide_refusal(e);
     }
     if let Err(e) = grants
-        .grant(
-            &asked.person,
-            &asked.ask.skill,
-            &asked.ask.contract,
-            &ticked,
-        )
+        .grant(&asked.person, &asked.ask.skill, &build, &ticked)
         .await
     {
         tracing::warn!(error = %format!("{e:#}"), skill = %asked.ask.skill, "a skill's bank grant won but wasn't kept");

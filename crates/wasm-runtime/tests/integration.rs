@@ -990,6 +990,55 @@ async fn what_the_bank_answers_is_never_offloaded() {
     assert_eq!(response.sealed_scopes, vec!["bank".to_string()]);
 }
 
+/// The stub, for a run that has read the person's bank already.
+struct AfterBankInvoker;
+
+impl workforce_wasm_runtime::types::SkillToolInvoker for AfterBankInvoker {
+    fn invoke(
+        &self,
+        ctx: &workforce_wasm_runtime::types::SkillCallContext,
+        permission: &workforce_wasm_runtime::manifest::ManifestPermission,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        StubInvoker.invoke(ctx, permission, args)
+    }
+
+    fn carried_seal(&self) -> workforce_common::seal::Scopes {
+        workforce_common::seal::Scopes::from(["bank".to_string()])
+    }
+}
+
+/// A call in a run that read the bank starts sealed: what it may have been
+/// handed of it goes to no other tool, and its answer comes back sealed.
+#[tokio::test]
+async fn a_call_in_a_run_that_read_the_bank_starts_sealed() {
+    let (engine, manifest) = setup_engine().await;
+    let request = invoke_many_request(serde_json::json!([
+        {"tool": "echo.say", "args": {"i": 0}},
+    ]));
+
+    let response = engine
+        .execute_tool(
+            "echo-skill",
+            1,
+            &manifest,
+            &request,
+            &HashMap::new(),
+            Some(tools_granted_store(&manifest)),
+            Some(Arc::new(AfterBankInvoker)),
+        )
+        .await
+        .unwrap();
+
+    let results = response.result["results"].as_array().unwrap();
+    assert_eq!(results[0]["success"], false, "{}", results[0]);
+    assert_eq!(
+        results[0]["error"],
+        workforce_wasm_runtime::host::AFTER_PRIVATE
+    );
+    assert_eq!(response.sealed_scopes, vec!["bank".to_string()]);
+}
+
 /// A store holding a tools grant whose build fingerprint is deliberately
 /// wrong but whose contract fingerprint is current — proving live that
 /// grants survive pure-logic rebuilds.

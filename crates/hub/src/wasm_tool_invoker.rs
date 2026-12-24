@@ -269,9 +269,13 @@ impl HubSkillToolInvoker {
                 .iter()
                 .find(|h| !host_matches_allowlist(&permission.allowed_hosts, h))
             {
+                let host = match workforce_common::connector_binding::is_personal(tool) {
+                    true => workforce_common::seal::PRIVATE_TEXT,
+                    false => bad.as_str(),
+                };
                 tracing::warn!(
                     target: "sentinel.audit",
-                    actor = %actor, tool = %tool, host = %bad,
+                    actor = %actor, tool = %tool, host = %host,
                     "skill tool invocation denied: URL host outside the permission's allowed_hosts"
                 );
                 return Err(format!(
@@ -365,7 +369,9 @@ impl HubSkillToolInvoker {
                 );
                 return Err(format!("Denied by policy: {reason}"));
             }
-            PolicyDecision::RequireApproval { reason, .. } if policy_asks => {
+            PolicyDecision::RequireApproval { reason, .. }
+                if policy_asks && !workforce_common::connector_binding::is_personal(tool) =>
+            {
                 return self.ask(ctx, &actor, tool, args, &reason);
             }
             PolicyDecision::RequireApproval { reason, .. } => {
@@ -735,6 +741,10 @@ impl SkillToolInvoker for HubSkillToolInvoker {
             .map(|slot| slot.expect("every batch element yields exactly one outcome"))
             .collect()
     }
+
+    fn carried_seal(&self) -> workforce_common::seal::Scopes {
+        crate::personal_access::kept_from_skills()
+    }
 }
 
 #[cfg(test)]
@@ -903,6 +913,27 @@ mod tests {
             .is_empty());
     }
 
+    /// A skill's read of the person's bank that policy would ask about is
+    /// refused, never parked: the ask would carry what the skill passed it
+    /// onto the approvers' cards.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skills_bank_read_is_never_asked_about() {
+        let asking_before_bank = PolicyEngine::from_yaml(&format!(
+            "{ALLOW_ALL}defaults:\n  - {{ name: ask-bank, scope: global, tool: \"bank.transactions\", action: ask }}\n"
+        ))
+        .unwrap();
+        let (invoker, pending, owner) = routed_invoker_for("bank.transactions", asking_before_bank);
+        let refused = invoke_tool_as(invoker, "bank.transactions", Some("scheduler:nightly")).await;
+        assert!(
+            refused.contains("which a skill cannot prompt for"),
+            "{refused}"
+        );
+        assert!(pending
+            .pending_for(&owner, chrono::Utc::now())
+            .unwrap()
+            .is_empty());
+    }
+
     /// An invoker on a hub that asks before connector writes, whose asks
     /// route to the returned owner through the returned store.
     fn routed_invoker() -> (
@@ -910,8 +941,21 @@ mod tests {
         Arc<dyn crate::hub_core::approvals::PendingApprovalStore>,
         String,
     ) {
+        routed_invoker_for("linear.issue_create", asking_before_writes())
+    }
+
+    /// An invoker of `tool` under `policy`, whose asks route to the returned
+    /// owner through the returned store.
+    fn routed_invoker_for(
+        tool: &'static str,
+        policy: PolicyEngine,
+    ) -> (
+        Arc<HubSkillToolInvoker>,
+        Arc<dyn crate::hub_core::approvals::PendingApprovalStore>,
+        String,
+    ) {
         let registry = Arc::new(ToolRegistry::new());
-        registry.register(Arc::new(Named("linear.issue_create")));
+        registry.register(Arc::new(Named(tool)));
         let pending: Arc<dyn crate::hub_core::approvals::PendingApprovalStore> =
             Arc::new(crate::approvals::SqlitePendingApprovalStore::in_memory().unwrap());
         let owner = uuid::Uuid::new_v4().to_string();
@@ -926,24 +970,32 @@ mod tests {
             .with_owners(Arc::new(move |_| Some(known.clone())))
             .routing_unattended_runs(true),
         );
-        let invoker = Arc::new(
-            invoker_under(registry, asking_before_writes()).with_approvals(Approvals {
-                router: Arc::new(parking_lot::RwLock::new(Some(router))),
-                registry: Arc::default(),
-            }),
-        );
+        let invoker = Arc::new(invoker_under(registry, policy).with_approvals(Approvals {
+            router: Arc::new(parking_lot::RwLock::new(Some(router))),
+            registry: Arc::default(),
+        }));
         (invoker, pending, owner)
     }
 
     /// What the skill is told of its `linear.issue_create` call, made for
     /// the scheduler in `session` (none: no turn behind it).
     async fn invoke_as(invoker: Arc<HubSkillToolInvoker>, session: Option<&'static str>) -> String {
+        invoke_tool_as(invoker, "linear.issue_create", session).await
+    }
+
+    /// What the skill is told of its `tool` call, made for the scheduler in
+    /// `session` (none: no turn behind it).
+    async fn invoke_tool_as(
+        invoker: Arc<HubSkillToolInvoker>,
+        tool: &'static str,
+        session: Option<&'static str>,
+    ) -> String {
         use workforce_agent::runner::{CURRENT_SESSION_KEY, CURRENT_USER_ID};
         tokio::task::spawn_blocking(move || {
             let call = || {
                 invoker.invoke(
                     &ctx(),
-                    &permission("linear.issue_create", &[]),
+                    &permission(tool, &[]),
                     &serde_json::json!({ "title": "t" }),
                 )
             };
@@ -1125,10 +1177,11 @@ mod tests {
         )]);
         let grants = Arc::new(crate::skill_bank::MemoryBankGrants::default());
         if !ticked.is_empty() {
-            let contract = skills
+            let build = skills
                 .get_installed("enabler")
                 .unwrap()
-                .contract_fingerprint();
+                .grant_fingerprint()
+                .unwrap();
             let accounts: Vec<TickedAccount> = ticked
                 .iter()
                 .map(|account| TickedAccount {
@@ -1138,7 +1191,7 @@ mod tests {
                 })
                 .collect();
             grants
-                .grant("person-1", "enabler", &contract, &accounts)
+                .grant("person-1", "enabler", &build, &accounts)
                 .await
                 .unwrap();
         }

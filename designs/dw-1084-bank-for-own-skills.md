@@ -37,7 +37,7 @@ Desk card ── GET  /api/approvals/{id}/bank ──▶ the person's accounts, 
           └─ POST /api/approvals/{id}/bank {accounts} ──▶ claim first-wins ─▶ tools grant (vault)
                                                                           └▶ bank grant (Postgres)
 skill ── wf_tool_invoke bank.transactions ──▶ host (taint) ──▶ HubSkillToolInvoker
-           ──▶ skill_bank::authorize (place, standing, grant, contract)
+           ──▶ skill_bank::authorize (place, standing, grant, build)
            ──▶ bank::scope::within(granted) ──▶ bank tool refuses unticked accounts before the call
            ──▶ audit (metadata) ──▶ host marks the run sealed {bank}
 Settings → Connections → Bank ── GET/DELETE /api/desk/bank/skills ──▶ list / revoke
@@ -79,7 +79,9 @@ That last rule means the skill was built or installed from the person's own work
 
 `grant::raise` answers `Held` for a bank skill only when two things are both true:
 - its tools grant stands (`asked.standing.held()`);
-- `skill_bank::held_now(person, skill, contract)` holds: a grant row whose contract is the installed one.
+- `skill_bank::held_now(person, skill, build)` holds: a grant row whose build is the installed one.
+
+A bank ask also carries `build`, the installed skill's build fingerprint (`grant_fingerprint`: its binary's hash and its whole manifest). Only a bank ask carries it, so other grant asks read as before. A skill that predates build fingerprinting (no `sha256`) can't be asked: rebuild it once.
 
 Otherwise it raises the bank ask.
 
@@ -116,7 +118,7 @@ Who may call them: `person_of` resolves the caller, and two more things must hol
 - This is the only place account names are shown.
 
 `POST`:
-1. Re-reads the row. `grant::checked` confirms the card still says what the hub reads of the skill. The contract is pinned.
+1. Re-reads the row. `grant::checked` confirms the card still says what the hub reads of the skill, build included. The build is pinned.
 2. Re-checks `standing`.
 3. Requires at least one account, all among `choices()` now. A label (`name •••• 1234`) is kept with each account, for Settings.
 4. Claims the row first-wins with `AllowOnce`, through the claim path decide uses (`decide::approvable`, then `decide::claimed`).
@@ -176,7 +178,7 @@ It checks these in order, failing closed:
 4. the skill is installed;
 5. `standing` — an unfit record drops the grant and says why;
 6. a grant row exists;
-7. its contract is the installed one.
+7. its build is the installed one: the same binary and manifest the person allowed.
 
 Each refusal names its remedy. A missing or stale grant says: call `wasm_skill.ask_grant` with `{"skill": …}`.
 
@@ -206,7 +208,19 @@ Once `sealed` is not empty, these all stop for the rest of the invocation, with 
 - `wf_tool_invoke` of a non-personal tool;
 - `wf_tool_invoke_many` elements that aren't personal.
 
+- `wf_vault_get`, `wf_vault_get_redacted` and `wf_read_artifact` also stop, as their refusals log the key or id the guest chose.
+
 `wf_log` logs `seal::PRIVATE_TEXT` in place of the message.
+
+### Carried in from the run (`SkillToolInvoker::carried_seal`)
+
+A run that already read the bank could hand what it read to a fresh call of the skill as input, and that call would start untainted. So the engine asks the invoker, in the call's own task before it moves to a blocking thread, what the call must keep, and seeds `sealed` with it.
+- The hub answers `personal_access::kept_from_skills()`: the run's scopes in work nobody watches (a job, a reminder, a workflow step, a feed), where the skill is the one thing that could carry them on.
+- Where the person watches, it answers none: there the agent's own tools are theirs to direct, as for the bank's own tools today.
+
+### No asks carrying it
+
+A skill's call of a personal tool that policy would ask about is refused, never parked as an approval: the row would carry the call's arguments, which the skill chose, onto the approvers' cards. A refused URL host on such a call is logged as `PRIVATE_TEXT`.
 
 The engine copies `sealed` onto `WasmToolResponse.sealed_scopes`, overwriting whatever the guest wrote, as it does for `policy_notice`.
 
@@ -261,7 +275,7 @@ CREATE SCHEMA IF NOT EXISTS skill_bank;
 CREATE TABLE IF NOT EXISTS skill_bank.grants (
     person     TEXT        NOT NULL,
     skill      TEXT        NOT NULL,
-    contract   TEXT        NOT NULL,
+    build      TEXT        NOT NULL,
     accounts   JSONB       NOT NULL,
     granted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (person, skill)
@@ -301,7 +315,7 @@ Desk is the `workforce-desk` repository. It builds on DW-1057's card (`src/chat/
 
 ## Edge cases
 
-- **A skill rebuilt with the same consent contract:** keeps its grant. A changed contract (new permission, host or capability) makes the grant stale, and it is asked again.
+- **A skill rebuilt or edited in any way:** its build changes, so the grant is stale and it asks again. That holds even when its consent contract is the same, so code changed after the grant (by the person, an agent or an admin) never inherits access.
 - **A skill uninstalled and installed again from a catalog under the same name:** uninstall dropped the grant, and `standing` refuses a catalog source.
 - **Two replicas:** both read the same rows, and the first decision wins the claim.
 - **A revoke during a running invocation:** the next bank call reads no row and is refused.
@@ -337,7 +351,7 @@ Using the existing test provider:
 - **`authorize`:**
   - no person;
   - no grant;
-  - stale contract;
+  - stale build, including a code-only rebuild with the same contract;
   - an unfit record, where the grant is dropped;
   - granted.
 - **Invoker:**
