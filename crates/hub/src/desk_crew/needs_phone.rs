@@ -76,7 +76,7 @@ impl CrewHub {
         match does(item, answer) {
             Does::Decides(decided) => match (decided.verdict(answer), decided) {
                 (None | Some(Verdict::Deny | Verdict::No), _) => Ok(()),
-                (Some(_), Decided::Plan(_)) => Err(PhoneRefused::NeedsFaceId),
+                (Some(_), Decided::Plan(_) | Decided::Talk(_)) => Err(PhoneRefused::NeedsFaceId),
                 (Some(_), Decided::Card(at)) => crate::desk_phones::approvals::undoable(
                     &self.state.registry,
                     &self.card_waiting(&at).unwrap_or_default(),

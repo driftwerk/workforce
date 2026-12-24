@@ -123,6 +123,7 @@ const ROUTES: &[Route] = &[
     never("GET", "/api/desk/activity"),
     never("GET", "/api/desk/agent-grants"),
     never("DELETE", "/api/desk/agent-grants/{id}"),
+    never("POST", "/api/desk/agent-grants/{id}/restore"),
     never("GET", "/api/desk/agent-talks"),
     never("GET", "/api/desk/agent-talks/settings"),
     never("PUT", "/api/desk/agent-talks/settings"),
