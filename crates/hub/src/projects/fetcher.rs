@@ -498,7 +498,7 @@ mod tests {
         );
         assert_eq!(fetches, 3);
         let (pulled, fetches) = pull_from(failing(100), 3).await;
-        pulled.unwrap_err();
+        let _ = pulled.unwrap_err();
         assert_eq!(fetches, 3);
     }
 
@@ -506,7 +506,7 @@ mod tests {
     async fn a_refused_login_or_a_missing_repository_is_not_tried_again() {
         for status in [401, 403, 404] {
             let (pulled, fetches) = pull_from(Fault::Status { times: 100, status }, 3).await;
-            pulled.unwrap_err();
+            let _ = pulled.unwrap_err();
             assert_eq!(fetches, 1, "{status}");
         }
     }
@@ -578,7 +578,7 @@ mod tests {
                 "main",
             )
             .await;
-        cloned.unwrap_err();
+        let _ = cloned.unwrap_err();
         let took = started.elapsed();
         assert!(took >= Duration::from_secs(3), "{took:?}");
         assert!(took < Duration::from_secs(6), "{took:?}");
@@ -629,7 +629,7 @@ mod tests {
             std::fs::write(dest.join("theirs"), "kept").unwrap();
         };
         let (cloned, ()) = tokio::join!(cloning, another);
-        cloned.unwrap_err();
+        let _ = cloned.unwrap_err();
         assert!(dest.join("theirs").exists());
         let beside = std::fs::read_dir(dest.parent().unwrap()).unwrap().count();
         assert_eq!(beside, 1, "nothing left of the failed clone");
@@ -671,7 +671,7 @@ mod tests {
         )
         .await
         .expect("a silent remote is given up on");
-        pulled.unwrap_err();
+        let _ = pulled.unwrap_err();
         let took = started.elapsed();
         assert!(took >= bound, "{took:?}");
         assert!(took < bound + Duration::from_secs(3), "{took:?}");
@@ -698,7 +698,7 @@ mod tests {
         };
         Remote::behind(tmp.path(), &dest, failing).await;
         let fetcher = Fetcher::new(Some("ghp_SECRET".into())).with_patience(hasty(2));
-        fetcher
+        let _ = fetcher
             .pull_repo(&sample_source(), &dest, "main")
             .await
             .unwrap_err();
