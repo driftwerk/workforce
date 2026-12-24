@@ -7,7 +7,6 @@ use bytes::Bytes;
 use futures::stream::{SplitSink, SplitStream};
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
 use tokio::time::{interval, timeout, Interval, MissedTickBehavior};
 use workforce_phone_link::envelope::Reason;
 
@@ -148,12 +147,6 @@ where
 
 pub(crate) fn read<T: DeserializeOwned>(text: &str) -> Result<T, Reason> {
     serde_json::from_str(text).map_err(|_| Reason::Broke)
-}
-
-pub(crate) fn text(message: &impl Serialize) -> Result<Message, Reason> {
-    serde_json::to_string(message)
-        .map(|json| Message::Text(json.into()))
-        .map_err(|_| Reason::Unavailable)
 }
 
 fn size(message: &Message) -> usize {

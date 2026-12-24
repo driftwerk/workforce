@@ -79,6 +79,7 @@ tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 # Each request of a phone's is served in memory, over its link.
 hyper = { version = "1", features = ["http1", "server"], optional = true }
 hyper-util = { version = "0.1", features = ["service", "tokio"], optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }
 workforce-phone-link = { workspace = true, optional = true }
 blake3 = { workspace = true }
 base64 = { workspace = true }
@@ -198,6 +199,7 @@ postgres = [
     "dep:workforce-phone-link",
     "dep:hyper",
     "dep:hyper-util",
+    "dep:tower",
     "dep:deadpool-postgres",
     "dep:refinery",
     "workforce-common/postgres",

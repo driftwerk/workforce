@@ -1199,15 +1199,19 @@ async fn dismiss_restore(State(s): S, h: HeaderMap, Query(q): Q) -> Response {
 /// into a terminal or a voice event, with room to spare.
 const SOCKET_MAX_MESSAGE: usize = 16 * 1024 * 1024;
 
-fn bounded(ws: WebSocketUpgrade) -> WebSocketUpgrade {
-    ws.max_message_size(SOCKET_MAX_MESSAGE)
-        .max_frame_size(SOCKET_MAX_MESSAGE)
+/// The largest a phone's take, which may have many open: it sends a longer
+/// paste in pieces.
+const PHONE_SOCKET_MAX_MESSAGE: usize = 64 * 1024;
+
+fn bounded(ws: WebSocketUpgrade, phone: Option<&Phone>) -> WebSocketUpgrade {
+    let max = phone.map_or(SOCKET_MAX_MESSAGE, |_| PHONE_SOCKET_MAX_MESSAGE);
+    ws.max_message_size(max).max_frame_size(max)
 }
 
 async fn events(State(s): S, h: HeaderMap, Query(q): Q, ws: WebSocketUpgrade) -> Response {
     guarded!(s, h, q);
     let (desk, phone) = (s.desk.clone(), s.auth.phone().cloned());
-    bounded(ws).on_upgrade(move |socket| stream_events(socket, desk, phone))
+    bounded(ws, phone.as_ref()).on_upgrade(move |socket| stream_events(socket, desk, phone))
 }
 
 /// Takes nothing but its close from the client.
@@ -1264,9 +1268,8 @@ async fn pty(
     guarded!(s, h, q);
     let phone = s.auth.phone().cloned();
     match s.desk.attach(id) {
-        Ok(pty) => {
-            bounded(ws).on_upgrade(move |socket| stream_pty(socket, pty, "session", id, phone))
-        }
+        Ok(pty) => bounded(ws, phone.as_ref())
+            .on_upgrade(move |socket| stream_pty(socket, pty, "session", id, phone)),
         Err(e) => e.into_response(),
     }
 }
@@ -1598,9 +1601,8 @@ async fn terminal_pty(
     guarded!(s, h, q);
     let phone = s.auth.phone().cloned();
     match s.desk.attach_terminal(id) {
-        Ok(pty) => {
-            bounded(ws).on_upgrade(move |socket| stream_pty(socket, pty, "terminal", id, phone))
-        }
+        Ok(pty) => bounded(ws, phone.as_ref())
+            .on_upgrade(move |socket| stream_pty(socket, pty, "terminal", id, phone)),
         Err(e) => e.into_response(),
     }
 }
@@ -2760,7 +2762,7 @@ async fn voice_relay(
         return (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
     }
     let realtime = Arc::clone(&s.realtime);
-    bounded(ws).on_upgrade(move |socket| async move {
+    bounded(ws, phone.as_ref()).on_upgrade(move |socket| async move {
         let _call = call;
         tokio::select! {
             () = realtime.relay(socket) => {}

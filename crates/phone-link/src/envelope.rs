@@ -34,9 +34,10 @@
 //! [`Reason::Unused`].
 //!
 //! **A phone that was removed** is told so by the computer, inside the
-//! encrypted link, with [`Welcome::Removed`](crate::Welcome). So the computer
-//! keeps its pass registered until then, and sends [`FromComputer::Remove`]
-//! once the phone was told, or after 30 days. [`Reason::Refused`] never means
+//! encrypted link, with [`Welcome::Removed`](crate::Welcome), and says there
+//! that it erased itself. So the computer keeps its pass registered until
+//! then, and sends [`FromComputer::Remove`] once the phone said so, or after
+//! 30 days. [`Reason::Refused`] never means
 //! that anything is to be deleted.
 //!
 //! **A phone** opens [`RelayAddress::phone_url`], sends its [`Opening`] and,
@@ -62,7 +63,7 @@ use uuid::Uuid;
 
 pub use crate::keys::{Nonce, PassHash, RelayKey, RelaySignature};
 use crate::keys::{RoomId, Secret, Who};
-use crate::LINK_VERSION;
+use crate::{LINK_VERSION, MAX_MESSAGE};
 
 /// The path of a computer's socket.
 pub const COMPUTER_PATH: &str = "/v1/computer";
@@ -222,12 +223,19 @@ impl ConnectionNo {
     }
 
     /// What a binary message on a computer's socket carries, and for which
-    /// connection.
+    /// connection. None for one that no [`Connection`](crate::Connection)
+    /// makes: empty, or over [`MAX_MESSAGE`].
     pub fn unwrap(message: &Bytes) -> Option<(Self, Bytes)> {
         message
             .first_chunk()
             .map(|number| (Self(u32::from_be_bytes(*number)), message.slice(4..)))
+            .filter(|(_, message)| (1..=MAX_MESSAGE).contains(&message.len()))
     }
+}
+
+/// What a text message on a socket of the relay's says of `message`.
+pub fn text(message: &impl Serialize) -> Result<String, Reason> {
+    serde_json::to_string(message).map_err(|_| Reason::Unavailable)
 }
 
 /// Why a socket or a connection was closed, or the relay didn't do as asked.
@@ -553,6 +561,15 @@ mod tests {
             ConnectionNo::unwrap(&message),
             Some((ConnectionNo(0x0102_0304), Bytes::from_static(b"sealed")))
         );
+        for (size, taken) in [
+            (0, false),
+            (1, true),
+            (MAX_MESSAGE, true),
+            (MAX_MESSAGE + 1, false),
+        ] {
+            let wrapped = ConnectionNo(1).wrap(&vec![7; size]);
+            assert_eq!(ConnectionNo::unwrap(&wrapped).is_some(), taken, "{size}");
+        }
         assert_eq!(ConnectionNo::unwrap(&Bytes::from_static(b"\0\0\x01")), None);
     }
 

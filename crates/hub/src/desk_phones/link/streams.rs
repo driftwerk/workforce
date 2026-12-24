@@ -6,8 +6,12 @@
 //!
 //! Nothing here waits for a request that doesn't take what comes, or for a
 //! phone that doesn't take its answers: only that stream does.
+//!
+//! When the hub stops, what was asked is still answered, but nothing more is
+//! taken; sockets end with the connection.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,9 +26,12 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::{AbortHandle, JoinError, JoinSet};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use tower::util::MapResponse;
 use workforce_phone_link::envelope::Reason;
 use workforce_phone_link::{Connection, Event, ResetReason, StreamId, MAX_CHUNK};
 
+use super::bucket::Bucket;
 use super::line::Line;
 
 const HEAD_WITHIN: Duration = Duration::from_secs(10);
@@ -33,11 +40,9 @@ const MAX_HEADERS: usize = 64;
 /// How much of what a phone sent may wait for its requests to take it, over
 /// all its streams.
 const MAX_UNTAKEN: usize = 8 * 1024 * 1024;
-/// Pieces of one answer that wait beside the one the link has.
 const PIECES: usize = 2;
-/// Streams a phone may open at once, and then a second.
-const OPENED_AT_ONCE: f64 = 128.0;
-const OPENED_A_SECOND: f64 = 20.0;
+const OPENED_AT_ONCE: u32 = 128;
+const OPENED_A_SECOND: u32 = 20;
 
 /// What a request says of its stream.
 #[derive(Debug)]
@@ -64,10 +69,16 @@ struct Stream {
     room: Arc<Semaphore>,
     gave_all: bool,
     ended: bool,
+    /// Whether it became a socket.
+    socket: Arc<AtomicBool>,
     serving: AbortHandle,
 }
 
 impl Stream {
+    fn unanswered(&self) -> bool {
+        !self.ended && !self.socket.load(Ordering::Relaxed)
+    }
+
     fn hand_on(&mut self) {
         match &self.hand {
             Some(hand) if !self.comes.is_empty() => {
@@ -88,20 +99,25 @@ pub(super) struct Streams {
     says: mpsc::Sender<(StreamId, Said)>,
     said: mpsc::Receiver<(StreamId, Said)>,
     untaken: usize,
-    opening: Opening,
+    opening: Bucket,
+    stopping: CancellationToken,
+    stopped: bool,
 }
 
 impl Streams {
-    pub(super) fn new(routes: Router) -> Self {
+    /// Streams served by `routes`, until `stopping`.
+    pub(super) fn new(routes: Router, stopping: CancellationToken) -> Self {
         let (says, said) = mpsc::channel(64);
         Self {
-            routes: routes.layer(axum::middleware::map_response(once)),
+            routes,
             open: HashMap::new(),
             serving: JoinSet::new(),
             says,
             said,
             untaken: 0,
-            opening: Opening::new(Instant::now()),
+            opening: Bucket::new(OPENED_AT_ONCE, OPENED_A_SECOND, Instant::now()),
+            stopping,
+            stopped: false,
         }
     }
 
@@ -113,7 +129,16 @@ impl Streams {
         link: &mut Connection,
     ) -> Result<(), Reason> {
         self.fill(link);
+        if self.stopped && !self.open.values().any(Stream::unanswered) {
+            line.flush(link).await?;
+            return Err(Reason::Unavailable);
+        }
+        let stopping = self.stopping.clone();
         tokio::select! {
+            () = stopping.cancelled(), if !self.stopped => {
+                self.stopped = true;
+                Ok(())
+            }
             stepped = line.step(link) => match stepped? {
                 Some(event) => self.take(event, link),
                 None => Ok(()),
@@ -129,7 +154,7 @@ impl Streams {
     fn take(&mut self, event: Event, link: &mut Connection) -> Result<(), Reason> {
         match event {
             Event::Opened { stream, head, .. } => {
-                match self.opening.one_more(Instant::now()) {
+                match !self.stopped && self.opening.one_more(Instant::now()) {
                     true => self.serve(stream, head),
                     false => link.reset(stream, ResetReason::Failed),
                 }
@@ -164,9 +189,11 @@ impl Streams {
                 Ok(())
             }
             Event::Writable(_) => Ok(()),
-            Event::Words(_) | Event::Introduced { .. } | Event::Greeted(_) | Event::Welcomed(_) => {
-                Err(Reason::Broke)
-            }
+            Event::Words(_)
+            | Event::Introduced { .. }
+            | Event::Greeted(_)
+            | Event::Welcomed(_)
+            | Event::Erased => Err(Reason::Broke),
         }
     }
 
@@ -242,8 +269,11 @@ impl Streams {
     fn serve(&mut self, id: StreamId, head: Bytes) {
         let (hand, handed) = mpsc::channel(1);
         let room = Arc::new(Semaphore::new(PIECES));
+        let socket = Arc::new(AtomicBool::new(false));
+        let became = Arc::clone(&socket);
+        let routes = MapResponse::new(self.routes.clone(), move |answer| once(answer, &became));
         let serving = self.serving.spawn(serve_one(
-            self.routes.clone(),
+            routes,
             head,
             handed,
             Arc::clone(&room),
@@ -260,6 +290,7 @@ impl Streams {
                 room,
                 gave_all: false,
                 ended: false,
+                socket,
                 serving,
             },
         );
@@ -286,12 +317,15 @@ impl Streams {
 }
 
 /// Has a stream end with its first answer, so that nothing after its request
-/// is read as another.
-async fn once(mut answer: Response) -> Response {
-    if answer.status() != StatusCode::SWITCHING_PROTOCOLS {
-        answer
-            .headers_mut()
-            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+/// is read as another, unless it `became` a socket.
+fn once(mut answer: Response, became: &AtomicBool) -> Response {
+    match answer.status() {
+        StatusCode::SWITCHING_PROTOCOLS => became.store(true, Ordering::Relaxed),
+        _ => {
+            answer
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
     }
     answer
 }
@@ -305,7 +339,7 @@ impl Says {
 }
 
 async fn serve_one(
-    routes: Router,
+    routes: MapResponse<Router, impl FnOnce(Response) -> Response + Clone + Send + 'static>,
     head: Bytes,
     mut handed: mpsc::Receiver<Bytes>,
     room: Arc<Semaphore>,
@@ -352,35 +386,9 @@ async fn serve_one(
     let _ = tokio::join!(answered, coming, going);
 }
 
-/// How many more streams a phone may open now.
-struct Opening {
-    left: f64,
-    at: Instant,
-}
-
-impl Opening {
-    fn new(at: Instant) -> Self {
-        Self {
-            left: OPENED_AT_ONCE,
-            at,
-        }
-    }
-
-    fn one_more(&mut self, now: Instant) -> bool {
-        let since = now.duration_since(self.at).as_secs_f64();
-        self.left = (self.left + since * OPENED_A_SECOND).min(OPENED_AT_ONCE);
-        self.at = now;
-        let one = self.left >= 1.0;
-        if one {
-            self.left -= 1.0;
-        }
-        one
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use axum::body::Body;
     use axum::routing::{any, get, post};
@@ -392,11 +400,19 @@ mod tests {
     use workforce_phone_link::{Access, Admission, Hello, LinkKeys, RoomId, Welcome, WINDOW};
 
     use super::*;
-    use crate::desk_phones::link::line::FromRelay;
+    use crate::desk_phones::link::line::{FromRelay, Inbox};
     use crate::desk_phones::link::testing::{greeted, rest, soon, OnLink, Way};
 
-    /// A phone connected to `routes`, with nothing between them.
+    /// How many messages the relay sends on before it says so.
+    const TELL_EVERY: u32 = 16;
+
     async fn phone_of(routes: Router) -> OnLink {
+        phone_until(routes, CancellationToken::new()).await
+    }
+
+    /// A phone connected to `routes` until `stopping`, with nothing between
+    /// them but what the relay says as it goes.
+    async fn phone_until(routes: Router, stopping: CancellationToken) -> OnLink {
         let [phone, computer] = [(); 2].map(|()| LinkKeys::generate().unwrap());
         let (room, id) = (RoomId([1; 32]), Uuid::new_v4());
         let hello = Hello {
@@ -412,17 +428,29 @@ mod tests {
         };
         let mut answered = Connection::answer(&room, &computer, &admission).unwrap();
 
-        let (to_computer, comes) = mpsc::channel(256);
         let (goes, mut from_computer) = mpsc::channel(8);
+        let (
+            Inbox {
+                to: to_computer, ..
+            },
+            mut line,
+        ) = Line::new(ConnectionNo(1), goes);
         let (to_phone, phone_comes) = mpsc::channel(8);
         let (phone_goes, mut from_phone) = mpsc::channel(8);
         let sent = to_computer.clone();
         tokio::spawn(async move {
+            let mut untold = 0;
             while let Some(Message::Binary(message)) = from_computer.recv().await {
                 let (_, message) = ConnectionNo::unwrap(&message).unwrap();
-                let there = to_phone.send(Ok(message)).await.is_ok();
-                if !there || sent.send(FromRelay::Sent(1)).await.is_err() {
+                if to_phone.send(Ok(message)).await.is_err() {
                     return;
+                }
+                untold += 1;
+                if untold == TELL_EVERY {
+                    untold = 0;
+                    if sent.send(FromRelay::Sent(TELL_EVERY)).await.is_err() {
+                        return;
+                    }
                 }
             }
         });
@@ -434,7 +462,6 @@ mod tests {
             }
         });
         tokio::spawn(async move {
-            let mut line = Line::new(ConnectionNo(1), comes, goes);
             let greeting = line.event(&mut answered).await.unwrap();
             assert!(matches!(greeting, Event::Greeted(_)));
             let ready = Welcome::Ready {
@@ -443,7 +470,7 @@ mod tests {
                 paired: None,
             };
             answered.welcome(&ready).unwrap();
-            let mut streams = Streams::new(routes);
+            let mut streams = Streams::new(routes, stopping);
             while streams.turn(&mut line, &mut answered).await.is_ok() {}
         });
         let mut way = Way {
@@ -605,13 +632,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_phone_opens_so_many_streams_at_once_and_then_a_second() {
-        let start = Instant::now();
-        let mut opening = Opening::new(start);
-        let opened =
-            |opening: &mut Opening, now| (0..500).filter(|_| opening.one_more(now)).count();
-        assert_eq!(opened(&mut opening, start), 128);
-        assert_eq!(opened(&mut opening, start + Duration::from_secs(1)), 20);
-        assert_eq!(opened(&mut opening, start + Duration::from_secs(3600)), 128);
+    async fn a_phone_that_opens_too_many_streams_at_once_has_the_rest_reset() {
+        let (routes, count) = counted();
+        let phone = phone_of(routes).await;
+        let mut refused = 0;
+        for _ in 0..OPENED_AT_ONCE + 400 {
+            refused += usize::from(phone.ask("POST", "/", "").await.is_empty());
+        }
+        assert!(refused > 0);
+        let served = count.load(Ordering::SeqCst);
+        assert!(served >= OPENED_AT_ONCE as usize, "{served}");
+    }
+
+    #[tokio::test]
+    async fn a_hub_that_stops_answers_what_it_was_asked_and_takes_nothing_more() {
+        let (says, said) = tokio::sync::oneshot::channel::<()>();
+        let said = Arc::new(parking_lot::Mutex::new(Some(said)));
+        let slow = get(move || {
+            let said = said.lock().take().unwrap();
+            async move {
+                said.await.unwrap();
+                "z".repeat(3 * WINDOW)
+            }
+        });
+        let socket = get(|ws: axum::extract::WebSocketUpgrade| async {
+            ws.on_upgrade(|_socket| std::future::pending::<()>())
+        });
+        let (routes, count) = counted();
+        let routes = routes.route("/slow", slow).route("/socket", socket);
+        let stopping = CancellationToken::new();
+        let mut phone = phone_until(routes, stopping.clone()).await;
+        let _socket = phone.socket("/socket").await;
+        let mut asked = phone
+            .open("GET /slow HTTP/1.1\r\nhost: phone\r\n\r\n")
+            .await;
+        assert!(phone.ask("POST", "/", "").await.ends_with("counted"));
+
+        stopping.cancel();
+        soon("it to take no more", async {
+            while !phone.ask("POST", "/", "").await.is_empty() {}
+        })
+        .await;
+        let served = count.load(Ordering::SeqCst);
+        assert_eq!(phone.ask("POST", "/", "").await, "");
+        assert_eq!(count.load(Ordering::SeqCst), served);
+        says.send(()).unwrap();
+        let answer = rest(&mut asked).await;
+        assert_eq!(answer.matches('z').count(), 3 * WINDOW);
+        phone.over().await;
     }
 }

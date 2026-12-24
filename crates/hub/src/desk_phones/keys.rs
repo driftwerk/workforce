@@ -2,7 +2,7 @@
 //! it proves its room on the relay with. Both are one entry of the vault
 //! ([`DESK_PHONE_KEYS`]), which no agent can read, and are never logged or
 //! answered. With them gone no paired phone can reach this hub again, so
-//! they are never made in place of ones that can't be read.
+//! ones that can't be read are never taken for none.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -16,7 +16,7 @@ use workforce_phone_link::envelope::{
 use workforce_phone_link::{LinkKeys, RoomId};
 use zeroize::Zeroizing;
 
-use crate::vault::Vault;
+use crate::vault::{Vault, VaultError};
 
 const ACTOR: VaultActor<'static> = VaultActor::System("desk_phones");
 const KEY: usize = 32;
@@ -36,11 +36,16 @@ pub struct HubKeys {
 
 impl HubKeys {
     pub fn kept(vault: &Vault) -> eyre::Result<Kept> {
-        vault.sync()?;
-        Ok(match vault.get(DESK_PHONE_KEYS).map(Zeroizing::new) {
-            Some(kept) => Self::read(&kept).map_or(Kept::Unreadable, Kept::Keys),
-            None => Kept::Nothing,
-        })
+        let kept = match vault.stored(DESK_PHONE_KEYS) {
+            Ok(kept) => kept.map(Zeroizing::new),
+            Err(why) => match why.downcast_ref() {
+                Some(VaultError::Unreadable { .. }) => return Ok(Kept::Unreadable),
+                _ => return Err(why),
+            },
+        };
+        Ok(kept.map_or(Kept::Nothing, |kept| {
+            Self::read(&kept).map_or(Kept::Unreadable, Kept::Keys)
+        }))
     }
 
     /// The keys kept, or new ones, the same on every copy of the hub. What
@@ -50,18 +55,29 @@ impl HubKeys {
             .refresh_lock()
             .lock(&vault.write_location(DESK_PHONE_KEYS))
             .await?;
-        match Self::kept(vault)? {
+        let replaces = match Self::kept(vault)? {
             Kept::Keys(keys) => return Ok(keys),
-            Kept::Unreadable if !starts_again => {
-                eyre::bail!("the keys kept for this hub's phones can't be read")
-            }
-            Kept::Unreadable | Kept::Nothing => {}
-        }
+            Kept::Unreadable => true,
+            Kept::Nothing => false,
+        };
+        eyre::ensure!(
+            starts_again || !replaces,
+            "the keys kept for this hub's phones can't be read"
+        );
         let mut private = Zeroizing::new([0_u8; 2 * KEY]);
         rand::rngs::OsRng.fill_bytes(private.as_mut_slice());
-        let kept = Zeroizing::new(STANDARD.encode(private.as_slice()));
-        let keys = Self::read(&kept).ok_or_else(|| eyre::eyre!("new keys can't be read"))?;
-        vault.set_with_actor(DESK_PHONE_KEYS, &kept, ACTOR)?;
+        let new = Zeroizing::new(STANDARD.encode(private.as_slice()));
+        let keys = Self::read(&new).ok_or_else(|| eyre::eyre!("new keys can't be read"))?;
+        if replaces {
+            vault.set_with_actor(DESK_PHONE_KEYS, &new, ACTOR)?;
+        } else if !vault.insert_with_actor(DESK_PHONE_KEYS, &new, ACTOR)? {
+            return match Self::kept(vault)? {
+                Kept::Keys(keys) => Ok(keys),
+                Kept::Nothing | Kept::Unreadable => {
+                    eyre::bail!("what was kept for this hub's phones meanwhile isn't keys")
+                }
+            };
+        }
         Ok(keys)
     }
 
@@ -126,7 +142,7 @@ mod tests {
             vault.set(DESK_PHONE_KEYS, unreadable).unwrap();
             assert!(matches!(HubKeys::kept(&vault), Ok(Kept::Unreadable)));
             let why = HubKeys::make(&vault, false).await.err().unwrap();
-            assert!(!format!("{why:?}").contains("short"), "{why:?}");
+            assert!(!format!("{why:?}").contains("c2hvcnQ="), "{why:?}");
             assert_eq!(vault.get(DESK_PHONE_KEYS).as_deref(), Some(unreadable));
         }
         HubKeys::make(&vault, true).await.unwrap();

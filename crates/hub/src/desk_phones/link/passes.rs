@@ -12,6 +12,8 @@ use workforce_phone_link::Who;
 const ASKS: usize = 16;
 /// How long before what the relay didn't do is asked again.
 const AGAIN: Duration = Duration::from_secs(60);
+/// How long the relay has to answer.
+const ANSWERED_WITHIN: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ask {
@@ -32,7 +34,7 @@ pub(super) enum Keep {
 /// What the relay knows of the passes, and what it was asked.
 pub(super) struct Held {
     passes: HashSet<Who>,
-    asked: HashMap<Who, Ask>,
+    asked: HashMap<Who, (Ask, Instant)>,
     failed: HashMap<Who, (Reason, Instant)>,
 }
 
@@ -49,6 +51,15 @@ impl Held {
     pub(super) fn asks(&mut self, should: &Passes, now: Instant) -> Vec<FromComputer> {
         self.failed
             .retain(|_, (_, at)| now.duration_since(*at) < AGAIN);
+        let late: Vec<_> = self
+            .asked
+            .iter()
+            .filter(|(_, (_, at))| now.duration_since(*at) >= ANSWERED_WITHIN)
+            .map(|(who, _)| *who)
+            .collect();
+        for who in late {
+            self.answered(who, Err(Reason::Quiet), now);
+        }
         let wanted: HashSet<Who> = should
             .wanted
             .iter()
@@ -95,7 +106,7 @@ impl Held {
         now_asked
             .into_iter()
             .map(|(who, ask, message)| {
-                self.asked.insert(who, ask);
+                self.asked.insert(who, (ask, now));
                 message
             })
             .collect()
@@ -103,7 +114,7 @@ impl Held {
 
     /// Takes the relay's answer about `who`.
     pub(super) fn answered(&mut self, who: Who, done: Result<(), Reason>, now: Instant) {
-        match (self.asked.remove(&who), done) {
+        match (self.asked.remove(&who).map(|(ask, _)| ask), done) {
             (Some(Ask::Register), Ok(())) => {
                 self.passes.insert(who);
             }
@@ -116,6 +127,11 @@ impl Held {
             }
             (None, _) => {}
         }
+    }
+
+    /// Whether the relay has no phone's pass, and was asked for nothing more.
+    pub(super) fn none(&self) -> bool {
+        self.asked.is_empty() && !self.passes.iter().any(|who| matches!(who, Who::Phone(_)))
     }
 
     /// Whose passes the relay has.
@@ -231,6 +247,25 @@ mod tests {
             ..should
         };
         assert!(held.to_keep(&kept).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_ask_that_is_never_answered_makes_room_and_is_asked_again() {
+        let ids: Vec<Uuid> = (0..=ASKS).map(|_| Uuid::new_v4()).collect();
+        let (mut held, now) = (Held::new(vec![Who::Phone(ids[0])]), Instant::now());
+        let should = Passes {
+            over: vec![ids[0]],
+            ..wanting(&ids[1..])
+        };
+        assert_eq!(held.asks(&should, now).len(), ASKS);
+        let late = now + ANSWERED_WITHIN;
+        assert_eq!(
+            held.asks(&should, late).len(),
+            1,
+            "the one that had no room"
+        );
+        assert!(held.to_keep(&should).is_empty(), "nobody said it is");
+        assert_eq!(held.asks(&should, late + AGAIN).len(), ASKS);
     }
 
     #[tokio::test]

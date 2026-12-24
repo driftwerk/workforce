@@ -251,9 +251,11 @@ impl Streams {
                     .retain(|frame| !matches!(frame, Frame::Reset(ours, _) if *ours == id));
                 Ok(self.cut(id).then_some(Event::Reset(id, reason)))
             }
-            Frame::Hello(_) | Frame::Welcome(_) | Frame::Compare(_) | Frame::Rekey => {
-                Err(LinkError::Protocol("a frame out of place"))
-            }
+            Frame::Hello(_)
+            | Frame::Welcome(_)
+            | Frame::Compare(_)
+            | Frame::Rekey
+            | Frame::Erased => Err(LinkError::Protocol("a frame out of place")),
         }
     }
 

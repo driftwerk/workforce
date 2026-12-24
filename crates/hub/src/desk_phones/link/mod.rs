@@ -8,6 +8,7 @@
 //! offer to pair one. With no relay in the settings nothing here runs.
 
 mod awake;
+mod bucket;
 mod lease;
 mod line;
 mod passes;
@@ -19,6 +20,7 @@ mod testing;
 mod tests;
 mod wire;
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -30,14 +32,20 @@ use workforce_common::settings::DeskPhonesConfig;
 use workforce_desk::phone_store::Passes;
 use workforce_desk::DeskStore;
 use workforce_phone_link::envelope::{Reason, RelayAddress};
+use workforce_phone_link::Who;
 
+use self::awake::Awake;
 use self::lease::Lease;
+use self::wire::Wire;
 use super::keys::{HubKeys, Kept};
 use super::DeskPhones;
+use crate::shutdown::Settling;
 
 /// How long a connection lasts before the one after it is dialed as if none
 /// had failed.
 const STEADY: Duration = Duration::from_secs(60);
+/// How long Postgres has to answer.
+const READ_WITHIN: Duration = Duration::from_secs(5);
 
 pub(super) struct Timing {
     pub lease: Duration,
@@ -59,16 +67,14 @@ impl Default for Timing {
     }
 }
 
-/// What a copy of the hub needs to hold the connection.
 pub(super) struct Link {
     pub phones: Arc<DeskPhones>,
     pub relay: RelayAddress,
     pub timing: Timing,
     /// The computer's clock, which goes on while it sleeps.
     pub wall: fn() -> SystemTime,
-    /// Where the relay really is, when that isn't at its address.
-    #[cfg(test)]
-    pub dialed_at: Option<String>,
+    /// Where its socket is dialed.
+    pub url: String,
 }
 
 /// Why this copy no longer has the connection, or never did.
@@ -80,6 +86,8 @@ enum Over {
     NoKeys,
     Slept,
     Stopping,
+    /// No phone may come any more.
+    Unwanted,
     Closed(Reason),
 }
 
@@ -89,7 +97,7 @@ impl Over {
         match self {
             Self::NoKeys => Some("noKeys".into()),
             Self::Closed(reason) => Some(named(reason)),
-            Self::Elsewhere | Self::Slept | Self::Stopping => None,
+            Self::Elsewhere | Self::Slept | Self::Stopping | Self::Unwanted => None,
         }
     }
 }
@@ -120,11 +128,10 @@ pub(crate) fn relay_of(config: &DeskPhonesConfig) -> Option<RelayAddress> {
 pub(crate) fn start(phones: Arc<DeskPhones>, relay: RelayAddress, cancel: CancellationToken) {
     let link = Link {
         phones,
+        url: relay.computer_url(),
         relay,
         timing: Timing::default(),
         wall: SystemTime::now,
-        #[cfg(test)]
-        dialed_at: None,
     };
     tokio::spawn(link.run(cancel));
 }
@@ -139,55 +146,55 @@ impl Link {
     }
 
     async fn keep_up(&self, mut passes: watch::Receiver<Passes>, cancel: CancellationToken) {
-        let mut moved = self.store().phones_moved();
-        let mut tries = 0;
+        let copy = Uuid::new_v4();
+        let mut failed = 0;
+        let mut tried_for = None;
         loop {
             tokio::select! {
                 _ = passes.wait_for(wanted) => {}
                 () = cancel.cancelled() => return,
             }
+            let now = passes.borrow_and_update().clone();
+            let sooner = tried_for.is_some_and(|was| was != now);
             let began = Instant::now();
-            let over = self.hold(passes.clone(), &cancel).await;
+            let over = self.hold(copy, sooner, passes.clone(), &cancel).await;
             match over {
                 Over::Stopping => return,
-                Over::Elsewhere => {}
+                Over::Elsewhere | Over::Unwanted => {}
                 over => {
                     tracing::info!(relay = %self.relay, ?over, "the connection phones come through ended")
                 }
             }
-            if began.elapsed() >= STEADY {
-                tries = 0;
-            }
-            moved.mark_unchanged();
+            failed = in_a_row(failed, over, began.elapsed());
+            let mut awake = Awake::new(self.wall);
             tokio::select! {
-                () = tokio::time::sleep(wait(&self.timing, over, tries)) => {}
-                _ = moved.changed() => {}
+                () = tokio::time::sleep(wait(&self.timing, over, failed)) => {}
+                _ = passes.wait_for(|passes| *passes != now) => {}
+                () = awake.woken() => {}
                 () = cancel.cancelled() => return,
             }
-            tries = tries.saturating_add(1);
+            tried_for = Some(now);
         }
     }
 
     /// Has the connection, if no other copy does, until it ends.
-    async fn hold(&self, passes: watch::Receiver<Passes>, cancel: &CancellationToken) -> Over {
-        let copy = Uuid::new_v4();
-        let Some(lease) = Lease::take(self.store(), copy, &self.timing).await else {
+    async fn hold(
+        &self,
+        copy: Uuid,
+        sooner: bool,
+        passes: watch::Receiver<Passes>,
+        cancel: &CancellationToken,
+    ) -> Over {
+        let _settling = Settling::begin();
+        let Some(lease) = Lease::take(self.store(), copy, &self.timing, sooner).await else {
             return Over::Elsewhere;
         };
-        let stop = async {
-            tokio::select! {
-                () = lease.lost() => Over::Elsewhere,
-                () = cancel.cancelled() => Over::Stopping,
-            }
+        let over = tokio::select! {
+            () = lease.lost() => Over::Elsewhere,
+            over = self.connect(copy, passes, cancel) => over,
         };
-        let over = match self.store().phone_pairings_left(copy, None).await {
-            Ok(()) => self.connect(copy, passes, stop).await,
-            Err(why) => {
-                tracing::warn!(error = %format!("{why:#}"), "what an earlier connection left couldn't be ended");
-                Over::Closed(Reason::Unavailable)
-            }
-        };
-        lease.give_up(over.wrong().as_deref()).await;
+        let wait = every_copy_waits(over).unwrap_or_default();
+        lease.give_up(wait, over.wrong().as_deref()).await;
         over
     }
 
@@ -195,64 +202,101 @@ impl Link {
         &self,
         copy: Uuid,
         passes: watch::Receiver<Passes>,
-        stop: impl std::future::Future<Output = Over>,
+        cancel: &CancellationToken,
     ) -> Over {
-        let keys = match self.phones.state.vault.as_deref().map(HubKeys::kept) {
-            Some(Ok(Kept::Keys(keys))) => keys,
-            Some(Ok(Kept::Nothing | Kept::Unreadable)) | None => {
-                tracing::error!("phones are paired, but this hub's keys for them are gone from its vault, or can't be read: put the vault back, or pair them again");
-                return Over::NoKeys;
-            }
-            Some(Err(why)) => {
-                tracing::error!(error = %format!("{why:#}"), "no phone can reach this hub");
-                return Over::NoKeys;
-            }
-        };
-        let mut stop = std::pin::pin!(stop);
         let entered = tokio::select! {
-            over = &mut stop => return over,
-            entered = wire::enter(&self.dialed_at(), &self.relay, &keys) => entered,
+            () = cancel.cancelled() => return Over::Stopping,
+            entered = self.enter(copy) => entered,
         };
         match entered {
-            Ok((wire, held)) => {
+            Ok((keys, wire, held)) => {
                 tracing::info!(relay = %self.relay, "phones can reach this hub");
-                if let Err(why) = self.store().phone_link_connected(copy).await {
+                if let Err(why) = in_time(self.store().phone_link_connected(copy)).await {
                     tracing::warn!(error = %format!("{why:#}"), "Settings doesn't say that the phones' relay is connected");
                 }
-                room::serve(self, copy, Arc::new(keys), wire, held, passes, stop).await
+                room::serve(self, copy, Arc::new(keys), wire, held, passes, cancel).await
             }
-            Err(reason) => Over::Closed(reason),
+            Err(over) => over,
         }
+    }
+
+    async fn enter(&self, copy: Uuid) -> Result<(HubKeys, Wire, Vec<Who>), Over> {
+        let keys = self.keys().await?;
+        in_time(self.store().phone_pairings_left(copy, None))
+            .await
+            .map_err(|why| {
+                tracing::warn!(error = %format!("{why:#}"), "what an earlier connection left couldn't be ended");
+                Over::Closed(Reason::Unavailable)
+            })?;
+        let (wire, held) = wire::enter(&self.url, &self.relay, &keys)
+            .await
+            .map_err(Over::Closed)?;
+        Ok((keys, wire, held))
+    }
+
+    async fn keys(&self) -> Result<HubKeys, Over> {
+        let vault = self.phones.state.vault.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            vault.as_deref().map_or(Ok(Kept::Nothing), HubKeys::kept)
+        });
+        match read.await.map_err(eyre::Report::from).flatten() {
+            Ok(Kept::Keys(keys)) => return Ok(keys),
+            Ok(Kept::Nothing) => {
+                tracing::error!("phones are paired, but this hub's keys for them are gone from its vault: put the vault back, or pair them again");
+            }
+            Ok(Kept::Unreadable) => {
+                tracing::error!("what this hub's vault holds as its keys for its phones isn't readable, so none can reach it: put the vault back, or pair them again");
+            }
+            Err(why) => {
+                tracing::error!(error = %format!("{why:#}"), "this hub's keys for its phones couldn't be read, so none can reach it");
+            }
+        }
+        Err(Over::NoKeys)
     }
 
     fn store(&self) -> &DeskStore {
         self.phones.desk.store()
     }
+}
 
-    #[cfg(not(test))]
-    fn dialed_at(&self) -> String {
-        self.relay.computer_url()
-    }
+/// How long every copy of the hub waits after the relay ended it so.
+fn every_copy_waits(over: Over) -> Option<Duration> {
+    let minutes = match over {
+        Over::Closed(Reason::TooMany | Reason::Replaced) => 1,
+        Over::Closed(Reason::Refused | Reason::Unused) => 5,
+        Over::Closed(Reason::TooManyNew) => 30,
+        _ => return None,
+    };
+    Some(Duration::from_secs(minutes * 60))
+}
 
-    #[cfg(test)]
-    fn dialed_at(&self) -> String {
-        self.dialed_at
-            .clone()
-            .unwrap_or_else(|| self.relay.computer_url())
+/// How long after `over`, the last of `failed` in a row, this copy tries
+/// again, unless something changes first.
+fn wait(timing: &Timing, over: Over, failed: u32) -> Duration {
+    every_copy_waits(over).unwrap_or_else(|| match over {
+        Over::Slept | Over::Stopping | Over::Unwanted => Duration::ZERO,
+        Over::Elsewhere => timing.look_every,
+        Over::NoKeys => Duration::from_secs(60),
+        Over::Closed(_) => crate::desk_uplink::backoff(failed.saturating_sub(1)),
+    })
+}
+
+/// How many connections in a row have failed, after `failed` and then one
+/// that lasted `lasted` and ended as `over`.
+fn in_a_row(failed: u32, over: Over, lasted: Duration) -> u32 {
+    match over {
+        Over::Closed(_) if lasted < STEADY => failed.saturating_add(1),
+        Over::Closed(_) => 1,
+        Over::Elsewhere => 0,
+        _ => failed,
     }
 }
 
-/// How long after `over` the connection is tried again, unless something
-/// changes here first.
-fn wait(timing: &Timing, over: Over, tries: u32) -> Duration {
-    match over {
-        Over::Slept | Over::Stopping => Duration::ZERO,
-        Over::Elsewhere => timing.look_every,
-        Over::NoKeys | Over::Closed(Reason::TooMany | Reason::Replaced) => Duration::from_secs(60),
-        Over::Closed(Reason::Refused | Reason::Unused) => Duration::from_secs(5 * 60),
-        Over::Closed(Reason::TooManyNew) => Duration::from_secs(30 * 60),
-        Over::Closed(_) => crate::desk_uplink::backoff(tries),
-    }
+/// What Postgres answers, if it does in time.
+async fn in_time<T>(answer: impl Future<Output = eyre::Result<T>>) -> eyre::Result<T> {
+    tokio::time::timeout(READ_WITHIN, answer)
+        .await
+        .unwrap_or_else(|_| Err(eyre::eyre!("no answer in {READ_WITHIN:?}")))
 }
 
 /// Whether there is anything to be connected to the relay for.
@@ -274,7 +318,7 @@ async fn keep_reading(store: &DeskStore, look_every: Duration, read: watch::Send
     let mut unread = false;
     loop {
         moved.mark_unchanged();
-        match store.phone_passes().await {
+        match in_time(store.phone_passes()).await {
             Ok(passes) => {
                 unread = false;
                 read.send_if_modified(|was| {

@@ -153,6 +153,21 @@ pub(super) async fn ask(
     (status, serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_phones_body_is_small_and_comes_in_time() {
+    let sized = |size| received(Body::from(vec![7; size]));
+    assert_eq!(sized(BODY_MAX).await.unwrap().len(), BODY_MAX);
+    let large = sized(BODY_MAX + 1).await.unwrap_err();
+    assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let begun = tokio::time::Instant::now();
+    let first = futures::stream::once(async { Ok::<_, std::io::Error>(Bytes::from("{")) });
+    let never = futures::StreamExt::chain(first, futures::stream::pending());
+    let late = received(Body::from_stream(never)).await.unwrap_err();
+    assert_eq!(late.status(), StatusCode::REQUEST_TIMEOUT);
+    assert!(begun.elapsed() >= BODY_WITHIN);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_phone_reaches_what_is_marked_for_it_as_its_person_and_nothing_else() {
     with_test_pool(build_pool, |pool| async move {

@@ -653,7 +653,8 @@ impl DeskStore {
         let tx = client.transaction().await?;
         for end in [
             "UPDATE desk_phone_link \
-             SET holder = NULL, held_until = NULL, connected = false, problem = NULL",
+             SET holder = NULL, held_until = NULL, next_try = NULL, \
+               connected = false, problem = NULL",
             "UPDATE desk_phone_pairings SET ended_at = now(), offer_key = NULL \
              WHERE num_nonnulls(paired_at, declined_at, ended_at) = 0",
             "UPDATE desk_phones \
@@ -926,16 +927,23 @@ impl DeskStore {
     }
 
     /// Lets copy `holder` of the hub hold the connection to the relay for
-    /// `lasts` from now, unless another copy does: whether it holds it.
-    pub async fn phone_link_take(&self, holder: Uuid, lasts: Duration) -> Result<bool> {
+    /// `lasts` from now, unless another copy does or, but for `sooner`, the
+    /// wait of [`Self::phone_link_give_up`] isn't over: whether it holds it.
+    pub async fn phone_link_take(
+        &self,
+        holder: Uuid,
+        lasts: Duration,
+        sooner: bool,
+    ) -> Result<bool> {
         let client = self.pool().get().await?;
         let taken = client
             .execute(
                 "UPDATE desk_phone_link \
-                 SET holder = $1, held_until = now() + make_interval(secs => $2), \
+                 SET holder = $1, held_until = now() + make_interval(secs => $2), next_try = NULL, \
                    connected = false \
-                 WHERE holder IS NULL OR held_until < now()",
-                &[&holder, &lasts.as_secs_f64()],
+                 WHERE (holder IS NULL OR holder = $1 OR held_until < now()) \
+                   AND ($3 OR next_try IS NULL OR next_try <= now())",
+                &[&holder, &lasts.as_secs_f64(), &sooner],
             )
             .await
             .context("taking the connection to the relay")?;
@@ -970,16 +978,22 @@ impl DeskStore {
         Ok(())
     }
 
-    /// Lets any copy have what `holder` held, and keeps what was wrong with
-    /// it, if anything was.
-    pub async fn phone_link_give_up(&self, holder: Uuid, problem: Option<&str>) -> Result<()> {
+    /// Lets any copy have what `holder` held once `wait` is over, and keeps
+    /// what was wrong with it, if anything was.
+    pub async fn phone_link_give_up(
+        &self,
+        holder: Uuid,
+        wait: Duration,
+        problem: Option<&str>,
+    ) -> Result<()> {
         let client = self.pool().get().await?;
         client
             .execute(
                 "UPDATE desk_phone_link \
-                 SET holder = NULL, held_until = NULL, connected = false, problem = $2 \
+                 SET holder = NULL, held_until = NULL, connected = false, problem = $3, \
+                   next_try = now() + make_interval(secs => $2) \
                  WHERE holder = $1",
-                &[&holder, &problem],
+                &[&holder, &wait.as_secs_f64(), &problem],
             )
             .await
             .context("giving up the connection to the relay")?;
@@ -1170,7 +1184,7 @@ mod tests {
     async fn connected(store: &DeskStore) {
         let lasts = Duration::from_secs(600);
         if !store.phone_link_renew(COPY, lasts).await.unwrap() {
-            assert!(store.phone_link_take(COPY, lasts).await.unwrap());
+            assert!(store.phone_link_take(COPY, lasts, false).await.unwrap());
         }
     }
 
@@ -1902,35 +1916,39 @@ mod tests {
         with_test_pool(crate::store::build_pool, |pool| async move {
             let store = DeskStore::with_pool(pool).await.unwrap();
             let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-            let takes = async |copy| {
-                let lasts = Duration::from_secs(30);
-                store.phone_link_take(copy, lasts).await.unwrap()
-            };
+            let lasts = Duration::from_secs(30);
+            let takes = async |copy| store.phone_link_take(copy, lasts, false).await.unwrap();
             let (first, second) = tokio::join!(takes(a), takes(b));
             assert_ne!(first, second, "of two at once, one");
             let (holder, other) = if first { (a, b) } else { (b, a) };
-            let renews = async |copy| {
-                let lasts = Duration::from_secs(30);
-                store.phone_link_renew(copy, lasts).await.unwrap()
+            let renews = async |copy| store.phone_link_renew(copy, lasts).await.unwrap();
+            let gives_up = async |copy, wait, problem| {
+                store.phone_link_give_up(copy, wait, problem).await.unwrap();
             };
             assert!(renews(holder).await && !renews(other).await);
-            store.phone_link_give_up(other, None).await.unwrap();
+            assert!(takes(holder).await, "one that may have it already does");
+            gives_up(other, lasts, None).await;
             assert!(!takes(other).await, "only its holder gives it up");
-            store
-                .phone_link_give_up(holder, Some("lost"))
-                .await
-                .unwrap();
-            assert!(takes(other).await);
+            gives_up(holder, Duration::ZERO, Some("lost")).await;
             let state = |connected, problem: Option<&str>| LinkState {
                 connected,
                 problem: problem.map(str::to_string),
             };
             let link = async || store.phone_link().await.unwrap();
             assert_eq!(link().await, state(false, Some("lost")));
+            assert!(takes(other).await);
             store.phone_link_connected(holder).await.unwrap();
             assert!(!link().await.connected, "it holds it no more");
             store.phone_link_connected(other).await.unwrap();
             assert_eq!(link().await, state(true, None));
+
+            gives_up(other, lasts, Some("tooMany")).await;
+            assert!(
+                !takes(holder).await && !takes(other).await,
+                "every copy waits"
+            );
+            assert!(store.phone_link_take(holder, lasts, true).await.unwrap());
+            assert!(renews(holder).await, "that wait is over");
             run(
                 &store,
                 "UPDATE desk_phone_link SET held_until = now() - interval '1 second'",
@@ -1938,8 +1956,8 @@ mod tests {
             .await
             .unwrap();
             assert!(!link().await.connected, "one that died isn't connected");
-            assert!(takes(holder).await, "one that died is followed");
-            assert!(!renews(other).await);
+            assert!(takes(other).await, "one that died is followed");
+            assert!(!renews(holder).await);
         })
         .await;
     }

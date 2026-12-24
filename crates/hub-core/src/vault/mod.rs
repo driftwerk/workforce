@@ -41,19 +41,34 @@ pub enum VaultError {
         .file.display()
     )]
     Unmigrated { scope: String, file: PathBuf },
+    #[error("what vault `{scope}` holds there can't be read")]
+    Unreadable { scope: String },
 }
 
 /// One mutation in a [`commit`].
 #[derive(Debug, Clone, Copy)]
 pub enum VaultOp<'a> {
-    Set { path: &'a str, value: &'a str },
-    Delete { path: &'a str },
+    Set {
+        path: &'a str,
+        value: &'a str,
+    },
+    /// Sets a path that holds nothing, and leaves one that does as it is: an
+    /// error when what it holds can't be read.
+    Insert {
+        path: &'a str,
+        value: &'a str,
+    },
+    Delete {
+        path: &'a str,
+    },
 }
 
 impl<'a> VaultOp<'a> {
     pub fn path(&self) -> &'a str {
         match *self {
-            VaultOp::Set { path, .. } | VaultOp::Delete { path } => path,
+            VaultOp::Set { path, .. } | VaultOp::Insert { path, .. } | VaultOp::Delete { path } => {
+                path
+            }
         }
     }
 }
@@ -179,6 +194,20 @@ impl Vault {
         self.read(|entries| entries.get(path).map(|entry| entry.value.clone()))
     }
 
+    /// What the store itself holds at `path`, rather than this process's copy
+    /// of it: [`VaultError::Unreadable`] when something is there that can't be
+    /// read, of which [`Vault::get`] says there is nothing.
+    pub fn stored(&self, path: &str) -> Result<Option<String>> {
+        match &self.backend {
+            Backend::File(file) => {
+                file.sync()?;
+                Ok(self.get(path))
+            }
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(scope) => scope.stored(path),
+        }
+    }
+
     /// Get a full entry (value plus audit metadata) by dot-notation path.
     pub fn get_entry(&self, path: &str) -> Option<VaultEntry> {
         self.read(|entries| entries.get(path).cloned())
@@ -196,6 +225,18 @@ impl Vault {
     /// Set a secret, recording `actor` in the entry's audit metadata.
     pub fn set_with_actor(&self, path: &str, value: &str, actor: VaultActor<'_>) -> Result<()> {
         self.apply(&[VaultOp::Set { path, value }], actor).map(drop)
+    }
+
+    /// Set a secret unless there is one at `path`: whether it was set. See
+    /// [`VaultOp::Insert`].
+    pub fn insert_with_actor(
+        &self,
+        path: &str,
+        value: &str,
+        actor: VaultActor<'_>,
+    ) -> Result<bool> {
+        self.apply(&[VaultOp::Insert { path, value }], actor)
+            .map(|existed| existed == [false])
     }
 
     /// Delete a secret. Returns whether the key existed. Records the
@@ -478,7 +519,10 @@ fn plan(
 impl Plan {
     fn step(mut self, op: VaultOp<'_>, actor: &str, now: DateTime<Utc>) -> Self {
         match op {
-            VaultOp::Set { path, value } => {
+            VaultOp::Insert { path, .. } if self.entries.contains_key(path) => {
+                self.existed.push(true);
+            }
+            VaultOp::Set { path, value } | VaultOp::Insert { path, value } => {
                 let prev = self.entries.get(path);
                 let entry = match prev {
                     Some(prev) => VaultEntry {
