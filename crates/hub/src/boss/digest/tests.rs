@@ -5,6 +5,7 @@ use tokio_util::sync::CancellationToken;
 use workforce_common::session::InMemorySessionStore;
 use workforce_desk::crew::ItemQuestion;
 
+use super::digester::Carding;
 use super::*;
 use crate::boss::store::{MemoryBossStore, DIGEST_ATTEMPTS};
 use crate::boss::{channels, BossKey, Bosses};

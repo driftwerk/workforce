@@ -111,7 +111,7 @@ impl Carding for HubCarding {
                     service.agent_id.as_str(),
                     &response.model,
                     TokenCounts::from(&response.usage),
-                    Origin::Background,
+                    Origin::DeskReading,
                 )
             });
             parsed(&response)

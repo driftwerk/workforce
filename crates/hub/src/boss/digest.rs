@@ -29,7 +29,7 @@ mod digester;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use digester::{wake, Carding, Digester, HubCarding};
+pub(crate) use digester::{wake, Digester, HubCarding};
 
 /// How long a round waits for a card on its way before it shows the facts.
 pub(crate) const DIGEST_WAIT: Duration = Duration::from_secs(20);
@@ -70,8 +70,8 @@ static PERSON: LazyLock<Regex> =
 
 /// The outcome a change's `happened` ends its session's turn with, the most
 /// telling first: none when it ended no turn.
-pub(crate) fn outcome(happened: &[Happened]) -> Option<(Outcome, Option<&str>)> {
-    let of = |h: &Happened| match h {
+pub(crate) fn outcome<'a>(happened: &'a [Happened]) -> Option<(Outcome, Option<&'a str>)> {
+    let of = |h: &'a Happened| match h {
         Happened::Asked(_) => Some((0, Outcome::Asked, None)),
         Happened::Failed => Some((1, Outcome::Failed, None)),
         Happened::Stopped(why) => Some((2, Outcome::Stopped, Some(why.as_str()))),
