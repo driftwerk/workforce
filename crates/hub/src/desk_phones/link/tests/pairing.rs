@@ -10,6 +10,7 @@ use workforce_phone_link::Introduction;
 use super::*;
 use crate::desk_phones::pairing::{served, Pairing};
 use crate::desk_phones::tests::ask;
+use crate::log_testing::{runtime, Lines};
 
 /// Someone signed in, who holds the hub or doesn't.
 struct Person {
@@ -171,9 +172,10 @@ impl Scanned {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_phone_is_paired_from_a_code_and_comes_back() {
-    with_test_database(|config| async move {
+#[test]
+fn a_phone_is_paired_from_a_code_and_comes_back() {
+    let (lines, _logging, _others) = Lines::capture();
+    runtime().block_on(with_test_database(|config| async move {
         let dir = tempfile::tempdir().unwrap();
         let world = world(&config, dir.path()).await;
         let _run = world.run();
@@ -233,8 +235,13 @@ async fn a_phone_is_paired_from_a_code_and_comes_back() {
             }
         }
         assert!(!holds(&phone.tape.lock(), secret));
-    })
-    .await;
+        let logged = lines.text();
+        assert!(logged.contains("a phone was paired"));
+        let pass = json!(phone.pass);
+        for hidden in [secret, &hex, pass.as_str().unwrap()] {
+            assert!(!logged.contains(hidden));
+        }
+    }));
 }
 
 #[tokio::test(flavor = "multi_thread")]
