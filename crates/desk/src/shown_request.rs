@@ -102,14 +102,16 @@ struct Showing<'a> {
 }
 
 impl Showing<'_> {
-    /// `raw` with its secrets hidden, to what is left to show. Hidden before
-    /// it is cut: a cut through a secret would show part of it.
+    /// `raw` with its secrets hidden and Windows' line ends shown as any
+    /// other, to what is left to show. Hidden before it is cut: a cut
+    /// through a secret would show part of it.
     fn text(&mut self, raw: &str) -> String {
         let Some(redactor) = self.redactor else {
             self.whole = false;
             return String::new();
         };
-        let mut shown = cleaned(redactor, raw, &mut self.hidden, None);
+        let raw = raw.replace("\r\n", "\n");
+        let mut shown = cleaned(redactor, &raw, &mut self.hidden, None);
         shown.truncate(shown.floor_char_boundary(self.left));
         self.left -= shown.len();
         self.whole &= shown == raw && !raw.contains(unshown);
@@ -301,6 +303,8 @@ mod tests {
 
         for input in [
             json!({ "command": "echo \u{202e}hs" }),
+            json!({ "command": "rm -rf build\rnpm test" }),
+            json!({ "command": "npm test\r\r\nls" }),
             json!({ "a\u{200b}b": "x" }),
             json!({ "command": "ls", "clipped": true }),
             Value::Null,
@@ -314,6 +318,28 @@ mod tests {
         assert!(!shown(&unsent).whole);
         let unread = ShownRequest::of(&asks("Bash", json!({ "command": "ls" })), None);
         assert!(!unread.whole && unread.fields.is_empty() && unread.tool.is_empty());
+    }
+
+    #[test]
+    fn windows_line_ends_are_shown_as_line_breaks() {
+        let edit = asks(
+            "Edit",
+            json!({ "file_path": "a.cs", "old_string": "one\r\ntwo\r\n", "new_string": "one\r\n" }),
+        );
+        let all = shown(&edit);
+        assert!(all.whole);
+        let mut read = values(&all);
+        read.sort_unstable();
+        assert_eq!(
+            read,
+            [
+                ("file_path", "a.cs"),
+                ("new_string", "one\n"),
+                ("old_string", "one\ntwo\n"),
+            ]
+        );
+        let two = asks("Bash", json!({ "command": "npm test\r\nrm -rf build" }));
+        assert!(shown(&two).whole && !shown(&two).said_by(&two.detail));
     }
 
     #[test]
