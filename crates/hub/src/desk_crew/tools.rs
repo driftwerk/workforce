@@ -1843,6 +1843,7 @@ mod tests {
                 super::super::inside::NAME,
                 super::super::decisions::NAME,
                 "crew.history",
+                super::super::digests::NAME,
                 super::super::spend::NAME,
                 super::super::board::NAME,
                 super::super::find::NAME,

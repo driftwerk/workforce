@@ -229,7 +229,7 @@ fn a_turn_end_told_as_a_card_keeps_its_whole_reply_once_and_quotes_none_of_it() 
 #[test]
 fn what_one_change_did_shares_its_turn_and_a_question_stays_whole() {
     let q = ItemQuestion {
-        text: format!("{}Deploy main?", "q".repeat(12_000)),
+        text: format!("{}Deploy main?", "q".repeat(ASK_MAX - 12)),
         options: None,
     };
     let c = change(

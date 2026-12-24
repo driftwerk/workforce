@@ -295,6 +295,7 @@ fn pointed_at(name: &str, mine: Option<&str>, other: &Client, dir: &Path) -> Vec
             (json!({ "agent_id": other.agent }), true),
             (json!({ "agent_id": other.boss }), true),
         ],
+        super::super::digests::NAME => vec![(json!({ "session_id": s, "turns": 3 }), true)],
         "crew.spend" => ["session", "project", "day", "engine", "account", "group"]
             .iter()
             .map(|by| (json!({ "by": by }), false))
