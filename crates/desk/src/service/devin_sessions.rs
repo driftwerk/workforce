@@ -8,8 +8,6 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use std::sync::Arc;
-
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -60,20 +58,6 @@ pub(super) enum Carries {
 }
 
 impl Desk {
-    /// Held while session `id`'s files are ended or written, and its run
-    /// ended or started: the end of one run never ends the next's files,
-    /// nor says its state over the next's.
-    pub(super) fn devin_lock(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
-        Arc::clone(self.0.state.lock().devin_ending.entry(id).or_default())
-    }
-
-    /// Session `id` is forgotten, its files ended: what Desk kept of its runs goes.
-    pub(super) fn devin_forgotten(&self, id: Uuid) {
-        let mut st = self.0.state.lock();
-        st.devin_runs.remove(&id);
-        st.devin_ending.remove(&id);
-    }
-
     /// Session `id` was taken back, launched at `at`: what it launched
     /// with isn't known, so the environment Devin's sessions find now
     /// stands for it.
@@ -205,7 +189,7 @@ impl Desk {
             if running.contains(&id) {
                 continue;
             }
-            let lock = self.devin_lock(id);
+            let lock = self.run_lock(id);
             let _ending = lock.lock().await;
             if !self.0.state.lock().live.contains_key(&id) {
                 self.devin_ended(id).await;
