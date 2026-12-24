@@ -57,8 +57,15 @@ async fn said_to(
     panic!("{text:?} was never told")
 }
 
+/// The one child of `main` beside the Watch that stands with channels on.
 async fn child(store: &dyn BossStore, main: &Conversation) -> Conversation {
-    let children = store.children(main.id, true).await.unwrap();
+    let children: Vec<Conversation> = store
+        .children(main.id, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| !c.child.as_ref().is_some_and(|k| k.watch))
+        .collect();
     assert_eq!(children.len(), 1, "{children:?}");
     children.into_iter().next().unwrap()
 }
