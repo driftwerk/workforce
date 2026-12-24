@@ -4,8 +4,8 @@
 //! memory, then reports what it changed and what it had to leave.
 //!
 //! Nothing a person kept is ever lost: a memory or a notes file is changed
-//! only after what it holds is sealed to the person it belongs to. One that
-//! belongs to no one (an agent's own notes, a memory kept for no person),
+//! only after every identifier the change removes is sealed, with the words
+//! around it, to the person it belongs to. One that belongs to no one (an agent's own notes, a memory kept for no person),
 //! or that can't be sealed here, is left as it is and counted. The floor's
 //! and Desk's shared places' rows are copies shown to others, masked in
 //! place.
@@ -229,8 +229,8 @@ impl Sealer<'_> {
 }
 
 /// Moves each person's memories that hold an identifier into their sealed
-/// memory: one whose content holds it is sealed and its plain copy purged;
-/// one whose tags alone hold it has those tags sealed, then masked. Nothing
+/// memory: one whose content holds it is sealed, with each of its tags that
+/// holds one, and its plain copy purged; one whose tags alone hold it has those tags sealed, then masked. Nothing
 /// is changed before it is sealed, so a crash in between leaves it twice,
 /// never lost. Memories kept for no person are left: they are no one's to
 /// seal. How many it sealed, and how many it left.
@@ -265,6 +265,7 @@ async fn memories(memory: &dyn MemoryStore, sealer: &mut Sealer<'_>) -> Result<(
             let sealed = match financial::contains(&plain.content) {
                 true => {
                     sealer.seal(&identity, &plain.content).await?
+                        && sealer.seal_all(&identity, &tags).await?
                         && memory
                             .purge_memories(std::slice::from_ref(&plain.id))
                             .await
@@ -295,29 +296,25 @@ async fn memories(memory: &dyn MemoryStore, sealer: &mut Sealer<'_>) -> Result<(
     Ok(counts)
 }
 
-/// Seals what the notes files under `workspace` hold, each line with an
-/// identifier to the person the file is theirs (`memory/users/<id>/…`,
-/// `users/<id>.md`), then rewrites the file masked. A file that is no
-/// one's (`MEMORY.md`, the agent's shared `memory/`), or whose lines
-/// couldn't be sealed, is left. How many it sealed, and how many it left.
+/// Seals what the notes files under `workspace` hold, each passage masking
+/// changes ([`passages`]) to the person the file is theirs
+/// (`memory/users/<id>/…`, `users/<id>.md`), then rewrites the file masked.
+/// A file that is no one's (`MEMORY.md`, the agent's shared `memory/`), or
+/// whose passages couldn't be told or sealed, is left. How many it sealed,
+/// and how many it left.
 async fn notes(workspace: &Path, sealer: &mut Sealer<'_>) -> Result<(usize, usize)> {
     let root = workspace.to_path_buf();
     let files = tokio::task::spawn_blocking(move || held(&root)).await?;
     let mut counts = (0, 0);
     for (path, text) in files {
-        let lines: Vec<String> = text
-            .lines()
-            .filter(|line| financial::contains(line))
-            .map(str::to_string)
-            .collect();
-        let sealed = match owner_of(workspace, &path) {
-            Some(identity) => {
-                sealer.seal_all(&identity, &lines).await? && {
-                    let masked = financial::masked_text(&text);
-                    tokio::task::spawn_blocking(move || rewritten(&path, &text, &masked)).await??
-                }
+        let masked = financial::masked_text(&text);
+        let sealed = match (owner_of(workspace, &path), passages(&text, &masked)) {
+            (Some(identity), Some(passages)) => {
+                sealer.seal_all(&identity, &passages).await?
+                    && tokio::task::spawn_blocking(move || rewritten(&path, &text, &masked))
+                        .await??
             }
-            None => false,
+            _ => false,
         };
         match sealed {
             true => counts.0 += 1,
@@ -325,6 +322,51 @@ async fn notes(workspace: &Path, sealer: &mut Sealer<'_>) -> Result<(usize, usiz
         }
     }
     Ok(counts)
+}
+
+/// The passages of `text` that hold all `masked`, its masked form, takes
+/// out: every line masking changed, from the line its label is on. A label
+/// and its number may be on two lines, so a passage starts as low as
+/// masking it alone still changes its last line as masking the whole text
+/// did; a line that opens with an identifier found without a label starts at
+/// the words above it. Passages that share a line are one. `None` when a
+/// changed line is in no such passage.
+fn passages(text: &str, masked: &str) -> Option<Vec<String>> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let after: Vec<&str> = masked.split('\n').collect();
+    if lines.len() != after.len() {
+        return None;
+    }
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    for at in (0..lines.len()).filter(|&i| lines[i] != after[i]) {
+        let labelled = (0..=at).rev().find(|&from| {
+            let alone = lines[from..=at].join("\n");
+            financial::mask(&alone).rsplit('\n').next() == Some(after[at])
+        })?;
+        let mut from = match labelled == at && opens_masked(after[at]) {
+            true => (0..at)
+                .rev()
+                .find(|&i| !lines[i].trim().is_empty())
+                .unwrap_or(at),
+            false => labelled,
+        };
+        while let Some((start, _)) = found.pop_if(|(_, to)| *to >= from) {
+            from = from.min(start);
+        }
+        found.push((from, at));
+    }
+    Some(
+        found
+            .into_iter()
+            .map(|(from, to)| lines[from..=to].join("\n").trim_end().to_string())
+            .collect(),
+    )
+}
+
+/// Whether `line`, masked, says nothing before its first masked identifier.
+fn opens_masked(line: &str) -> bool {
+    line.trim_start_matches(|c: char| c != '•' && !c.is_alphanumeric())
+        .starts_with('•')
 }
 
 /// The notes files under `workspace` that hold an identifier, with what
