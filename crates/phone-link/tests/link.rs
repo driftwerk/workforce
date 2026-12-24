@@ -444,12 +444,10 @@ fn one_bad_message_ends_it() {
 }
 
 #[test]
-fn a_phone_reads_a_welcome_that_says_more_than_it_knows() {
-    let mut said = serde_json::to_value(ready()).unwrap();
-    said["later"] = serde_json::json!({ "more": true });
+fn a_welcome_that_doesnt_say_a_phone_may_run_things_is_read_as_no() {
     let Welcome::Ready {
         computer, may_run, ..
-    } = serde_json::from_value(said).unwrap()
+    } = serde_json::from_str(r#"{"kind":"ready","protocol":1}"#).unwrap()
     else {
         panic!("it is ready");
     };

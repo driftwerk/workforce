@@ -906,6 +906,8 @@ async fn a_phone_is_told_which_computer_it_reached_and_whether_it_may_run_things
         let world = world(&config, dir.path()).await;
         let _run = world.run();
         let phone = world.pair(false).await;
+        // From here on the relay knows its pass, as it does a real phone's.
+        drop(phone.let_in(&world.relays[0]).await);
         let store = world.hub.other.store();
         for may in [false, true] {
             let changed = store.phone_change(&world.hub.person, phone.id, None, Some(may));
