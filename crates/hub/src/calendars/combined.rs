@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::recur::Occurrence;
 use super::sources::{self, Tools};
-use super::when::{Window, Zone};
+use super::when::{When, Window, Zone};
 use super::{Calendar, CalendarStore, Source};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -78,8 +78,8 @@ pub async fn read(
 }
 
 /// What names an occurrence as the same event in another calendar: its
-/// iCalendar UID and start, or its title, time and guests (where their
-/// organisers agree).
+/// iCalendar UID and start, or its title, time and guests (where it is
+/// organised alike).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Name {
     Uid(String, DateTime<Utc>),
@@ -105,23 +105,28 @@ fn names(o: &Occurrence, zone: Zone) -> Vec<Name> {
         .collect()
 }
 
-/// Whether two organisers can be one: either isn't known, or they're the same.
-fn agree(a: Option<&str>, b: Option<&str>) -> bool {
-    a.is_none() || b.is_none() || a == b
+/// Whether two look-alikes are organised alike: by the same person, or
+/// with one organiser unknown where guests or a whole day (a holiday, a
+/// meeting) tell the event from someone's own block of time.
+fn organised_alike(a: &Occurrence, b: &Occurrence) -> bool {
+    match (a.organizer.as_deref(), b.organizer.as_deref()) {
+        (Some(x), Some(y)) => x == y,
+        _ => !a.attendees.is_empty() || matches!(a.when, When::AllDay { .. }),
+    }
 }
 
 /// `occurrences` with an event several calendars have (the same UID and
-/// start, or the same title, time and guests with no other organiser)
-/// shown once: from a calendar
-/// read directly before the Mac's, one you can write to before one you
-/// can't, then in the calendars' order; it names the others.
+/// start, or the same title, time and guests, organised alike) shown
+/// once: from a calendar you can write to before one you can't, then one
+/// read directly before the Mac's, then in the calendars' order; it names
+/// the others.
 fn one_each(occurrences: Vec<Occurrence>, calendars: &[Calendar], zone: Zone) -> Vec<Occurrence> {
     let by_id: HashMap<Uuid, &Calendar> = calendars.iter().map(|c| (c.id, c)).collect();
     let rank = |o: &Occurrence| {
         by_id.get(&o.calendar).map_or((true, true, i32::MAX), |c| {
             (
-                matches!(c.source, Source::Mac { .. }),
                 !c.writable,
+                matches!(c.source, Source::Mac { .. }),
                 c.position,
             )
         })
@@ -129,21 +134,23 @@ fn one_each(occurrences: Vec<Occurrence>, calendars: &[Calendar], zone: Zone) ->
     let mut ordered = occurrences;
     ordered.sort_by_key(rank);
     let (kept, _) = ordered.into_iter().fold(
-        (Vec::<Occurrence>::new(), HashMap::<Name, usize>::new()),
+        (Vec::<Occurrence>::new(), HashMap::<Name, Vec<usize>>::new()),
         |(mut kept, mut seen), o| {
             let named = names(&o, zone);
             let same = named.iter().find_map(|n| {
-                seen.get(n).copied().filter(|&i| {
+                seen.get(n)?.iter().copied().find(|&i| {
                     let k = &kept[i];
                     k.calendar != o.calendar
                         && !k.elsewhere.contains(&o.calendar)
-                        && (matches!(n, Name::Uid(..))
-                            || agree(k.organizer.as_deref(), o.organizer.as_deref()))
+                        && (matches!(n, Name::Uid(..)) || organised_alike(k, &o))
                 })
             });
             let at = same.unwrap_or(kept.len());
             named.into_iter().for_each(|n| {
-                seen.entry(n).or_insert(at);
+                let at_name = seen.entry(n).or_default();
+                if !at_name.contains(&at) {
+                    at_name.push(at);
+                }
             });
             match same {
                 Some(i) => kept[i].elsewhere.push(o.calendar),
@@ -190,7 +197,6 @@ mod tests {
     use chrono::{Duration, NaiveDate, TimeZone};
 
     use super::super::recur::{Attendee, Event};
-    use super::super::when::When;
     use super::*;
 
     fn calendar(name: &str, source: Source, writable: bool, position: i32) -> Calendar {
@@ -411,18 +417,22 @@ mod tests {
             vec![
                 away(&mine, Some("me@example.com")),
                 away(&theirs, Some("Them@example.com")),
+                away(&home, None),
             ],
-            &[mine.clone(), theirs.clone()],
+            &[mine.clone(), theirs.clone(), home.clone()],
             Zone::UTC,
         );
-        assert_eq!(read.len(), 2);
+        assert_eq!(
+            read.len(),
+            3,
+            "an unknown organiser and no guests stay apart"
+        );
         let read = one_each(
             vec![
                 away(&mine, Some("me@example.com")),
-                away(&home, None),
                 away(&theirs, Some("ME@example.com ")),
             ],
-            &[mine.clone(), theirs.clone(), home.clone()],
+            &[mine.clone(), theirs.clone()],
             Zone::UTC,
         );
         assert_eq!(
@@ -430,10 +440,108 @@ mod tests {
             [(
                 "Out of office",
                 mine.id,
-                vec![theirs.id, home.id],
-                Some("Also on Theirs, Home")
+                vec![theirs.id],
+                Some("Also on Theirs")
             )]
         );
+    }
+
+    #[test]
+    fn an_unknown_organiser_merges_where_guests_tell_the_event_apart() {
+        let mine = google("Mine", true, 0);
+        let home = mac("Home", 1);
+        let review = |c: &Calendar, by: Option<&str>| {
+            guests(on(c, "Review", at(15), None), &["ann@example.com"])
+                .with_organizer(by.map(str::to_string))
+        };
+        let read = one_each(
+            vec![review(&home, None), review(&mine, Some("me@example.com"))],
+            &[mine.clone(), home.clone()],
+            Zone::UTC,
+        );
+        assert_eq!(
+            shown(&read),
+            [("Review", mine.id, vec![home.id], Some("Also on Home"))]
+        );
+    }
+
+    #[test]
+    fn copies_of_an_event_another_organiser_made_still_find_each_other() {
+        let mine = google("Mine", true, 0);
+        let theirs = google("Theirs", true, 1);
+        let shared = google("Shared", true, 2);
+        let away = |c: &Calendar, by: &str| {
+            on(c, "Out of office", at(13), None).with_organizer(Some(by.into()))
+        };
+        let read = one_each(
+            vec![
+                away(&mine, "me@example.com"),
+                away(&theirs, "them@example.com"),
+                away(&shared, "them@example.com"),
+            ],
+            &[mine.clone(), theirs.clone(), shared.clone()],
+            Zone::UTC,
+        );
+        assert_eq!(
+            shown(&read),
+            [
+                ("Out of office", mine.id, Vec::new(), None),
+                (
+                    "Out of office",
+                    theirs.id,
+                    vec![shared.id],
+                    Some("Also on Shared")
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn a_copy_you_can_change_on_the_mac_is_kept_before_a_read_only_direct_one() {
+        let home = mac("Home", 0);
+        let shared = google("Shared", false, 1);
+        let read = one_each(
+            vec![
+                on(&shared, "Board", at(16), Some("u4")),
+                on(&home, "Board", at(16), Some("u4")),
+            ],
+            &[home.clone(), shared.clone()],
+            Zone::UTC,
+        );
+        assert_eq!(
+            shown(&read),
+            [("Board", home.id, vec![shared.id], Some("Also on Shared"))]
+        );
+    }
+
+    #[test]
+    fn each_occurrence_of_a_repeating_event_shows_once() {
+        let home = mac("Home", 0);
+        let work = google("Work", true, 1);
+        let next_day = |hour| {
+            let When::Timed { start, end, zone } = at(hour) else {
+                unreachable!()
+            };
+            When::Timed {
+                start: start + Duration::days(1),
+                end: end + Duration::days(1),
+                zone,
+            }
+        };
+        let read = one_each(
+            vec![
+                on(&home, "Standup", at(9), Some("u5")),
+                on(&home, "Standup", next_day(9), Some("u5")),
+                on(&work, "Standup", at(9), Some("u5")),
+                on(&work, "Standup", next_day(9), Some("u5")),
+            ],
+            &[home.clone(), work.clone()],
+            Zone::UTC,
+        );
+        assert_eq!(read.len(), 2);
+        assert!(read
+            .iter()
+            .all(|o| o.calendar == work.id && o.elsewhere == [home.id]));
     }
 
     #[test]
