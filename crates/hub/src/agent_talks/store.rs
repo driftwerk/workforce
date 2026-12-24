@@ -16,7 +16,7 @@ use workforce_postgres::{
 use super::{
     backoff, clipped, message_of, refusal, scope_of, By, Choice, Counts, Grant, GrantView, Heard,
     Message, NewTalk, Passing, Scope, Settings, Speaker, Stop, Talk, TalkState, TalkView,
-    ASKING_LASTS, FAILURES_MAX, MESSAGES_MAX, REFUSED_FOR,
+    ASKING_LASTS, FAILURES_MAX, MESSAGES_MAX, REFUSED_FOR, RESTORE_WITHIN,
 };
 
 // Own directory, never a subdir of another embed root: refinery's
@@ -687,6 +687,63 @@ impl PgTalks {
         drop_queued(&tx, &stopped).await?;
         tx.commit().await?;
         Ok(stopped.len() as u64)
+    }
+
+    /// Takes back `person`'s revoke of grant `id`, made within
+    /// [`RESTORE_WITHIN`] of `now`: the pair allowed again as it was, unless
+    /// its date has passed or it has been allowed anew since. The talks the
+    /// revoke stopped stay stopped, so a once grant isn't taken back.
+    pub async fn restore(&self, person: &str, id: Uuid, now: DateTime<Utc>) -> Result<Grant> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        lock(&tx, person).await?;
+        let grant = tx
+            .query_opt(
+                "SELECT * FROM grants WHERE id = $1 AND person = $2 \
+                 AND revoked_at >= $3",
+                &[&id, &person, &(now - RESTORE_WITHIN)],
+            )
+            .await?
+            .as_ref()
+            .map(grant_of)
+            .transpose()?
+            .ok_or(TalkError::NotFound)?;
+        if grant.scope == Scope::Once {
+            return Err(TalkError::Refused(
+                "An OK for one talk can't be taken back: its talk has stopped.",
+            ));
+        }
+        if grant.until.is_some_and(|until| until <= now) {
+            return Err(TalkError::Refused("That OK's date has passed."));
+        }
+        let allowed_since = tx
+            .query_opt(
+                "SELECT 1 FROM grants WHERE person = $1 AND agent = $2 AND origin = $3 \
+                 AND peer = $4 AND scope <> 'once' AND created_at >= $5 AND id <> $6",
+                &[
+                    &person,
+                    &grant.agent,
+                    &grant.origin,
+                    &grant.peer,
+                    &grant.revoked_at,
+                    &id,
+                ],
+            )
+            .await?
+            .is_some();
+        if allowed_since {
+            return Err(TalkError::Refused("The pair has been allowed anew since."));
+        }
+        let restored = tx
+            .query_one(
+                "UPDATE grants SET revoked_at = NULL WHERE id = $1 RETURNING *",
+                &[&id],
+            )
+            .await
+            .map_err(TalkError::from)
+            .and_then(|row| grant_of(&row))?;
+        tx.commit().await?;
+        Ok(restored)
     }
 
     /// `person`'s grants not revoked, newest first, as of `now`.

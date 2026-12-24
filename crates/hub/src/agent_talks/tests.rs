@@ -530,6 +530,119 @@ async fn revoking_stops_the_pairs_open_talks_and_drops_what_waited() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_revoke_is_taken_back_soon_after_unless_the_pair_was_allowed_anew() {
+    with_test_pool(PgTalks::build_pool, |pool| async move {
+        let s = store(pool).await;
+        let minutes = |m| at(0) + TimeDelta::minutes(m);
+        let allow = |choice, until, now| {
+            let s = &s;
+            async move {
+                let talk = s
+                    .start(new("p", "lattice"), Some(ORIGIN), now)
+                    .await
+                    .unwrap();
+                s.decide("p", talk.id, choice, until, Some(ORIGIN), now)
+                    .await
+                    .unwrap()
+                    .grant_id
+                    .unwrap()
+            }
+        };
+        let grant = allow(Choice::Pair, None, minutes(0)).await;
+        assert!(matches!(
+            s.restore("p", grant, minutes(0)).await,
+            Err(TalkError::NotFound)
+        ));
+        s.revoke("p", grant, minutes(1)).await.unwrap();
+        assert!(matches!(
+            s.restore("q", grant, minutes(1)).await,
+            Err(TalkError::NotFound)
+        ));
+        assert!(matches!(
+            s.restore(
+                "p",
+                grant,
+                minutes(1) + RESTORE_WITHIN + TimeDelta::seconds(1)
+            )
+            .await,
+            Err(TalkError::NotFound)
+        ));
+        let restored = s.restore("p", grant, minutes(2)).await.unwrap();
+        assert_eq!((restored.id, restored.revoked_at), (grant, None));
+        assert_eq!(s.grants("p", minutes(2)).await.unwrap().len(), 1);
+
+        s.revoke("p", grant, minutes(3)).await.unwrap();
+        let anew = allow(Choice::Pair, None, minutes(4)).await;
+        s.revoke("p", anew, minutes(5)).await.unwrap();
+        assert!(matches!(
+            s.restore("p", grant, minutes(6)).await,
+            Err(TalkError::Refused(_))
+        ));
+
+        let dated = allow(Choice::Pair, Some(minutes(40)), minutes(10)).await;
+        s.revoke("p", dated, minutes(11)).await.unwrap();
+        s.restore("p", dated, minutes(12)).await.unwrap();
+        s.revoke("p", dated, minutes(40)).await.unwrap();
+        assert!(matches!(
+            s.restore("p", dated, minutes(41)).await,
+            Err(TalkError::Refused(_))
+        ));
+
+        let once = allow(Choice::Once, None, minutes(50)).await;
+        s.revoke("p", once, minutes(51)).await.unwrap();
+        assert!(matches!(
+            s.restore("p", once, minutes(52)).await,
+            Err(TalkError::Refused(_))
+        ));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn taking_a_revoke_back_leaves_its_talks_stopped_and_a_replaced_ok_gone() {
+    with_test_pool(PgTalks::build_pool, |pool| async move {
+        let s = store(pool).await;
+        let minutes = |m| at(0) + TimeDelta::minutes(m);
+        let first = s.start(new("p", "lattice"), None, at(0)).await.unwrap();
+        let second = s.start(new("p", "lattice"), None, at(0)).await.unwrap();
+        let replaced = s
+            .decide("p", first.id, Choice::Pair, None, Some(ORIGIN), at(0))
+            .await
+            .unwrap()
+            .grant_id
+            .unwrap();
+        let replacing = s
+            .decide("p", second.id, Choice::Pair, None, Some(ORIGIN), minutes(1))
+            .await
+            .unwrap()
+            .grant_id
+            .unwrap();
+        assert!(matches!(
+            s.restore("p", replaced, minutes(2)).await,
+            Err(TalkError::Refused(_))
+        ));
+
+        s.stop("p", first.id, Stop::Person, minutes(2))
+            .await
+            .unwrap();
+        assert_eq!(s.revoke("p", replacing, minutes(3)).await.unwrap(), 1);
+        assert!(matches!(
+            s.restore("p", replaced, minutes(4)).await,
+            Err(TalkError::Refused(_))
+        ));
+        s.restore("p", replacing, minutes(4)).await.unwrap();
+        for (id, why) in [(first.id, "person"), (second.id, "revoked")] {
+            let talk = s.talk("p", id, 0, minutes(4)).await.unwrap().0;
+            assert_eq!(
+                (talk.state, talk.why.as_deref()),
+                (TalkState::Stopped, Some(why))
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_person_stops_steps_in_and_lets_them_carry_on() {
     with_test_pool(PgTalks::build_pool, |pool| async move {
         let s = store(pool).await;
